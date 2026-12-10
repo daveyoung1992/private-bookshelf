@@ -378,28 +378,34 @@ test("editing an ID adds an overlay model and moves only a compatible default", 
   assert.equal(reopened.getDefault()?.model_id, nextId);
 });
 
-test("an ID edit lets a queued job resume its existing checkpoint with the original model", async () => {
+test("a resumed job keeps its checkpoint and uses the newly selected directory model", async (t) => {
   using db = createDatabase(loadConfig({ PBS_DB_PATH: ":memory:", PBS_DEMO_MODE: "1" }));
   const settings = new AiSettings(db, fixtureEnv(), new ProviderConfigStore(db, ":memory:"));
-  const { account_id: accountId, model_id: previousId } = cloudSelection;
-  const nextId = "auto/fast";
+  const next = { account_id: "local", model_id: "auto/fast" };
+  t.mock.method(globalThis, "fetch", async () => Response.json({ data: [{ id: next.model_id }] }));
   settings.setDefault(cloudSelection);
-  const [book, anotherBook] = listBooks(db);
+  const [book] = listBooks(db);
   const candidate = { characters: [], dialogue: [] };
   const usage = { input_tokens: 1, output_tokens: 1, total_tokens: 2, calls: 1 };
   let jobId: string;
-  let resumedAtChapter: number | undefined;
+  let pausedAtChapter: number | undefined;
+  let reusedCheckpoint = false;
   const jobs = new AiJobs(db, settings, {
     autoStart: false,
     async analyzeChapter(input) {
       input.beforeRequest();
-      assert.equal(input.model.modelId, previousId);
-      if (resumedAtChapter === undefined) {
+      if (pausedAtChapter === undefined) {
+        assert.equal(input.model.modelId, cloudSelection.model_id);
         input.checkpoint.save(-1, candidate, usage);
-        resumedAtChapter = input.chapter.ordinal;
+        pausedAtChapter = input.chapter.ordinal;
         jobs.action(jobId, "pause");
-      } else if (input.chapter.ordinal === resumedAtChapter) {
-        assert.deepEqual(input.checkpoint.get(-1), candidate);
+      } else {
+        assert.equal(input.model.modelId, next.model_id);
+        assert.equal(input.model.accountId, next.account_id);
+        if (input.chapter.ordinal === pausedAtChapter) {
+          assert.deepEqual(input.checkpoint.get(-1), candidate);
+          reusedCheckpoint = true;
+        }
       }
       return { ...candidate, usage };
     },
@@ -412,11 +418,12 @@ test("an ID edit lets a queued job resume its existing checkpoint with the origi
     jobId = jobs.start(book.id, "admin").id;
     jobs.startScheduler();
     await waitFor("paused");
-    settings.saveModelConfig(accountId, previousId, { id: nextId, label: "Fast", structured: true });
-    assert.equal(jobs.action(jobId, "resume")?.modelId, previousId);
+    await settings.selectCatalogDefault(next);
+    jobs.modelSelectionChanged();
+    jobs.action(jobId, "resume");
     await waitFor("ready");
-    assert.equal(jobs.get(jobId)?.modelId, previousId);
-    assert.equal(jobs.start(anotherBook.id, "admin").modelId, nextId);
+    assert.equal(jobs.get(jobId)?.modelId, next.model_id);
+    assert.equal(reusedCheckpoint, true);
   } finally {
     jobs.close();
   }
@@ -476,6 +483,146 @@ test("catalog errors are bounded and leave configured models editable offline", 
   assert.equal(fetch.mock.callCount(), 3);
   assert.equal(settings.getAccounts()[1].models[0].id, modelId);
   assert.equal(settings.saveModelConfig(accountId, modelId, { label: "Saved offline", structured: true }).label, "Saved offline");
+});
+
+test("aggregated catalogs bound parallel requests and preserve deployment models for a failing account", async (t) => {
+  using db = fixtureDb();
+  const accounts = [localAccount, cloudAccount, ...Array.from({ length: 10 }, (_, index) => ({
+    ...cloudAccount, id: `provider-${index}`, base_url: `https://provider-${index}.example.test/v1`, models: [],
+  }))];
+  const settings = new AiSettings(db, fixtureEnv(accounts));
+  settings.updateAccount("provider-0", { enabled: false });
+  let active = 0;
+  let peak = 0;
+  const fetch = t.mock.method(globalThis, "fetch", async (url: string) => {
+    active++;
+    peak = Math.max(peak, active);
+    await delay(5);
+    active--;
+    return url.startsWith(cloudAccount.base_url) ? new Response("private error", { status: 403 }) : Response.json({ data: [
+      { id: "auto/new", name: "New" },
+      { id: "plain", supports_structured_outputs: false },
+    ] });
+  });
+
+  const catalog = await settings.catalog();
+  assert.deepEqual(catalog.map((account) => account.account_id), accounts.map((account) => account.id));
+  assert.equal(fetch.mock.callCount(), accounts.length);
+  assert.ok(peak > 1 && peak <= 8);
+  assert.deepEqual(catalog[1], {
+    account_id: "cloud", label: cloudAccount.label, enabled: true, error: "auth",
+    models: cloudAccount.models.map((model) => ({ ...model, enabled: model.structured, source: "deployment" })),
+  });
+  assert.equal(catalog[2].enabled, false);
+  assert.ok(catalog[2].models.every((model) => !model.enabled));
+  assert.deepEqual(catalog[3].models, [
+    { id: "auto/new", label: "New", enabled: true },
+    { id: "plain", label: "plain", enabled: false, structured: false },
+  ]);
+  await assert.rejects(settings.selectCatalogDefault({ account_id: "provider-1", model_id: "plain" }), /structured output/);
+  await assert.rejects(settings.selectCatalogDefault({ account_id: "provider-1", model_id: "invented" }), /listed in/);
+  await assert.rejects(settings.selectCatalogDefault({ account_id: "provider-0", model_id: "auto/new" }), /enabled/);
+  assert.equal(fetch.mock.callCount(), accounts.length);
+});
+
+test("a verified directory model persists across restart and can be reselected offline", async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "pbs-ai-catalog-"));
+  const path = join(directory, "settings.sqlite");
+  const selection = { account_id: "new", model_id: "auto/remote" };
+  const account = { id: "new", label: "New provider", local: true, base_url: "http://127.0.0.1:11434/v1" };
+  let online = true;
+  const fetch = t.mock.method(globalThis, "fetch", async () => online
+    ? Response.json({ data: [{ id: selection.model_id, name: "Remote model" }] })
+    : new Response(null, { status: 503 }));
+  try {
+    {
+      using db = fixtureDb(path);
+      const settings = new AiSettings(db, {}, new ProviderConfigStore(db, path));
+      settings.createAccount(account);
+      await settings.availableModels(account.id);
+      assert.equal(settings.resolveModel(account.id, selection.model_id), null);
+      await assert.rejects(settings.selectCatalogDefault(selection, undefined, () => { throw new Error("authorization revoked"); }),
+        /authorization revoked/);
+      assert.equal(settings.getDefault(), null);
+      assert.equal(settings.resolveModel(account.id, selection.model_id), null);
+      assert.deepEqual(await settings.selectCatalogDefault(selection), selection);
+      assert.equal(settings.resolveModel(account.id, selection.model_id)?.structured, true);
+      assert.deepEqual(settings.getAccounts()[0].models, []);
+      assert.equal(fetch.mock.callCount(), 1);
+    }
+    online = false;
+    using db = new DatabaseSync(path);
+    const settings = new AiSettings(db, {}, new ProviderConfigStore(db, path));
+    assert.deepEqual(settings.getDefault(), selection);
+    assert.equal(settings.resolveModel(account.id, selection.model_id)?.structured, true);
+    assert.deepEqual(await settings.selectCatalogDefault(selection), selection);
+    assert.equal(fetch.mock.callCount(), 1);
+    assert.deepEqual(await settings.catalog(), [{
+      account_id: account.id, label: account.label, enabled: true, error: "unavailable",
+      models: [{ id: selection.model_id, label: "Remote model", enabled: true, source: "saved" }],
+    }]);
+    settings.saveAccountConfig(account.id, { ...account, base_url: "http://127.0.0.1:11435/v1" });
+    assert.deepEqual(settings.getDefault(), selection);
+    assert.equal(settings.resolveModel(account.id, selection.model_id), null);
+    await assert.rejects(settings.selectCatalogDefault(selection), { code: "unavailable" });
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("live selection bypasses legacy model toggles and retains only the current retired model in the catalog", async (t) => {
+  using db = fixtureDb();
+  const settings = new AiSettings(db, fixtureEnv(), new ProviderConfigStore(db, ":memory:"));
+  const { account_id: accountId, model_id: oldId } = cloudSelection;
+  const current = { account_id: accountId, model_id: "team/current" };
+  let advertised = [{ id: oldId, name: "Former choice" }, { id: current.model_id, name: "Current choice" }];
+  const fetch = t.mock.method(globalThis, "fetch", async () => Response.json({ data: advertised }));
+  settings.setDefault(cloudSelection);
+  settings.updateModel(accountId, oldId, { enabled: false });
+  assert.equal(settings.resolveModel(accountId, oldId), null);
+  assert.deepEqual(await settings.availableModels(accountId), [
+    { id: oldId, label: "Former choice" }, { id: current.model_id, label: "Current choice" },
+  ]);
+  const live = (await settings.catalog()).find(({ account_id }) => account_id === accountId)!;
+  assert.equal(live.models.find(({ id }) => id === oldId)?.enabled, true);
+  await settings.selectCatalogDefault(cloudSelection);
+  assert.equal(settings.resolveModel(accountId, oldId)?.modelId, oldId);
+  assert.equal(settings.getAccounts()[1].models.find(({ id }) => id === oldId)?.enabled, false);
+  settings.saveModelConfig(accountId, oldId, { id: "legacy/rename", label: "Legacy rename", structured: false });
+  assert.deepEqual(settings.getDefault(), cloudSelection);
+  await settings.selectCatalogDefault(current);
+
+  advertised = [{ id: "team/live", name: "Live" }];
+  const refreshed = (await settings.catalog()).find(({ account_id }) => account_id === accountId)!;
+  assert.deepEqual(refreshed.models, [
+    { id: "team/live", label: "Live", enabled: true },
+    { id: current.model_id, label: "Current choice", enabled: false, source: "saved" },
+  ]);
+  const beforeReplay = fetch.mock.callCount();
+  await assert.rejects(settings.selectCatalogDefault(cloudSelection), /listed in/);
+  assert.deepEqual(await settings.selectCatalogDefault(current), current);
+  assert.equal(fetch.mock.callCount(), beforeReplay);
+  settings.updateAccount(accountId, { enabled: false });
+  await assert.rejects(settings.selectCatalogDefault(current), /enabled/);
+  assert.equal(settings.resolveModel(accountId, current.model_id), null);
+});
+
+test("directory verification is fenced by the account credential and request cancellation", async (t) => {
+  using db = fixtureDb();
+  const env = fixtureEnv();
+  const settings = new AiSettings(db, env);
+  const selection = { account_id: "cloud", model_id: "auto/new" };
+  const fetch = t.mock.method(globalThis, "fetch", async () => Response.json({ data: [{ id: selection.model_id }] }));
+  await settings.availableModels(selection.account_id);
+  env.PBS_AI_TEST_KEY = "rotated-provider-fixture";
+  await assert.rejects(settings.selectCatalogDefault(selection, undefined, () => {
+    env.PBS_AI_TEST_KEY = "changed-again";
+  }), /connection changed/);
+  assert.equal(fetch.mock.callCount(), 2);
+  const controller = new AbortController();
+  await assert.rejects(settings.selectCatalogDefault(selection, controller.signal, () => controller.abort()), { name: "AbortError" });
+  assert.equal(settings.getDefault(), null);
+  assert.equal(settings.resolveModel(selection.account_id, selection.model_id), null);
 });
 
 test("SQLite persists toggles, default selection, grants and last probe across restarts", () => {

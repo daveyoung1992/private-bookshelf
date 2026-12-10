@@ -6,7 +6,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
 import { AiJobs, type AiChapterInput, type AiJobOptions, type AiJobSettings, type AiJobStatus } from '../src/analysis/ai-jobs.ts';
 import { AiSettings } from '../src/analysis/ai-settings.ts';
-import { AiProviderError, analyzeChapter } from '../src/analysis/ai-provider.ts';
+import { AiProviderError, analyzeChapter, deferAiAccount } from '../src/analysis/ai-provider.ts';
 import { RulesAnalyzer, analysisResult } from '../src/analysis/analyzer.ts';
 import { AnalysisWorker } from '../src/analysis/worker.ts';
 import { loadConfig } from '../src/config.ts';
@@ -62,7 +62,7 @@ test('AI jobs checkpoint chapters in order and retry just the unfinished chapter
   let fail = true;
   const { db, book, jobs, state, close } = fixture({ async analyzeChapter(input) {
     calls.push(input.chapter.ordinal);
-    assert.equal(input.model.modelId, 'model');
+    assert.equal(input.model.modelId, fail ? 'model' : 'new-model');
     if (input.chapter.ordinal === 2 && fail) throw { code: 'untrusted-provider-data', message: 'raw payload' };
     return { ...grounded(input), usage };
   } });
@@ -84,9 +84,11 @@ test('AI jobs checkpoint chapters in order and retry just the unfinished chapter
   jobs.action(job.id, 'retry');
   const ready = await waitFor(jobs, job.id, 'ready');
   assert.equal(ready.completedChapters, 2);
-  assert.equal(ready.accountId, 'account');
+  assert.equal(ready.accountId, 'new-default');
+  assert.equal(ready.modelId, 'new-model');
   assert.deepEqual(calls, [1, 2, 2]);
-  assert.deepEqual(jobs.usage('account', '2000-01-01T00:00:00.000Z'), { input_tokens: 16, output_tokens: 4, total_tokens: 20, calls: 2 });
+  assert.deepEqual(jobs.usage('account', '2000-01-01T00:00:00.000Z', 'model'), usage);
+  assert.deepEqual(jobs.usage('new-default', '2000-01-01T00:00:00.000Z', 'new-model'), usage);
   assert.deepEqual(analysisResult(db, book.id), existing);
 });
 
@@ -313,18 +315,27 @@ for (const reason of ['timeout', 'invalid_output'] as const) {
     second.db.prepare(makeDue).run(job.id);
     second.close();
 
-    const last = fixture({ analyzeChapter: fail, retryBaseDelayMs: 0 }, dbPath);
+    const last = fixture({ async analyzeChapter(input) {
+      if (input.model.modelId === 'recovery-model') return grounded(input);
+      return fail();
+    }, retryBaseDelayMs: 0 }, dbPath);
     t.after(last.close);
     const failed = await waitFor(last.jobs, job.id, 'failed', reason);
     assert.equal(failed.completedChapters, 0);
     assert.equal(failed.retryCount, 10);
     assert.equal(failed.chapterResponseTimeoutMs, 180_000);
     assert.equal(attempts, 11);
+    last.state.model = 'recovery-model';
+    last.jobs.modelSelectionChanged();
     assert.equal(last.jobs.recoverFailedTimeouts(), 0);
+    await delay(15);
+    assert.equal(last.jobs.get(job.id)?.status, 'failed');
+    last.jobs.action(job.id, 'retry');
+    assert.equal((await waitFor(last.jobs, job.id, 'ready')).modelId, 'recovery-model');
   });
 }
 
-test('segment checkpoints and token usage survive a transient provider error and restart', async (t) => {
+test('restart bypasses an old model backoff and preserves segment checkpoints and token usage', async (t) => {
   const root = mkdtempSync(join(tmpdir(), 'pbs-ai-segments-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const dbPath = join(root, 'books.sqlite');
@@ -365,11 +376,13 @@ test('segment checkpoints and token usage survive a transient provider error and
   await waitFor(first.jobs, anotherJob.id, 'ready');
   assert.equal(first.jobs.get(job.id)?.error, 'unavailable');
   const requestsBeforeRestart = requests.length;
-  first.db.prepare(`UPDATE ai_analysis_jobs SET retry_at = '2000-01-01T00:00:00.000Z' WHERE id = ?`).run(job.id);
+  assert.ok(Date.parse(first.jobs.get(job.id)!.retryAt!) > Date.now());
   first.close();
 
   fail = false;
   const second = fixture(options, dbPath);
+  second.state.account = 'segment-account';
+  second.state.model = 'segment-replacement';
   t.after(second.close);
   const ready = await waitFor(second.jobs, job.id, 'ready');
   assert.equal(ready.retryCount, 0);
@@ -379,14 +392,129 @@ test('segment checkpoints and token usage survive a transient provider error and
   assert.deepEqual(second.jobs.result(job.id)?.candidate.dialogue.map(({ quote }) => quote), ['开章。']);
   const otherUsage = second.jobs.get(anotherJob.id)!.completedChapters;
   assert.deepEqual(second.jobs.usage('segment-account', '2000-01-01T00:00:00.000Z', 'model'), {
-    input_tokens: 48 + 8 * otherUsage, output_tokens: 12 + 2 * otherUsage,
-    total_tokens: 60 + 10 * otherUsage, calls: 7 + otherUsage,
+    input_tokens: 8 + 8 * otherUsage, output_tokens: 2 + 2 * otherUsage,
+    total_tokens: 10 + 10 * otherUsage, calls: 2 + otherUsage,
+  });
+  assert.deepEqual(second.jobs.usage('segment-account', '2000-01-01T00:00:00.000Z', 'segment-replacement'), {
+    input_tokens: 40, output_tokens: 10, total_tokens: 50, calls: 5,
   });
 });
 
-test('disabling a model between requests stops the job and preserves usage', async (t) => {
+test('an in-flight segment can finish under its original model while the next segment uses the new default', async (t) => {
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const requests: Array<[string, number]> = [];
+  t.mock.method(globalThis, 'fetch', async (_url: string, init: RequestInit) => {
+    const { model, messages } = JSON.parse(String(init.body));
+    const { passages } = JSON.parse(messages[1].content);
+    requests.push([model, passages[0].id]);
+    if (requests.length === 1) {
+      entered.resolve();
+      await release.promise;
+      assert.equal(init.signal?.aborted, false);
+    }
+    const dialogue = model === 'in-flight-old' ? [{ passage: 1, quote: '开章。', character_name: null }] : [];
+    return Response.json({ choices: [{ message: { content: JSON.stringify({ characters: [], dialogue }) } }],
+      usage: { prompt_tokens: 8, completion_tokens: 2 } });
+  });
+  const { db, book, jobs, state, close } = fixture({ analyzeChapter, minStartIntervalMs: 0 });
+  t.after(close);
+  state.account = 'in-flight-account';
+  state.model = 'in-flight-old';
+  db.prepare(`UPDATE chapters SET title = 'long', text = ? WHERE book_id = ? AND ordinal = 1`)
+    .run('开章。' + '甲'.repeat(2_124), book.id);
+  const job = jobs.start(book.id, 'admin');
+  await entered.promise;
+  state.account = 'replacement-account';
+  state.model = 'in-flight-new';
+  jobs.modelSelectionChanged();
+  assert.equal(jobs.get(job.id)?.modelId, 'in-flight-old');
+  release.resolve();
+  const ready = await waitFor(jobs, job.id, 'ready');
+  assert.deepEqual(requests, [
+    ['in-flight-old', 1], ['in-flight-new', 3], ['in-flight-new', 5], ['in-flight-new', 1],
+  ]);
+  assert.equal(ready.accountId, 'replacement-account');
+  assert.equal(ready.modelId, 'in-flight-new');
+  assert.equal(db.prepare('SELECT config_id FROM ai_analysis_jobs WHERE id = ?').get(job.id)?.config_id, 'replacement-account:target-1');
+  assert.deepEqual(jobs.result(job.id)?.candidate.dialogue.map(({ quote }) => quote), ['开章。']);
+  assert.deepEqual(jobs.usage('in-flight-account', '2000-01-01', 'in-flight-old'), usage);
+  assert.deepEqual(jobs.usage('replacement-account', '2000-01-01', 'in-flight-new'), {
+    input_tokens: 24, output_tokens: 6, total_tokens: 30, calls: 3,
+  });
+});
+
+test('changing accounts bypasses old quota and throttle waits while preserving each account limit', async (t) => {
+  const requests: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (_url: string, init: RequestInit) => {
+    const { model } = JSON.parse(String(init.body));
+    requests.push(model);
+    if (model === 'quota-old') {
+      return Response.json({ usage: { prompt_tokens: 3 } }, { status: 429, headers: { 'retry-after': '90' } });
+    }
+    return Response.json({ choices: [{ message: { content: '{"characters":[],"dialogue":[]}' } }] });
+  });
+  const { book, jobs, state, close } = fixture({ analyzeChapter, minStartIntervalMs: 0 });
+  t.after(close);
+  state.account = 'quota-old-account';
+  state.model = 'quota-old';
+  const job = jobs.start(book.id, 'admin');
+  const waiting = await waitFor(jobs, job.id, 'waiting_quota', 'rate_limit');
+  assert.ok(Date.parse(waiting.retryAt!) > Date.now());
+  state.model = 'quota-same-account';
+  jobs.modelSelectionChanged();
+  await delay(20);
+  assert.deepEqual(jobs.get(job.id), waiting);
+
+  const newDue = Date.now() + 60_000;
+  deferAiAccount('quota-new-account', newDue);
+  state.account = 'quota-new-account';
+  state.model = 'quota-new';
+  jobs.modelSelectionChanged();
+  const deferred = await waitFor(jobs, job.id, 'queued', undefined, 1);
+  assert.equal(deferred.retryAt, new Date(newDue).toISOString());
+  assert.equal(deferred.modelId, 'quota-old');
+  assert.deepEqual(requests, ['quota-old']);
+  state.account = 'quota-free-account';
+  state.model = 'quota-free';
+  jobs.modelSelectionChanged();
+  assert.equal((await waitFor(jobs, job.id, 'ready')).modelId, 'quota-free');
+  assert.deepEqual(requests, ['quota-old', 'quota-free', 'quota-free']);
+  assert.deepEqual(jobs.usage('quota-old-account', '2000-01-01', 'quota-old'), {
+    input_tokens: 3, output_tokens: 0, total_tokens: 3, calls: 1,
+  });
+  assert.equal(jobs.usage('quota-new-account', '2000-01-01').calls, 0);
+  assert.equal(jobs.usage('quota-free-account', '2000-01-01', 'quota-free').calls, 2);
+});
+
+test('a provider failure in flight can retry on the new default and its fallback usage stays with the original request', async (t) => {
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const { book, jobs, state, close } = fixture({ retryBaseDelayMs: 60_000, async analyzeChapter(input) {
+    if (input.model.modelId === 'fallback-old') {
+      input.beforeRequest();
+      entered.resolve();
+      await release.promise;
+      throw new AiProviderError('auth', undefined, usage);
+    }
+    return { ...grounded(input), usage };
+  } });
+  t.after(close);
+  state.model = 'fallback-old';
+  const job = jobs.start(book.id, 'admin');
+  await entered.promise;
+  state.model = 'fallback-new';
+  jobs.modelSelectionChanged();
+  release.resolve();
+  assert.equal((await waitFor(jobs, job.id, 'ready')).modelId, 'fallback-new');
+  assert.deepEqual(jobs.usage('account', '2000-01-01', 'fallback-old'), usage);
+  assert.equal(jobs.usage('account', '2000-01-01', 'fallback-new').calls, 2);
+});
+
+test('disabling the current model suspends new requests until a default can be used', async (t) => {
   let requests = 0;
   const { book, jobs, state, close } = fixture({ async analyzeChapter(input) {
+    if (input.model.modelId === 'replacement') return grounded(input);
     input.beforeRequest();
     requests++;
     input.onUsage(usage);
@@ -395,11 +523,15 @@ test('disabling a model between requests stops the job and preserves usage', asy
     assert.fail('disabled model must not be used');
   } });
   t.after(close);
-  const failed = await waitFor(jobs, jobs.start(book.id, 'admin').id, 'failed');
-  assert.equal(failed.error, 'model_unavailable');
-  assert.equal(failed.completedChapters, 0);
+  const job = jobs.start(book.id, 'admin');
+  const waiting = await waitFor(jobs, job.id, 'queued', 'model_unavailable');
+  assert.equal(waiting.completedChapters, 0);
   assert.equal(requests, 1);
   assert.equal(jobs.usage('account', '2000-01-01T00:00:00.000Z').calls, 1);
+  state.enabled = true;
+  state.model = 'replacement';
+  jobs.modelSelectionChanged();
+  assert.equal((await waitFor(jobs, job.id, 'ready')).modelId, 'replacement');
 });
 
 test('an enabled external model needs no book grant and jobs still pin the destination', async (t) => {

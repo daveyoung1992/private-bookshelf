@@ -474,6 +474,16 @@ async function routeAiAdmin(ctx: Ctx, method: string, path: string) {
     recordAudit(db, { actor_id: admin.id, actor_username: admin.username,
       action: `admin.ai.${operation}`, target: resource, outcome });
   }
+  const verifyAdmin = () => {
+    ctx.user = ctx.sessions.authenticate(bearerToken(ctx.req.headers.authorization));
+    requireAdmin(ctx);
+  };
+  if (section === 'catalog' && parts.length === 1 && method === 'GET') {
+    const accounts = await aiSettings.catalog(responseSignal(res));
+    verifyAdmin();
+    json(res, 200, { accounts });
+    return;
+  }
   if (section === 'accounts' && !id && method === 'GET') {
     const usage = currentAiUsage(db);
     json(res, 200, { accounts: aiSettings.getAccounts().map((account) => ({
@@ -490,14 +500,16 @@ async function routeAiAdmin(ctx: Ctx, method: string, path: string) {
   }
   if (section === 'accounts' && id && action === 'config' && parts.length === 3 && (method === 'GET' || method === 'PUT')) {
     const config = method === 'GET' ? aiSettings.accountConfig(id) : aiSettings.saveAccountConfig(id, objectBody(ctx));
-    if (method === 'PUT') audit('account.config', id);
+    if (method === 'PUT') {
+      aiJobs.modelSelectionChanged();
+      audit('account.config', id);
+    }
     json(res, 200, { config });
     return;
   }
   if (section === 'accounts' && id && action === 'available-models' && parts.length === 3 && method === 'GET') {
     const models = await aiSettings.availableModels(id, responseSignal(res));
-    ctx.user = ctx.sessions.authenticate(bearerToken(ctx.req.headers.authorization));
-    requireAdmin(ctx);
+    verifyAdmin();
     json(res, 200, { models });
     return;
   }
@@ -515,12 +527,14 @@ async function routeAiAdmin(ctx: Ctx, method: string, path: string) {
   }
   if (section === 'accounts' && id && !action && method === 'PUT') {
     const account = aiSettings.updateAccount(id, objectBody(ctx));
+    aiJobs.modelSelectionChanged();
     audit('account.update', id);
     json(res, 200, { account });
     return;
   }
   if (section === 'accounts' && id && action === 'models' && target && parts.length === 4 && method === 'PUT') {
     const model = aiSettings.updateModel(id, target, objectBody(ctx));
+    aiJobs.modelSelectionChanged();
     audit('model.update', id);
     json(res, 200, { model });
     return;
@@ -529,28 +543,39 @@ async function routeAiAdmin(ctx: Ctx, method: string, path: string) {
     const account = aiSettings.getAccounts().find((item) => item.id === id);
     if (!account) throw new AiSettingsNotFoundError('AI account not found');
     const selection = aiSettings.getDefault();
-    const candidates = account.models.filter((model) => model.enabled && model.structured);
-    const choice = candidates.find((model) => selection?.account_id === id && selection.model_id === model.id) ?? candidates[0];
-    const connection = choice && aiSettings.resolveModel(id, choice.id);
-    if (!connection) throw new HttpError(409, 'no enabled AI model available to test');
+    if (!account.enabled) throw new HttpError(409, 'AI account disabled');
+    const connection = selection?.account_id === id ? aiSettings.resolveModel(id, selection.model_id) : null;
+    const connectionKey = aiSettings.accountConnectionKey(id);
+    const signal = responseSignal(res);
+    const started = Date.now();
     try {
-      const result = await testAiConnection(connection);
-      recordAiUsage(db, id, choice.id, result.usage);
-      const status = aiSettings.persistTest(id, 'ok', connection.connectionKey);
+      if (connection) {
+        const result = await testAiConnection(connection, signal);
+        recordAiUsage(db, id, connection.modelId, result.usage);
+      } else {
+        await aiSettings.availableModels(id, signal);
+      }
+      verifyAdmin();
+      const status = aiSettings.persistTest(id, 'ok', connectionKey);
       audit('account.test', id);
-      json(res, 200, { result: { ...status, latency_ms: result.latency_ms } });
+      json(res, 200, { result: { ...status, latency_ms: Date.now() - started } });
     } catch (error) {
-      if (!(error instanceof AiProviderError)) throw error;
-      if (error.usage) recordAiUsage(db, id, choice.id, error.usage);
-      const status = aiSettings.persistTest(id, 'failed', connection.connectionKey);
+      if (!(error instanceof AiProviderError || error instanceof AiModelCatalogError)) throw error;
+      if (connection && error instanceof AiProviderError && error.usage) recordAiUsage(db, id, connection.modelId, error.usage);
+      verifyAdmin();
+      const status = aiSettings.persistTest(id, 'failed', connectionKey);
       audit('account.test', id, 'failure');
       json(res, 200, { result: { ...status, reason: error.code } });
     }
     return;
   }
   if (section === 'settings' && !id && (method === 'GET' || method === 'PUT')) {
-    const selection = method === 'GET' ? aiSettings.getDefault() : aiSettings.setDefault(ctx.body);
-    if (method === 'PUT') audit('settings.update', selection?.account_id);
+    const previous = aiSettings.getDefault();
+    const selection = method === 'GET' ? previous : await aiSettings.selectCatalogDefault(ctx.body, responseSignal(res), verifyAdmin);
+    if (method === 'PUT') {
+      if (previous?.account_id !== selection?.account_id || previous?.model_id !== selection?.model_id) aiJobs.modelSelectionChanged();
+      audit('settings.update', selection?.account_id);
+    }
     json(res, 200, { selection });
     return;
   }

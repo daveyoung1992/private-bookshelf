@@ -51,7 +51,8 @@ export class AiRequestDeferred extends Error {
 }
 
 type RequestOptions = {
-  beforeRequest?: () => void;
+  beforeRequest?: (connection: AiConnection) => void;
+  onAbortedRequest?: (usage: AiUsage) => void;
   deferIfThrottled?: boolean;
   minStartIntervalMs?: number;
   timeoutMs?: number;
@@ -60,6 +61,7 @@ type RequestOptions = {
 
 type ChapterOptions = RequestOptions & {
   model: AiConnection;
+  resolveRequestModel?: () => AiConnection;
   chapter: AiChapter;
   signal: AbortSignal;
   onUsage?: (usage: AiUsage) => void;
@@ -164,14 +166,14 @@ export async function completeAiJson(connection: AiConnection, messages: AiMessa
     if (options.deferIfThrottled) throw new AiRequestDeferred(availableAt);
     await delay(Math.min(wait, 30_000), undefined, { signal });
   }
-  options.beforeRequest?.();
+  options.beforeRequest?.(connection);
+  signal.throwIfAborted();
   if (accountId) deferAiAccount(accountId, Date.now() + minInterval);
   const endpoint = `${connection.baseUrl.replace(/\/+$/u, '')}/chat/completions`;
   const timeout = AbortSignal.timeout(options.timeoutMs ?? 75_000);
   const combined = AbortSignal.any([signal, timeout]);
-  const unreportedUsage = usageOf(undefined);
+  let usage = usageOf(undefined);
   try {
-    combined.throwIfAborted();
     const response = await fetch(endpoint, {
       method: 'POST', redirect: 'error', signal: combined,
       headers: { 'content-type': 'application/json', ...(connection.apiKey ? { authorization: `Bearer ${connection.apiKey}` } : {}) },
@@ -189,7 +191,6 @@ export async function completeAiJson(connection: AiConnection, messages: AiMessa
       if (accountId && retryAt && ['quota', 'rate_limit', 'unavailable', 'timeout'].includes(code)) {
         deferAiAccount(accountId, Date.parse(retryAt));
       }
-      let usage = unreportedUsage;
       if (/[/+]json(?:\s*;|$)/iu.test(response.headers.get('content-type') ?? '')) {
         const errorBodySignal = AbortSignal.any([combined, AbortSignal.timeout(1_000)]);
         try { usage = usageOf((await boundedJson(response, errorBodySignal)).usage); }
@@ -200,7 +201,7 @@ export async function completeAiJson(connection: AiConnection, messages: AiMessa
       throw new AiProviderError(code, retryAt, usage);
     }
     const payload = await boundedJson(response, combined);
-    const usage = usageOf(payload.usage);
+    usage = usageOf(payload.usage);
     try {
       const choice = Array.isArray(payload.choices) ? record(payload.choices[0]) : null;
       if (!choice || choice.finish_reason === 'length') throw new AiProviderError('invalid_output');
@@ -212,11 +213,14 @@ export async function completeAiJson(connection: AiConnection, messages: AiMessa
       throw new AiProviderError('invalid_output', undefined, usage);
     }
   } catch (error) {
-    if (signal.aborted) signal.throwIfAborted();
-    if (error instanceof AiProviderError) {
-      throw error.usage ? error : new AiProviderError(error.code, error.retryAt, unreportedUsage);
+    if (signal.aborted) {
+      options.onAbortedRequest?.(usage);
+      signal.throwIfAborted();
     }
-    throw new AiProviderError(timeout.aborted ? 'timeout' : 'unavailable', undefined, unreportedUsage);
+    if (error instanceof AiProviderError) {
+      throw error.usage ? error : new AiProviderError(error.code, error.retryAt, usage);
+    }
+    throw new AiProviderError(timeout.aborted ? 'timeout' : 'unavailable', undefined, usage);
   }
 }
 
@@ -324,20 +328,23 @@ function parseChapter(output: Record<string, unknown>, chunk: Passage[]) {
   return { characters, dialogue };
 }
 
-export async function analyzeChapter({ model, chapter, signal, onUsage, checkpoint, getRetryCount, ...requestOptions }: ChapterOptions): Promise<AiChapterResult> {
+export async function analyzeChapter(options: ChapterOptions): Promise<AiChapterResult> {
+  const { chapter, signal, onUsage, checkpoint, getRetryCount, resolveRequestModel, beforeRequest,
+    deferIfThrottled, minStartIntervalMs } = options;
   const result: AiChapterResult = { characters: [], dialogue: [], usage: { input_tokens: 0, output_tokens: 0, total_tokens: 0, calls: 0 } };
   for (const entry of chapterChunks(chapter.text, checkpoint)) {
     signal.throwIfAborted();
     const { index, chunk } = entry;
     let { candidate } = entry;
     if (!candidate) {
+      const model = resolveRequestModel?.() ?? options.model;
       let usage: AiUsage | undefined;
       try {
         const response = await completeAiJson(model, [
           { role: 'system', content: INSTRUCTIONS },
           { role: 'user', content: JSON.stringify({ title: chapter.title, passages: chunk.map(({ id, text }) => ({ id, text })) }) },
-        ], signal, { ...requestOptions, timeoutMs: getChapterResponseTimeoutMs(getRetryCount?.() ?? 0),
-          maxOutputTokens: CHAPTER_MAX_OUTPUT_TOKENS });
+        ], signal, { beforeRequest, deferIfThrottled, minStartIntervalMs, onAbortedRequest: onUsage,
+          timeoutMs: getChapterResponseTimeoutMs(getRetryCount?.() ?? 0), maxOutputTokens: CHAPTER_MAX_OUTPUT_TOKENS });
         usage = response.usage;
         candidate = parseChapter(response.output, chunk);
       } catch (error) {

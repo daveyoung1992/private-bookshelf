@@ -21,6 +21,12 @@ const letChapterTwoFinish = Promise.withResolvers();
 const calls = [];
 const wave = buildSineWav({ sampleRate: 24_000, durationMs: 700, frequencyHz: 440 });
 const upstream = createServer(async (request, response) => {
+  if (request.url === '/v1/models') {
+    response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ data: [
+      { id: 'story', name: '人物模型' },
+    ] }));
+    return;
+  }
   const chunks = [];
   for await (const chunk of request) chunks.push(chunk);
   const payload = JSON.parse(Buffer.concat(chunks).toString('utf8'));
@@ -107,7 +113,8 @@ try {
   const go = (name) => nav.getByRole('link', { name, exact: true }).click();
   await go('AI 供应商');
   await link('人物分析设置').click();
-  await admin.getByRole('combobox', { name: /具体模型/ }).selectOption({ label: '故事分析 / 人物模型' });
+  await admin.getByRole('combobox', { name: '具体模型', exact: true }).fill('人物模型');
+  await admin.getByRole('option', { name: /故事分析.*人物模型/ }).click();
   await button('保存默认模型').click();
   await admin.getByText('默认分析模型已保存。', { exact: true }).waitFor();
   await go('音色与分组');

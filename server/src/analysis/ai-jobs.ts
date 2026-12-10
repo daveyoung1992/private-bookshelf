@@ -33,7 +33,8 @@ export type AiChapterInput = {
   model: AiConnection;
   chapter: AiChapter;
   signal: AbortSignal;
-  beforeRequest: () => void;
+  resolveRequestModel: () => AiConnection;
+  beforeRequest: (connection?: AiConnection) => void;
   getRetryCount: () => number;
   onUsage: (usage: AiUsage) => void;
   deferIfThrottled: true;
@@ -47,7 +48,7 @@ export type AiChapterInput = {
 export type AiJobOptions = {
   autoStart?: boolean;
   analyzeChapter: (input: AiChapterInput) => Promise<AiChapterCandidate>;
-  /** Apply the live budget to the pinned account/model before every request. */
+  /** Apply the live budget to the selected account/model before every request. */
   checkQuota?: (selection: AiSelection) => void;
   minStartIntervalMs?: number;
   retryBaseDelayMs?: number;
@@ -81,6 +82,10 @@ export class AiJobError extends Error {
   }
 }
 
+class AiJobModelChanged extends Error {}
+
+type RequestModel = { model: AiConnection; selection: AiSelection };
+
 function reasonOf(error: unknown, fallback: string): string {
   const code = (error as { code?: unknown } | null)?.code;
   return typeof code === 'string' && knownReasons.has(code) ? code : fallback;
@@ -97,12 +102,13 @@ export type AiJob = {
   bookId: string;
   contentHash: string;
   contentVersion: number;
+  /** Last request's account and model, initialized from the default at enqueue. */
   accountId: string;
   modelId: string;
   status: AiJobStatus;
   error: string | null;
   retryAt: string | null;
-  /** Scheduled automatic retries for the first unfinished segment. Its request number is retryCount + 1 once sent. */
+  /** Automatic retries scheduled for the first unfinished segment across model changes. */
   retryCount: number;
   maxRetry: number;
   /** Response timeout applied when a request starts at this retry count. */
@@ -168,6 +174,10 @@ function publicJob(row: JobRow): AiJob {
 
 function selectionOf(row: JobRow): AiSelection {
   return { accountId: row.account_id, modelId: row.model_id, configId: row.config_id };
+}
+
+function sameModel(left: AiSelection, right: AiSelection): boolean {
+  return left.accountId === right.accountId && left.modelId === right.modelId;
 }
 
 function revisionMetadata(row: Omit<RevisionRow, 'result_json'>) {
@@ -248,6 +258,10 @@ export class AiJobs {
       if (!db.prepare(`SELECT 1 FROM pragma_table_info('ai_analysis_jobs') WHERE name = 'retry_count'`).get()) {
         db.exec('ALTER TABLE ai_analysis_jobs ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0');
       }
+      if (!db.prepare(`SELECT 1 FROM pragma_table_info('ai_analysis_jobs') WHERE name = 'retry_account_id'`).get()) {
+        db.exec(`ALTER TABLE ai_analysis_jobs ADD COLUMN retry_account_id TEXT;
+          ALTER TABLE ai_analysis_jobs ADD COLUMN retry_model_id TEXT;`);
+      }
       if (!db.prepare(`SELECT 1 FROM pragma_table_info('ai_analysis_chapters') WHERE name = 'completed_sequence'`).get()) {
         db.exec(`ALTER TABLE ai_analysis_chapters ADD COLUMN completed_sequence INTEGER;
           UPDATE ai_analysis_chapters SET completed_sequence = ordinal WHERE candidate_json IS NOT NULL;`);
@@ -270,6 +284,11 @@ export class AiJobs {
   startScheduler(): void {
     if (this.closed || this.started) return;
     this.started = true;
+    this.wake();
+  }
+
+  /** Call after committing changes to the global model selection or its availability. */
+  modelSelectionChanged(): void {
     this.wake();
   }
 
@@ -304,7 +323,7 @@ export class AiJobs {
     const now = Date.now();
     const { changes } = this.db.prepare(`UPDATE ai_analysis_jobs AS j
       SET status = 'queued', error = NULL, retry_at = NULL, finished_at = NULL, updated_at = ?,
-        owner = NULL, lease_until = NULL, retry_count = retry_count + 1
+        owner = NULL, lease_until = NULL, retry_count = retry_count + 1, retry_account_id = NULL, retry_model_id = NULL
       WHERE j.status = 'failed' AND j.error = 'timeout' AND j.retry_count < ? AND (j.owner IS NULL OR j.lease_until <= ?)
         AND EXISTS (SELECT 1 FROM books b WHERE b.id = j.book_id AND b.content_hash = j.content_hash
           AND b.content_version = j.content_version)
@@ -316,12 +335,15 @@ export class AiJobs {
     return Number(changes);
   }
 
-  private defaultSelection(): AiSelection | null {
-    const selected = this.settings.getDefault();
+  private defaultModel(selected = this.settings.getDefault()): RequestModel | null {
     if (!selected) return null;
     const { account_id: accountId, model_id: modelId } = selected;
     const connection = this.settings.resolveModel(accountId, modelId);
-    return connection?.structured ? { accountId, modelId, configId: connection.connectionKey } : null;
+    if (!connection?.structured) return null;
+    return {
+      selection: { accountId, modelId, configId: connection.connectionKey },
+      model: { baseUrl: connection.baseUrl, apiKey: connection.apiKey, modelId: connection.modelId, accountId },
+    };
   }
 
   private enqueue(bookId: string, userId: string, automatic: boolean): AiJob {
@@ -336,8 +358,9 @@ export class AiJobs {
       if (existing) return publicJob(existing);
       const { n } = this.db.prepare('SELECT count(*) AS n FROM chapters WHERE book_id = ?').get(bookId) as { n: number };
       if (!n) throw new AiJobError('no_chapters');
-      const selected = this.defaultSelection();
-      if (!selected && !automatic) throw new AiJobError(this.settings.getDefault() ? 'model_unavailable' : 'not_configured');
+      const configured = this.settings.getDefault();
+      const selected = this.defaultModel(configured)?.selection;
+      if (!selected && !automatic) throw new AiJobError(configured ? 'model_unavailable' : 'not_configured');
       const id = randomUUID();
       const now = new Date().toISOString();
       this.db.prepare(`INSERT INTO ai_analysis_jobs
@@ -516,20 +539,29 @@ export class AiJobs {
       const now = new Date(time).toISOString();
       this.db.prepare(`UPDATE ai_analysis_jobs SET status = CASE WHEN status = 'running' THEN 'queued' ELSE status END,
         owner = NULL, lease_until = NULL, updated_at = ? WHERE lease_until <= ?`).run(now, time);
-      const waiting = this.db.prepare(`SELECT 1 FROM ai_analysis_jobs WHERE status = 'queued' AND account_id = '' LIMIT 1`).get();
-      const selected = waiting ? this.defaultSelection() : null;
-      const pending = this.db.prepare(`SELECT j.id, j.account_id FROM ai_analysis_jobs j WHERE j.owner IS NULL
-        AND (j.account_id <> '' OR ? OR NOT EXISTS(SELECT 1 FROM books b WHERE b.id = j.book_id
-          AND b.content_version = j.content_version AND b.content_hash = j.content_hash))
-        AND ((j.status = 'queued' AND j.retry_at IS NULL) OR (j.status IN ('queued', 'waiting_quota') AND j.retry_at <= ?))
-        ORDER BY j.updated_at, j.rowid LIMIT 1`).get(Number(Boolean(selected)), now) as { id: string; account_id: string } | undefined;
+      const selection = this.defaultModel()?.selection;
+      // A delay may belong to a different model than the last request. A NULL retry model scopes it to the account.
+      const pending = this.db.prepare(`SELECT j.id, j.retry_at,
+          CASE WHEN j.retry_account_id IS NOT NULL AND j.retry_model_id IS NULL THEN j.retry_account_id
+            WHEN j.retry_account_id IS NULL AND (j.status = 'waiting_quota' OR j.error IS NULL) THEN j.account_id END AS deferred_account
+        FROM ai_analysis_jobs j WHERE j.owner IS NULL
+        AND (? OR j.error IS NULL OR j.error NOT IN ('not_configured', 'model_unavailable') OR NOT EXISTS (
+          SELECT 1 FROM books b WHERE b.id = j.book_id AND b.content_version = j.content_version AND b.content_hash = j.content_hash))
+        AND j.status IN ('queued', 'waiting_quota')
+        AND (j.retry_at IS NULL OR j.retry_at <= ?
+          OR coalesce(j.retry_account_id, j.account_id) <> ?
+          OR (CASE WHEN j.retry_account_id IS NOT NULL THEN j.retry_model_id
+            WHEN j.status = 'queued' AND j.error IS NOT NULL THEN j.model_id END) <> ?)
+        ORDER BY j.updated_at, j.rowid LIMIT 1`)
+        .get(Number(Boolean(selection)), now, selection?.accountId ?? null, selection?.modelId ?? null) as
+        { id: string; retry_at: string | null; deferred_account: string | null } | undefined;
       if (!pending) return;
-      if (!pending.account_id && selected) {
-        this.db.prepare(`UPDATE ai_analysis_jobs SET account_id = ?, model_id = ?, config_id = ? WHERE id = ?`)
-          .run(selected.accountId, selected.modelId, selected.configId, pending.id);
+      if (pending.deferred_account && pending.retry_at && pending.retry_at > now) {
+        deferAiAccount(pending.deferred_account, Date.parse(pending.retry_at));
       }
       this.db.prepare(`UPDATE ai_analysis_jobs SET status = 'running', owner = ?, lease_until = ?, error = NULL,
-        retry_at = NULL, updated_at = ? WHERE id = ?`).run(this.owner, time + leaseDuration, now, pending.id);
+        retry_at = NULL, retry_account_id = NULL, retry_model_id = NULL, updated_at = ? WHERE id = ?`)
+        .run(this.owner, time + leaseDuration, now, pending.id);
       return this.row(pending.id);
     });
   }
@@ -579,7 +611,8 @@ export class AiJobs {
         SELECT lease_until AS due FROM ai_analysis_jobs WHERE owner IS NOT NULL
         UNION ALL SELECT unixepoch(retry_at, 'subsec') * 1000 AS due FROM ai_analysis_jobs
         WHERE status IN ('queued', 'waiting_quota') AND owner IS NULL AND retry_at IS NOT NULL
-        UNION ALL SELECT ? AS due FROM ai_analysis_jobs WHERE status = 'queued' AND account_id = ''
+        UNION ALL SELECT ? AS due FROM ai_analysis_jobs WHERE status = 'queued'
+          AND error IN ('not_configured', 'model_unavailable')
       )`).get(Date.now() + modelPollInterval) as { at: number | null };
       if (next.at !== null) this.wake(Math.max(0, Math.min(next.at - Date.now(), leaseDuration)));
     } catch {
@@ -587,25 +620,38 @@ export class AiJobs {
     }
   }
 
-  private handleFailure(id: string, error: unknown): void {
+  private handleFailure(id: string, error: unknown, attempt?: AiSelection): void {
     withImmediateTransaction(this.db, () => {
       const row = this.row(id);
       if (row?.owner !== this.owner || row.status !== 'running') return;
+      if (error instanceof AiJobModelChanged) {
+        this.setStatus(id, 'queued', null, null, this.owner);
+        return;
+      }
+      const target = attempt ?? selectionOf(row);
       if (error instanceof AiRequestDeferred) {
-        this.setStatus(id, 'queued', null, new Date(error.retryAt).toISOString(), this.owner);
+        this.setStatus(id, 'queued', null, new Date(error.retryAt).toISOString(), this.owner, undefined,
+          { accountId: target.accountId });
         return;
       }
       const reason = reasonOf(error, 'provider_error');
-      if (!transientReasons.has(reason) || row.retry_count >= maxRetries) {
+      if (error instanceof AiJobError && (reason === 'not_configured' || reason === 'model_unavailable')) {
+        this.setStatus(id, 'queued', reason, null, this.owner);
+        return;
+      }
+      const current = this.settings.getDefault();
+      const switched = attempt && (target.accountId !== current?.account_id || target.modelId !== current?.model_id);
+      if ((!transientReasons.has(reason) && (error instanceof AiJobError || !switched)) || row.retry_count >= maxRetries) {
         this.setStatus(id, 'failed', reason, null, this.owner);
         return;
       }
       const base = this.options.retryBaseDelayMs ?? 1_000;
       const wait = Math.min(base * 2 ** row.retry_count, 5 * 60_000);
       const due = Math.max(Date.now() + wait, retryTime(error));
-      const status = quotaReasons.has(reason) ? 'waiting_quota' : 'queued';
-      this.setStatus(id, status, reason, new Date(due).toISOString(), this.owner, row.retry_count + 1);
-      if (status === 'waiting_quota') deferAiAccount(row.account_id, due);
+      const quota = quotaReasons.has(reason);
+      this.setStatus(id, quota ? 'waiting_quota' : 'queued', reason, new Date(due).toISOString(), this.owner,
+        row.retry_count + 1, { accountId: target.accountId, modelId: quota ? undefined : target.modelId });
+      if (quota) deferAiAccount(target.accountId, due);
     });
   }
 
@@ -620,13 +666,14 @@ export class AiJobs {
   }
 
   private setStatus(id: string, status: AiJobStatus, error: string | null = null, retryAt: string | null = null,
-    owner?: string, retryCount?: number): void {
+    owner?: string, retryCount?: number, retryTarget?: { accountId: string; modelId?: string }): void {
     const now = new Date().toISOString();
     const finishedAt = status === 'ready' || status === 'failed' || status === 'canceled' ? now : null;
     this.db.prepare(`UPDATE ai_analysis_jobs SET status = ?, error = ?, retry_at = ?, updated_at = ?, finished_at = ?,
-      retry_count = coalesce(?, retry_count)
+      retry_count = coalesce(?, retry_count), retry_account_id = ?, retry_model_id = ?
       WHERE id = ? AND (? IS NULL OR (owner = ? AND status = 'running' AND lease_until > ?))`)
-      .run(status, error, retryAt, now, finishedAt, retryCount ?? null, id, owner ?? null, owner ?? null, Date.now());
+      .run(status, error, retryAt, now, finishedAt, retryCount ?? null, retryTarget?.accountId ?? null,
+        retryTarget?.modelId ?? null, id, owner ?? null, owner ?? null, Date.now());
   }
 
   private assertCurrent(job: JobRow, signal: AbortSignal): void {
@@ -639,15 +686,25 @@ export class AiJobs {
     }
   }
 
-  private resolveModel(accountId: string, modelId: string) {
-    const connection = this.settings.resolveModel(accountId, modelId);
-    if (!connection?.structured) throw new AiJobError('model_unavailable');
-    const { baseUrl, apiKey, connectionKey } = connection;
-    return { model: { baseUrl, apiKey, modelId: connection.modelId, accountId }, configId: connectionKey };
+  private bindRequest(job: JobRow, selection: AiSelection): boolean {
+    return Boolean(this.db.prepare(`UPDATE ai_analysis_jobs SET account_id = ?, model_id = ?, config_id = ?, updated_at = ?
+      WHERE id = ? AND status = 'running' AND owner = ? AND lease_until > ?`)
+      .run(selection.accountId, selection.modelId, selection.configId, new Date().toISOString(), job.id, this.owner, Date.now()).changes);
   }
 
   private async run(job: JobRow, signal: AbortSignal): Promise<void> {
-    const selection = selectionOf(job);
+    let bound = selectionOf(job);
+    const currentModel = () => {
+      this.assertCurrent(job, signal);
+      const configured = this.settings.getDefault();
+      if (!configured) throw new AiJobError('not_configured');
+      const current = this.defaultModel(configured);
+      if (!current) throw new AiJobError('model_unavailable');
+      if (sameModel(bound, current.selection) && bound.configId !== current.selection.configId) {
+        throw new AiJobError('config_changed');
+      }
+      return current;
+    };
     const readRetryCount = this.db.prepare('SELECT retry_count FROM ai_analysis_jobs WHERE id = ?');
     // A checkpoint commits the result and resets the count for the next segment in one transaction.
     const getRetryCount = () => (readRetryCount.get(job.id) as { retry_count: number }).retry_count;
@@ -667,32 +724,53 @@ export class AiJobs {
         WHERE id = ? AND book_id = ? AND ordinal = ? AND content_hash = ?`)
         .get(pending.chapter_id, job.book_id, pending.ordinal, pending.content_hash) as AiChapter | undefined;
       if (!chapter) throw new AiJobError('book_changed');
-      const { model, configId } = this.resolveModel(selection.accountId, selection.modelId);
-      if (configId !== selection.configId) throw new AiJobError('config_changed');
-      const beforeRequest = () => {
-        this.assertCurrent(job, signal);
-        const current = this.resolveModel(selection.accountId, selection.modelId);
-        if (current.configId !== configId || current.model.baseUrl !== model.baseUrl
-          || current.model.modelId !== model.modelId || current.model.apiKey !== model.apiKey) {
-          throw new AiJobError('config_changed');
-        }
-        this.options.checkQuota?.(selection);
+      const initial = currentModel();
+      let planned = initial;
+      let requested: AiSelection | undefined;
+      let rejectedPreflight = false;
+      const resolveRequestModel = () => {
+        requested = undefined;
+        planned = currentModel();
+        return planned.model;
+      };
+      const beforeRequest = (connection = planned.model) => {
+        requested = undefined;
+        rejectedPreflight = true;
+        withImmediateTransaction(this.db, () => {
+          const current = currentModel();
+          if (!sameModel(planned.selection, current.selection) || planned.selection.configId !== current.selection.configId
+            || connection.baseUrl !== current.model.baseUrl || connection.apiKey !== current.model.apiKey
+            || connection.modelId !== current.model.modelId || connection.accountId !== current.model.accountId) {
+            throw new AiJobModelChanged();
+          }
+          planned = current;
+          this.options.checkQuota?.(current.selection);
+          if (!this.bindRequest(job, current.selection)) throw new AiJobError('book_changed');
+          requested = bound = current.selection;
+        });
+        rejectedPreflight = false;
       };
       let reported = false;
       const onUsage = (usage: AiUsage) => {
-        if (this.closed) return;
-        this.recordUsage(job, chapter.id, usage);
+        if (this.closed || rejectedPreflight) return;
+        const selection = requested ?? planned.selection;
+        // An injected analyzer may report chapter-level usage without the request hook.
+        if (!requested && this.bindRequest(job, selection)) bound = selection;
+        this.recordUsage(job.id, chapter.id, selection, usage);
         reported = true;
       };
       const checkpoint = this.chunkCheckpoint(job, chapter.id, signal, onUsage);
       let output: AiChapterCandidate;
       try {
-        output = await this.options.analyzeChapter({ model, chapter, signal, beforeRequest, getRetryCount, onUsage, checkpoint,
-          deferIfThrottled: true, minStartIntervalMs: this.options.minStartIntervalMs });
+        output = await this.options.analyzeChapter({
+          model: initial.model, chapter, signal, resolveRequestModel, beforeRequest, getRetryCount, onUsage, checkpoint,
+          deferIfThrottled: true, minStartIntervalMs: this.options.minStartIntervalMs,
+        });
       } catch (error) {
         const usage = (error as { usage?: AiUsage } | null)?.usage;
         if (!reported && usage && usage.calls !== 0) onUsage(usage);
-        throw error;
+        if (!this.closed && !signal.aborted) this.handleFailure(job.id, error, requested ?? planned.selection);
+        return;
       }
       if (!reported && output?.usage && output.usage.calls !== 0) onUsage(output.usage);
       this.assertCurrent(job, signal);
@@ -732,13 +810,13 @@ export class AiJobs {
     };
   }
 
-  private recordUsage(job: JobRow, chapterId: string, usage: AiUsage): void {
+  private recordUsage(jobId: string, chapterId: string, selection: AiSelection, usage: AiUsage): void {
     const input = usageValue(usage.input_tokens);
     const output = usageValue(usage.output_tokens);
     this.db.prepare(`INSERT INTO ai_analysis_usage
       (job_id, chapter_id, account_id, model_id, at, input_tokens, output_tokens, total_tokens, calls)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-      .run(job.id, chapterId, job.account_id, job.model_id, new Date().toISOString(), input, output,
+      .run(jobId, chapterId, selection.accountId, selection.modelId, new Date().toISOString(), input, output,
         usage.total_tokens === undefined ? input + output : usageValue(usage.total_tokens), usageValue(usage.calls ?? 1));
   }
 

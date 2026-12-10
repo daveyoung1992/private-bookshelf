@@ -45,6 +45,21 @@ test('the selected chapter response deadline also cancels a stalled response bod
   assert.equal(cancel.mock.callCount(), 1);
 });
 
+test('an abort after the chapter request starts reports its call once', async (t) => {
+  const controller = new AbortController();
+  const onUsage = t.mock.fn();
+  const fetch = t.mock.method(globalThis, 'fetch', async () => {
+    controller.abort();
+    throw controller.signal.reason;
+  });
+  await assert.rejects(analyzeChapter({ model: { baseUrl: 'https://example.invalid/v1', modelId: 'story-test' },
+    chapter: { id: 'c1', ordinal: 1, title: '站台', text: '站长敲门。' }, signal: controller.signal, onUsage }), { name: 'AbortError' });
+  assert.equal(fetch.mock.callCount(), 1);
+  assert.deepEqual(onUsage.mock.calls.map(({ arguments: args }) => args), [[{
+    input_tokens: 0, output_tokens: 0, total_tokens: 0, calls: 1,
+  }]]);
+});
+
 test('AI character analysis keeps only exact evidence grounded in the chapter text', async () => {
   const text = '夜里，站长送到一封信。\n「请明早来。」「好。」「好。」「得等一会。」';
   await withProvider(async (model) => {

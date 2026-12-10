@@ -84,13 +84,13 @@ function JobTable({ jobs, books, selectedId, controls }: {
   jobs: Job[]; books: AdminBook[]; selectedId?: string; controls?: (job: Job) => ReactNode;
 }) {
   const byBook = new Map(books.map((book) => [book.id, book]));
-  return <AdminTable headings={['书籍 / 正文版本', '绑定账号 / 模型', '进度', '状态', '最近更新', '操作']}>
+  return <AdminTable headings={['书籍 / 正文版本', '最近使用的账号 / 模型', '进度', '状态', '最近更新', '操作']}>
     {jobs.map((job) => {
       const book = byBook.get(job.bookId);
       return <tr key={job.id}>
         <td>{book ? <a href={bookHref(book.id)}>{book.title}</a> : '书籍已不可用'}<br />
           <small>正文 v{job.contentVersion}{job.current ? '' : ' · 当前不可执行'}</small></td>
-        <td>{job.modelId ? <>{job.accountId}<br /><small>{job.modelId}</small></> : '未绑定模型'}</td>
+        <td>{job.modelId ? <>{job.accountId}<br /><small>{job.modelId}</small></> : '尚未调用模型'}</td>
         <td><JobProgress job={job} /></td>
         <td><JobState job={job} /></td><td><AiTime value={job.updatedAt} /></td>
         <td><div className='pbs-admin-stack'>
@@ -133,7 +133,7 @@ function JobResult({ api, jobId, bookId }: { api: PrivateBookshelfApi; jobId: st
         <div className='pbs-admin-actions'>
           <JobState job={data.job} /><span>正文 v{data.job.contentVersion}</span>
           <JobProgress job={data.job} />
-          <span>{data.job.modelId ? `${data.job.accountId} / ${data.job.modelId}` : '未绑定模型'}</span>
+          <span>{data.job.modelId ? `最近使用 ${data.job.accountId} / ${data.job.modelId}` : '尚未调用模型'}</span>
         </div>
         {data.chapters.length > 0 && <details>
           <summary>已完成章节（{data.chapters.length}）</summary>

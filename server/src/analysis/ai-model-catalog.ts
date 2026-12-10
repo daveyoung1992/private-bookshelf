@@ -1,6 +1,8 @@
 import { readUsageJson, UsageFetchError } from '../provider-usage/transport.ts';
 
-export type AiModelCatalogEntry = { id: string; label: string };
+export type AiModelCatalogEntry = { id: string; label: string; structured?: boolean };
+
+export const AI_MODEL_CATALOG_CONCURRENCY = 8;
 
 export class AiModelCatalogError extends Error {
   readonly code: UsageFetchError['code'];
@@ -30,6 +32,14 @@ function displayName(value: unknown): string | undefined {
   return value.trim() || undefined;
 }
 
+function structuredOutput(model: Record<string, unknown> | undefined): boolean | undefined {
+  const capabilities = object(model?.capabilities);
+  const reported = [model?.structured, model?.supports_structured_output, model?.supports_structured_outputs,
+    capabilities?.structured_output, capabilities?.structured_outputs];
+  if (reported.includes(false)) return false;
+  if (reported.includes(true)) return true;
+}
+
 /** The connection must come from server-side account settings. */
 export async function fetchAiModelCatalog(
   { baseUrl, apiKey }: { baseUrl: string; apiKey?: string },
@@ -55,7 +65,42 @@ export async function fetchAiModelCatalog(
     if (!isAiCatalogModelId(id) || models.has(id) || (apiKey && id.includes(apiKey))) continue;
     const name = displayName(model?.display_name) ?? displayName(model?.name);
     const label = name && !(apiKey && name.includes(apiKey)) ? name : id;
-    models.set(id, { id, label });
+    const structured = structuredOutput(model);
+    models.set(id, { id, label, ...(structured === undefined ? {} : { structured }) });
   }
   return [...models.values()];
+}
+
+/** Share the network limit across aggregate, per-account and selection requests. */
+export class AiModelCatalogFetcher {
+  #active = 0;
+  readonly #waiting = new Set<() => void>();
+
+  async fetch(connection: Parameters<typeof fetchAiModelCatalog>[0], signal?: AbortSignal): Promise<AiModelCatalogEntry[]> {
+    signal?.throwIfAborted();
+    if (this.#active < AI_MODEL_CATALOG_CONCURRENCY) {
+      this.#active++;
+    } else {
+      await new Promise<void>((resolve, reject) => {
+        const start = () => {
+          signal?.removeEventListener('abort', cancel);
+          this.#waiting.delete(start);
+          resolve();
+        };
+        const cancel = () => {
+          this.#waiting.delete(start);
+          reject(signal?.reason);
+        };
+        this.#waiting.add(start);
+        signal?.addEventListener('abort', cancel, { once: true });
+      });
+    }
+    try {
+      return await fetchAiModelCatalog(connection, signal);
+    } finally {
+      const next = this.#waiting.values().next().value;
+      if (next) next();
+      else this.#active--;
+    }
+  }
 }

@@ -20,7 +20,7 @@ const upstream = createServer(async (request, response) => {
   for await (const chunk of request) chunks.push(chunk);
   const payload = chunks.length ? JSON.parse(Buffer.concat(chunks)) : null;
   calls.push({ path: request.url, payload, authorized: request.headers.authorization });
-  if (request.url === '/v1/chat/completions') {
+  if (request.url === '/v1/chat/completions' || request.url === '/second/chat/completions') {
     response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
       choices: [{ finish_reason: 'stop', message: { content: '{"ok":true}' } }],
     }));
@@ -28,6 +28,10 @@ const upstream = createServer(async (request, response) => {
     response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ data: [
       { id: 'auto/story-model', display_name: '小说原模型' },
       { id: 'group/story-fast', display_name: '小说替换组' },
+    ] }));
+  } else if (request.url === '/second/models') {
+    response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ data: [
+      { id: 'group/second-story', display_name: '第二供应商小说模型' },
     ] }));
   } else if (request.url === '/usage') {
     response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
@@ -42,7 +46,11 @@ upstream.listen(0, '127.0.0.1');
 await once(upstream, 'listening');
 const origin = `http://127.0.0.1:${upstream.address().port}`;
 const env = { PBS_DB_PATH: join(folder, 'books.db'), PBS_DEMO_MODE: '1', PBS_CORS_ORIGINS: shelf.origin,
-  PBS_SOURCE_URL: 'https://example.org/private-bookshelf' };
+  PBS_SOURCE_URL: 'https://example.org/private-bookshelf',
+  PBS_AI_ACCOUNTS: JSON.stringify([
+    { id: 'second-ai', label: '第二个账号', base_url: `${origin}/second`, local: true, models: [] },
+    { id: 'unavailable-ai', label: '暂不可用供应商', base_url: `${origin}/unavailable`, local: true, models: [] },
+  ]) };
 let app = createApp(env);
 app.server.listen(0, '127.0.0.1');
 await once(app.server, 'listening');
@@ -67,61 +75,57 @@ try {
   await button('登录').click();
   await link('后台管理（书籍 / 用户）').click();
   await nav('AI 供应商').click();
-  await button('新增 AI 账号').click();
+  await button('新增 AI 供应商').click();
   await field('账号 ID').fill('browser-ai');
   await field('账号名称').fill('浏览器 AI');
   await field('服务地址').fill(`${origin}/v1`);
   await field('本地推理').check();
   await field('API 密钥').fill(aiKey);
-  await button('保存 AI 账号').click();
-  await button('新增模型').click();
+  await button('保存 AI 供应商').click();
+  assert.equal(await button('新增模型').count(), 0);
+  assert.equal(await button('编辑模型').count(), 0);
+  await button('测试连接').click();
+  await page.getByText('连通', { exact: true }).first().waitFor();
+  assert.ok(calls.some(({ path, authorized }) => path === '/v1/models' && authorized === `Bearer ${aiKey}`));
   const picker = (name) => page.getByRole('combobox', { name, exact: true });
   const choose = async (name, query, option) => {
     await picker(name).fill(query);
     await page.getByRole('option', { name: option }).click();
   };
-  await choose('模型 ID', 'story-model', /小说原模型/);
-  await page.getByText('模型名称 · 小说原模型', { exact: true }).waitFor();
-  assert.equal(await field('模型名称').count(), 0);
-  await button('保存模型').click();
-  await link('返回 AI 供应商').click();
-  await link('人物分析设置').click();
+  await page.getByTestId('admin-ai-settings-link').first().click();
   await choose('具体模型', 'story-model', /浏览器 AI.*小说原模型/);
   await button('保存默认模型').click();
   await page.getByText('默认分析模型已保存。', { exact: true }).waitFor();
-  await nav('AI 供应商').click();
-  await link('管理账号 浏览器 AI').click();
-  await button('编辑模型 auto/story-model').click();
-  const modelForm = page.getByRole('form', { name: '编辑模型 auto/story-model' });
+  const modelForm = page.locator('form').filter({ has: picker('具体模型') });
   const modelList = page.getByRole('listbox');
-  await page.getByRole('row', { name: /小说原模型.*auto\/story-model/ }).waitFor();
+  await page.getByText('暂不可用供应商', { exact: false }).first().waitFor();
   for (const width of [1050, 390]) {
     await page.setViewportSize({ width, height: 850 });
-    const trigger = modelForm.getByRole('button', { name: /展开模型 ID选项/ });
+    const trigger = modelForm.getByRole('button', { name: /展开具体模型选项/ });
     await trigger.scrollIntoViewIfNeeded();
     const before = (await modelForm.boundingBox()).height;
     await trigger.click();
     await modelList.getByRole('option', { name: /小说替换组/ }).waitFor();
     const listBounds = await modelList.boundingBox();
-    const inputBounds = await picker('模型 ID').boundingBox();
+    const inputBounds = await picker('具体模型').boundingBox();
     assert.ok(listBounds.x >= 0 && listBounds.x + listBounds.width <= width);
     assert.ok(listBounds.y >= inputBounds.y + inputBounds.height || listBounds.y + listBounds.height <= inputBounds.y);
     assert.equal((await modelForm.boundingBox()).height, before, 'opening choices does not resize the edit form');
     assert.equal(await modelList.locator('small').first().evaluate((element) => getComputedStyle(element).display), 'block');
-    await picker('模型 ID').press('Escape');
+    await picker('具体模型').press('Escape');
     await modelList.waitFor({ state: 'hidden' });
   }
   await page.setViewportSize({ width: 1050, height: 850 });
-  await choose('模型 ID', 'story-fast', /小说替换组/);
-  await modelForm.getByText('模型名称 · 小说替换组', { exact: true }).waitFor();
-  assert.equal(await modelForm.getByRole('textbox', { name: '模型名称' }).count(), 0);
-  await button('保存模型').click();
-  await page.getByRole('row', { name: /小说替换组.*group\/story-fast/ }).waitFor();
-  await page.getByRole('row', { name: /小说原模型.*auto\/story-model/ }).waitFor();
+  await choose('具体模型', 'second-story', /第二个账号.*第二供应商小说模型/);
+  await button('保存默认模型').click();
+  await page.getByText('默认分析模型已保存。', { exact: true }).waitFor();
+  await nav('AI 供应商').click();
+  await link('管理供应商 第二个账号').click();
   await button('测试连接').click();
   await page.getByText('连通', { exact: true }).first().waitFor();
-  assert.equal(calls.at(-1)?.authorized, `Bearer ${aiKey}`);
-  assert.equal(calls.at(-1)?.payload.model, 'group/story-fast');
+  assert.equal(calls.filter(({ payload }) => payload?.model).at(-1)?.payload.model, 'group/second-story');
+  await link('返回 AI 供应商').click();
+  await link('管理供应商 浏览器 AI').click();
   await button('配置用量来源').click();
   await page.getByRole('form', { name: '配置用量来源' }).getByRole('combobox').selectOption('balance_url');
   await field('JSON 额度接口地址').fill(`${origin}/usage`);
@@ -137,11 +141,9 @@ try {
   assert.equal(usage.metrics[0].value, 2.3);
   assert.equal(calls.at(-1)?.authorized, `Bearer ${aiKey}`);
   await page.getByText(/用量费用.*2\.3/).waitFor();
-  await link('返回 AI 供应商').click();
-  await link('人物分析设置').click();
-  await picker('具体模型').waitFor();
-  assert.match(await picker('具体模型').inputValue(), /小说替换组/u);
-  assert.ok(await button('保存默认模型').isDisabled(), 'editing the default model moves the selection atomically');
+  await page.getByTestId('admin-ai-settings-link').first().click();
+  await page.waitForFunction(() => document.querySelector('[data-testid="admin-ai-default-model-picker"] input')?.value.includes('第二供应商小说模型'));
+  assert.ok(await button('保存默认模型').isDisabled(), 'a saved selection needs no further edits');
 
   console.log('[provider-config] AI account, model probe and default selection saved');
   await nav('TTS 供应商').click();
@@ -194,8 +196,8 @@ try {
   await nav('AI 供应商').click();
   const defaultAfterRestart = page.waitForResponse((response) => response.url() === `${api}/api/admin/ai/settings` && response.ok());
   await link('人物分析设置').click();
-  assert.deepEqual((await (await defaultAfterRestart).json()).selection, { account_id: 'browser-ai', model_id: 'group/story-fast' });
-  assert.match(await picker('具体模型').inputValue(), /小说替换组/u);
+  assert.deepEqual((await (await defaultAfterRestart).json()).selection, { account_id: 'second-ai', model_id: 'group/second-story' });
+  await page.waitForFunction(() => document.querySelector('[data-testid="admin-ai-default-model-picker"] input')?.value.includes('第二供应商小说模型'));
   console.log('[provider-config] PASS: searchable catalog, replace model, migrate default, probe and audition, rotate and persist without displaying secrets');
 } finally {
   await browser.close();

@@ -15,7 +15,7 @@ import { PCM_STREAM_FORMAT } from './types';
 import type {
   AnalysisResult, Book, Capabilities, CastBinding, Chapter, ChapterRef,
   AccessPreview, AccessSettings, AdminBook, AdminUser, BookCategory, BookDeletionInput, BookGroup, BookVersions, CleanupProfile, CleanupProfileInput,
-  AiAccount, AiAccountConfig, AiAccountConfigInput, AiBookPolicy, AiJob, AiJobAction, AiJobDetail, AiModel, AiProbe, AiRevision, AiSelection,
+  AiAccount, AiAccountConfig, AiAccountConfigInput, AiBookPolicy, AiCatalogAccount, AiJob, AiJobAction, AiJobDetail, AiModel, AiProbe, AiRevision, AiSelection,
   AudioCleanupResult, AudioJob, AudioJobAction, AudioJobScope, AudioStorage, AuditFilters, AuditPage,
   BookCastActivity, BookCastAdmin, BookCastAvailability, BookCastDraftInput, BookCastPlan, BookCastPlanInput, BookCastRangeInput, BookCastRegeneration,
   EpubImportPreview, ImportedBook, ProviderUsageConfig, ProviderUsageConfigInput, ProviderUsageSnapshot,
@@ -536,6 +536,12 @@ export class PrivateBookshelfApi {
 
   async adminTestAiAccount(id: string): Promise<AiProbe> {
     return (await this.request<{ result: AiProbe }>(`/api/admin/ai/accounts/${encodeURIComponent(id)}/test`, { method: 'POST' })).result;
+  }
+
+  async adminAiCatalog(signal?: AbortSignal): Promise<AiCatalogAccount[]> {
+    return (await this.request<{ accounts: AiCatalogAccount[] }>('/api/admin/ai/catalog', {
+      signal, cache: 'no-store', redirect: 'error',
+    })).accounts;
   }
 
   async adminAiSettings(): Promise<AiSelection | null> {

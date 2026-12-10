@@ -13,6 +13,12 @@ const directory = await mkdtemp(join(tmpdir(), 'pbs-ai-e2e-'));
 const requestKinds = [];
 let analysisCalls = 0;
 const upstream = createServer(async (request, response) => {
+  if (request.url === '/v1/models') {
+    response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ data: [
+      { id: 'story-test', name: '小说分析模型' },
+    ] }));
+    return;
+  }
   assert.equal(request.url, '/v1/chat/completions');
   const bytes = [];
   for await (const chunk of request) bytes.push(chunk);
@@ -78,15 +84,15 @@ try {
   await button('登录').click();
   await link('后台管理（书籍 / 用户）').click();
   await link('AI 供应商').click();
-  await link('管理账号 本地测试供应商').click();
-  await button('测试连接').click();
-  await page.getByText('连通', { exact: true }).waitFor();
-  await link('返回 AI 供应商').click();
   await link('人物分析设置').click();
   await page.getByRole('combobox', { name: '具体模型', exact: true }).fill('小说分析模型');
   await page.getByRole('option', { name: /本地测试供应商.*小说分析模型/ }).click();
   await button('保存默认模型').click();
   await page.getByText('默认分析模型已保存。', { exact: true }).waitFor();
+  await link('AI 供应商').last().click();
+  await link('管理供应商 本地测试供应商').click();
+  await button('测试连接').click();
+  await page.getByText('连通', { exact: true }).first().waitFor();
   await link('书库').click();
   await page.getByRole('link', { name: /管理.*儿童短篇/ }).click();
   await link('人物分析结果').click();

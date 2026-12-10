@@ -442,6 +442,13 @@ export type CastBinding = {
 };
 
 export type AiSelection = { account_id: string; model_id: string };
+export type AiCatalogAccount = {
+  account_id: string;
+  label: string;
+  enabled: boolean;
+  models: { id: string; label: string; enabled: boolean; structured?: boolean; source?: 'deployment' | 'saved' }[];
+  error: string | null;
+};
 export type AiModel = { id: string; label: string; enabled: boolean; structured: boolean };
 export type AiAccountConfigInput = { label: string; base_url: string; local: boolean; api_key?: string | null };
 export type AiAccountConfig = Omit<AiAccountConfigInput, 'api_key'> & { id: string; credential_configured: boolean };

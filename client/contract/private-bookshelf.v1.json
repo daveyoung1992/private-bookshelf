@@ -136,8 +136,8 @@
   "adminAi": {
     "accounts": "GET /api/admin/ai/accounts, PUT /api/admin/ai/accounts/{id}, PUT /api/admin/ai/accounts/{id}/models/{model}, POST /api/admin/ai/accounts/{id}/test",
     "configuration": "POST /api/admin/ai/accounts, GET|PUT /api/admin/ai/accounts/{id}/config, POST /api/admin/ai/accounts/{id}/models and PUT /api/admin/ai/accounts/{id}/models/{model}/config. API credentials are accepted on writes and omitted from all responses.",
-    "catalog": "GET /api/admin/ai/accounts/{id}/available-models loads the upstream OpenAI-compatible model IDs and labels through the configured account. Editing can add a replacement model and move the default without rebinding outstanding jobs.",
-    "selection": "GET|PUT /api/admin/ai/settings",
+    "catalog": "GET /api/admin/ai/catalog aggregates model catalogs from configured suppliers and reports per-account errors. The provider configuration UI manages accounts.",
+    "selection": "GET|PUT /api/admin/ai/settings. The global selection is read before each analysis request. Requests already sent may finish. Stored chapter and segment results are preserved and each call is attributed to the model actually used.",
     "bookPolicy": "GET|PUT /api/admin/ai/books/{id}/policy",
     "jobs": "GET|POST /api/admin/ai/jobs, GET /api/admin/ai/jobs/{id}, POST /api/admin/ai/jobs/{id}/action, PUT /api/admin/ai/jobs/{id}/result",
     "privacy": "admin-only; servers use the configured default AI model and keep provider credentials server-side. A configured and enabled AI model can analyze a book without a second grant.",
