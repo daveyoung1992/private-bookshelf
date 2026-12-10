@@ -1,0 +1,499 @@
+/**
+ * Own-protocol types — NEW CODE, not upstream.
+ *
+ * These mirror the server's public response shapes ONLY. Provider endpoints,
+ * credentials, internal model paths and raw provider voice names are never
+ * part of the client contract.
+ */
+
+export type Policy = 'all' | 'age' | 'allowlist';
+
+export type TxtCleanupRule = {
+  name: string;
+  find: string;
+  replacement: string;
+  target: 'text' | 'title';
+  chapter_ordinal: number | null;
+  enabled: boolean;
+  regex: boolean;
+  multiline: boolean;
+  crossline: boolean;
+};
+
+export type CleanupProfileInput = { name: string; description: string; enabled: boolean; rules: TxtCleanupRule[] };
+export type CleanupProfile = CleanupProfileInput & {
+  id: string;
+  revision: number;
+  created_at: string;
+  updated_at: string;
+};
+
+export type TxtPreviewSettings = {
+  encoding: 'auto' | 'utf-8' | 'gb18030';
+  chapter_rule: 'auto' | 'paragraphs' | 'none' | { pattern: string };
+  cleanup_rules?: TxtCleanupRule[];
+};
+
+export type TxtCleanupStat = { rule_index: number; matches: number; changed: number; chapters_changed: number };
+export type TxtCleanupTrace = Omit<TxtCleanupStat, 'chapters_changed'> & {
+  before: string;
+  after: string;
+  before_truncated: boolean;
+  after_truncated: boolean;
+};
+
+export type TxtImportPreview = TxtPreviewSettings & {
+  id: string;
+  filename: string;
+  duplicate_book_ids: string[];
+  status: 'invalid' | 'ready';
+  revision: number;
+  detected_encoding: 'utf-8' | 'gb18030' | null;
+  suggested_author?: string | null;
+  chapter_count: number;
+  chapters: { ordinal: number; title: string; word_count: number }[];
+  sample: {
+    ordinal: number;
+    text: string;
+    truncated: boolean;
+    title?: string;
+    original_title?: string;
+    original_text?: string;
+    original_truncated?: boolean;
+    cleanup_trace?: TxtCleanupTrace[];
+  } | null;
+  parse_error?: string | null;
+  cleanup_error?: string | null;
+  cleanup_stats?: TxtCleanupStat[];
+  book_id?: string;
+  base_version?: number;
+  start_ordinal?: number;
+  error: string | null;
+};
+
+export type ImportedBook = { id: string; title: string; enabled: boolean; start_ordinal?: number; version?: number };
+
+export type EpubImportPreview = {
+  id: string;
+  filename: string;
+  sha256: string;
+  size_bytes: number;
+  suggested_title: string;
+  suggested_author: string;
+  language: string;
+  summary: string;
+  warnings?: string[];
+  duplicate_book_ids: string[];
+  chapter_count: number;
+  chapters: { ordinal: number; title: string; word_count: number }[];
+  sample: {
+    ordinal: number;
+    text: string;
+    truncated: boolean;
+    title?: string;
+    original_text?: string;
+    original_title?: string;
+    original_truncated?: boolean;
+    cleanup_trace?: TxtCleanupTrace[];
+  };
+  has_cover: boolean;
+  book_id?: string;
+  base_version?: number;
+  revision?: number;
+  cleanup_rules?: TxtCleanupRule[];
+  cleanup_stats?: TxtCleanupStat[];
+  cleanup_error?: string | null;
+};
+
+export type BookVersion = {
+  version: number;
+  content_hash: string;
+  created_at: string;
+  chapter_count: number;
+  current: boolean;
+  can_download?: boolean;
+  can_restore?: boolean;
+  restored_from?: number;
+};
+
+export type BookVersions = { versions: BookVersion[]; can_revise: boolean; can_revise_epub?: boolean };
+
+export type PublicUser = {
+  id: string;
+  username: string;
+  display_name: string;
+  role: 'admin' | 'member';
+  policy: Policy;
+  age_limit: number | null;
+  include_unknown: boolean;
+  access_scope?: 'all' | 'selected';
+};
+
+export type Book = {
+  id: string;
+  title: string;
+  author: string;
+  summary: string;
+  language: string;
+  tags: string[];
+  age_min: number | null;
+  has_cover: boolean;
+  category_id?: string | null;
+  category_name?: string | null;
+  created_at: string;
+  updated_at: string;
+};
+
+export type AdminBook = Book & {
+  enabled: boolean;
+  format?: 'TXT' | 'EPUB' | null;
+  content_version?: number;
+  content_hash?: string;
+};
+
+export type BookDeletionInput = { title: string; expected_current_version: number; expected_content_hash: string };
+
+export type ReaderPreferences = Partial<{
+  defaultFontSize: number; lineHeight: number; paragraphMargin: number; textIndent: number;
+  marginTopPx: number; marginBottomPx: number; marginLeftPx: number; marginRightPx: number;
+  compactMarginTopPx: number; compactMarginBottomPx: number; compactMarginLeftPx: number; compactMarginRightPx: number;
+  scrolled: boolean; overrideFont: boolean; overrideLayout: boolean; theme: string;
+  ttsRate: number; ttsSentenceGap: number; ttsParagraphGap: number;
+}>;
+export type ReaderBookmark = {
+  id: string; cfi: string | null; chapter: number; title: string; text: string; created_at: number;
+  status: 'exact' | 'chapter' | 'stale';
+};
+export type ReaderStateSnapshot = {
+  preferences: ReaderPreferences; voice_id: string | null; bookmarks: ReaderBookmark[];
+};
+export type ReaderStatePatch = {
+  preferences?: ReaderPreferences;
+  voice_id?: string | null;
+  bookmarks?: { upsert: { id: string; cfi: string; chapter: number; text?: string; created_at?: number }[]; remove: string[] };
+};
+
+export type AdminUser = PublicUser & { disabled: boolean; allowed_book_ids: string[]; allowed_group_ids: string[] };
+
+export type AuditCategory = 'account' | 'books' | 'ai' | 'tts' | 'system';
+export type AuditOutcome = 'success' | 'denied' | 'failure';
+export type AuditEntry = {
+  id: string;
+  at: string;
+  actor_id: string | null;
+  actor_username: string | null;
+  action: string;
+  target: string | null;
+  outcome: AuditOutcome;
+  detail: string | null;
+};
+export type AuditPage = { entries: AuditEntry[]; next_cursor: string | null };
+export type AuditFilters = {
+  cursor?: string;
+  category?: AuditCategory;
+  outcome?: AuditOutcome;
+  query?: string;
+  from?: string;
+  to?: string;
+  limit?: number;
+};
+
+export type BookCategory = { id: string; name: string };
+export type BookGroup = { id: string; name: string; book_ids: string[] };
+
+export type AccessSettings = {
+  access_scope: 'all' | 'selected';
+  age_limit: number | null;
+  include_unknown: boolean;
+  allowed_book_ids: string[];
+  allowed_group_ids: string[];
+};
+
+export type AccessPreview = {
+  book_id: string;
+  readable: boolean;
+  sources: string[];
+  reason: string | null;
+};
+
+export type ChapterRef = {
+  id: string;
+  ordinal: number;
+  title: string;
+  word_count: number;
+};
+
+export type Chapter = ChapterRef & { text: string; content_version?: string };
+
+export const PCM_STREAM_FORMAT = 'pcm_s16le_24000_mono';
+
+/** Sanitized voice catalog entry: exactly the fields the server exposes. */
+export type Voice = {
+  id: string;
+  label: string;
+  language: string;
+  gender: 'male' | 'female' | 'neutral' | 'unknown';
+  provider: string;
+  formats: string[];
+  enabled: boolean;
+  max_text_codepoints?: number;
+  kind?: 'voice' | 'group';
+  stream_format?: typeof PCM_STREAM_FORMAT;
+};
+
+export type TtsVisibility = 'public' | 'group' | 'off';
+export type TtsRouting = 'smart' | 'order' | 'rotate' | 'usage' | 'pace' | 'weight' | 'fast' | 'manual' | 'free';
+export type TtsBilling = 'auto' | 'plan' | 'payg';
+export type TtsAccount = {
+  id: string; label: string; provider: 'qwen' | 'azure' | 'mock' | 'fish' | 'speechify'; local: boolean;
+  enabled: boolean; max_parallel: number; free: boolean; billing?: TtsBilling; model_label?: string; allow_storage?: boolean;
+  voices: (Voice & { visibility: TtsVisibility })[];
+};
+export type TtsAccountConfigInput = {
+  label: string;
+  provider: TtsAccount['provider'];
+  local: boolean;
+  base_url?: string;
+  region?: string;
+  model?: string;
+  model_label?: string;
+  max_parallel?: number;
+  billing?: TtsBilling;
+  free?: boolean;
+  allow_storage?: boolean;
+  background_reserve_chars?: number;
+  api_key?: string;
+};
+export type TtsAccountConfig = Omit<TtsAccountConfigInput, 'api_key' | 'base_url'> & { id: string; credential_configured: boolean };
+export type TtsVoiceConfigInput = Pick<Voice, 'label' | 'language' | 'gender'> & {
+  visibility?: TtsVisibility;
+  provider_voice_id?: string;
+};
+export type TtsVoiceCreate = TtsVoiceConfigInput & { id: string; provider_voice_id: string };
+export type TtsVoiceGroupDraft = {
+  label: string; language: string; gender: Voice['gender']; enabled: boolean; listed: boolean;
+  routing: TtsRouting; members: { voice_id: string; weight: number }[]; manual_voice_id: string | null;
+};
+export type TtsVoiceGroup = TtsVoiceGroupDraft & { id: string };
+export type BookCastAvailability = {
+  book_id: string; content_version: number; analysis_revision_id: string | null; cast_revision_id: string | null;
+  ready: boolean; reason: 'content_changed' | 'analysis_changed' | 'analysis_not_published' | 'chapter_analysis_pending'
+    | 'chapter_cast_pending' | 'cast_not_published' | 'voice_unavailable' | null;
+};
+export type BookCastDraftInput = {
+  content_version: number; analysis_revision_id: string; narration_voice_id: string;
+  assignments: { character_id: string; voice_id: string | null }[]; fallback: 'sentence' | 'hold';
+};
+export type BookCastRevision = BookCastDraftInput & { id: string; updated_at: string; stale_reason: 'content_changed' | 'analysis_changed' | null };
+export type BookCastAdmin = BookCastAvailability & {
+  characters: Omit<AiCharacter, 'evidence'>[];
+  voice_options: Pick<Voice, 'id' | 'label' | 'language' | 'kind'>[];
+  analyzed_chapters?: number[];
+  chapter_results?: { chapter_ordinal: number; analysis_ready: boolean; ready: boolean; reason: BookCastAvailability['reason'] }[];
+  suggested?: BookCastDraftInput | null;
+  suggestion_pending?: boolean;
+  suggestion_source?: 'metadata' | 'ai';
+  published?: BookCastRevision; draft?: BookCastRevision;
+};
+export type BookCastRangeInput = {
+  chapter_ordinal: number; source: 'heading' | 'text'; start: number; end: number;
+  content_version: number; cast_revision_id?: string;
+};
+export type BookCastPlanInput = BookCastRangeInput & { playback_id?: string };
+export type BookCastActivity = {
+  content_version: number; cast_revision_id: string; chapter_ordinal: number; playback_id: string;
+  state: 'playing' | 'paused' | 'completed' | 'ended';
+};
+export type BookCastPlan = {
+  book_id: string; chapter_ordinal: number; source: 'heading' | 'text'; fallback: 'sentence' | 'hold';
+  content_version: number; cast_revision_id: string; parts: { start: number; end: number; character_id: string | null }[];
+  next_offset: number | null;
+};
+export type BookCastRegeneration = { start: number; end: number; character_id?: string | null };
+export type AudioJobScope = { mode: 'first'; first: number } | { mode: 'range'; start: number; end: number } | { mode: 'all' };
+export type AudioJobAction = 'pause' | 'resume' | 'cancel' | 'retry';
+export type AudioJob = {
+  id: string; book_id: string; content_version: number; cast_revision_id: string; analysis_revision_id: string;
+  format: string; selection: { kind: 'first'; count: number } | { kind: 'range'; start: number; end: number } | { kind: 'all' };
+  chapter_start: number; chapter_end: number;
+  status: 'queued' | 'running' | 'paused' | 'waiting' | 'ready' | 'failed' | 'canceled' | 'superseded';
+  error: string | null; retry_at: string | null; created_at: string; updated_at: string; finished_at: string | null;
+  actions: AudioJobAction[];
+  retry_count?: number;
+  max_retries?: number;
+  replacement?: { chapter_ordinal: number; completed_segments: number; total_segments: number };
+  progress: { chapters_total: number; chapters_planned: number; chapters_completed: number;
+    segments_total: number; segments_completed: number; current_chapter_ordinal: number | null };
+};
+export type AudioChapterVersion = { book_id: string; content_version: number; cast_revision_id: string; chapter_ordinal: number };
+export type AudioChapter = AudioChapterVersion & {
+  status: 'empty' | 'partial' | 'complete' | 'reclaimed'; segments: number; expected_segments: number | null; bytes: number;
+};
+export type AudioStorageUsage = {
+  storage_available: boolean; capacity_bytes: number; high_watermark_bytes: number; low_watermark_bytes: number;
+  host_free_bytes: number | null; minimum_free_bytes: number; reserved_bytes: number; used_bytes: number;
+  orphan_bytes: number; objects: number; needs_cleanup: boolean;
+  playback_30_days: { shared_requests: number; live_requests: number }; chapters: AudioChapter[];
+};
+export type AudioStorage = {
+  usage: AudioStorageUsage; target_bytes: number; reclaimable_bytes: number;
+  candidates: (AudioChapterVersion & { reason: 'cold_book' | 'completed_chapter'; bytes: number; reclaimable_bytes: number })[];
+  protected: (AudioChapterVersion & { reason: 'pinned' | 'read_lease' | 'write_reservation' | 'active_window' | 'playback_incomplete' })[];
+};
+export type AudioCleanupResult = {
+  reclaimed_bytes: number; remaining_target_bytes: number; reclaimed: AudioChapterVersion[]; usage: AudioStorageUsage;
+};
+export type TtsQuotaWindow = {
+  period: '1h' | '5h' | 'day' | 'week' | 'month' | 'other';
+  unit: 'characters' | 'seconds' | 'credits' | 'requests' | 'tokens' | 'percent';
+  starts_at: string | null; reset_at: string | null; used: number | null; limit: number | null;
+  used_percent: number | null; exhausted: boolean | null;
+  local_chars: number | null; reserved_chars: number | null; effective_used: number | null;
+};
+export type ProviderUsagePeriod = '1h' | '5h' | 'day' | 'week' | 'month' | 'other';
+export type ProviderUsageUnit = 'characters' | 'seconds' | 'credits' | 'requests' | 'tokens' | 'percent';
+export type ProviderUsageWindow = {
+  label?: string; period: ProviderUsagePeriod; unit: ProviderUsageUnit;
+  starts_at?: string; reset_at?: string; used?: number; limit?: number; used_percent?: number; exhausted?: boolean;
+};
+export type ProviderUsageBalance = {
+  currency?: string; unit?: Exclude<ProviderUsageUnit, 'percent'>; remaining?: number; insufficient?: boolean;
+};
+export type ProviderUsageMetric = {
+  id: string; label: string; value: string | number; unit?: string; period?: ProviderUsagePeriod; currency?: string;
+};
+export type ProviderUsageSnapshot = {
+  status: 'known' | 'partial' | 'stale' | 'unavailable' | 'not_configured' | 'unsupported';
+  source: 'fish' | 'speechify' | 'azure_monitor' | 'balance_url' | 'gateway' | 'none';
+  as_of: string | null; checked_at: string | null; next_check_at: string | null; error: string | null;
+  windows: ProviderUsageWindow[]; balance: ProviderUsageBalance | null; metrics: ProviderUsageMetric[];
+};
+export type ProviderUsageConfigInput =
+  | { source: 'none' }
+  | { source: 'gateway'; credential?: string | null }
+  | { source: 'balance_url'; url: string; credential?: string | null }
+  | { source: 'azure_monitor'; tenant_id: string; client_id: string; resource_id: string; monthly_limit?: number; credential?: string | null };
+export type ProviderUsageConfig =
+  | { source: 'none'; credential_configured?: boolean }
+  | { source: 'gateway'; credential_configured: boolean }
+  | { source: 'balance_url'; url: string; credential_configured: boolean }
+  | { source: 'azure_monitor'; tenant_id: string; client_id: string; resource_id: string; monthly_limit?: number; credential_configured: boolean };
+export type TtsAccountQuota = {
+  account_id: string; billing: TtsBilling; status: 'known' | 'unknown'; as_of: string | null;
+  windows: TtsQuotaWindow[];
+  balance: { currency: string | null; unit: string | null; remaining: number | null; insufficient: boolean | null } | null;
+  holds: { code: string; retry_at: string | null }[];
+  official?: ProviderUsageSnapshot;
+};
+export type TtsReconciliationOutcome = 'charged' | 'not_charged';
+export type TtsUsageAttempt = {
+  id: string; account_id: string; voice_id: string; group_id: string | null; book_id: string | null; provider: string | null;
+  requested_chars: number; status: 'pending' | 'succeeded' | 'rejected' | 'uncertain'; error: string | null;
+  started_at: string; finished_at: string | null;
+  reconciliation: { outcome: TtsReconciliationOutcome; reconciled_at: string; actor_id: string } | null;
+};
+type TtsAttemptCounts = { requests: number; chars: number };
+export type TtsManagedUsage = {
+  accounts: TtsAccountQuota[]; attempts: TtsUsageAttempt[]; next_cursor?: string | null;
+  summary?: TtsAttemptCounts & { by_status: Record<TtsUsageAttempt['status'], TtsAttemptCounts> };
+};
+
+export type Capabilities = {
+  name: string;
+  api_version: string;
+  source_url: string | null;
+  license: string;
+  capabilities: {
+    voices: boolean;
+    analysis: boolean;
+    multi_voice: boolean;
+    upstream_sources: boolean;
+    tts_provider: string;
+    anchor_speech?: boolean;
+  };
+};
+
+export type AnalysisResult = {
+  status: 'queued' | 'running' | 'ready' | 'failed' | 'none';
+  analyzer_version: string;
+  error: string | null;
+  characters: Array<{
+    characterId: string;
+    displayName: string;
+    aliases: string[];
+    genderHint: string;
+    description: string;
+  }>;
+  segments: Array<{
+    chapterId: string;
+    ordinal: number;
+    startOffset: number;
+    endOffset: number;
+    characterId: string | null;
+    textHash: string;
+    isDialogue: boolean;
+  }>;
+};
+
+export type CastBinding = {
+  characterId: string;
+  voiceId: string;
+  rate: number;
+};
+
+export type AiSelection = { account_id: string; model_id: string };
+export type AiModel = { id: string; label: string; enabled: boolean; structured: boolean };
+export type AiAccountConfigInput = { label: string; base_url: string; local: boolean; api_key?: string | null };
+export type AiAccountConfig = Omit<AiAccountConfigInput, 'api_key'> & { id: string; credential_configured: boolean };
+export type AiProbe = { status: 'ok' | 'failed'; checked_at: string; reason?: string; latency_ms?: number };
+export type AiUsageRow = {
+  account_id: string; model_id: string; month: string; calls: number;
+  input_tokens: number; output_tokens: number; total_tokens: number;
+};
+export type AiAccount = {
+  id: string; label: string; local: boolean; enabled: boolean; models: AiModel[];
+  last_test: AiProbe | null;
+  usage: { quota: 'unknown'; balance: 'unknown'; recorded?: AiUsageRow[]; official?: ProviderUsageSnapshot };
+};
+export type AiBookPolicy = { book_id: string; allowed_account_ids: string[] };
+export type AiJobStatus = 'queued' | 'running' | 'paused' | 'waiting_quota' | 'ready' | 'failed' | 'canceled';
+export type AiJobAction = 'pause' | 'resume' | 'cancel' | 'retry';
+export type AiJob = {
+  id: string; bookId: string; contentHash: string; contentVersion: number;
+  accountId: string; modelId: string; status: AiJobStatus; error: string | null; retryAt: string | null;
+  retryCount?: number; maxRetry?: number; chapterResponseTimeoutMs?: number;
+  requestedBy: string; createdAt: string; updatedAt: string; finishedAt: string | null;
+  totalChapters: number; completedChapters: number; current: boolean;
+};
+export type AiEvidence = {
+  chapterId: string; start: number; end: number; quote: string; paragraphIndex: number; endParagraphIndex: number;
+};
+export type AiCharacter = {
+  id: string; name: string; aliases: string[]; gender: string | null; age: string | number | null;
+  personality: string[]; evidence: AiEvidence[]; confidence?: number | null;
+};
+export type AiDialogue = AiEvidence & { characterId: string | null };
+export type AiResult = { characters: AiCharacter[]; dialogue: AiDialogue[] };
+export type AiRevisionEntry = { id: string; baseRevisionId: string | null; userId: string; createdAt: string; published: boolean; note: string | null };
+export type AiRevision = AiResult & AiRevisionEntry;
+export type AiJobDetail = {
+  job: AiJob;
+  chapters: { chapterId: string; ordinal: number }[];
+  candidate: AiResult;
+  revision: AiRevision | null;
+  revisions: AiRevisionEntry[];
+  publishedRevisionId: string | null;
+};
+
+/** Half-open UTF-16 offsets into the server's chapter text or title. */
+export type SpeechAnchor = {
+  chapter_ordinal: number;
+  source: 'text' | 'heading';
+  start: number;
+  end: number;
+};
+
+export type SpeakOptions = { voiceId: string; rate?: number; signal?: AbortSignal } & (
+  | { text: string; bookId?: string; contentVersion?: string; segmentId?: string; anchor?: never }
+  | { anchor: SpeechAnchor; bookId: string; contentVersion: string; text?: never; segmentId?: never }
+);

@@ -1,0 +1,138 @@
+import { createServer, type Server } from "node:http";
+import type { DatabaseSync } from "node:sqlite";
+import { RulesAnalyzer } from "./analysis/analyzer.ts";
+import { AnalysisWorker } from "./analysis/worker.ts";
+import { Sessions } from "./auth.ts";
+import { loadConfig } from "./config.ts";
+import { createDatabase } from "./db.ts";
+import { createHandler } from "./http.ts";
+import { TxtImports } from "./txt-imports.ts";
+import { EpubImports } from './epub-imports.ts';
+import { AiSettings } from './analysis/ai-settings.ts';
+import { AiJobs } from './analysis/ai-jobs.ts';
+import { analyzeChapter } from './analysis/ai-provider.ts';
+import { initAiUsage } from './analysis/ai-usage.ts';
+import { ProviderConfigStore } from './provider-config-store.ts';
+import { CleanupProfiles } from './cleanup-profiles.ts';
+import { ReadingFileGc } from './reading-file-gc.ts';
+import { ReaderState } from './reader-state.ts';
+import { ProviderUsage } from './provider-usage/service.ts';
+import { CastSuggestions } from './analysis/cast-suggestions.ts';
+import { initBookCovers } from "./book-covers.ts";
+import { ManagedTtsSettings } from './tts/managed-settings.ts';
+import { ManagedTtsRouter } from './tts/managed-router.ts';
+import { providerForAccount, synthesizeStreamForAccount } from './tts/provider.ts';
+import { BookCast } from './tts/book-cast.ts';
+import { CastPlayback } from './tts/cast-playback.ts';
+import { AudioJobs, AudioJobError } from './tts/audio-jobs.ts';
+import { CastAudio, sharedAudioOptions } from './tts/cast-audio.ts';
+import { CastAudioLineage } from './tts/cast-audio-lineage.ts';
+import { SharedAudio } from './tts/shared-audio.ts';
+import type { Analyzer } from "./analysis/analyzer.ts";
+
+export function createApp(env: NodeJS.ProcessEnv = process.env, analyzer?: Analyzer): {
+  server: Server;
+  db: DatabaseSync;
+  config: ReturnType<typeof loadConfig>;
+  bookCast: BookCast;
+} {
+  const config = loadConfig(env);
+  const db = createDatabase(config);
+  initBookCovers(db);
+  const sessions = new Sessions(db);
+  // Rule analyzer is the default baseline; an LLM/other Analyzer can be
+  // injected here later. Its version participates in the per-book cache key.
+  const worker = new AnalysisWorker(db, analyzer ?? new RulesAnalyzer(config.analyzerVersion));
+  const imports = new TxtImports(db, config.dbPath);
+  const cleanupProfiles = new CleanupProfiles(db);
+  const readingFileGc = new ReadingFileGc(db, config.dbPath);
+  const readerState = new ReaderState(db);
+  const epubImports = new EpubImports(db, config.dbPath);
+  const providerConfigs = new ProviderConfigStore(db, config.dbPath);
+  const aiSettings = new AiSettings(db, env, providerConfigs);
+  initAiUsage(db);
+  const castSuggestions = new CastSuggestions(db, aiSettings);
+  const aiJobs = new AiJobs(db, aiSettings, { analyzeChapter, autoStart: false });
+  const ttsSettings = new ManagedTtsSettings(db, env, providerConfigs);
+  const providerUsage = new ProviderUsage(db, config.dbPath, aiSettings, ttsSettings);
+  const ttsRouter = new ManagedTtsRouter(db, ttsSettings, {
+    officialQuota: (id) => providerUsage.quota(id),
+    synthesize: (account, request, signal) => providerForAccount(account.connection).synthesize(request, signal),
+    synthesizeStream: (account, request, signal) => synthesizeStreamForAccount(account.connection, request, signal),
+  });
+  const sharedAudio = new SharedAudio(db, config.dbPath, sharedAudioOptions(env));
+  const lineage = new CastAudioLineage(db, sharedAudio);
+  const bookCast: BookCast = new BookCast(db, aiJobs, ttsSettings, {
+    onPublish: (publication, scope, previous) => {
+      const characterId = scope?.character_id;
+      lineage.publish(publication, previous, scope && {
+        chapter_start: scope.start, chapter_end: scope.end,
+        ...(characterId !== undefined && { exclude: (key) => bookCast.matchesRegeneration({ ...publication, ...key }, characterId) }),
+      });
+    },
+  });
+  const castPlayback = new CastPlayback();
+  const castAudio = new CastAudio(sharedAudio, ttsRouter);
+  const audioJobs = new AudioJobs(db, bookCast, {
+    storageEnabled: () => ttsSettings.managed && ttsSettings.listRoutingAccounts().some((account) => account.enabled && account.allowStorage),
+    render: (request) => castAudio.renderJob(request),
+    lookupSharedAudio: (anchor) => sharedAudio.lookup(anchor),
+    getCompletedChapters: (publication) => sharedAudio.getCompleteOrdinals(publication),
+    getCachedChapterOrdinals: (publication) => sharedAudio.getCachedOrdinals(publication),
+    onChapterComplete: (chapter, anchors) => sharedAudio.markComplete(chapter, anchors),
+    getPublishedChapterVoice: (chapter, _format, role) => sharedAudio.chapterVoice(chapter, JSON.stringify(role))?.actual_voice_id ?? null,
+    onReplacementStart: ({ id, chapter, role, previousVoiceId, anchors }) => {
+      const roleKey = JSON.stringify(role);
+      const current = sharedAudio.chapterVoice(chapter, roleKey);
+      if (current && current.actual_voice_id !== previousVoiceId) return false;
+      return sharedAudio.beginReplacement(id, chapter, roleKey, current, anchors) === 'staging';
+    },
+    onReplacementComplete: ({ id, chapter, role }, user) => {
+      if (!sharedAudio.renewReplacement(id)) throw new AudioJobError('voice_replacement_expired');
+      const legacy = sharedAudio.listLegacyByChapter(chapter).filter((range) => {
+        if (sharedAudio.lookup(range)?.inherited) return false;
+        const resolved = bookCast.resolveSharedSegment(user, chapter.book_id, range);
+        return resolved.next_offset === null && resolved.parts.length === 1 && resolved.parts.some((part) =>
+          (part.voice_id === resolved.narration_voice_id ? null : part.character_id) === role);
+      });
+      return sharedAudio.commitReplacement(id, legacy);
+    },
+    onReplacementDiscard: (id) => sharedAudio.discardReplacement(id),
+    autoStart: false,
+  });
+  const server = createServer(createHandler({
+    db, config, sessions, worker, imports, epubImports, aiSettings, aiJobs, ttsSettings, bookCast, castPlayback,
+    sharedAudio, audioJobs, castSuggestions, providerUsage, cleanupProfiles, readingFileGc, readerState,
+    get ttsRouter() { return ttsSettings.managed ? ttsRouter : null; },
+    get castAudio() { return ttsSettings.managed ? castAudio : null; },
+  }));
+  let audioCleanup: ReturnType<typeof setInterval> | undefined;
+  server.once('listening', () => {
+    aiJobs.recoverFailedTimeouts();
+    aiJobs.startScheduler();
+    providerUsage.start();
+    readingFileGc.start();
+    if (ttsSettings.managed) lineage.recover(audioJobs);
+    audioJobs.startScheduler();
+    audioCleanup = setInterval(() => {
+      if (!ttsSettings.managed) return;
+      try {
+        bookCast.pruneReaderLeases();
+        const preview = sharedAudio.previewCleanup();
+        if (preview.usage.needs_cleanup) sharedAudio.cleanup(preview);
+      } catch { console.warn('[private-bookshelf] shared audio cleanup could not complete'); }
+    }, 60_000).unref();
+  });
+  server.once('close', () => {
+    clearInterval(audioCleanup);
+    readingFileGc.close();
+    audioJobs.close();
+    aiJobs.close();
+    castSuggestions.close();
+    providerUsage.close();
+    void Promise.all([imports.close(), epubImports.close()]);
+  });
+  return { server, db, config, bookCast };
+}
+
+export { loadConfig };

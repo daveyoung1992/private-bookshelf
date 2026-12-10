@@ -1,0 +1,1791 @@
+import type { IncomingMessage, ServerResponse } from "node:http";
+import type { DatabaseSync } from "node:sqlite";
+import { open } from 'node:fs/promises';
+import { pipeline } from 'node:stream/promises';
+import { readableBook, listVisibleBooks } from "./acl.ts";
+import { bearerToken, Sessions } from "./auth.ts";
+import type { Config } from "./config.ts";
+import {
+  getBookContentIdentity, getCast, getChapter, getVoice, listAdminBooks, listChapters, listUsers, listVoices,
+} from "./db.ts";
+import {
+  analysisResult, cachedJob, latestJob,
+} from "./analysis/analyzer.ts";
+import type { AnalysisWorker } from "./analysis/worker.ts";
+import { AiSettingsNotFoundError, type AiSettings } from './analysis/ai-settings.ts';
+import { AiJobError, type AiJobs } from './analysis/ai-jobs.ts';
+import { AiProviderError, testAiConnection } from './analysis/ai-provider.ts';
+import type { CastSuggestions } from './analysis/cast-suggestions.ts';
+import { currentAiUsage, recordAiUsage } from './analysis/ai-usage.ts';
+import { ProviderUsageNotFound, type ProviderUsage } from './provider-usage/service.ts';
+import { publicVoices } from "./tts/catalog.ts";
+import { DEFAULT_FORMAT } from "./tts/formats.ts";
+import { providerForVoice, TtsProviderError, type SynthesisResult } from "./tts/provider.ts";
+import { TTS_STREAM_FORMAT } from './tts/formats.ts';
+import { PCM_STREAM_FORMAT, relayPcm } from './tts/relay-pcm.ts';
+import { TtsSettingsError, type ManagedTtsSettings, type TtsRouterAccount } from './tts/managed-settings.ts';
+import { ManagedTtsRoutingError, type ManagedTtsRouter } from './tts/managed-router.ts';
+import { BookCastError, CAST_PREVIEW_MAX_CHARS, type BookCast, type BookCastRange } from './tts/book-cast.ts';
+import type { CastPlayback } from './tts/cast-playback.ts';
+import { AudioJobError, canonicalBoundaries, type AudioJobs } from './tts/audio-jobs.ts';
+import type { CastAudio } from './tts/cast-audio.ts';
+import type { SharedAudio, SharedAudioKey } from './tts/shared-audio.ts';
+import type { ManagedSpeakRequest, ManagedSynthesisResult } from './tts/managed-router.ts';
+import { listTtsAttemptUsage, monthlyCharsUsed, reconcileTtsAttempt, recordUsage, trackUnmanagedTtsAttempt, TtsUsageError, usageReport, usageSummary } from "./tts/usage.ts";
+import { AUDIT_ACTIONS, auditPage, auditReport, AuditQueryError, recordAudit } from "./audit.ts";
+import { routeAdminTasks } from './admin-tasks.ts';
+import { AiModelCatalogError } from './analysis/ai-model-catalog.ts';
+import { previewAdminTtsImpact } from './tts/admin-impact.ts';
+import {
+  AdminInputError, createBook, createUser, disableBook,
+  parseBookInput, parseUserInput, publicAdminUser, updateBook, updateUser,
+} from "./admin.ts";
+import type { Book, User } from "./types.ts";
+import { BookDeletionError, deleteBookPermanently } from './book-deletion.ts';
+import type { ReadingFileGc } from './reading-file-gc.ts';
+import { ReaderStateError, type ReaderState } from './reader-state.ts';
+import type { TxtImports } from "./txt-imports.ts";
+import { CleanupProfileError, type CleanupProfiles } from './cleanup-profiles.ts';
+import type { EpubImports } from './epub-imports.ts';
+import { ImportError } from './import-staging.ts';
+import { readerEpub } from "./reader-epub.ts";
+import { readReadingFile, readingFilePath } from "./reading-files.ts";
+import { CoverError, deleteBookCover, getBookCover, MAX_COVER_BYTES, setBookCover } from "./book-covers.ts";
+import {
+  createBookGroup, createCategory, deleteBookGroup, deleteCategory, LibraryNotFoundError,
+  listBookGroups, listCategories, parseBookGroupInput, parseCategoryInput, previewBookAccess,
+  updateBookGroup, updateCategory,
+} from "./library.ts";
+
+export const API_VERSION = "0.1.0";
+
+export class HttpError extends Error {
+  readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+type Ctx = {
+  req: IncomingMessage;
+  res: ServerResponse;
+  db: DatabaseSync;
+  config: Config;
+  sessions: Sessions;
+  worker: AnalysisWorker;
+  imports: TxtImports;
+  cleanupProfiles: CleanupProfiles;
+  readingFileGc: ReadingFileGc;
+  readerState: ReaderState;
+  epubImports: EpubImports;
+  aiSettings: AiSettings;
+  aiJobs: AiJobs;
+  castSuggestions: CastSuggestions;
+  providerUsage: ProviderUsage;
+  ttsSettings: ManagedTtsSettings;
+  ttsRouter: ManagedTtsRouter<TtsRouterAccount> | null;
+  bookCast: BookCast;
+  castPlayback: CastPlayback;
+  sharedAudio: SharedAudio;
+  castAudio: CastAudio | null;
+  audioJobs: AudioJobs;
+  url: URL;
+  user: User | null;
+  body: unknown;
+};
+
+/**
+ * Applies CORS only for explicitly allowed browser origins. Credentials are
+ * never allowed: the client sends an Authorization header, not cookies.
+ */
+function applyCors(req: IncomingMessage, res: ServerResponse, allowed: string[]): void {
+  const origin = req.headers.origin;
+  if (!origin || !allowed.includes(origin)) return;
+  res.setHeader("Access-Control-Allow-Origin", origin);
+  res.setHeader("Vary", "Origin");
+  res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
+  const uploadPath = req.url?.split('?')[0];
+  const allowHeaders = uploadPath === '/api/admin/imports' || uploadPath === '/api/admin/epub-imports'
+    ? "Authorization, Content-Type, X-Upload-Filename" : "Authorization, Content-Type";
+  res.setHeader("Access-Control-Allow-Headers", allowHeaders);
+  res.setHeader("Access-Control-Expose-Headers", "X-PBS-Content-Version, X-TTS-Provider, X-PBS-Audio-Rate, X-PBS-Audio-Source, X-PBS-Audio-Format");
+  res.setHeader("Access-Control-Max-Age", "600");
+}
+
+function json(res: ServerResponse, status: number, value: unknown): void {
+  const payload = JSON.stringify(value);
+  res.writeHead(status, {
+    "content-type": "application/json; charset=utf-8",
+    "content-length": Buffer.byteLength(payload),
+    "cache-control": "no-store",
+  });
+  res.end(payload);
+}
+
+function binary(res: ServerResponse, status: number, contentType: string, data: Buffer): void {
+  res.writeHead(status, {
+    "content-type": contentType,
+    "content-length": data.length,
+    "cache-control": "no-store",
+    "x-content-type-options": "nosniff",
+  });
+  res.end(data);
+}
+
+async function readBytes(req: IncomingMessage, limit: number): Promise<Buffer> {
+  if (Number(req.headers["content-length"]) > limit) throw new HttpError(413, "request body too large");
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
+    size += buffer.length;
+    if (size > limit) throw new HttpError(413, "request body too large");
+    chunks.push(buffer);
+  }
+  return Buffer.concat(chunks, size);
+}
+
+async function readBody(req: IncomingMessage): Promise<unknown> {
+  const bytes = await readBytes(req, 64 * 1024);
+  if (!bytes.length) return {};
+  try {
+    return JSON.parse(bytes.toString("utf8")) as unknown;
+  } catch {
+    throw new HttpError(400, "invalid JSON body");
+  }
+}
+
+function objectBody(ctx: Ctx): Record<string, unknown> {
+  if (typeof ctx.body !== "object" || ctx.body === null || Array.isArray(ctx.body)) {
+    throw new HttpError(400, "body must be a JSON object");
+  }
+  return ctx.body as Record<string, unknown>;
+}
+
+function requireUser(ctx: Ctx): User {
+  if (!ctx.user) throw new HttpError(401, "authentication required");
+  return ctx.user;
+}
+
+function requireAdmin(ctx: Ctx): User {
+  const user = requireUser(ctx);
+  if (user.role !== "admin") throw new HttpError(403, "admin only");
+  return user;
+}
+
+function assertCurrentAdmin(ctx: Ctx, previous: User): void {
+  const current = ctx.sessions.authenticate(bearerToken(ctx.req.headers.authorization));
+  if (current?.id !== previous.id || current.role !== 'admin') throw new HttpError(403, 'admin session no longer valid');
+}
+
+/** All book-scoped handlers use this: one shared ACL gate, no exceptions. */
+function requireBook(ctx: Ctx, bookId: string) {
+  const user = requireUser(ctx);
+  const book = readableBook(ctx.db, user, bookId);
+  if (!book) {
+    recordAudit(ctx.db, {
+      actor_id: user.id, actor_username: user.username,
+      action: AUDIT_ACTIONS.bookDenied, target: knownAuditBook(ctx.db, bookId), outcome: "denied",
+    });
+    throw new HttpError(404, "book not found");
+  }
+  return { user, book };
+}
+
+function knownAuditBook(db: DatabaseSync, bookId: string): string | null {
+  return db.prepare('SELECT 1 FROM books WHERE id = ?').get(bookId) ? bookId : null;
+}
+
+function legacyPublicVoices(ctx: Ctx, filters?: Parameters<typeof publicVoices>[1]) {
+  const mode = ctx.config.ttsProvider;
+  const available = mode === 'disabled' ? [] : listVoices(ctx.db).filter((voice) =>
+    mode === 'mock' || voice.provider === mode || (mode === 'azure' && voice.provider === 'mock'));
+  return publicVoices(available, filters);
+}
+
+function bookVersionToken(book: Book): string {
+  return `v${book.contentVersion ?? 1}:${book.contentHash}`;
+}
+
+function requireContentVersion(requested: unknown, current: string) {
+  if (requested === undefined) return;
+  if (typeof requested !== 'string' || !requested || requested.length > 128) {
+    throw new HttpError(400, 'invalid book content version');
+  }
+  if (requested !== current) throw new HttpError(409, 'book content version changed');
+}
+
+function requireBookWriteVersion(requested: unknown, book: Book) {
+  if (requested === undefined && (book.contentVersion ?? 1) > 1) {
+    throw new HttpError(409, 'book content version changed');
+  }
+  requireContentVersion(requested, bookVersionToken(book));
+}
+
+function publicBook(book: ReturnType<typeof listVisibleBooks>[number]) {
+  return {
+    id: book.id, title: book.title, author: book.author, summary: book.summary,
+    language: book.language, tags: book.tags, age_min: book.ageMin,
+    has_cover: book.coverRef !== null,
+    category_id: book.categoryId ?? null, category_name: book.categoryName ?? null,
+    created_at: book.createdAt, updated_at: book.updatedAt,
+  };
+}
+
+function publicChapter(chapter: ReturnType<typeof listChapters>[number], includeText = false) {
+  return {
+    id: chapter.id, ordinal: chapter.ordinal, title: chapter.title,
+    word_count: chapter.wordCount,
+    ...(includeText ? { text: chapter.text } : {}),
+  };
+}
+
+export function createHandler(ctxBase: Omit<Ctx, "req" | "res" | "url" | "user" | "body">) {
+  return async function handler(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    applyCors(req, res, ctxBase.config.corsOrigins);
+    if (req.method === "OPTIONS") {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+    try {
+      const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
+      const user = ctxBase.sessions.authenticate(bearerToken(req.headers.authorization));
+      const ctx: Ctx = { ...ctxBase, req, res, url, user, body: {} };
+      const importPath = /^\/api\/admin\/imports(?:\/([^/]+)(?:\/(preview|confirm))?)?$/.exec(url.pathname);
+      if (importPath) {
+        await routeImport(ctx, importPath[1], importPath[2]);
+        return;
+      }
+      const epubPath = /^\/api\/admin\/epub-imports(?:\/([^/]+)(?:\/(cover|preview|confirm))?)?$/.exec(url.pathname);
+      if (epubPath) {
+        await routeEpubImport(ctx, epubPath[1], epubPath[2]);
+        return;
+      }
+      const coverPath = /^\/api\/admin\/books\/([^/]+)\/cover$/.exec(url.pathname);
+      if (coverPath) {
+        await routeAdminCover(ctx, decodeURIComponent(coverPath[1]));
+        return;
+      }
+      if (req.method === "POST" || req.method === "PUT") {
+        ctx.body = await readBody(req);
+        ctx.user = ctx.sessions.authenticate(bearerToken(req.headers.authorization));
+      }
+      await route(ctx);
+    } catch (error) {
+      if (res.destroyed) return;
+      if (res.headersSent) {
+        // A truncated audio stream must fail the client's read rather than end as valid audio.
+        res.destroy();
+        return;
+      }
+      if (error instanceof HttpError || error instanceof ImportError || error instanceof CoverError) {
+        if (!req.readableEnded) res.setHeader("Connection", "close");
+        json(res, error.status, { error: error.message, ...(error instanceof ImportError && error.code ? { code: error.code } : {}) });
+      } else if (error instanceof BookDeletionError || error instanceof ReaderStateError || error instanceof TtsUsageError) {
+        json(res, error.status, { error: error.message, code: error.code });
+      } else if (error instanceof TtsSettingsError || error instanceof CleanupProfileError) {
+        json(res, error.status, { error: error.message });
+      } else if (error instanceof ManagedTtsRoutingError || error instanceof TtsProviderError) {
+        const code = error.code;
+        const status = code === 'voice_not_found' || code === 'unsupported_format' ? 400
+          : code === 'rate_limit' || code === 'quota' ? 429 : 503;
+        json(res, status, { error: 'speech unavailable', code });
+      } else if (error instanceof BookCastError) {
+        json(res, error.status, { error: error.code === 'content_changed' ? 'book content version changed' : error.code, code: error.code });
+      } else if (error instanceof AudioJobError) {
+        json(res, error.status, { error: error.code, code: error.code });
+      } else if (error instanceof AiJobError) {
+        json(res, error.status, { error: error.code, code: error.code });
+      } else if (error instanceof AiModelCatalogError) {
+        json(res, 502, { error: 'AI model catalog unavailable', code: error.code });
+      } else if (error instanceof AdminInputError || error instanceof LibraryNotFoundError || error instanceof AiSettingsNotFoundError || error instanceof ProviderUsageNotFound) {
+        json(res, error instanceof AdminInputError ? 400 : 404, { error: error.message });
+      } else {
+        // Never leak upstream error text (may contain provider diagnostics).
+        console.error("[private-bookshelf] request failed:", error instanceof Error ? error.message : error);
+        json(res, 500, { error: "internal error" });
+      }
+    }
+  };
+}
+
+async function routeImport(ctx: Ctx, id?: string, tail?: string): Promise<void> {
+  const { req, res, url, imports } = ctx;
+  const admin = requireAdmin(ctx);
+  if (!id && req.method === "POST") {
+    json(res, 201, { import: await imports.upload(req, url, admin) });
+    return;
+  }
+  if (id && !tail && req.method === "GET") {
+    json(res, 200, { import: await imports.get(admin, id, url.searchParams.get("chapter"), url.searchParams.get("rule")) });
+    return;
+  }
+  if (id && !tail && req.method === 'DELETE') {
+    await imports.discard(admin, id);
+    json(res, 200, { ok: true });
+    return;
+  }
+  if (id && tail === "preview" && req.method === "PUT") {
+    ctx.body = await readBody(req);
+    ctx.user = ctx.sessions.authenticate(bearerToken(req.headers.authorization));
+    json(res, 200, { import: await imports.update(requireAdmin(ctx), id, objectBody(ctx)) });
+    return;
+  }
+  if (id && tail === "confirm" && req.method === "POST") {
+    ctx.body = await readBody(req);
+    ctx.user = ctx.sessions.authenticate(bearerToken(req.headers.authorization));
+    const currentAdmin = requireAdmin(ctx);
+    const result = await imports.confirm(currentAdmin, id, objectBody(ctx));
+    enqueueImportedAnalysis(ctx, result.book.id, currentAdmin.id);
+    json(res, result.created ? 201 : 200, { book: result.book });
+    return;
+  }
+  throw new HttpError(404, "not found");
+}
+
+async function routeEpubImport(ctx: Ctx, id?: string, tail?: string): Promise<void> {
+  const { req, res, url, epubImports } = ctx;
+  const admin = requireAdmin(ctx);
+  if (!id && req.method === 'POST') {
+    json(res, 201, { import: await epubImports.upload(req, url, admin) });
+    return;
+  }
+  if (id && !tail && req.method === 'GET') {
+    json(res, 200, { import: await epubImports.get(admin, id, url.searchParams.get('chapter'), url.searchParams.get('rule')) });
+    return;
+  }
+  if (id && !tail && req.method === 'DELETE') {
+    await epubImports.discard(admin, id);
+    json(res, 200, { ok: true });
+    return;
+  }
+  if (id && tail === 'cover' && req.method === 'GET') {
+    const cover = epubImports.cover(admin, id);
+    binary(res, 200, cover.contentType, cover.bytes);
+    return;
+  }
+  if (id && tail === 'preview' && req.method === 'PUT') {
+    ctx.body = await readBody(req);
+    ctx.user = ctx.sessions.authenticate(bearerToken(req.headers.authorization));
+    const currentAdmin = requireAdmin(ctx);
+    json(res, 200, { import: await epubImports.update(currentAdmin, id, objectBody(ctx)) });
+    return;
+  }
+  if (id && tail === 'confirm' && req.method === 'POST') {
+    ctx.body = await readBody(req);
+    ctx.user = ctx.sessions.authenticate(bearerToken(req.headers.authorization));
+    const currentAdmin = requireAdmin(ctx);
+    const result = await epubImports.confirm(currentAdmin, id, objectBody(ctx), () => assertCurrentAdmin(ctx, currentAdmin));
+    enqueueImportedAnalysis(ctx, result.book.id, currentAdmin.id);
+    json(res, result.created ? 201 : 200, { book: result.book });
+    return;
+  }
+  throw new HttpError(404, 'not found');
+}
+
+async function routeAdminCover(ctx: Ctx, id: string): Promise<void> {
+  const { req, res, db } = ctx;
+  const admin = requireAdmin(ctx);
+  if (!db.prepare("SELECT 1 FROM books WHERE id = ?").get(id)) throw new HttpError(404, "book not found");
+  if (req.method === "GET") {
+    sendBookCover(ctx, id);
+    return;
+  }
+  if (req.method === "PUT") {
+    const bytes = await readBytes(req, MAX_COVER_BYTES);
+    ctx.user = ctx.sessions.authenticate(bearerToken(req.headers.authorization));
+    requireAdmin(ctx);
+    setBookCover(db, id, bytes);
+  } else if (req.method === "DELETE") {
+    deleteBookCover(db, id);
+  } else {
+    throw new HttpError(404, "not found");
+  }
+  recordAudit(db, {
+    actor_id: admin.id, actor_username: admin.username,
+    action: req.method === "PUT" ? "admin.book.cover.update" : "admin.book.cover.remove",
+    target: id, outcome: "success",
+  });
+  json(res, 200, { ok: true });
+}
+
+function sendBookCover(ctx: Ctx, id: string) {
+  const cover = getBookCover(ctx.db, id);
+  if (!cover) throw new HttpError(404, "cover not found");
+  binary(ctx.res, 200, cover.contentType, cover.bytes);
+}
+
+function routeAdminLibrary(ctx: Ctx, method: string, category: boolean, encodedId?: string) {
+  const admin = requireAdmin(ctx);
+  const { db, res } = ctx;
+  const kind = category ? "category" : "book_group";
+  const resource = category ? "category" : "group";
+  const id = encodedId === undefined ? undefined : decodeURIComponent(encodedId);
+  let status = 200;
+  let verb: string;
+  let target: string;
+  let value: unknown = { ok: true };
+  if (method === "GET" && id === undefined) {
+    json(res, 200, category ? { categories: listCategories(db) } : { groups: listBookGroups(db) });
+    return;
+  }
+  if (method === "POST" && id === undefined) {
+    const body = objectBody(ctx);
+    const entry = category ? createCategory(db, parseCategoryInput(body, true)) : createBookGroup(db, parseBookGroupInput(body, true));
+    value = { [resource]: entry };
+    status = 201;
+    verb = "create";
+    target = entry.id;
+  } else if (method === "PUT" && id !== undefined) {
+    const body = objectBody(ctx);
+    const entry = category ? updateCategory(db, id, parseCategoryInput(body, false)) : updateBookGroup(db, id, parseBookGroupInput(body, false));
+    value = { [resource]: entry };
+    verb = "update";
+    target = id;
+  } else if (method === "DELETE" && id !== undefined) {
+    if (category) deleteCategory(db, id);
+    else deleteBookGroup(db, id);
+    verb = "delete";
+    target = id;
+  } else {
+    throw new HttpError(404, "not found");
+  }
+  recordAudit(db, {
+    actor_id: admin.id, actor_username: admin.username,
+    action: `admin.${kind}.${verb}`, target, outcome: "success",
+  });
+  json(res, status, value);
+}
+
+function enqueueImportedAnalysis(ctx: Ctx, bookId: string, adminId: string) {
+  try { ctx.aiJobs.enqueueAutomatic(bookId, adminId); }
+  catch { console.warn('[private-bookshelf] automatic character analysis could not be queued'); }
+}
+
+async function routeAiAdmin(ctx: Ctx, method: string, path: string) {
+  const admin = requireAdmin(ctx);
+  const { aiSettings, aiJobs, db, res } = ctx;
+  const parts = path.split('/').map((part) => decodeURIComponent(part));
+  const [section, id, action, target] = parts;
+  function audit(operation: string, resource?: string, outcome: 'success' | 'failure' = 'success') {
+    recordAudit(db, { actor_id: admin.id, actor_username: admin.username,
+      action: `admin.ai.${operation}`, target: resource, outcome });
+  }
+  if (section === 'accounts' && !id && method === 'GET') {
+    const usage = currentAiUsage(db);
+    json(res, 200, { accounts: aiSettings.getAccounts().map((account) => ({
+      ...account, usage: { ...account.usage, recorded: usage.filter((row) => row.account_id === account.id),
+        official: ctx.providerUsage.snapshot('ai', account.id) },
+    })) });
+    return;
+  }
+  if (section === 'accounts' && !id && parts.length === 1 && method === 'POST') {
+    const config = aiSettings.createAccount(objectBody(ctx));
+    audit('account.create', config.id);
+    json(res, 201, { config });
+    return;
+  }
+  if (section === 'accounts' && id && action === 'config' && parts.length === 3 && (method === 'GET' || method === 'PUT')) {
+    const config = method === 'GET' ? aiSettings.accountConfig(id) : aiSettings.saveAccountConfig(id, objectBody(ctx));
+    if (method === 'PUT') audit('account.config', id);
+    json(res, 200, { config });
+    return;
+  }
+  if (section === 'accounts' && id && action === 'available-models' && parts.length === 3 && method === 'GET') {
+    const models = await aiSettings.availableModels(id, responseSignal(res));
+    ctx.user = ctx.sessions.authenticate(bearerToken(ctx.req.headers.authorization));
+    requireAdmin(ctx);
+    json(res, 200, { models });
+    return;
+  }
+  if (section === 'accounts' && id && action === 'models' && parts.length === 3 && method === 'POST') {
+    const model = aiSettings.createModel(id, objectBody(ctx));
+    audit('model.create', id);
+    json(res, 201, { model });
+    return;
+  }
+  if (section === 'accounts' && id && action === 'models' && target && parts.length === 5 && parts[4] === 'config' && method === 'PUT') {
+    const model = aiSettings.saveModelConfig(id, target, objectBody(ctx));
+    audit('model.config', id);
+    json(res, 200, { model });
+    return;
+  }
+  if (section === 'accounts' && id && !action && method === 'PUT') {
+    const account = aiSettings.updateAccount(id, objectBody(ctx));
+    audit('account.update', id);
+    json(res, 200, { account });
+    return;
+  }
+  if (section === 'accounts' && id && action === 'models' && target && parts.length === 4 && method === 'PUT') {
+    const model = aiSettings.updateModel(id, target, objectBody(ctx));
+    audit('model.update', id);
+    json(res, 200, { model });
+    return;
+  }
+  if (section === 'accounts' && id && action === 'test' && parts.length === 3 && method === 'POST') {
+    const account = aiSettings.getAccounts().find((item) => item.id === id);
+    if (!account) throw new AiSettingsNotFoundError('AI account not found');
+    const selection = aiSettings.getDefault();
+    const candidates = account.models.filter((model) => model.enabled && model.structured);
+    const choice = candidates.find((model) => selection?.account_id === id && selection.model_id === model.id) ?? candidates[0];
+    const connection = choice && aiSettings.resolveModel(id, choice.id);
+    if (!connection) throw new HttpError(409, 'no enabled AI model available to test');
+    try {
+      const result = await testAiConnection(connection);
+      recordAiUsage(db, id, choice.id, result.usage);
+      const status = aiSettings.persistTest(id, 'ok', connection.connectionKey);
+      audit('account.test', id);
+      json(res, 200, { result: { ...status, latency_ms: result.latency_ms } });
+    } catch (error) {
+      if (!(error instanceof AiProviderError)) throw error;
+      if (error.usage) recordAiUsage(db, id, choice.id, error.usage);
+      const status = aiSettings.persistTest(id, 'failed', connection.connectionKey);
+      audit('account.test', id, 'failure');
+      json(res, 200, { result: { ...status, reason: error.code } });
+    }
+    return;
+  }
+  if (section === 'settings' && !id && (method === 'GET' || method === 'PUT')) {
+    const selection = method === 'GET' ? aiSettings.getDefault() : aiSettings.setDefault(ctx.body);
+    if (method === 'PUT') audit('settings.update', selection?.account_id);
+    json(res, 200, { selection });
+    return;
+  }
+  if (section === 'books' && id && action === 'policy' && parts.length === 3 && (method === 'GET' || method === 'PUT')) {
+    const policy = method === 'GET' ? aiSettings.getBookPolicy(id) : aiSettings.setBookPolicy(id, objectBody(ctx));
+    if (method === 'PUT') audit('book.policy', id);
+    json(res, 200, { policy });
+    return;
+  }
+  if (section === 'jobs' && !id && method === 'GET') {
+    json(res, 200, { jobs: aiJobs.list(ctx.url.searchParams.get('book_id') ?? undefined) });
+    return;
+  }
+  if (section === 'jobs' && !id && method === 'POST') {
+    const { book_id } = objectBody(ctx);
+    if (typeof book_id !== 'string' || !book_id || book_id.length > 100) throw new HttpError(400, 'invalid book_id');
+    const job = aiJobs.start(book_id, admin.id);
+    audit('job.start', job.id);
+    json(res, 202, { job });
+    return;
+  }
+  if (section === 'jobs' && id && !action && method === 'GET') {
+    const detail = aiJobs.result(id);
+    if (!detail) throw new HttpError(404, 'analysis job not found');
+    json(res, 200, detail);
+    return;
+  }
+  if (section === 'jobs' && id && action === 'action' && parts.length === 3 && method === 'POST') {
+    const requested = objectBody(ctx).action;
+    if (requested !== 'pause' && requested !== 'resume' && requested !== 'cancel' && requested !== 'retry') {
+      throw new HttpError(400, 'invalid job action');
+    }
+    const job = aiJobs.action(id, requested);
+    if (!job) throw new HttpError(404, 'analysis job not found');
+    audit(`job.${requested}`, id);
+    json(res, 200, { job });
+    return;
+  }
+  if (section === 'jobs' && id && action === 'result' && parts.length === 3 && method === 'PUT') {
+    const revision = aiJobs.saveRevision(id, { ...objectBody(ctx), userId: admin.id });
+    if (!revision) throw new HttpError(404, 'analysis job not found');
+    audit(revision.published ? 'result.publish' : 'result.save', id);
+    json(res, 200, { revision });
+    return;
+  }
+  throw new HttpError(404, 'not found');
+}
+
+const TTS_PREVIEW = '这是私有书架的语音试听。';
+
+function replyAudio(res: ServerResponse, result: SynthesisResult) {
+  res.setHeader('X-TTS-Provider', result.provider);
+  binary(res, 200, result.contentType, result.audio);
+}
+
+function responseSignal(res: ServerResponse): AbortSignal {
+  const controller = new AbortController();
+  if (res.destroyed) controller.abort();
+  else res.once('close', () => { if (!res.writableEnded) controller.abort(); });
+  return controller.signal;
+}
+
+function enqueueConfirmedAudio(ctx: Ctx, admin: User, bookId: string) {
+  try { ctx.audioJobs.ensureAutomatic(admin, bookId); }
+  catch (error) {
+    if (!(error instanceof AudioJobError) || error.code !== 'storage_disabled') {
+      console.warn('[private-bookshelf] automatic audio generation could not be queued');
+    }
+  }
+}
+
+function previewCharacterId(value: unknown): string | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string' || !value || value.length > 200) throw new BookCastError('invalid_character', 400);
+  return value;
+}
+
+async function routeCastPreview(ctx: Ctx, method: string, bookId: string, admin: User) {
+  const { db, req, res, bookCast, ttsRouter } = ctx;
+  if (method === 'GET') {
+    const characterId = previewCharacterId(ctx.url.searchParams.get('character_id') ?? undefined);
+    json(res, 200, bookCast.previewSample(bookId, characterId));
+    return;
+  }
+  if (!ttsRouter) throw new HttpError(503, 'managed TTS is not configured');
+  const { voice_id, character_id, text, ...extra } = objectBody(ctx);
+  if (Object.keys(extra).length || typeof voice_id !== 'string' || !voice_id || voice_id.length > 160 ||
+      (text !== undefined && typeof text !== 'string')) throw new HttpError(400, 'invalid preview');
+  const characterId = previewCharacterId(character_id);
+  const sample = bookCast.previewSample(bookId, characterId);
+  const content = typeof text === 'string' ? text.trim() || sample.text : sample.text;
+  const chars = [...content].length;
+  if (!content.isWellFormed() || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/u.test(content) || chars > CAST_PREVIEW_MAX_CHARS) {
+    throw new HttpError(400, `preview text must be 1–${CAST_PREVIEW_MAX_CHARS} characters`);
+  }
+  if (ctx.config.ttsMonthlyCharLimit > 0 && monthlyCharsUsed(db, admin.id) + chars > ctx.config.ttsMonthlyCharLimit) {
+    throw new HttpError(429, 'monthly TTS character budget exceeded');
+  }
+  const identity = getBookContentIdentity(db, bookId)!;
+  const beforeAttempt = () => {
+    const current = ctx.sessions.authenticate(bearerToken(req.headers.authorization));
+    if (!current || current.id !== admin.id) throw new HttpError(401, 'authentication required');
+    if (current.role !== 'admin') throw new HttpError(403, 'administrator required');
+    const book = getBookContentIdentity(db, bookId);
+    if (!book) throw new HttpError(404, 'book not found');
+    if (book.content_version !== identity.content_version || book.content_hash !== identity.content_hash) {
+      throw new BookCastError('content_changed');
+    }
+  };
+  const result = await ttsRouter.speak({ voiceId: voice_id, bookId, userId: admin.id, text: content, rate: 1,
+    format: DEFAULT_FORMAT, signal: responseSignal(res), castAssigned: true, beforeAttempt });
+  recordUsage(db, admin.id, result.provider, chars);
+  recordAudit(db, { actor_id: admin.id, actor_username: admin.username, action: 'admin.tts.cast.preview',
+    target: bookId, outcome: 'success', detail: `chars=${chars}` });
+  beforeAttempt();
+  replyAudio(res, result);
+}
+
+async function routeTtsAdmin(ctx: Ctx, method: string, path: string) {
+  const admin = requireAdmin(ctx);
+  const { db, res, ttsSettings, ttsRouter } = ctx;
+  const parts = path.split('/').map((part) => decodeURIComponent(part));
+  const [section, id, action] = parts;
+  if (section === 'impact' && parts.length === 1 && method === 'POST') {
+    json(res, 200, previewAdminTtsImpact(ctx, objectBody(ctx)));
+    return;
+  }
+  const audit = (operation: string, target?: string) => recordAudit(db, {
+    actor_id: admin.id, actor_username: admin.username, action: `admin.tts.${operation}`, target, outcome: 'success',
+  });
+  if (section === 'accounts' && !id && method === 'GET') {
+    json(res, 200, { managed: ttsSettings.managed, accounts: ttsSettings.accounts() });
+    return;
+  }
+  if (section === 'accounts' && !id && parts.length === 1 && method === 'POST') {
+    const config = ttsSettings.createAccount(objectBody(ctx));
+    audit('account.create', config.id);
+    json(res, 201, { config });
+    return;
+  }
+  if (section === 'accounts' && id && action === 'config' && parts.length === 3 && (method === 'GET' || method === 'PUT')) {
+    const config = method === 'GET' ? ttsSettings.accountConfig(id) : ttsSettings.saveAccountConfig(id, objectBody(ctx));
+    if (method === 'PUT') audit('account.config', id);
+    json(res, 200, { config });
+    return;
+  }
+  if (section === 'accounts' && id && action === 'voices' && parts.length === 3 && method === 'POST') {
+    const voice = ttsSettings.createVoice(id, objectBody(ctx));
+    audit('voice.create', voice.id);
+    json(res, 201, { voice });
+    return;
+  }
+  if (section === 'accounts' && id && action === 'voices' && parts.length === 5 && parts[3] && parts[4] === 'config' && method === 'PUT') {
+    const voice = ttsSettings.saveVoiceConfig(id, parts[3], objectBody(ctx));
+    audit('voice.config', voice.id);
+    json(res, 200, { voice });
+    return;
+  }
+  if (section === 'groups' && !id && method === 'GET') {
+    json(res, 200, { groups: ttsSettings.managed ? ttsSettings.listGroups() : [] });
+    return;
+  }
+  if (section === 'usage' && !id && method === 'GET') {
+    const usage = ttsRouter?.listUsage(ctx.url.searchParams) ?? { accounts: [], ...listTtsAttemptUsage(db, ctx.url.searchParams) };
+    json(res, 200, { ...usage, accounts: usage.accounts.map((account) => ({
+      ...account, official: ctx.providerUsage.snapshot('tts', account.account_id),
+    })) });
+    return;
+  }
+  if (section === 'usage' && id && action === 'reconcile' && parts.length === 3 && method === 'POST') {
+    const body = objectBody(ctx);
+    if (Object.keys(body).length !== 1) throw new HttpError(400, 'billing outcome required');
+    json(res, 200, { attempt: reconcileTtsAttempt(db, id, body.outcome, admin) });
+    return;
+  }
+  if (section === 'audio-jobs' && !id && method === 'GET') {
+    json(res, 200, { jobs: ctx.audioJobs.list({ book_id: ctx.url.searchParams.get('book_id') ?? undefined }) });
+    return;
+  }
+  if (section === 'audio-jobs' && !id && method === 'POST') {
+    const job = ctx.audioJobs.create(admin, objectBody(ctx));
+    audit('audio_job.create', job.id);
+    json(res, 202, { job });
+    return;
+  }
+  if (section === 'audio-jobs' && id && action === 'action' && parts.length === 3 && method === 'POST') {
+    const requested = objectBody(ctx).action;
+    if (requested !== 'pause' && requested !== 'resume' && requested !== 'cancel' && requested !== 'retry') {
+      throw new AudioJobError('invalid_audio_job_action', 400);
+    }
+    const job = ctx.audioJobs.action(id, requested);
+    audit(`audio_job.${requested}`, id);
+    json(res, 200, { job });
+    return;
+  }
+  if (section === 'audio-storage' && !id && method === 'GET') {
+    json(res, 200, ctx.sharedAudio.previewCleanup());
+    return;
+  }
+  if (section === 'audio-storage' && id === 'cleanup' && !action && method === 'POST') {
+    const result = ctx.sharedAudio.cleanup();
+    audit('audio_storage.cleanup');
+    json(res, 200, result);
+    return;
+  }
+  if (section === 'books' && id && action === 'cast' && parts.length === 4 && parts[3] === 'preview' &&
+    (method === 'GET' || method === 'POST')) {
+    await routeCastPreview(ctx, method, id, admin);
+    return;
+  }
+  if (section === 'books' && id && action === 'cast' && parts.length === 4 && parts[3] === 'regenerate' && method === 'POST') {
+    if (!ctx.castAudio || !ttsSettings.listRoutingAccounts().some(({ enabled, allowStorage }) => enabled && allowStorage)) {
+      throw new AudioJobError('storage_disabled', 503);
+    }
+    const result = ctx.bookCast.regenerate(id, objectBody(ctx));
+    enqueueConfirmedAudio(ctx, admin, id);
+    audit('cast.regenerate', id);
+    json(res, 200, result);
+    return;
+  }
+  if (section === 'books' && id && action === 'cast' && parts.length === 4 && parts[3] === 'suggest' && method === 'POST') {
+    json(res, 200, ctx.castSuggestions.get(ctx.bookCast.getAdmin(id), true));
+    return;
+  }
+  if (section === 'books' && id && action === 'cast' && parts.length === 3) {
+    if (method === 'GET') {
+      const cast = ctx.bookCast.getAdmin(id);
+      const { suggested, pending, source } = ctx.castSuggestions.get(cast);
+      json(res, 200, { ...cast, suggested, suggestion_pending: pending, suggestion_source: source });
+    }
+    else if (method === 'PUT') {
+      const { publish, ...draft } = objectBody(ctx);
+      if (publish !== undefined && typeof publish !== 'boolean') throw new BookCastError('invalid_cast', 400);
+      const result = ctx.bookCast.saveDraft(id, draft, { publish });
+      if (publish) enqueueConfirmedAudio(ctx, admin, id);
+      audit(publish ? 'cast.publish' : 'cast.draft', id);
+      json(res, 200, result);
+    } else if (method === 'POST') {
+      const { draft_id } = objectBody(ctx);
+      if (typeof draft_id !== 'string' || !draft_id || draft_id.length > 100) throw new BookCastError('invalid_cast', 400);
+      const result = ctx.bookCast.publish(id, draft_id);
+      enqueueConfirmedAudio(ctx, admin, id);
+      audit('cast.publish', id);
+      json(res, 200, result);
+    } else throw new HttpError(404, 'not found');
+    return;
+  }
+  if (section === 'books') throw new HttpError(404, 'not found');
+  if (!ttsRouter) throw new HttpError(503, 'managed TTS is not configured');
+  if (section === 'accounts' && id && !action && method === 'PUT') {
+    const account = ttsSettings.updateAccount(id, objectBody(ctx));
+    audit('account.update', id);
+    json(res, 200, { account });
+    return;
+  }
+  if (section === 'voices' && id && !action && method === 'PUT') {
+    const voice = ttsSettings.setVoiceVisibility(id, objectBody(ctx));
+    audit('voice.update', id);
+    json(res, 200, { voice });
+    return;
+  }
+  if (section === 'groups' && !id && method === 'POST') {
+    const group = ttsSettings.createGroup(objectBody(ctx));
+    audit('group.create', group.id);
+    json(res, 201, { group });
+    return;
+  }
+  if (section === 'groups' && id && !action && method === 'PUT') {
+    const group = ttsSettings.updateGroup(id, objectBody(ctx));
+    audit('group.update', id);
+    json(res, 200, { group });
+    return;
+  }
+  if (section === 'groups' && id && !action && method === 'DELETE') {
+    ttsSettings.deleteGroup(id);
+    audit('group.delete', id);
+    json(res, 200, { ok: true });
+    return;
+  }
+  if (section === 'preview' && !id && method === 'POST') {
+    const { voice_id } = objectBody(ctx);
+    if (typeof voice_id !== 'string' || !voice_id || voice_id.length > 160) throw new HttpError(400, 'invalid voice_id');
+    const result = await ttsRouter.speak({ voiceId: voice_id, bookId: null, userId: admin.id, text: TTS_PREVIEW,
+      rate: 1, format: DEFAULT_FORMAT, signal: responseSignal(res), admin: true });
+    audit('voice.preview', voice_id);
+    replyAudio(res, result);
+    return;
+  }
+  throw new HttpError(404, 'not found');
+}
+
+async function sendBookVersion(ctx: Ctx, admin: User, id: string, version: number) {
+  const { hash } = ctx.imports.versionFile(id, version);
+  const handle = await open(readingFilePath(ctx.config.dbPath, hash), 'r').catch(() => null);
+  if (!handle) throw new HttpError(404, 'book version file not found');
+  try {
+    const details = await handle.stat();
+    if (!details.isFile() || details.size === 0) throw new HttpError(404, 'book version file not found');
+    const { res } = ctx;
+    res.writeHead(200, {
+      'content-type': 'application/epub+zip',
+      'content-disposition': `attachment; filename="book-v${version}.epub"`,
+      'content-length': details.size,
+      'cache-control': 'no-store',
+      'x-content-type-options': 'nosniff',
+    });
+    await pipeline(handle.createReadStream(), res);
+    recordAudit(ctx.db, { actor_id: admin.id, actor_username: admin.username, action: 'admin.book.version.download',
+      target: id, outcome: 'success', detail: `version=${version}` });
+  } finally { await handle.close(); }
+}
+
+function routeCleanupProfiles(ctx: Ctx, method: string, id?: string) {
+  const admin = requireAdmin(ctx);
+  const { cleanupProfiles, db, res } = ctx;
+  if (method === 'GET') {
+    json(res, 200, id === undefined ? { profiles: cleanupProfiles.list() } : { profile: cleanupProfiles.get(id) });
+    return;
+  }
+  const audit = (operation: string, target: string) => recordAudit(db, {
+    actor_id: admin.id, actor_username: admin.username,
+    action: `admin.cleanup_profile.${operation}`, target, outcome: 'success',
+  });
+  if (method === 'POST' && id === undefined) {
+    const profile = cleanupProfiles.create(objectBody(ctx));
+    audit('create', profile.id);
+    json(res, 201, { profile });
+  } else if (method === 'PUT' && id !== undefined) {
+    const profile = cleanupProfiles.update(id, objectBody(ctx));
+    audit('update', id);
+    json(res, 200, { profile });
+  } else if (method === 'DELETE' && id !== undefined) {
+    const raw = ctx.url.searchParams.get('revision');
+    if (!raw || !/^[1-9]\d*$/u.test(raw) || !Number.isSafeInteger(Number(raw))) throw new HttpError(400, 'invalid cleanup profile revision');
+    cleanupProfiles.remove(id, Number(raw));
+    audit('delete', id);
+    json(res, 200, { ok: true });
+  } else throw new HttpError(404, 'not found');
+}
+
+async function routeProviderUsage(ctx: Ctx, method: string, kind: 'ai' | 'tts', id: string, operation?: string) {
+  const admin = requireAdmin(ctx);
+  const { providerUsage, db, res } = ctx;
+  if (!operation && method === 'GET') {
+    json(res, 200, { usage: providerUsage.snapshot(kind, id) });
+  } else if (operation === 'refresh' && method === 'POST') {
+    const usage = await providerUsage.refresh(kind, id);
+    recordAudit(db, { actor_id: admin.id, actor_username: admin.username, action: `admin.${kind}.usage.refresh`, target: id,
+      outcome: usage.error ? 'failure' : 'success' });
+    json(res, 200, { usage });
+  } else if (operation === 'config' && (method === 'GET' || method === 'PUT')) {
+    const config = method === 'GET' ? providerUsage.config(kind, id) : providerUsage.saveConfig(kind, id, objectBody(ctx));
+    if (method === 'PUT') recordAudit(db, { actor_id: admin.id, actor_username: admin.username,
+      action: `admin.${kind}.usage.config`, target: id, outcome: 'success' });
+    json(res, 200, { config });
+  } else throw new HttpError(404, 'not found');
+}
+
+async function route(ctx: Ctx): Promise<void> {
+  const { req, res, url } = ctx;
+  const path = url.pathname;
+  const method = req.method ?? "GET";
+
+  if (path === '/api/admin/tasks' && method === 'GET') {
+    routeAdminTasks(ctx, json);
+    return;
+  }
+
+  const usage = /^\/api\/admin\/usage\/(ai|tts)\/([^/]+)(?:\/(config|refresh))?$/.exec(path);
+  if (usage) {
+    await routeProviderUsage(ctx, method, usage[1] === 'ai' ? 'ai' : 'tts', decodeURIComponent(usage[2]), usage[3]);
+    return;
+  }
+  if (path.startsWith('/api/admin/tts/')) {
+    await routeTtsAdmin(ctx, method, path.slice('/api/admin/tts/'.length));
+    return;
+  }
+  if (path.startsWith('/api/admin/ai/')) {
+    await routeAiAdmin(ctx, method, path.slice('/api/admin/ai/'.length));
+    return;
+  }
+
+  if (path === "/api/health" && method === "GET") {
+    // Public liveness probe: no user data, no config values, no provider detail.
+    const tables = ["books", "users", "sessions", "audit_log"];
+    const ok = tables.every((table) => {
+      try {
+        ctx.db.prepare(`SELECT 1 FROM ${table} LIMIT 1`).get();
+        return true;
+      } catch {
+        return false;
+      }
+    });
+    json(res, ok ? 200 : 503, {
+      status: ok ? "ok" : "degraded",
+      api_version: API_VERSION,
+      analyzer_version: ctx.worker.version,
+    });
+    return;
+  }
+
+  if (path === "/api/capabilities" && method === "GET") {
+    json(res, 200, {
+      name: "private-bookshelf",
+      api_version: API_VERSION,
+      source_url: ctx.config.sourceUrl || null,
+      license: "AGPL-3.0-only",
+      capabilities: {
+        voices: ctx.ttsSettings.managed ? ctx.ttsSettings.publicVoices().length > 0 : ctx.config.ttsProvider !== 'disabled',
+        analysis: true, multi_voice: !ctx.ttsSettings.managed, upstream_sources: false, anchor_speech: true,
+        tts_provider: ctx.ttsSettings.managed ? 'managed' : ctx.config.ttsProvider,
+        analyzer_version: ctx.worker.version,
+      },
+    });
+    return;
+  }
+
+  if (path === "/api/auth/login" && method === "POST") {
+    const body = objectBody(ctx);
+    const username = typeof body.username === "string" ? body.username : "";
+    const password = typeof body.password === "string" ? body.password : "";
+    const result = ctx.sessions.login(username, password);
+    if (!result) {
+      const account = ctx.db.prepare('SELECT id, username FROM users WHERE username = ? COLLATE NOCASE')
+        .get(username) as { id: string; username: string } | undefined;
+      recordAudit(ctx.db, {
+        actor_id: account?.id, actor_username: account?.username, action: AUDIT_ACTIONS.login, outcome: "failure",
+      });
+      throw new HttpError(401, "invalid credentials");
+    }
+    recordAudit(ctx.db, {
+      actor_id: result.user.id, actor_username: result.user.username,
+      action: AUDIT_ACTIONS.login, outcome: "success",
+    });
+    json(res, 200, {
+      access_token: result.accessToken,
+      refresh_token: result.refreshToken,
+      token_type: "Bearer",
+      access_expires_in_ms: result.accessExpiresInMs,
+      user: result.user,
+      capabilities: "/api/capabilities",
+    });
+    return;
+  }
+
+  if (path === "/api/auth/logout" && method === "POST") {
+    ctx.sessions.logout(bearerToken(req.headers.authorization));
+    json(res, 200, { ok: true });
+    return;
+  }
+
+  if (path === "/api/auth/refresh" && method === "POST") {
+    const body = objectBody(ctx);
+    const token = typeof body.refresh_token === "string" ? body.refresh_token : "";
+    const result = ctx.sessions.rotate(token);
+    if (!result) throw new HttpError(401, "invalid refresh token");
+    json(res, 200, {
+      access_token: result.accessToken,
+      refresh_token: result.refreshToken,
+      token_type: "Bearer",
+      access_expires_in_ms: result.accessExpiresInMs,
+    });
+    return;
+  }
+
+  // Everything below requires a valid session.
+  requireUser(ctx);
+
+  if (path === "/api/books" && method === "GET") {
+    json(res, 200, { books: listVisibleBooks(ctx.db, ctx.user!).map(publicBook) });
+    return;
+  }
+
+  const bookMatch = /^\/api\/books\/([^/]+)(?:\/(.+))?$/.exec(path);
+  if (bookMatch) {
+    const bookId = decodeURIComponent(bookMatch[1]);
+    const tail = bookMatch[2] ?? "";
+    await routeBook(ctx, method, bookId, tail);
+    return;
+  }
+
+  if (path === "/api/voices" && method === "GET") {
+    const filters = {
+      lang: url.searchParams.get('lang') ?? undefined,
+      gender: url.searchParams.get('gender') ?? undefined,
+      provider: url.searchParams.get('provider') ?? undefined,
+    };
+    if (ctx.ttsSettings.managed) {
+      const voices = ctx.ttsSettings.publicVoices(filters).map((voice) => voice.kind === 'voice' && voice.provider === 'azure'
+        ? { ...voice, stream_format: PCM_STREAM_FORMAT } : voice);
+      json(res, 200, { voices, default_format: DEFAULT_FORMAT });
+      return;
+    }
+    const voices = legacyPublicVoices(ctx, filters);
+    json(res, 200, { voices, default_format: DEFAULT_FORMAT });
+    return;
+  }
+
+  if ((path === '/api/tts/speak' || path === '/api/tts/stream') && method === 'POST') {
+    await routeSpeak(ctx, path === '/api/tts/stream');
+    return;
+  }
+
+  if (path === "/api/tts/usage" && method === "GET") {
+    const admin = requireAdmin(ctx);
+    const month = url.searchParams.get("month") ?? undefined;
+    recordAudit(ctx.db, {
+      actor_id: admin.id, actor_username: admin.username,
+      action: AUDIT_ACTIONS.usageRead, outcome: "success", detail: month && /^\d{4}-(?:0[1-9]|1[0-2])$/u.test(month) ? month : null,
+    });
+    json(res, 200, { usage: usageReport(ctx.db), summary: usageSummary(ctx.db, month) });
+    return;
+  }
+
+  const cleanupMatch = /^\/api\/admin\/cleanup-profiles(?:\/([^/]+))?$/.exec(path);
+  if (cleanupMatch) {
+    routeCleanupProfiles(ctx, method, cleanupMatch[1] === undefined ? undefined : decodeURIComponent(cleanupMatch[1]));
+    return;
+  }
+  const libraryMatch = /^\/api\/admin\/(categories|book-groups)(?:\/([^/]+))?$/.exec(path);
+  if (libraryMatch) {
+    routeAdminLibrary(ctx, method, libraryMatch[1] === "categories", libraryMatch[2]);
+    return;
+  }
+
+  if (path === "/api/admin/access-preview" && method === "POST") {
+    requireAdmin(ctx);
+    json(res, 200, previewBookAccess(ctx.db, objectBody(ctx)));
+    return;
+  }
+
+  if (path === "/api/admin/books" && method === "POST") {
+    const admin = requireAdmin(ctx);
+    let input;
+    try { input = parseBookInput(objectBody(ctx), true); }
+    catch (error) { throw new HttpError(400, error instanceof AdminInputError ? error.message : "invalid book"); }
+    const book = createBook(ctx.db, input);
+    recordAudit(ctx.db, {
+      actor_id: admin.id, actor_username: admin.username,
+      action: "admin.book.create", target: book.id, outcome: "success",
+    });
+    json(res, 201, { book: { ...publicBook(book), enabled: book.enabled } });
+    return;
+  }
+
+  if (path === "/api/admin/books" && method === "GET") {
+    requireAdmin(ctx);
+    // Admin sees all books including disabled ones (management view only).
+    const formats = new Map(ctx.db.prepare('SELECT book_id, original_name FROM reading_files').all().map((row) => [
+      String(row.book_id), String(row.original_name).match(/\.(txt|epub)$/i)?.[1].toUpperCase() ?? null,
+    ]));
+    json(res, 200, { books: listAdminBooks(ctx.db).map((book) => ({
+      ...publicBook(book), enabled: book.enabled, format: formats.get(book.id) ?? null,
+      content_version: book.contentVersion ?? 1, content_hash: book.contentHash,
+    })) });
+    return;
+  }
+
+  const versionsMatch = /^\/api\/admin\/books\/([^/]+)\/versions$/.exec(path);
+  if (versionsMatch && (method === 'GET' || method === 'POST')) {
+    const admin = requireAdmin(ctx);
+    const id = decodeURIComponent(versionsMatch[1]);
+    if (method === 'GET') {
+      const history = ctx.imports.listVersions(id);
+      const epub = ctx.epubImports;
+      const isEpub = epub.isEpubBook(id);
+      if (isEpub) {
+        const publishedAt = epub.versionPublishedAt(id);
+        if (publishedAt && history.versions[0]?.current) history.versions[0].created_at = publishedAt;
+        const epubDetails = new Map(epub.versionDetails(id).map((entry) => [entry.version, entry]));
+        for (const version of history.versions) {
+          const details = epubDetails.get(version.version);
+          if (!details) continue;
+          version.can_restore = details.can_restore;
+          if (details.restored_from !== null) version.restored_from = details.restored_from;
+        }
+      }
+      json(res, 200, { ...history, can_revise_epub: isEpub && epub.canRevise(id) });
+    } else json(res, 201, { import: await ctx.imports.revise(admin, id) });
+    return;
+  }
+
+  const epubRevision = /^\/api\/admin\/books\/([^/]+)\/epub-revision$/.exec(path);
+  if (epubRevision && method === 'POST') {
+    const admin = requireAdmin(ctx);
+    json(res, 201, { import: await ctx.epubImports.revise(admin, decodeURIComponent(epubRevision[1])) });
+    return;
+  }
+  const bookVersionAction = /^\/api\/admin\/books\/([^/]+)\/versions\/([^/]+)\/(file|restore)$/.exec(path);
+  if (bookVersionAction) {
+    const admin = requireAdmin(ctx);
+    const id = decodeURIComponent(bookVersionAction[1]);
+    const version = Number(bookVersionAction[2]);
+    const action = bookVersionAction[3];
+    if (!/^[1-9]\d*$/u.test(bookVersionAction[2]) || !Number.isSafeInteger(version)) throw new HttpError(400, 'invalid book version');
+    if (action === 'file' && method === 'GET') await sendBookVersion(ctx, admin, id, version);
+    else if (action === 'restore' && method === 'POST') {
+      const body = objectBody(ctx);
+      const { expected_current_version } = body;
+      if (Object.keys(body).length !== 1 || typeof expected_current_version !== 'number' ||
+          !Number.isSafeInteger(expected_current_version) || expected_current_version < 1) {
+        throw new HttpError(400, 'invalid expected current book version');
+      }
+      const importer = ctx.epubImports.isEpubBook(id) ? ctx.epubImports : ctx.imports;
+      const book = await importer.restoreVersion(admin, id, version, expected_current_version, () => assertCurrentAdmin(ctx, admin));
+      enqueueImportedAnalysis(ctx, id, admin.id);
+      json(res, 201, { book });
+    } else throw new HttpError(404, 'not found');
+    return;
+  }
+
+  const deleteBookPath = /^\/api\/admin\/books\/([^/]+)\/delete-permanently$/.exec(path);
+  if (deleteBookPath && method === 'POST') {
+    const admin = requireAdmin(ctx);
+    const id = decodeURIComponent(deleteBookPath[1]);
+    deleteBookPermanently(ctx.db, ctx.readingFileGc, ctx.sharedAudio, admin, id, objectBody(ctx));
+    ctx.aiJobs.abortBook(id);
+    ctx.audioJobs.abortBook(id);
+    ctx.castSuggestions.abortBook(id);
+    void Promise.all([ctx.imports.discardBookDrafts(id), ctx.epubImports.discardBookDrafts(id)]).catch(() => {
+      console.warn('[private-bookshelf] deleted book drafts could not be discarded');
+    });
+    setImmediate(() => {
+      try { ctx.sharedAudio.reclaimUnreferenced(); }
+      catch { console.warn('[private-bookshelf] deleted book audio could not be reclaimed'); }
+    });
+    json(res, 200, { ok: true });
+    return;
+  }
+
+  const adminBookMatch = /^\/api\/admin\/books\/([^/]+)$/.exec(path);
+  if (adminBookMatch) {
+    const admin = requireAdmin(ctx);
+    const bookId = decodeURIComponent(adminBookMatch[1]);
+    const exists = ctx.db.prepare("SELECT 1 FROM books WHERE id = ?").get(bookId);
+    if (!exists) throw new HttpError(404, "book not found");
+    if (method === "PUT") {
+      let input;
+      try { input = parseBookInput(objectBody(ctx), false); }
+      catch (error) { throw new HttpError(400, error instanceof AdminInputError ? error.message : "invalid book"); }
+      const book = updateBook(ctx.db, bookId, input);
+      recordAudit(ctx.db, {
+        actor_id: admin.id, actor_username: admin.username,
+        action: "admin.book.update", target: bookId, outcome: "success",
+      });
+      json(res, 200, { ok: true, book: { ...publicBook(book), enabled: book.enabled, content_hash: book.contentHash } });
+      return;
+    }
+    if (method === "DELETE") {
+      disableBook(ctx.db, bookId);
+      recordAudit(ctx.db, {
+        actor_id: admin.id, actor_username: admin.username,
+        action: "admin.book.disable", target: bookId, outcome: "success",
+      });
+      json(res, 200, { ok: true });
+      return;
+    }
+  }
+
+  if (path === "/api/admin/users" && method === "GET") {
+    requireAdmin(ctx);
+    json(res, 200, { users: listUsers(ctx.db).map(publicAdminUser) });
+    return;
+  }
+
+  if (path === "/api/admin/users" && method === "POST") {
+    const admin = requireAdmin(ctx);
+    let input;
+    try { input = parseUserInput(objectBody(ctx), true); }
+    catch (error) { throw new HttpError(400, error instanceof AdminInputError ? error.message : "invalid user"); }
+    if (ctx.db.prepare("SELECT 1 FROM users WHERE username = ?").get(input.username)) {
+      throw new HttpError(409, "username already exists");
+    }
+    const user = createUser(ctx.db, input);
+    recordAudit(ctx.db, {
+      actor_id: admin.id, actor_username: admin.username,
+      action: "admin.user.create", target: user.id, outcome: "success",
+    });
+    json(res, 201, { user: publicAdminUser(user) });
+    return;
+  }
+
+  const adminUserMatch = /^\/api\/admin\/users\/([^/]+)$/.exec(path);
+  if (adminUserMatch && method === "PUT") {
+    const admin = requireAdmin(ctx);
+    const userId = decodeURIComponent(adminUserMatch[1]);
+    if (!ctx.db.prepare("SELECT 1 FROM users WHERE id = ?").get(userId)) {
+      throw new HttpError(404, "user not found");
+    }
+    let input;
+    let user;
+    try {
+      input = parseUserInput(objectBody(ctx), false);
+      user = updateUser(ctx.db, userId, input);
+    } catch (error) {
+      if (error instanceof AdminInputError) throw new HttpError(400, error.message);
+      throw error;
+    }
+    recordAudit(ctx.db, {
+      actor_id: admin.id, actor_username: admin.username,
+      action: "admin.user.update", target: userId, outcome: "success",
+    });
+    json(res, 200, { ok: true, user: publicAdminUser(user) });
+    return;
+  }
+
+  if (path === "/api/admin/audit" && method === "GET") {
+    const admin = requireAdmin(ctx);
+    const markRead = () => recordAudit(ctx.db, {
+      actor_id: admin.id, actor_username: admin.username,
+      action: AUDIT_ACTIONS.auditRead, outcome: "success",
+    });
+    if (url.searchParams.get('paged') === '1') {
+      try {
+        const page = auditPage(ctx.db, url.searchParams);
+        markRead();
+        json(res, 200, page);
+      } catch (failure) {
+        if (failure instanceof AuditQueryError) throw new HttpError(400, failure.message);
+        throw failure;
+      }
+    } else {
+      const limit = Math.min(500, Math.max(1, Math.trunc(Number(url.searchParams.get('limit'))) || 100));
+      markRead();
+      json(res, 200, { entries: auditReport(ctx.db, limit) });
+    }
+    return;
+  }
+
+  const meMatch = /^\/api\/me\/books\/([^/]+)\/(cast|progress|reader-state)$/.exec(path);
+  if (meMatch) {
+    const bookId = decodeURIComponent(meMatch[1]);
+    const kind = meMatch[2];
+    const { user, book } = requireBook(ctx, bookId);
+    if (kind === 'reader-state') {
+      if (method === 'GET') {
+        requireContentVersion(url.searchParams.get('content_version') ?? undefined, bookVersionToken(book));
+        json(res, 200, { state: ctx.readerState.get(user.id, book) });
+        return;
+      }
+      if (method === 'PUT') {
+        const { content_version, ...delta } = objectBody(ctx);
+        if (content_version === undefined) throw new HttpError(400, 'content_version required');
+        requireContentVersion(content_version, bookVersionToken(book));
+        if (delta.voice_id != null && delta.voice_id !== '@private-bookshelf/book-cast') {
+          const voices = ctx.ttsSettings.managed ? ctx.ttsSettings.publicVoices() : legacyPublicVoices(ctx);
+          if (typeof delta.voice_id !== 'string' || !voices.some(({ id }) => id === delta.voice_id)) {
+            throw new HttpError(400, 'voice not available');
+          }
+        }
+        json(res, 200, { state: ctx.readerState.update(user.id, book, delta) });
+        return;
+      }
+    }
+    if (kind === "cast") {
+      if (method === "GET") {
+        json(res, 200, { cast: getCast(ctx.db, user.id, bookId) });
+        return;
+      }
+      if (method === "PUT") {
+        const body = objectBody(ctx);
+        if (!Array.isArray(body.cast)) throw new HttpError(400, "cast must be an array");
+        const insert = ctx.db.prepare(`INSERT INTO user_cast
+          (user_id, book_id, character_id, voice_id, rate) VALUES (?, ?, ?, ?, ?)
+          ON CONFLICT(user_id, book_id, character_id) DO UPDATE SET
+            voice_id = excluded.voice_id, rate = excluded.rate`);
+        for (const entry of body.cast as unknown[]) {
+          if (typeof entry !== "object" || entry === null) throw new HttpError(400, "invalid cast entry");
+          const item = entry as Record<string, unknown>;
+          const characterId = typeof item.character_id === "string" ? item.character_id : "";
+          const voiceId = typeof item.voice_id === "string" ? item.voice_id : "";
+          const rate = typeof item.rate === "number" ? item.rate : 1;
+          if (!characterId || !voiceId || !getVoice(ctx.db, voiceId)?.enabled || rate < 0.5 || rate > 2) {
+            throw new HttpError(400, "invalid cast entry");
+          }
+          insert.run(user.id, bookId, characterId, voiceId, rate);
+        }
+        recordAudit(ctx.db, {
+          actor_id: user.id, actor_username: user.username,
+          action: AUDIT_ACTIONS.castUpdate, target: bookId, outcome: "success",
+        });
+        json(res, 200, { cast: getCast(ctx.db, user.id, bookId) });
+        return;
+      }
+    }
+    if (kind === "progress" && method === "GET") {
+      requireContentVersion(url.searchParams.get('content_version') ?? undefined, bookVersionToken(book));
+      const progress = ctx.db.prepare(`SELECT chapter, position, cfi, revision FROM user_progress
+        WHERE user_id = ? AND book_id = ?`).get(user.id, bookId);
+      res.setHeader('Cache-Control', 'no-store');
+      json(res, 200, { progress: progress ?? null });
+      return;
+    }
+    if (kind === "progress" && method === "PUT") {
+      const body = objectBody(ctx);
+      requireBookWriteVersion(body.content_version, book);
+      const chapter = typeof body.chapter === "number" ? Math.trunc(body.chapter) : NaN;
+      const position = typeof body.position === "number" ? body.position : NaN;
+      if (!Number.isInteger(chapter) || chapter < 1 || !Number.isFinite(position)) {
+        throw new HttpError(400, "invalid progress");
+      }
+      if (!getChapter(ctx.db, bookId, chapter)) throw new HttpError(404, "chapter not found");
+      const updatedAt = new Date().toISOString();
+      if (body.cfi === undefined && body.revision === undefined) {
+        ctx.db.prepare(`INSERT INTO user_progress (user_id, book_id, chapter, position, updated_at)
+          VALUES (?, ?, ?, ?, ?) ON CONFLICT(user_id, book_id) DO UPDATE SET
+            chapter = excluded.chapter, position = excluded.position, updated_at = excluded.updated_at
+          WHERE user_progress.revision = 0`).run(user.id, bookId, chapter, position, updatedAt);
+        json(res, 200, { ok: true });
+        return;
+      }
+      const { cfi, revision } = body;
+      if (typeof cfi !== 'string' || !cfi.startsWith('epubcfi(') || cfi.length > 4096 ||
+          typeof revision !== 'number' || !Number.isSafeInteger(revision) || revision < 0) {
+        throw new HttpError(400, 'invalid progress location or revision');
+      }
+      const updated = ctx.db.prepare(`INSERT INTO user_progress
+        (user_id, book_id, chapter, position, updated_at, cfi, revision)
+        SELECT ?, ?, ?, ?, ?, ?, 1 WHERE ? = 0 OR EXISTS (
+          SELECT 1 FROM user_progress WHERE user_id = ? AND book_id = ?
+        ) ON CONFLICT(user_id, book_id) DO UPDATE SET
+          chapter = excluded.chapter, position = excluded.position, updated_at = excluded.updated_at,
+          cfi = excluded.cfi, revision = user_progress.revision + 1
+        WHERE user_progress.revision = ? RETURNING revision`)
+        .get(user.id, bookId, chapter, position, updatedAt, cfi, revision, user.id, bookId, revision);
+      if (!updated) throw new HttpError(409, 'reading progress changed');
+      json(res, 200, { ok: true, revision: updated.revision });
+      return;
+    }
+  }
+
+  throw new HttpError(404, "not found");
+}
+
+async function routeBook(ctx: Ctx, method: string, bookId: string, tail: string): Promise<void> {
+  const { res, url, db, config } = ctx;
+  const { user, book } = requireBook(ctx, bookId);
+
+  if (method === "GET" && tail === "") {
+    json(res, 200, { book: publicBook(book) });
+    return;
+  }
+  if (method === 'GET' && tail === 'book-cast') {
+    const status = ctx.bookCast.getPlayback(user, bookId);
+    if (status.reason === 'voice_unavailable') {
+      const revision = ctx.bookCast.getSharedPlayback(user, bookId);
+      if (ctx.sharedAudio.hasRevision({ ...revision, book_id: bookId })) {
+        status.cast_revision_id = revision.cast_revision_id;
+        status.ready = true;
+        status.reason = null;
+      }
+    }
+    json(res, 200, status);
+    return;
+  }
+  if (method === 'POST' && tail === 'book-cast/activity') {
+    const { playback_id, chapter_ordinal, content_version, cast_revision_id, state } = objectBody(ctx);
+    if (!validPlaybackId(playback_id) || typeof chapter_ordinal !== 'number' || !Number.isSafeInteger(chapter_ordinal) ||
+        chapter_ordinal < 1 || !getChapter(db, bookId, chapter_ordinal) || typeof content_version !== 'number' ||
+        typeof cast_revision_id !== 'string' || (state !== 'playing' && state !== 'paused' && state !== 'completed' && state !== 'ended')) {
+      throw new BookCastError('invalid_anchor', 400);
+    }
+    const token = { content_version, cast_revision_id };
+    ctx.bookCast.readerActivity(user, bookId, token, playback_id, chapter_ordinal, state);
+    if (state === 'completed') ctx.sharedAudio.finish(bookId, user.id, playback_id, chapter_ordinal, token);
+    else ctx.sharedAudio.touch(bookId, user.id, playback_id, chapter_ordinal, token, state !== 'playing');
+    json(res, 200, { ok: true });
+    return;
+  }
+  if (method === 'POST' && (tail === 'book-cast/plan' || tail === 'book-cast/speak')) {
+    await routeBookCast(ctx, bookId, user, tail === 'book-cast/speak');
+    return;
+  }
+
+  if (method === 'GET' && tail === 'file') {
+    const stored = db.prepare(`SELECT epub_hash FROM reading_files
+      WHERE book_id = ? AND content_hash = ?`).get(bookId, book.contentHash);
+    let epub: Buffer;
+    if (stored) {
+      epub = await readReadingFile(config.dbPath, String(stored.epub_hash));
+      requireContentVersion(bookVersionToken(book), bookVersionToken(requireBook(ctx, bookId).book));
+    } else {
+      const chapters = listChapters(db, bookId);
+      if (!chapters.length) throw new HttpError(404, 'book has no reading content');
+      epub = readerEpub(book, chapters);
+    }
+    res.setHeader('X-PBS-Content-Version', bookVersionToken(book));
+    binary(res, 200, 'application/epub+zip', epub);
+    return;
+  }
+
+  if (method === "GET" && tail === "chapters") {
+    json(res, 200, { chapters: listChapters(db, bookId).map((chapter) => publicChapter(chapter)) });
+    return;
+  }
+
+  const chapterMatch = /^chapters\/(\d+)$/.exec(tail);
+  if (method === "GET" && chapterMatch) {
+    const chapter = getChapter(db, bookId, Number(chapterMatch[1]));
+    if (!chapter) throw new HttpError(404, "chapter not found");
+    requireContentVersion(url.searchParams.get('content_version') ?? undefined, bookVersionToken(book));
+    json(res, 200, { chapter: { ...publicChapter(chapter, true), content_version: bookVersionToken(book) } });
+    return;
+  }
+
+  if (method === "GET" && tail === "cover") {
+    sendBookCover(ctx, bookId);
+    return;
+  }
+
+  if (method === "POST" && tail === "analysis:ensure") {
+    const job = await ctx.worker.ensure(bookId, user.id);
+    requireContentVersion(job.contentHash, requireBook(ctx, bookId).book.contentHash);
+    recordAudit(ctx.db, {
+      actor_id: user.id, actor_username: user.username,
+      action: AUDIT_ACTIONS.analysisEnsure, target: bookId,
+      outcome: job.status === "ready" ? "success" : "failure",
+      detail: job.analyzerVersion,
+    });
+    json(res, 200, {
+      status: job.status, job_id: job.id, analyzer_version: job.analyzerVersion,
+      error: job.error,
+    });
+    return;
+  }
+
+  if (method === "POST" && tail === "analysis:retry") {
+    const job = await ctx.worker.retry(bookId, user.id);
+    requireContentVersion(job.contentHash, requireBook(ctx, bookId).book.contentHash);
+    recordAudit(ctx.db, {
+      actor_id: user.id, actor_username: user.username,
+      action: AUDIT_ACTIONS.analysisRetry, target: bookId,
+      outcome: job.status === "ready" ? "success" : "failure",
+    });
+    json(res, 200, {
+      status: job.status, job_id: job.id, analyzer_version: job.analyzerVersion,
+      error: job.error,
+    });
+    return;
+  }
+
+  if (method === "GET" && tail === "analysis") {
+    const job = cachedJob(db, bookId, ctx.worker.version) ?? latestJob(db, bookId, ctx.worker.version);
+    const status = job?.status ?? "none";
+    const ready = status === "ready" && job?.analyzerVersion === ctx.worker.version;
+    json(res, 200, {
+      status,
+      analyzer_version: ctx.worker.version,
+      error: job?.error ?? null,
+      ...(ready ? analysisResult(db, bookId) : { characters: [], segments: [] }),
+    });
+    return;
+  }
+
+  if (method === "GET" && tail === "analysis/status") {
+    const job = cachedJob(db, bookId, ctx.worker.version) ?? latestJob(db, bookId, ctx.worker.version);
+    json(res, 200, {
+      status: job?.status ?? "none",
+      analyzer_version: ctx.worker.version,
+      error: job?.error ?? null,
+    });
+    return;
+  }
+
+  throw new HttpError(404, "not found");
+}
+
+function validPlaybackId(value: unknown): value is string {
+  return typeof value === 'string' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(value);
+}
+
+function readCastRange(body: Record<string, unknown>, speak: boolean): BookCastRange {
+  const fields = new Set(['chapter_ordinal', 'source', 'start', 'end', 'content_version', 'cast_revision_id', 'playback_id']);
+  if (speak) for (const key of ['rate', 'sentence_start']) fields.add(key);
+  const { chapter_ordinal, source, start, end, content_version, cast_revision_id } = body;
+  if (Object.keys(body).some((key) => !fields.has(key)) ||
+      typeof chapter_ordinal !== 'number' || typeof start !== 'number' || typeof end !== 'number' ||
+      typeof content_version !== 'number' || (source !== 'heading' && source !== 'text') ||
+      (cast_revision_id !== undefined && typeof cast_revision_id !== 'string')) {
+    throw new BookCastError('invalid_anchor', 400);
+  }
+  return { chapter_ordinal, source, start, end, content_version, cast_revision_id };
+}
+
+async function routeBookCast(ctx: Ctx, bookId: string, user: User, speak: boolean) {
+  const { req, res, db, ttsSettings, ttsRouter, bookCast, castPlayback, sharedAudio, castAudio } = ctx;
+  const body = objectBody(ctx);
+  const range = readCastRange(body, speak);
+  const { playback_id } = body;
+  if (!speak) {
+    if (playback_id !== undefined && !validPlaybackId(playback_id)) throw new BookCastError('invalid_anchor', 400);
+    const plan = bookCast.planReaderChapter(user, bookId, range, playback_id);
+    if (playback_id) sharedAudio.touch(bookId, user.id, playback_id, range.chapter_ordinal, plan);
+    const chapter = getChapter(db, bookId, range.chapter_ordinal)!;
+    const text = plan.source === 'heading' ? chapter.title : chapter.text;
+    const { book } = requireBook(ctx, bookId);
+    const cached = plan.cacheable ? sharedAudio.cachedRanges({
+      ...plan, start: range.start, end: plan.next_offset ?? range.end,
+    }) : [];
+    const pageEnd = plan.next_offset ?? range.end;
+    const audible = /[\p{L}\p{N}\p{S}]/u;
+    const parts = cached.length === 0 ? canonicalBoundaries(text, plan, book.language) : plan.parts.flatMap((part) => {
+      // Reuse recordings at generation boundaries. A leading or trailing
+      // punctuation difference must not require fresh synthesis or repeat speech.
+      const result = [];
+      let cursor = part.start;
+      const gap = (end: number) => canonicalBoundaries(text, {
+        source: plan.source, parts: [{ start: cursor, end, character_id: part.character_id }],
+      }, book.language);
+      for (const clip of cached) {
+        if (clip.end <= cursor || clip.start >= part.end) continue;
+        if (clip.start < cursor && (cursor !== range.start || audible.test(text.slice(clip.start, cursor)))) continue;
+        if (clip.end > part.end && (part.end !== pageEnd || audible.test(text.slice(part.end, clip.end)))) continue;
+        if (clip.start > cursor) result.push(...gap(clip.start));
+        result.push({ ...clip, character_id: part.character_id });
+        cursor = clip.end;
+      }
+      if (cursor < part.end) result.push(...gap(part.end));
+      return result;
+    });
+    json(res, 200, { ...plan, parts });
+    return;
+  }
+  const { rate, sentence_start } = body;
+  if (!range.cast_revision_id || !validPlaybackId(playback_id) ||
+      typeof rate !== 'number' || !Number.isFinite(rate) || rate < 0.5 || rate > 2 ||
+      typeof sentence_start !== 'number' || !Number.isSafeInteger(sentence_start) || sentence_start < 0 || sentence_start >= range.end) {
+    throw new BookCastError('invalid_anchor', 400);
+  }
+  const token = { content_version: range.content_version, cast_revision_id: range.cast_revision_id };
+  const result = bookCast.resolveReaderSegment(user, bookId, { ...range, ...token }, playback_id);
+  const part = result.parts[0];
+  if (!part || result.parts.length !== 1 || result.next_offset !== null || !part.text.trim() ||
+      (sentence_start > range.start && /[\p{L}\p{N}\p{S}]/u.test(part.text.slice(0, sentence_start - range.start)))) {
+    throw new BookCastError('invalid_anchor', 400);
+  }
+  const key: SharedAudioKey = { ...token, book_id: bookId, chapter_ordinal: range.chapter_ordinal, source: result.source,
+    start: range.start, end: range.end };
+  const beforeAttempt = () => {
+    const current = ctx.sessions.authenticate(bearerToken(req.headers.authorization));
+    if (current?.id !== user.id) throw new HttpError(401, 'authentication required');
+    bookCast.assertReaderCurrent(current, bookId, token, playback_id, range.chapter_ordinal);
+  };
+  const affinity = JSON.stringify([user.id, bookId, result.cast_revision_id, playback_id, range.chapter_ordinal]);
+  const role = part.voice_id === result.narration_voice_id ? null : part.character_id;
+  const roleKey = JSON.stringify(role);
+  const previous = castPlayback.get(affinity, roleKey);
+  const sentence = range.source === 'heading' ? -sentence_start - 1 : sentence_start;
+  const retainVoice = !!previous && (result.fallback === 'hold' ||
+    (range.start > sentence_start && previous.sentenceStart === sentence));
+  const canUseVoice = (voice: string | null) => !retainVoice || previous?.voiceId === voice;
+  const send = (audio: SynthesisResult, actualVoiceId: string | null, cacheHit: boolean) => {
+    beforeAttempt();
+    bookCast.readerActivity(user, bookId, token, playback_id, range.chapter_ordinal, 'playing');
+    sharedAudio.touch(bookId, user.id, playback_id, range.chapter_ordinal, token);
+    sharedAudio.recordPlayback(key, user.id, { cacheHit, durationMs: wavDuration(audio.audio) });
+    if (actualVoiceId) castPlayback.put(affinity, roleKey, { voiceId: actualVoiceId, sentenceStart: sentence });
+    res.setHeader('X-PBS-Audio-Rate', 'client');
+    res.setHeader('X-PBS-Audio-Source', cacheHit ? 'shared' : 'live');
+    replyAudio(res, audio);
+  };
+  const cached = result.cacheable === false ? null : sharedAudio.get(key);
+  if (cached) {
+    if (cached.record.inherited || canUseVoice(cached.record.actual_voice_id)) {
+      const release = () => { res.off('finish', release); res.off('close', release); cached.release(); };
+      res.once('finish', release);
+      res.once('close', release);
+      try {
+        send({ audio: cached.audio, contentType: cached.contentType, provider: cached.record.provider ?? 'shared' },
+          cached.record.inherited ? null : cached.record.actual_voice_id, true);
+      } catch (error) { release(); throw error; }
+      return;
+    }
+    cached.release();
+  }
+
+  if (!ttsRouter) throw new HttpError(503, 'managed TTS is not configured');
+  const text = part.text.trim();
+  const chars = [...text].length;
+  if (ctx.config.ttsMonthlyCharLimit > 0 && monthlyCharsUsed(db, user.id) + chars > ctx.config.ttsMonthlyCharLimit) {
+    throw new HttpError(429, 'monthly TTS character budget exceeded');
+  }
+  sharedAudio.touch(bookId, user.id, playback_id, range.chapter_ordinal, token);
+  const pinned = result.cacheable === false ? undefined : sharedAudio.chapterVoice(key, roleKey)?.actual_voice_id;
+  const request = {
+    voiceId: part.voice_id, bookId, userId: user.id, text, rate: 1, format: DEFAULT_FORMAT, castAssigned: true,
+    preferredVoiceId: previous?.voiceId ?? pinned, keepVoice: retainVoice,
+    signal: responseSignal(res), beforeAttempt,
+  } satisfies ManagedSpeakRequest;
+  const onSynthesis = (audio: ManagedSynthesisResult) => {
+    recordUsage(db, user.id, audio.provider, chars);
+    recordAudit(db, { actor_id: user.id, actor_username: user.username, action: AUDIT_ACTIONS.speak,
+      target: bookId, outcome: 'success', detail: `chars=${chars}; mode=cast` });
+  };
+  const candidates = ttsSettings.resolveTarget(part.voice_id, { admin: true })?.candidates
+    .filter(({ account }) => ttsSettings.canSendBook(bookId, account.id)) ?? [];
+  if (castAudio && result.cacheable !== false && !cached && (!retainVoice || pinned === previous?.voiceId) &&
+      (sharedAudio.isWriting(key) || (candidates.length > 0 && candidates.every(({ account }) => account.allowStorage)))) {
+    try {
+      const { audio, cacheHit } = await castAudio.generateShared(key, role, request, onSynthesis);
+      if (canUseVoice(audio.actualVoiceId)) {
+        send(audio, audio.actualVoiceId, cacheHit);
+        return;
+      }
+    } catch (error) {
+      if (!(error instanceof ManagedTtsRoutingError) || error.code !== 'no_candidate') throw error;
+    }
+  }
+  const audio = await ttsRouter.speak(request);
+  onSynthesis(audio);
+  send(audio, audio.actualVoiceId, false);
+}
+
+function wavDuration(audio: Buffer): number {
+  let bytesPerSecond = 0;
+  for (let offset = 12; offset + 8 <= audio.length;) {
+    const size = audio.readUInt32LE(offset + 4);
+    const type = audio.toString('ascii', offset, offset + 4);
+    if (type === 'fmt ' && size >= 16 && offset + 24 <= audio.length) bytesPerSecond = audio.readUInt32LE(offset + 16);
+    if (type === 'data' && bytesPerSecond > 0) return Math.round(Math.min(size, audio.length - offset - 8) * 1000 / bytesPerSecond);
+    offset += 8 + size + (size % 2);
+  }
+  return 0;
+}
+
+const SPEECH_ANCHOR_FIELDS = new Set([
+  'book_id', 'content_version', 'voice_id', 'rate', 'chapter_ordinal', 'source', 'start', 'end',
+]);
+
+function readSpeechAnchor(body: Record<string, unknown>) {
+  const { book_id, content_version, voice_id, rate, chapter_ordinal, source, start, end } = body;
+  if (Object.keys(body).some((key) => !SPEECH_ANCHOR_FIELDS.has(key)) ||
+      typeof book_id !== 'string' || !book_id ||
+      typeof content_version !== 'string' || !content_version || content_version.length > 128 ||
+      typeof voice_id !== 'string' || !voice_id || (rate !== undefined && typeof rate !== 'number') ||
+      typeof chapter_ordinal !== 'number' || !Number.isSafeInteger(chapter_ordinal) || chapter_ordinal < 1 ||
+      (source !== 'heading' && source !== 'text') ||
+      typeof start !== 'number' || !Number.isSafeInteger(start) || start < 0 ||
+      typeof end !== 'number' || !Number.isSafeInteger(end) || end <= start) {
+    throw new HttpError(400, 'invalid speech anchor');
+  }
+  return { book_id, chapter_ordinal, source, start, end } as const;
+}
+
+function resolveSpeechAnchor(db: DatabaseSync, anchor: ReturnType<typeof readSpeechAnchor>, maxChars: number): string {
+  const chapter = getChapter(db, anchor.book_id, anchor.chapter_ordinal);
+  if (!chapter) throw new HttpError(404, 'chapter not found');
+  const source = anchor.source === 'heading' ? chapter.title : chapter.text;
+  if (anchor.end > source.length) throw new HttpError(400, 'invalid speech anchor');
+  if (anchor.end - anchor.start > maxChars * 2) throw new HttpError(400, `text must be 1–${maxChars} characters`);
+  const text = source.slice(anchor.start, anchor.end);
+  if (!text.isWellFormed()) throw new HttpError(400, 'invalid speech anchor');
+  return text;
+}
+
+async function routeSpeak(ctx: Ctx, streaming: boolean): Promise<void> {
+  const { req, res, db, config, ttsRouter } = ctx;
+  const user = requireUser(ctx);
+  const body = objectBody(ctx);
+  const bookId = typeof body.book_id === 'string' ? body.book_id : null;
+  if (body.book_id !== undefined && !bookId) throw new HttpError(400, 'invalid book_id');
+  if (streaming && !ttsRouter) throw new HttpError(400, 'streaming requires an eligible voice');
+  const anchored = streaming || (ttsRouter !== null && bookId !== null) ||
+    ['chapter_ordinal', 'source', 'start', 'end'].some((key) => Object.hasOwn(body, key));
+  const anchor = anchored ? readSpeechAnchor(body) : null;
+  if (bookId === null && body.content_version !== undefined) throw new HttpError(400, 'book_id required for content version');
+
+  const voiceId = typeof body.voice_id === 'string' ? body.voice_id : '';
+  const rate = typeof body.rate === 'number' ? body.rate : 1;
+  const format = streaming ? TTS_STREAM_FORMAT : typeof body.format === 'string' ? body.format : DEFAULT_FORMAT;
+  if (!Number.isFinite(rate) || rate < 0.5 || rate > 2) throw new HttpError(400, 'rate must be 0.5–2');
+  const voice = ttsRouter ? null : getVoice(db, voiceId);
+  if (!ttsRouter && (!voice || !voice.enabled)) throw new HttpError(400, 'unknown or disabled voice_id');
+
+  // Recheck the shared ACL and content version before every provider attempt and audio delivery.
+  const checkBook = () => {
+    if (bookId === null) return;
+    const current = ctx.sessions.authenticate(bearerToken(req.headers.authorization));
+    if (current?.id !== user.id) throw new HttpError(401, 'authentication required');
+    const book = readableBook(db, current, bookId);
+    if (!book) {
+      recordAudit(db, {
+        actor_id: user.id, actor_username: user.username,
+        action: AUDIT_ACTIONS.speakDenied, target: knownAuditBook(db, bookId), outcome: "denied",
+      });
+      throw new HttpError(404, "book not found");
+    }
+    requireBookWriteVersion(body.content_version, book);
+  };
+  checkBook();
+
+  const maxChars = streaming ? 240 : 2000;
+  const text = anchor ? resolveSpeechAnchor(db, anchor, maxChars) : typeof body.text === 'string' ? body.text.trim() : '';
+  const chars = [...text].length;
+  if (!text.trim() || chars > maxChars) throw new HttpError(400, `text must be 1–${maxChars} characters`);
+  if (ttsRouter && bookId === null && text !== TTS_PREVIEW) throw new HttpError(400, 'book_id required for custom speech');
+
+  if (config.ttsMonthlyCharLimit > 0) {
+    const used = monthlyCharsUsed(db, user.id);
+    if (used + chars > config.ttsMonthlyCharLimit) {
+      throw new HttpError(429, "monthly TTS character budget exceeded");
+    }
+  }
+
+  const signal = responseSignal(res);
+  const track = (provider: string) => {
+    recordUsage(db, user.id, provider, chars);
+    recordAudit(db, { actor_id: user.id, actor_username: user.username,
+      action: AUDIT_ACTIONS.speak, target: bookId, outcome: 'success', detail: `chars=${chars}` });
+  };
+  const request = { voiceId, bookId, userId: user.id, text, rate, format, signal, beforeAttempt: checkBook };
+  if (streaming && ttsRouter) {
+    await ttsRouter.speakStream(request, (audio) => relayPcm(res, audio, signal, checkBook));
+    track('azure');
+    return;
+  }
+  let result: SynthesisResult;
+  if (ttsRouter) {
+    result = await ttsRouter.speak(request);
+  } else {
+    if (config.ttsProvider === 'disabled' || !voice) throw new HttpError(503, 'speech is not configured');
+    try {
+      const provider = providerForVoice(voice, config);
+      result = await trackUnmanagedTtsAttempt(db, { provider: provider.id, voiceId, bookId, userId: user.id, chars, signal },
+        () => provider.synthesize({ text, voice, rate, format }, signal));
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'synthesis failed';
+      if (message.startsWith('unsupported format') || message.startsWith('format ') || message.includes('not available')) {
+        throw new HttpError(400, message);
+      }
+      throw new HttpError(502, 'synthesis provider failed');
+    }
+  }
+
+  track(result.provider);
+  checkBook();
+  replyAudio(res, result);
+}

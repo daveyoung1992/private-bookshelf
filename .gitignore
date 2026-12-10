@@ -1,0 +1,88 @@
+# Secrets / runtime credentials
+.env
+.env.*
+*.key
+*.pem
+tts.env
+tokens.json
+tokens.verify.json
+admin-credentials.json
+azure.env
+azure-monitor.env
+service.env
+SECRETS.sha256
+
+# Runtime data / generated state
+state/
+usage.jsonl
+admin-audit.jsonl
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+backups/
+snapshots/
+covers/
+books/
+data/
+
+# Build / dependencies / caches
+node_modules/
+out/
+dist/
+dist-*/
+build/
+target/
+.turbo/
+.next/
+*.tsbuildinfo
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+*.log
+logs/
+*.tgz
+*.tar.gz
+
+# The env templates are intentionally tracked (placeholders / public build config only).
+!.env.example
+!server/.env.example
+# Upstream Reader build profile: public build config only, no credentials.
+!client/apps/readest-app/.env.moke-reader
+
+# `setup-vendors` copies these prebuilt WASM/JS assets out of the vendored
+# simplecc-wasm tree; they are source inputs for the build, not build output.
+!client/vendor/simplecc-wasm/dist/
+!client/vendor/simplecc-wasm/dist/web/
+!client/vendor/simplecc-wasm/dist/web/*
+# Dictionary extracts and test data stay out. Keep the empty demo resource directory marker.
+client/vendor/js-mdict/example/js-mdict-demo/dict-tests/*.html
+!client/vendor/js-mdict/example/js-mdict-demo/resources/
+!client/vendor/js-mdict/example/js-mdict-demo/resources/.gitkeep
+
+# Editors / OS
+.DS_Store
+.idea/
+.vscode/*
+!.vscode/extensions.json
+
+# Font files (never commit)
+*.woff
+*.woff2
+*.ttf
+*.otf
+*.pfb
+
+# Model weights / media samples (never commit)
+*.bin
+*.safetensors
+*.onnx
+*.pt
+*.wav
+*.mp3
+*.ogg
+*.m4a

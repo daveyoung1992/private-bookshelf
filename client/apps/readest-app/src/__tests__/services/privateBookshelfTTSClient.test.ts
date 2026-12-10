@@ -1,0 +1,1171 @@
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import {
+  BOOK_CAST_VOICE,
+  PrivateBookshelfTTSClient,
+  MAX_UTTERANCE_CODE_POINTS,
+  splitUtterance,
+} from '@/services/privateBookshelf/PrivateBookshelfTTSClient';
+import {
+  registerPrivateBookshelfTTSClient,
+  unregisterPrivateBookshelfTTSClient,
+  hasPrivateBookshelfTTSClient,
+  createPrivateBookshelfTTSClient,
+  registerPrivateBookshelfBookIdResolver,
+  unregisterPrivateBookshelfBookIdResolver,
+  resolvePrivateBookshelfBookId,
+  useDefaultPrivateBookshelfTTSClient,
+} from '@/services/privateBookshelf/registerTTSClient';
+import { saveHostConfig } from '@/services/privateBookshelf/config';
+import { loadSession, saveSession } from '@/services/privateBookshelf/session';
+import { TTSController } from '@/services/tts/TTSController';
+import type { TTSClient } from '@/services/tts/TTSClient';
+import { ApiError, PrivateBookshelfApi } from '@/services/privateBookshelf/api';
+import { getRunningPcmContext } from '@/services/privateBookshelf/pcmStream';
+import type { BookCastPlan, BookCastPlanInput, Voice } from '@/services/privateBookshelf/types';
+
+vi.mock('@/services/privateBookshelf/pcmStream', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@/services/privateBookshelf/pcmStream')>(),
+  getRunningPcmContext: vi.fn(),
+}));
+
+const voices: Voice[] = [
+  { id: 'zh-female-1', label: '女声', language: 'zh-CN', gender: 'female', provider: 'mock', formats: ['audio/x-wav'], enabled: true },
+  { id: 'zh-male-1', label: '男声', language: 'zh-CN', gender: 'male', provider: 'mock', formats: ['audio/x-wav'], enabled: true },
+];
+
+function wavBytes(): ArrayBuffer {
+  const buffer = new ArrayBuffer(44);
+  const view = new DataView(buffer);
+  const ascii = (offset: number, text: string) => {
+    for (let i = 0; i < text.length; i++) view.setUint8(offset + i, text.charCodeAt(i));
+  };
+  ascii(0, 'RIFF'); view.setUint32(4, 36, true);
+  ascii(8, 'WAVE'); ascii(12, 'fmt '); view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true); view.setUint16(22, 1, true);
+  view.setUint32(24, 24000, true); view.setUint32(28, 48000, true);
+  view.setUint16(32, 2, true); view.setUint16(34, 16, true);
+  ascii(36, 'data'); view.setUint32(40, 0, true);
+  return buffer;
+}
+
+/** Controllable HTMLAudioElement stand-in with the events the client uses. */
+class FakeAudio {
+  onended: (() => void) | null = null;
+  onerror: (() => void) | null = null;
+  src = '';
+  currentTime = 0;
+  paused = false;
+  play = vi.fn().mockResolvedValue(undefined);
+  pause = vi.fn(() => { this.paused = true; });
+  finish() { this.onended?.(); }
+  fail() { this.onerror?.(); }
+}
+
+class FakeBufferSource {
+  playbackRate = { value: 1 };
+  onended: (() => void) | null = null;
+  start = vi.fn<(when: number, offset: number) => void>();
+  stop = vi.fn();
+  connect = vi.fn();
+  disconnect = vi.fn();
+}
+
+function mockBufferedContext() {
+  const sources: FakeBufferSource[] = [];
+  const context = {
+    currentTime: 0,
+    state: 'running',
+    destination: {},
+    decodeAudioData: vi.fn<(bytes: ArrayBuffer) => Promise<{ duration: number }>>().mockResolvedValue({ duration: 4 }),
+    createBufferSource: () => {
+      const source = new FakeBufferSource();
+      sources.push(source);
+      return source;
+    },
+  };
+  vi.mocked(getRunningPcmContext).mockResolvedValue(context as unknown as AudioContext);
+  return { context, sources };
+}
+
+describe('PrivateBookshelf speech authentication', () => {
+  it('renews an expiring login once before submitting concurrent speech requests', async () => {
+    let session = { accessToken: 'old', refreshToken: 'refresh', accessExpiresAt: Date.now() - 1 };
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).endsWith('/refresh')) {
+        return Response.json({ access_token: 'new', refresh_token: 'rotated', access_expires_in_ms: 60000 });
+      }
+      expect(new Headers(init?.headers).get('Authorization')).toBe('Bearer new');
+      return new Response(new Uint8Array([0]), { headers: { 'content-type': 'audio/wav' } });
+    });
+    const api = new PrivateBookshelfApi({
+      host: { baseUrl: 'https://books.example.org' }, session: () => session,
+      onSessionRefreshed: (next) => { session = { ...next, accessExpiresAt: next.accessExpiresAt ?? 0 }; },
+      fetchImpl,
+    });
+    const speech = { text: '读一句。', voiceId: 'zh-female-1', bookId: 'book-test' };
+    await Promise.all([api.speak(speech), api.speak(speech)]);
+    expect(fetchImpl.mock.calls.map(([url]) => new URL(String(url)).pathname)).toEqual([
+      '/api/auth/refresh', '/api/tts/speak', '/api/tts/speak',
+    ]);
+  });
+
+  it('does not send speech again when the POST receives a 401', async () => {
+    const fetchImpl = vi.fn().mockResolvedValue(new Response(null, { status: 401 }));
+    const api = new PrivateBookshelfApi({
+      host: { baseUrl: 'https://books.example.org' },
+      session: () => ({ accessToken: 'old', refreshToken: 'refresh' }), fetchImpl,
+    });
+    await expect(api.speak({ text: '读一句。', voiceId: 'zh-female-1', bookId: 'book-test' }))
+      .rejects.toMatchObject({ status: 401 });
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
+  it('accepts cast plan callers with or without a playback UUID', async () => {
+    const fetchImpl = vi.fn(async (_url: RequestInfo | URL, _init?: RequestInit) => Response.json({}));
+    const api = new PrivateBookshelfApi({ host: { baseUrl: 'https://books.example.org' }, session: () => null, fetchImpl });
+    const range = { content_version: 1, chapter_ordinal: 1, source: 'text' as const, start: 0, end: 2 };
+    const signal = new AbortController().signal;
+    const playbackId = crypto.randomUUID();
+
+    await api.planBookCast('book-1', range, signal);
+    await api.planBookCast('book-1', { ...range, playback_id: playbackId, cast_revision_id: 'cast-a' }, signal);
+
+    expect(fetchImpl.mock.calls.map(([url, init]) => [new URL(String(url)).pathname, init?.method, JSON.parse(String(init?.body))]))
+      .toEqual([
+        ['/api/books/book-1/book-cast/plan', 'POST', range],
+        ['/api/books/book-1/book-cast/plan', 'POST', { ...range, playback_id: playbackId, cast_revision_id: 'cast-a' }],
+      ]);
+  });
+});
+
+describe('PrivateBookshelfTTSClient', () => {
+  let api: { capabilities: ReturnType<typeof vi.fn>; voices: ReturnType<typeof vi.fn>; speak: ReturnType<typeof vi.fn> };
+  let fakeAudio: FakeAudio;
+  let createAudio: (url: string) => HTMLAudioElement;
+
+  beforeEach(() => {
+    localStorage.clear();
+    api = {
+      capabilities: vi.fn().mockResolvedValue({ capabilities: {} }),
+      voices: vi.fn().mockResolvedValue(voices),
+      speak: vi.fn().mockResolvedValue({ audio: wavBytes(), contentType: 'audio/x-wav' }),
+    };
+    fakeAudio = new FakeAudio();
+    createAudio = vi.fn(() => fakeAudio as unknown as HTMLAudioElement);
+    vi.spyOn(window.URL, 'createObjectURL').mockReturnValue('blob:pbs-test');
+    vi.spyOn(window.URL, 'revokeObjectURL').mockImplementation(() => undefined);
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.mocked(getRunningPcmContext).mockReset();
+    unregisterPrivateBookshelfTTSClient();
+    unregisterPrivateBookshelfBookIdResolver();
+    localStorage.clear();
+  });
+
+  const makeClient = (bookId?: string) => new PrivateBookshelfTTSClient(
+    api as unknown as PrivateBookshelfApi,
+    { bookId, createAudio },
+  );
+
+  it('initializes from the server voice catalog and picks a zh voice', async () => {
+    const client = makeClient();
+    expect(await client.init()).toBe(true);
+    expect(client.getVoiceId()).toBe('zh-female-1');
+    expect((await client.getAllVoices()).map((v) => v.id)).toEqual(['zh-female-1', 'zh-male-1']);
+    expect((await client.getVoices('zh')).flatMap((g) => g.voices.map((v) => v.id)))
+      .toEqual(['zh-female-1', 'zh-male-1']);
+  });
+
+  it('keeps the saved single voice through controller initialization when cast is ready', async () => {
+    const bookCast = vi.fn().mockResolvedValue({ ready: true });
+    const onVoiceChanged = vi.fn();
+    const client = new PrivateBookshelfTTSClient({ ...api, bookCast } as unknown as PrivateBookshelfApi, {
+      bookId: 'book-1', contentVersion: 'v1:hash', enableBookCast: true,
+      initialVoiceId: 'zh-male-1', onVoiceChanged,
+    });
+    registerPrivateBookshelfTTSClient(async () => client);
+    const controller = new TTSController(null, {} as never);
+    try {
+      await controller.init();
+      await controller.setLang('en');
+      await controller.setRate(1.5);
+      expect(controller.getVoiceId()).toBe('zh-male-1');
+      expect((await client.getAllVoices()).map((voice) => voice.id)).toContain(BOOK_CAST_VOICE);
+      await controller.stop();
+      expect(onVoiceChanged).not.toHaveBeenCalled();
+    } finally {
+      controller.detachView();
+      await controller.shutdown();
+    }
+  });
+
+  it('keeps the saved cast choice until the book makes it available again', async () => {
+    const bookCast = vi.fn().mockResolvedValueOnce({ ready: false }).mockResolvedValueOnce({ ready: true });
+    const onVoiceChanged = vi.fn();
+    const onCastStatus = vi.fn();
+    const client = new PrivateBookshelfTTSClient({ ...api, bookCast } as unknown as PrivateBookshelfApi, {
+      bookId: 'book-1', contentVersion: 'v1:hash', enableBookCast: true,
+      initialVoiceId: BOOK_CAST_VOICE, onVoiceChanged, onCastStatus,
+    });
+
+    expect(await client.init()).toBe(true);
+    expect(client.getVoiceId()).toBe('zh-female-1');
+    expect(onCastStatus).toHaveBeenLastCalledWith(expect.stringContaining('重新选择音色'));
+    await client.setVoice(BOOK_CAST_VOICE);
+    expect(client.getVoiceId()).toBe('zh-female-1');
+    await client.shutdown();
+
+    expect(await client.init()).toBe(true);
+    expect(client.usesBookCast()).toBe(true);
+    expect(onCastStatus).toHaveBeenLastCalledWith('');
+    expect(onVoiceChanged).not.toHaveBeenCalled();
+  });
+
+  it.each(['missing', 'disabled'])('lets the reader adopt the active default for a %s saved voice', async (availability) => {
+    const onVoiceChanged = vi.fn();
+    const onCastStatus = vi.fn();
+    const initialVoiceId = 'zh-male-1';
+    const catalog = [voices[0]!];
+    if (availability === 'disabled') catalog.push({ ...voices[1]!, enabled: false });
+    api.voices.mockResolvedValue(catalog);
+    const client = new PrivateBookshelfTTSClient(api as unknown as PrivateBookshelfApi, {
+      createAudio, initialVoiceId, onVoiceChanged, onCastStatus,
+    });
+
+    expect(await client.init()).toBe(true);
+    const pending = client.speak('试读。', new AbortController().signal).next();
+    await vi.waitFor(() => expect(fakeAudio.play).toHaveBeenCalledOnce());
+    expect(api.speak).toHaveBeenCalledWith(expect.objectContaining({ voiceId: 'zh-female-1' }));
+    expect(onCastStatus).toHaveBeenLastCalledWith(expect.stringContaining('重新选择音色'));
+    await client.setVoice(initialVoiceId);
+    expect(onVoiceChanged).not.toHaveBeenCalled();
+
+    const selected = client.setVoice('zh-female-1');
+    expect(onVoiceChanged).toHaveBeenCalledExactlyOnceWith('zh-female-1');
+    await selected;
+    await client.setVoice('zh-female-1');
+    expect(onVoiceChanged).toHaveBeenCalledOnce();
+    expect(onCastStatus).toHaveBeenLastCalledWith('');
+    expect(fakeAudio.pause).not.toHaveBeenCalled();
+    fakeAudio.finish();
+    expect((await pending).value?.code).toBe('end');
+
+    api.voices.mockResolvedValue(voices);
+    expect(await client.init()).toBe(true);
+    expect(client.getVoiceId()).toBe('zh-female-1');
+  });
+
+  it('saves an explicit change once and ignores selections after switching books', async () => {
+    const session = new AbortController();
+    const onVoiceChanged = vi.fn();
+    const client = new PrivateBookshelfTTSClient(api as unknown as PrivateBookshelfApi, {
+      initialVoiceId: 'zh-female-1', onVoiceChanged, sessionSignal: session.signal,
+    });
+    expect(await client.init()).toBe(true);
+    await client.setVoice('zh-female-1');
+    expect(onVoiceChanged).not.toHaveBeenCalled();
+    const selected = client.setVoice('zh-male-1');
+    expect(onVoiceChanged).toHaveBeenCalledExactlyOnceWith('zh-male-1');
+    await selected;
+    session.abort();
+    await client.setVoice('zh-female-1');
+    expect(client.getVoiceId()).toBe('zh-male-1');
+    expect(onVoiceChanged).toHaveBeenCalledOnce();
+  });
+
+  it('fails init when every catalog voice is disabled', async () => {
+    api.voices.mockResolvedValue([{ ...voices[0]!, enabled: false }]);
+    const client = makeClient();
+    expect(await client.init()).toBe(false);
+    expect(client.getVoiceId()).toBe('');
+    expect(await client.getAllVoices()).toEqual([]);
+  });
+
+  it('sends book_id and yields end only after playback finishes', async () => {
+    const client = makeClient('book-1');
+    await client.init();
+    const iter = client.speak('<speak>你好 <mark name="m1"/>世界</speak>', new AbortController().signal);
+    const pending = iter.next();
+    await vi.waitFor(() => expect(fakeAudio.play).toHaveBeenCalledTimes(1));
+    expect(api.speak).toHaveBeenCalledWith(expect.objectContaining({
+      text: '你好 世界', voiceId: 'zh-female-1', bookId: 'book-1',
+    }));
+    let settled = false;
+    void pending.then(() => { settled = true; });
+    await Promise.resolve();
+    expect(settled).toBe(false);
+    fakeAudio.finish();
+    expect((await pending).value?.code).toBe('end');
+    expect(createAudio).toHaveBeenCalledTimes(1);
+  });
+
+  it('preloads without creating an Audio element, then reuses the cached result', async () => {
+    const client = makeClient();
+    await client.init();
+    const ssml = '<speak>预取一句</speak>';
+    const codes: string[] = [];
+    for await (const event of client.speak(ssml, new AbortController().signal, true)) codes.push(event.code);
+    expect(codes).toEqual(['end']);
+    expect(createAudio).not.toHaveBeenCalled();
+    expect(api.speak).toHaveBeenCalledTimes(1);
+    // A real speak of the same SSML reuses the prefetched bytes.
+    const iter = client.speak(ssml, new AbortController().signal);
+    const pending = iter.next();
+    await vi.waitFor(() => expect(fakeAudio.play).toHaveBeenCalledTimes(1));
+    expect(api.speak).toHaveBeenCalledTimes(1);
+    fakeAudio.finish();
+    expect((await pending).value?.code).toBe('end');
+  });
+
+  it('starts one same-chapter request when play resolves and reuses it on natural handover', async () => {
+    const client = makeClient('book-1');
+    await client.init();
+    const firstPlay = Promise.withResolvers<void>();
+    const secondAudio = Promise.withResolvers<{ audio: ArrayBuffer; contentType: string }>();
+    fakeAudio.play.mockReturnValueOnce(firstPlay.promise);
+    api.speak.mockResolvedValueOnce({ audio: wavBytes(), contentType: 'audio/x-wav' })
+      .mockReturnValueOnce(secondAudio.promise);
+    const firstSignal = new AbortController();
+    const first = client.speakWithLookahead('<speak>标题</speak>', firstSignal.signal, '<speak>第一段。</speak>').next();
+    await vi.waitFor(() => expect(fakeAudio.play).toHaveBeenCalledOnce());
+    expect(api.speak).toHaveBeenCalledOnce();
+    firstPlay.resolve();
+    await vi.waitFor(() => expect(api.speak).toHaveBeenCalledTimes(2));
+    expect(api.speak.mock.lastCall?.[0].text).toBe('第一段。');
+    expect(createAudio).toHaveBeenCalledOnce();
+    fakeAudio.finish();
+    expect((await first).value?.code).toBe('end');
+
+    firstSignal.abort();
+    await client.stop(true, true);
+    const second = client.speakWithLookahead('<speak>第一段。</speak>', new AbortController().signal, '<speak>第二段。</speak>').next();
+    expect(api.speak).toHaveBeenCalledTimes(2);
+    expect(api.speak.mock.lastCall?.[0].signal.aborted).toBe(false);
+    secondAudio.resolve({ audio: wavBytes(), contentType: 'audio/x-wav' });
+    await vi.waitFor(() => expect(api.speak).toHaveBeenCalledTimes(3));
+    expect(fakeAudio.play).toHaveBeenCalledTimes(2);
+    expect(api.speak.mock.lastCall?.[0].text).toBe('第二段。');
+    fakeAudio.finish();
+    expect((await second).value?.code).toBe('end');
+    await client.shutdown();
+  });
+
+  it('sends Qwen only original UTF-16 anchors and keeps one same-chapter lookahead', async () => {
+    const firstText = '甲'.repeat(239) + '𠀀乙。';
+    const secondText = '正文。';
+    const text = `${firstText}\n\n${secondText}`;
+    const doc = new DOMParser().parseFromString(`<p>${firstText}</p><p>${secondText}</p>`, 'text/html');
+    const marks = [...doc.querySelectorAll('p')].map((element, index) => {
+      const range = doc.createRange();
+      range.selectNodeContents(element);
+      return { chapter: 3, mark: String(index), range };
+    });
+    const post = vi.fn((_body: Record<string, unknown>) => new Response(wavBytes()));
+    const chapterRequest = vi.fn(() => Response.json({ chapter: { ordinal: 3, title: '第三章', text } }));
+    const anchoredApi = new PrivateBookshelfApi({
+      host: { baseUrl: 'https://books.example.org' }, session: () => ({ accessToken: 'test', refreshToken: 'test-refresh' }),
+      fetchImpl: async (input, init) => {
+        const url = new URL(String(input));
+        if (url.pathname === '/api/capabilities') return Response.json({ capabilities: { anchor_speech: true } });
+        if (url.pathname === '/api/voices') return Response.json({ voices: [{ ...voices[0], provider: 'qwen' }] });
+        if (url.pathname === '/api/books/book-1/chapters/3') {
+          expect(url.searchParams.get('content_version')).toBe('v1:test');
+          return chapterRequest();
+        }
+        expect(url.pathname).toBe('/api/tts/speak');
+        return post(JSON.parse(String(init?.body)));
+      },
+    });
+    const client = new PrivateBookshelfTTSClient(anchoredApi, { bookId: 'book-1', contentVersion: 'v1:test', createAudio });
+    expect(await client.init()).toBe(true);
+    expect(client.usesSpeechAnchor()).toBe(true);
+    const signal = new AbortController().signal;
+    const onMark = vi.fn();
+    const playStarted = Promise.withResolvers<void>();
+    fakeAudio.play.mockReturnValueOnce(playStarted.promise);
+    const first = client.speakAnchored([marks[0]!], signal, onMark, async () => marks[1]).next();
+    await vi.waitFor(() => expect(fakeAudio.play).toHaveBeenCalledOnce());
+    expect(post).toHaveBeenCalledOnce();
+    playStarted.resolve();
+    await vi.waitFor(() => expect(post).toHaveBeenCalledTimes(2));
+    expect(onMark.mock.calls).toEqual([['0']]);
+    fakeAudio.finish();
+    await vi.waitFor(() => expect(post).toHaveBeenCalledTimes(3));
+    fakeAudio.finish();
+    expect((await first).value).toEqual({ code: 'end' });
+    await client.stop(true, true);
+
+    const nextChapter = vi.fn(async () => ({ ...marks[0]!, chapter: 4 }));
+    const last = client.speakAnchored([marks[1]!], signal, onMark, nextChapter).next();
+    await vi.waitFor(() => expect(fakeAudio.play).toHaveBeenCalledTimes(3));
+    expect(nextChapter).not.toHaveBeenCalled();
+    fakeAudio.finish();
+    expect((await last).value).toEqual({ code: 'end' });
+    expect(chapterRequest).toHaveBeenCalledOnce();
+    const base = { book_id: 'book-1', content_version: 'v1:test', voice_id: 'zh-female-1', rate: 1, chapter_ordinal: 3, source: 'text' };
+    expect(post.mock.calls.map(([body]) => body)).toEqual([
+      { ...base, start: 0, end: 239 },
+      { ...base, start: 239, end: firstText.length },
+      { ...base, start: firstText.length + 2, end: text.length },
+    ]);
+    expect(onMark.mock.calls).toEqual([['0'], ['1']]);
+    await client.shutdown();
+  });
+
+  it('surfaces unaligned chapter text and range-less selections without sending speech', async () => {
+    const chapter = vi.fn().mockResolvedValue({ ordinal: 2, title: '第二章', text: '服务端正文。' });
+    const onCastStatus = vi.fn();
+    const client = new PrivateBookshelfTTSClient({
+      ...api, chapter, capabilities: async () => ({ capabilities: { anchor_speech: true } }),
+    } as unknown as PrivateBookshelfApi, { bookId: 'book-1', contentVersion: 'v1:test', createAudio, onCastStatus });
+    const doc = new DOMParser().parseFromString('<p>客户端正文。</p>', 'text/html');
+    const range = doc.createRange();
+    range.selectNodeContents(doc.querySelector('p')!);
+    expect(await client.init()).toBe(true);
+    const signal = new AbortController().signal;
+    expect((await client.speakAnchored([{ chapter: 2, mark: '0', range }], signal, vi.fn()).next()).value)
+      .toMatchObject({ code: 'error', message: expect.stringContaining('无法核对') });
+
+    const view = {
+      tts: null,
+      book: { sections: [{ id: 'OPS/chapter-2.xhtml', createDocument: async () => doc }] },
+      language: { isCJK: true },
+      renderer: { primaryIndex: 0, getContents: () => [{ index: 0, doc }] },
+    };
+    const controller = new TTSController(null, view as never);
+    registerPrivateBookshelfTTSClient(async () => client);
+    try {
+      await controller.init();
+      const cleanedUp = vi.fn();
+      await controller.speak('<speak><mark name="-1"/>选中的文字</speak>', true, cleanedUp);
+      await vi.waitFor(() => expect(cleanedUp).toHaveBeenCalledOnce());
+      expect(controller.state).toBe('stopped');
+      expect(onCastStatus).toHaveBeenLastCalledWith(expect.stringContaining('从正文起播'));
+      expect(chapter).toHaveBeenCalledOnce();
+      expect(api.speak).not.toHaveBeenCalled();
+    } finally {
+      await controller.shutdown();
+    }
+  });
+
+  it('keeps a speculative failure until its block is due without synthesizing it again', async () => {
+    const onStatus = vi.fn();
+    const client = new PrivateBookshelfTTSClient(api as unknown as PrivateBookshelfApi, {
+      bookId: 'book-1', createAudio, onCastStatus: onStatus,
+    });
+    await client.init();
+    api.speak.mockResolvedValueOnce({ audio: wavBytes(), contentType: 'audio/x-wav' })
+      .mockRejectedValueOnce(new ApiError(429, 'quota exceeded', 'quota'));
+    const signal = new AbortController().signal;
+    const first = client.speakWithLookahead('已开始。', signal, '下一句。').next();
+    await vi.waitFor(() => expect(api.speak).toHaveBeenCalledTimes(2));
+    fakeAudio.finish();
+    expect((await first).value?.code).toBe('end');
+    expect(onStatus.mock.calls.every(([message]) => message === '')).toBe(true);
+    await client.stop(true, true);
+
+    const error = (await client.speakWithLookahead('下一句。', signal, '第三句。').next()).value;
+    expect(error).toEqual({ code: 'error', message: '所选音色暂时无法朗读，请稍后重试或选择其他音色。' });
+    expect(onStatus).toHaveBeenLastCalledWith(error.message);
+    expect(api.speak).toHaveBeenCalledTimes(2);
+    expect(fakeAudio.play).toHaveBeenCalledOnce();
+  });
+
+  it.each(['stop', 'jump', 'voice', 'session', 'failure'] as const)('aborts pending lookahead on %s and ignores late audio', async (reason) => {
+    const session = new AbortController();
+    const client = new PrivateBookshelfTTSClient(api as unknown as PrivateBookshelfApi, {
+      bookId: 'book-1', sessionSignal: session.signal, createAudio,
+    });
+    await client.init();
+    const deferred = Promise.withResolvers<{ audio: ArrayBuffer; contentType: string }>();
+    api.speak.mockResolvedValueOnce({ audio: wavBytes(), contentType: 'audio/x-wav' })
+      .mockReturnValueOnce(deferred.promise);
+    const pending = client.speakWithLookahead('正在播放。', new AbortController().signal, '还未播放。').next();
+    await vi.waitFor(() => expect(api.speak).toHaveBeenCalledTimes(2));
+    const prefetchSignal = api.speak.mock.lastCall?.[0].signal as AbortSignal;
+    if (reason === 'stop') await client.stop();
+    if (reason === 'jump') await client.stop(true);
+    if (reason === 'voice') await client.setVoice('zh-male-1');
+    if (reason === 'session') session.abort();
+    if (reason === 'failure') fakeAudio.fail();
+    expect((await pending).value?.code).toBe(reason === 'failure' ? 'error' : 'end');
+    expect(prefetchSignal.aborted).toBe(true);
+    deferred.resolve({ audio: wavBytes(), contentType: 'audio/x-wav' });
+    await Promise.resolve();
+    expect(createAudio).toHaveBeenCalledOnce();
+    expect(api.speak).toHaveBeenCalledTimes(2);
+  });
+
+  it('fills the slot with the next transport chunk before looking at the next block', async () => {
+    api.voices.mockResolvedValue([{ ...voices[0]!, max_text_codepoints: 2 }]);
+    const client = makeClient();
+    await client.init();
+    const pending = client.speakWithLookahead('甲乙丙丁', new AbortController().signal, '下段').next();
+    await vi.waitFor(() => expect(api.speak.mock.calls.map(([request]) => request.text)).toEqual(['甲乙', '丙丁']));
+    expect(fakeAudio.play).toHaveBeenCalledOnce();
+    fakeAudio.finish();
+    await vi.waitFor(() => expect(api.speak.mock.calls.map(([request]) => request.text)).toEqual(['甲乙', '丙丁', '下段']));
+    expect(fakeAudio.play).toHaveBeenCalledTimes(2);
+    fakeAudio.finish();
+    expect((await pending).value?.code).toBe('end');
+    await client.shutdown();
+  });
+
+  it('only accepts voice ids from the server catalog', async () => {
+    const client = makeClient();
+    await client.init();
+    await client.setVoice('internal-provider-voice-name');
+    expect(client.getVoiceId()).toBe('zh-female-1');
+    await client.setVoice('zh-male-1');
+    expect(client.getVoiceId()).toBe('zh-male-1');
+  });
+
+  it('pause / resume / stop control the current audio element', async () => {
+    const client = makeClient();
+    await client.init();
+    void client.speak('<speak>播放中</speak>', new AbortController().signal).next();
+    await vi.waitFor(() => expect(fakeAudio.play).toHaveBeenCalledTimes(1));
+    expect(await client.pause()).toBe(true);
+    expect(fakeAudio.pause).toHaveBeenCalled();
+    expect(await client.resume()).toBe(true);
+    await client.stop();
+    expect(await client.pause()).toBe(false);
+  });
+
+  it('plays the same response through WebAudio when the media element is blocked', async () => {
+    const { context, sources } = mockBufferedContext();
+    const bytes = wavBytes();
+    api.speak.mockResolvedValue({ audio: bytes, contentType: 'audio/wav', localRate: true });
+    fakeAudio.play.mockRejectedValue(new DOMException('gesture required', 'NotAllowedError'));
+    const onAudioStarted = vi.fn();
+    const client = new PrivateBookshelfTTSClient(api as unknown as PrivateBookshelfApi, { createAudio, onAudioStarted });
+    await client.init();
+    await client.setRate(1.5);
+    const completed = vi.fn();
+    const pending = client.speak('播放中。', new AbortController().signal).next().then(completed);
+    await vi.waitFor(() => expect(sources[0]?.start).toHaveBeenCalledWith(0, 0));
+    const decoded = context.decodeAudioData.mock.calls[0]![0];
+    expect(decoded).toEqual(bytes);
+    expect(decoded).not.toBe(bytes);
+    expect(URL.revokeObjectURL).toHaveBeenCalledExactlyOnceWith('blob:pbs-test');
+    expect(onAudioStarted).toHaveBeenCalledOnce();
+    expect(sources[0]?.playbackRate.value).toBe(1.5);
+    expect(completed).not.toHaveBeenCalled();
+
+    context.currentTime = 0.5;
+    expect(await client.pause()).toBe(true);
+    expect(sources[0]?.stop).toHaveBeenCalledOnce();
+    expect(sources[0]?.onended).toBeNull();
+    context.currentTime = 2;
+    expect(await client.resume()).toBe(true);
+    expect(sources[1]?.start).toHaveBeenCalledWith(2, 0.75);
+    expect(sources[1]?.playbackRate.value).toBe(1.5);
+    expect(completed).not.toHaveBeenCalled();
+    sources[1]?.onended?.();
+    await pending;
+    expect(completed).toHaveBeenCalledWith(expect.objectContaining({ value: { code: 'end' } }));
+    expect(onAudioStarted).toHaveBeenCalledOnce();
+    expect(api.speak).toHaveBeenCalledOnce();
+  });
+
+  it.each(['decoding', 'playing'] as const)('cancels blocked-media fallback while %s', async (stage) => {
+    const { context, sources } = mockBufferedContext();
+    const decoded = Promise.withResolvers<{ duration: number }>();
+    if (stage === 'decoding') context.decodeAudioData.mockReturnValueOnce(decoded.promise);
+    fakeAudio.play.mockRejectedValue(new DOMException('gesture required', 'NotAllowedError'));
+    const client = makeClient();
+    await client.init();
+    const pending = client.speak('取消。', new AbortController().signal).next();
+    await vi.waitFor(() => expect(context.decodeAudioData).toHaveBeenCalledOnce());
+    if (stage === 'playing') await vi.waitFor(() => expect(sources[0]?.start).toHaveBeenCalledOnce());
+    await client.stop();
+    expect((await pending).value?.code).toBe('end');
+    decoded.resolve({ duration: 4 });
+    await Promise.resolve();
+    if (stage === 'decoding') expect(sources).toHaveLength(0);
+    else {
+      expect(sources[0]?.stop).toHaveBeenCalledOnce();
+      expect(sources[0]?.onended).toBeNull();
+    }
+    expect(await client.resume()).toBe(false);
+    expect(api.speak).toHaveBeenCalledOnce();
+  });
+
+  it('surfaces media errors other than autoplay denial without a fallback', async () => {
+    fakeAudio.play.mockRejectedValue(new DOMException('invalid audio format', 'NotSupportedError'));
+    const client = makeClient();
+    await client.init();
+    const result = await client.speak('播放失败。', new AbortController().signal).next();
+    expect(result.value?.code).toBe('error');
+    expect(getRunningPcmContext).not.toHaveBeenCalled();
+    expect(api.speak).toHaveBeenCalledOnce();
+  });
+
+  it('reports capabilities and aborts cleanly', async () => {
+    const client = makeClient();
+    await client.init();
+    expect(client.getCapabilities().wordBoundaries).toBe(false);
+    expect(client.getGranularities()).toEqual(['sentence']);
+    const controller = new AbortController();
+    const iter = client.speak('<speak>取消</speak>', controller.signal);
+    const pending = iter.next();
+    await vi.waitFor(() => expect(fakeAudio.play).toHaveBeenCalledTimes(1));
+    controller.abort();
+    expect((await pending).value?.code).toBe('end');
+  });
+
+  it('stops the active audio and prevents more speech when the Reader session is cancelled', async () => {
+    const session = new AbortController();
+    const client = new PrivateBookshelfTTSClient(api as unknown as PrivateBookshelfApi, {
+      bookId: 'book-1', contentVersion: 'a'.repeat(64), sessionSignal: session.signal, createAudio,
+    });
+    await client.init();
+    const playback = new AbortController().signal;
+    const pending = client.speak('<speak>旧正文</speak>', playback).next();
+    await vi.waitFor(() => expect(fakeAudio.play).toHaveBeenCalledOnce());
+
+    session.abort();
+
+    expect((await pending).value?.code).toBe('end');
+    expect(fakeAudio.pause).toHaveBeenCalled();
+    expect(fakeAudio.src).toBe('');
+    expect((await client.speak('<speak>下一句</speak>', playback).next()).value?.code).toBe('end');
+    expect(api.speak).toHaveBeenCalledOnce();
+  });
+
+  it('uses the common transport limit advertised by a managed voice group', async () => {
+    api.voices.mockResolvedValue([{ ...voices[0]!, id: 'group/story', provider: 'group', kind: 'group', max_text_codepoints: 240 }]);
+    const client = makeClient('book-1');
+    await client.init();
+    const text = '雨'.repeat(240) + '风'.repeat(240) + '雪'.repeat(10);
+    for await (const event of client.speak(`<speak>${text}</speak>`, new AbortController().signal, true)) {
+      expect(event.code).toBe('end');
+    }
+    const requests = api.speak.mock.calls.map(([request]) => request as { text: string; voiceId: string });
+    expect(requests.map((request) => request.text.length)).toEqual([240, 240, 10]);
+    expect(requests.every((request) => request.voiceId === 'group/story')).toBe(true);
+  });
+
+  async function makeCastClient() {
+    const publication = { revision: 'cast-a' };
+    const castApi = {
+      ...api,
+      capabilities: vi.fn().mockResolvedValue({ capabilities: { anchor_speech: true } }),
+      voices: vi.fn().mockResolvedValue([...voices]),
+      bookCast: vi.fn().mockResolvedValue({ ready: true }),
+      chapter: vi.fn(async (_bookId: string, ordinal: number) => ({ ordinal, title: '', text: '甲。乙。' })),
+      planBookCast: vi.fn(async (_bookId: string, input: BookCastPlanInput): Promise<Pick<BookCastPlan, 'cast_revision_id' | 'parts' | 'next_offset'>> => ({
+        cast_revision_id: input.cast_revision_id ?? publication.revision,
+        parts: [{ start: input.start, end: input.end, character_id: null }], next_offset: null,
+      })),
+      speakBookCast: vi.fn().mockResolvedValue({ audio: wavBytes(), contentType: 'audio/x-wav' }),
+      updateBookCastActivity: vi.fn().mockResolvedValue(undefined),
+    };
+    const onCastStatus = vi.fn();
+    const onContentVersionConflict = vi.fn();
+    const onAudioStarted = vi.fn();
+    const client = new PrivateBookshelfTTSClient(castApi as unknown as PrivateBookshelfApi, {
+      bookId: 'book-1', contentVersion: 'v1:hash', enableBookCast: true, createAudio, onCastStatus, onContentVersionConflict, onAudioStarted,
+    });
+    await client.init();
+    await client.setVoice(BOOK_CAST_VOICE);
+    const doc = new DOMParser().parseFromString('<p>甲。乙。</p>', 'text/html');
+    const castMark = (chapter: number, sentence = 0) => {
+      const range = doc.createRange();
+      const text = doc.querySelector('p')!.firstChild!;
+      range.setStart(text, sentence * 2);
+      range.setEnd(text, sentence * 2 + 2);
+      return { chapter, mark: `s${sentence}`, range };
+    };
+    const read = (chapter: number, sentence = 0) =>
+      client.speakBookCast([castMark(chapter, sentence)], new AbortController().signal, vi.fn()).next();
+    const finish = async (pending: ReturnType<typeof read>) => {
+      await vi.waitFor(() => expect(fakeAudio.onended).toBeTypeOf('function'));
+      fakeAudio.finish();
+      expect((await pending).value?.code).toBe('end');
+    };
+    return { client, castApi, publication, onCastStatus, onContentVersionConflict, onAudioStarted, castMark, read, finish };
+  }
+
+  it('prefetches cast audio on the current chapter lease and marks only the sentence starting playback', async () => {
+    const { client, castApi, castMark, onAudioStarted } = await makeCastClient();
+    const firstPlay = Promise.withResolvers<void>();
+    fakeAudio.play.mockReturnValueOnce(firstPlay.promise);
+    const firstMark = castMark(1);
+    const secondMark = castMark(1, 1);
+    const onMark = vi.fn();
+    const signal = new AbortController().signal;
+    try {
+      const first = client.speakBookCast([firstMark], signal, onMark, secondMark).next();
+      await vi.waitFor(() => expect(fakeAudio.play).toHaveBeenCalledOnce());
+      expect(onMark).not.toHaveBeenCalled();
+      expect(castApi.planBookCast).toHaveBeenCalledOnce();
+      firstPlay.resolve();
+      await vi.waitFor(() => expect(castApi.speakBookCast).toHaveBeenCalledTimes(2));
+      expect(onMark.mock.calls).toEqual([[firstMark.mark]]);
+      expect(onMark.mock.invocationCallOrder[0]).toBeLessThan(onAudioStarted.mock.invocationCallOrder[0]!);
+      const [firstPlan, secondPlan] = castApi.planBookCast.mock.calls;
+      expect(secondPlan?.[1]).toMatchObject({ chapter_ordinal: 1, cast_revision_id: 'cast-a', playback_id: firstPlan?.[1].playback_id });
+      expect(castApi.speakBookCast.mock.lastCall?.[1]).toEqual({
+        content_version: 1, chapter_ordinal: 1, source: 'text', cast_revision_id: 'cast-a',
+        playback_id: firstPlan?.[1].playback_id, start: 2, end: 4, sentence_start: 2, rate: 1,
+      });
+      fakeAudio.finish();
+      expect((await first).value?.code).toBe('end');
+      await client.stop(true, true);
+
+      const second = client.speakBookCast([secondMark], signal, onMark, castMark(2)).next();
+      await vi.waitFor(() => expect(onMark.mock.calls).toEqual([[firstMark.mark], [secondMark.mark]]));
+      expect(castApi.planBookCast).toHaveBeenCalledTimes(2);
+      expect(castApi.updateBookCastActivity).not.toHaveBeenCalled();
+      fakeAudio.finish();
+      expect((await second).value?.code).toBe('end');
+      expect(castApi.updateBookCastActivity.mock.lastCall?.[1]).toMatchObject({ state: 'completed', chapter_ordinal: 1 });
+      expect(castApi.chapter).toHaveBeenCalledOnce();
+    } finally {
+      await client.shutdown();
+    }
+  });
+
+  it('defers a changed cast mark to its live range and keeps the chapter revision', async () => {
+    const { client, castApi, castMark, finish } = await makeCastClient();
+    const firstMark = castMark(1);
+    const secondMark = { ...castMark(1, 1), allowLookahead: false };
+    secondMark.range.setEnd(secondMark.range.endContainer, 3);
+    const onMark = vi.fn();
+    try {
+      const pending = client.speakBookCast([firstMark, secondMark], new AbortController().signal, onMark).next();
+      await vi.waitFor(() => expect(onMark.mock.calls).toEqual([[firstMark.mark]]));
+      expect(castApi.planBookCast).toHaveBeenCalledOnce();
+      expect(castApi.speakBookCast).toHaveBeenCalledOnce();
+      fakeAudio.finish();
+      await vi.waitFor(() => expect(onMark.mock.calls).toEqual([[firstMark.mark], [secondMark.mark]]));
+      expect(castApi.planBookCast.mock.lastCall?.[1]).toMatchObject({ start: 2, end: 3, cast_revision_id: 'cast-a' });
+      await finish(pending);
+    } finally {
+      await client.shutdown();
+    }
+  });
+
+  it('prefetches one role clip across paginated plans and reports its error after the current clip ends', async () => {
+    const { client, castApi, castMark, onCastStatus } = await makeCastClient();
+    const deferred = Promise.withResolvers<{ audio: ArrayBuffer; contentType: string }>();
+    const mark = castMark(1);
+    mark.range.setEnd(mark.range.endContainer, 4);
+    castApi.planBookCast.mockResolvedValueOnce({
+      cast_revision_id: 'cast-a', parts: [{ start: 0, end: 2, character_id: null }], next_offset: 2,
+    });
+    castApi.speakBookCast.mockResolvedValueOnce({ audio: wavBytes(), contentType: 'audio/x-wav' })
+      .mockReturnValueOnce(deferred.promise);
+    const onMark = vi.fn();
+    try {
+      const pending = client.speakBookCast([mark], new AbortController().signal, onMark).next();
+      await vi.waitFor(() => expect(castApi.speakBookCast).toHaveBeenCalledTimes(2));
+      deferred.reject(new ApiError(409, 'request failed: 409', 'cast_changed'));
+      await Promise.resolve();
+      expect(onCastStatus.mock.calls.every(([message]) => message === '')).toBe(true);
+      expect(onMark).toHaveBeenCalledOnce();
+      fakeAudio.finish();
+      expect((await pending).value?.code).toBe('error');
+      expect(onCastStatus).toHaveBeenLastCalledWith(expect.stringContaining('请再按播放'));
+      expect(castApi.speakBookCast).toHaveBeenCalledTimes(2);
+      expect(castApi.updateBookCastActivity).not.toHaveBeenCalled();
+    } finally {
+      await client.shutdown();
+    }
+  });
+
+  it('keeps the active chapter revision across handover and pause, then binds the latest revision on chapter changes', async () => {
+    const { client, castApi, publication, read, finish } = await makeCastClient();
+    try {
+      await finish(read(1));
+      const playbackId = castApi.planBookCast.mock.calls[0]![1].playback_id;
+      expect(playbackId).toMatch(/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i);
+      publication.revision = 'cast-b';
+      await client.stop(true);
+      await client.setVoice(BOOK_CAST_VOICE);
+
+      const completion = Promise.withResolvers<void>();
+      castApi.updateBookCastActivity.mockImplementation((_bookId, activity) =>
+        activity.state === 'completed' ? completion.promise : Promise.resolve());
+      const lastSentence = read(1, 1);
+      await vi.waitFor(() => expect(fakeAudio.onended).toBeTypeOf('function'));
+      expect(await client.pause()).toBe(true);
+      expect(await client.resume()).toBe(true);
+      fakeAudio.finish();
+      await vi.waitFor(() => expect(castApi.updateBookCastActivity).toHaveBeenLastCalledWith('book-1', {
+        chapter_ordinal: 1, content_version: 1, cast_revision_id: 'cast-a', playback_id: playbackId, state: 'completed',
+      }, expect.any(AbortSignal)));
+      const nextChapter = read(2);
+      await Promise.resolve();
+      expect(castApi.planBookCast).toHaveBeenCalledTimes(2);
+      completion.resolve();
+      expect((await lastSentence).value?.code).toBe('end');
+      await finish(nextChapter);
+      await finish(read(1));
+
+      expect(castApi.planBookCast.mock.calls.map(([, input]) => [input.chapter_ordinal, input.playback_id, input.cast_revision_id]))
+        .toEqual([[1, playbackId, undefined], [1, playbackId, 'cast-a'], [2, playbackId, undefined], [1, playbackId, undefined]]);
+      expect(castApi.speakBookCast.mock.calls.map(([, input]) => [input.playback_id, input.cast_revision_id]))
+        .toEqual([[playbackId, 'cast-a'], [playbackId, 'cast-a'], [playbackId, 'cast-b'], [playbackId, 'cast-b']]);
+
+      await finish(read(1, 1));
+      publication.revision = 'cast-c';
+      await finish(read(1));
+      expect(castApi.planBookCast.mock.lastCall?.[1]).toMatchObject({ playback_id: playbackId, cast_revision_id: undefined });
+      expect(castApi.speakBookCast.mock.lastCall?.[1].cast_revision_id).toBe('cast-c');
+    } finally {
+      await client.shutdown();
+    }
+  });
+
+  it('uses fresh UUIDs after explicit stop and after leaving cast mode', async () => {
+    const { client, castApi, read, finish } = await makeCastClient();
+    try {
+      await finish(read(1));
+      await client.stop();
+      await finish(read(1));
+      await client.setVoice('zh-male-1');
+      await client.setVoice(BOOK_CAST_VOICE);
+      await finish(read(1));
+
+      const plans = castApi.planBookCast.mock.calls.map(([, input]) => input);
+      expect(new Set(plans.map((input) => input.playback_id)).size).toBe(3);
+      expect(plans.every((input) => input.cast_revision_id === undefined)).toBe(true);
+      expect(castApi.updateBookCastActivity.mock.calls.map(([, activity]) => [activity.state, activity.playback_id]))
+        .toEqual(plans.slice(0, 2).map((input) => ['ended', input.playback_id]));
+    } finally {
+      await client.shutdown();
+    }
+  });
+
+  it.each(['planBookCast', 'speakBookCast'] as const)('clears an expired cast binding reported by %s and waits for Play', async (method) => {
+    const { client, castApi, onCastStatus, read, finish } = await makeCastClient();
+    try {
+      await finish(read(1));
+      const playbackId = castApi.planBookCast.mock.calls[0]![1].playback_id;
+      castApi[method].mockRejectedValueOnce(new ApiError(409, 'request failed: 409', 'cast_changed'));
+
+      expect((await read(1, 1)).value?.code).toBe('error');
+      expect(onCastStatus).toHaveBeenLastCalledWith(expect.stringContaining('请再按播放'));
+      expect(castApi.planBookCast).toHaveBeenCalledTimes(2);
+      expect(castApi.speakBookCast).toHaveBeenCalledTimes(method === 'planBookCast' ? 1 : 2);
+
+      await finish(read(1, 1));
+      expect(castApi.planBookCast.mock.calls[2]![1]).toMatchObject({
+        playback_id: expect.not.stringMatching(playbackId!), cast_revision_id: undefined,
+      });
+    } finally {
+      await client.shutdown();
+    }
+  });
+
+  it('still asks to reopen when the book content version changes', async () => {
+    const { client, castApi, onContentVersionConflict, read } = await makeCastClient();
+    try {
+      castApi.planBookCast.mockRejectedValueOnce(new ApiError(409, 'book content version changed'));
+      await read(1);
+      expect(onContentVersionConflict).toHaveBeenCalledOnce();
+      await read(1);
+      expect(castApi.planBookCast).toHaveBeenCalledOnce();
+      expect(castApi.speakBookCast).not.toHaveBeenCalled();
+    } finally {
+      await client.shutdown();
+    }
+  });
+
+  it('preserves cast playback when the controller pauses before audio is available', async () => {
+    const { client, castApi, read, finish } = await makeCastClient();
+    const controller = new TTSController(null, {} as never);
+    registerPrivateBookshelfTTSClient(async () => client);
+    await controller.init();
+    try {
+      await finish(read(1));
+      const playbackId = castApi.planBookCast.mock.calls[0]![1].playback_id;
+      controller.state = 'playing';
+      await controller.setVoice(BOOK_CAST_VOICE, 'zh-CN');
+      expect(controller.state).toBe('playing');
+      await controller.pause();
+      expect(controller.state).toBe('stop-paused');
+      await finish(read(1, 1));
+      expect(castApi.planBookCast.mock.calls[1]![1]).toMatchObject({ playback_id: playbackId, cast_revision_id: 'cast-a' });
+    } finally {
+      await client.shutdown();
+    }
+  });
+
+  it('splits over-limit text at the server code-point limit and sends it serially', async () => {
+    const client = makeClient('book-1');
+    await client.init();
+    const text = '汉'.repeat(MAX_UTTERANCE_CODE_POINTS + 505);
+    const codes: string[] = [];
+    for await (const event of client.speak(`<speak>${text}</speak>`, new AbortController().signal, true)) {
+      codes.push(event.code);
+    }
+    expect(codes).toEqual(['end']);
+    const requests = api.speak.mock.calls.map((call) => call[0] as {
+      text: string;
+      bookId?: string;
+    });
+    expect(requests).toHaveLength(2);
+    expect(requests.map((request) => request.text).join('')).toBe(text);
+    expect(requests.every((request) => Array.from(request.text).length <= MAX_UTTERANCE_CODE_POINTS))
+      .toBe(true);
+    expect(requests.every((request) => request.bookId === 'book-1')).toBe(true);
+  });
+});
+
+describe('Reader book hash -> server book id resolver', () => {
+  afterEach(() => {
+    unregisterPrivateBookshelfTTSClient();
+    unregisterPrivateBookshelfBookIdResolver();
+    vi.unstubAllGlobals();
+    localStorage.clear();
+  });
+
+  it('splits long text on code points without cutting surrogate pairs', () => {
+    const emoji = '😀';
+    const text = emoji.repeat(MAX_UTTERANCE_CODE_POINTS + 17);
+    const chunks = splitUtterance(text);
+    expect(chunks).toHaveLength(2);
+    expect(chunks.every((chunk) => Array.from(chunk).length <= MAX_UTTERANCE_CODE_POINTS))
+      .toBe(true);
+    expect(chunks.join('')).toBe(text);
+  });
+
+  it('passes the resolved full server id to the factory, never the view key', async () => {
+    const created = { name: 'private-bookshelf' };
+    const resolver = vi.fn((hash: string) =>
+      hash === 'readerhash' ? 'server-book-123' : null,
+    );
+    registerPrivateBookshelfBookIdResolver(resolver);
+    const factory = vi.fn().mockResolvedValue(created);
+    registerPrivateBookshelfTTSClient(factory);
+
+    expect(await resolvePrivateBookshelfBookId('readerhash')).toBe('server-book-123');
+    expect(await createPrivateBookshelfTTSClient({
+      bookKey: 'readerhash-a1b2c3d',
+    })).toBe(created);
+    expect(factory).toHaveBeenCalledWith({
+      bookKey: 'readerhash-a1b2c3d',
+      bookHash: 'readerhash',
+      bookId: 'server-book-123',
+    });
+  });
+
+  it('prefers an explicit bookId and leaves bookId absent when unmapped', async () => {
+    registerPrivateBookshelfBookIdResolver(() => 'mapped-id');
+    const factory = vi.fn().mockResolvedValue({ name: 'private-bookshelf' });
+    registerPrivateBookshelfTTSClient(factory);
+
+    await createPrivateBookshelfTTSClient({ bookHash: 'readerhash', bookId: 'explicit-id' });
+    expect(factory).toHaveBeenLastCalledWith({
+      bookHash: 'readerhash',
+      bookId: 'explicit-id',
+    });
+
+    unregisterPrivateBookshelfBookIdResolver();
+    await createPrivateBookshelfTTSClient({ bookHash: 'readerhash' });
+    expect(factory.mock.calls[1]?.[0]).not.toHaveProperty('bookId');
+  });
+
+  it('drops an old book resolution if the host changes while it is pending', async () => {
+    const oldFactory = vi.fn();
+    const newFactory = vi.fn();
+    const { promise, resolve } = Promise.withResolvers<string>();
+    registerPrivateBookshelfBookIdResolver(() => promise);
+    registerPrivateBookshelfTTSClient(oldFactory);
+    const pending = createPrivateBookshelfTTSClient({ bookHash: 'readerhash' });
+    registerPrivateBookshelfTTSClient(newFactory);
+    resolve('old-book');
+
+    expect(await pending).toBeNull();
+    expect(oldFactory).not.toHaveBeenCalled();
+    expect(newFactory).not.toHaveBeenCalled();
+  });
+
+  it('binds the default client to the session active at creation, not a later account', async () => {
+    saveHostConfig('https://shelf.example');
+    saveSession({ accessToken: 'token-a', refreshToken: 'refresh-a' });
+    const contentVersion = 'a'.repeat(64);
+    const calls: { url: string; auth: string | null; body?: BodyInit | null }[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const headers = new Headers(init?.headers);
+      calls.push({ url, auth: headers.get(['auth', 'orization'].join('')) ?? null, body: init?.body });
+      if (url.endsWith('/api/voices')) {
+        return new Response(JSON.stringify({ voices }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.endsWith('/api/tts/speak')) {
+        return new Response(wavBytes(), {
+          status: 200,
+          headers: { 'content-type': 'audio/x-wav' },
+        });
+      }
+      return new Response('not found', { status: 404 });
+    }));
+    registerPrivateBookshelfBookIdResolver(() => 'server-book-123');
+    useDefaultPrivateBookshelfTTSClient();
+
+    const client = await createPrivateBookshelfTTSClient({ bookHash: 'readerhash', contentVersion });
+    expect(client).not.toBeNull();
+    expect(calls[0]?.auth).toBe('Bearer token-a');
+
+    // Another account logs in after this view created its client.
+    saveSession({ accessToken: 'token-b', refreshToken: 'refresh-b' });
+    const codes: string[] = [];
+    for await (const event of client!.speak(
+      '<speak>旧视图测试</speak>',
+      new AbortController().signal,
+      true,
+    )) {
+      codes.push(event.code);
+    }
+    expect(codes).toEqual(['end']);
+    const speakCall = calls.find((call) => call.url.endsWith('/api/tts/speak'));
+    expect(speakCall?.auth).toBe('Bearer token-a');
+    expect(JSON.parse(speakCall?.body as string)).toMatchObject({ content_version: contentVersion });
+    expect(loadSession()?.accessToken).toBe('token-b');
+  });
+});
+
+describe('opt-in TTSController bridge', () => {
+  afterEach(() => {
+    unregisterPrivateBookshelfTTSClient();
+    unregisterPrivateBookshelfBookIdResolver();
+    vi.unstubAllGlobals();
+    localStorage.clear();
+  });
+
+  it('is disabled by default and does not change the upstream engine chain', async () => {
+    expect(hasPrivateBookshelfTTSClient()).toBe(false);
+    expect(await createPrivateBookshelfTTSClient()).toBeNull();
+  });
+
+  it('creates the registered client only after an explicit opt-in', async () => {
+    const created = { name: 'private-bookshelf' };
+    const factory = vi.fn().mockResolvedValue(created);
+    registerPrivateBookshelfTTSClient(factory);
+    expect(hasPrivateBookshelfTTSClient()).toBe(true);
+    expect(await createPrivateBookshelfTTSClient({ bookId: 'b' })).toBe(created);
+    expect(factory).toHaveBeenCalledWith({ bookId: 'b' });
+    unregisterPrivateBookshelfTTSClient();
+    expect(await createPrivateBookshelfTTSClient()).toBeNull();
+  });
+});
+
+function makePrivateClient(): TTSClient {
+  const client = {
+    name: 'private-bookshelf',
+    initialized: true,
+    init: vi.fn().mockResolvedValue(true),
+    shutdown: vi.fn().mockResolvedValue(undefined),
+    speak: vi.fn(async function* () {
+      yield { code: 'end' as const };
+    }),
+    pause: vi.fn().mockResolvedValue(true),
+    resume: vi.fn().mockResolvedValue(true),
+    stop: vi.fn().mockResolvedValue(undefined),
+    setPrimaryLang: vi.fn(),
+    setRate: vi.fn().mockResolvedValue(undefined),
+    setPitch: vi.fn().mockResolvedValue(undefined),
+    setVoice: vi.fn().mockResolvedValue(undefined),
+    getAllVoices: vi.fn().mockResolvedValue([
+      { id: 'v1', name: '中文女声', lang: 'zh-CN' },
+    ]),
+    getVoices: vi.fn().mockResolvedValue([]),
+    getGranularities: vi.fn().mockReturnValue(['sentence']),
+    getCapabilities: vi.fn().mockReturnValue({
+      wordBoundaries: false,
+      mediaClock: false,
+      gapControl: false,
+      liveRateChange: false,
+      textHighlight: true,
+    }),
+    getVoiceId: vi.fn().mockReturnValue('v1'),
+    getSpeakingLang: vi.fn().mockReturnValue('zh-CN'),
+  };
+  return client as unknown as TTSClient;
+}
+
+describe('private mode TTSController', () => {
+  afterEach(() => {
+    unregisterPrivateBookshelfTTSClient();
+    unregisterPrivateBookshelfBookIdResolver();
+    localStorage.clear();
+  });
+
+  const makeController = () => {
+    const controller = new TTSController(null, {} as never, false);
+    controller.bookKey = 'readerhash-a1b2c3d';
+    return controller;
+  };
+
+  it('uses only the registered private client and disables preload/download fallbacks', async () => {
+    const client = makePrivateClient();
+    registerPrivateBookshelfBookIdResolver(() => 'server-book-123');
+    const factory = vi.fn().mockResolvedValue(client);
+    registerPrivateBookshelfTTSClient(factory);
+    const controller = makeController();
+    const edgeInit = vi.spyOn(controller.ttsEdgeClient, 'init');
+    const webInit = vi.spyOn(controller.ttsWebClient, 'init');
+    const edgeVoices = vi.spyOn(controller.ttsEdgeClient, 'getVoices');
+    const webVoices = vi.spyOn(controller.ttsWebClient, 'getVoices');
+
+    await controller.init();
+    expect(factory).toHaveBeenCalledWith({
+      bookHash: 'readerhash',
+      bookKey: 'readerhash-a1b2c3d',
+      bookId: 'server-book-123',
+    });
+    expect(controller.ttsClient).toBe(client);
+    expect(edgeInit).not.toHaveBeenCalled();
+    expect(webInit).not.toHaveBeenCalled();
+
+    expect(await controller.getVoices('zh')).toEqual([{
+      id: 'private-bookshelf',
+      name: '私有书架',
+      voices: [{ id: 'v1', name: '中文女声', lang: 'zh-CN' }],
+    }]);
+    expect(edgeVoices).not.toHaveBeenCalled();
+    expect(webVoices).not.toHaveBeenCalled();
+
+    await controller.preloadSSML('<speak>不应预取</speak>', new AbortController().signal);
+    await controller.preloadNextSSML();
+    expect(client.speak).not.toHaveBeenCalled();
+    expect(controller.canDownload()).toBe(false);
+    expect(controller.getTTSDownloader()).toBeNull();
+
+    controller.detachView();
+    await controller.shutdown();
+    expect(client.shutdown).toHaveBeenCalled();
+  });
+
+  it('aborts the start without falling back when the private factory is unavailable', async () => {
+    registerPrivateBookshelfTTSClient(vi.fn().mockResolvedValue(null));
+    const controller = makeController();
+    const edgeInit = vi.spyOn(controller.ttsEdgeClient, 'init');
+    const webInit = vi.spyOn(controller.ttsWebClient, 'init');
+
+    await expect(controller.init()).rejects.toThrow(/私有语音不可用/);
+    expect(edgeInit).not.toHaveBeenCalled();
+    expect(webInit).not.toHaveBeenCalled();
+    expect(controller.ttsClient.name).toBe('private-bookshelf-unavailable');
+    expect(controller.terminated).toBe(true);
+
+    const events: string[] = [];
+    for await (const event of controller.ttsClient.speak(
+      '<speak>失败提示</speak>',
+      new AbortController().signal,
+    )) {
+      events.push(`${event.code}:${event.message ?? ''}`);
+    }
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatch(/^error:私有语音不可用/);
+  });
+});

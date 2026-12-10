@@ -1,0 +1,23 @@
+{
+  "id": "/readest/",
+  "name": "私有书架",
+  "short_name": "私有书架",
+  "lang": "zh-CN",
+  "start_url": "/readest/",
+  "scope": "/readest/",
+  "display": "standalone",
+  "background_color": "#f3f7fd",
+  "theme_color": "#f3f7fd",
+  "icons": [
+    {
+      "src": "private-bookshelf-192.png",
+      "sizes": "192x192",
+      "type": "image/png"
+    },
+    {
+      "src": "private-bookshelf-512.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    }
+  ]
+}

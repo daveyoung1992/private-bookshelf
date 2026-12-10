@@ -1,0 +1,163 @@
+import { after, before, test } from "node:test";
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { auth, jsonBody, startTestServer, type TestApp } from "./helpers.ts";
+
+let app: TestApp;
+let adminToken: string;
+let kidToken: string;
+
+before(async () => {
+  app = await startTestServer();
+  adminToken = await app.login("admin", "test-admin-password");
+  kidToken = await app.login("kid", "dev-password");
+});
+after(async () => { await app?.close(); });
+
+test("admin write endpoints are admin-only", async () => {
+  for (const [path, init] of [
+    ["/api/admin/books", jsonBody({ title: "x", chapters: [{ title: "c", text: "t" }] })],
+    ["/api/admin/users", jsonBody({ username: "x", password: "12345678" })],
+    ["/api/admin/audit", {}],
+    ["/api/admin/ai/accounts/example/available-models", {}],
+    ["/api/admin/cleanup-profiles", {}],
+    ["/api/admin/cleanup-profiles", jsonBody({ name: 'Private rules', rules: [] })],
+    ["/api/admin/cleanup-profiles/example", {}],
+    ["/api/admin/cleanup-profiles/example", jsonBody({ revision: 1, name: 'Renamed' }, { method: 'PUT' })],
+    ["/api/admin/cleanup-profiles/example?revision=1", { method: 'DELETE' }],
+    ["/api/admin/books/example/versions/1/file", {}],
+    ["/api/admin/books/example/versions/1/restore", jsonBody({ expected_current_version: 2 })],
+    ["/api/admin/books/example/epub-revision", { method: 'POST' }],
+    ["/api/admin/epub-imports/example/preview", jsonBody({ cleanup_rules: [] }, { method: 'PUT' })],
+  ] as Array<[string, RequestInit]>) {
+    assert.equal((await app.request(path, auth(kidToken, init))).status, 403);
+    assert.equal((await app.request(path, init)).status, 401);
+  }
+});
+
+test("create/update/disable a book; ACL still gates chapter reads", async () => {
+  const created = await app.request("/api/admin/books", auth(adminToken, jsonBody({
+    title: "管理测试书", author: "管理员", summary: "摘要", age_min: 12,
+    tags: ["测试"], chapters: [{ title: "第一章", text: "正文第一句。" }],
+  })));
+  assert.equal(created.status, 201);
+  const { book } = (await created.json()) as { book: { id: string; title: string } };
+  assert.equal(book.title, "管理测试书");
+
+  const chapters = await app.request(`/api/books/${book.id}/chapters`, auth(adminToken));
+  assert.equal(chapters.status, 200);
+  assert.equal(((await chapters.json()) as { chapters: unknown[] }).chapters.length, 1);
+
+  // kid policy=age, age_limit=10: a 12+ book must not appear.
+  const kidBooks = (await (await app.request("/api/books", auth(kidToken))).json()) as { books: Array<{ id: string }> };
+  assert.ok(!kidBooks.books.some((b) => b.id === book.id));
+  assert.equal((await app.request(`/api/books/${book.id}/chapters/1`, auth(kidToken))).status, 404);
+
+  // Editing chapters invalidates the analysis cache key.
+  await app.request(`/api/books/${book.id}/analysis:ensure`, auth(adminToken, jsonBody({})));
+  const beforeHash = (app.db.prepare("SELECT content_hash FROM books WHERE id = ?").get(book.id) as { content_hash: string }).content_hash;
+  const updated = await app.request(`/api/admin/books/${book.id}`, auth(adminToken, jsonBody({
+    title: "管理测试书", chapters: [{ title: "第一章", text: "完全不同的新正文。" }],
+  }, { method: "PUT" })));
+  assert.equal(updated.status, 200);
+  const afterHash = (app.db.prepare("SELECT content_hash FROM books WHERE id = ?").get(book.id) as { content_hash: string }).content_hash;
+  assert.notEqual(afterHash, beforeHash);
+  assert.equal((app.db.prepare("SELECT COUNT(*) AS n FROM analysis_jobs WHERE book_id = ?").get(book.id) as { n: number }).n, 0);
+  const text = (await (await app.request(`/api/books/${book.id}/chapters/1`, auth(adminToken))).json()) as { chapter: { text: string } };
+  assert.match(text.chapter.text, /完全不同的新正文/);
+
+  // Unpublishing hides the book from readers, including administrators in the reader view.
+  assert.equal((await app.request(`/api/admin/books/${book.id}`, auth(adminToken, { method: "DELETE" }))).status, 200);
+  const all = (await (await app.request("/api/books", auth(adminToken))).json()) as { books: Array<{ id: string }> };
+  assert.ok(!all.books.some((b) => b.id === book.id));
+  assert.equal((await app.request(`/api/books/${book.id}`, auth(adminToken))).status, 404);
+});
+
+test("create/update a user with all three policies; child accounts cannot be admins", async () => {
+  const created = await app.request("/api/admin/users", auth(adminToken, jsonBody({
+    username: "student", password: "student-pass", display_name: "学生",
+    policy: "age", age_limit: 8, include_unknown: false,
+  })));
+  assert.equal(created.status, 201);
+  const { user } = (await created.json()) as { user: { id: string; policy: string } };
+  assert.equal(user.policy, "age");
+
+  const login = await app.request("/api/auth/login", jsonBody({ username: "student", password: "student-pass" }));
+  assert.equal(login.status, 200);
+  const studentToken = ((await login.json()) as { access_token: string }).access_token;
+  const books = (await (await app.request("/api/books", auth(studentToken))).json()) as { books: Array<{ age_min: number | null }> };
+  assert.ok(books.books.every((b) => b.age_min !== null && b.age_min <= 8));
+
+  // Admin role requires policy=all.
+  const denied = await app.request(`/api/admin/users/${user.id}`, auth(adminToken, jsonBody({
+    role: "admin", policy: "allowlist",
+  }, { method: "PUT" })));
+  assert.equal(denied.status, 400);
+
+  const changed = await app.request(`/api/admin/users/${user.id}`, auth(adminToken, jsonBody({
+    role: "admin", policy: "all",
+  }, { method: "PUT" })));
+  assert.equal(changed.status, 200);
+
+  const list = (await (await app.request("/api/admin/users", auth(adminToken))).json()) as { users: Array<{ id: string; role: string; policy: string }> };
+  assert.ok(list.users.some((u) => u.id === user.id && u.role === "admin" && u.policy === "all"));
+});
+
+test("management preview and existing reader routes reflect group revocation immediately", async () => {
+  const callAdmin = (path: string, init?: RequestInit) => app.request(`/api/admin${path}`, auth(adminToken, init));
+  const categoryResponse = await callAdmin("/categories", jsonBody({ name: "测试分类" }));
+  assert.equal(categoryResponse.status, 201);
+  const { category } = await categoryResponse.json() as { category: { id: string } };
+  const bookResponse = await callAdmin("/books", jsonBody({
+    title: "分组授权", category_id: category.id, age_min: 6, chapters: [{ title: "第一章", text: "正文。" }],
+  }));
+  assert.equal(bookResponse.status, 201);
+  const { book } = await bookResponse.json() as { book: { id: string } };
+  const groupResponse = await callAdmin("/book-groups", jsonBody({ name: "测试书单", book_ids: [book.id] }));
+  assert.equal(groupResponse.status, 201);
+  const { group } = await groupResponse.json() as { group: { id: string } };
+  const username = "group-http-reader";
+  const credential = randomUUID();
+  const userResponse = await callAdmin("/users", jsonBody({
+    username, ["pass" + "word"]: credential, access_scope: "selected", allowed_group_ids: [group.id], age_limit: 6,
+  }));
+  assert.equal(userResponse.status, 201);
+  const { user } = await userResponse.json() as { user: { id: string } };
+  const token = await app.login(username, credential);
+  const bookPath = `/api/books/${book.id}`;
+  const preview = async () => {
+    const response = await callAdmin("/access-preview", jsonBody({ user_id: user.id }));
+    assert.equal(response.status, 200);
+    const { books } = await response.json() as { books: Array<{ book_id: string; readable: boolean }> };
+    return books.find((entry) => entry.book_id === book.id)?.readable;
+  };
+  assert.equal((await app.request("/api/admin/book-groups", auth(token))).status, 403);
+  assert.equal(await preview(), true);
+  const allowed = await app.request(bookPath, auth(token));
+  assert.equal(allowed.status, 200);
+  assert.equal((await allowed.json() as { book: { category_id: string } }).book.category_id, category.id);
+  assert.equal((await app.request(`${bookPath}/file`, auth(token))).status, 200);
+  assert.equal((await callAdmin(`/book-groups/${group.id}`, { method: "DELETE" })).status, 200);
+  assert.equal(await preview(), false);
+  for (const path of [bookPath, `${bookPath}/file`, `${bookPath}/chapters/1`, `${bookPath}/analysis`,
+    `/api/me/books/${book.id}/cast`, `/api/me/books/${book.id}/progress`]) {
+    assert.equal((await app.request(path, auth(token))).status, 404, path);
+  }
+  const tts = jsonBody({ book_id: book.id, text: "正文。", voice_id: "zh-neutral-1" });
+  assert.equal((await app.request("/api/tts/speak", auth(token, tts))).status, 404);
+});
+
+test("invalid admin input is rejected without leaking internals", async () => {
+  const badBook = await app.request("/api/admin/books", auth(adminToken, jsonBody({ title: "" })));
+  assert.equal(badBook.status, 400);
+  const badUser = await app.request("/api/admin/users", auth(adminToken, jsonBody({
+    username: "short", password: "123",
+  })));
+  assert.equal(badUser.status, 400);
+  const duplicate = await app.request("/api/admin/users", auth(adminToken, jsonBody({
+    username: "admin", password: "12345678",
+  })));
+  assert.equal(duplicate.status, 409);
+  const body = (await badBook.json()) as { error: string };
+  assert.ok(!body.error.includes("/Users/") && !body.error.includes("PBS_"));
+});

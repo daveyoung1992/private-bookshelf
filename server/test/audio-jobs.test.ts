@@ -1,0 +1,896 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test, type TestContext } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import { createBook, updateBook } from '../src/admin.ts';
+import { AiJobs } from '../src/analysis/ai-jobs.ts';
+import { loadConfig } from '../src/config.ts';
+import { createDatabase, findUserByUsername, listChapters } from '../src/db.ts';
+import {
+  AudioJobError, AudioJobs, AudioJobVoiceUnavailable, AudioJobWait, canonicalBoundaries, canonicalChapterBoundaries,
+  type AudioJobAnchor, type AudioJobOptions, type AudioJobRenderRequest, type AudioJobReplacementStart, type AudioJobStatus,
+} from '../src/tts/audio-jobs.ts';
+import { BookCast, type BookCastDraftInput } from '../src/tts/book-cast.ts';
+import { CastAudio } from '../src/tts/cast-audio.ts';
+import { DEFAULT_FORMAT } from '../src/tts/formats.ts';
+import { ManagedTtsRouter } from '../src/tts/managed-router.ts';
+import { ManagedTtsSettings } from '../src/tts/managed-settings.ts';
+import { TtsProviderError } from '../src/tts/provider.ts';
+import { SharedAudio } from '../src/tts/shared-audio.ts';
+
+const mainText = 'Dr. Smith came. Then left.\n\n “Hello!” and “Goodbye!”\n 🦉 \n！！！';
+const voices = ['narrator', 'speaker', 'backup'].map((id) => ({
+  id, label: id, language: 'en', gender: 'neutral', provider_voice_id: id,
+}));
+
+function open(dbPath: string, autoStartAnalysis = true) {
+  const db = createDatabase(loadConfig({ PBS_DB_PATH: dbPath, PBS_DEMO_MODE: '1' }));
+  const settings = new ManagedTtsSettings(db, {
+    PBS_TTS_ACCOUNTS: JSON.stringify([{ id: 'mock', label: 'Mock', provider: 'mock', local: true, voices }]),
+  });
+  const analyses = new AiJobs(db, {
+    getDefault: () => ({ account_id: 'fixture', model_id: 'model' }),
+    resolveModel: () => ({ baseUrl: 'http://localhost:1234', structured: true, modelId: 'model', connectionKey: 'fixture' }),
+  }, { analyzeChapter: async () => ({ characters: [], dialogue: [] }), autoStart: autoStartAnalysis });
+  const cast = new BookCast(db, analyses, settings);
+  const admin = findUserByUsername(db, 'admin')!;
+  return { db, analyses, settings, cast, admin, close() { analyses.close(); db.close(); } };
+}
+
+async function fixture(t: TestContext, dbPath = ':memory:') {
+  const f = open(dbPath);
+  t.after(f.close);
+  const book = createBook(f.db, { title: 'Audio jobs', language: 'en', ageMin: 0,
+    chapters: [{ title: 'Chapter one', text: mainText }, { title: 'Chapter two', text: 'Another chapter.' },
+      { title: 'Chapter three', text: 'Last chapter.' }] });
+  const chapters = listChapters(f.db, book.id);
+  const analysis = f.analyses.start(book.id, f.admin.id);
+  await until(() => f.analyses.get(analysis.id)?.status === 'ready');
+  const revision = f.analyses.saveRevision(analysis.id, { userId: f.admin.id, baseRevisionId: null, publish: true,
+    characters: [{ id: 'speaker', name: 'Speaker' }], dialogue: ['“Hello!”', '“Goodbye!”'].map((text) => {
+      const start = chapters[0].text.indexOf(text);
+      return { start, end: start + text.length, characterId: 'speaker', chapterId: chapters[0].id };
+    }),
+  })!;
+  const group = f.settings.createGroup({ label: 'Speaker', language: 'en', gender: 'neutral', listed: false,
+    members: [{ voice_id: 'speaker' }, { voice_id: 'backup' }] });
+  const draft: BookCastDraftInput = { content_version: 1, analysis_revision_id: revision.id, narration_voice_id: 'narrator',
+    assignments: [{ character_id: 'speaker', voice_id: group.id }], fallback: 'sentence' };
+  f.cast.saveDraft(book.id, draft, { publish: true });
+  const token = f.cast.getSharedPlayback(f.admin, book.id);
+  return { ...f, token, book, chapters, draft };
+}
+
+function queue(t: TestContext, f: ReturnType<typeof open>, options: Partial<AudioJobOptions> = {}) {
+  const jobs = new AudioJobs(f.db, f.cast, { storageEnabled: () => true, render: async (request) => {
+    request.beforeAttempt();
+    const actualVoiceId = request.preferredVoiceId ?? (request.role ?? 'narrator');
+    request.beforeCommit(actualVoiceId);
+    return { actualVoiceId };
+  }, ...options, autoStart: false });
+  t.after(() => jobs.close());
+  return jobs;
+}
+
+async function until(condition: () => boolean) {
+  for (let i = 0; i < 200; i++) {
+    if (condition()) return;
+    await delay(10);
+  }
+  assert.fail('worker did not reach the expected state');
+}
+
+async function status(jobs: AudioJobs, id: string, expected: AudioJobStatus) {
+  await until(() => jobs.get(id)?.status === expected);
+  return jobs.get(id)!;
+}
+
+const segmentKey = (request: AudioJobRenderRequest) => JSON.stringify(request.anchor);
+
+function persistentRenderer(stored: Map<string, string>, select: (request: AudioJobRenderRequest) => string) {
+  return async (request: AudioJobRenderRequest) => {
+    const key = segmentKey(request);
+    let actualVoiceId = stored.get(key);
+    if (!actualVoiceId) {
+      request.beforeAttempt();
+      actualVoiceId = select(request);
+      request.beforeCommit(actualVoiceId);
+      stored.set(key, actualVoiceId);
+    }
+    return { actualVoiceId };
+  };
+}
+
+test('automatic generation skips pending analysis and uses the narrator for a newly analyzed role', async (t) => {
+  const f = open(':memory:', false);
+  t.after(f.close);
+  const { db, analyses, cast, admin } = f;
+  const book = createBook(db, { title: 'Unlisted book', enabled: false,
+    chapters: ['First chapter.', 'Second chapter.', 'Third chapter.'].map((text) => ({ title: text, text })) });
+  const chapters = listChapters(db, book.id);
+  const analysis = analyses.start(book.id, admin.id);
+  const completeChapter = (ordinal: number, name: string) => {
+    const chapter = chapters[ordinal - 1];
+    const span = { chapterId: chapter.id, start: 0, end: chapter.text.length, quote: chapter.text,
+      paragraphIndex: 0, endParagraphIndex: 0 };
+    db.prepare('UPDATE ai_analysis_chapters SET candidate_json = ? WHERE job_id = ? AND chapter_id = ?')
+      .run(JSON.stringify({ characters: [{ name, aliases: [], gender: null, age: null, personality: [], confidence: null,
+        evidence: [span] }], dialogue: [{ ...span, speaker: name }] }), analysis.id, chapter.id);
+  };
+  completeChapter(2, 'Speaker');
+  const current = cast.getAdmin(book.id);
+  const draft: BookCastDraftInput = { content_version: current.content_version, analysis_revision_id: current.analysis_revision_id!,
+    narration_voice_id: 'narrator', assignments: [{ character_id: current.characters[0].id, voice_id: 'speaker' }], fallback: 'sentence' };
+  cast.saveDraft(book.id, draft, { publish: true });
+  const token = cast.getSharedPlayback(admin, book.id);
+  const reader = findUserByUsername(db, 'teen')!;
+  assert.throws(() => cast.getPlayback(admin, book.id), { code: 'book_not_found' });
+  assert.throws(() => cast.getSharedPlayback({ ...reader, role: 'admin' }, book.id), { code: 'book_not_found' });
+  const rendered: Array<{ ordinal: number; voice: string }> = [];
+  const jobs = queue(t, f, { render: async (request) => {
+    request.beforeAttempt();
+    rendered.push({ ordinal: request.anchor.chapter_ordinal, voice: request.voiceId });
+    request.beforeCommit(request.voiceId);
+    return { actualVoiceId: request.voiceId };
+  } });
+  const firstOnly = jobs.create(admin, { book_id: book.id, selection: { kind: 'first', count: 1 } });
+  const all = jobs.ensureAutomatic(admin, book.id);
+  assert.equal(jobs.ensureAutomatic(admin, book.id).id, all.id);
+  assert.equal(jobs.list().length, 2);
+  jobs.startScheduler();
+  await until(() => jobs.get(all.id)?.error === 'chapter_analysis_pending');
+  assert.equal(jobs.get(firstOnly.id)?.error, 'chapter_analysis_pending');
+  assert.equal(jobs.get(all.id)?.progress.chapters_completed, 1);
+  assert.deepEqual(rendered.map(({ ordinal }) => ordinal), [2, 2]);
+  assert.ok(rendered.some(({ voice }) => voice === 'speaker'));
+
+  completeChapter(3, 'Speaker');
+  await until(() => jobs.get(all.id)?.progress.chapters_completed === 2);
+  assert.deepEqual(rendered.map(({ ordinal }) => ordinal), [2, 2, 3, 3]);
+  assert.equal(cast.getSharedPlayback(admin, book.id).cast_revision_id, token.cast_revision_id);
+  completeChapter(1, 'New speaker');
+  const expanded = cast.getAdmin(book.id);
+  assert.equal(expanded.characters.find(({ name }) => name === 'Speaker')?.id, current.characters[0].id);
+  assert.equal(expanded.chapter_results[0].ready, true);
+  assert.equal((await status(jobs, all.id, 'ready')).progress.chapters_planned, 3);
+  assert.equal((await status(jobs, firstOnly.id, 'ready')).progress.chapters_completed, 1);
+  assert.deepEqual(rendered.filter(({ ordinal }) => ordinal === 1).map(({ voice }) => voice), Array(4).fill('narrator'));
+  assert.equal(jobs.ensureAutomatic(admin, book.id).id, all.id);
+});
+
+test('a new automatic publication carries complete and partial cache progress and never pins an inherited voice', async (t) => {
+  const f = await fixture(t);
+  const { admin, book, cast, draft, chapters } = f;
+  const old = queue(t, f);
+  const first = old.create(admin, { book_id: book.id, selection: { kind: 'first', count: 2 } });
+  const oldAutomatic = old.ensureAutomatic(admin, book.id);
+  old.startScheduler();
+  await status(old, oldAutomatic.id, 'ready');
+  assert.equal(old.get(first.id)?.status, 'ready');
+  old.close();
+  const pendingRange = old.create(admin, { book_id: book.id, selection: { kind: 'range', start: 2, end: 3 } });
+
+  const { published } = cast.saveDraft(book.id, { ...draft, narration_voice_id: 'backup' }, { publish: true });
+  const sent: string[] = [];
+  const jobs = queue(t, f, {
+    getCompletedChapters: (publication) => publication.cast_revision_id === published?.id ? [1] : [],
+    lookupSharedAudio: ({ chapter_ordinal, source }) => chapter_ordinal === 1 || (chapter_ordinal === 2 && source === 'heading')
+      ? { inherited: true } : null,
+    render: async (request) => {
+      request.beforeAttempt();
+      sent.push(request.text);
+      const afterFreshHeading = request.anchor.chapter_ordinal === 3 && request.anchor.source === 'text';
+      assert.equal(request.preferredVoiceId, afterFreshHeading ? 'backup' : undefined);
+      assert.equal(request.voiceId, 'backup');
+      request.beforeCommit('backup');
+      return { actualVoiceId: 'backup' };
+    },
+  });
+  const next = jobs.ensureAutomatic(admin, book.id);
+  assert.notEqual(next.id, oldAutomatic.id);
+  assert.equal(jobs.get(oldAutomatic.id)?.status, 'superseded');
+  assert.equal(jobs.get(oldAutomatic.id)?.error, 'cast_superseded');
+  assert.equal(jobs.get(oldAutomatic.id)?.progress.chapters_completed, 3);
+  assert.equal(jobs.get(first.id)?.status, 'ready');
+  assert.equal(jobs.get(pendingRange.id)?.status, 'superseded');
+  const firstSegments = canonicalChapterBoundaries(cast, admin, book.id, next, chapters[0], 'en').length;
+  assert.equal(next.progress.chapters_completed, 1);
+  assert.equal(next.progress.segments_completed, firstSegments + 1);
+  jobs.startScheduler();
+  assert.equal((await status(jobs, next.id, 'ready')).progress.chapters_completed, 3);
+  assert.deepEqual(sent, ['Another chapter.', 'Chapter three', 'Last chapter.']);
+});
+
+test('startup recovery updates a legacy whole-book job only after verifying inherited progress', async (t) => {
+  const f = await fixture(t);
+  const { admin, book, db } = f;
+  let migrated = false;
+  const jobs = queue(t, f, {
+    getCompletedChapters: () => migrated ? [1, 2] : [],
+    getCachedChapterOrdinals: () => migrated ? [3] : [],
+    lookupSharedAudio: ({ chapter_ordinal, source }) => migrated && chapter_ordinal === 3 && source === 'heading'
+      ? { inherited: true } : null,
+  });
+  const initial = jobs.ensureAutomatic(admin, book.id);
+  db.prepare("UPDATE audio_jobs SET status = 'failed', error = 'timeout', attempt_started = 1 WHERE id = ?").run(initial.id);
+  assert.equal(jobs.ensureAutomatic(admin, book.id, { recover: true }).status, 'failed');
+  migrated = true;
+  const recovered = jobs.ensureAutomatic(admin, book.id, { recover: true });
+  assert.equal(recovered.id, initial.id);
+  assert.equal(recovered.status, 'queued');
+  assert.equal(recovered.progress.chapters_completed, 2);
+  assert.equal(recovered.progress.segments_completed, 10);
+  assert.equal(db.prepare('SELECT attempt_started FROM audio_jobs WHERE id = ?').get(initial.id)?.attempt_started, 0);
+  jobs.action(initial.id, 'pause');
+  assert.equal(jobs.ensureAutomatic(admin, book.id, { recover: true }).status, 'paused');
+  jobs.action(initial.id, 'cancel');
+  assert.equal(jobs.ensureAutomatic(admin, book.id, { recover: true }).status, 'canceled');
+});
+
+test('shared canonical boundaries preserve source, role and UTF-16 coordinates when candidates are disabled', async (t) => {
+  const f = await fixture(t);
+  const { cast, settings, admin, book, chapters, token } = f;
+  const plan = canonicalChapterBoundaries(cast, admin, book.id, token, chapters[0], 'en');
+  const actual = plan.map(({ start, end, source, character_id }) => [
+    source, (source === 'text' ? chapters[0].text : chapters[0].title).slice(start, end), character_id,
+  ]);
+  assert.deepEqual(actual, [
+    ['heading', 'Chapter one', null], ['text', 'Dr. Smith came.', null], ['text', 'Then left.', null],
+    ['text', '“Hello!”', 'speaker'], ['text', 'and', null], ['text', '“Goodbye!”', 'speaker'], ['text', '🦉', null],
+  ]);
+  for (const voice of voices) settings.setVoiceVisibility(voice.id, { visibility: 'off' });
+  assert.throws(() => cast.assertCurrent(admin, book.id, token), { code: 'voice_unavailable' });
+  cast.assertSharedCurrent(admin, book.id, token);
+  assert.throws(() => cast.assertSharedCurrent(admin, book.id, { ...token, analysis_revision_id: 'older' }),
+    { code: 'analysis_changed' });
+  assert.deepEqual(cast.getSharedPlayback(admin, book.id), token);
+  assert.deepEqual(canonicalChapterBoundaries(cast, admin, book.id, token, chapters[0], 'en'), plan);
+  const exact = plan.find(({ character_id }) => character_id === 'speaker')!;
+  assert.equal(cast.resolveSharedSegment(admin, book.id, { ...token, ...exact, chapter_ordinal: 1 }).parts[0].text, '“Hello!”');
+  assert.throws(() => cast.assertSharedCurrent(findUserByUsername(f.db, 'guest')!, book.id, token), { code: 'book_not_found' });
+  assert.deepEqual(canonicalBoundaries('。\r\n 🪶\n；', { source: 'text', parts: [{ start: 0, end: 9, character_id: null }] }), [
+    { start: 4, end: 6, source: 'text', character_id: null },
+  ]);
+  const long = '🦉'.repeat(241);
+  f.db.prepare('UPDATE chapters SET text = ? WHERE id = ?').run(long, chapters[1].id);
+  const capped = canonicalChapterBoundaries(cast, admin, book.id, token, { ...chapters[1], title: '', text: long }, 'en');
+  assert.deepEqual(capped.map(({ start, end }) => [start, end]), [[0, 480], [480, 482]]);
+});
+
+test('admin selects first, inclusive range or all and can pause, resume and cancel without storage side effects', async (t) => {
+  const f = await fixture(t);
+  let enabled = false;
+  const jobs = queue(t, f, { storageEnabled: () => enabled });
+  const create = (selection: unknown) => jobs.create(f.admin, { book_id: f.book.id, selection });
+  assert.throws(() => create({ kind: 'all' }), { code: 'storage_disabled', status: 503 });
+  enabled = true;
+  assert.throws(() => jobs.create(findUserByUsername(f.db, 'guest')!, { book_id: f.book.id, selection: { kind: 'all' } }),
+    { code: 'admin_required', status: 403 });
+  for (const input of [{ kind: 'first', count: 4 }, { kind: 'range', start: 0, end: 2 }, { kind: 'all', count: 0 }]) {
+    assert.throws(() => create(input), { code: 'invalid_selection', status: 400 });
+  }
+  const first = create({ kind: 'first', count: 2 });
+  const range = create({ kind: 'range', start: 2, end: 3 });
+  const all = create({ kind: 'all' });
+  assert.deepEqual(jobs.list({ book_id: f.book.id }).map(({ chapter_start, chapter_end, progress }) =>
+    [chapter_start, chapter_end, progress.chapters_total]), [[1, 3, 3], [2, 3, 2], [1, 2, 2]]);
+  assert.equal(jobs.action(first.id, 'pause').status, 'paused');
+  enabled = false;
+  assert.throws(() => jobs.action(first.id, 'resume'), { code: 'storage_disabled' });
+  enabled = true;
+  assert.equal(jobs.action(first.id, 'resume').status, 'queued');
+  assert.equal(jobs.action(range.id, 'cancel').status, 'canceled');
+  assert.throws(() => jobs.action(range.id, 'resume'), { code: 'invalid_audio_job_action' });
+  assert.equal(jobs.get(all.id)?.cast_revision_id, f.token.cast_revision_id);
+  assert.doesNotMatch(JSON.stringify(jobs.get(all.id)), /content_hash|owner|lease_until|requested_by|provider_voice_id/u);
+});
+
+test('a failed later chapter retains completed chapters and retry continues the missing segment using chapter voice pins', async (t) => {
+  const f = await fixture(t);
+  const stored = new Map<string, string>();
+  const attempts: AudioJobRenderRequest[] = [];
+  const manifests: Array<[number, number]> = [];
+  let fail = true;
+  const jobs = queue(t, f, { render: persistentRenderer(stored, (request) => {
+    attempts.push(request);
+    if (request.anchor.chapter_ordinal === 2 && request.anchor.source === 'text' && fail) throw new TtsProviderError('quota');
+    return request.preferredVoiceId ?? (request.role === 'speaker' ? 'backup' : 'narrator');
+  }), onChapterComplete: (chapter, keys) => {
+    manifests.push([chapter.chapter_ordinal, keys.length]);
+    return keys.every((key) => stored.has(JSON.stringify(key)));
+  } });
+  const job = jobs.create(f.admin, { book_id: f.book.id, selection: { kind: 'first', count: 2 } });
+  jobs.startScheduler();
+  const failed = await status(jobs, job.id, 'failed');
+  assert.equal(failed.error, 'quota');
+  assert.equal(failed.progress.chapters_completed, 1);
+  assert.deepEqual(manifests, [[1, 7]]);
+  const speakers = attempts.filter(({ role }) => role === 'speaker');
+  assert.deepEqual(speakers.map(({ preferredVoiceId, keepVoice }) => [preferredVoiceId, keepVoice]), [[undefined, false], ['backup', true]]);
+  assert.ok(attempts.every(({ rate, background, requireStorage }) => rate === 1 && background && requireStorage));
+  const count = attempts.length;
+  fail = false;
+  jobs.action(job.id, 'retry');
+  const done = await status(jobs, job.id, 'ready');
+  assert.equal(attempts.length, count + 1);
+  assert.equal(attempts.at(-1)?.preferredVoiceId, 'narrator');
+  assert.equal(done.progress.segments_completed, 9);
+  assert.equal(done.progress.chapters_completed, 2);
+  assert.deepEqual(manifests, [[1, 7], [2, 2]]);
+});
+
+test('waiting is bounded and missing storage references are rechecked on retry', async (t) => {
+  const f = await fixture(t);
+  const stored = new Map<string, string>();
+  let holdSpace = true;
+  let invalidate = true;
+  const sent: string[] = [];
+  const render = persistentRenderer(stored, (request) => { sent.push(request.text); return 'narrator'; });
+  const jobs = queue(t, f, { render: async (request) => {
+    if (holdSpace) throw new AudioJobWait('storage_full');
+    return render(request);
+  }, onChapterComplete: (_chapter, keys) => {
+    if (invalidate) stored.delete(JSON.stringify(keys[0]));
+    return keys.every((key) => stored.has(JSON.stringify(key)));
+  } });
+  const job = jobs.create(f.admin, { book_id: f.book.id, selection: { kind: 'range', start: 2, end: 2 } });
+  jobs.startScheduler();
+  const waiting = await status(jobs, job.id, 'waiting');
+  assert.equal(waiting.error, 'storage_full');
+  assert.ok(Date.parse(waiting.retry_at!) > Date.now());
+  // Simulate exhaustion of the persisted wait budget and the arrival of the next retry time.
+  f.db.prepare('UPDATE audio_jobs SET wait_count = 8, retry_at = 0 WHERE id = ?').run(job.id);
+  assert.equal((await status(jobs, job.id, 'failed')).error, 'storage_full');
+  assert.deepEqual(sent, []);
+  holdSpace = false;
+  jobs.action(job.id, 'retry');
+  assert.equal((await status(jobs, job.id, 'failed')).error, 'storage_incomplete');
+  assert.deepEqual(sent, ['Chapter two', 'Another chapter.']);
+  invalidate = false;
+  jobs.action(job.id, 'retry');
+  await status(jobs, job.id, 'ready');
+  assert.deepEqual(sent, ['Chapter two', 'Another chapter.', 'Chapter two']);
+});
+
+test('worker drains a paused segment and rejects stale delivery after a new publication', async (t) => {
+  const f = await fixture(t);
+  const sent: string[] = [];
+  const gate = Promise.withResolvers<void>();
+  const second = Promise.withResolvers<void>();
+  const jobs = queue(t, f, { render: async (request) => {
+    request.beforeAttempt();
+    sent.push(request.text);
+    await (sent.length === 1 ? gate.promise : second.promise);
+    request.beforeCommit('narrator');
+    return { actualVoiceId: 'narrator' };
+  } });
+  const job = jobs.create(f.admin, { book_id: f.book.id, selection: { kind: 'range', start: 2, end: 2 } });
+  jobs.startScheduler();
+  await until(() => sent.length === 1);
+  jobs.action(job.id, 'pause');
+  gate.resolve();
+  await until(() => jobs.get(job.id)?.progress.segments_completed === 1);
+  assert.deepEqual(sent, ['Chapter two']);
+  jobs.action(job.id, 'resume');
+  await until(() => sent.length === 2);
+  f.cast.saveDraft(f.book.id, f.draft, { publish: true });
+  second.resolve();
+  const failed = await status(jobs, job.id, 'failed');
+  assert.equal(failed.error, 'cast_changed');
+  assert.equal(failed.progress.segments_completed, 1);
+  updateBook(f.db, f.book.id, { title: f.book.title, chapters: [{ title: 'New chapter', text: 'New text.' }] });
+  jobs.action(job.id, 'retry');
+  assert.equal((await status(jobs, job.id, 'failed')).error, 'content_changed');
+  assert.equal(sent.length, 2);
+});
+
+test('two SQLite workers share one background slot even while a canceled segment drains', async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), 'pbs-audio-workers-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const dbPath = join(directory, 'library.db');
+  const f = await fixture(t, dbPath);
+  const peer = open(dbPath);
+  t.after(peer.close);
+  const gate = Promise.withResolvers<void>();
+  const sent: string[] = [];
+  const render = async (request: AudioJobRenderRequest) => {
+    request.beforeAttempt();
+    sent.push(request.text);
+    if (request.text === 'Chapter two') await gate.promise;
+    request.beforeCommit('narrator');
+    return { actualVoiceId: 'narrator' };
+  };
+  const first = queue(t, f, { render });
+  const second = queue(t, peer, { render });
+  const held = first.create(f.admin, { book_id: f.book.id, selection: { kind: 'range', start: 2, end: 2 } });
+  first.startScheduler();
+  await until(() => sent.length === 1);
+  const next = second.create(peer.admin, { book_id: f.book.id, selection: { kind: 'range', start: 3, end: 3 } });
+  second.startScheduler();
+  second.action(held.id, 'cancel');
+  await delay(50);
+  assert.equal(second.get(next.id)?.status, 'queued');
+  assert.deepEqual(sent, ['Chapter two']);
+  gate.resolve();
+  await status(second, next.id, 'ready');
+  assert.deepEqual(sent, ['Chapter two', 'Chapter three', 'Last chapter.']);
+  assert.equal(first.get(held.id)?.status, 'canceled');
+  assert.equal(first.get(held.id)?.progress.segments_completed, 1);
+});
+
+test('restart recovers expired leases, trusts durable audio, and requires explicit retry for a possible charged send', async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), 'pbs-audio-jobs-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const dbPath = join(directory, 'library.db');
+  const f = await fixture(t, dbPath);
+  const old = queue(t, f);
+  const recoverable = old.create(f.admin, { book_id: f.book.id, selection: { kind: 'range', start: 2, end: 2 } });
+  f.db.prepare(`UPDATE audio_jobs SET status = 'running', owner = 'dead-worker', lease_until = 1, attempt_started = 1 WHERE id = ?`)
+    .run(recoverable.id);
+  old.close();
+  const restarted = open(dbPath);
+  t.after(restarted.close);
+  const cached = new Map<string, string>();
+  const sent: string[] = [];
+  const { content_version, analysis_revision_id, cast_revision_id } = f.token;
+  const key = { book_id: f.book.id, content_version, analysis_revision_id, cast_revision_id,
+    chapter_ordinal: 2, source: 'heading', start: 0, end: 11, character_id: null };
+  cached.set(JSON.stringify(key), 'narrator');
+  const render = persistentRenderer(cached, (request) => { sent.push(request.text); return 'narrator'; });
+  const jobs = queue(t, restarted, { render });
+  jobs.startScheduler();
+  await status(jobs, recoverable.id, 'ready');
+  assert.deepEqual(sent, ['Another chapter.']);
+  const interrupted = jobs.create(restarted.admin, { book_id: f.book.id, selection: { kind: 'range', start: 3, end: 3 } });
+  restarted.db.prepare(`UPDATE audio_jobs SET status = 'running', owner = 'another-worker', lease_until = 1, attempt_started = 1 WHERE id = ?`)
+    .run(interrupted.id);
+  assert.equal((await status(jobs, interrupted.id, 'failed')).error, 'attempt_interrupted');
+  assert.deepEqual(sent, ['Another chapter.']);
+  jobs.action(interrupted.id, 'retry');
+  await status(jobs, interrupted.id, 'ready');
+  assert.deepEqual(sent, ['Another chapter.', 'Chapter three', 'Last chapter.']);
+});
+
+function replacementStore(f: ReturnType<typeof open>, dbPath = ':memory:', now = Date.now) {
+  return new SharedAudio(f.db, dbPath, { minimumFreeBytes: 0, now,
+    diskSpace: () => ({ capacityBytes: 10_000_000, freeBytes: 10_000_000 }) });
+}
+
+test('observed transient provider errors retain the retry deadline, cursor and ten-retry limit across restart', async (t) => {
+  const f = await fixture(t);
+  const sent: string[] = [];
+  const retryAfter = new Date(Date.now() + 240_000).toISOString();
+  let failing = true;
+  let failures = 0;
+  const render = async (request: AudioJobRenderRequest) => {
+    request.beforeAttempt();
+    sent.push(request.text);
+    if (failing && request.anchor.source === 'text') {
+      failures++;
+      if (failures === 1) throw new TtsProviderError('rate_limit', { retryAt: retryAfter });
+      throw new TtsProviderError(failures % 2 ? 'timeout' : 'unavailable', { uncertain: true });
+    }
+    request.beforeCommit('narrator');
+    return { actualVoiceId: 'narrator' };
+  };
+  const old = queue(t, f, { render });
+  const { id } = old.create(f.admin, { book_id: f.book.id, selection: { kind: 'range', start: 2, end: 2 } });
+  old.startScheduler();
+  const first = await status(old, id, 'waiting');
+  assert.equal(first.retry_count, 1);
+  assert.equal(first.max_retries, 10);
+  assert.equal(first.retry_at, retryAfter);
+  assert.equal(first.progress.segments_completed, 1);
+  old.close();
+  const jobs = queue(t, f, { render });
+  assert.equal(jobs.get(id)?.retry_at, retryAfter);
+  assert.equal(jobs.get(id)?.retry_count, 1);
+  const resumeDueWait = () => {
+    f.db.prepare('UPDATE audio_jobs SET retry_at = 0 WHERE id = ?').run(id);
+    jobs.action(id, 'pause');
+    jobs.action(id, 'resume');
+  };
+  jobs.startScheduler();
+  for (let count = 2; count <= 10; count++) {
+    resumeDueWait();
+    await until(() => jobs.get(id)?.retry_count === count);
+    const waiting = await status(jobs, id, 'waiting');
+    assert.equal(waiting.error, count % 2 ? 'timeout' : 'unavailable');
+    assert.equal(waiting.progress.segments_completed, 1);
+    assert.ok(Date.parse(waiting.retry_at!) - Date.now() >= Math.min(300_000, 15_000 * 2 ** (count - 1)) - 1_000);
+  }
+  resumeDueWait();
+  const failed = await status(jobs, id, 'failed');
+  assert.equal(failed.retry_count, 10);
+  assert.equal(failed.retry_at, null);
+  assert.equal(failed.progress.segments_completed, 1);
+  assert.equal(failures, 11);
+  failing = false;
+  jobs.action(id, 'retry');
+  assert.equal((await status(jobs, id, 'ready')).retry_count, undefined);
+  assert.equal(sent.filter((text) => text === 'Chapter two').length, 1);
+});
+
+test('storage policy fails the first uncached segment and admin retry resumes with the same voice', async (t) => {
+  const f = await fixture(t);
+  const { admin, book, cast, chapters, db, settings, token } = f;
+  const store = replacementStore(f);
+  const [heading, body] = canonicalChapterBoundaries(cast, admin, book.id, token, chapters[1], 'en')
+    .map((part) => ({ ...token, ...part, book_id: book.id, chapter_ordinal: 2 }));
+  assert.ok(store.put(heading, { audio: Buffer.from('cached'), contentType: 'audio/wav',
+    provider: 'mock', accountId: 'mock', actualVoiceId: 'narrator', roleKey: 'null' }));
+  let allowStorage = false;
+  const sent: string[] = [];
+  const releaseLive = Promise.withResolvers<void>();
+  const router = new ManagedTtsRouter(db, {
+    listRoutingAccounts: () => settings.listRoutingAccounts().map((account) => ({ ...account, allowStorage, maxConcurrency: 1 })),
+    getRoutingVoice: (id) => settings.getRoutingVoice(id),
+    getRoutingGroup: (id) => settings.getRoutingGroup(id),
+    canSendBook: (bookId, accountId) => settings.canSendBook(bookId, accountId),
+  }, { synthesize: async (_account, { text }) => {
+    sent.push(text);
+    if (text === 'Live playback.') await releaseLive.promise;
+    return { audio: Buffer.from(text), provider: 'mock', contentType: 'audio/wav' };
+  } });
+  const audio = new CastAudio(store, router);
+  const jobs = queue(t, f, { render: (request) => audio.renderJob(request),
+    onChapterComplete: (chapter, anchors) => store.markComplete(chapter, anchors) });
+  const job = jobs.create(admin, { book_id: book.id, selection: { kind: 'range', start: 2, end: 2 } });
+  jobs.startScheduler();
+  const failed = await status(jobs, job.id, 'failed');
+  assert.equal(failed.error, 'voice_storage_disabled');
+  assert.equal(failed.retry_at, null);
+  assert.deepEqual(failed.actions, ['retry', 'cancel']);
+  assert.equal(failed.progress.segments_completed, 1);
+  assert.deepEqual(sent, []);
+  assert.deepEqual(router.listUsage().attempts, []);
+
+  const playback = {
+    bookId: book.id, userId: admin.id, voiceId: 'narrator', castAssigned: true, text: 'Another chapter.',
+    rate: 1, format: DEFAULT_FORMAT, signal: new AbortController().signal, beforeAttempt: () => {},
+  };
+  await assert.rejects(audio.generateShared(body, null, playback,
+    () => assert.fail('a shared synthesis may not use a storage-disabled account')), { code: 'no_candidate' });
+  const live = router.speak({ ...playback, text: 'Live playback.' });
+  try {
+    allowStorage = true;
+    assert.equal(jobs.action(job.id, 'retry').status, 'queued');
+    const waiting = await status(jobs, job.id, 'waiting');
+    assert.equal(waiting.error, 'capacity');
+    assert.ok(Date.parse(waiting.retry_at!) > Date.now());
+    assert.equal(waiting.progress.segments_completed, 1);
+    assert.deepEqual(sent, ['Live playback.']);
+  } finally {
+    releaseLive.resolve();
+    assert.equal((await live).storageAllowed, false);
+  }
+  db.prepare('UPDATE audio_jobs SET retry_at = 0 WHERE id = ?').run(job.id);
+  assert.equal((await status(jobs, job.id, 'ready')).progress.segments_completed, 2);
+  assert.deepEqual(sent, ['Live playback.', 'Another chapter.']);
+  assert.equal(store.lookup(body)?.actual_voice_id, 'narrator');
+});
+
+function replacementOptions(store: SharedAudio,
+  send: (request: AudioJobRenderRequest) => string | Promise<string>,
+  afterStage?: (request: AudioJobRenderRequest) => Promise<void>): Partial<AudioJobOptions> {
+  return {
+    getPublishedChapterVoice: (chapter, _format, role) => store.chapterVoice(chapter, JSON.stringify(role))?.actual_voice_id,
+    onReplacementStart: ({ id, chapter, role, anchors }) => {
+      const roleKey = JSON.stringify(role);
+      return store.beginReplacement(id, chapter, roleKey, store.chapterVoice(chapter, roleKey), anchors) === 'staging';
+    },
+    onReplacementComplete: ({ id }) => {
+      if (!store.renewReplacement(id)) throw new AudioJobError('voice_replacement_expired');
+      return store.commitReplacement(id);
+    },
+    onReplacementDiscard: (id) => store.discardReplacement(id),
+    onChapterComplete: (chapter, anchors) => store.markComplete(chapter, anchors),
+    render: async (request) => {
+      const { replacement, anchor, role, beforeCommit } = request;
+      if (replacement && !store.renewReplacement(replacement.id)) throw new AudioJobError('voice_replacement_expired');
+      const cached = replacement ? store.lookupReplacement(replacement.id, anchor) : store.lookup(anchor);
+      if (cached?.actual_voice_id) return { actualVoiceId: cached.actual_voice_id };
+      const lease = replacement ? store.reserveReplacement(replacement.id, anchor) : store.reserve(anchor);
+      assert.ok(lease);
+      try {
+        const actualVoiceId = await send(request);
+        beforeCommit(actualVoiceId);
+        const input = { audio: Buffer.from(`${actualVoiceId}:${request.text}`), contentType: 'audio/wav',
+          actualVoiceId, provider: 'mock', roleKey: JSON.stringify(role) };
+        const saved = replacement ? store.putReplacement(replacement.id, anchor, input, lease) : store.put(anchor, input, lease);
+        assert.equal(saved?.actual_voice_id, actualVoiceId);
+        if (replacement) await afterStage?.(request);
+        return { actualVoiceId };
+      } finally { lease.release(); }
+    },
+  };
+}
+
+const firstChapter = { kind: 'first', count: 1 };
+const normalVoice = (request: AudioJobRenderRequest) => request.preferredVoiceId ?? request.role ?? 'narrator';
+
+test('role replacement stages canonical bounds, survives pause and restart, then atomically updates the old voice', async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), 'pbs-audio-replacement-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const dbPath = join(directory, 'library.db');
+  const f = await fixture(t, dbPath);
+  const store = replacementStore(f, dbPath);
+  const sent: AudioJobRenderRequest[] = [];
+  const firstStaged = Promise.withResolvers<void>();
+  const unblockFirst = Promise.withResolvers<void>();
+  let stage: AudioJobReplacementStart | undefined;
+  let heading: AudioJobAnchor | undefined;
+  const send = (request: AudioJobRenderRequest) => {
+    request.beforeAttempt();
+    sent.push(request);
+    if (request.anchor.source === 'heading') heading = request.anchor;
+    if (!request.replacement && request.text === '“Goodbye!”') {
+      assert.ok(request.preferredVoiceId);
+      throw new AudioJobVoiceUnavailable(request.preferredVoiceId);
+    }
+    return request.replacement ? 'backup' : normalVoice(request);
+  };
+  const options = replacementOptions(store, send, async () => {
+    firstStaged.resolve();
+    await unblockFirst.promise;
+  });
+  const old = queue(t, f, { ...options, onReplacementStart: (request) => {
+    stage = request;
+    assert.equal(f.db.isTransaction, true);
+    return options.onReplacementStart!(request);
+  } });
+  const job = old.create(f.admin, { book_id: f.book.id, selection: firstChapter });
+  old.startScheduler();
+  await firstStaged.promise;
+  old.action(job.id, 'pause');
+  assert.ok(stage && heading);
+  const [first, second] = stage.anchors;
+  assert.deepEqual(stage.anchors.map(({ character_id }) => character_id), ['speaker', 'speaker']);
+  assert.equal(old.getChapterVoicePin(first, job.format, 'speaker'), 'speaker');
+  assert.equal(store.lookup(first)?.actual_voice_id, 'speaker');
+  assert.equal(store.lookup(second), null);
+  assert.equal(store.lookup(heading)?.actual_voice_id, 'narrator');
+  assert.equal(store.lookupReplacement(stage.id, first)?.actual_voice_id, 'backup');
+  assert.deepEqual(old.get(job.id)?.replacement, { chapter_ordinal: 1, completed_segments: 0, total_segments: 2 });
+  // Close after the store committed, before the queue acknowledged the first replacement segment.
+  old.close();
+  unblockFirst.resolve();
+  const peer = open(dbPath);
+  t.after(peer.close);
+  const reopened = replacementStore(peer, dbPath);
+  const resumedOptions = replacementOptions(reopened, send);
+  const jobs = queue(t, peer, { ...resumedOptions, onReplacementStart: () => assert.fail('must reuse the existing stage'),
+    onReplacementComplete: (publication, user) => {
+      assert.equal(peer.db.isTransaction, true);
+      assert.equal(user.id, peer.admin.id);
+      assert.equal(reopened.lookup(first)?.actual_voice_id, 'speaker');
+      assert.equal(reopened.lookup(heading!)?.actual_voice_id, 'narrator');
+      assert.deepEqual(publication.anchors, [first, second]);
+      return resumedOptions.onReplacementComplete!(publication, user);
+    },
+  });
+  assert.equal(jobs.get(job.id)?.status, 'paused');
+  jobs.action(job.id, 'resume');
+  jobs.startScheduler();
+  const done = await status(jobs, job.id, 'ready');
+  assert.equal(done.replacement, undefined);
+  assert.equal(done.progress.segments_completed, 7);
+  assert.equal(reopened.lookup(first)?.actual_voice_id, 'backup');
+  assert.equal(reopened.lookup(second)?.actual_voice_id, 'backup');
+  assert.equal(reopened.lookup(heading)?.actual_voice_id, 'narrator');
+  assert.equal(jobs.getChapterVoicePin(first, job.format, 'speaker'), 'backup');
+  assert.equal(peer.db.prepare("SELECT voice_id FROM audio_job_voice_pins WHERE role_key = '\"speaker\"'").get()?.voice_id, 'backup');
+  assert.deepEqual(sent.filter(({ replacement }) => replacement).map(({ text, preferredVoiceId, keepVoice, replacement }) =>
+    [text, preferredVoiceId, keepVoice, replacement?.id]), [['“Hello!”', undefined, false, stage.id], ['“Goodbye!”', 'backup', true, stage.id]]);
+
+  // A new job for the same publication still observes the one-switch limit.
+  const duplicate = jobs.create(peer.admin, { book_id: f.book.id, selection: firstChapter });
+  peer.db.prepare('DELETE FROM shared_audio_segments WHERE start = ? AND end = ? AND source = ?')
+    .run(second.start, second.end, second.source);
+  assert.equal((await status(jobs, duplicate.id, 'failed')).error, 'voice_replacement_limit');
+  assert.equal(jobs.get(duplicate.id)?.replacement, undefined);
+  assert.equal(reopened.lookup(first)?.actual_voice_id, 'backup');
+});
+
+test('automatic voice replacement preserves inherited speech of the same character', async (t) => {
+  const f = await fixture(t);
+  const inherited = f.chapters[0].text.indexOf('“Hello!”');
+  const staged: AudioJobAnchor[] = [];
+  const jobs = queue(t, f, {
+    lookupSharedAudio: (anchor) => anchor.chapter_ordinal === 1 && anchor.source === 'text' && anchor.start === inherited
+      ? { inherited: true } : null,
+    getPublishedChapterVoice: (_chapter, _format, role) => role === 'speaker' ? 'speaker' : undefined,
+    onReplacementStart: ({ anchors }) => { staged.push(...anchors); return true; },
+    onReplacementComplete: () => true,
+    onReplacementDiscard: () => {},
+    render: async (request) => {
+      assert.notEqual(request.text, '“Hello!”');
+      request.beforeAttempt();
+      if (!request.replacement && request.role === 'speaker') throw new AudioJobVoiceUnavailable('speaker');
+      const actualVoiceId = request.replacement ? 'backup' : 'narrator';
+      request.beforeCommit(actualVoiceId);
+      return { actualVoiceId };
+    },
+  });
+  const { id } = jobs.create(f.admin, { book_id: f.book.id, selection: firstChapter });
+  jobs.startScheduler();
+  await status(jobs, id, 'ready');
+  assert.deepEqual(staged.map(({ start, end }) => f.chapters[0].text.slice(start, end)), ['“Goodbye!”']);
+});
+
+test('replacement quota waits are bounded and explicit retry keeps the stage and selected voice until cancel', async (t) => {
+  const f = await fixture(t);
+  const store = replacementStore(f);
+  let quota = true;
+  let stage: AudioJobReplacementStart | undefined;
+  const attempts: AudioJobRenderRequest[] = [];
+  const options = replacementOptions(store, (request) => {
+    request.beforeAttempt();
+    attempts.push(request);
+    if (!request.replacement && request.text === '“Goodbye!”') throw new AudioJobVoiceUnavailable('speaker');
+    if (request.replacement && request.text === '“Goodbye!”') {
+      if (quota) throw new TtsProviderError('quota', { retryAt: new Date(Date.now() + 60_000).toISOString() });
+      throw new AudioJobVoiceUnavailable('backup');
+    }
+    return request.replacement ? 'backup' : normalVoice(request);
+  });
+  const jobs = queue(t, f, { ...options, onReplacementStart: (request) => {
+    stage = request;
+    return options.onReplacementStart!(request);
+  }, onReplacementComplete: () => assert.fail('incomplete stage must stay unpublished') });
+  const job = jobs.create(f.admin, { book_id: f.book.id, selection: firstChapter });
+  jobs.startScheduler();
+  const waiting = await status(jobs, job.id, 'waiting');
+  assert.equal(waiting.error, 'quota');
+  assert.equal(waiting.progress.segments_completed, 5);
+  assert.deepEqual(waiting.replacement, { chapter_ordinal: 1, completed_segments: 1, total_segments: 2 });
+  assert.ok(stage);
+  const { id, anchors: [first] } = stage;
+  assert.equal(store.lookup(first)?.actual_voice_id, 'speaker');
+  assert.equal(store.lookupReplacement(id, first)?.actual_voice_id, 'backup');
+  f.db.prepare('UPDATE audio_jobs SET retry_count = 10, retry_at = 0 WHERE id = ?').run(job.id);
+  assert.equal((await status(jobs, job.id, 'failed')).error, 'quota');
+  quota = false;
+  jobs.action(job.id, 'retry');
+  assert.equal((await status(jobs, job.id, 'failed')).error, 'voice_replacement_limit');
+  assert.deepEqual(attempts.filter(({ replacement, text }) => replacement && text === '“Goodbye!”')
+    .map(({ replacement, preferredVoiceId, keepVoice }) => [replacement?.id, preferredVoiceId, keepVoice]),
+    [[id, 'backup', true], [id, 'backup', true], [id, 'backup', true]]);
+  assert.equal(jobs.action(job.id, 'cancel').replacement, undefined);
+  assert.equal(store.lookupReplacement(id, first), null);
+  assert.equal(store.lookup(first)?.actual_voice_id, 'speaker');
+  assert.equal(jobs.getChapterVoicePin(first, job.format, 'speaker'), 'speaker');
+});
+
+test('a reclaimed queue pin can rebuild narration including unassigned dialogue, and a failed publish keeps it fixed', async (t) => {
+  const f = await fixture(t);
+  const group = f.draft.assignments?.[0]?.voice_id;
+  assert.ok(group);
+  f.cast.saveDraft(f.book.id, { ...f.draft, narration_voice_id: group,
+    assignments: [{ character_id: 'speaker', voice_id: null }] }, { publish: true });
+  const token = f.cast.getSharedPlayback(f.admin, f.book.id);
+  const chapter = { ...token, book_id: f.book.id, chapter_ordinal: 1 };
+  const store = replacementStore(f);
+  const sent: string[] = [];
+  let publish = false;
+  const options = replacementOptions(store, (request) => {
+    assert.equal(request.role, null);
+    request.beforeAttempt();
+    if (!request.replacement) {
+      assert.equal(request.preferredVoiceId, 'speaker');
+      throw new AudioJobVoiceUnavailable('speaker');
+    }
+    sent.push(request.text);
+    return 'backup';
+  });
+  const jobs = queue(t, f, { ...options, onReplacementComplete: (replacement, user) =>
+    publish && options.onReplacementComplete!(replacement, user) });
+  const job = jobs.create(f.admin, { book_id: f.book.id, selection: firstChapter });
+  // This is the durable pin left by an older queue after storage reclaimed the role's references.
+  f.db.prepare(`INSERT INTO audio_job_voice_pins VALUES (?, ?, ?, ?, 1, 'null', 'speaker')`)
+    .run(f.book.id, token.content_version, token.cast_revision_id, job.format);
+  assert.equal(store.chapterVoice(chapter, 'null'), null);
+  jobs.startScheduler();
+  assert.equal((await status(jobs, job.id, 'failed')).error, 'storage_incomplete');
+  assert.equal(jobs.get(job.id)?.progress.segments_completed, 0);
+  assert.equal(jobs.getChapterVoicePin(chapter, job.format, null), 'speaker');
+  assert.equal(store.chapterVoice(chapter, 'null'), null);
+  assert.deepEqual(sent, ['Chapter one', 'Dr. Smith came.', 'Then left.', '“Hello!”', 'and', '“Goodbye!”', '🦉']);
+  publish = true;
+  jobs.action(job.id, 'retry');
+  assert.equal((await status(jobs, job.id, 'ready')).progress.segments_completed, 7);
+  assert.equal(sent.length, 7);
+  assert.equal(jobs.getChapterVoicePin(chapter, job.format, null), 'backup');
+});
+
+test('expired staging requires explicit retry, with a fresh ID and the same voice', async (t) => {
+  for (const pauseAfter of ['“Hello!”', '“Goodbye!”']) {
+    await t.test(`paused after ${pauseAfter}`, async (t) => {
+      const f = await fixture(t);
+      let now = Date.now();
+      const store = replacementStore(f, ':memory:', () => now);
+      const staged: AudioJobRenderRequest[] = [];
+      const starts: AudioJobReplacementStart[] = [];
+      let paused = false;
+      const options = replacementOptions(store, (request) => {
+        request.beforeAttempt();
+        if (!request.replacement && request.text === '“Goodbye!”') throw new AudioJobVoiceUnavailable('speaker');
+        if (request.replacement) staged.push(request);
+        return request.replacement ? 'backup' : normalVoice(request);
+      }, async (request) => {
+        if (!paused && request.text === pauseAfter) {
+          paused = true;
+          jobs.action(job.id, 'pause');
+        }
+      });
+      const jobs = queue(t, f, { ...options, onReplacementStart: (request) => {
+        starts.push(request);
+        return options.onReplacementStart!(request);
+      } });
+      const job = jobs.create(f.admin, { book_id: f.book.id, selection: firstChapter });
+      jobs.startScheduler();
+      const stagedBeforeExpiry = pauseAfter === '“Hello!”' ? 1 : 2;
+      await until(() => jobs.get(job.id)?.replacement?.completed_segments === stagedBeforeExpiry);
+      assert.equal(jobs.get(job.id)?.status, 'paused');
+      const [first] = starts[0].anchors;
+      now += 2 * 86_400_000;
+      jobs.action(job.id, 'resume');
+      assert.equal((await status(jobs, job.id, 'failed')).error, 'voice_replacement_expired');
+      assert.equal(staged.length, stagedBeforeExpiry);
+      assert.equal(store.lookup(first)?.actual_voice_id, 'speaker');
+      assert.equal(jobs.action(job.id, 'retry').replacement?.completed_segments, 0);
+      await status(jobs, job.id, 'ready');
+      assert.equal(starts.length, 2);
+      assert.notEqual(starts[1].id, starts[0].id);
+      assert.deepEqual(starts[1].anchors, starts[0].anchors);
+      assert.deepEqual(staged.slice(stagedBeforeExpiry).map(({ text, preferredVoiceId, keepVoice, replacement }) =>
+        [text, preferredVoiceId, keepVoice, replacement?.id]), [['“Hello!”', 'backup', true, starts[1].id],
+        ['“Goodbye!”', 'backup', true, starts[1].id]]);
+      assert.equal(store.lookup(first)?.actual_voice_id, 'backup');
+    });
+  }
+});
+
+test('a restarted replacement with possible charges cannot clear the attempt marker through an automatic wait', async (t) => {
+  const f = await fixture(t);
+  const store = replacementStore(f);
+  const sent: string[] = [];
+  const pending = Promise.withResolvers<void>();
+  const start = Promise.withResolvers<void>();
+  const send = async (request: AudioJobRenderRequest) => {
+    request.beforeAttempt();
+    sent.push(request.text);
+    if (!request.replacement && request.text === '“Goodbye!”') throw new AudioJobVoiceUnavailable('speaker');
+    if (request.replacement) {
+      start.resolve();
+      await pending.promise;
+    }
+    return request.replacement ? 'backup' : normalVoice(request);
+  };
+  const old = queue(t, f, replacementOptions(store, send));
+  const job = old.create(f.admin, { book_id: f.book.id, selection: firstChapter });
+  old.startScheduler();
+  await start.promise;
+  old.close();
+  pending.resolve();
+  const beforeRestart = sent.length;
+  const options = replacementOptions(store, (request) => {
+    request.beforeAttempt();
+    if (request.replacement) sent.push(request.text);
+    return request.replacement ? 'backup' : normalVoice(request);
+  });
+  let block = true;
+  const jobs = queue(t, f, { ...options, render: (request) => {
+    if (block && request.replacement) throw new AudioJobWait('quota', new Date(Date.now() + 60_000).toISOString());
+    return options.render!(request);
+  } });
+  jobs.startScheduler();
+  assert.equal((await status(jobs, job.id, 'failed')).error, 'attempt_interrupted');
+  assert.equal(sent.length, beforeRestart);
+  block = false;
+  jobs.action(job.id, 'retry');
+  await status(jobs, job.id, 'ready');
+  assert.deepEqual(sent.slice(beforeRestart), ['“Hello!”', '“Goodbye!”']);
+});

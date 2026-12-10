@@ -1,0 +1,71 @@
+export const FISH_TTS_ENDPOINT = 'https://api.fish.audio/v1/tts';
+export const SPEECHIFY_TTS_ENDPOINT = 'https://api.speechify.ai/v1/audio/speech';
+export const MAX_AUDIO_BYTES = 16 * 1024 * 1024;
+
+export type TtsFailure = 'rate_limit' | 'quota' | 'auth' | 'unavailable' | 'timeout' | 'invalid_output';
+
+export class TtsProviderError extends Error {
+  readonly code: TtsFailure;
+  readonly retryAt?: string;
+  readonly uncertain: boolean;
+
+  constructor(code: TtsFailure, options: { retryAt?: string; uncertain?: boolean } = {}) {
+    super(code);
+    this.code = code;
+    this.retryAt = options.retryAt;
+    this.uncertain = options.uncertain ?? false;
+  }
+}
+
+function failureForResponse(response: Response): TtsProviderError {
+  void response.body?.cancel().catch(() => undefined);
+  const after = response.headers.get('retry-after');
+  const time = after && (/^\d+$/u.test(after) ? Date.now() + Number(after) * 1000 : Date.parse(after));
+  const retryAt = typeof time === 'number' && Number.isFinite(time) && time > Date.now()
+    ? new Date(Math.min(time, Date.now() + 7 * 86_400_000)).toISOString() : undefined;
+  if (response.status === 429) return new TtsProviderError('rate_limit', { retryAt });
+  if (response.status === 402) return new TtsProviderError('quota', { retryAt });
+  if (response.status === 401 || response.status === 403) return new TtsProviderError('auth');
+  if (response.status === 408 || response.status === 504) return new TtsProviderError('timeout', { uncertain: true });
+  return new TtsProviderError('unavailable', { retryAt, uncertain: response.status === 500 });
+}
+
+export async function fetchAudio(
+  url: string, request: RequestInit, signal?: AbortSignal, timeout = AbortSignal.timeout(90_000),
+): Promise<Response> {
+  try {
+    const response = await fetch(url, { ...request, redirect: 'error', signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
+    if (!response.ok) throw failureForResponse(response);
+    return response;
+  } catch (error) {
+    signal?.throwIfAborted();
+    if (error instanceof TtsProviderError) throw error;
+    throw new TtsProviderError(timeout.aborted ? 'timeout' : 'unavailable', { uncertain: true });
+  }
+}
+
+export async function readAudio(response: Response, wav: boolean, signal?: AbortSignal): Promise<Buffer> {
+  const reader = response.body?.getReader();
+  if (!reader) throw new TtsProviderError('invalid_output', { uncertain: true });
+  const buffers: Uint8Array[] = [];
+  let size = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.length;
+      if (size > MAX_AUDIO_BYTES) throw new TtsProviderError('invalid_output', { uncertain: true });
+      buffers.push(value);
+    }
+  } catch (error) {
+    await reader.cancel().catch(() => undefined);
+    signal?.throwIfAborted();
+    if (error instanceof TtsProviderError) throw error;
+    throw new TtsProviderError('unavailable', { uncertain: true });
+  }
+  const bytes = Buffer.concat(buffers, size);
+  if (!size || (wav && (size < 44 || bytes.toString('ascii', 0, 4) !== 'RIFF' || bytes.toString('ascii', 8, 12) !== 'WAVE'))) {
+    throw new TtsProviderError('invalid_output', { uncertain: true });
+  }
+  return bytes;
+}

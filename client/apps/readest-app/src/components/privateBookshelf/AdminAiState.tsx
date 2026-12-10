@@ -1,0 +1,150 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { ApiError } from '@/services/privateBookshelf';
+
+const reasons: Readonly<Record<string, string>> = {
+  book_changed: '正文版本已变化。',
+  book_not_found: '书籍已移除或当前不可用。',
+  no_chapters: '本书没有可分析的章节。',
+  account_disabled: '绑定的 AI 账号已停用。',
+  model_disabled: '绑定的 AI 模型已停用。',
+  model_unavailable: '绑定的 AI 模型当前不可用。',
+  configuration_changed: '绑定的部署端配置已变化。',
+  config_changed: '绑定的部署端配置已变化。',
+  not_configured: '部署端配置缺失或尚未选择默认模型。',
+  quota_exceeded: '供应商额度已用完。',
+  insufficient_quota: '供应商额度不足。',
+  rate_limited: '供应商限制了请求频率。',
+  timeout: '供应商响应超时。',
+  provider_unavailable: '供应商当前不可用。',
+  provider_error: '供应商请求失败。',
+  invalid_credentials: '供应商凭据校验失败。',
+  auth: '供应商凭据校验失败。',
+  quota: '供应商额度不足。',
+  rate_limit: '供应商限制了请求频率。',
+  unavailable: '供应商当前不可用。',
+  chapter_too_large: '章节超过当前模型支持的分析范围。',
+  invalid_response: '供应商返回格式异常。',
+  invalid_output: '结构化分析输出未通过校验。',
+  invalid_revision: '提交的复核内容未通过校验。',
+  revision_conflict: '其他管理员已保存了复核草稿，请刷新后核对。',
+  active_job_exists: '当前正文版本已有进行中的任务。',
+  job_not_ready: '任务尚未完成分析。',
+};
+
+export function aiReason(code: string, fallback: string) {
+  return Object.hasOwn(reasons, code) ? reasons[code]! : fallback;
+}
+
+export function aiError(failure: unknown, fallback: string) {
+  if (failure instanceof ApiError) {
+    if (failure.status === 401) return '登录已过期，请重新登录管理员账号。';
+    if (failure.code && Object.hasOwn(reasons, failure.code)) return aiReason(failure.code, fallback);
+    if (failure.status === 403) return '当前账号没有执行此操作的权限，请核对管理员权限。';
+    if (failure.status === 404) return '该项目已不可用，请刷新后重试。';
+    if (failure.status === 409) return '当前配置或任务状态已变化，请刷新后核对。';
+    if (failure.status === 400 || failure.status === 422) return '提交内容未通过校验，请检查填写项和当前配置。';
+    if (failure.status === 413) return '这次复核变更过多，请分批保存。';
+    if (failure.status === 429) return '当前请求受限，请稍后重试。';
+  }
+  return fallback;
+}
+
+export function useAiRead<T>(load: () => Promise<T>, fallback: string, poll?: (data: T) => boolean) {
+  const [data, setData] = useState<T>();
+  const [error, setError] = useState('');
+  const [loading, setLoading] = useState(true);
+  const sequence = useRef(0);
+  const pending = useRef(false);
+  const lastResult = useRef<T | undefined>(undefined);
+
+  const refresh = useCallback(async (background = false) => {
+    if (background && (pending.current || document.hidden)) return;
+    const request = ++sequence.current;
+    pending.current = true;
+    if (!background) setLoading(true);
+    try {
+      const response = await load();
+      if (sequence.current === request) {
+        lastResult.current = response;
+        setData(response);
+        setError('');
+      }
+    } catch (failure) {
+      if (sequence.current === request) {
+        if (failure instanceof ApiError && [401, 403, 404].includes(failure.status)) {
+          lastResult.current = undefined;
+          setData(undefined);
+        }
+        setError(aiError(failure, fallback));
+      }
+    } finally {
+      if (sequence.current === request) {
+        pending.current = false;
+        setLoading(false);
+      }
+    }
+  }, [fallback, load]);
+
+  useEffect(() => {
+    void refresh();
+    const interval = poll ? window.setInterval(() => {
+      if (lastResult.current !== undefined && poll(lastResult.current)) void refresh(true);
+    }, 5000) : undefined;
+    return () => {
+      ++sequence.current;
+      pending.current = false;
+      window.clearInterval(interval);
+    };
+  }, [poll, refresh]);
+
+  return { data, error, loading, refresh };
+}
+
+export function useAiMutation() {
+  const active = useRef(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+
+  async function run(work: () => Promise<unknown>, success: string) {
+    if (active.current) return false;
+    active.current = true;
+    setBusy(true);
+    setError('');
+    setNotice('');
+    try {
+      await work();
+      setNotice(success);
+      return true;
+    } catch (failure) {
+      setError(aiError(failure, '操作未完成，请刷新后核对服务端状态。'));
+      return false;
+    } finally {
+      active.current = false;
+      setBusy(false);
+    }
+  }
+
+  return { busy, error, notice, run };
+}
+
+export function AiFeedback({ error, notice, loading, busy, retry }: {
+  error?: string;
+  notice?: string;
+  loading?: boolean;
+  busy?: boolean;
+  retry?: () => void;
+}) {
+  if (!error && !notice && !loading) return null;
+  return <div className='pbs-admin-feedback'>
+    {error && <p role='alert' className='pbs-admin-message error'>{error}</p>}
+    {notice && <p role='status' className='pbs-admin-message'>{notice}</p>}
+    {loading && <p role='status'>正在读取 AI 管理数据…</p>}
+    {error && retry && <button type='button' className='pbs-admin-button' disabled={loading || busy} onClick={retry}>重新读取</button>}
+  </div>;
+}
+
+export function AiTime({ value }: { value?: string | null }) {
+  if (!value || !Number.isFinite(Date.parse(value))) return <>—</>;
+  return <time dateTime={value}>{new Date(value).toLocaleString('zh-CN')}</time>;
+}

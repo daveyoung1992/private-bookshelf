@@ -1,0 +1,36 @@
+# Dependencies and generated vendors
+node_modules/
+apps/readest-app/public/vendor/
+
+# Build/test output
+out/
+target/
+coverage/
+.next/
+apps/readest-app/.next/
+*.tsbuildinfo
+next-env.d.ts
+*.log
+
+# Local configuration and credentials
+.env*
+apps/readest-app/.env*
+!apps/readest-app/.env.moke-reader
+!apps/readest-app/.env.private-bookshelf
+!apps/readest-app/.env.local.example
+!apps/readest-app/.env.tauri.example
+!apps/readest-app/.env.web.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+private_keys/
+certs/
+
+# Editor/OS state
+.DS_Store
+.vscode/
+.idea/
+.claude/settings.local.json

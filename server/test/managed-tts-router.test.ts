@@ -1,0 +1,885 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { test, type TestContext } from 'node:test';
+import { DEFAULT_FORMAT, TTS_STREAM_CONTENT_TYPE, TTS_STREAM_FORMAT } from '../src/tts/formats.ts';
+import {
+  ManagedTtsRouter, ManagedTtsRoutingError, type ManagedRoutingAccount, type ManagedRoutingGroup,
+  type ManagedRoutingVoice, type ManagedRouterOptions, type ManagedSpeakRequest,
+} from '../src/tts/managed-router.ts';
+import { TtsProviderError, type SynthesisResult } from '../src/tts/provider.ts';
+import { TTS_RESERVATION_MS, type TtsQuotaFile } from '../src/tts/tts-quota.ts';
+import { listTtsAttemptUsage, reconcileTtsAttempt, trackUnmanagedTtsAttempt, TtsUsageError } from '../src/tts/usage.ts';
+
+const START = Date.parse('2026-04-03T10:00:00Z');
+const HOUR = 60 * 60_000;
+const stamp = (time: number) => new Date(time).toISOString();
+const audio: SynthesisResult = { audio: Buffer.from('audio'), contentType: 'audio/x-wav', provider: 'mock' };
+const request: ManagedSpeakRequest = {
+  voiceId: 'group:demo', bookId: 'book', userId: 'reader', text: '示例🌱',
+  format: DEFAULT_FORMAT, rate: 1, beforeAttempt: () => {},
+};
+
+function fixture(t: TestContext, ids = ['a', 'b'], dbPath = ':memory:') {
+  const db = new DatabaseSync(dbPath);
+  t.after(() => db.close());
+  const accounts = new Map(ids.map((id): [string, ManagedRoutingAccount] => [id, {
+    id, enabled: true, local: false, connectionKey: `private-${id}`, billing: 'auto', maxConcurrency: 1,
+  }]));
+  const voices = new Map(ids.map((id): [string, ManagedRoutingVoice] => [`voice-${id}`, {
+    id: `voice-${id}`, label: id, provider: 'mock', providerVoiceId: `private-provider-voice-${id}`,
+    accountId: id, visibility: 'standalone', enabled: true, gender: 'neutral', language: 'zh-CN', formats: [DEFAULT_FORMAT],
+  }]));
+  const group: ManagedRoutingGroup = {
+    id: request.voiceId, listed: true, enabled: true, routing: 'order',
+    members: [...voices.keys()].map((voiceId) => ({ voiceId, weight: 1 })),
+  };
+  const grants = new Set(ids);
+  const clock = { now: START };
+  const calls: string[] = [];
+  const settings = {
+    listRoutingAccounts: () => [...accounts.values()],
+    getRoutingVoice: (id: string) => voices.get(id),
+    getRoutingGroup: (id: string) => id === group.id ? group : null,
+    canSendBook: (bookId: string, accountId: string) => bookId === 'book' && grants.has(accountId),
+  };
+  const makeRouter = (
+    onSynthesize?: ManagedRouterOptions<ManagedRoutingAccount>['synthesize'], connection = db,
+    synthesizeStream?: ManagedRouterOptions<ManagedRoutingAccount>['synthesizeStream'],
+  ) => (
+    new ManagedTtsRouter(connection, settings, {
+      now: () => clock.now,
+      synthesizeStream,
+      async synthesize(account, input, signal) {
+        calls.push(input.voice.id);
+        return onSynthesize ? onSynthesize(account, input, signal) : audio;
+      },
+    })
+  );
+  return { db, accounts, voices, group, grants, calls, clock, makeRouter };
+}
+
+function tempDirectory(t: TestContext) {
+  const dir = mkdtempSync(join(tmpdir(), 'pbs-managed-router-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+function snapshot(account: ManagedRoutingAccount, dir: string, value: TtsQuotaFile) {
+  account.quotaFile = join(dir, `${account.id}.json`);
+  writeFileSync(account.quotaFile, JSON.stringify(value));
+}
+
+function errorCode(code: ManagedTtsRoutingError['code']) {
+  return (error: unknown) => error instanceof ManagedTtsRoutingError && error.code === code;
+}
+
+function providerCode(code: TtsProviderError['code']) {
+  return (error: unknown) => error instanceof TtsProviderError && error.code === code;
+}
+
+function deferred() {
+  let resolve!: () => void;
+  const waiting = new Promise<void>((done) => { resolve = done; });
+  return { waiting, resolve };
+}
+
+const streamRequest = { ...request, voiceId: 'voice-a', format: TTS_STREAM_FORMAT };
+
+function streamFixture(t: TestContext, synthesizeStream: NonNullable<ManagedRouterOptions<ManagedRoutingAccount>['synthesizeStream']>) {
+  const f = fixture(t);
+  f.voices.get('voice-a')!.provider = 'azure';
+  f.accounts.get('a')!.connection = { provider: 'azure' };
+  return { ...f, router: f.makeRouter(undefined, f.db, synthesizeStream) };
+}
+
+function pcm(stream: ReadableStream<Uint8Array>) {
+  return { stream, contentType: TTS_STREAM_CONTENT_TYPE, provider: 'azure' };
+}
+
+test('native stream reserves concurrency until the consumer drains and finishes delivery', { timeout: 2000 }, async (t) => {
+  const atFirstChunk = deferred();
+  const atEof = deferred();
+  const delivered = deferred();
+  let source!: ReadableStreamDefaultController<Uint8Array>;
+  let calls = 0;
+  let checked = false;
+  const { router } = streamFixture(t, async (account, input) => {
+    calls++;
+    assert.equal(checked, true);
+    assert.equal(account.id, 'a');
+    assert.equal(input.voice.id, 'voice-a');
+    assert.equal(input.format, TTS_STREAM_FORMAT);
+    return pcm(new ReadableStream({ start(controller) { source = controller; } }));
+  });
+  const speaking = router.speakStream({ ...streamRequest, beforeAttempt() { checked = true; } }, async ({ stream }) => {
+    source.enqueue(Uint8Array.of(1, 2));
+    const reader = stream.getReader();
+    assert.deepEqual(await reader.read(), { done: false, value: Uint8Array.of(1, 2) });
+    atFirstChunk.resolve();
+    assert.equal((await reader.read()).done, true);
+    atEof.resolve();
+    await delivered.waiting;
+  });
+  await atFirstChunk.waiting;
+  assert.equal(router.listUsage().attempts[0].status, 'pending');
+  await assert.rejects(router.speakStream(streamRequest, async () => {}), errorCode('no_candidate'));
+  assert.equal(calls, 1);
+  source.close();
+  await atEof.waiting;
+  assert.equal(router.listUsage().attempts[0].status, 'pending');
+  delivered.resolve();
+  await speaking;
+  const [attempt] = router.listUsage().attempts;
+  assert.equal(attempt.status, 'succeeded');
+  assert.equal(attempt.requested_chars, 3);
+  assert.equal(attempt.group_id, null);
+  assert.equal(attempt.book_id, 'book');
+  assert.equal(attempt.provider, 'azure');
+});
+
+test('native stream rejects incompatible and unauthorized targets before provider invocation', async (t) => {
+  const f = streamFixture(t, async () => { assert.fail('unexpected provider call'); });
+  const { router } = f;
+  const consume = async () => { assert.fail('unexpected consumer call'); };
+  await assert.rejects(f.makeRouter().speakStream(streamRequest, consume), errorCode('unsupported_format'));
+  await assert.rejects(router.speak(streamRequest), errorCode('unsupported_format'));
+  await assert.rejects(router.speakStream({ ...streamRequest, format: DEFAULT_FORMAT }, consume), errorCode('unsupported_format'));
+  await assert.rejects(router.speakStream({ ...streamRequest, requireStorage: true }, consume), errorCode('unsupported_format'));
+  await assert.rejects(router.speakStream({ ...streamRequest, castAssigned: true }, consume), errorCode('unsupported_format'));
+  await assert.rejects(router.speakStream({ ...streamRequest, voiceId: f.group.id }, consume), errorCode('voice_not_found'));
+  await assert.rejects(router.speakStream({ ...streamRequest, voiceId: 'voice-b' }, consume), errorCode('voice_not_found'));
+  const voice = f.voices.get('voice-a')!;
+  voice.visibility = 'group_only';
+  await assert.rejects(router.speakStream({ ...streamRequest, admin: true, bookId: null }, consume), errorCode('voice_not_found'));
+  voice.visibility = 'standalone';
+  const account = f.accounts.get('a')!;
+  account.connection = undefined;
+  await assert.rejects(router.speakStream(streamRequest, consume), errorCode('no_candidate'));
+  account.connection = { provider: 'azure' };
+  account.enabled = false;
+  await assert.rejects(router.speakStream(streamRequest, consume), errorCode('no_candidate'));
+  account.enabled = true;
+  await assert.rejects(router.speakStream({ ...streamRequest, beforeAttempt: undefined }, consume), /requires beforeAttempt/);
+  const denial = new Error('ACL revoked');
+  await assert.rejects(router.speakStream({ ...streamRequest, beforeAttempt() { throw denial; } }, consume),
+    (error) => error === denial);
+  await assert.rejects(router.speakStream({ ...streamRequest, beforeAttempt() { f.grants.delete('a'); } }, consume),
+    errorCode('no_candidate'));
+  assert.deepEqual(router.listUsage().attempts, []);
+});
+
+test('native stream treats delivery failure and early return as uncertain without holding the account', async (t) => {
+  let calls = 0;
+  let canceled = 0;
+  const { router } = streamFixture(t, async () => {
+    calls++;
+    return pcm(new ReadableStream({
+      start(controller) { controller.enqueue(Uint8Array.of(1, 2)); },
+      cancel() { canceled++; },
+    }));
+  });
+  const failure = new TtsProviderError('unavailable');
+  await assert.rejects(router.speakStream(streamRequest, async ({ stream }) => {
+    for await (const _chunk of stream) throw failure;
+  }), (error) => error === failure);
+  await assert.rejects(router.speakStream(streamRequest, async ({ stream }) => {
+    await stream.getReader().read();
+  }), { name: 'AbortError' });
+  assert.equal(calls, 2);
+  assert.equal(canceled, 2);
+  const usage = router.listUsage();
+  assert.deepEqual(usage.attempts.map(({ status, error }) => ({ status, error })), [
+    { status: 'uncertain', error: 'canceled' }, { status: 'uncertain', error: 'canceled' },
+  ]);
+  assert.deepEqual(usage.accounts[0].holds, []);
+});
+
+test('native stream aborts while a consumer is blocked delivering audio', { timeout: 2000 }, async (t) => {
+  const waitingForDelivery = deferred();
+  const letDeliveryEnd = deferred();
+  let canceled = false;
+  const { router } = streamFixture(t, async () => pcm(new ReadableStream({
+    start(controller) { controller.enqueue(Uint8Array.of(1, 2)); },
+    cancel() { canceled = true; },
+  })));
+  const abort = new AbortController();
+  const speaking = router.speakStream({ ...streamRequest, signal: abort.signal }, async ({ stream }) => {
+    await stream.getReader().read();
+    waitingForDelivery.resolve();
+    await letDeliveryEnd.waiting;
+  });
+  await waitingForDelivery.waiting;
+  abort.abort();
+  try {
+    await assert.rejects(speaking, { name: 'AbortError' });
+    assert.equal(canceled, true);
+    const usage = router.listUsage();
+    assert.equal(usage.attempts[0].status, 'uncertain');
+    assert.equal(usage.attempts[0].error, 'canceled');
+    assert.deepEqual(usage.accounts[0].holds, []);
+  } finally {
+    letDeliveryEnd.resolve();
+  }
+});
+
+test('native stream gives caller cancellation precedence over an opening provider error', async (t) => {
+  const abort = new AbortController();
+  const reason = new Error('client disconnected');
+  let calls = 0;
+  const { router } = streamFixture(t, async () => {
+    calls++;
+    abort.abort(reason);
+    throw new TtsProviderError('unavailable', { uncertain: true });
+  });
+  await assert.rejects(router.speakStream({ ...streamRequest, signal: abort.signal }, async () => {
+    assert.fail('unexpected consumer call');
+  }), (error) => error === reason);
+  assert.equal(calls, 1);
+  const usage = router.listUsage();
+  assert.equal(usage.attempts[0].status, 'uncertain');
+  assert.equal(usage.attempts[0].error, 'canceled');
+  assert.deepEqual(usage.accounts[0].holds, []);
+});
+
+test('native stream preserves uncertain upstream body failures and never retries', async (t) => {
+  let calls = 0;
+  const { router } = streamFixture(t, async () => {
+    calls++;
+    return pcm(new ReadableStream({ pull(controller) { controller.error(new TtsProviderError('timeout', { uncertain: true })); } }));
+  });
+  await assert.rejects(router.speakStream(streamRequest, async ({ stream }) => {
+    await stream.getReader().read();
+  }), providerCode('timeout'));
+  assert.equal(calls, 1);
+  const usage = router.listUsage();
+  assert.equal(usage.attempts[0].status, 'uncertain');
+  assert.equal(usage.attempts[0].error, 'timeout');
+  assert.equal(usage.accounts[0].holds[0].code, 'timeout');
+});
+
+test('filters disabled accounts and voices, formats, book grants and trusted upstream limits', async (t) => {
+  const f = fixture(t, ['a', 'b', 'c', 'd', 'e', 'f', 'g']);
+  f.accounts.get('a')!.enabled = false;
+  f.voices.get('voice-b')!.visibility = 'disabled';
+  f.voices.get('voice-c')!.formats = ['another-format'];
+  f.grants.delete('d');
+  const dir = tempDirectory(t);
+  snapshot(f.accounts.get('e')!, dir, { as_of: stamp(START - 1000), balance: { currency: 'USD', remaining: 0 } });
+  snapshot(f.accounts.get('f')!, dir, {
+    as_of: stamp(START - 1000), windows: [{ period: '5h', unit: 'seconds', used_percent: 100 }],
+  });
+  f.voices.get('voice-g')!.visibility = 'group_only';
+  const router = f.makeRouter();
+  await router.speak(request);
+  assert.deepEqual(f.calls, ['voice-g']);
+  const usage = router.listUsage();
+  assert.deepEqual(usage.attempts.map(({ account_id, voice_id, group_id, requested_chars, status }) => (
+    { account_id, voice_id, group_id, requested_chars, status }
+  )), [{ account_id: 'g', voice_id: 'voice-g', group_id: request.voiceId, requested_chars: 3, status: 'succeeded' }]);
+  assert.equal(usage.accounts.find(({ account_id }) => account_id === 'g')?.status, 'unknown');
+  await assert.rejects(router.speak({ ...request, voiceId: 'voice-g' }), errorCode('voice_not_found'));
+  await assert.rejects(router.speak({ ...request, voiceId: 'voice-c' }), errorCode('unsupported_format'));
+  f.group.listed = false;
+  await assert.rejects(router.speak(request), errorCode('voice_not_found'));
+  await assert.rejects(router.speak({ ...request, admin: true }), errorCode('voice_not_found'));
+  assert.equal((await router.speak({ ...request, castAssigned: true })).actualVoiceId, 'voice-g');
+  await assert.rejects(router.speak({ ...request, castAssigned: true, voiceId: 'voice-g' }), errorCode('voice_not_found'));
+  await router.speak({ ...request, bookId: null, admin: true });
+  await router.speak({ ...request, voiceId: 'voice-g', bookId: null, admin: true });
+  assert.equal(router.listUsage().attempts[0].group_id, null);
+});
+
+test('book cast can retain the last actual voice or wait for it instead of switching', async (t) => {
+  const f = fixture(t);
+  const router = f.makeRouter();
+  const assigned = { ...request, castAssigned: true, preferredVoiceId: 'voice-b' };
+  assert.equal((await router.speak(assigned)).actualVoiceId, 'voice-b');
+  f.accounts.get('b')!.enabled = false;
+  await assert.rejects(router.speak({ ...assigned, keepVoice: true }), errorCode('no_candidate'));
+  assert.equal((await router.speak(assigned)).actualVoiceId, 'voice-a');
+  assert.deepEqual(f.calls, ['voice-b', 'voice-a']);
+});
+
+test('a waiting foreground cast gets the released account before the next background job', { timeout: 2000 }, async (t) => {
+  const f = fixture(t);
+  for (const account of f.accounts.values()) account.allowStorage = true;
+  const provider = deferred();
+  const job = { ...request, castAssigned: true, background: true, requireStorage: true, preferredVoiceId: 'voice-a', keepVoice: true };
+  const foreground = { ...job, background: false };
+  const router = f.makeRouter(async (_account, input) => {
+    if (input.text === '占用') await provider.waiting;
+    return audio;
+  });
+  const active = router.speak({ ...job, text: '占用' });
+  const waiting = router.speak(foreground);
+  try {
+    assert.deepEqual(f.calls, ['voice-a']);
+    assert.deepEqual(router.listUsage().attempts.map(({ status, requested_chars }) => [status, requested_chars]), [['pending', 2]]);
+    provider.resolve();
+    await active;
+    await assert.rejects(router.speak(job), errorCode('capacity'));
+    assert.equal((await router.speak({ ...job, keepVoice: false })).accountId, 'b');
+    assert.equal((await waiting).accountId, 'a');
+    assert.deepEqual(f.calls, ['voice-a', 'voice-b', 'voice-a']);
+    assert.deepEqual(router.listUsage().attempts.map(({ account_id, status, requested_chars }) => [account_id, status, requested_chars]), [
+      ['a', 'succeeded', 3], ['b', 'succeeded', 3], ['a', 'succeeded', 2],
+    ]);
+  } finally {
+    provider.resolve();
+    await Promise.allSettled([active, waiting]);
+  }
+});
+
+test('canceling foreground waiters releases their account claims independently without billing', { timeout: 2000 }, async (t) => {
+  const f = fixture(t, ['a']);
+  f.accounts.get('a')!.allowStorage = true;
+  const provider = deferred();
+  const job = { ...request, castAssigned: true, background: true, requireStorage: true };
+  const router = f.makeRouter(async () => { await provider.waiting; return audio; });
+  const active = router.speak(job);
+  const first = new AbortController();
+  const second = new AbortController();
+  const waiting = [first, second].map(({ signal }) => router.speak({ ...job, background: false, signal }));
+  try {
+    const canceled = new Error('reader left');
+    first.abort(canceled);
+    await assert.rejects(waiting[0], (error) => error === canceled);
+    provider.resolve();
+    await active;
+    await assert.rejects(router.speak(job), errorCode('capacity'));
+    second.abort();
+    await assert.rejects(waiting[1], { name: 'AbortError' });
+    assert.equal((await router.speak(job)).accountId, 'a');
+    assert.deepEqual(f.calls, ['voice-a', 'voice-a']);
+    assert.deepEqual(router.listUsage().attempts.map(({ status }) => status), ['succeeded', 'succeeded']);
+  } finally {
+    first.abort();
+    second.abort();
+    provider.resolve();
+    await Promise.allSettled([active, ...waiting]);
+  }
+});
+
+test('foreground wait rechecks account grants and reader access without charging for a revoked request', { timeout: 2000 }, async (t) => {
+  for (const revoked of ['account grant', 'reader access']) {
+    await t.test(revoked, async (t) => {
+      const f = fixture(t, ['a']);
+      const provider = deferred();
+      const router = f.makeRouter(async () => { await provider.waiting; return audio; });
+      const active = router.speak({ ...request, background: true });
+      const denial = new Error('reader access revoked');
+      let canRead = true;
+      const waiting = router.speak({ ...request, castAssigned: true, beforeAttempt() {
+        if (!canRead) throw denial;
+      } });
+      try {
+        if (revoked === 'account grant') f.grants.delete('a');
+        else canRead = false;
+        provider.resolve();
+        await active;
+        await assert.rejects(waiting, revoked === 'account grant' ? errorCode('no_candidate') : (error) => error === denial);
+        assert.deepEqual(f.calls, ['voice-a']);
+        assert.deepEqual(router.listUsage().attempts.map(({ status }) => status), ['succeeded']);
+      } finally {
+        provider.resolve();
+        await Promise.allSettled([active, waiting]);
+      }
+    });
+  }
+});
+
+test('busy accounts blocked by quota or cooldown do not trigger a foreground wait', { timeout: 1000 }, async (t) => {
+  const f = fixture(t);
+  const [a, b] = [...f.accounts.values()];
+  b.maxConcurrency = 2;
+  a.allowStorage = b.allowStorage = true;
+  const provider = deferred();
+  const router = f.makeRouter(async (_account, input) => {
+    if (input.text === '冷却') throw new TtsProviderError('rate_limit');
+    await provider.waiting;
+    return audio;
+  });
+  const active = ['voice-a', 'voice-b'].map((voiceId) => router.speak({ ...request, voiceId, background: true }));
+  try {
+    await assert.rejects(router.speak({ ...request, voiceId: 'voice-b', text: '冷却' }), providerCode('rate_limit'));
+    b.maxConcurrency = 1;
+    snapshot(a, tempDirectory(t), { as_of: stamp(START), balance: { currency: 'USD', remaining: 0 } });
+    await assert.rejects(router.speak({ ...request, castAssigned: true }), errorCode('no_candidate'));
+    await assert.rejects(router.speak({ ...request, background: true, requireStorage: true }), errorCode('no_candidate'));
+    assert.deepEqual(f.calls, ['voice-a', 'voice-b', 'voice-b']);
+    assert.deepEqual(router.listUsage().attempts.map(({ status }) => status), ['rejected', 'pending', 'pending']);
+  } finally {
+    provider.resolve();
+    await Promise.all(active);
+  }
+});
+
+test('foreground capacity timeout clears the account claim and creates no attempt', { timeout: 12_000 }, async (t) => {
+  const f = fixture(t, ['a']);
+  f.accounts.get('a')!.allowStorage = true;
+  const provider = deferred();
+  const job = { ...request, castAssigned: true, background: true, requireStorage: true };
+  const router = f.makeRouter(async () => { await provider.waiting; return audio; });
+  const active = router.speak(job);
+  try {
+    await assert.rejects(router.speak({ ...job, background: false }), errorCode('capacity'));
+    assert.deepEqual(f.calls, ['voice-a']);
+    assert.deepEqual(router.listUsage().attempts.map(({ status }) => status), ['pending']);
+  } finally {
+    provider.resolve();
+    await active;
+  }
+  assert.equal((await router.speak(job)).accountId, 'a');
+  assert.deepEqual(router.listUsage().attempts.map(({ status }) => status), ['succeeded', 'succeeded']);
+});
+
+test('foreground fallback does not enter a capacity wait after a provider was called', { timeout: 1000 }, async (t) => {
+  const f = fixture(t);
+  const provider = deferred();
+  const router = f.makeRouter(async (account) => {
+    if (account.id === 'a') throw new TtsProviderError('unavailable');
+    await provider.waiting;
+    return audio;
+  });
+  const active = router.speak({ ...request, voiceId: 'voice-b', background: true });
+  try {
+    await assert.rejects(router.speak({ ...request, castAssigned: true }), providerCode('unavailable'));
+    assert.deepEqual(f.calls, ['voice-b', 'voice-a']);
+    assert.deepEqual(router.listUsage().attempts.map(({ status }) => status), ['rejected', 'pending']);
+  } finally {
+    provider.resolve();
+    await active;
+  }
+});
+
+test('storage permission respects format, book access and the selected voice in a group', async (t) => {
+  const f = fixture(t);
+  const router = f.makeRouter();
+  const voice = { ...request, voiceId: 'voice-a', requireStorage: true };
+  const job = { ...request, castAssigned: true, background: true, requireStorage: true };
+  f.accounts.get('a')!.allowStorage = false;
+  await assert.rejects(router.speak(voice), errorCode('voice_storage_disabled'));
+  await assert.rejects(router.speak(job), errorCode('voice_storage_disabled'));
+  await assert.rejects(router.speak({ ...voice, format: 'another-format' }), errorCode('unsupported_format'));
+  f.grants.delete('a');
+  await assert.rejects(router.speak(voice), errorCode('no_candidate'));
+  f.grants.add('a');
+  f.accounts.get('a')!.enabled = false;
+  await assert.rejects(router.speak(voice), errorCode('no_candidate'));
+  f.accounts.get('a')!.enabled = true;
+  assert.deepEqual(f.calls, []);
+  assert.deepEqual(router.listUsage().attempts, []);
+
+  f.accounts.get('b')!.allowStorage = true;
+  const preferred = { ...job, preferredVoiceId: 'voice-a' };
+  assert.equal((await router.speak(preferred)).actualVoiceId, 'voice-b');
+  await assert.rejects(router.speak({ ...preferred, keepVoice: true }), errorCode('voice_storage_disabled'));
+  f.group.routing = 'manual';
+  f.group.manualVoiceId = 'voice-a';
+  await assert.rejects(router.speak(job), errorCode('voice_storage_disabled'));
+  assert.deepEqual(f.calls, ['voice-b']);
+  const live = await router.speak({ ...request, castAssigned: true });
+  assert.equal(live.actualVoiceId, 'voice-a');
+  assert.equal(live.storageAllowed, false);
+});
+
+test('a storage-enabled candidate remains eligible for a retry after quota or concurrency clears', async (t) => {
+  const f = fixture(t);
+  const { accounts, clock } = f;
+  const account = accounts.get('b')!;
+  account.allowStorage = true;
+  snapshot(account, tempDirectory(t), { as_of: stamp(START - 1000), windows: [
+    { period: '5h', unit: 'characters', exhausted: true, reset_at: stamp(START + 1000) },
+  ] });
+  const job = { ...request, castAssigned: true, background: true, requireStorage: true };
+  const provider = deferred();
+  const router = f.makeRouter(async () => { await provider.waiting; return audio; });
+  await assert.rejects(router.speak(job), errorCode('no_candidate'));
+  clock.now += 1000;
+  const active = router.speak(job);
+  try {
+    await assert.rejects(router.speak(job), errorCode('capacity'));
+    assert.equal(router.canReplacePinnedVoice(job, 'voice-b', new ManagedTtsRoutingError('capacity')), false);
+    const denied = new ManagedTtsRoutingError('voice_storage_disabled');
+    assert.equal(router.canReplacePinnedVoice(job, 'voice-a', denied), true);
+    await assert.rejects(router.speak({ ...job, excludedVoiceId: 'voice-a' }), errorCode('capacity'));
+  } finally {
+    provider.resolve();
+    await active;
+  }
+  assert.equal((await router.speak({ ...job, excludedVoiceId: 'voice-a' })).actualVoiceId, 'voice-b');
+  assert.deepEqual(f.calls, ['voice-b', 'voice-b']);
+});
+
+test('chapter rebuild requires a known rejection and an eligible substitute; concurrency and uncertain billing do not trigger it', async (t) => {
+  const f = fixture(t);
+  for (const account of f.accounts.values()) account.allowStorage = true;
+  const job = { ...request, background: true, requireStorage: true, castAssigned: true };
+  const speaking = deferred();
+  const router = f.makeRouter(async () => { await speaking.waiting; return audio; });
+  const busy = router.speak({ ...job, preferredVoiceId: 'voice-a', keepVoice: true });
+  const blocked = new ManagedTtsRoutingError('no_candidate');
+  assert.equal(router.canReplacePinnedVoice(job, 'voice-a', blocked), false);
+  speaking.resolve();
+  await busy;
+  assert.equal(router.canReplacePinnedVoice(job, 'voice-a', new TtsProviderError('timeout', { uncertain: true })), false);
+  assert.equal(router.canReplacePinnedVoice(job, 'voice-a', new TtsProviderError('quota')), true);
+  f.grants.delete('b');
+  assert.equal(router.canReplacePinnedVoice(job, 'voice-a', new TtsProviderError('quota')), false);
+  f.grants.add('b');
+  f.accounts.get('a')!.enabled = false;
+  assert.equal(router.canReplacePinnedVoice(job, 'voice-a', blocked), true);
+  assert.equal((await router.speak({ ...job, excludedVoiceId: 'voice-a' })).actualVoiceId, 'voice-b');
+  f.group.routing = 'manual';
+  f.group.manualVoiceId = 'voice-a';
+  assert.equal(router.canReplacePinnedVoice(job, 'voice-a', blocked), false);
+});
+
+test('rechecks ACL and edition before fallback and releases the reservation if preflight fails', async (t) => {
+  const f = fixture(t);
+  f.db.exec('CREATE TABLE preflight_audit (checks INTEGER NOT NULL)');
+  const editionChanged = new Error('edition changed');
+  let checks = 0;
+  const router = f.makeRouter(async () => { throw new TtsProviderError('unavailable'); });
+  await assert.rejects(router.speak({
+    ...request,
+    beforeAttempt() {
+      checks++;
+      f.db.prepare('INSERT INTO preflight_audit VALUES (?)').run(checks);
+      if (checks === 2) throw editionChanged;
+    },
+  }), (error) => error === editionChanged);
+  assert.deepEqual(f.calls, ['voice-a']);
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS count FROM preflight_audit').get()?.count, 2);
+  assert.deepEqual(router.listUsage().attempts.map(({ voice_id, status }) => [voice_id, status]), [['voice-a', 'rejected']]);
+});
+
+test('stopping a caller records a possible charge without holding its healthy account', async (t) => {
+  const f = fixture(t, ['a']);
+  const entered = deferred();
+  const caller = new AbortController();
+  const router = f.makeRouter(async (_account, _input, signal) => {
+    if (f.calls.length > 1) return audio;
+    entered.resolve();
+    return new Promise((_resolve, reject) => signal?.addEventListener('abort', () => reject(signal.reason), { once: true }));
+  });
+  const issued = router.speak({ ...request, signal: caller.signal });
+  await entered.waiting;
+  caller.abort();
+  await assert.rejects(issued, { name: 'AbortError' });
+  assert.equal(router.listUsage().attempts[0].status, 'uncertain');
+  assert.equal(router.listUsage().attempts[0].error, 'canceled');
+  assert.deepEqual(router.listUsage().accounts[0].holds, []);
+  assert.equal((await router.speak(request)).actualVoiceId, 'voice-a');
+});
+
+test('only explicit failures can fall back, with three distinct account attempts at most', async (t) => {
+  const f = fixture(t, ['a', 'b', 'c', 'd']);
+  f.voices.set('voice-a2', { ...f.voices.get('voice-a')!, id: 'voice-a2' });
+  f.group.members = [{ voiceId: 'voice-a' }, { voiceId: 'voice-a2' }, ...f.group.members.slice(1)];
+  const router = f.makeRouter(async () => { throw new TtsProviderError('unavailable'); });
+  await assert.rejects(router.speak(request), providerCode('unavailable'));
+  assert.deepEqual(f.calls, ['voice-a', 'voice-b', 'voice-c']);
+  assert.equal(router.listUsage().attempts.length, 3);
+});
+
+test('402, 429 and auth failures have distinct account holds', async (t) => {
+  const f = fixture(t, ['a', 'b', 'c', 'd']);
+  const dir = tempDirectory(t);
+  const failures = new Map<string, TtsProviderError>([
+    ['a', new TtsProviderError('quota')],
+    ['b', new TtsProviderError('rate_limit', { retryAt: stamp(START + 5000) })],
+    ['c', new TtsProviderError('auth')],
+  ]);
+  const router = f.makeRouter(async (account) => {
+    const error = failures.get(account.id);
+    if (error) throw error;
+    return audio;
+  });
+  await assert.rejects(router.speak(request), providerCode('auth'));
+  const holdFor = (id: string) => router.listUsage().accounts.find((account) => account.account_id === id)!.holds;
+  assert.deepEqual(holdFor('a'), [{ code: 'quota', retry_at: null }]);
+  assert.deepEqual(holdFor('b'), [{ code: 'rate_limit', retry_at: stamp(START + 5000) }]);
+  assert.deepEqual(holdFor('c'), [{ code: 'auth', retry_at: null }]);
+  await router.speak(request);
+  assert.equal(f.calls.at(-1), 'voice-d');
+  f.clock.now += 6000;
+  failures.delete('b');
+  await router.speak(request);
+  assert.equal(f.calls.at(-1), 'voice-b');
+  snapshot(f.accounts.get('a')!, dir, {
+    as_of: stamp(START + 1000), balance: { currency: 'USD', remaining: 20 },
+  });
+  failures.delete('a');
+  await router.speak(request);
+  assert.equal(f.calls.at(-1), 'voice-a');
+  assert.deepEqual(holdFor('a'), []);
+  f.accounts.get('c')!.connection = { provider: 'qwen', apiKey: 'rotated-test-credential' };
+  failures.delete('c');
+  await router.speak({ ...request, voiceId: 'voice-c' });
+  assert.deepEqual(holdFor('c'), []);
+});
+
+test('unknown upstream charge records the actual failure, reserves estimated local usage and never falls back', async (t) => {
+  const f = fixture(t);
+  const dir = tempDirectory(t);
+  snapshot(f.accounts.get('a')!, dir, {
+    as_of: stamp(START - 1000), windows: [{ period: 'month', unit: 'characters', used: 3, limit: 6 }],
+  });
+  const router = f.makeRouter(async (account) => {
+    if (account.id === 'a') throw new TtsProviderError('timeout', { uncertain: true });
+    return audio;
+  });
+  await assert.rejects(router.speak(request), providerCode('timeout'));
+  assert.deepEqual(f.calls, ['voice-a']);
+  const usage = router.listUsage();
+  assert.deepEqual(usage.attempts.map(({ account_id, voice_id, group_id, status, error }) => (
+    { account_id, voice_id, group_id, status, error }
+  )), [{ account_id: 'a', voice_id: 'voice-a', group_id: request.voiceId, status: 'uncertain', error: 'timeout' }]);
+  assert.equal(usage.accounts[0].windows[0].effective_used, 6);
+  assert.equal(usage.accounts[0].windows[0].exhausted, true);
+});
+
+test('SQLite reservations share concurrency and 5-hour, weekly and monthly character capacity across connections', async (t) => {
+  const dir = tempDirectory(t);
+  const dbPath = join(dir, 'usage.sqlite');
+  const f = fixture(t, ['a'], dbPath);
+  const otherDb = new DatabaseSync(dbPath);
+  t.after(() => otherDb.close());
+  const account = f.accounts.get('a')!;
+  const window = { as_of: stamp(START - 1000), windows: [
+    { period: '5h', unit: 'characters', used: 5, limit: 10 },
+    { period: 'week', unit: 'characters', used: 5, limit: 50 },
+    { period: 'month', unit: 'characters', used: 5, limit: 100 },
+    { period: '5h', unit: 'seconds', used: 2, limit: 3 },
+  ] } satisfies TtsQuotaFile;
+  snapshot(account, dir, window);
+  const provider = deferred();
+  const router = f.makeRouter(async () => { await provider.waiting; return audio; });
+  const otherRouter = f.makeRouter(undefined, otherDb);
+  const active = router.speak(request);
+  await assert.rejects(otherRouter.speak(request), errorCode('no_candidate'));
+  account.maxConcurrency = 2;
+  await assert.rejects(otherRouter.speak(request), errorCode('no_candidate'));
+  const pending = otherRouter.listUsage().accounts[0].windows;
+  assert.equal(pending[0].reserved_chars, 3);
+  assert.equal(pending[1].reserved_chars, 3);
+  assert.equal(pending[2].reserved_chars, 3);
+  assert.equal(pending[3].effective_used, null);
+  provider.resolve();
+  await active;
+  assert.equal(router.listUsage().accounts[0].windows[0].local_chars, 3);
+  await assert.rejects(otherRouter.speak(request), errorCode('no_candidate'));
+  f.clock.now += 2000;
+  snapshot(account, dir, { ...window, as_of: stamp(START + 1000) });
+  assert.equal(otherRouter.listUsage().accounts[0].windows[0].local_chars, 0);
+  await otherRouter.speak(request);
+  assert.equal(f.calls.length, 2);
+});
+
+test('a newer snapshot still includes outstanding reservations, and expired reservations become uncertain', async (t) => {
+  const f = fixture(t, ['a']);
+  const dir = tempDirectory(t);
+  const account = f.accounts.get('a')!;
+  const provider = deferred();
+  const router = f.makeRouter(async () => { await provider.waiting; return audio; });
+  const active = router.speak(request);
+  f.clock.now += 5000;
+  snapshot(account, dir, {
+    as_of: stamp(START + 1000), windows: [{ period: 'month', unit: 'characters', used: 5, limit: 20 }],
+  });
+  assert.equal(router.listUsage().accounts[0].windows[0].reserved_chars, 3);
+  f.clock.now += TTS_RESERVATION_MS;
+  const usage = router.listUsage();
+  assert.equal(usage.accounts[0].windows[0].reserved_chars, 0);
+  assert.equal(usage.accounts[0].windows[0].local_chars, 3);
+  assert.equal(usage.attempts[0].status, 'uncertain');
+  provider.resolve();
+  await active;
+  assert.equal(router.listUsage().attempts[0].status, 'succeeded');
+});
+
+test('usage normalizes upstream windows and never serializes arbitrary fields, credentials or raw voice IDs', async (t) => {
+  const f = fixture(t);
+  const dir = tempDirectory(t);
+  const account = f.accounts.get('a')!;
+  snapshot(account, dir, {
+    as_of: stamp(START - 1000), windows: [
+      { period: '5h', unit: 'seconds', used: 42, limit: 100, reset_at: stamp(START + HOUR) },
+      { period: 'week', unit: 'characters', used: 2 },
+      { period: 'month', unit: 'credits', used_percent: 25 },
+      { period: 'day', unit: 'tokens', used_percent: 100, reset_at: stamp(START) },
+    ], balance: { currency: 'USD', remaining: 2 },
+  });
+  const original = JSON.parse(readFileSync(account.quotaFile!, 'utf8'));
+  original.secret = 'private-extra-data';
+  original.windows[0].secret = 'private-extra-window-data';
+  writeFileSync(account.quotaFile!, JSON.stringify(original));
+  const router = f.makeRouter();
+  await router.speak({ ...request, voiceId: 'voice-a' });
+  const usage = router.listUsage();
+  assert.deepEqual(usage.accounts[0].windows.map(({ period, unit, used, limit, effective_used }) => (
+    [period, unit, used, limit, effective_used]
+  )), [['5h', 'seconds', 42, 100, null], ['week', 'characters', 2, null, null], ['month', 'credits', null, null, null]]);
+  assert.deepEqual(usage.accounts[0].balance, { currency: 'USD', unit: null, remaining: 2, insufficient: false });
+  assert.equal(usage.accounts[1].status, 'unknown');
+  assert.doesNotMatch(JSON.stringify(usage), /private-|reader|示例|quotaFile/);
+});
+
+test('routes order, smart, usage, weekly pace, free and manual using eligible members', async (t) => {
+  const f = fixture(t);
+  const dir = tempDirectory(t);
+  snapshot(f.accounts.get('a')!, dir, { as_of: stamp(START - 1000), windows: [
+    { period: 'week', unit: 'percent', used_percent: 10, reset_at: stamp(START + 2 * HOUR) },
+  ] });
+  snapshot(f.accounts.get('b')!, dir, { as_of: stamp(START - 1000), windows: [
+    { period: 'week', unit: 'percent', used_percent: 30, reset_at: stamp(START + HOUR) },
+  ] });
+  f.voices.get('voice-b')!.free = true;
+  f.group.manualVoiceId = 'voice-b';
+  const router = f.makeRouter();
+  for (const [routing, expected] of [
+    ['order', 'voice-a'], ['smart', 'voice-b'], ['usage', 'voice-a'],
+    ['pace', 'voice-b'], ['free', 'voice-b'], ['manual', 'voice-b'],
+  ] as const) {
+    f.group.routing = routing;
+    await router.speak(request);
+    assert.equal(f.calls.at(-1), expected, routing);
+  }
+  f.grants.delete('b');
+  await assert.rejects(router.speak(request), errorCode('no_candidate'));
+});
+
+test('book and provider filters page through dispatched attempts and count fallback separately', async (t) => {
+  const f = fixture(t, ['a', 'b']);
+  f.accounts.get('a')!.connection = { provider: 'azure' };
+  f.accounts.get('b')!.connection = { provider: 'fish' };
+  const router = f.makeRouter(async ({ id }) => {
+    if (id === 'a') throw new TtsProviderError('quota');
+    return audio;
+  });
+  f.clock.now = Date.parse('2026-04-30T23:59:59Z');
+  await router.speak({ ...request, beforeAttempt() {
+    assert.equal(router.listUsage().summary.requests, f.calls.length);
+    f.clock.now = Date.parse('2026-05-01T00:00:00Z');
+  } });
+  await router.speak({ ...request, bookId: null, voiceId: 'voice-b' });
+  const params = new URLSearchParams({ book_id: 'book', month: '2026-05', limit: '1' });
+  const first = router.listUsage(params);
+  assert.deepEqual(first.attempts.map(({ provider, status }) => [provider, status]), [['fish', 'succeeded']]);
+  assert.deepEqual(first.summary, { requests: 2, chars: 6, by_status: {
+    pending: { requests: 0, chars: 0 }, succeeded: { requests: 1, chars: 3 },
+    rejected: { requests: 1, chars: 3 }, uncertain: { requests: 0, chars: 0 },
+  } });
+  params.set('cursor', first.next_cursor!);
+  const second = router.listUsage(params);
+  assert.deepEqual(second.attempts.map(({ provider, status }) => [provider, status]), [['azure', 'rejected']]);
+  assert.deepEqual(second.summary, first.summary);
+  assert.equal(second.next_cursor, null);
+  assert.equal(router.listUsage(new URLSearchParams('provider=fish&book_id=book&month=2026-04')).summary.requests, 0);
+  assert.equal(router.listUsage(new URLSearchParams('provider=fish&book_id=book&month=2026-05')).summary.requests, 1);
+  assert.equal(router.listUsage(new URLSearchParams('book_id=&group_id=')).summary.requests, 1);
+  assert.equal(router.listUsage(new URLSearchParams('from=2026-05-01&to=2026-05-02')).summary.requests, 3);
+  assert.equal(router.listUsage(new URLSearchParams('to=2026-05-01')).summary.requests, 0);
+  for (const filter of ['cursor=garbage', 'month=2026-13', 'from=2026-02-30', 'limit=101', 'status=charged']) {
+    assert.throws(() => router.listUsage(new URLSearchParams(filter)),
+      (error) => error instanceof TtsUsageError && error.status === 400);
+  }
+});
+
+test('legacy attempt migration retains timestamps and explicitly leaves attribution unknown', async (t) => {
+  const f = fixture(t, ['a']);
+  f.db.exec(`CREATE TABLE managed_tts_attempts (
+    id TEXT PRIMARY KEY, account_id TEXT NOT NULL, voice_id TEXT NOT NULL, group_id TEXT, user_id TEXT NOT NULL,
+    requested_chars INTEGER NOT NULL, started_at INTEGER NOT NULL, lease_until INTEGER NOT NULL, finished_at INTEGER,
+    status TEXT NOT NULL, error TEXT, latency_ms INTEGER
+  )`);
+  f.db.prepare(`INSERT INTO managed_tts_attempts VALUES ('legacy', 'a', 'voice-a', NULL, 'reader', 5, ?, ?, ?, 'succeeded', NULL, 2)`)
+    .run(START - 2, START + TTS_RESERVATION_MS, START);
+  const router = f.makeRouter();
+  await router.speak(request);
+  const usage = f.makeRouter().listUsage(new URLSearchParams('book_id_missing=1&provider_missing=1'));
+  assert.deepEqual(usage.attempts, [{
+    id: 'legacy', account_id: 'a', voice_id: 'voice-a', group_id: null, book_id: null, provider: null,
+    requested_chars: 5, status: 'succeeded', error: null, started_at: stamp(START - 2), finished_at: stamp(START),
+    reconciliation: null,
+  }]);
+  assert.equal(router.listUsage(new URLSearchParams('book_id=book')).summary.requests, 1);
+});
+
+test('manual settlements preserve unknown status and quota, and record one atomic audit event', async (t) => {
+  const f = fixture(t, ['a']);
+  const router = f.makeRouter(async () => { throw new TtsProviderError('timeout', { uncertain: true }); });
+  snapshot(f.accounts.get('a')!, tempDirectory(t), {
+    as_of: stamp(START - 1), windows: [{ period: 'month', unit: 'characters', used: 0, limit: 100 }],
+  });
+  const admin = { id: 'admin', username: 'operator', role: 'admin' } as const;
+  await assert.rejects(router.speak(request), providerCode('timeout'));
+  f.clock.now += 20_000;
+  await assert.rejects(router.speak(request), providerCode('timeout'));
+  const open = new URLSearchParams('reconciliation=unresolved');
+  const [first, second] = router.listUsage(open).attempts;
+  const reconcile = (id: string, outcome: unknown, actor: Parameters<typeof reconcileTtsAttempt>[3] = admin) =>
+    reconcileTtsAttempt(f.db, id, outcome, actor, f.clock.now);
+  assert.throws(() => reconcile(first.id, 'charged'), /no such table: audit_log/);
+  assert.equal(router.listUsage(open).summary.requests, 2);
+  f.db.exec(`CREATE TABLE audit_log (id TEXT PRIMARY KEY, at TEXT, actor_id TEXT, actor_username TEXT,
+    action TEXT, target TEXT, outcome TEXT, detail TEXT)`);
+  assert.throws(() => reconcile(first.id, 'charged', { ...admin, role: 'member' }), { status: 403 });
+  assert.throws(() => reconcile(first.id, 'memo text'), { status: 400 });
+  assert.throws(() => reconcile('missing', 'charged'), { status: 404 });
+  const charged = reconcile(first.id, 'charged');
+  const free = reconcile(second.id, 'not_charged');
+  assert.deepEqual(charged, { ...first, reconciliation: { outcome: 'charged', actor_id: admin.id, reconciled_at: stamp(f.clock.now) } });
+  assert.equal(free.status, 'uncertain');
+  assert.deepEqual(reconcile(first.id, 'charged'), charged);
+  assert.throws(() => reconcile(first.id, 'not_charged'), { status: 409 });
+  assert.deepEqual(f.db.prepare('SELECT target, detail FROM audit_log ORDER BY rowid').all().map((row) => ({ ...row })), [
+    { target: first.id, detail: 'charged' }, { target: second.id, detail: 'not_charged' },
+  ]);
+  assert.equal(router.listUsage(open).summary.requests, 0);
+  assert.equal(router.listUsage(new URLSearchParams('reconciliation=not_charged')).summary.requests, 1);
+  const usage = router.listUsage();
+  assert.equal(usage.accounts[0].windows[0].local_chars, 6);
+  assert.deepEqual(usage.summary.by_status.uncertain, { requests: 2, chars: 6 });
+});
+
+test('legacy routing records the actual adapter and book without entering managed quota', async (t) => {
+  const f = fixture(t, ['a']);
+  f.makeRouter();
+  const attempt = { provider: 'qwen', bookId: 'book-2', voiceId: 'voice-a', userId: 'reader', chars: 3 };
+  const controller = new AbortController();
+  controller.abort();
+  await assert.rejects(trackUnmanagedTtsAttempt(f.db, { ...attempt, signal: controller.signal }, async () => {
+    assert.fail('synthesis invoked after abort');
+  }), { name: 'AbortError' });
+  assert.equal(await trackUnmanagedTtsAttempt(f.db, attempt, async () => audio), audio);
+  await assert.rejects(trackUnmanagedTtsAttempt(f.db, attempt, async () => { throw new TtsProviderError('quota'); }),
+    providerCode('quota'));
+  const usage = listTtsAttemptUsage(f.db, new URLSearchParams('book_id=book-2&provider=qwen'));
+  assert.deepEqual(usage.attempts.map(({ status, book_id, account_id }) => [status, book_id, account_id]), [
+    ['rejected', 'book-2', 'legacy:qwen'], ['succeeded', 'book-2', 'legacy:qwen'],
+  ]);
+  assert.equal(usage.summary.chars, 6);
+});
+
+test('rotate follows order, weight interleaves configured shares, and fast uses actual recent latency', async (t) => {
+  const f = fixture(t);
+  const router = f.makeRouter(async (account) => {
+    f.clock.now += account.id === 'a' ? 150 : 60;
+    return audio;
+  });
+  f.group.routing = 'rotate';
+  for (let index = 0; index < 3; index++) await router.speak(request);
+  assert.deepEqual(f.calls.splice(0), ['voice-a', 'voice-b', 'voice-a']);
+  f.group.routing = 'weight';
+  f.group.members = [{ voiceId: 'voice-a', weight: 3 }, { voiceId: 'voice-b', weight: 1 }];
+  for (let index = 0; index < 4; index++) await router.speak(request);
+  assert.deepEqual(f.calls.splice(0), ['voice-a', 'voice-a', 'voice-b', 'voice-a']);
+  f.group.routing = 'fast';
+  await router.speak(request);
+  assert.deepEqual(f.calls, ['voice-b']);
+});

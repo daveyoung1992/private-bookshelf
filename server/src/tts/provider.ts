@@ -1,0 +1,238 @@
+import type { Config } from "../config.ts";
+import type { ProviderVoice } from "../types.ts";
+import { buildSsml, rateToSsml } from "./ssml.ts";
+import { contentTypeFor, DEFAULT_FORMAT, TTS_STREAM_CONTENT_TYPE, TTS_STREAM_FORMAT } from "./formats.ts";
+import { buildSineWav } from "./wav.ts";
+import { FishTtsProvider, SpeechifyTtsProvider } from './cloud-providers.ts';
+import type { TtsConnection } from './managed-settings.ts';
+import { fetchAudio, MAX_AUDIO_BYTES, readAudio, TtsProviderError } from './transport.ts';
+
+export { TtsProviderError, type TtsFailure } from './transport.ts';
+
+export type SynthesisRequest = {
+  text: string;
+  voice: ProviderVoice;
+  rate: number;
+  format: string;
+};
+
+export type SynthesisResult = {
+  audio: Buffer;
+  contentType: string;
+  provider: string;
+};
+
+export type SynthesisStreamResult = {
+  stream: ReadableStream<Uint8Array>;
+  contentType: string;
+  provider: string;
+};
+
+function readPcmStream(response: Response, timeout: AbortSignal, signal?: AbortSignal): ReadableStream<Uint8Array> {
+  const body = response.body;
+  if (!body) throw new TtsProviderError('invalid_output', { uncertain: true });
+  const reader = body.getReader();
+  const lifetime = signal ? AbortSignal.any([signal, timeout]) : timeout;
+  let size = 0;
+  let stopped = false;
+  let onAbort: () => void;
+
+  function stop(cancel: boolean): void {
+    stopped = true;
+    lifetime.removeEventListener('abort', onAbort);
+    if (cancel) void reader.cancel().catch(() => undefined);
+    reader.releaseLock();
+  }
+
+  return new ReadableStream<Uint8Array>({
+    start(controller) {
+      onAbort = () => {
+        controller.error(signal?.aborted ? signal.reason : new TtsProviderError('timeout', { uncertain: true }));
+        stop(true);
+      };
+      if (lifetime.aborted) onAbort();
+      else lifetime.addEventListener('abort', onAbort, { once: true });
+    },
+    async pull(controller) {
+      try {
+        const { done, value } = await reader.read();
+        if (stopped) return;
+        if (done) {
+          if (size === 0 || size % 2 !== 0) throw new TtsProviderError('invalid_output', { uncertain: true });
+          controller.close();
+          stop(false);
+          return;
+        }
+        size += value.byteLength;
+        if (size > MAX_AUDIO_BYTES) throw new TtsProviderError('invalid_output', { uncertain: true });
+        controller.enqueue(value);
+      } catch (error) {
+        if (stopped) return;
+        controller.error(error instanceof TtsProviderError ? error : new TtsProviderError('unavailable', { uncertain: true }));
+        stop(true);
+      }
+    },
+    cancel() { stop(true); },
+  }, { highWaterMark: 0 });
+}
+
+export interface TtsProvider {
+  readonly id: string;
+  synthesize(request: SynthesisRequest, signal?: AbortSignal): Promise<SynthesisResult>;
+  synthesizeStream?(request: SynthesisRequest, signal?: AbortSignal): Promise<SynthesisStreamResult>;
+}
+
+export function supportsNativeStream(provider: TtsProvider): provider is TtsProvider & {
+  synthesizeStream: NonNullable<TtsProvider['synthesizeStream']>;
+} {
+  return typeof provider.synthesizeStream === 'function';
+}
+
+/**
+ * PoC provider: a decodable sine WAV. Exercises the protocol, ACL and response
+ * sanitization without any network, credentials or real speech.
+ */
+export class MockTtsProvider implements TtsProvider {
+  readonly id = "mock";
+
+  async synthesize(request: SynthesisRequest, signal?: AbortSignal): Promise<SynthesisResult> {
+    if (signal?.aborted) throw new Error("synthesis cancelled");
+    const contentType = contentTypeFor(request.format);
+    if (!contentType) throw new Error(`unsupported format: ${request.format}`);
+    // Only WAV is generated locally; other formats require a real provider.
+    if (!contentType.startsWith("audio/x-wav")) {
+      throw new Error(`format ${request.format} requires a real provider`);
+    }
+    const rateHz = Number(/riff-(\d+)khz/.exec(request.format)?.[1] ?? 24) * 1000;
+    // Deterministic pitch per voice so different cast bindings sound distinct.
+    let hash = 0;
+    for (const char of request.voice.providerVoiceId) hash = (hash * 31 + char.codePointAt(0)!) % 1000;
+    const durationMs = Math.min(4000, Math.max(250, [...request.text].length * 90));
+    const audio = buildSineWav({
+      sampleRate: rateHz,
+      durationMs,
+      frequencyHz: 220 + (hash % 220) * request.rate,
+    });
+    return { audio, contentType, provider: this.id };
+  }
+}
+
+/**
+ * Real Azure Speech provider, adapted from TTS core's WS-based `synthesis.ts`
+ * to the documented REST endpoint. The key and region are read ONLY from
+ * server-side config and are never serialized into responses or logs.
+ */
+export class AzureTtsProvider implements TtsProvider {
+  readonly id = "azure";
+  private readonly config: Pick<Config, 'azureSpeechKey' | 'azureSpeechRegion'>;
+
+  constructor(config: Pick<Config, 'azureSpeechKey' | 'azureSpeechRegion'>) {
+    this.config = config;
+  }
+
+  async synthesize(request: SynthesisRequest, signal?: AbortSignal): Promise<SynthesisResult> {
+    const contentType = contentTypeFor(request.format);
+    if (!contentType) throw new Error(`unsupported format: ${request.format}`);
+    const response = await this.#requestAudio(request, signal);
+    const audio = await readAudio(response, contentType.startsWith('audio/x-wav'), signal);
+    return { audio, contentType, provider: this.id };
+  }
+
+  async synthesizeStream(request: SynthesisRequest, signal?: AbortSignal): Promise<SynthesisStreamResult> {
+    if (request.format !== TTS_STREAM_FORMAT || request.voice.provider !== 'azure') {
+      throw new Error('unsupported Azure stream request');
+    }
+    const timeout = AbortSignal.timeout(90_000);
+    const response = await this.#requestAudio(request, signal, timeout);
+    return { stream: readPcmStream(response, timeout, signal), contentType: TTS_STREAM_CONTENT_TYPE, provider: this.id };
+  }
+
+  #requestAudio(request: SynthesisRequest, signal?: AbortSignal, timeout?: AbortSignal): Promise<Response> {
+    const region = this.config.azureSpeechRegion;
+    const url = `https://${region}.tts.speech.microsoft.com/cognitiveservices/v1`;
+    const ssml = buildSsml(request.text, {
+      voiceName: request.voice.providerVoiceId,
+      language: request.voice.language,
+      rate: rateToSsml(request.rate),
+    });
+    return fetchAudio(url, {
+      method: "POST",
+      headers: {
+        // Credential stays in the outbound request headers only.
+        "Ocp-Apim-Subscription-Key": this.config.azureSpeechKey,
+        "Content-Type": "application/ssml+xml",
+        "X-Microsoft-OutputFormat": request.format,
+        "User-Agent": "private-bookshelf/0.1",
+      },
+      body: ssml,
+    }, signal, timeout);
+  }
+}
+
+export class QwenTtsProvider implements TtsProvider {
+  readonly id = 'qwen';
+  private readonly config: Pick<Config, 'qwenUrl' | 'qwenToken'>;
+
+  constructor(config: Pick<Config, 'qwenUrl' | 'qwenToken'>) {
+    this.config = config;
+  }
+
+  async synthesize(request: SynthesisRequest, signal?: AbortSignal): Promise<SynthesisResult> {
+    if (request.format !== DEFAULT_FORMAT) throw new Error('unsupported format for Qwen');
+    if ([...request.text].length > 240) throw new Error('Qwen text exceeds 240 characters');
+    const response = await fetchAudio(`${this.config.qwenUrl}/api/synthesis`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(this.config.qwenToken ? { Authorization: `Bearer ${this.config.qwenToken}` } : {}),
+      },
+      body: JSON.stringify({ text: request.text, speaker: request.voice.providerVoiceId, language: 'Chinese' }),
+    }, signal);
+    if (!/^audio\/(?:x-)?wav\b/i.test(response.headers.get('content-type') ?? '')) {
+      void response.body?.cancel().catch(() => undefined);
+      throw new TtsProviderError('invalid_output', { uncertain: true });
+    }
+    const audio = await readAudio(response, true, signal);
+    return { audio, contentType: 'audio/x-wav', provider: this.id };
+  }
+}
+
+export function providerForAccount(connection: TtsConnection): TtsProvider {
+  if (connection.provider === 'qwen') {
+    return new QwenTtsProvider({ qwenUrl: connection.baseUrl, qwenToken: connection.apiKey ?? '' });
+  }
+  if (connection.provider === 'azure') {
+    return new AzureTtsProvider({ azureSpeechKey: connection.apiKey, azureSpeechRegion: connection.region });
+  }
+  if (connection.provider === 'fish') return new FishTtsProvider(connection.apiKey, connection.model);
+  if (connection.provider === 'speechify') return new SpeechifyTtsProvider(connection.apiKey, connection.model);
+  return new MockTtsProvider();
+}
+
+export async function synthesizeStreamForAccount(
+  connection: TtsConnection, request: SynthesisRequest, signal?: AbortSignal,
+): Promise<SynthesisStreamResult> {
+  if (connection.provider !== 'azure') throw new Error('stream synthesis requires Azure');
+  return new AzureTtsProvider({ azureSpeechKey: connection.apiKey, azureSpeechRegion: connection.region })
+    .synthesizeStream(request, signal);
+}
+
+/** Describes which provider actually serves a voice in this deployment. */
+export function providerForVoice(voice: ProviderVoice, config: Config): TtsProvider {
+  if (config.ttsProvider === 'qwen') {
+    if (voice.provider !== 'qwen') throw new Error('voice not available in Qwen mode');
+    return new QwenTtsProvider(config);
+  }
+  if (config.ttsProvider === "azure") {
+    if (voice.provider !== "azure" && voice.provider !== "mock") {
+      throw new Error(`voice ${voice.id} is not available in azure mode`);
+    }
+    return new AzureTtsProvider(config);
+  }
+  if (voice.provider !== "mock" && voice.provider !== "azure" && voice.provider !== "qwen") {
+    throw new Error(`voice ${voice.id} has an unknown provider`);
+  }
+  return new MockTtsProvider();
+}
+
+export { DEFAULT_FORMAT };

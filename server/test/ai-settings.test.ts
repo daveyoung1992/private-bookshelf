@@ -1,0 +1,512 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { AdminInputError } from "../src/admin.ts";
+import { AiJobs } from "../src/analysis/ai-jobs.ts";
+import { AiModelCatalogError } from "../src/analysis/ai-model-catalog.ts";
+import { AiSettings, AiSettingsNotFoundError } from "../src/analysis/ai-settings.ts";
+import { loadConfig } from "../src/config.ts";
+import { createDatabase, listBooks } from "../src/db.ts";
+import { ProviderConfigStore } from "../src/provider-config-store.ts";
+
+const localAccount = {
+  id: "local",
+  label: "Local analysis",
+  base_url: "http://192.168.1.40:11434/v1/",
+  local: true,
+  models: [{ id: "small:latest", label: "Small", structured: true }],
+};
+const cloudAccount = {
+  id: "cloud",
+  label: "Cloud analysis",
+  base_url: "https://upstream.example.test/openai/v1/",
+  api_key_env: "PBS_AI_TEST_KEY",
+  local: false,
+  models: [
+    { id: "team/structured", label: "Structured", structured: true },
+    { id: "plain", label: "Plain", structured: false },
+  ],
+};
+const fixtureKey = "example-provider-fixture";
+const cloudSelection = { account_id: "cloud", model_id: "team/structured" };
+
+function fixtureEnv(accounts: unknown = [localAccount, cloudAccount]): NodeJS.ProcessEnv {
+  return { PBS_AI_ACCOUNTS: JSON.stringify(accounts), PBS_AI_TEST_KEY: fixtureKey };
+}
+
+function fixtureDb(path = ":memory:"): DatabaseSync {
+  const db = new DatabaseSync(path);
+  db.exec("CREATE TABLE books (id TEXT PRIMARY KEY); INSERT INTO books VALUES ('a'), ('b')");
+  return db;
+}
+
+test("deployment catalog keeps resolved connection settings out of management DTOs and SQLite", () => {
+  using db = fixtureDb();
+  const settings = new AiSettings(db, fixtureEnv());
+  assert.deepEqual(settings.getAccounts(), [
+    {
+      id: "local", label: "Local analysis", local: true, enabled: true,
+      models: [{ id: "small:latest", label: "Small", structured: true, enabled: true }],
+      last_test: null, usage: { quota: "unknown", balance: "unknown" },
+    },
+    {
+      id: "cloud", label: "Cloud analysis", local: false, enabled: true,
+      models: [
+        { id: "team/structured", label: "Structured", structured: true, enabled: true },
+        { id: "plain", label: "Plain", structured: false, enabled: true },
+      ],
+      last_test: null, usage: { quota: "unknown", balance: "unknown" },
+    },
+  ]);
+  const local = settings.resolveModel("local", "small:latest");
+  const cloud = settings.resolveModel("cloud", "team/structured");
+  assert.ok(local);
+  assert.ok(cloud);
+  assert.match(local.connectionKey, /^[a-f0-9]{64}$/);
+  assert.match(cloud.connectionKey, /^[a-f0-9]{64}$/);
+  assert.notEqual(local.connectionKey, cloud.connectionKey);
+  assert.deepEqual(local, {
+    accountId: "local", modelId: "small:latest", baseUrl: "http://192.168.1.40:11434/v1",
+    apiKey: undefined, connectionKey: local.connectionKey, local: true, structured: true,
+  });
+  assert.deepEqual(cloud, {
+    accountId: "cloud", modelId: "team/structured", baseUrl: "https://upstream.example.test/openai/v1",
+    apiKey: fixtureKey, connectionKey: cloud.connectionKey, local: false, structured: true,
+  });
+  assert.equal(JSON.stringify(settings.getAccounts()).includes(cloud.connectionKey), false);
+  assert.deepEqual(new AiSettings(db, {}).getAccounts(), []);
+  settings.setBookPolicy("a", { allowed_account_ids: ["cloud"] });
+  settings.persistTest("cloud", "ok");
+  const saved = JSON.stringify([
+    settings, settings.getAccounts(), settings.getBookPolicy("a"),
+    db.prepare("SELECT * FROM ai_account_settings").all(), db.prepare("SELECT * FROM ai_book_grants").all(),
+  ]);
+  for (const confidential of [cloudAccount.base_url, "upstream.example.test", cloudAccount.api_key_env, fixtureKey]) {
+    assert.equal(saved.includes(confidential), false);
+  }
+});
+
+test("invalid deployment settings fail with messages that omit supplied values", () => {
+  using db = fixtureDb();
+  assert.throws(() => new AiSettings(db, { PBS_AI_ACCOUNTS: "raw-private-config" }), /^Error: PBS_AI_ACCOUNTS must contain valid JSON$/);
+  const invalidUrls = [
+    "http://upstream.example.test/v1",
+    "https://upstream.example.test/v1#",
+    "https://upstream.example.test/v1?",
+    "https://upstream.example.test/v1?credential=private-value",
+    "https://user:private-value@upstream.example.test/v1",
+    "https://@upstream.example.test/v1",
+    "https:///upstream.example.test/v1",
+    "https://upstream.example.test\\v1",
+    "file:///provider/socket",
+  ];
+  for (const base_url of invalidUrls) {
+    assert.throws(() => new AiSettings(db, fixtureEnv([{ ...cloudAccount, base_url }])), (error: Error) => {
+      assert.match(error.message, /PBS_AI_ACCOUNTS \[0\]\.base_url/);
+      assert.doesNotMatch(error.message, /upstream\.example|private-value/);
+      return true;
+    });
+  }
+  assert.throws(() => new AiSettings(db, fixtureEnv({})), /catalog must be an array/);
+  assert.throws(() => new AiSettings(db, fixtureEnv([localAccount, localAccount])), /id must be unique/);
+  assert.throws(() => new AiSettings(db, fixtureEnv([{ ...cloudAccount, api_key_env: "not a variable" }])), /api_key_env must be/);
+  assert.throws(() => new AiSettings(db, fixtureEnv([{ ...cloudAccount, local: "false" }])), /local must be a boolean/);
+  assert.throws(() => new AiSettings(db, fixtureEnv([{ ...cloudAccount, models: [cloudAccount.models[0], cloudAccount.models[0]] }])), /id must be unique within the account/);
+  assert.throws(() => new AiSettings(db, fixtureEnv([{ ...cloudAccount, models: [{ ...cloudAccount.models[0], structured: 1 }] }])), /structured must be a boolean/);
+});
+
+test("local HTTP allows loopback and private LAN or overlay literals", () => {
+  using db = fixtureDb();
+  for (const host of ["localhost", "127.0.0.1", "10.1.0.4", "172.16.0.3", "100.64.2.3", "[::1]", "[fd00::3]", "[::ffff:192.168.1.2]"]) {
+    const base_url = `http://${host}:11434/v1`;
+    const settings = new AiSettings(db, fixtureEnv([{ ...localAccount, base_url }]));
+    assert.equal(settings.resolveModel("local", "small:latest")?.local, true);
+  }
+  for (const host of ["example.test", "ollama", "8.8.8.8", "172.32.0.3", "100.128.0.3", "169.254.169.254", "[2001:db8::1]"]) {
+    const base_url = `http://${host}/v1`;
+    assert.throws(() => new AiSettings(db, fixtureEnv([{ ...localAccount, base_url }])), /HTTP must use localhost or a private IP address/);
+  }
+  assert.throws(() => new AiSettings(db, fixtureEnv([{ ...localAccount, base_url: 'https://public.example.test/v1' }])),
+    /local accounts must use localhost or a private IP address/);
+});
+
+test("missing or invalid referenced credentials make models unavailable", () => {
+  using db = fixtureDb();
+  const env = fixtureEnv();
+  delete env.PBS_AI_TEST_KEY;
+  const settings = new AiSettings(db, env);
+  assert.equal(settings.resolveModel("cloud", "team/structured"), null);
+  env.PBS_AI_TEST_KEY = "bad\nvalue";
+  assert.equal(settings.resolveModel("cloud", "team/structured"), null);
+  env.PBS_AI_TEST_KEY = `  ${fixtureKey}  `;
+  assert.equal(settings.resolveModel("cloud", "team/structured")?.apiKey, fixtureKey);
+  assert.equal(settings.resolveModel("cloud", "invented"), null);
+  assert.equal(settings.resolveModel("unknown", "team/structured"), null);
+});
+
+test("toggle methods reject catalog edits and the default requires an enabled structured model", () => {
+  using db = fixtureDb();
+  const settings = new AiSettings(db, fixtureEnv());
+  assert.equal(settings.getDefault(), null);
+  assert.throws(() => settings.updateAccount("cloud", { enabled: "false" }), AdminInputError);
+  assert.throws(() => settings.updateAccount("cloud", { enabled: true, base_url: "http://elsewhere.test/v1" }), AdminInputError);
+  assert.throws(() => settings.updateModel("cloud", "team/structured", { enabled: true, structured: false }), AdminInputError);
+  assert.throws(() => settings.updateAccount("unknown", { enabled: true }), AiSettingsNotFoundError);
+  assert.throws(() => settings.updateModel("cloud", "unknown", { enabled: true }), AiSettingsNotFoundError);
+  assert.throws(() => settings.setDefault({ account_id: "cloud", model_id: "plain" }), AdminInputError);
+  assert.deepEqual(settings.setDefault(cloudSelection), cloudSelection);
+
+  assert.equal(settings.updateAccount("cloud", { enabled: false }).enabled, false);
+  assert.equal(settings.resolveModel("cloud", "team/structured"), null);
+  assert.throws(() => settings.setDefault(cloudSelection), AdminInputError);
+  assert.deepEqual(settings.getDefault(), cloudSelection);
+  settings.updateAccount("cloud", { enabled: true });
+  assert.equal(settings.updateModel("cloud", "team/structured", { enabled: false }).enabled, false);
+  assert.equal(settings.resolveModel("cloud", "team/structured"), null);
+  assert.throws(() => settings.setDefault(cloudSelection), AdminInputError);
+  assert.equal(settings.resolveModel("cloud", "plain")?.structured, false);
+  assert.equal(settings.setDefault(null), null);
+  assert.equal(settings.getDefault(), null);
+});
+
+test("external access requires a grant for this book and this destination", () => {
+  using db = fixtureDb();
+  const accounts = [localAccount, cloudAccount, { ...cloudAccount, id: "other" }];
+  const settings = new AiSettings(db, fixtureEnv(accounts));
+  assert.deepEqual(settings.getBookPolicy("a"), { book_id: "a", allowed_account_ids: [] });
+  assert.equal(settings.checkBookAccess("a", "local"), true);
+  assert.equal(settings.checkBookAccess("missing", "local"), false);
+  assert.equal(settings.checkBookAccess("a", "cloud"), false);
+  assert.equal(settings.checkBookAccess("a", "missing"), false);
+  assert.throws(() => settings.getBookPolicy("missing"), AiSettingsNotFoundError);
+  assert.throws(() => settings.setBookPolicy("missing", { allowed_account_ids: ["cloud"] }), AiSettingsNotFoundError);
+  assert.throws(() => settings.setBookPolicy("a", { allowed_account_ids: ["local"] }), AdminInputError);
+  assert.deepEqual(settings.setBookPolicy("a", { allowed_account_ids: ["cloud", "cloud"] }), {
+    book_id: "a", allowed_account_ids: ["cloud"],
+  });
+  assert.throws(() => settings.setBookPolicy("a", { allowed_account_ids: ["other", "missing"] }), AdminInputError);
+  assert.equal(settings.checkBookAccess("a", "cloud"), true);
+  assert.equal(settings.checkBookAccess("b", "cloud"), false);
+  assert.equal(settings.checkBookAccess("a", "other"), false);
+
+  const result = settings.persistTest("cloud", "ok");
+  const previousConnection = settings.resolveModel("cloud", "team/structured");
+  assert.ok(previousConnection);
+  const rotated = new AiSettings(db, { ...fixtureEnv(accounts), PBS_AI_TEST_KEY: "rotated-fixture" });
+  assert.equal(rotated.checkBookAccess("a", "cloud"), true);
+  assert.equal(rotated.resolveModel("cloud", "team/structured")?.connectionKey, previousConnection.connectionKey);
+  assert.deepEqual(rotated.getAccounts()[1].last_test, result);
+  const changedTarget = new AiSettings(db, fixtureEnv([localAccount, { ...cloudAccount, base_url: "https://different.example.test/v1" }]));
+  assert.deepEqual(changedTarget.getBookPolicy("a"), { book_id: "a", allowed_account_ids: [] });
+  assert.equal(changedTarget.checkBookAccess("a", "cloud"), false);
+  assert.equal(changedTarget.getAccounts()[1].last_test, null);
+  const replacementConnection = changedTarget.resolveModel("cloud", "team/structured");
+  assert.ok(replacementConnection);
+  assert.notEqual(replacementConnection.connectionKey, previousConnection.connectionKey);
+
+  settings.setBookPolicy("a", { allowed_account_ids: [] });
+  assert.equal(rotated.checkBookAccess("a", "cloud"), false);
+  settings.setBookPolicy("a", { allowed_account_ids: ["cloud"] });
+  db.exec("DELETE FROM books WHERE id = 'a'; INSERT INTO books VALUES ('a')");
+  assert.equal(settings.checkBookAccess("a", "cloud"), false);
+});
+
+test("overlays preserve environment IDs, toggles, defaults and connection identity across restarts", () => {
+  const directory = mkdtempSync(join(tmpdir(), "pbs-ai-overlay-"));
+  const path = join(directory, "settings.sqlite");
+  const replacementKey = "replacement-provider-fixture";
+  const { id: accountId, base_url, local } = cloudAccount;
+  const { model_id: modelId } = cloudSelection;
+  try {
+    const { connectionKey, probe } = (() => {
+      using db = fixtureDb(path);
+      const settings = new AiSettings(db, fixtureEnv(), new ProviderConfigStore(db, path));
+      const connection = settings.resolveModel(accountId, modelId);
+      assert.ok(connection);
+      const probe = settings.persistTest(accountId, "ok", connection.connectionKey);
+      settings.setDefault(cloudSelection);
+      settings.setBookPolicy("a", { allowed_account_ids: [accountId] });
+      assert.deepEqual(settings.saveModelConfig(accountId, modelId, { id: modelId, label: "Updated model", structured: true }), {
+        id: modelId, label: "Updated model", structured: true, enabled: true,
+      });
+      assert.equal(settings.resolveModel(accountId, modelId)?.connectionKey, connection.connectionKey);
+      assert.equal(settings.accountConfig(accountId).label, cloudAccount.label);
+      assert.deepEqual(settings.saveAccountConfig(accountId, { label: "Updated account", base_url, local }), {
+        id: accountId, label: "Updated account", base_url: base_url.slice(0, -1), local, credential_configured: true,
+      });
+      assert.equal(settings.resolveModel(accountId, modelId)?.apiKey, fixtureKey);
+      assert.equal(settings.resolveModel(accountId, modelId)?.connectionKey, connection.connectionKey);
+      settings.saveAccountConfig(accountId, { label: "Updated account", base_url, local, api_key: replacementKey });
+      assert.equal(settings.resolveModel(accountId, modelId)?.connectionKey, connection.connectionKey);
+      assert.equal(settings.resolveModel(accountId, modelId)?.apiKey, replacementKey);
+      settings.createModel(accountId, { id: "team/new", label: "New", structured: false });
+      settings.updateAccount(accountId, { enabled: false });
+      settings.updateModel(accountId, modelId, { enabled: false });
+      const rows = db.prepare("SELECT config, credential FROM provider_configs WHERE kind = 'ai'").all();
+      assert.equal(rows.length, 1);
+      assert.ok(rows[0].credential);
+      assert.equal(JSON.stringify(rows).includes(replacementKey), false);
+      assert.equal(JSON.stringify(rows).includes(fixtureKey), false);
+      return { connectionKey: connection.connectionKey, probe };
+    })();
+    using db = new DatabaseSync(path);
+    const settings = new AiSettings(db, fixtureEnv(), new ProviderConfigStore(db, path));
+    const account = settings.getAccounts().find((entry) => entry.id === accountId);
+    assert.ok(account);
+    assert.equal(account.label, "Updated account");
+    assert.equal(account.enabled, false);
+    assert.deepEqual(account.last_test, probe);
+    assert.deepEqual(account.models.map(({ id, enabled }) => [id, enabled]), [[modelId, false], ["plain", true], ["team/new", true]]);
+    assert.deepEqual(settings.getDefault(), cloudSelection);
+    assert.equal(settings.checkBookAccess("a", accountId), true);
+    settings.updateAccount(accountId, { enabled: true });
+    assert.equal(settings.resolveModel(accountId, modelId), null);
+    settings.updateModel(accountId, modelId, { enabled: true });
+    assert.equal(settings.resolveModel(accountId, modelId)?.apiKey, replacementKey);
+    assert.equal(settings.resolveModel(accountId, modelId)?.connectionKey, connectionKey);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("changing the destination requires a credential decision and fences grants, probes and jobs", () => {
+  using db = fixtureDb();
+  const env = fixtureEnv();
+  const settings = new AiSettings(db, env, new ProviderConfigStore(db, ":memory:"));
+  const { id, base_url, label, local } = cloudAccount;
+  const original = { base_url, label, local };
+  const moved = { ...original, base_url: "https://other.example.test/v1" };
+  const modelId = cloudSelection.model_id;
+  const initial = settings.resolveModel(id, modelId);
+  assert.ok(initial);
+  settings.setBookPolicy("a", { allowed_account_ids: [id] });
+  const probe = settings.persistTest(id, "ok", initial.connectionKey);
+  assert.throws(() => settings.saveAccountConfig(id, moved), /api_key must be explicitly set or cleared/);
+  assert.deepEqual(settings.resolveModel(id, modelId), initial);
+  assert.equal(settings.checkBookAccess("a", id), true);
+  assert.deepEqual(settings.getAccounts()[1].last_test, probe);
+
+  assert.equal(settings.saveAccountConfig(id, { ...moved, api_key: "" }).credential_configured, false);
+  const movedConnection = settings.resolveModel(id, modelId);
+  assert.ok(movedConnection);
+  assert.equal(movedConnection.baseUrl, moved.base_url);
+  assert.equal(movedConnection.apiKey, undefined);
+  assert.notEqual(movedConnection.connectionKey, initial.connectionKey);
+  assert.equal(settings.checkBookAccess("a", id), false);
+  settings.persistTest(id, "ok", initial.connectionKey);
+  assert.equal(settings.getAccounts()[1].last_test, null);
+
+  settings.saveAccountConfig(id, { ...original, api_key: fixtureKey });
+  const restored = settings.resolveModel(id, modelId);
+  assert.ok(restored);
+  assert.equal(restored.apiKey, fixtureKey);
+  assert.notEqual(restored.connectionKey, initial.connectionKey);
+  assert.equal(settings.checkBookAccess("a", id), false);
+  delete env.PBS_AI_TEST_KEY;
+  assert.equal(settings.resolveModel(id, modelId)?.apiKey, fixtureKey);
+  assert.throws(() => settings.saveAccountConfig(id, moved), /api_key must be explicitly set or cleared/);
+  assert.equal(settings.saveAccountConfig(id, { ...original, api_key: null }).credential_configured, false);
+  assert.equal(settings.resolveModel(id, modelId)?.apiKey, undefined);
+  assert.notEqual(settings.resolveModel(id, modelId)?.connectionKey, restored.connectionKey);
+});
+
+test("admin can add accounts and models with redacted DTOs", () => {
+  using db = fixtureDb();
+  const store = new ProviderConfigStore(db, ":memory:");
+  const settings = new AiSettings(db, fixtureEnv(), store);
+  const account = { id: "created", label: "Created", local: true, base_url: "http://127.0.0.1:11434/v1" };
+  assert.deepEqual(settings.createAccount({ ...account, api_key: fixtureKey }), {
+    id: account.id, label: account.label, local: account.local, base_url: account.base_url, credential_configured: true,
+  });
+  const model = { id: "team/new:latest", label: "New", structured: true };
+  assert.deepEqual(settings.createModel(account.id, model), { ...model, enabled: true });
+  const reopened = new AiSettings(db, {}, store);
+  assert.equal(reopened.resolveModel(account.id, model.id)?.apiKey, fixtureKey);
+  assert.deepEqual(reopened.accountConfig(account.id), settings.accountConfig(account.id));
+  assert.deepEqual(reopened.getAccounts()[0].models, [{ ...model, enabled: true }]);
+
+  assert.throws(() => settings.createAccount(account), AdminInputError);
+  assert.throws(() => settings.createAccount({ ...account, id: localAccount.id }), AdminInputError);
+  assert.throws(() => settings.createModel(account.id, model), AdminInputError);
+  assert.throws(() => settings.accountConfig("missing"), AiSettingsNotFoundError);
+  assert.throws(() => settings.saveModelConfig(account.id, "missing", { label: "Other", structured: false }), AiSettingsNotFoundError);
+  assert.throws(() => settings.saveAccountConfig(account.id, { ...account, id: "renamed" }), AdminInputError);
+  assert.throws(() => settings.saveAccountConfig(account.id, { ...account, api_key: `${fixtureKey}\n` }), (error: Error) => {
+    assert.ok(error instanceof AdminInputError);
+    assert.equal(error.message.includes(fixtureKey), false);
+    return true;
+  });
+  assert.throws(() => settings.saveAccountConfig(account.id, { ...account, base_url: "http://public.example.test/v1" }), AdminInputError);
+  assert.equal(settings.resolveModel(account.id, model.id)?.apiKey, fixtureKey);
+});
+
+test("editing an ID adds an overlay model and moves only a compatible default", () => {
+  using db = fixtureDb();
+  const store = new ProviderConfigStore(db, ":memory:");
+  const settings = new AiSettings(db, fixtureEnv(), store);
+  const { account_id: accountId, model_id: previousId } = cloudSelection;
+  const nextId = "group/fast";
+  const next = { id: nextId, label: "Fast", structured: true };
+  const original = settings.resolveModel(accountId, previousId);
+  settings.setDefault(cloudSelection);
+  settings.setBookPolicy("a", { allowed_account_ids: [accountId] });
+
+  assert.throws(() => settings.saveModelConfig(accountId, previousId, { ...next, id: "plain" }), /already exists/);
+  assert.throws(() => settings.saveModelConfig(accountId, previousId, { ...next, id: "https://elsewhere.test" }), /invalid AI model id/);
+  assert.throws(() => settings.saveModelConfig(accountId, previousId, { ...next, structured: false }), /must support structured output/);
+  assert.equal(store.get("ai", accountId), null);
+  assert.equal(db.prepare("SELECT enabled FROM ai_model_settings WHERE model_id = ?").get(nextId), undefined);
+  assert.deepEqual(settings.getDefault(), cloudSelection);
+
+  assert.deepEqual(settings.saveModelConfig(accountId, previousId, next), { ...next, enabled: true });
+  const reopened = new AiSettings(db, fixtureEnv(), store);
+  assert.deepEqual(reopened.getDefault(), { account_id: accountId, model_id: nextId });
+  assert.deepEqual(reopened.resolveModel(accountId, previousId), original);
+  assert.equal(reopened.resolveModel(accountId, nextId)?.apiKey, fixtureKey);
+  assert.equal(reopened.checkBookAccess("a", accountId), true);
+
+  reopened.updateModel(accountId, previousId, { enabled: false });
+  assert.deepEqual(reopened.saveModelConfig(accountId, previousId, { label: "Offline edit", structured: true }), {
+    id: previousId, label: "Offline edit", structured: true, enabled: false,
+  });
+  assert.equal(reopened.saveModelConfig(accountId, previousId, { id: "auto/other", label: "Other", structured: false }).enabled, true);
+  assert.equal(reopened.resolveModel(accountId, previousId), null);
+  assert.equal(reopened.getDefault()?.model_id, nextId);
+});
+
+test("an ID edit lets a queued job resume its existing checkpoint with the original model", async () => {
+  using db = createDatabase(loadConfig({ PBS_DB_PATH: ":memory:", PBS_DEMO_MODE: "1" }));
+  const settings = new AiSettings(db, fixtureEnv(), new ProviderConfigStore(db, ":memory:"));
+  const { account_id: accountId, model_id: previousId } = cloudSelection;
+  const nextId = "auto/fast";
+  settings.setDefault(cloudSelection);
+  const [book, anotherBook] = listBooks(db);
+  const candidate = { characters: [], dialogue: [] };
+  const usage = { input_tokens: 1, output_tokens: 1, total_tokens: 2, calls: 1 };
+  let jobId: string;
+  let resumedAtChapter: number | undefined;
+  const jobs = new AiJobs(db, settings, {
+    autoStart: false,
+    async analyzeChapter(input) {
+      input.beforeRequest();
+      assert.equal(input.model.modelId, previousId);
+      if (resumedAtChapter === undefined) {
+        input.checkpoint.save(-1, candidate, usage);
+        resumedAtChapter = input.chapter.ordinal;
+        jobs.action(jobId, "pause");
+      } else if (input.chapter.ordinal === resumedAtChapter) {
+        assert.deepEqual(input.checkpoint.get(-1), candidate);
+      }
+      return { ...candidate, usage };
+    },
+  });
+  async function waitFor(status: "paused" | "ready") {
+    for (let attempt = 0; attempt < 200 && jobs.get(jobId)?.status !== status; attempt++) await delay(5);
+    assert.equal(jobs.get(jobId)?.status, status);
+  }
+  try {
+    jobId = jobs.start(book.id, "admin").id;
+    jobs.startScheduler();
+    await waitFor("paused");
+    settings.saveModelConfig(accountId, previousId, { id: nextId, label: "Fast", structured: true });
+    assert.equal(jobs.action(jobId, "resume")?.modelId, previousId);
+    await waitFor("ready");
+    assert.equal(jobs.get(jobId)?.modelId, previousId);
+    assert.equal(jobs.start(anotherBook.id, "admin").modelId, nextId);
+  } finally {
+    jobs.close();
+  }
+});
+
+test("available models use saved credentials and preserve Gateway IDs with a narrow DTO", async (t) => {
+  using db = fixtureDb();
+  const settings = new AiSettings(db, fixtureEnv(), new ProviderConfigStore(db, ":memory:"));
+  const savedKey = "saved-catalog-fixture";
+  const account = { id: "saved", label: "Saved", local: true, base_url: "http://127.0.0.1:11434/v1/", api_key: savedKey };
+  settings.createAccount(account);
+  const fetch = t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+    assert.equal(url, `${account.base_url}models`);
+    assert.equal(init.method, "GET");
+    assert.equal(init.redirect, "error");
+    assert.ok(init.signal);
+    assert.equal(new Headers(init.headers).get("authorization"), `Bearer ${savedKey}`);
+    return Response.json({ data: [
+      { id: "auto/Claude-Sonnet", name: "  自动 · Claude  ", owned_by: "private-owner" },
+      { id: "group/fast", display_name: `echoed ${savedKey}` },
+      { id: "group/fast", name: "duplicate" },
+      { id: "team/plain:latest", display_name: "\u202eunsafe" },
+      { id: savedKey }, { id: " padded" }, { id: "bad\n" }, { id: "https://elsewhere.test" }, { id: 12 },
+    ] });
+  });
+  assert.deepEqual(await settings.availableModels(account.id), [
+    { id: "auto/Claude-Sonnet", label: "自动 · Claude" },
+    { id: "group/fast", label: "group/fast" },
+    { id: "team/plain:latest", label: "team/plain:latest" },
+  ]);
+  await assert.rejects(settings.availableModels("unknown"), AiSettingsNotFoundError);
+  assert.equal(fetch.mock.callCount(), 1);
+});
+
+test("catalog errors are bounded and leave configured models editable offline", async (t) => {
+  using db = fixtureDb();
+  const env = fixtureEnv();
+  const settings = new AiSettings(db, env, new ProviderConfigStore(db, ":memory:"));
+  const { account_id: accountId, model_id: modelId } = cloudSelection;
+  const privateBody = "provider-error-body-fixture";
+  const replies = [
+    new Response(privateBody, { status: 403 }),
+    new Response("x".repeat(512 * 1024 + 1)),
+    Response.json({ models: [] }),
+  ];
+  const fetch = t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+    assert.equal(new Headers(init.headers).get("authorization"), `Bearer ${fixtureKey}`);
+    return replies.shift()!;
+  });
+  for (const code of ["auth", "invalid_response", "invalid_response"]) {
+    await assert.rejects(settings.availableModels(accountId), (error) =>
+      error instanceof AiModelCatalogError && error.code === code && !error.message.includes(privateBody));
+  }
+  await assert.rejects(settings.availableModels(accountId, AbortSignal.abort()), { name: "AbortError" });
+  delete env.PBS_AI_TEST_KEY;
+  await assert.rejects(settings.availableModels(accountId), { code: "auth" });
+  assert.equal(fetch.mock.callCount(), 3);
+  assert.equal(settings.getAccounts()[1].models[0].id, modelId);
+  assert.equal(settings.saveModelConfig(accountId, modelId, { label: "Saved offline", structured: true }).label, "Saved offline");
+});
+
+test("SQLite persists toggles, default selection, grants and last probe across restarts", () => {
+  const directory = mkdtempSync(join(tmpdir(), "pbs-ai-settings-"));
+  const path = join(directory, "settings.sqlite");
+  try {
+    const probe = (() => {
+      using db = fixtureDb(path);
+      const settings = new AiSettings(db, fixtureEnv());
+      settings.setDefault(cloudSelection);
+      settings.setBookPolicy("a", { allowed_account_ids: ["cloud"] });
+      settings.updateAccount("cloud", { enabled: false });
+      settings.updateModel("cloud", "team/structured", { enabled: false });
+      settings.persistTest("cloud", "ok");
+      return settings.persistTest("cloud", "failed");
+    })();
+    using db = new DatabaseSync(path);
+    const settings = new AiSettings(db, fixtureEnv());
+    const account = settings.getAccounts()[1];
+    assert.equal(account.enabled, false);
+    assert.equal(account.models[0].enabled, false);
+    assert.deepEqual(account.last_test, probe);
+    assert.equal(probe.checked_at, new Date(probe.checked_at).toISOString());
+    assert.deepEqual(settings.getDefault(), cloudSelection);
+    assert.equal(settings.checkBookAccess("a", "cloud"), true);
+    assert.equal(settings.updateAccount("cloud", { enabled: true }).enabled, true);
+    assert.equal(settings.resolveModel("cloud", "team/structured"), null);
+    assert.equal(settings.updateModel("cloud", "team/structured", { enabled: true }).enabled, true);
+    assert.equal(settings.resolveModel("cloud", "team/structured")?.modelId, "team/structured");
+    assert.deepEqual(settings.getAccounts()[1].last_test, probe);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});

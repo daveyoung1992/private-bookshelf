@@ -1,0 +1,126 @@
+import type { Book, BookConfig } from '@/types/book';
+import type { SystemSettings } from '@/types/settings';
+import { deserializeConfig } from '@/utils/serializer';
+import { DEFAULT_BOOK_SEARCH_CONFIG } from '@/services/constants';
+import { WebAppService } from '@/services/webAppService';
+import { useBookDataStore } from '@/store/bookDataStore';
+import { useReaderStore } from '@/store/readerStore';
+import { useThemeStore } from '@/store/themeStore';
+import type { ThemeMode } from '@/styles/themes';
+import { privateReaderBooks, type PrivateReaderBook } from './readerHost';
+
+const themeModes = ['auto', 'light', 'dark', 'ambient'] as const;
+
+function restoreTheme(theme: string) {
+  const mode = themeModes.find((mode) => mode === theme || theme.endsWith(`-${mode}`));
+  const color = mode === theme ? 'default' : mode ? theme.slice(0, -mode.length - 1) : theme;
+  const store = useThemeStore.getState();
+  if (color && color !== store.themeColor) store.setThemeColor(color);
+  if (mode && mode !== store.themeMode) store.setThemeMode(mode);
+}
+
+function readerTheme(color: string, mode: ThemeMode): string {
+  return color === 'default' ? mode : `${color}-${mode}`;
+}
+
+export class PrivateReaderAppService extends WebAppService {
+  private readonly boundBooks = new WeakSet<PrivateReaderBook>();
+  override async init() {
+    await this.loadSettings();
+  }
+
+  override async loadLibraryBooks() {
+    return Array.from(privateReaderBooks.values(), ({ book }) => book);
+  }
+
+  override async loadBookContent(book: Book) {
+    const entry = privateReaderBooks.get(book.hash);
+    if (!entry) throw new Error('Book session ended');
+    return { book, file: entry.file };
+  }
+
+  override async loadBookConfig(book: Book, settings: SystemSettings) {
+    const current = useBookDataStore.getState().getConfig(book.hash);
+    if (current) return { ...current };
+    const config = deserializeConfig('{}', settings.globalViewSettings, DEFAULT_BOOK_SEARCH_CONFIG);
+    const entry = privateReaderBooks.get(book.hash);
+    if (!entry) return config;
+
+    config.location = entry.location ?? undefined;
+    if (entry.hasReaderState) {
+      const { themeColor, themeMode } = useThemeStore.getState();
+      config.viewSettings = { ...config.viewSettings, theme: readerTheme(themeColor, themeMode) };
+    }
+    const readerConfig = entry.loadReaderConfig(config);
+    if (entry.hasReaderState && !this.boundBooks.has(entry)) {
+      this.boundBooks.add(entry);
+      this.bindReaderState(entry);
+    }
+    return readerConfig;
+  }
+
+  override async loadBookNav() { return null; }
+  override async saveBookNav() {}
+  override async saveLibraryBooks() {}
+
+  override async saveBookConfig(book: Book, config: BookConfig) {
+    const entry = privateReaderBooks.get(book.hash);
+    if (!entry?.hasReaderState) return;
+    const current = useBookDataStore.getState().getConfig(book.hash);
+    const view = useReaderStore.getState().getViewsById(book.hash).find(Boolean);
+    // Delayed progress and annotation saves can pass an older config. Native
+    // bookmark and view settings edits update the store before saving.
+    await entry.saveReaderConfig(current ?? config, view);
+  }
+
+  override async saveSettings(settings: SystemSettings) {
+    // Native TTS rate and gap controls update the book config in memory and
+    // call saveSettings. Read only the live per-book settings for the API.
+    const writes = [super.saveSettings(settings)];
+    for (const [hash, entry] of privateReaderBooks) {
+      const config = useBookDataStore.getState().getConfig(hash);
+      if (config?.viewSettings && entry.hasReaderState) {
+        writes.push(entry.saveReaderConfig({ updatedAt: config.updatedAt, viewSettings: config.viewSettings }));
+      }
+    }
+    await Promise.all(writes);
+  }
+
+  private bindReaderState(entry: PrivateReaderBook) {
+    const { hash } = entry.book;
+    if (entry.hasBookmarksToRestore) {
+      const unsubscribe = useReaderStore.subscribe((reader) => {
+        const view = reader.getViewsById(hash).find(Boolean);
+        const store = useBookDataStore.getState();
+        const config = store.getConfig(hash);
+        if (!view || !config) return;
+        unsubscribe();
+        const notes = entry.takeRestoredBookmarks(view);
+        if (notes.length) store.setConfig(hash, { booknotes: [...(config.booknotes ?? []), ...notes] });
+      });
+      entry.onAbort(unsubscribe);
+    }
+
+    const initialTheme = useThemeStore.getState();
+    if (entry.readerTheme) restoreTheme(entry.readerTheme);
+    const unsubscribe = useThemeStore.subscribe(({ themeColor, themeMode }, previous) => {
+      if (themeColor === previous.themeColor && themeMode === previous.themeMode) return;
+      const theme = readerTheme(themeColor, themeMode);
+      const store = useBookDataStore.getState();
+      const config = store.getConfig(hash);
+      if (!config) return;
+      const reader = useReaderStore.getState();
+      const key = reader.bookKeys.find((key) => key.split('-')[0] === hash && reader.getViewState(key)?.isPrimary);
+      const liveSettings = key ? reader.getViewSettings(key) : null;
+      if (key && liveSettings) reader.setViewSettings(key, { ...liveSettings, theme });
+      else store.setConfig(hash, { viewSettings: { ...config.viewSettings, theme } });
+      void entry.saveReaderConfig({ updatedAt: config.updatedAt, viewSettings: { theme } });
+    });
+    entry.onAbort(() => {
+      unsubscribe();
+      const theme = useThemeStore.getState();
+      if (theme.themeColor !== initialTheme.themeColor) theme.setThemeColor(initialTheme.themeColor);
+      if (theme.themeMode !== initialTheme.themeMode) theme.setThemeMode(initialTheme.themeMode);
+    });
+  }
+}

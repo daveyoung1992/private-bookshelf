@@ -1,0 +1,231 @@
+import type { Book, BookConfig, BookNote } from '@/types/book';
+import type { FoliateView } from '@/types/view';
+import { ApiError, type PrivateBookshelfApi, type ReadingProgress } from './api';
+import { bookmarkChapter, bookmarkUpsert, changedReaderPreferences, mergeReaderStatePatches, restoreBookmark } from './readerState';
+import type { ReaderBookmark, ReaderPreferences, ReaderStatePatch, ReaderStateSnapshot } from './types';
+
+export const isPrivateReader = process.env['NEXT_PUBLIC_READEST_PROFILE'] === 'private-bookshelf';
+const basePath = process.env['NEXT_PUBLIC_EMBEDDED_BASE_PATH'] || '/readest';
+export const privateShelfUrl = `${basePath}/`;
+export const privateReaderUrl = (id: string) => `${basePath}/reader.html?book=${encodeURIComponent(id)}`;
+
+export const privateReaderBooks = new Map<string, PrivateReaderBook>();
+
+type Location = { chapter: number; position: number; cfi: string };
+type ObservedBookmark = Pick<BookNote, 'cfi' | 'text' | 'createdAt'> & { chapter: number };
+const observeBookmark = ({ cfi, text, createdAt }: BookNote, chapter: number): ObservedBookmark =>
+  ({ cfi, text, createdAt, chapter });
+
+export function isBookContentVersionConflict(error: unknown): boolean {
+  return error instanceof ApiError && error.status === 409 &&
+    error.message === 'book content version changed';
+}
+
+export class PrivateReaderBook {
+  private pending?: Location;
+  private timer?: ReturnType<typeof setTimeout>;
+  private writing?: Promise<void>;
+  private needsRevision = false;
+  private speechPlaying = false;
+  private readerStateLoaded = false;
+  private savedVoiceId: string | null = null;
+  private restoredTheme?: string;
+  private observedPreferences: ReaderPreferences = {};
+  private bookmarksToRestore: ReaderBookmark[] = [];
+  private observedBookmarks = new Map<string, ObservedBookmark>();
+  private readerStateWrites = Promise.resolve();
+  private failedReaderStatePatch?: ReaderStatePatch;
+  private contentVersionChanged = false;
+
+  constructor(
+    readonly book: Book,
+    readonly bookId: string,
+    readonly file: File,
+    readonly contentVersion: string | null,
+    private readonly api: PrivateBookshelfApi,
+    private progress: ReadingProgress | null,
+    private readonly signal: AbortSignal,
+    private readonly report: (message: string, locked?: boolean) => void,
+    private readonly onContentVersionConflict: () => void,
+  ) {}
+
+  get location() { return this.progress?.cfi; }
+  get voiceId() { return this.savedVoiceId; }
+  get readerTheme() { return this.restoredTheme; }
+  get hasReaderState() { return this.readerStateLoaded; }
+  get hasBookmarksToRestore() { return this.bookmarksToRestore.length > 0; }
+
+  restoreReaderState(state: ReaderStateSnapshot | null): void {
+    if (!state || this.readerStateLoaded || this.signal.aborted) return;
+    this.readerStateLoaded = true;
+    this.savedVoiceId = state.voice_id;
+    this.restoredTheme = state.preferences.theme;
+    this.observedPreferences = changedReaderPreferences(state.preferences);
+    this.bookmarksToRestore = state.bookmarks;
+  }
+
+  loadReaderConfig(config: BookConfig): BookConfig {
+    if (!this.readerStateLoaded) return config;
+    const viewSettings = { ...config.viewSettings, ...this.observedPreferences };
+    // Inherited defaults become the local baseline, so opening or flipping a
+    // page never uploads defaults over a preference another device saved.
+    this.observedPreferences = changedReaderPreferences(viewSettings);
+    return { ...config, viewSettings };
+  }
+
+  takeRestoredBookmarks(view: FoliateView): BookNote[] {
+    const bookmarks = this.bookmarksToRestore;
+    this.bookmarksToRestore = [];
+    const notes: BookNote[] = [];
+    for (const bookmark of bookmarks) {
+      const note = restoreBookmark(view, bookmark);
+      if (!note) continue;
+      this.observedBookmarks.set(note.id, observeBookmark(note, bookmark.chapter));
+      notes.push(note);
+    }
+    const unavailable = bookmarks.length - notes.length;
+    if (unavailable) this.report(`有 ${unavailable} 条旧书签无法定位。`);
+    return notes;
+  }
+
+  saveReaderConfig(config: BookConfig, view?: FoliateView): Promise<void> {
+    if (!this.readerStateLoaded || this.signal.aborted) return Promise.resolve();
+    const delta: ReaderStatePatch = {};
+    if (config.viewSettings) {
+      const preferences = changedReaderPreferences(config.viewSettings, this.observedPreferences);
+      if (Object.keys(preferences).length) {
+        Object.assign(this.observedPreferences, preferences);
+        delta.preferences = preferences;
+      }
+    }
+    const bookmarks: NonNullable<ReaderStatePatch['bookmarks']> = { upsert: [], remove: [] };
+    // Readest represents deletions as tombstones. A missing note may still be
+    // waiting for the Foliate view or have been created on a different device.
+    for (const note of config.booknotes ?? []) {
+      if (note.type !== 'bookmark') continue;
+      const previous = this.observedBookmarks.get(note.id);
+      if (note.deletedAt) {
+        if (this.observedBookmarks.delete(note.id)) bookmarks.remove.push(note.id);
+        continue;
+      }
+      if (previous && note.cfi === previous.cfi && note.text === previous.text &&
+          note.createdAt === previous.createdAt) continue;
+      const chapter = previous && note.cfi === previous.cfi ? previous.chapter
+        : view && bookmarkChapter(view, note.cfi);
+      if (chapter === undefined) continue;
+      this.observedBookmarks.set(note.id, observeBookmark(note, chapter));
+      bookmarks.upsert.push(bookmarkUpsert(note, chapter));
+    }
+    if (bookmarks.upsert.length || bookmarks.remove.length) delta.bookmarks = bookmarks;
+    return Object.keys(delta).length ? this.queueReaderState(delta) : this.readerStateWrites;
+  }
+
+  saveVoice(voiceId: string | null): Promise<void> {
+    if (!this.readerStateLoaded || this.signal.aborted || voiceId === this.savedVoiceId) {
+      return this.readerStateWrites;
+    }
+    this.savedVoiceId = voiceId;
+    return this.queueReaderState({ voice_id: voiceId });
+  }
+
+  onAbort(callback: () => void): void {
+    if (this.signal.aborted) callback();
+    else this.signal.addEventListener('abort', callback, { once: true });
+  }
+
+  private queueReaderState(delta: ReaderStatePatch): Promise<void> {
+    this.readerStateWrites = this.readerStateWrites.then(async () => {
+      if (!this.contentVersion || this.signal.aborted || this.contentVersionChanged) return;
+      const patch = this.failedReaderStatePatch
+        ? mergeReaderStatePatches(this.failedReaderStatePatch, delta) : delta;
+      this.failedReaderStatePatch = undefined;
+      try {
+        // A response can include concurrent changes we have never shown in this
+        // session. Keep generating deltas against the observed local values.
+        await this.api.saveReaderState(this.bookId, this.contentVersion, patch, this.signal);
+      } catch (error) {
+        if (this.signal.aborted) return;
+        if (isBookContentVersionConflict(error)) {
+          this.contentVersionChanged = true;
+          this.onContentVersionConflict();
+          return;
+        }
+        const status = error instanceof ApiError ? error.status : 0;
+        if ([401, 403, 404].includes(status)) {
+          this.report('登录已失效或书籍已不可读。', true);
+          return;
+        }
+        if (!status || status >= 500) this.failedReaderStatePatch = patch;
+        this.report('阅读偏好、音色或书签暂未保存。');
+      }
+    });
+    return this.readerStateWrites;
+  }
+
+  chapterStart(view: FoliateView) {
+    const index = (this.progress?.chapter ?? 1) - 1;
+    return index >= 0 && index < view.book.sections.length ? index : 0;
+  }
+
+  playbackChanged(playing: boolean) {
+    this.speechPlaying = playing;
+    if (!playing) void this.flush();
+  }
+
+  relocate(cfi: string | undefined, index: number, reason: string) {
+    if (this.signal.aborted || (this.speechPlaying && reason !== 'speech')) return;
+    if (!cfi?.startsWith('epubcfi(') || !Number.isInteger(index) || index < 0) return;
+    if (cfi === this.progress?.cfi && !this.pending && !this.writing && !this.needsRevision) return;
+    if (!['page', 'scroll', 'snap', 'navigation', 'speech'].includes(reason)) return;
+    this.pending = { chapter: index + 1, position: 0, cfi };
+    if (!this.timer) this.timer = setTimeout(() => void this.flush(), 400);
+  }
+
+  async flush(): Promise<void> {
+    clearTimeout(this.timer);
+    this.timer = undefined;
+    if (this.writing) return this.writing;
+    this.writing = this.writePending();
+    try {
+      await this.writing;
+    } finally {
+      this.writing = undefined;
+    }
+  }
+
+  private async writePending() {
+    while (this.pending && !this.signal.aborted) {
+      const location = this.pending;
+      this.pending = undefined;
+      try {
+        if (this.needsRevision) {
+          this.progress = await this.api.getProgress(this.bookId, this.signal, this.contentVersion);
+          this.needsRevision = false;
+        }
+        if (this.signal.aborted || location.cfi === this.progress?.cfi) continue;
+        const result = await this.api.saveReadingProgress(this.bookId, {
+          ...location, revision: this.progress?.revision ?? 0,
+          ...(this.contentVersion === null ? {} : { content_version: this.contentVersion }),
+        }, this.signal);
+        this.progress = { ...location, revision: result.revision };
+      } catch (error) {
+        this.pending = undefined;
+        if (this.signal.aborted) return;
+        if (isBookContentVersionConflict(error)) {
+          this.onContentVersionConflict();
+          return;
+        }
+        this.needsRevision = true;
+        const status = error instanceof ApiError ? error.status : 0;
+        if (status === 409) {
+          this.report('另一设备已更新进度。继续翻页或跳章后，将保存新的位置。');
+        } else if ([401, 403, 404].includes(status)) {
+          this.report('登录已失效或书籍已不可读。', true);
+        } else {
+          this.report('阅读进度暂未保存。继续阅读后将重新同步。');
+        }
+        return;
+      }
+    }
+  }
+}

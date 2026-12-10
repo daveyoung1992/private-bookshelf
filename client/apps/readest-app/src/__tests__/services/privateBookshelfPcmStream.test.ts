@@ -1,0 +1,301 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { PrivateBookshelfApi } from '@/services/privateBookshelf/api';
+import { PrivateBookshelfTTSClient } from '@/services/privateBookshelf/PrivateBookshelfTTSClient';
+import { registerPrivateBookshelfTTSClient, unregisterPrivateBookshelfTTSClient } from '@/services/privateBookshelf/registerTTSClient';
+import { TTSController } from '@/services/tts/TTSController';
+import { getRunningPcmContext } from '@/services/privateBookshelf/pcmStream';
+import { PCM_STREAM_FORMAT, type Voice } from '@/services/privateBookshelf/types';
+import { ensureSharedAudioContext } from '@/services/tts/WebAudioPlayer';
+
+vi.mock('@/services/privateBookshelf/pcmStream', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@/services/privateBookshelf/pcmStream')>(),
+  getRunningPcmContext: vi.fn(),
+}));
+
+const voice: Voice = {
+  id: 'test-voice', provider: 'azure', kind: 'voice', enabled: true, formats: ['audio/wav'],
+  label: '测试音色', language: 'zh-CN', gender: 'unknown', stream_format: PCM_STREAM_FORMAT,
+};
+const headers = { 'content-type': 'application/octet-stream', 'x-pbs-audio-format': PCM_STREAM_FORMAT };
+const waitFor = (assertion: () => void) => vi.waitFor(assertion, { interval: 5 });
+
+class FakeSource {
+  onended: (() => void) | null = null;
+  connect = vi.fn();
+  disconnect = vi.fn();
+  start = vi.fn<(when: number, offset: number) => void>();
+  stop = vi.fn();
+}
+
+class FakeContext extends EventTarget {
+  state = 'running';
+  currentTime = 0;
+  destination = {};
+  sources: FakeSource[] = [];
+  buffers: Float32Array[] = [];
+
+  createBufferSource() {
+    const source = new FakeSource();
+    this.sources.push(source);
+    return source;
+  }
+
+  createBuffer(channels: number, length: number, sampleRate: number) {
+    expect([channels, sampleRate]).toEqual([1, 24000]);
+    return { length, copyToChannel: (samples: Float32Array) => this.buffers.push(samples) };
+  }
+}
+
+function feed() {
+  let controller!: ReadableStreamDefaultController<Uint8Array>;
+  const cancel = vi.fn();
+  const body = new ReadableStream<Uint8Array>({
+    start: (value) => { controller = value; },
+    cancel,
+  });
+  return { body, controller, cancel };
+}
+
+async function setup(
+  respond: () => Response,
+  options: { catalog?: Voice[]; contentVersion?: string; chapterText?: string } = {},
+) {
+  const context = new FakeContext();
+  vi.mocked(getRunningPcmContext).mockResolvedValue(context as unknown as AudioContext);
+  const requests = vi.fn((_url: URL, _init: RequestInit | undefined) => respond());
+  const api = new PrivateBookshelfApi({
+    host: { baseUrl: 'https://books.example.org' },
+    session: () => ({ accessToken: 'test-token', refreshToken: 'test-refresh' }),
+    fetchImpl: async (input, init) => {
+      const url = new URL(String(input));
+      if (url.pathname === '/api/voices') return Response.json({ voices: options.catalog ?? [voice] });
+      if (url.pathname === '/api/capabilities') {
+        return Response.json({ capabilities: options.chapterText === undefined ? {} : { anchor_speech: true } });
+      }
+      if (url.pathname === '/api/books/test-book/chapters/7') {
+        expect(url.searchParams.get('content_version')).toBe('v1:test');
+        return Response.json({ chapter: { ordinal: 7, title: '测试', text: options.chapterText, content_version: 'v1:test' } });
+      }
+      return requests(url, init);
+    },
+  });
+  const onAudioStarted = vi.fn();
+  const client = new PrivateBookshelfTTSClient(api, {
+    bookId: 'test-book', contentVersion: options.contentVersion ?? 'v1:test', onAudioStarted,
+  });
+  expect(await client.init()).toBe(true);
+  return { client, context, onAudioStarted, requests };
+}
+
+describe('PrivateBookshelf native PCM', () => {
+  beforeEach(() => vi.resetAllMocks());
+
+  it('probes the shared context already unlocked by the Reader gesture', async () => {
+    const pcm = await vi.importActual<typeof import('@/services/privateBookshelf/pcmStream')>(
+      '@/services/privateBookshelf/pcmStream',
+    );
+    const context = {
+      state: 'suspended',
+      resume: vi.fn(async () => { context.state = 'running'; }),
+    };
+    const AudioContext = vi.fn(function () { return context; });
+    const userActivation = { hasBeenActive: false };
+    vi.stubGlobal('navigator', { userActivation });
+    vi.stubGlobal('AudioContext', AudioContext);
+    try {
+      expect(await pcm.getRunningPcmContext()).toBeUndefined();
+      expect(AudioContext).not.toHaveBeenCalled();
+      userActivation.hasBeenActive = true;
+      await ensureSharedAudioContext();
+      expect(await pcm.getRunningPcmContext()).toBe(context);
+      expect(AudioContext).toHaveBeenCalledOnce();
+      expect(context.resume).toHaveBeenCalledOnce();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('decodes a sample split across reads and starts before upstream EOF', async () => {
+    const { body, controller } = feed();
+    const { client, context, onAudioStarted, requests } = await setup(() => new Response(body, { headers }));
+    await client.setRate(1.25);
+    const settled = vi.fn();
+    const result = client.speakWithLookahead('<speak>甲</speak>', new AbortController().signal, '<speak>乙</speak>')
+      .next().then(settled);
+    controller.enqueue(Uint8Array.of(0x00));
+    await waitFor(() => expect(body.locked).toBe(true));
+    expect(context.sources).toHaveLength(0);
+    controller.enqueue(Uint8Array.of(0x80, 0x00, 0x40, 0xff));
+    await waitFor(() => expect(context.sources[0]?.start).toHaveBeenCalled());
+    expect(Array.from(context.buffers[0]!)).toEqual([-1, 0.5]);
+    expect(onAudioStarted).not.toHaveBeenCalled();
+    context.currentTime = 0.05;
+    await waitFor(() => expect(onAudioStarted).toHaveBeenCalledOnce());
+    expect(settled).not.toHaveBeenCalled();
+    controller.enqueue(Uint8Array.of(0x7f));
+    controller.close();
+    await waitFor(() => expect(context.sources).toHaveLength(2));
+    expect(Array.from(context.buffers[1]!)).toEqual([32767 / 32768]);
+    expect(settled).not.toHaveBeenCalled();
+    for (const source of context.sources) source.onended?.();
+    await result;
+    expect(settled).toHaveBeenCalledWith({ done: false, value: { code: 'end' } });
+    expect(body.locked).toBe(false);
+    expect(requests).toHaveBeenCalledOnce();
+    const [url, request] = requests.mock.calls[0]!;
+    expect(url.pathname).toBe('/api/tts/stream');
+    expect(request?.method).toBe('POST');
+    expect(new Headers(request?.headers).get('authorization')).toBe('Bearer test-token');
+    expect(JSON.parse(String(request?.body))).toEqual({
+      text: '甲', rate: 1.25, voice_id: voice.id, book_id: 'test-book', content_version: 'v1:test',
+    });
+  });
+
+  it.each(['stop', 'voice', 'chapter'] as const)('cancels an open reader and scheduled sources on %s', async (action) => {
+    const { body, controller, cancel } = feed();
+    const otherVoice = { ...voice, id: 'second-voice' };
+    const options = { catalog: [voice, otherVoice] };
+    const { client, context, requests } = await setup(() => new Response(body, { headers }), options);
+    const chapter = new AbortController();
+    const result = client.speak('<speak>正在播</speak>', chapter.signal).next();
+    controller.enqueue(new Uint8Array(9600));
+    await waitFor(() => expect(context.sources).toHaveLength(2));
+    if (action === 'stop') await client.stop();
+    else if (action === 'voice') await client.setVoice(otherVoice.id);
+    else chapter.abort();
+    expect(await result).toEqual({ done: true, value: undefined });
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(body.locked).toBe(false);
+    for (const source of context.sources) {
+      expect(source.stop).toHaveBeenCalledOnce();
+      expect(source.disconnect).toHaveBeenCalledOnce();
+    }
+    expect(requests).toHaveBeenCalledOnce();
+    expect(requests.mock.calls[0]?.[1]?.signal?.aborted).toBe(true);
+  });
+
+  it('restarts the failed Foliate sentence at its first anchor only when Play is pressed', async () => {
+    const previous = '上一句。';
+    const sentence = `${'𠀀'.repeat(121)}。`;
+    const text = previous + sentence;
+    const doc = new DOMParser().parseFromString(`<p>${text}</p><p>下一段。</p>`, 'text/html');
+    const partial = feed();
+    const retry = feed();
+    const responses = [
+      new Response(Uint8Array.of(0, 0), { headers }),
+      new Response(Uint8Array.of(0, 0), { headers }),
+      new Response(partial.body, { headers }),
+      new Response(retry.body, { headers }),
+    ];
+    const { client, context, requests } = await setup(() => responses.shift()!, { chapterText: `${text}\n下一段。` });
+    const view = {
+      tts: null,
+      book: { sections: [{ id: 'OPS/chapter-7.xhtml', createDocument: async () => doc }] },
+      language: { isCJK: true },
+      renderer: { primaryIndex: 0, getContents: () => [{ index: 0, doc }] },
+      getCFI: (_index: number, range: Range) => range.toString(),
+    };
+    const tts = new TTSController(null, view as never);
+    registerPrivateBookshelfTTSClient(async () => client);
+    try {
+      await tts.init();
+      await tts.start();
+      await waitFor(() => expect(context.sources).toHaveLength(1));
+      context.sources[0]!.onended?.();
+      await waitFor(() => expect(context.sources).toHaveLength(2));
+      context.sources[1]!.onended?.();
+      partial.controller.enqueue(Uint8Array.of(0, 0));
+      await waitFor(() => expect(context.sources).toHaveLength(3));
+      partial.controller.error(new Error('stream interrupted'));
+      await waitFor(() => expect(tts.state).toBe('stop-paused'));
+      expect(tts.getSpokenSentence()?.text).toBe(sentence);
+      expect(tts.terminated).toBe(false);
+      expect(requests).toHaveBeenCalledTimes(3);
+
+      await tts.start();
+      await waitFor(() => expect(retry.body.locked).toBe(true));
+      const expected = { book_id: 'test-book', content_version: 'v1:test', voice_id: voice.id, rate: 1, chapter_ordinal: 7, source: 'text' };
+      expect(requests.mock.calls.map(([url, init]) => [url.pathname, JSON.parse(String(init?.body))])).toEqual([
+        ['/api/tts/stream', { ...expected, start: 0, end: previous.length }],
+        ['/api/tts/stream', { ...expected, start: previous.length, end: previous.length + 240 }],
+        ['/api/tts/stream', { ...expected, start: previous.length + 240, end: text.length }],
+        ['/api/tts/stream', { ...expected, start: previous.length, end: previous.length + 240 }],
+      ]);
+    } finally {
+      await tts.shutdown();
+      unregisterPrivateBookshelfTTSClient();
+    }
+  });
+
+  it('holds backpressure and resumes at the offset of the paused slice', async () => {
+    const { body, controller } = feed();
+    const { client, context } = await setup(() => new Response(body, { headers }));
+    const result = client.speak('<speak>正在播</speak>', new AbortController().signal).next();
+    controller.enqueue(new Uint8Array(4800 * 12));
+    await waitFor(() => expect(context.sources).toHaveLength(8));
+    context.currentTime = 0.06;
+    expect(await client.pause()).toBe(true);
+    const pausedSources = context.sources.slice();
+    for (const source of pausedSources) expect(source.stop).toHaveBeenCalledOnce();
+    context.currentTime = 2;
+    expect(await client.resume()).toBe(true);
+    expect(context.sources).toHaveLength(16);
+    const [when, offset] = context.sources[8]!.start.mock.calls[0]!;
+    expect(when).toBeGreaterThan(2);
+    expect(offset).toBeCloseTo(0.02, 3);
+    context.currentTime = 2.15;
+    context.sources[8]!.onended?.();
+    await waitFor(() => expect(context.sources).toHaveLength(17));
+    await client.stop();
+    await result;
+  });
+
+  it('splits native requests at 240 code points and serializes them', async () => {
+    const { client, context, requests } = await setup(() => new Response(Uint8Array.of(0, 0), { headers }));
+    const result = client.speak('𠀀'.repeat(241), new AbortController().signal).next();
+    await waitFor(() => expect(context.sources).toHaveLength(1));
+    expect(requests).toHaveBeenCalledOnce();
+    context.sources[0]!.onended?.();
+    await waitFor(() => expect(context.sources).toHaveLength(2));
+    context.sources[1]!.onended?.();
+    expect((await result).value).toEqual({ code: 'end' });
+    expect(requests.mock.calls.map(([url, init]) => [url.pathname, Array.from(JSON.parse(String(init?.body)).text).length]))
+      .toEqual([['/api/tts/stream', 240], ['/api/tts/stream', 1]]);
+  });
+
+  it.each(['missing-context', 'missing-version', 'qwen', 'group', 'no-advertisement'] as const)(
+    'selects WAV before posting with %s', async (condition) => {
+      const catalogVoice = { ...voice };
+      if (condition === 'qwen') catalogVoice.provider = 'qwen';
+      if (condition === 'group') catalogVoice.kind = 'group';
+      if (condition === 'no-advertisement') delete catalogVoice.stream_format;
+      const options = { catalog: [catalogVoice], contentVersion: condition === 'missing-version' ? '' : undefined };
+      const { client, requests } = await setup(() => new Response(null, { status: 503 }), options);
+      if (condition === 'missing-context') vi.mocked(getRunningPcmContext).mockResolvedValue(undefined);
+      expect((await client.speak('甲', new AbortController().signal).next()).value).toMatchObject({ code: 'error' });
+      expect(requests.mock.calls.map(([url]) => url.pathname)).toEqual(['/api/tts/speak']);
+    },
+  );
+
+  it.each([401, 503, 200])('does not submit twice after a bad stream response (%s)', async (status) => {
+    const { body, cancel } = feed();
+    const { client, requests } = await setup(() => new Response(status === 200 ? body : null, { status }));
+    expect((await client.speak('甲', new AbortController().signal).next()).value).toMatchObject({ code: 'error' });
+    expect(requests.mock.calls.map(([url]) => url.pathname)).toEqual(['/api/tts/stream']);
+    if (status === 200) expect(cancel).toHaveBeenCalledOnce();
+  });
+
+  it('reports context interruption and cancels without offering WAV', async () => {
+    const { body, controller, cancel } = feed();
+    const { client, context, requests } = await setup(() => new Response(body, { headers }));
+    const result = client.speak('甲', new AbortController().signal).next();
+    controller.enqueue(new Uint8Array(4800));
+    await waitFor(() => expect(context.sources).toHaveLength(1));
+    context.state = 'suspended';
+    context.dispatchEvent(new Event('statechange'));
+    expect((await result).value).toMatchObject({ code: 'error', message: 'PCM audio context interrupted' });
+    expect(context.sources[0]?.stop).toHaveBeenCalledOnce();
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(requests).toHaveBeenCalledOnce();
+  });
+});

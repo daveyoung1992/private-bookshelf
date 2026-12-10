@@ -1,0 +1,970 @@
+/**
+ * Full TTSClient implementation for the own protocol — NEW CODE, not upstream.
+ *
+ * Uses the configured own-server origin for speech. Voice ids and stream
+ * capabilities come from `/api/voices`.
+ *
+ * Playback contract (matches upstream `TTSClient`):
+ *  - `speak()` yields `end` only AFTER the audio has finished playing, so the
+ *    controller advances to the next sentence at the right time;
+ *  - buffered playback synthesizes at most one clip ahead, after audio starts;
+ *  - native PCM streams schedule short slices within the current request;
+ *  - `preload=true` remains available for explicit callers;
+ *  - `pause` / `resume` / `stop` control the in-flight utterance;
+ *  - `bookId` is always attached for book text so the server enforces its
+ *    shared book-permission gate before spending synthesis budget;
+ *  - anchored speech uses server chapter offsets and the selected voice's
+ *    length limit. Legacy speech sends stripped text.
+ *
+ * Word-boundary/mark timing stays with the upstream controller: this client
+ * reports `wordBoundaries: false` and does not invent a media clock.
+ */
+
+import type { TTSClient, TTSCapabilities, TTSMessageEvent } from '../tts/TTSClient';
+import type { TTSGranularity, TTSVoice, TTSVoicesGroup } from '../tts/types';
+import { ApiError, type PrivateBookshelfApi } from './api';
+import { PCM_STREAM_FORMAT, type BookCastActivity, type BookCastPlanInput, type Chapter, type SpeakOptions, type SpeechAnchor, type Voice } from './types';
+import { createCastAnchor, splitsSurrogatePair, type CastRange } from './castAnchor';
+import { getRunningPcmContext, PcmStreamPlayer } from './pcmStream';
+import { SpeechLookahead, waitForSpeech } from './speechLookahead';
+import { BufferedWebAudioClip } from './bufferedWebAudioClip';
+
+type BufferedPlayback = { pause(): void; resume(): Promise<boolean> };
+type AudioResult = { audio: ArrayBuffer; contentType: string; provider?: string; localRate?: boolean };
+
+type PrivateBookshelfTTSOptions = {
+  bookId?: string;
+  contentVersion?: string;
+  sessionSignal?: AbortSignal;
+  createAudio?: (url: string) => HTMLAudioElement;
+  onAudioStarted?: () => void;
+  onContentVersionConflict?: () => void;
+  enableBookCast?: boolean;
+  onCastStatus?: (message: string) => void;
+  initialVoiceId?: string | null;
+  onVoiceChanged?: (id: string | null) => void;
+};
+
+export type CastMark = { chapter: number; mark: string; range?: Range; allowLookahead?: boolean };
+type CastAnchor = { chapter: Chapter; locate: ReturnType<typeof createCastAnchor> };
+type AnchoredSentence = { bounds: CastRange; text: string };
+type CastCursor = { offset: number; parts?: { start: number; end: number }[]; nextOffset?: number | null };
+type CastClip = { audio: AudioResult; next: CastCursor | null };
+type CastContext = { bookId: string; version: number; playbackId: string };
+export const BOOK_CAST_VOICE = '@private-bookshelf/book-cast';
+const AUDIBLE_TEXT = /[\p{L}\p{N}\p{S}]/u;
+const HEARTBEAT_MS = 30_000;
+const ACTIVITY_TIMEOUT_MS = 5_000;
+
+const MAX_EXPLICIT_PRELOAD = 8;
+const MAX_STREAM_CODE_POINTS = 240;
+const ANCHOR_MISMATCH = '无法核对当前位置的正文。请重新打开书籍，或从正文起播。';
+const SAVED_VOICE_UNAVAILABLE = '本书保存的音色已不可用。请在朗读设置中重新选择音色。';
+/** Mirrors server/src/http.ts: the speech endpoint accepts at most 2,000 code points. */
+export const MAX_UTTERANCE_CODE_POINTS = 2000;
+
+/**
+ * Split stripped text into server-sized utterances without cutting surrogate
+ * pairs. Prefer a clause boundary near the limit, then whitespace, then a hard
+ * cut. This is a transport limit only; playback keeps the original order.
+ */
+export function splitUtterance(
+  text: string,
+  maxCodePoints: number = MAX_UTTERANCE_CODE_POINTS,
+): string[] {
+  const max = Math.max(1, Math.floor(maxCodePoints));
+  const chars = Array.from(text);
+  if (chars.length <= max) return chars.length ? [chars.join('')] : [];
+
+  const chunks: string[] = [];
+  let start = 0;
+  while (start < chars.length) {
+    if (chars.length - start <= max) {
+      const tail = chars.slice(start).join('').trim();
+      if (tail) chunks.push(tail);
+      break;
+    }
+    const hardEnd = start + max;
+    let end = hardEnd;
+    // Leave at least half the window for content; only use a break in the
+    // latter part so a chunk cannot collapse to a few characters.
+    for (let i = hardEnd; i > start + Math.floor(max / 2); i--) {
+      const ch = chars[i - 1]!;
+      if (/\s/.test(ch) || /[。！？!?；;，,、：:…—]/.test(ch)) {
+        end = i;
+        break;
+      }
+    }
+    const chunk = chars.slice(start, end).join('').trim();
+    if (chunk) chunks.push(chunk);
+    start = end;
+    while (start < chars.length && /\s/.test(chars[start]!)) start++;
+  }
+  return chunks;
+}
+
+function splitSpeechAnchor({ bounds, text }: AnchoredSentence, limit: number): SpeechAnchor[] {
+  const { chapter, source, end } = bounds;
+  const anchors: SpeechAnchor[] = [];
+  for (let start = bounds.start; start < end;) {
+    let stop = Math.min(start + limit, end);
+    if (splitsSurrogatePair(text, stop)) stop--;
+    if (stop === start) throw new Error('所选音色无法朗读当前字符。');
+    if (stop < end) {
+      for (let boundary = stop; boundary > start + Math.floor(limit / 2); boundary--) {
+        if (/[\s。！？!?；;，,、：:…—]/u.test(text[boundary - 1]!)) {
+          stop = boundary;
+          break;
+        }
+      }
+    }
+    if (text.slice(start, stop).trim()) anchors.push({ chapter_ordinal: chapter, source, start, end: stop });
+    start = stop;
+  }
+  return anchors;
+}
+
+export class PrivateBookshelfTTSClient implements TTSClient {
+  readonly name = 'private-bookshelf';
+  initialized = false;
+
+  private primaryLang = 'zh-CN';
+  private rate = 1;
+  private voiceId = '';
+  private preferredVoiceId: string | null;
+  private readonly onVoiceChanged?: (id: string | null) => void;
+  private voices: Voice[] = [];
+  private anchorSpeech = false;
+  private readonly bookId?: string;
+  private readonly contentVersion?: string;
+  private readonly stale = new AbortController();
+  private readonly snapshotSignal: AbortSignal;
+  private readonly preloadCache = new Map<string, AudioResult>();
+  private preloadAbort = new AbortController();
+  private activeSpeech?: AbortController;
+  private readonly singleLookahead: SpeechLookahead<AudioResult>;
+  private readonly castLookahead: SpeechLookahead<CastClip | null>;
+  private currentBuffered?: BufferedPlayback;
+  private currentPcm?: PcmStreamPlayer;
+  private readonly createAudio: (url: string) => HTMLAudioElement;
+  private readonly onAudioStarted?: () => void;
+  private readonly onContentVersionConflict?: () => void;
+  private readonly enableBookCast: boolean;
+  private readonly onPlaybackStatus?: (message: string) => void;
+  private castPlayback?: { id: string; abort: AbortController; activityRequest: Promise<void> };
+  private castActivity?: Omit<BookCastActivity, 'state'>;
+  private castHeartbeat?: ReturnType<typeof setInterval>;
+  private heardChapter?: { ordinal: number; revision: string; through: number };
+  private readonly chapterAnchors = new WeakMap<Document, CastAnchor>();
+
+  constructor(
+    private readonly api: PrivateBookshelfApi,
+    options: PrivateBookshelfTTSOptions = {},
+  ) {
+    this.bookId = options.bookId;
+    this.contentVersion = options.contentVersion;
+    this.onAudioStarted = options.onAudioStarted;
+    this.onContentVersionConflict = options.onContentVersionConflict;
+    this.enableBookCast = options.enableBookCast === true;
+    this.onPlaybackStatus = options.onCastStatus;
+    this.preferredVoiceId = options.initialVoiceId ?? null;
+    this.onVoiceChanged = options.onVoiceChanged;
+    this.snapshotSignal = options.sessionSignal
+      ? AbortSignal.any([options.sessionSignal, this.stale.signal])
+      : this.stale.signal;
+    this.singleLookahead = new SpeechLookahead(this.snapshotSignal);
+    this.castLookahead = new SpeechLookahead(this.snapshotSignal);
+    this.snapshotSignal.addEventListener('abort', () => {
+      this.cancelLookahead();
+      this.clearPreload();
+      this.resetCastPlayback();
+    }, { once: true });
+    // Injectable for unit tests; production always uses a real HTMLAudioElement.
+    this.createAudio = options.createAudio ?? ((url) => new Audio(url));
+  }
+
+  async init(): Promise<boolean> {
+    try {
+      const [voices, capabilities] = await Promise.all([
+        this.api.voices(),
+        this.bookId ? this.api.capabilities().catch((error: unknown) => {
+          if (error instanceof ApiError && error.status === 404) return undefined;
+          throw error;
+        }) : undefined,
+      ]);
+      const catalog = [...voices];
+      if (this.enableBookCast && this.bookId && this.contentVersion) {
+        const cast = await this.api.bookCast(this.bookId, this.snapshotSignal).catch(() => null);
+        if (cast?.ready) catalog.push({ id: BOOK_CAST_VOICE, label: '分角色朗读（书籍配音）',
+          language: this.primaryLang, gender: 'unknown', provider: 'book-cast', formats: [], enabled: true });
+      }
+      if (this.snapshotSignal.aborted) return false;
+      this.voices = catalog;
+      this.anchorSpeech = capabilities?.capabilities?.anchor_speech === true;
+      const enabled = catalog.filter((voice) => voice.enabled);
+      const selected = enabled.find((voice) => voice.id === this.preferredVoiceId)
+        ?? enabled.find((voice) => voice.id === BOOK_CAST_VOICE)
+        ?? enabled.find((voice) => voice.language.startsWith(this.primaryLang))
+        ?? enabled[0];
+      this.voiceId = selected?.id ?? '';
+      this.initialized = !!selected;
+      if (this.preferredVoiceId !== null) this.resetPlaybackStatus();
+      return this.initialized;
+    } catch {
+      return false;
+    }
+  }
+
+  async shutdown(): Promise<void> {
+    await this.stop();
+    this.initialized = false;
+  }
+
+  private resetPlaybackStatus(): void {
+    const needsReselection = this.preferredVoiceId !== null && this.preferredVoiceId !== this.voiceId;
+    this.onPlaybackStatus?.(needsReselection ? SAVED_VOICE_UNAVAILABLE : '');
+  }
+
+  private clearPreload(): void {
+    this.preloadAbort.abort();
+    this.preloadAbort = new AbortController();
+    this.preloadCache.clear();
+  }
+
+  cancelLookahead(): void {
+    this.singleLookahead.clear();
+    this.castLookahead.clear();
+  }
+
+  private beginSpeech(playbackSignal: AbortSignal) {
+    this.activeSpeech?.abort();
+    const abort = new AbortController();
+    this.activeSpeech = abort;
+    const signal = AbortSignal.any([playbackSignal, this.snapshotSignal, abort.signal]);
+    const cancel = () => { if (this.activeSpeech === abort) this.cancelLookahead(); };
+    if (signal.aborted) cancel();
+    else signal.addEventListener('abort', cancel, { once: true });
+    return {
+      signal,
+      finish: (completed: boolean) => {
+        signal.removeEventListener('abort', cancel);
+        if (this.activeSpeech !== abort) return;
+        if (!completed) this.cancelLookahead();
+        this.activeSpeech = undefined;
+      },
+    };
+  }
+
+  private speechOptions(input: string | SpeechAnchor, signal: AbortSignal, voiceId = this.voiceId, rate = this.rate): SpeakOptions {
+    const { bookId, contentVersion } = this;
+    if (typeof input === 'string') return { text: input, bookId, contentVersion, voiceId, rate, signal };
+    if (!bookId || !contentVersion) throw new Error(ANCHOR_MISMATCH);
+    return { anchor: input, bookId, contentVersion, voiceId, rate, signal };
+  }
+
+  private async fetchAudio(input: string | SpeechAnchor, signal: AbortSignal, voiceId = this.voiceId, rate = this.rate): Promise<AudioResult> {
+    signal.throwIfAborted();
+    const result = await this.api.speak(this.speechOptions(input, signal, voiceId, rate));
+    signal.throwIfAborted();
+    if (result.audio.byteLength === 0) throw new Error('empty audio response');
+    return result;
+  }
+
+  private speechLimit(max = MAX_UTTERANCE_CODE_POINTS): number {
+    const voice = this.voices.find((option) => option.id === this.voiceId);
+    const limit = voice?.max_text_codepoints;
+    const voiceLimit = typeof limit === 'number' && Number.isInteger(limit) && limit > 0
+      ? limit : voice?.provider === 'qwen' ? 240 : MAX_UTTERANCE_CODE_POINTS;
+    return Math.min(voiceLimit, max);
+  }
+
+  private splitSSML(ssml: string, maxCodePoints?: number): string[] {
+    return splitUtterance(stripMarkup(ssml), this.speechLimit(maxCodePoints));
+  }
+
+  private supportsPcm(): boolean {
+    const voice = this.voices.find((option) => option.id === this.voiceId);
+    return !!this.bookId?.trim() && !!this.contentVersion?.trim() && voice?.enabled === true &&
+      voice.kind === 'voice' && voice.provider === 'azure' && voice.stream_format === PCM_STREAM_FORMAT;
+  }
+
+  private async playPcm(input: string | SpeechAnchor, context: AudioContext, signal: AbortSignal, onStarted?: () => void): Promise<void> {
+    const player = new PcmStreamPlayer(context, () => {
+      onStarted?.();
+      this.onAudioStarted?.();
+    });
+    this.currentPcm = player;
+    try {
+      await player.play((streamSignal) => this.api.streamSpeech(this.speechOptions(input, streamSignal)), signal);
+    } finally {
+      if (this.currentPcm === player) this.currentPcm = undefined;
+    }
+  }
+
+  speak(ssml: string, playbackSignal: AbortSignal, preload = false): AsyncGenerator<TTSMessageEvent> {
+    return this.speakSingle(ssml, playbackSignal, preload);
+  }
+
+  /** The optional next block must come from the same chapter. */
+  speakWithLookahead(ssml: string, playbackSignal: AbortSignal, lookaheadSSML?: string): AsyncGenerator<TTSMessageEvent> {
+    return this.speakSingle(ssml, playbackSignal, false, lookaheadSSML);
+  }
+
+  private async *speakSingle(ssml: string, playbackSignal: AbortSignal, preload: boolean, lookaheadSSML?: string): AsyncGenerator<TTSMessageEvent> {
+    if (this.usesSpeechAnchor()) {
+      this.onPlaybackStatus?.(ANCHOR_MISMATCH);
+      yield { code: 'error', message: ANCHOR_MISMATCH };
+      return;
+    }
+    if (this.stale.signal.aborted) {
+      yield { code: 'error', message: 'book content version changed' };
+      return;
+    }
+    if (!this.initialized || !this.voiceId) {
+      yield { code: 'error', message: 'TTS client is not initialized' };
+      return;
+    }
+    const speech = preload ? undefined : this.beginSpeech(playbackSignal);
+    const signal = speech?.signal ?? AbortSignal.any([playbackSignal, this.snapshotSignal, this.preloadAbort.signal]);
+    if (!preload) this.castLookahead.clear();
+    let event: TTSMessageEvent = { code: 'end' };
+    let completed = false;
+    let streaming = false;
+    try {
+      signal.throwIfAborted();
+      if (!preload) this.resetPlaybackStatus();
+      const chunks = this.splitSSML(ssml);
+      const { voiceId, rate } = this;
+      const firstSpeculative = !preload && chunks[0]
+        ? this.singleLookahead.take(JSON.stringify([voiceId, rate, chunks[0]]), signal) : undefined;
+      // Honor existing WAV work before choosing a transport for this utterance.
+      const context = !preload && chunks.length > 0 && !firstSpeculative &&
+        !chunks.some((chunk) => this.preloadCache.has(chunk)) && this.supportsPcm()
+        ? await waitForSpeech(getRunningPcmContext(), signal) : undefined;
+      if (context?.state === 'running') {
+        streaming = true;
+        for (const chunk of this.splitSSML(ssml, MAX_STREAM_CODE_POINTS)) {
+          signal.throwIfAborted();
+          await this.playPcm(chunk, context, signal);
+        }
+        signal.throwIfAborted();
+        completed = true;
+      } else {
+        await this.playBuffered(chunks, signal, preload, firstSpeculative, lookaheadSSML);
+        completed = chunks.length > 0;
+      }
+    } catch (error) {
+      if (streaming && signal.aborted) return;
+      if (!signal.aborted) {
+        const code = error instanceof ApiError ? error.code : undefined;
+        const contentChanged = this.checkContentConflict(error);
+        const message = contentChanged ? 'book content version changed'
+          : code === 'voice_not_found' ? '所选音色已不可选，请重新选择音色。'
+          : code === 'no_candidate' || code === 'rate_limit' || code === 'quota'
+            ? '所选音色暂时无法朗读，请稍后重试或选择其他音色。'
+            : error instanceof Error ? error.message : 'synthesis failed';
+        if (!preload && !contentChanged) this.onPlaybackStatus?.(message);
+        event = { code: 'error', message };
+      }
+    } finally {
+      speech?.finish(completed);
+    }
+    yield event;
+  }
+
+  private async playBuffered(
+    chunks: string[], signal: AbortSignal, preload: boolean,
+    firstSpeculative?: Promise<AudioResult>, lookaheadSSML?: string,
+  ): Promise<void> {
+    for (const [index, chunk] of chunks.entries()) {
+      signal.throwIfAborted();
+      const { voiceId, rate } = this;
+      const key = JSON.stringify([voiceId, rate, chunk]);
+      const speculative = index === 0 ? firstSpeculative : preload ? undefined : this.singleLookahead.take(key, signal);
+      const cached = this.preloadCache.get(chunk);
+      this.preloadCache.delete(chunk);
+      const result = await (speculative ?? cached ?? waitForSpeech(this.fetchAudio(chunk, signal), signal));
+      signal.throwIfAborted();
+      if (preload) {
+        if (this.preloadCache.size >= MAX_EXPLICIT_PRELOAD) {
+          const oldest = this.preloadCache.keys().next().value;
+          if (oldest !== undefined) this.preloadCache.delete(oldest);
+        }
+        this.preloadCache.set(chunk, result);
+        continue;
+      }
+      await this.play(result, signal, () => {
+        const next = chunks[index + 1] ?? (lookaheadSSML && this.splitSSML(lookaheadSSML)[0]);
+        if (!next || this.preloadCache.has(next)) return;
+        const { voiceId, rate } = this;
+        this.singleLookahead.start(JSON.stringify([voiceId, rate, next]), (nextSignal) =>
+          this.fetchAudio(next, nextSignal, voiceId, rate));
+      });
+      signal.throwIfAborted();
+    }
+  }
+
+  private checkContentConflict(error: unknown): boolean {
+    if (!(error instanceof ApiError) || error.message !== 'book content version changed' || this.snapshotSignal.aborted) return false;
+    this.stale.abort();
+    this.onContentVersionConflict?.();
+    return true;
+  }
+
+  usesBookCast(): boolean { return this.voiceId === BOOK_CAST_VOICE; }
+  usesSpeechAnchor(): boolean { return this.anchorSpeech; }
+
+  async *speakAnchored(
+    marks: CastMark[], playbackSignal: AbortSignal, onMark: (mark: string) => void,
+    lookahead?: () => Promise<CastMark | undefined>,
+  ): AsyncGenerator<TTSMessageEvent> {
+    if (this.stale.signal.aborted) {
+      yield { code: 'error', message: 'book content version changed' };
+      return;
+    }
+    const speech = this.beginSpeech(playbackSignal);
+    const { signal } = speech;
+    this.castLookahead.clear();
+    let completed = false;
+    let activeMark: CastMark | undefined;
+    let marked = false;
+    let event: TTSMessageEvent = { code: 'end' };
+    try {
+      signal.throwIfAborted();
+      this.resetPlaybackStatus();
+      if (!marks.length) throw new Error(ANCHOR_MISMATCH);
+      const pendingContext = this.supportsPcm() ? getRunningPcmContext() : undefined;
+      for (const [index, mark] of marks.entries()) {
+        activeMark = mark;
+        marked = false;
+        const anchor = await this.getChapterAnchor(mark, signal, ANCHOR_MISMATCH);
+        const sentence = this.anchoredSentence(anchor, mark.range!);
+        if (!sentence) throw new Error(ANCHOR_MISMATCH);
+        const { start, end, source } = sentence.bounds;
+        if (!AUDIBLE_TEXT.test(sentence.text.slice(start, end))) continue;
+        const bufferedClips = splitSpeechAnchor(sentence, this.speechLimit());
+        const first = bufferedClips[0];
+        const firstSpeculative = first && this.singleLookahead.take(this.singleAnchorKey(first), signal);
+        const context = !firstSpeculative && pendingContext
+          ? await waitForSpeech(pendingContext, signal) : undefined;
+        const streaming = context?.state === 'running';
+        const clips = streaming ? splitSpeechAnchor(sentence, this.speechLimit(MAX_STREAM_CODE_POINTS)) : bufferedClips;
+        const markStarted = () => {
+          if (marked || signal.aborted) return;
+          marked = true;
+          onMark(mark.mark);
+        };
+        for (const [part, clip] of clips.entries()) {
+          signal.throwIfAborted();
+          if (streaming) {
+            await this.playPcm(clip, context, signal, markStarted);
+            continue;
+          }
+          const speculative = part === 0 ? firstSpeculative : this.singleLookahead.take(this.singleAnchorKey(clip), signal);
+          const audio = await (speculative ?? waitForSpeech(this.fetchAudio(clip, signal), signal));
+          await this.play(audio, signal, () => {
+            markStarted();
+            if (signal.aborted) return;
+            const next = clips[part + 1];
+            if (next) {
+              this.prefetchSingleAnchor(next);
+              return;
+            }
+            if (source === 'text' && !AUDIBLE_TEXT.test(sentence.text.slice(end))) return;
+            const prefetchMark = (candidate?: CastMark) => {
+              if (signal.aborted || candidate?.chapter !== mark.chapter || !candidate.range ||
+                  candidate.range.startContainer.ownerDocument !== mark.range!.startContainer.ownerDocument) return;
+              const following = this.anchoredSentence(anchor, candidate.range);
+              if (!following || (following.bounds.source === source ? following.bounds.start < end : source === 'text') ||
+                  !AUDIBLE_TEXT.test(following.text.slice(following.bounds.start, following.bounds.end))) return;
+              const first = splitSpeechAnchor(following, this.speechLimit())[0];
+              if (first) this.prefetchSingleAnchor(first);
+            };
+            const nextMark = marks[index + 1];
+            const preview = nextMark ? Promise.resolve(nextMark) : lookahead?.();
+            void preview?.then(prefetchMark).catch(() => undefined);
+          });
+        }
+      }
+      signal.throwIfAborted();
+      completed = true;
+    } catch (error) {
+      if (signal.aborted) return;
+      const contentChanged = this.checkContentConflict(error);
+      const code = error instanceof ApiError ? error.code : undefined;
+      const message = contentChanged ? 'book content version changed'
+        : code === 'invalid_anchor' || (error instanceof Error && error.message === ANCHOR_MISMATCH) ? ANCHOR_MISMATCH
+        : code === 'voice_not_found' ? '所选音色已不可选，请重新选择音色。'
+        : error instanceof Error && error.name === 'NotAllowedError' ? '浏览器拦住了音频。请在播放器上点播放。'
+        : '这句朗读失败。请再按播放，从这句开头重试。';
+      if (!contentChanged) {
+        if (activeMark?.range && !marked) onMark(activeMark.mark);
+        this.onPlaybackStatus?.(message);
+      }
+      event = { code: 'error', message };
+    } finally {
+      speech.finish(completed);
+    }
+    yield event;
+  }
+
+  private singleAnchorKey(anchor: SpeechAnchor, voiceId = this.voiceId, rate = this.rate): string {
+    const { chapter_ordinal, source, start, end } = anchor;
+    return JSON.stringify([voiceId, rate, chapter_ordinal, source, start, end]);
+  }
+
+  private prefetchSingleAnchor(anchor: SpeechAnchor): void {
+    const { voiceId, rate } = this;
+    this.singleLookahead.start(this.singleAnchorKey(anchor, voiceId, rate), (signal) =>
+      this.fetchAudio(anchor, signal, voiceId, rate));
+  }
+
+  async *speakBookCast(
+    marks: CastMark[], playbackSignal: AbortSignal, onMark: (mark: string) => void, lookahead?: CastMark,
+  ): AsyncGenerator<TTSMessageEvent> {
+    const { bookId, contentVersion } = this;
+    const version = Number(/^v(\d+):/.exec(contentVersion ?? '')?.[1]);
+    if (playbackSignal.aborted || this.snapshotSignal.aborted) {
+      this.cancelLookahead();
+      yield { code: 'end' };
+      return;
+    }
+    if (!bookId || !Number.isSafeInteger(version) || !marks.length || !marks.every(({ range }) => range)) {
+      this.cancelLookahead();
+      const message = '无法在这里定位分角色朗读。可回到正文，或在朗读音色中选择单音色。';
+      this.onPlaybackStatus?.(message);
+      yield { code: 'error', message };
+      return;
+    }
+    const speech = this.beginSpeech(playbackSignal);
+    this.singleLookahead.clear();
+    const playback = this.castPlayback ??= {
+      id: crypto.randomUUID(), abort: new AbortController(), activityRequest: Promise.resolve(),
+    };
+    const context = { bookId, version, playbackId: playback.id };
+    const signal = AbortSignal.any([speech.signal, playback.abort.signal]);
+    let event: TTSMessageEvent = { code: 'end' };
+    let completed = false;
+    try {
+      this.resetPlaybackStatus();
+      for (const [index, { range, chapter: ordinal, mark, allowLookahead }] of marks.entries()) {
+        signal.throwIfAborted();
+        if (allowLookahead === false) this.castLookahead.clear();
+        if (this.castActivity?.chapter_ordinal !== ordinal) {
+          this.castLookahead.clear();
+          this.clearCastHeartbeat();
+          this.castActivity = undefined;
+          this.heardChapter = undefined;
+        }
+        // Drain activity for the outgoing chapter before planning another one.
+        await waitForSpeech(playback.activityRequest, signal);
+        signal.throwIfAborted();
+        const mismatch = '无法核对本段的正文位置。请切换为单音色朗读。';
+        const anchor = await this.getChapterAnchor({ chapter: ordinal, range }, signal, mismatch);
+        const sentence = this.anchoredSentence(anchor, range!);
+        if (!sentence) throw new Error(mismatch);
+        const { start, end, source } = sentence.bounds;
+        if (!AUDIBLE_TEXT.test(sentence.text.slice(start, end))) continue;
+        let cursor: CastCursor | null = { offset: start };
+        let heardAudio = false;
+        while (cursor) {
+          signal.throwIfAborted();
+          const revision = this.castActivity?.cast_revision_id;
+          const prefetched = this.castLookahead.take(this.castKey(context, sentence, cursor, revision), signal);
+          const clip: CastClip | null = await (prefetched ?? waitForSpeech(this.fetchCastClip(context, sentence, cursor, signal), signal));
+          signal.throwIfAborted();
+          if (!clip) break;
+          await this.play(clip.audio, signal, () => {
+            if (!heardAudio) onMark(mark);
+            if (!signal.aborted) this.prefetchCast(context, sentence, clip.next, marks[index + 1] ?? lookahead);
+          });
+          signal.throwIfAborted();
+          heardAudio = true;
+          cursor = clip.next;
+        }
+        signal.throwIfAborted();
+        if (source === 'text' && heardAudio) await waitForSpeech(this.recordCastCoverage(anchor.chapter, start, end), signal);
+      }
+      completed = true;
+    } catch (error) {
+      if (!signal.aborted) {
+        const code = error instanceof ApiError ? error.code : undefined;
+        const contentChanged = this.checkContentConflict(error);
+        this.resetCastPlayback(!contentChanged && code !== 'cast_changed');
+        const message = code === 'cast_changed' ? '本书配音已更新。请再按播放，或选择单音色继续。'
+          : error instanceof Error && error.name === 'NotAllowedError' ? '浏览器拦住了音频。请在播放器上点播放。'
+          : error instanceof ApiError
+            ? ['analysis_changed', 'cast_not_published', 'analysis_not_published'].includes(code ?? '')
+              ? '本书配音已更新。可以重试，或选择单音色继续。'
+              : code === 'capacity' ? '语音供应商正忙。请再按播放继续。'
+              : code === 'no_candidate' ? '这一段暂无录音，所选音色也暂时无法合成。请稍后重试，或选择单音色。'
+              : '当前角色暂时无法朗读。请稍后重试，或选择单音色继续。'
+            : error instanceof Error ? error.message : '分角色朗读失败。';
+        if (!contentChanged) this.onPlaybackStatus?.(message);
+        event = { code: 'error', message };
+      }
+    } finally {
+      speech.finish(completed);
+    }
+    yield event;
+  }
+
+  private async getChapterAnchor(
+    { chapter: ordinal, range }: Pick<CastMark, 'chapter' | 'range'>, signal: AbortSignal, mismatch: string,
+  ): Promise<CastAnchor> {
+    const { bookId, contentVersion } = this;
+    const document = range?.startContainer.ownerDocument;
+    if (!document || !bookId || !contentVersion || !Number.isSafeInteger(ordinal) || ordinal < 1) throw new Error(mismatch);
+    const cached = this.chapterAnchors.get(document);
+    if (cached?.chapter.ordinal === ordinal) return cached;
+    const chapter = await waitForSpeech(this.api.chapter(bookId, ordinal, contentVersion, signal), signal);
+    signal.throwIfAborted();
+    if (chapter.ordinal !== ordinal) throw new Error(mismatch);
+    if (chapter.content_version && chapter.content_version !== contentVersion) {
+      throw new ApiError(409, 'book content version changed');
+    }
+    const anchor = { chapter, locate: createCastAnchor(document, chapter) };
+    this.chapterAnchors.set(document, anchor);
+    return anchor;
+  }
+
+  private anchoredSentence(anchor: CastAnchor, range: Range): AnchoredSentence | undefined {
+    const bounds = anchor.locate(range);
+    if (!bounds) return undefined;
+    return { bounds, text: bounds.source === 'heading' ? anchor.chapter.title : anchor.chapter.text };
+  }
+
+  private castKey(context: CastContext, { bounds }: AnchoredSentence, cursor: CastCursor, revision?: string): string {
+    const { chapter, source, start, end } = bounds;
+    return JSON.stringify([context.playbackId, revision, chapter, source, start, end, cursor.offset, cursor.parts?.[0]?.start, this.rate]);
+  }
+
+  private prefetchCast(context: CastContext, sentence: AnchoredSentence, cursor: CastCursor | null, nextMark?: CastMark): void {
+    const activity = this.castActivity;
+    const { chapter, source, end } = sentence.bounds;
+    if (activity?.chapter_ordinal !== chapter || activity.playback_id !== context.playbackId) return;
+    if (!cursor) {
+      if (nextMark?.chapter !== chapter || !nextMark.range || nextMark.allowLookahead === false) return;
+      // The last audible sentence may close the chapter lease when playback ends.
+      if (source === 'text' && !AUDIBLE_TEXT.test(sentence.text.slice(end))) return;
+      const doc = nextMark.range.startContainer.ownerDocument;
+      const anchor = doc && this.chapterAnchors.get(doc);
+      const next = anchor?.chapter.ordinal === chapter ? this.anchoredSentence(anchor, nextMark.range) : undefined;
+      if (!next || (next.bounds.source === source ? next.bounds.start < end : source === 'text')) return;
+      sentence = next;
+      cursor = { offset: next.bounds.start };
+    }
+    const { cast_revision_id: revision } = activity;
+    const nextCursor = cursor;
+    const rate = this.rate;
+    this.castLookahead.start(this.castKey(context, sentence, nextCursor, revision), (signal) =>
+      this.fetchCastClip(context, sentence, nextCursor, signal, revision, rate));
+  }
+
+  private async fetchCastClip(
+    { bookId, version, playbackId }: CastContext, { bounds, text }: AnchoredSentence, cursor: CastCursor,
+    signal: AbortSignal, speculativeRevision?: string, rate = this.rate,
+  ): Promise<CastClip | null> {
+    const { chapter, source, start, end } = bounds;
+    const binding = { content_version: version, chapter_ordinal: chapter, source, playback_id: playbackId } satisfies Partial<BookCastPlanInput>;
+    let current: CastCursor | null = cursor;
+    while (current) {
+      signal.throwIfAborted();
+      const offset: number = current.offset;
+      let parts: CastCursor['parts'] = current.parts;
+      let nextOffset: number | null = current.nextOffset ?? null;
+      let revision = speculativeRevision ?? this.castActivity?.cast_revision_id;
+      if (!parts) {
+        const plan = await this.api.planBookCast(bookId, { ...binding, start: offset, end, cast_revision_id: revision }, signal);
+        signal.throwIfAborted();
+        revision = plan.cast_revision_id;
+        if (!speculativeRevision) {
+          this.castActivity = { chapter_ordinal: chapter, content_version: version, cast_revision_id: revision, playback_id: playbackId };
+          this.startCastHeartbeat();
+        }
+        nextOffset = plan.next_offset;
+        parts = plan.parts.filter((part) => AUDIBLE_TEXT.test(text.slice(part.start, part.end)));
+      }
+      if (nextOffset !== null && (nextOffset <= offset || nextOffset >= end)) throw new Error('无法继续定位本段。');
+      const [part, ...rest] = parts;
+      current = rest.length ? { offset, parts: rest, nextOffset } : nextOffset === null ? null : { offset: nextOffset };
+      if (!part) continue;
+      if (!revision) throw new Error('无法继续定位本段。');
+      const audio = await this.api.speakBookCast(bookId, {
+        ...binding, start: part.start, end: part.end, cast_revision_id: revision, sentence_start: start, rate,
+      }, signal);
+      signal.throwIfAborted();
+      if (audio.audio.byteLength === 0) throw new Error('empty audio response');
+      return { audio, next: current };
+    }
+    return null;
+  }
+
+  private async recordCastCoverage(chapter: Chapter, from: number, to: number) {
+    const current = this.castActivity;
+    if (!current) return;
+    let heard = this.heardChapter;
+    if (!heard || heard.ordinal !== chapter.ordinal || heard.revision !== current.cast_revision_id) {
+      heard = { ordinal: chapter.ordinal, revision: current.cast_revision_id, through: 0 };
+      this.heardChapter = heard;
+    }
+    if (AUDIBLE_TEXT.test(chapter.text.slice(heard.through, from))) return;
+    heard.through = Math.max(heard.through, to);
+    if (!AUDIBLE_TEXT.test(chapter.text.slice(heard.through))) {
+      this.castLookahead.clear();
+      this.clearCastHeartbeat();
+      const completed = this.notifyCastActivity('completed');
+      // Completion closes the chapter lease. A later replay must plan anew.
+      this.castActivity = undefined;
+      this.heardChapter = undefined;
+      await completed;
+    }
+  }
+
+  private notifyCastActivity(state: BookCastActivity['state']): Promise<void> {
+    const { bookId, castPlayback, castActivity } = this;
+    if (!bookId || !castPlayback || !castActivity) return Promise.resolve();
+    castPlayback.activityRequest = castPlayback.activityRequest.then(async () => {
+      if (this.snapshotSignal.aborted) return;
+      const signal = AbortSignal.any([this.snapshotSignal, AbortSignal.timeout(ACTIVITY_TIMEOUT_MS)]);
+      await this.api.updateBookCastActivity(bookId, { ...castActivity, state }, signal).catch(() => undefined);
+    });
+    return castPlayback.activityRequest;
+  }
+
+  private startCastHeartbeat() {
+    if (this.castHeartbeat || !this.castActivity) return;
+    this.castHeartbeat = setInterval(() => { void this.notifyCastActivity('playing'); }, HEARTBEAT_MS);
+  }
+
+  private clearCastHeartbeat() {
+    clearInterval(this.castHeartbeat);
+    this.castHeartbeat = undefined;
+  }
+
+  private resetCastPlayback(ended = false) {
+    this.clearCastHeartbeat();
+    if (ended) void this.notifyCastActivity('ended');
+    this.castPlayback?.abort.abort();
+    this.castPlayback = undefined;
+    this.castActivity = undefined;
+    this.heardChapter = undefined;
+  }
+
+  private async play(result: AudioResult, signal: AbortSignal, onStarted: () => void): Promise<void> {
+    signal.throwIfAborted();
+    const url = URL.createObjectURL(new Blob([result.audio], { type: result.contentType }));
+    const provider = result.provider ?? this.voices.find((voice) => voice.id === this.voiceId)?.provider;
+    const playbackRate = result.localRate || provider === 'qwen' ? this.rate : 1;
+    await new Promise<void>((resolve, reject) => {
+      let audio: HTMLAudioElement | undefined;
+      let webAudio: BufferedWebAudioClip | undefined;
+      let paused = false;
+      let started = false;
+      let settled = false;
+      let mediaAttempt = 0;
+      let urlReleased = false;
+
+      const releaseMedia = () => {
+        if (audio) {
+          audio.onended = null;
+          audio.onerror = null;
+          audio.pause();
+          audio.src = '';
+          audio = undefined;
+        }
+        if (!urlReleased) {
+          urlReleased = true;
+          URL.revokeObjectURL(url);
+        }
+      };
+      const finish = (error?: Error) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener('abort', onAbort);
+        if (this.currentBuffered === playback) this.currentBuffered = undefined;
+        releaseMedia();
+        webAudio?.stop();
+        if (error) reject(error);
+        else resolve();
+      };
+      const onAbort = () => finish();
+      const fail = (error: unknown) => {
+        if (error instanceof Error) finish(error);
+        else if (error instanceof DOMException) finish(Object.assign(new Error(error.message), { name: error.name }));
+        else finish(new Error('audio playback failed'));
+      };
+
+      const resume = async (): Promise<boolean> => {
+        if (settled) return false;
+        paused = false;
+        try {
+          if (audio) {
+            const attempt = ++mediaAttempt;
+            try {
+              await audio.play();
+            } catch (error) {
+              if (settled || attempt !== mediaAttempt) return false;
+              if (!(error instanceof Error || error instanceof DOMException) || error.name !== 'NotAllowedError') throw error;
+              const offset = audio.currentTime;
+              releaseMedia();
+              // Speak already warmed the shared context in the gesture handler.
+              const context = await waitForSpeech(getRunningPcmContext(), signal);
+              if (!context) throw error;
+              // decodeAudioData may detach its input. Keep the cached response intact.
+              const buffer = await waitForSpeech(context.decodeAudioData(result.audio.slice(0)), signal);
+              if (settled) return false;
+              webAudio = new BufferedWebAudioClip(context, buffer, playbackRate, offset, () => finish());
+            }
+            if (audio && attempt !== mediaAttempt) return false;
+          }
+          if (settled || paused) return false;
+          webAudio?.start();
+          if (!started && !settled && (audio || webAudio)) {
+            started = true;
+            onStarted();
+            if (!settled) this.onAudioStarted?.();
+          }
+          return !settled;
+        } catch (error) {
+          fail(error);
+          return false;
+        }
+      };
+      const playback = {
+        pause: () => {
+          paused = true;
+          mediaAttempt++;
+          audio?.pause();
+          webAudio?.pause();
+        },
+        resume,
+      };
+      this.currentBuffered = playback;
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      signal.addEventListener('abort', onAbort, { once: true });
+      try {
+        audio = this.createAudio(url);
+        audio.playbackRate = playbackRate;
+        audio.onended = () => finish();
+        audio.onerror = () => finish(new Error('audio playback failed'));
+        void resume();
+      } catch (error) {
+        fail(error);
+      }
+    });
+  }
+
+  async pause(): Promise<boolean> {
+    if (this.currentPcm) {
+      this.currentPcm.pause();
+      return true;
+    }
+    if (this.castHeartbeat) {
+      this.clearCastHeartbeat();
+      void this.notifyCastActivity('paused');
+    }
+    const playback = this.currentBuffered;
+    if (!playback) return false;
+    playback.pause();
+    return true;
+  }
+
+  async resume(): Promise<boolean> {
+    if (this.currentPcm) {
+      this.currentPcm.resume();
+      return true;
+    }
+    const playback = this.currentBuffered;
+    if (!playback || !(await playback.resume())) return false;
+    if (this.currentBuffered === playback && this.usesBookCast()) {
+      void this.notifyCastActivity('playing');
+      this.startCastHeartbeat();
+    }
+    return true;
+  }
+
+  async stop(handover = false, retainLookahead = false): Promise<void> {
+    this.activeSpeech?.abort();
+    if (!handover || !retainLookahead) this.cancelLookahead();
+    if (!handover) this.resetCastPlayback(true);
+    this.clearPreload();
+  }
+
+  setPrimaryLang(lang: string): void { this.primaryLang = lang; }
+  async setRate(rate: number): Promise<void> {
+    const next = Math.min(2, Math.max(0.5, rate));
+    if (next === this.rate) return;
+    this.rate = next;
+    this.cancelLookahead();
+    this.clearPreload();
+  }
+  // The own protocol has no pitch control yet; accept the call as a no-op so
+  // the controller interface stays satisfied without inventing a provider knob.
+  async setPitch(_pitch: number): Promise<void> { /* no-op in PoC */ }
+  async setVoice(voice: string): Promise<void> {
+    if (this.snapshotSignal.aborted || !this.initialized ||
+        !this.voices.some((option) => option.id === voice && option.enabled)) return;
+
+    const stopping = voice !== this.voiceId ? this.stop() : undefined;
+    this.voiceId = voice;
+    if (voice !== this.preferredVoiceId) {
+      // A deliberate click can adopt the temporary default without interrupting it.
+      this.preferredVoiceId = voice;
+      this.onVoiceChanged?.(voice);
+      this.resetPlaybackStatus();
+    }
+    await stopping;
+  }
+
+  async getAllVoices(): Promise<TTSVoice[]> {
+    return this.voices.filter((v) => v.enabled).map((v) => ({
+      id: v.id, name: v.label, lang: v.language,
+    }));
+  }
+
+  async getVoices(lang: string): Promise<TTSVoicesGroup[]> {
+    const matched = this.voices.filter(
+      (v) => v.enabled && (v.id === BOOK_CAST_VOICE || !lang || v.language.toLowerCase().startsWith(lang.toLowerCase())),
+    );
+    const groups = new Map<string, TTSVoice[]>();
+    for (const voice of matched) {
+      const key = `${voice.provider}:${voice.language}`;
+      const list = groups.get(key) ?? [];
+      list.push({ id: voice.id, name: voice.label, lang: voice.language });
+      groups.set(key, list);
+    }
+    return [...groups.entries()].map(([id, voices]) => ({ id,
+      name: id.startsWith('book-cast:') ? '听书模式' : id.startsWith('group:') ? '音色组' : id, voices,
+    }));
+  }
+
+  getGranularities(): TTSGranularity[] { return ['sentence']; }
+
+  getCapabilities(): TTSCapabilities {
+    return {
+      wordBoundaries: false,
+      mediaClock: false,
+      gapControl: false,
+      liveRateChange: false,
+      textHighlight: true,
+    };
+  }
+
+  getVoiceId(): string { return this.voiceId; }
+  getSpeakingLang(): string { return this.primaryLang; }
+}
+
+/** Extract readable text from the controller's SSML; never forward markup. */
+function stripMarkup(ssml: string): string {
+  return ssml
+    .replace(/<mark[^>]*\/>/gi, ' ')
+    .replace(/<[^>]+>/g, '')
+    .replace(/&lt;/g, '<').replace(/&gt;/g, '>')
+    .replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&apos;/g, "'")
+    .replace(/\s+/g, ' ')
+    .trim();
+}

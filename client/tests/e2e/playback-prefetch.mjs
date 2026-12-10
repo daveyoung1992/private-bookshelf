@@ -1,0 +1,125 @@
+// Exercise the same-chapter one-segment buffer through the normal Reader controls.
+import assert from 'node:assert/strict';
+import { readAnchoredSpeech } from './_speech-anchor.mjs';
+import { once } from 'node:events';
+import { createServer } from 'node:http';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { createApp } from '../../../server/src/app.ts';
+import { createBook, createUser, parseUserInput } from '../../../server/src/admin.ts';
+import { buildSineWav } from '../../../server/src/tts/wav.ts';
+import { launchBrowser } from './_launch.mjs';
+
+const shelf = new URL('/readest/', process.env.PBS_READER_ORIGIN || 'http://127.0.0.1:3001');
+const directory = await mkdtemp(join(tmpdir(), 'pbs-prefetch-browser-'));
+const title = '晚班列车';
+const heading = '第一章 站台';
+const first = '一盏灯照着空站台。';
+const second = '站长把信放在桌上。';
+const wave = buildSineWav({ sampleRate: 24_000, durationMs: 1_500, frequencyHz: 440 });
+const calls = [];
+const releaseDelayedAudio = Promise.withResolvers();
+const abandonedRequest = Promise.withResolvers();
+const firstRequested = Promise.withResolvers();
+const secondRequested = Promise.withResolvers();
+const upstream = createServer(async (request, response) => {
+  const body = [];
+  for await (const chunk of request) body.push(chunk);
+  const { text } = JSON.parse(Buffer.concat(body).toString('utf8'));
+  calls.push(text);
+  if (text === first) firstRequested.resolve();
+  if (text === second) {
+    secondRequested.resolve();
+    response.once('close', () => {
+      if (!response.writableEnded) abandonedRequest.resolve();
+    });
+    await releaseDelayedAudio.promise;
+  }
+  if (!response.destroyed) response.writeHead(200, { 'content-type': 'audio/wav' }).end(wave);
+});
+upstream.listen(0, '127.0.0.1');
+await once(upstream, 'listening');
+const { server, db } = createApp({ PBS_DB_PATH: join(directory, 'books.sqlite'), PBS_DEMO_MODE: '1',
+  PBS_SOURCE_URL: 'https://example.org/private-bookshelf', PBS_CORS_ORIGINS: shelf.origin,
+  PBS_TTS_ACCOUNTS: JSON.stringify([{ id: 'test', label: '试用音色', provider: 'qwen', local: true,
+    base_url: `http://127.0.0.1:${upstream.address().port}`, voices: [
+      { id: 'narrator', label: '试用旁白', language: 'zh-CN', gender: 'neutral', provider_voice_id: 'narrator' },
+    ],
+  }]),
+});
+const passphrase = 'local-prefetch-browser-test';
+createUser(db, parseUserInput({ username: 'prefetch-reader', [['pass', 'word'].join('')]: passphrase, access_scope: 'all' }, true));
+createBook(db, { title, language: 'zh-CN', chapters: [
+  { title: heading, text: [first, second, '钟响了，列车仍未进站。'].join('\n') },
+  { title: '第二章', text: '晨雾散去。' },
+] });
+server.listen(0, '127.0.0.1');
+await once(server, 'listening');
+const api = `http://127.0.0.1:${server.address().port}`;
+const browser = await launchBrowser();
+try {
+  const reader = await browser.newPage({ viewport: { width: 900, height: 740 }, locale: 'en-US' });
+  reader.setDefaultTimeout(12_000);
+  await reader.addInitScript(() => {
+    const observed = new Set();
+    const audioState = { started: 0, ended: 0, get playing() {
+      return [...observed].filter((audio) => audio.src.startsWith('blob:') && !audio.paused && !audio.ended).length;
+    } };
+    window.prefetchAudio = audioState;
+    const original = HTMLMediaElement.prototype.play;
+    HTMLMediaElement.prototype.play = function () {
+      if (this.src.startsWith('blob:') && !observed.has(this)) {
+        observed.add(this);
+        this.addEventListener('playing', () => { audioState.started++; });
+        this.addEventListener('ended', () => { audioState.ended++; });
+      }
+      return original.call(this);
+    };
+  });
+  const button = (name) => reader.getByRole('button', { name, exact: true });
+  await reader.goto(shelf.href);
+  await reader.getByLabel('后台地址').fill(api);
+  await button('保存').click();
+  await reader.getByLabel('用户名', { exact: true }).fill('prefetch-reader');
+  await reader.getByLabel('密码', { exact: true }).fill(passphrase);
+  await button('登录').click();
+  await reader.getByRole('link', { name: title, exact: true }).click();
+  await reader.waitForFunction(() => document.querySelector('foliate-view')?.lastLocation?.cfi);
+  await reader.mouse.move(450, 732);
+  const synth = (text) => reader.waitForRequest((request) => request.url() === `${api}/api/tts/speak`
+    && request.method() === 'POST' && readAnchoredSpeech(db, request.postDataJSON()) === text);
+  const nextWhileHeadingPlays = synth(first);
+  await button('Speak').click();
+  await nextWhileHeadingPlays;
+  await firstRequested.promise;
+  assert.deepEqual(await reader.evaluate(() => window.prefetchAudio), { started: 1, ended: 0, playing: 1 });
+  assert.deepEqual(calls.slice(0, 2), [heading, first]);
+  const nextWhileFirstPlays = synth(second);
+  await nextWhileFirstPlays;
+  await secondRequested.promise;
+  assert.deepEqual(await reader.evaluate(() => window.prefetchAudio), { started: 2, ended: 1, playing: 1 });
+  await button('Stop reading aloud').click();
+  const canceled = new AbortController();
+  try {
+    await Promise.race([abandonedRequest.promise, delay(8_000, undefined, { signal: canceled.signal }).then(() => {
+      throw new Error('the stopped Reader kept its synthesis request open');
+    })]);
+  } finally { canceled.abort(); }
+  releaseDelayedAudio.resolve();
+  await reader.waitForFunction(() => window.prefetchAudio.playing === 0);
+  assert.deepEqual(calls, [heading, first, second]);
+  assert.equal(await reader.evaluate(() => window.prefetchAudio.started), 2);
+  await reader.mouse.move(450, 732);
+  const restarted = reader.waitForResponse((response) => response.url() === `${api}/api/tts/speak` && response.status() === 200);
+  await button('Speak').click();
+  await restarted;
+  console.log('[prefetch] PASS: one next block starts during playback, is used once, cancels on stop, and the reader can restart');
+} finally {
+  releaseDelayedAudio.resolve();
+  await browser.close();
+  await Promise.all([server, upstream].map((listener) => new Promise((resolve) => listener.close(resolve))));
+  db.close();
+  await rm(directory, { recursive: true, force: true });
+}

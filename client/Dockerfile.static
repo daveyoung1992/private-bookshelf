@@ -1,0 +1,20 @@
+# Private Bookshelf static web client — local container build only.
+# Stage 1 builds the static export from the vendored Reader-only fork.
+# Stage 2 serves it with the repository's tiny Node static server (no Rust).
+FROM node:24-alpine AS build
+WORKDIR /app
+RUN corepack enable && corepack prepare pnpm@11.1.1 --activate
+COPY client/ /app/
+RUN pnpm install --frozen-lockfile \
+ && pnpm setup:vendors \
+ && pnpm build
+
+FROM node:24-alpine AS runtime
+WORKDIR /app
+COPY --from=build /app/out /app/out
+COPY --from=build /app/scripts/serve-reader.mjs /app/scripts/serve-reader.mjs
+ENV READEST_READER_DIST=/app/out \
+    READEST_READER_HOST=0.0.0.0 \
+    READEST_READER_PORT=3001
+EXPOSE 3001
+CMD ["node", "scripts/serve-reader.mjs"]

@@ -1,0 +1,235 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "id": "private-bookshelf.client.v1",
+  "description": "Own-protocol contract between the Private Bookshelf browser client and its own server. No third-party reader, TTS endpoint, token or book-source configuration is part of this contract.",
+  "license": "AGPL-3.0-only",
+  "sourceEntry": "/api/capabilities.source_url",
+  "routes": {
+    "shelf": "/readest/index.html",
+    "chapterReader": "/readest/read.html",
+    "upstreamReader": "/readest/reader.html"
+  },
+  "hostConfig": {
+    "field": "base_url",
+    "protocols": ["http", "https"],
+    "allowedShape": "origin only",
+    "forbidden": ["path", "query", "fragment", "userinfo", "wildcard", "credentials-in-url"],
+    "storage": "localStorage: private-bookshelf:base-url"
+  },
+  "auth": {
+    "transport": "Authorization: Bearer",
+    "endpoints": {
+      "login": "POST /api/auth/login",
+      "refresh": "POST /api/auth/refresh",
+      "logout": "POST /api/auth/logout"
+    },
+    "credentialsInLaunchUrl": false,
+    "readerTokenDistribution": false
+  },
+  "api": {
+    "capabilities": "GET /api/capabilities",
+    "health": "GET /api/health",
+    "books": "GET /api/books",
+    "bookDetail": "GET /api/books/{id}",
+    "chapters": "GET /api/books/{id}/chapters",
+    "chapterText": "GET /api/books/{id}/chapters/{n}",
+    "readerFile": "GET /api/books/{id}/file",
+    "bookCover": "GET /api/books/{id}/cover",
+    "voices": "GET /api/voices?lang=&gender=&provider=",
+    "speak": "POST /api/tts/speak",
+    "analysisEnsure": "POST /api/books/{id}/analysis:ensure",
+    "analysisRetry": "POST /api/books/{id}/analysis:retry",
+    "analysis": "GET /api/books/{id}/analysis",
+    "cast": "GET|PUT /api/me/books/{id}/cast",
+    "progress": "PUT /api/me/books/{id}/progress",
+    "readProgress": "GET /api/me/books/{id}/progress",
+    "usage": "GET /api/tts/usage",
+    "tasks": "GET /api/admin/tasks. Admin-only paged metadata for imports, content revisions, analysis, audio jobs and reclamation. Filters are category, status, offset and limit.",
+    "audit": "GET /api/admin/audit",
+    "auditPagination": "Use paged=1 for {entries,next_cursor}; optional cursor, limit (1–100), category, outcome, query, from (inclusive UTC ISO date-time) and to (exclusive UTC ISO date-time). Each successful read is recorded and search includes only displayable metadata.",
+    "adminBooks": "GET|POST /api/admin/books, PUT|DELETE /api/admin/books/{id}",
+    "adminImports": "POST /api/admin/imports?filename=, GET /api/admin/imports/{id}?chapter=, DELETE /api/admin/imports/{id}, PUT /api/admin/imports/{id}/preview, POST /api/admin/imports/{id}/confirm",
+    "adminUsers": "GET|POST /api/admin/users, PUT /api/admin/users/{id}",
+    "adminCategories": "GET|POST /api/admin/categories, PUT|DELETE /api/admin/categories/{id}",
+    "adminBookGroups": "GET|POST /api/admin/book-groups, PUT|DELETE /api/admin/book-groups/{id}",
+    "adminAccessPreview": "POST /api/admin/access-preview",
+    "adminBookCover": "GET|PUT|DELETE /api/admin/books/{id}/cover",
+    "adminDeleteBookPermanently": "POST /api/admin/books/{id}/delete-permanently accepts {title, expected_current_version, expected_content_hash}. Admin-only. Removes the book and its references; shared objects and existing backups remain. DELETE /api/admin/books/{id} still unpublishes.",
+    "adminBookVersions": "GET /api/admin/books/{id}/versions, POST /api/admin/books/{id}/versions begins a TXT revision. GET /api/admin/books/{id}/versions/{version}/file downloads the stored EPUB. POST /api/admin/books/{id}/versions/{version}/restore requires expected_current_version and verifiable TXT or EPUB history.",
+    "adminEpubImports": "POST /api/admin/epub-imports?filename=, GET /api/admin/epub-imports/{id}?chapter=, GET /api/admin/epub-imports/{id}/cover, DELETE /api/admin/epub-imports/{id}, POST /api/admin/epub-imports/{id}/confirm. POST /api/admin/books/{id}/epub-revision starts cleanup of imported EPUB, PUT /api/admin/epub-imports/{id}/preview trials rules, and confirmation references the preview revision."
+  },
+  "admin": {
+    "enforcedBy": "server",
+    "scope": "book metadata, chapters, covers, categories, book groups, and member access settings",
+    "bookCoverUpload": { "maxBytes": 2097152, "formats": ["image/png", "image/jpeg", "image/webp"] },
+    "contentHashInvalidatesAnalysisCache": true,
+    "bookDisablePreservesDerivedState": true,
+    "childAccountsCannotBeAdmins": true,
+    "noBookSourcesOrSubscriptions": true
+  },
+  "txtImportApi": {
+    "upload": {
+      "contentType": "application/octet-stream",
+      "filename": "filename query parameter or X-Upload-Filename header; query takes precedence",
+      "maxBytes": 20971520,
+      "status": 201
+    },
+    "limits": { "activeTasks": 4, "previewExpirySeconds": 3600, "chapters": 5000, "sampleCodePoints": 2000 },
+    "previewQuery": { "chapter": "1-based ordinal, defaults to 1", "rule": "optional 1-based stop index for a chapter trial" },
+    "previewUpdateBody": {
+      "encoding?": "auto | utf-8 | gb18030", "chapter_rule?": "auto | paragraphs | none | {pattern: string}",
+      "chapter?": "selected 1-based preview ordinal",
+      "cleanup_rules?": "ordered array, at most 20; {name, find, replacement, enabled, regex, multiline, crossline, target: text | title, chapter_ordinal: number | null}"
+    },
+    "previewResponse": { "import": {
+      "id": "string", "filename": "string", "size_bytes": "number", "sha256": "string", "duplicate_book_ids": "string[]",
+      "status": "ready | invalid", "revision": "number", "encoding": "auto | utf-8 | gb18030",
+      "detected_encoding": "utf-8 | gb18030 | null", "chapter_rule": "auto | paragraphs | none | {pattern: string}",
+      "chapter_count": "number", "chapters": "{ordinal: number, title: string, word_count: number}[]",
+      "cleanup_rules": "ordered cleanup rules for this revision", "cleanup_stats": "per-rule match and change counts",
+      "sample": "{ordinal, title, text, truncated, original_title, original_text, original_truncated, cleanup_stats, cleanup_trace, trial} | null",
+      "parse_error": "string | null", "cleanup_error": "string | null", "error": "string | null"
+    } },
+    "confirmBody": {
+      "revision": "number", "title?": "string", "author?": "string", "summary?": "string", "language?": "string",
+      "tags?": "string[]", "age_min?": "number | null", "enabled?": "boolean, defaults to false"
+    },
+    "confirmStatus": { "created": 201, "replayed": 200, "revisionConflict": 409, "invalidPreview": 422 },
+    "confirmResponse": { "book": { "id": "string", "title": "string", "enabled": "boolean" } },
+    "errorResponse": { "error": "string" }
+  },
+  "epubImportApi": {
+    "upload": "application/octet-stream, .epub basename, 20 MiB; admin-owned preview, expires after one hour",
+    "preview": "chapter order, excerpts, embedded cover, suggested metadata, duplicate originals and conversion warnings",
+    "confirmBody": "{title?, author?, language?, summary?, age_min?, category_id?, use_cover?}",
+    "publication": "A new book starts unpublished. The original EPUB is retained separately from the reading EPUB. Cleanup revisions preserve the source, metadata and ACL. A matching preview revision publishes its chapters and reading file together and archives the prior reading file.",
+    "cleanup": "Ordered cleanup rules may change safely addressable text and chapter titles. Replacements crossing XHTML structure are blocked. Output retains chapter order, navigation anchors and supported resources.",
+    "status": "201 created, 200 replayed, 422 invalid or unsupported EPUB with safe reason code"
+  },
+  "bookVersionApi": {
+    "history": "{can_revise, can_revise_epub, versions: [{version, content_hash, chapter_count, created_at, current, can_download, can_restore, restored_from?}]}",
+    "restore": "A successful TXT or EPUB restore publishes a new numbered version, preserves the existing history and uses the publication progress migration. The admin session and expected version are rechecked before commit. EPUB restores verify that replaying the historical rules reproduces the archived reading file.",
+    "revision": "existing TXT original opens in the regular import-preview flow with book_id, base_version and start_ordinal",
+    "publication": "confirmation publishes the preview revision against its base version and retains the book ID and access rules",
+    "readerFileVersionHeader": "X-PBS-Content-Version",
+    "readerGuard": "GET progress (query) accepts content_version. PUT progress and book-bound POST speak require it for republished books. Stale snapshots return HTTP 409."
+  },
+  "acl": {
+    "enforcedBy": "server",
+    "sharedGate": ["visibleBooks", "canRead"],
+    "bookIdRequiredForBookTextSynthesis": true,
+    "clientSideBookFiltering": false,
+    "readerScope": "all enabled books or the union of direct books and granted book groups, intersected with the optional age limit",
+    "adminPreview": "the shared ACL explains sources and denials using saved or proposed member grants",
+    "analysisResultGloballyCachedButReadThroughAcl": true
+  },
+  "readerState": {
+    "endpoint": "GET|PUT /api/me/books/{id}/reader-state. The authenticated reader must have book access. Writes require the current content_version token.",
+    "saved": "Per-account, per-book bookmarks, selected voice and allowlisted reading and playback preferences. Updates send changed preference keys and bookmark upserts or removals by ID.",
+    "revision": "Bookmarks from another content version point to a matching chapter start when it can be identified. Unresolved bookmarks retain their saved information and report stale status."
+  },
+  "cleanupProfiles": {
+    "administration": "GET|POST /api/admin/cleanup-profiles, GET|PUT /api/admin/cleanup-profiles/{id}, DELETE /api/admin/cleanup-profiles/{id}?revision=N. Admin only. Updates and deletions require the current profile revision.",
+    "publishing": "Copy an enabled profile's ordered whole-book rules into the TXT preview. Trial and publication save independent rule snapshots. Changes to a shared profile never rewrite saved book versions.",
+    "exchange": "UTF-8 JSON with format private-bookshelf.cleanup-profile and version 1. Imports are reviewed and initially saved disabled."
+  },
+  "adminAi": {
+    "accounts": "GET /api/admin/ai/accounts, PUT /api/admin/ai/accounts/{id}, PUT /api/admin/ai/accounts/{id}/models/{model}, POST /api/admin/ai/accounts/{id}/test",
+    "configuration": "POST /api/admin/ai/accounts, GET|PUT /api/admin/ai/accounts/{id}/config, POST /api/admin/ai/accounts/{id}/models and PUT /api/admin/ai/accounts/{id}/models/{model}/config. API credentials are accepted on writes and omitted from all responses.",
+    "catalog": "GET /api/admin/ai/accounts/{id}/available-models loads the upstream OpenAI-compatible model IDs and labels through the configured account. Editing can add a replacement model and move the default without rebinding outstanding jobs.",
+    "selection": "GET|PUT /api/admin/ai/settings",
+    "bookPolicy": "GET|PUT /api/admin/ai/books/{id}/policy",
+    "jobs": "GET|POST /api/admin/ai/jobs, GET /api/admin/ai/jobs/{id}, POST /api/admin/ai/jobs/{id}/action, PUT /api/admin/ai/jobs/{id}/result",
+    "privacy": "admin-only; servers use the configured default AI model and keep provider credentials server-side. A configured and enabled AI model can analyze a book without a second grant.",
+    "jobsAndResults": "pinned to the content publication, account, and model; only grounded chapter evidence is retained; reviewed revisions are independent of the existing reader assignment workflow"
+  },
+  "bookCast": {
+    "administration": "GET|PUT|POST /api/admin/tts/books/{id}/cast; configure and publish narration and character assignments for the current AI review and book publication",
+    "availability": "GET /api/books/{id}/book-cast",
+    "plan": "POST /api/books/{id}/book-cast/plan validates the chapter and UTF-16 range. With playback_id it binds the authenticated reader's current chapter to a cast revision.",
+    "synthesis": "POST /api/books/{id}/book-cast/speak resolves a single authorized range server-side. Reader requests cannot supply text or target voice IDs. No automatic client retry.",
+    "revision": "content, reviewed analysis and access are rechecked for cached audio and each provider attempt. A cast-only update keeps the active chapter on its leased revision. A new chapter or session uses the current cast.",
+    "sharedAudio": "Cast segments use fixed synthesis rate with client-side playback speed. A cast-only update inherits stored ranges without synthesizing them. Newly discovered unassigned characters use narration. Cache hits do not synthesize.",
+    "activity": "POST /api/books/{id}/book-cast/activity records playing, paused, completed and ended states for a chapter session",
+    "generation": "GET|POST /api/admin/tts/audio-jobs and POST /api/admin/tts/audio-jobs/{id}/action. Storage-enabled accounts only. Temporary provider failures retry the same missing segment at most 10 times with backoff. Job responses may include retry or replacement progress.",
+    "regenerate": "POST /api/admin/tts/books/{id}/cast/regenerate accepts inclusive start and end chapter ordinals. Omitted character_id selects all speech, null selects narration and a string selects that character. Other audio is inherited.",
+    "retention": "GET /api/admin/tts/audio-storage, POST /api/admin/tts/audio-storage/cleanup; protect live windows and object references"
+  },
+  "providerUsage": {
+    "account": "GET /api/admin/usage/{ai|tts}/{id}, POST /api/admin/usage/{ai|tts}/{id}/refresh and GET|PUT /api/admin/usage/{ai|tts}/{id}/config. Admin only. Automatic reads are stored per account. Credentials are write-only.",
+    "attribution": "Provider snapshots retain source, status, timestamps, windows, balance and metrics. Gateway estimates and local synthesis accounting are shown separately. Stale reads never block routing."
+  },
+  "managedTts": {
+    "activation": "Managed TTS is enabled by adding an account in the admin console or by supplying the deployment catalog. An unconfigured managed catalog preserves the single-provider API.",
+    "accounts": "GET /api/admin/tts/accounts, PUT /api/admin/tts/accounts/{id}, PUT /api/admin/tts/voices/{id}",
+    "configuration": "POST /api/admin/tts/accounts, GET|PUT /api/admin/tts/accounts/{id}/config, POST /api/admin/tts/accounts/{id}/voices and PUT /api/admin/tts/accounts/{id}/voices/{voice}/config. API credentials, Qwen URLs and original provider voice IDs are write-only.",
+    "groups": "GET|POST /api/admin/tts/groups, PUT|DELETE /api/admin/tts/groups/{id}",
+    "operations": "POST /api/admin/tts/preview, GET /api/admin/tts/usage, POST /api/admin/tts/books/{id}/cast/suggest",
+    "changeImpact": "POST /api/admin/tts/impact. Admin-only read-only preview of affected public voices, group routes and draft or published book cast bindings.",
+    "attemptUsage": "GET /api/admin/tts/usage reports dispatched attempts with filters for book, provider, account, group, status and billing period. POST /api/admin/tts/usage/{id}/reconcile records the administrator's verified charged or not_charged decision separately from the request status. No automatic inference from aggregate snapshots.",
+    "castPreview": "GET /api/admin/tts/books/{id}/cast/preview?character_id= returns the default dialogue or sample. POST accepts voice_id, optional character_id and optional text up to 120 code points. It uses an enabled configured voice and never saves the cast or starts generation.",
+    "catalog": "public standalone voices and listed groups share /api/voices; kind and max_text_codepoints are optional extensions",
+    "routing": "book ACL, publication token, voice and account eligibility, and quota checked before each attempt; upstream usage attributed to the actual candidate",
+    "singleVoice": "When capabilities.anchor_speech is true, the private Reader uses chapter_ordinal, source (text or heading), UTF-16 start and end, book_id and current content_version. The server resolves the text. Managed book playback does not accept client-provided text.",
+    "nativeStream": "Enabled public Azure standalone voices may advertise stream_format pcm_s16le_24000_mono. POST /api/tts/stream requires the same chapter anchor, accepts at most 240 code points, and returns raw 24 kHz mono signed 16-bit little-endian PCM with X-PBS-Audio-Format. A manual restart begins at the failed sentence. No automatic retry.",
+    "previews": "fixed server sentence; administrators may preview enabled group-only voices or hidden groups"
+  },
+  "tts": {
+    "voiceCatalog": "sanitized server entries only: id, label, language, gender, provider, formats, enabled",
+    "customServiceForm": false,
+    "providerEndpointExposed": false,
+    "providerKeyExposed": false,
+    "rawProviderVoiceNameExposed": false,
+    "readerTokenExposed": false,
+    "thirdPartyReaderConfig": false,
+    "bookSources": false,
+    "upstreamSources": false
+  },
+  "analysis": {
+    "owner": "server",
+    "cacheKey": ["book_id", "content_hash", "analyzer_version"],
+    "sharedPerBook": true,
+    "readThroughAcl": true,
+    "clientPromptsOrModels": false,
+    "castIsPerUser": true,
+    "multiVoiceQueue": "client maps server segments + user cast to a serial playback plan"
+  },
+  "operations": {
+    "sessions": "SQLite-backed; only token hashes stored; single-use refresh rotation with family revocation on replay",
+    "audit": "metadata-only, admin-only, stored in the local database",
+    "backup": "VACUUM INTO snapshot + sha256 manifest; output is gitignored",
+    "retry": "bounded, idempotent GETs only; /api/tts/speak is never auto-retried",
+    "backgroundPlayback": "Media Session metadata + play/pause/stop handlers; no cover URL",
+    "offlineCache": false,
+    "reason": "visible-book set and ACL must always be authoritative on the server; see docs/decisions.md D1"
+  },
+  "chapterRendering": {
+    "source": "server chapter text",
+    "foliatePath": "TxtToEpubConverter -> DocumentLoader(EPUB).open() -> foliate-view",
+    "fallback": "plain text",
+    "dynamicImport": true,
+    "reason": "foliate-js/view.js defines a custom element at module scope and must not run during static prerender"
+  },
+  "progressApi": {
+    "method": "PUT",
+    "pathTemplate": "/api/me/books/{bookId}/progress",
+    "body": { "chapter": "number", "position": "number" },
+    "preciseProgress": {
+      "writeFields": { "cfi": "string", "revision": "nonnegative integer" },
+      "writeResult": { "ok": true, "revision": "number" },
+      "readResult": "{ progress: null | { chapter, position, cfi, revision } }",
+      "initialRevision": 0,
+      "staleRevisionStatus": 409,
+      "legacyWrite": "Cannot overwrite a precise position."
+    },
+    "credentials": "omit",
+    "transport": "browser fetch with Authorization header"
+  },
+  "securityBoundaries": [
+    "Launch URLs never carry credentials or tokens.",
+    "Only exact http(s) origins are accepted as base_url.",
+    "All book, chapter, cover, analysis, cast and synthesis reads pass the server ACL.",
+    "Browser CORS origins are an explicit server-side allowlist; no wildcard, no cookies.",
+    "No endpoint, provider key, internal model path or reader token appears in any API response."
+  ]
+}

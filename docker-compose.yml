@@ -1,0 +1,49 @@
+# Local/self-hosted composition only. This file does NOT deploy anything and
+# contains no credentials: all secrets come from the deployment environment.
+#
+#   PBS_ADMIN_PASSWORD='a-real-password' \
+#   PBS_CORS_ORIGINS='https://books.example.org' \
+#   PBS_SOURCE_URL='https://example.org/your-fork' \
+#   docker compose up --build
+#
+# Put the browser behind TLS (see deploy/nginx.example.conf) before exposing it.
+services:
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile.server
+    environment:
+      HOST: 0.0.0.0
+      PORT: "8787"
+      PBS_DB_PATH: /data/bookshelf.db
+      PBS_ADMIN_USERNAME: ${PBS_ADMIN_USERNAME:-admin}
+      # Mandatory: refuse to start with the PoC default password.
+      PBS_ADMIN_PASSWORD: ${PBS_ADMIN_PASSWORD:?set PBS_ADMIN_PASSWORD in your environment}
+      PBS_CORS_ORIGINS: ${PBS_CORS_ORIGINS:-http://127.0.0.1:3001}
+      PBS_SOURCE_URL: ${PBS_SOURCE_URL:-}
+      PBS_TTS_PROVIDER: ${PBS_TTS_PROVIDER:-disabled}
+      PBS_AZURE_SPEECH_KEY: ${PBS_AZURE_SPEECH_KEY:-}
+      PBS_AZURE_SPEECH_REGION: ${PBS_AZURE_SPEECH_REGION:-}
+      PBS_QWEN_URL: ${PBS_QWEN_URL:-}
+      PBS_QWEN_TOKEN: ${PBS_QWEN_TOKEN:-}
+    volumes:
+      - api-data:/data
+    # Not published directly: reach it through the TLS reverse proxy.
+    expose:
+      - "8787"
+
+  web:
+    build:
+      context: .
+      dockerfile: client/Dockerfile.static
+    environment:
+      READEST_READER_DIST: /app/out
+      READEST_READER_HOST: 0.0.0.0
+      READEST_READER_PORT: "3001"
+    ports:
+      - "127.0.0.1:3001:3001"
+    depends_on:
+      - api
+
+volumes:
+  api-data: {}

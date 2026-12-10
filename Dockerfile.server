@@ -1,0 +1,18 @@
+# Private Bookshelf API — local container build only.
+# The server has ZERO external npm dependencies: Node 24 runs the TS sources
+# directly (native type stripping) with node:sqlite. No build toolchain needed.
+FROM node:24-alpine
+
+WORKDIR /app
+COPY server/ /app/
+
+# Runtime configuration comes from the environment (docker compose / -e).
+# Never bake credentials or .env files into the image; see .dockerignore.
+ENV HOST=0.0.0.0 \
+    PORT=8787 \
+    PBS_DB_PATH=/data/bookshelf.db \
+    PBS_TTS_PROVIDER=disabled
+
+VOLUME ["/data"]
+EXPOSE 8787
+CMD ["node", "src/main.ts"]
