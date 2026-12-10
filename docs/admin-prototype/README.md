@@ -1,5 +1,7 @@
 # 私有书架管理后台 · 高保真原型
 
+按最新界面简化方案更新的[可交互原型和截图](../admin-prototype-v2/README.md)另有一套。
+
 [打开可点击原型](index.html) · [桌面概览](screens/01-home.png) · [窄屏导入](screens/17-mobile.png) · [窄屏音色组](screens/38-mobile-voice-group.png)
 
 新版依据[后端功能清单](../backend-feature-list.md)和[后端设计](../backend-redesign.md)，包含 40 张截图。原型使用虚构书籍和账号。切换权限、音色可见性、音色组和分析配置可观察到示例状态变化；上传预览、试听、发布和后台任务使用示例数据。刷新会重置示例状态。
