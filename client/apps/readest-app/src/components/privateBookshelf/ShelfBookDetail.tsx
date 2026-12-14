@@ -161,14 +161,14 @@ export function ShelfBookDetail({
           border-radius: 9px;
           font: inherit;
         }
-        .back { justify-self: start; color: var(--blue); text-underline-offset: .2em; }
+        .back { justify-self: start; color: var(--accent); text-underline-offset: .2em; }
         .book, .notice {
           display: grid;
           gap: clamp(16px, 4vw, 24px);
           padding: clamp(16px, 4vw, 28px);
           border: 1px solid var(--line);
           border-radius: 16px;
-          background: #fff;
+          background: var(--paper);
         }
         .notice { justify-items: start; }
         .book-heading {
@@ -186,7 +186,7 @@ export function ShelfBookDetail({
         .read {
           justify-self: start;
           padding: 8px 16px;
-          background: var(--blue);
+          background: var(--accent);
           color: #fff;
           font-weight: 600;
           text-decoration: none;
@@ -199,18 +199,18 @@ export function ShelfBookDetail({
         .detail-button {
           padding: 8px 12px;
           border: 1px solid var(--line);
-          background: #fff;
-          color: var(--blue);
+          background: var(--paper);
+          color: var(--accent);
           cursor: pointer;
         }
         .detail-button:hover { background: var(--wash); }
         .back:focus-visible, .read:focus-visible, .detail-button:focus-visible {
-          outline: 2px solid var(--blue);
+          outline: 2px solid var(--accent);
           outline-offset: 2px;
         }
         .chapter-list { list-style: none; padding: 0; margin: 0; border-top: 1px solid var(--line); }
         .chapter-list li { padding: 8px 12px; border-bottom: 1px solid var(--line); }
-        .chapter-list li[aria-current] { background: var(--wash); color: var(--blue); font-weight: 600; }
+        .chapter-list li[aria-current] { background: var(--wash); color: var(--accent); font-weight: 600; }
       `}</style>
     </div>
   );

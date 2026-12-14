@@ -6,8 +6,8 @@
   "start_url": "/readest/",
   "scope": "/readest/",
   "display": "standalone",
-  "background_color": "#f3f7fd",
-  "theme_color": "#f3f7fd",
+  "background_color": "#f2f1ea",
+  "theme_color": "#f2f1ea",
   "icons": [
     {
       "src": "private-bookshelf-192.png",

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { LuBookOpen } from 'react-icons/lu';
 
 export type ShelfCoverLoader = (bookId: string, signal: AbortSignal) => Promise<Blob | null>;
 
@@ -46,23 +47,25 @@ export function ShelfBookCover({ bookId, loadCover }: { bookId: string; loadCove
   const image = loaded?.bookId === bookId && loaded.loader === loadCover ? loaded : null;
   return (
     <span className='cover' ref={placeholder} aria-hidden='true'>
-      {image && (
+      {image ? (
         // The authenticated object URL is already local to this browser.
         // eslint-disable-next-line @next/next/no-img-element
         <img src={image.url} alt='' decoding='async' onError={() => {
           URL.revokeObjectURL(image.url);
           setLoaded((current) => current === image ? null : current);
         }} />
-      )}
+      ) : <LuBookOpen size={20} />}
       <style jsx>{`
         .cover {
           position: relative;
-          display: block;
+          display: grid;
+          place-items: center;
           width: 3.5rem;
           aspect-ratio: 2 / 3;
           overflow: hidden;
-          border-radius: 4px;
-          background: linear-gradient(90deg, #b8cce9 0 4px, #dce8fa 4px);
+          border-radius: 5px;
+          color: #476856;
+          background: linear-gradient(90deg, #bdc9b9 0 4px, #e1e8dc 4px);
         }
         img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
       `}</style>

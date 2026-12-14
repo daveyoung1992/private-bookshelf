@@ -60,6 +60,23 @@ try {
   await signIn();
   await link(featured.title).waitFor();
   await link(second.title).waitFor();
+  const detailsLink = link(`查看《${featured.title}》详情`);
+  async function checkBookCard(width) {
+    await page.setViewportSize({ width, height: 844 });
+    const metrics = await detailsLink.evaluate((details) => {
+      const card = details.parentElement;
+      const title = card.querySelector('.book-link').getBoundingClientRect();
+      const action = details.getBoundingClientRect();
+      return { layout: getComputedStyle(card).display,
+        decoration: getComputedStyle(details).textDecorationLine, adjacent: action.left >= title.right - 1,
+        fits: action.right <= card.getBoundingClientRect().right && document.documentElement.scrollWidth <= innerWidth };
+    });
+    assert.deepEqual(metrics, { layout: 'grid', decoration: 'none', adjacent: true, fits: true });
+  }
+  await checkBookCard(1280);
+  await page.screenshot({ path: '/tmp/pbs-shelf-cards-desktop.png' });
+  await checkBookCard(390);
+  await page.screenshot({ path: '/tmp/pbs-shelf-cards-mobile.png' });
   const search = page.getByRole('searchbox', { name: '搜索书籍' });
   const category = page.getByRole('combobox', { name: '分类' });
   assert.equal(await category.getByRole('option', { name: '未授权分类' }).count(), 0);
@@ -75,7 +92,7 @@ try {
   assert.equal(await link(featured.title).count(), 0);
   await category.selectOption({ label: '旅行' });
 
-  const details = link(`查看《${featured.title}》详情`);
+  const details = detailsLink;
   await details.click();
   await page.getByRole('heading', { name: featured.title, exact: true }).waitFor();
   await page.getByText(featured.summary, { exact: true }).waitFor();

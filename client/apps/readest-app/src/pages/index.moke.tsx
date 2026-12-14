@@ -1,5 +1,6 @@
 import '@/utils/polyfill';
 import Head from 'next/head';
+import { LuChevronRight } from 'react-icons/lu';
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { ShelfBookCover, type ShelfCoverLoader } from '@/components/privateBookshelf/ShelfBookCover';
 import { ShelfBookDetail } from '@/components/privateBookshelf/ShelfBookDetail';
@@ -382,7 +383,9 @@ export default function PrivateBookshelfHome() {
           {metadata && <span className='muted' id={metadataId}>{metadata}</span>}
         </span>
       </a>
-      <a className='book-details' aria-label={`查看《${book.title}》详情`} href={`#book/${encodeURIComponent(book.id)}`}>详情</a>
+      <a className='book-details' aria-label={`查看《${book.title}》详情`} href={`#book/${encodeURIComponent(book.id)}`}>
+        详情 <LuChevronRight size={14} aria-hidden='true' />
+      </a>
     </div>;
   };
 
@@ -392,7 +395,7 @@ export default function PrivateBookshelfHome() {
         <title>{TITLE}</title>
         <meta name='viewport' content='width=device-width, initial-scale=1' />
         <meta name='description' content='在自己的服务器上阅读和听书。' />
-        <meta name='theme-color' content='#f3f7fd' />
+        <meta name='theme-color' content='#f2f1ea' />
         <meta name='apple-mobile-web-app-title' content='私有书架' />
         <link rel='manifest' href={`${privateShelfUrl}private-bookshelf.webmanifest`} />
         <link rel='icon' href={`${privateShelfUrl}favicon.ico`} />
@@ -543,15 +546,16 @@ export default function PrivateBookshelfHome() {
         </dialog>}
       </main>
       <style jsx global>{`
-        body { margin: 0; background: #f3f7fd; }
+        body { margin: 0; background: #f2f1ea; }
       `}</style>
       <style jsx>{`
         .page {
-          --ink: #172d4e;
-          --muted: #4e6380;
-          --blue: #1d54b6;
-          --line: #d6e2f3;
-          --wash: #e8f1ff;
+          --ink: #202c26;
+          --muted: #59675e;
+          --accent: #254f3e;
+          --line: #dce1d6;
+          --wash: #e8efe6;
+          --paper: #fffefa;
           box-sizing: border-box;
           min-height: 100vh;
           padding: clamp(16px, 4vw, 48px);
@@ -569,48 +573,61 @@ export default function PrivateBookshelfHome() {
         h2 { font-size: 1.25rem; margin-bottom: 12px; }
         h3 { font-size: 1rem; margin-bottom: 12px; }
         .dialog-head h2 { margin: 0; }
-        .surface, .recent, dialog { border: 1px solid var(--line); border-radius: 16px; background: #fff; }
+        .surface, .recent, dialog { border: 1px solid var(--line); border-radius: 14px; background: var(--paper); }
         .auth { max-width: 32rem; padding: clamp(16px, 4vw, 28px); }
         .filters { display: flex; align-items: end; flex-wrap: wrap; gap: 10px; margin-bottom: 16px; }
         .filters label { flex: 0 1 12rem; }
         .filters .book-search { flex: 1 1 14rem; }
         .filter-status { margin-bottom: 12px; }
-        .book-card { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; border-radius: inherit; }
-        .book-details { display: inline-flex; align-items: center; min-height: 44px; box-sizing: border-box;
-          margin-right: 12px; padding: 8px 0 8px 6px; color: var(--blue); text-decoration: none; font-size: .875rem; }
-        .book-details:hover { text-decoration: underline; text-underline-offset: .2em; }
-        .recent { padding: 16px; margin-bottom: 24px; background: var(--wash); border-color: #bdd4f8; }
-        .recent h3 { color: var(--blue); margin-bottom: 8px; }
+        /* bookLink() returns its own markup outside this styled-jsx scope. */
+        .page :global(.book-card) {
+          display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center;
+          height: 100%; border-radius: inherit; background: var(--paper);
+        }
+        .page :global(.book-details) {
+          display: inline-flex; align-items: center; gap: 3px; min-height: 44px;
+          box-sizing: border-box; margin-inline-end: 10px; padding: 8px; border-radius: 8px;
+          white-space: nowrap; color: var(--accent); text-decoration: none; font-size: .875rem;
+        }
+        .page :global(.book-details:hover) { background: var(--wash); }
+        .recent { padding: 12px; margin-bottom: 20px; background: var(--wash); }
+        .recent h3 { color: var(--accent); margin: 0 4px 8px; }
         .books, .voices { list-style: none; margin: 0; padding: 0; }
-        .books { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 16rem), 1fr)); gap: 12px; }
-        .page :global(.book-link) { box-sizing: border-box; display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; height: 100%; gap: 12px; padding: 16px; border-radius: inherit; color: var(--blue); text-decoration: none; }
-        .page :global(.book-label) { display: grid; gap: 4px; }
-        .recent .book-card { background: #fff; border-radius: 10px; }
-        .page :global(.book-link:hover), .secondary:hover { background: var(--wash); }
-        .page :global(.book-link:hover strong) { text-decoration: underline; text-underline-offset: .2em; }
+        .books { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 16.25rem), 1fr)); gap: 12px; }
+        .page :global(.book-link) {
+          box-sizing: border-box; display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center;
+          min-width: 0; height: 100%; gap: 12px; padding: 12px 8px 12px 12px;
+          border-radius: 12px; color: var(--ink); text-decoration: none;
+        }
+        .page :global(.book-label) { min-width: 0; display: grid; gap: 4px; line-height: 1.35; }
+        .page :global(.book-label strong) { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+        .recent :global(.book-card) { border-radius: 10px; }
+        .page :global(.book-link:hover strong) { color: var(--accent); text-decoration: underline; text-underline-offset: .2em; }
+        .page .secondary:hover { background: var(--wash); }
         .page :global(.fields) { display: flex; flex-wrap: wrap; align-items: end; gap: 10px; }
         .auth :global(.fields), .login { margin-top: 16px; }
         .login { display: grid; gap: 12px; }
         .login button { justify-self: start; }
         .page :global(label) { display: grid; min-width: 0; gap: 4px; font-size: .875rem; }
         .page :global(.fields label) { flex: 1 1 10rem; }
-        .page :global(input), .page :global(button), select, .secondary { box-sizing: border-box; min-height: 44px; border: 1px solid #bdd0e8; border-radius: 9px; padding: 8px 12px; font: inherit; }
-        .page :global(input), select { width: 100%; background: #fff; color: var(--ink); font-size: 1rem; }
+        .page :global(input), .page :global(button), select, .secondary { box-sizing: border-box; min-height: 44px; border: 1px solid #c7d1c6; border-radius: 9px; padding: 8px 12px; font: inherit; }
+        .page :global(input), select { width: 100%; background: var(--paper); color: var(--ink); font-size: 1rem; }
         .page :global(button) { cursor: pointer; }
         .page :global(button:disabled) { cursor: default; opacity: .6; }
-        .page :global(a:focus-visible), .page :global(button:focus-visible), .page :global(input:focus-visible), select:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
-        .page :global(.primary) { background: var(--blue); color: #fff; border-color: var(--blue); }
-        .page :global(.primary:hover:not(:disabled)) { background: #15479f; }
-        .page .secondary { display: inline-flex; align-items: center; background: #fff; color: var(--blue); text-decoration: none; font-size: .875rem; }
+        .page :global(a:focus-visible), .page :global(button:focus-visible), .page :global(input:focus-visible), select:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+        .page :global(.primary) { background: var(--accent); color: #fff; border-color: var(--accent); }
+        .page :global(.primary:hover:not(:disabled)) { background: #1d4032; }
+        .page .secondary { display: inline-flex; align-items: center; background: var(--paper); color: var(--accent); text-decoration: none; font-size: .875rem; }
         .page :global(.muted) { color: var(--muted); font-size: .875rem; }
         .page :global(.error) { margin: 0; color: #a5222a; font-size: .875rem; }
         .page :global(.fields .error) { flex-basis: 100%; }
         dialog { box-sizing: border-box; width: min(36rem, calc(100% - 24px)); max-height: calc(100% - 24px); padding: clamp(16px, 4vw, 24px); color: var(--ink); }
-        dialog::backdrop { background: #142b4e66; }
+        dialog::backdrop { background: #202c2666; }
         .settings-section { border-top: 1px solid var(--line); margin-top: 16px; padding-top: 16px; }
         .settings-section p { margin-top: 10px; }
         .voices li { padding: 8px 0; border-bottom: 1px solid var(--line); }
-        footer { margin-top: 28px; }
+        footer { --pbs-source-link: var(--muted); margin-top: 28px; font-size: .8125rem; }
+        footer :global(a) { text-underline-offset: .2em; }
       `}</style>
     </>
   );

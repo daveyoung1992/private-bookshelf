@@ -23,7 +23,7 @@ export function SourceLink({ url }: { url: string | null }) {
   if (!safe) return null;
   return (
     <a href={safe} target='_blank' rel='noopener noreferrer'
-      style={{ color: '#2563eb', fontSize: 13 }}>
+      style={{ color: 'var(--pbs-source-link, #2563eb)', fontSize: 13 }}>
       Source（本实例源码 · AGPL-3.0-only）
     </a>
   );
