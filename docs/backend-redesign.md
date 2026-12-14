@@ -73,6 +73,8 @@ flowchart LR
 
 ## 4. 多供应商 TTS 和角色音色组
 
+关于朗读分段、按位置纠音、供应商转换及旧音频迁移，参见[AI 语义断句、多音字纠音与多供应商 TTS 适配方案](tts-reading-plan.md)（设计提案，尚未实施）。
+
 ### 用量与分组路由
 
 AI 和 TTS 复用同一套快照与计费语义。账号类型和计费方式分开记录；计费方式沿用 `plan`、`payg` 与自动识别。供应商可返回多个并行有效的用量窗口，每个窗口独立显示已用比例与重置时间。余额按 API Key 或账号读取，按量价格与请求费用单独结算。原型在用量页展示窗口、余额和实际请求统计；AI 模型和 TTS 音色页面负责启停与状态。 [Gateway 计费实现](https://github.com/yetone/gateway/blob/58ba17dd8d74d8c1c47086f774a3bf93667596e2/internal/provider/billing.go) ·  · 
