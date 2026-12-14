@@ -608,6 +608,215 @@ function replacementOptions(store: SharedAudio,
   };
 }
 
+function seedRegenerationChapter(f: Awaited<ReturnType<typeof fixture>>, store: SharedAudio, ordinal: number) {
+  const chapter = { ...f.token, book_id: f.book.id, chapter_ordinal: ordinal };
+  const clips = canonicalChapterBoundaries(f.cast, f.admin, f.book.id, f.token, f.chapters[ordinal - 1], 'en')
+    .map((part) => ({ ...chapter, ...part }));
+  for (const clip of clips) {
+    assert.ok(store.put(clip, { audio: Buffer.from(`old:${ordinal}:${clip.source}:${clip.start}`), contentType: 'audio/wav',
+      actualVoiceId: clip.character_id ?? 'narrator', provider: 'mock', roleKey: JSON.stringify(clip.character_id) }));
+  }
+  assert.equal(store.markComplete(chapter, clips), true);
+  return { chapter, clips };
+}
+
+function readRegenerationClip(store: SharedAudio, anchor: AudioJobAnchor) {
+  const read = store.get(anchor);
+  assert.ok(read);
+  try { return read.audio.toString(); }
+  finally { read.release(); }
+}
+
+test('confirmed character regeneration keeps inherited audio until cutover and pins old playback to its chapter', async (t) => {
+  const f = await fixture(t);
+  let now = Date.now();
+  const store = replacementStore(f, ':memory:', () => now);
+  const { chapter, clips } = seedRegenerationChapter(f, store, 1);
+  const { clips: outside } = seedRegenerationChapter(f, store, 2);
+  const [first, second] = clips.filter(({ character_id }) => character_id === 'speaker');
+  const legacy = { ...first, start: first.start + 1 };
+  assert.ok(store.put(legacy, { audio: Buffer.from('old legacy'), contentType: 'audio/wav' }));
+  const { published } = f.cast.saveDraft(f.book.id, { ...f.draft, assignments: [] }, { publish: true });
+  const current = { ...chapter, cast_revision_id: published!.id };
+  store.inheritRevision(current, [chapter.cast_revision_id]);
+  const currentFirst = { ...first, ...current };
+  const currentSecond = { ...second, ...current };
+  const currentLegacy = { ...legacy, ...current };
+  const currentHeading = { ...clips[0], ...current };
+  const currentOutside = { ...outside[0], cast_revision_id: current.cast_revision_id };
+  const before = [currentFirst, currentSecond, currentLegacy, currentHeading, currentOutside]
+    .map((clip) => readRegenerationClip(store, clip));
+  let secondStarted = false;
+  const router = new ManagedTtsRouter(f.db, {
+    listRoutingAccounts: () => f.settings.listRoutingAccounts().map((account) => ({ ...account, allowStorage: true })),
+    getRoutingVoice: (id) => f.settings.getRoutingVoice(id),
+    getRoutingGroup: (id) => f.settings.getRoutingGroup(id),
+    canSendBook: (bookId, accountId) => f.settings.canSendBook(bookId, accountId),
+  }, { synthesize: async (_account, { text }) => {
+    if (text === '“Goodbye!”') {
+      secondStarted = true;
+      await unblockSecond.promise;
+    }
+    return { audio: Buffer.from(`new:${text}`), provider: 'mock', contentType: 'audio/wav' };
+  } });
+  const unblockSecond = Promise.withResolvers<void>();
+  t.after(() => unblockSecond.resolve());
+  const castAudio = new CastAudio(store, router);
+  const jobs = queue(t, f, { regeneration: store, render: (request) => castAudio.renderJob(request) });
+  const input = { start: 1, end: 1, character_id: 'speaker', expected_cast_revision_id: current.cast_revision_id, confirm: true };
+  assert.throws(() => jobs.queueRegeneration(f.admin, f.book.id, { ...input, confirm: false }), { code: 'regeneration_confirmation_required' });
+  assert.throws(() => jobs.queueRegeneration(f.admin, f.book.id, { ...input, end: 4 }), { code: 'invalid_selection' });
+  assert.throws(() => jobs.queueRegeneration(f.admin, f.book.id, { ...input, character_id: 'missing' }), { code: 'invalid_character' });
+  assert.throws(() => jobs.queueRegeneration(f.admin, f.book.id, { ...input, expected_cast_revision_id: f.token.cast_revision_id }), { code: 'cast_changed' });
+  assert.throws(() => jobs.queueRegeneration(findUserByUsername(f.db, 'teen')!, f.book.id, input), { code: 'admin_required' });
+  assert.equal(jobs.list().length, 0);
+  assert.deepEqual(router.listUsage().attempts, []);
+  const job = jobs.queueRegeneration(f.admin, f.book.id, input);
+  assert.deepEqual(job.regeneration, { character_id: 'speaker' });
+  assert.throws(() => jobs.queueRegeneration(f.admin, f.book.id, { ...input, end: 2 }), { code: 'regeneration_overlap' });
+  const disjoint = jobs.queueRegeneration(f.admin, f.book.id, { ...input, start: 2, end: 2 });
+  jobs.action(disjoint.id, 'cancel');
+  store.touch(f.book.id, 'reader', 'old-playback', 1, current);
+  jobs.startScheduler();
+  await until(() => secondStarted || ['waiting', 'failed'].includes(jobs.get(job.id)!.status));
+  assert.equal(secondStarted, true, JSON.stringify(jobs.get(job.id)));
+  assert.deepEqual([currentFirst, currentSecond, currentLegacy, currentHeading, currentOutside]
+    .map((clip) => readRegenerationClip(store, clip)), before);
+  const inFlightRead = store.get(currentFirst)!;
+  assert.equal(inFlightRead.audio.toString(), before[0]);
+  unblockSecond.resolve();
+  const ready = await status(jobs, job.id, 'ready');
+  assert.equal(ready.progress.segments_completed, 3);
+  assert.equal(readRegenerationClip(store, currentFirst), 'new:“Hello!”');
+  assert.equal(readRegenerationClip(store, currentSecond), 'new:“Goodbye!”');
+  assert.equal(readRegenerationClip(store, currentLegacy), 'new:Hello!”');
+  assert.equal(readRegenerationClip(store, currentHeading), before[3]);
+  assert.equal(readRegenerationClip(store, currentOutside), before[4]);
+  assert.equal(store.lookup(currentFirst)?.inherited, false);
+  assert.equal(store.lookup(currentFirst)?.voice_independent, true);
+  assert.equal(store.lookup(currentHeading)?.inherited, true);
+  assert.equal(store.lookup(currentOutside)?.inherited, true);
+  assert.equal(store.chapterVoice(current, 'null'), null);
+  assert.equal(f.cast.getSharedPlayback(f.admin, f.book.id).cast_revision_id, current.cast_revision_id);
+  assert.equal(router.listUsage().attempts.length, 3);
+  store.touch(f.book.id, 'reader', 'old-playback', 1, current);
+  const oldKey = store.playbackChapter(currentFirst, 'reader', 'old-playback');
+  assert.equal(readRegenerationClip(store, oldKey), before[0]);
+  store.touch(f.book.id, 'reader', 'new-playback', 1, current);
+  assert.equal(readRegenerationClip(store, store.playbackChapter(currentFirst, 'reader', 'new-playback')), 'new:“Hello!”');
+  assert.equal(inFlightRead.renew(), true);
+  inFlightRead.release();
+  now += 7 * 60_000;
+  store.reclaimUnreferenced();
+  assert.equal(store.get(oldKey), null);
+});
+
+test('whole-chapter regeneration keeps the failed chapter untouched and retries the same staging cursor', async (t) => {
+  const f = await fixture(t);
+  const store = replacementStore(f);
+  const { clips: first } = seedRegenerationChapter(f, store, 1);
+  const { clips: second } = seedRegenerationChapter(f, store, 2);
+  const { clips: third } = seedRegenerationChapter(f, store, 3);
+  let fail = true;
+  const sent: string[] = [];
+  const castAudio = new CastAudio(store, { canReplacePinnedVoice: () => false, speak: async (request) => {
+    request.beforeAttempt?.();
+    sent.push(request.text);
+    assert.equal(f.db.prepare("SELECT count(*) AS count FROM shared_audio_replacements WHERE state = 'staging'").get()?.count, 1);
+    assert.equal(f.db.prepare('SELECT count(*) AS count FROM audio_job_chapters WHERE planned = 1 AND completed = 0').get()?.count, 1);
+    if (fail && request.text === 'Another chapter.') throw new TtsProviderError('auth');
+    return { audio: Buffer.from(`new:${request.text}`), provider: 'mock', contentType: 'audio/wav',
+      actualVoiceId: request.preferredVoiceId ?? request.voiceId, accountId: 'mock', storageAllowed: true };
+  } });
+  const jobs = queue(t, f, { regeneration: store, render: (request) => castAudio.renderJob(request) });
+  const { id } = jobs.queueRegeneration(f.admin, f.book.id,
+    { start: 1, end: 2, expected_cast_revision_id: f.token.cast_revision_id, confirm: true });
+  jobs.startScheduler();
+  const failed = await status(jobs, id, 'failed');
+  assert.equal(failed.error, 'auth');
+  assert.equal(failed.progress.chapters_completed, 1);
+  assert.deepEqual(failed.replacement, { chapter_ordinal: 2, completed_segments: 1, total_segments: 2 });
+  assert.ok(first.every((clip) => readRegenerationClip(store, clip).startsWith('new:')));
+  assert.ok(second.every((clip) => readRegenerationClip(store, clip).startsWith('old:')));
+  assert.ok(third.every((clip) => readRegenerationClip(store, clip).startsWith('old:')));
+  fail = false;
+  jobs.action(id, 'retry');
+  await status(jobs, id, 'ready');
+  assert.ok(second.every((clip) => readRegenerationClip(store, clip).startsWith('new:')));
+  assert.equal(sent.filter((text) => text === 'Chapter two').length, 1);
+  assert.equal(sent.filter((text) => text === 'Another chapter.').length, 2);
+});
+
+test('a cached range crossing character boundaries blocks selective regeneration before synthesis', async (t) => {
+  const f = await fixture(t);
+  const store = replacementStore(f);
+  const { clips } = seedRegenerationChapter(f, store, 1);
+  const [first, second] = clips.filter(({ character_id }) => character_id === 'speaker');
+  const unverifiable = { ...first, end: second.end };
+  assert.ok(store.put(unverifiable, { audio: Buffer.from('legacy mixed range'), contentType: 'audio/wav' }));
+  const jobs = queue(t, f, { regeneration: store, render: () => assert.fail('must verify ranges before any provider call') });
+  const { id } = jobs.queueRegeneration(f.admin, f.book.id,
+    { start: 1, end: 1, character_id: 'speaker', expected_cast_revision_id: f.token.cast_revision_id, confirm: true });
+  jobs.startScheduler();
+  assert.equal((await status(jobs, id, 'failed')).error, 'regeneration_unverified_range');
+  assert.equal(readRegenerationClip(store, unverifiable), 'legacy mixed range');
+  assert.ok(clips.every((clip) => readRegenerationClip(store, clip).startsWith('old:')));
+});
+
+test('a thousand-chapter regeneration stages one chapter at a time and ordinary jobs reuse its committed clips', async (t) => {
+  const f = open(':memory:', false);
+  t.after(f.close);
+  const book = createBook(f.db, { title: 'Long regeneration', language: 'en',
+    chapters: Array.from({ length: 1_000 }, (_, i) => ({ title: `Chapter ${i + 1}`, text: `Text for chapter ${i + 1}.` })) });
+  const chapters = listChapters(f.db, book.id);
+  const token = { content_version: 1, analysis_revision_id: 'analysis', cast_revision_id: 'cast' };
+  const cast = {
+    getSharedPlayback: () => token,
+    assertSharedCurrent: () => {},
+    getSharedChapterResults: () => chapters.map(({ ordinal }) => ({ chapter_ordinal: ordinal, analysis_ready: true, ready: true, reason: null })),
+    getAdmin: () => assert.fail('a whole-book request has no target character to validate'),
+    regenerationMatcher: () => assert.fail('whole-book regeneration selects all roles'),
+    planSharedChapter: (_user: typeof f.admin, bookId: string, anchor: AudioJobAnchor) => ({ ...anchor, book_id: bookId,
+      fallback: 'hold' as const, cacheable: true, next_offset: null,
+      parts: [{ start: anchor.start, end: anchor.end, character_id: null }] }),
+    resolveSharedSegment: (_user: typeof f.admin, bookId: string, anchor: AudioJobAnchor) => ({ ...anchor, book_id: bookId,
+      fallback: 'hold' as const, cacheable: true, next_offset: null, narration_voice_id: 'narrator',
+      parts: [{ start: anchor.start, end: anchor.end, character_id: null, voice_id: 'narrator',
+        text: (anchor.source === 'heading' ? chapters[anchor.chapter_ordinal - 1].title : chapters[anchor.chapter_ordinal - 1].text)
+          .slice(anchor.start, anchor.end) }] }),
+  } as ConstructorParameters<typeof AudioJobs>[1];
+  const store = replacementStore(f);
+  const sent: string[] = [];
+  const unblockSecond = Promise.withResolvers<void>();
+  const castAudio = new CastAudio(store, { canReplacePinnedVoice: () => false, speak: async (request) => {
+    request.beforeAttempt?.();
+    sent.push(request.text);
+    if (request.text === 'Chapter 2') await unblockSecond.promise;
+    return { audio: Buffer.from(request.text), contentType: 'audio/wav', provider: 'mock', actualVoiceId: 'narrator',
+      accountId: 'mock', storageAllowed: true };
+  } });
+  const jobs = new AudioJobs(f.db, cast, { regeneration: store, storageEnabled: () => true, autoStart: false,
+    render: (request) => castAudio.renderJob(request) });
+  t.after(() => { jobs.close(); unblockSecond.resolve(); });
+  const ordinary = jobs.create(f.admin, { book_id: book.id, selection: { kind: 'range', start: 1, end: 1 } });
+  const manual = jobs.queueRegeneration(f.admin, book.id, { start: 1, end: 1_000,
+    expected_cast_revision_id: token.cast_revision_id, confirm: true });
+  assert.equal(manual.progress.chapters_total, 1_000);
+  assert.equal(manual.progress.chapters_planned, 0);
+  assert.equal(manual.progress.segments_total, 0);
+  jobs.startScheduler();
+  await until(() => sent.includes('Chapter 2'));
+  assert.equal(jobs.get(manual.id)?.progress.chapters_planned, 2);
+  assert.equal(jobs.get(manual.id)?.progress.chapters_completed, 1);
+  assert.equal(f.db.prepare("SELECT count(*) AS count FROM shared_audio_replacements WHERE state = 'staging'").get()?.count, 1);
+  assert.equal(jobs.get(ordinary.id)?.error, 'regeneration_overlap');
+  jobs.action(manual.id, 'cancel');
+  unblockSecond.resolve();
+  await status(jobs, ordinary.id, 'ready');
+  assert.deepEqual(sent, ['Chapter 1', 'Text for chapter 1.', 'Chapter 2']);
+  assert.equal(f.db.prepare("SELECT count(*) AS count FROM shared_audio_replacements WHERE state = 'staging'").get()?.count, 0);
+});
+
 const firstChapter = { kind: 'first', count: 1 };
 const normalVoice = (request: AudioJobRenderRequest) => request.preferredVoiceId ?? request.role ?? 'narrator';
 

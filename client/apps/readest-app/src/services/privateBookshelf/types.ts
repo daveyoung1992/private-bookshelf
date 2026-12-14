@@ -287,7 +287,8 @@ export type BookCastDraftInput = {
 export type BookCastRevision = BookCastDraftInput & { id: string; updated_at: string; stale_reason: 'content_changed' | 'analysis_changed' | null };
 export type BookCastAdmin = BookCastAvailability & {
   characters: Omit<AiCharacter, 'evidence'>[];
-  voice_options: Pick<Voice, 'id' | 'label' | 'language' | 'kind'>[];
+  voice_options: (Pick<Voice, 'id' | 'label' | 'language' | 'kind'> & { provider?: string })[];
+  outdated_voice_roles?: (string | null)[];
   analyzed_chapters?: number[];
   chapter_results?: { chapter_ordinal: number; analysis_ready: boolean; ready: boolean; reason: BookCastAvailability['reason'] }[];
   suggested?: BookCastDraftInput | null;
@@ -309,7 +310,22 @@ export type BookCastPlan = {
   content_version: number; cast_revision_id: string; parts: { start: number; end: number; character_id: string | null }[];
   next_offset: number | null;
 };
+export type BookCastBindingInput = {
+  content_version: number;
+  analysis_revision_id: string;
+  expected_revision_id: string | null;
+  character_id: string | null;
+  voice_id: string | null;
+};
 export type BookCastRegeneration = { start: number; end: number; character_id?: string | null };
+export type BookAudioChapter = {
+  chapter_ordinal: number; title: string; status: 'empty' | 'partial' | 'complete' | 'reclaimed' | 'failed';
+  segments: number; expected_segments: number | null; bytes: number;
+};
+export type BookAudioPage = {
+  total_chapters: number; chapters: BookAudioChapter[]; page: number; per_page: number;
+  filtered_total: number; content_version: number; cast_revision_id: string | null;
+};
 export type AudioJobScope = { mode: 'first'; first: number } | { mode: 'range'; start: number; end: number } | { mode: 'all' };
 export type AudioJobAction = 'pause' | 'resume' | 'cancel' | 'retry';
 export type AudioJob = {
@@ -321,6 +337,7 @@ export type AudioJob = {
   actions: AudioJobAction[];
   retry_count?: number;
   max_retries?: number;
+  regeneration?: { character_id?: string | null };
   replacement?: { chapter_ordinal: number; completed_segments: number; total_segments: number };
   progress: { chapters_total: number; chapters_planned: number; chapters_completed: number;
     segments_total: number; segments_completed: number; current_chapter_ordinal: number | null };

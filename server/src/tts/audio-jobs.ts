@@ -6,6 +6,7 @@ import { BookCastError, type BookCast, type BookCastPart, type BookCastPublicati
 import { DEFAULT_FORMAT } from './formats.ts';
 import { ManagedTtsRoutingError } from './managed-router.ts';
 import { TtsProviderError } from './provider.ts';
+import type { SharedAudio } from './shared-audio.ts';
 
 export type AudioJobSelection = { kind: 'first'; count: number }
   | { kind: 'range'; start: number; end: number } | { kind: 'all' };
@@ -18,6 +19,7 @@ export type AudioJobErrorCode = BookCastError['code'] | AudioJobWaitReason
   | 'storage_disabled' | 'storage_incomplete' | 'audio_job_not_found' | 'invalid_audio_job_action' | 'audio_job_inactive'
   | 'attempt_interrupted' | 'cast_superseded' | 'voice_pin_mismatch' | 'voice_replacement_limit' | 'voice_replacement_in_progress' | 'voice_replacement_expired'
   | 'voice_storage_disabled' | 'voice_not_found'
+  | 'regeneration_confirmation_required' | 'regeneration_overlap' | 'regeneration_unverified_range' | 'regeneration_ranges_changed'
   | 'auth' | 'unavailable' | 'timeout' | 'invalid_output' | 'render_failed';
 
 export class AudioJobError extends Error {
@@ -53,6 +55,9 @@ export class AudioJobVoiceUnavailable extends Error {
   }
 }
 
+export type AudioJobRegeneration = { start: number; end: number; character_id?: string | null;
+  expected_cast_revision_id: string; confirm: true };
+
 export type AudioJobDto = BookCastSharedToken & {
   id: string;
   book_id: string;
@@ -69,6 +74,7 @@ export type AudioJobDto = BookCastSharedToken & {
   updated_at: string;
   finished_at: string | null;
   actions: readonly AudioJobAction[];
+  regeneration?: Pick<AudioJobRegeneration, 'character_id'>;
   replacement?: { chapter_ordinal: number; completed_segments: number; total_segments: number };
   progress: {
     chapters_total: number;
@@ -83,8 +89,8 @@ export type AudioJobDto = BookCastSharedToken & {
 export type CanonicalAudioBoundary = BookCastPart & { source: BookCastSource };
 export type AudioJobChapter = BookCastPublication & { chapter_ordinal: number };
 export type AudioJobAnchor = AudioJobChapter & CanonicalAudioBoundary;
-export type AudioJobReplacement = { id: string; previousVoiceId: string };
-export type AudioJobReplacementStart = AudioJobReplacement & {
+export type AudioJobReplacement = { id: string; previousVoiceId?: string };
+export type AudioJobReplacementStart = Required<AudioJobReplacement> & {
   chapter: AudioJobChapter;
   role: string | null;
   anchors: readonly AudioJobAnchor[];
@@ -102,7 +108,7 @@ export type AudioJobRenderRequest = {
   role: string | null;
   preferredVoiceId?: string;
   keepVoice: boolean;
-  /** Stage under this ID, excluding the old voice; look up staged audio before any send. */
+  /** Stage under this ID. Automatic fallback also excludes the unavailable voice. */
   replacement?: AudioJobReplacement;
   castAssigned: true;
   background: true;
@@ -120,7 +126,7 @@ export type AudioJobOptions = {
   /** Look up stored audio first. Return only after the shared segment is durably available. */
   render: (request: AudioJobRenderRequest) => Promise<AudioJobRenderResult>;
   /** Synchronous, including during job creation. Return a currently usable shared reference. */
-  lookupSharedAudio?: (anchor: AudioJobAnchor, format: string) => { inherited?: boolean } | null | undefined;
+  lookupSharedAudio?: (anchor: AudioJobAnchor, format: string) => { inherited?: boolean; voice_independent?: true } | null | undefined;
   /** Synchronous. Return chapters with a verified complete canonical manifest for this publication. */
   getCompletedChapters?: (publication: BookCastPublication, format: string) => readonly number[];
   /** Identify partially cached chapters even if they have no previous job plan. */
@@ -135,6 +141,8 @@ export type AudioJobOptions = {
   onReplacementComplete?: (replacement: AudioJobReplacementPublication, user: User) => boolean;
   /** Synchronous, inside the queue's SQLite transaction. Remove only this staging ID's references and reservations. */
   onReplacementDiscard?: (id: string) => void;
+  regeneration?: Pick<SharedAudio, 'beginRegeneration' | 'cachedChapterKeys' | 'regenerationVoice'
+    | 'commitRegeneration' | 'discardReplacement'>;
   autoStart?: boolean;
 };
 
@@ -145,6 +153,7 @@ type JobRow = BookCastSharedToken & {
   language: string;
   format: string;
   selection_json: string;
+  regeneration_json: string | null;
   chapter_start: number;
   chapter_end: number;
   requested_by: string;
@@ -174,7 +183,7 @@ type ReplacementRow = {
   total_segments: number;
 };
 type AudioJobCast = Pick<BookCast, 'getSharedPlayback' | 'getSharedChapterResults' | 'assertSharedCurrent'
-  | 'planSharedChapter' | 'resolveSharedSegment'>;
+  | 'planSharedChapter' | 'resolveSharedSegment' | 'getAdmin' | 'regenerationMatcher'>;
 
 const LEASE_MS = 30_000;
 const POLL_MS = 1_000;
@@ -182,6 +191,7 @@ const MAX_WAITS = 8;
 const MAX_PROVIDER_RETRIES = 10;
 const RECOVERABLE_LEGACY_FAILURES = new Set<AudioJobErrorCode>(['unavailable', 'timeout', 'cast_changed']);
 const AUDIBLE_TEXT = /[\p{L}\p{N}\p{S}]/u;
+const REGENERATION_ROLE = 'regeneration';
 const ACTIONS: Record<AudioJobStatus, readonly AudioJobAction[]> = {
   queued: ['pause', 'cancel'], running: ['pause', 'cancel'], paused: ['resume', 'cancel'],
   waiting: ['pause', 'cancel'], failed: ['retry', 'cancel'], ready: [], canceled: [], superseded: [],
@@ -309,6 +319,7 @@ export class AudioJobs {
         db.exec('ALTER TABLE audio_jobs ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0');
       }
       if (!columns.some(({ name }) => name === 'automatic')) db.exec('ALTER TABLE audio_jobs ADD COLUMN automatic INTEGER');
+      if (!columns.some(({ name }) => name === 'regeneration_json')) db.exec('ALTER TABLE audio_jobs ADD COLUMN regeneration_json TEXT');
     });
     if (options.autoStart !== false) this.startScheduler();
   }
@@ -336,18 +347,35 @@ export class AudioJobs {
     return this.#create(user, parseCreate(input));
   }
 
+  queueRegeneration(admin: User, bookId: string, raw: unknown): AudioJobDto {
+    const { start, end, character_id, expected_cast_revision_id } = parseRegeneration(raw);
+    return this.#create(admin, { book_id: bookId, selection: { kind: 'range', start, end } },
+      { regeneration: { character_id, expected_cast_revision_id } });
+  }
+
   /** Recover legacy jobs after the caller has migrated shared references into the current publication. */
   ensureAutomatic(admin: User, bookId: string, { recover = false } = {}): AudioJobDto {
     return this.#create(admin, { book_id: bookId, selection: { kind: 'all' } }, { automatic: true, recover });
   }
 
   #create(user: User, { book_id, selection, format = DEFAULT_FORMAT }: AudioJobCreate,
-    { automatic = false, recover = false } = {}): AudioJobDto {
+    { automatic = false, recover = false, regeneration }: {
+      automatic?: boolean; recover?: boolean;
+      regeneration?: Pick<AudioJobRegeneration, 'character_id' | 'expected_cast_revision_id'>;
+    } = {}): AudioJobDto {
     const create = () => {
       const admin = this.#admin(user.id);
       this.#assertStorage();
       const token = this.#cast.getSharedPlayback(admin, book_id);
       const selectionJson = JSON.stringify(selection);
+      if (regeneration) {
+        this.#regenerationStore();
+        if (token.cast_revision_id !== regeneration.expected_cast_revision_id) throw new BookCastError('cast_changed');
+        const character = regeneration.character_id;
+        if (typeof character === 'string' && !this.#cast.getAdmin(book_id).characters.some(({ id }) => id === character)) {
+          throw new BookCastError('invalid_character', 400);
+        }
+      }
       if (automatic) {
         this.#supersede({ book_id, ...token }, format, selectionJson);
         const existing = this.#db.prepare(`SELECT * FROM audio_jobs WHERE book_id = ? AND content_version = ?
@@ -366,13 +394,16 @@ export class AudioJobs {
       const chapters = this.#db.prepare('SELECT ordinal FROM chapters WHERE book_id = ? ORDER BY ordinal')
         .all(book_id) as { ordinal: number }[];
       const [first, last] = selectedRange(chapters, selection);
+      if (regeneration) this.#assertRegenerationRange({ book_id, ...token }, first, last);
       const id = randomUUID();
       const now = new Date().toISOString();
       this.#db.prepare(`INSERT INTO audio_jobs (id, book_id, content_hash, content_version, analysis_revision_id,
-        cast_revision_id, language, format, selection_json, chapter_start, chapter_end, requested_by, automatic, status, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)`)
+        cast_revision_id, language, format, selection_json, chapter_start, chapter_end, requested_by, automatic,
+        regeneration_json, status, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)`)
         .run(id, book_id, book.contentHash, token.content_version, token.analysis_revision_id, token.cast_revision_id,
-          book.language, format, selectionJson, first, last, admin.id, Number(automatic), now, now);
+          book.language, format, selectionJson, first, last, admin.id, Number(automatic),
+          regeneration ? JSON.stringify({ character_id: regeneration.character_id }) : null, now, now);
       this.#db.prepare(`INSERT INTO audio_job_chapters (job_id, ordinal, content_hash)
         SELECT ?, ordinal, content_hash FROM chapters WHERE book_id = ? AND ordinal BETWEEN ? AND ?`)
         .run(id, book_id, first, last);
@@ -382,6 +413,21 @@ export class AudioJobs {
     const job = this.#db.isTransaction ? create() : withImmediateTransaction(this.#db, create);
     this.#wake();
     return job;
+  }
+
+  #regenerationStore(): NonNullable<AudioJobOptions['regeneration']> {
+    if (!this.#options.regeneration) throw new AudioJobError('storage_disabled', 503);
+    return this.#options.regeneration;
+  }
+
+  #assertRegenerationRange(publication: BookCastPublication, first: number, last: number, exceptId = ''): void {
+    const { book_id, content_version, analysis_revision_id, cast_revision_id } = publication;
+    if (this.#db.prepare(`SELECT 1 FROM audio_jobs WHERE book_id = ? AND content_version = ? AND analysis_revision_id = ?
+      AND cast_revision_id = ? AND chapter_start <= ? AND chapter_end >= ? AND id <> ? AND regeneration_json IS NOT NULL
+      AND (status IN ('queued', 'running', 'waiting', 'paused') OR (status = 'failed' AND EXISTS (
+        SELECT 1 FROM audio_job_replacements WHERE job_id = audio_jobs.id AND published = 0
+      )))`).get(book_id, content_version,
+      analysis_revision_id, cast_revision_id, last, first, exceptId)) throw new AudioJobError('regeneration_overlap');
   }
 
   #supersede(publication: BookCastPublication, format: string, selectionJson: string): void {
@@ -395,9 +441,7 @@ export class AudioJobs {
       AND (status <> 'ready' OR automatic = 1 OR (automatic IS NULL AND selection_json = ?))
       AND (content_version <> ? OR analysis_revision_id <> ? OR cast_revision_id <> ?) RETURNING id`)
       .all(now, now, book_id, format, selectionJson, content_version, analysis_revision_id, cast_revision_id);
-    if (this.#options.onReplacementDiscard) {
-      for (const { id } of old) this.#discardReplacement(String(id));
-    }
+    for (const { id } of old) this.#discardReplacement(String(id));
   }
 
   #recoverAutomatic(admin: User, job: JobRow): void {
@@ -432,7 +476,8 @@ export class AudioJobs {
     const protectedOrdinal = protectCursor ? replacementOrdinal ?? chapters.find(({ ordinal }) => ready.has(ordinal))?.ordinal : undefined;
     const source = this.#db.prepare(`SELECT c.job_id FROM audio_job_chapters c JOIN audio_jobs j ON j.id = c.job_id
       WHERE j.book_id = ? AND j.content_version = ? AND j.analysis_revision_id = ? AND j.format = ? AND j.language = ?
-        AND c.ordinal = ? AND c.content_hash = ? AND c.planned = 1 AND c.job_id <> ? ORDER BY j.rowid DESC LIMIT 1`);
+        AND j.regeneration_json IS NULL AND c.ordinal = ? AND c.content_hash = ? AND c.planned = 1 AND c.job_id <> ?
+      ORDER BY j.rowid DESC LIMIT 1`);
     const setCompleted = this.#db.prepare('UPDATE audio_job_segments SET completed = 1 WHERE job_id = ? AND ordinal = ? AND position = ?');
     const completeChapter = this.#db.prepare('UPDATE audio_job_chapters SET completed = 1 WHERE job_id = ? AND ordinal = ?');
     let shared = complete.size > 0;
@@ -483,7 +528,16 @@ export class AudioJobs {
       if (!job) throw new AudioJobError('audio_job_not_found', 404);
       if (!ACTIONS[job.status].includes(action)) throw new AudioJobError('invalid_audio_job_action');
       if (action === 'resume' || action === 'retry') this.#assertStorage();
-      if (action === 'retry' && job.error === 'voice_replacement_expired') this.#restartReplacement(job);
+      if (job.regeneration_json && (action === 'resume' || action === 'retry')) {
+        this.#assertCurrent(job);
+        this.#assertRegenerationRange(job, job.chapter_start, job.chapter_end, id);
+      }
+      if (action === 'retry' && job.error === 'voice_replacement_expired') {
+        if (job.regeneration_json) {
+          const replacement = this.#replacement(id);
+          if (replacement) this.#resetRegeneration(job, replacement);
+        } else this.#restartReplacement(job);
+      }
       const status = action === 'resume' && job.retry_at !== null ? 'waiting'
         : action === 'resume' && job.owner ? 'running' : NEXT_STATUS[action];
       const preserveWait = (action === 'pause' || action === 'resume') && job.retry_at !== null;
@@ -527,8 +581,11 @@ export class AudioJobs {
   #discardReplacement(jobId: string): void {
     const replacement = this.#replacement(jobId);
     if (!replacement) return;
-    if (!this.#options.onReplacementDiscard) throw new AudioJobError('storage_disabled');
-    this.#options.onReplacementDiscard(replacement.id);
+    if (replacement.role_key === REGENERATION_ROLE) this.#regenerationStore().discardReplacement(replacement.id);
+    else {
+      if (!this.#options.onReplacementDiscard) throw new AudioJobError('storage_disabled');
+      this.#options.onReplacementDiscard(replacement.id);
+    }
     this.#db.prepare('DELETE FROM audio_job_replacements WHERE id = ?').run(replacement.id);
   }
 
@@ -550,6 +607,7 @@ export class AudioJobs {
     if (error === 'chapter_analysis_pending' || error === 'chapter_cast_pending') chapters.current_chapter_ordinal = null;
     return { id, book_id, content_version, analysis_revision_id, cast_revision_id, format, chapter_start, chapter_end,
       selection: JSON.parse(row.selection_json) as AudioJobSelection, status, error, retry_at: retry_at === null ? null : new Date(retry_at).toISOString(),
+      ...(row.regeneration_json && { regeneration: JSON.parse(row.regeneration_json) as AudioJobDto['regeneration'] }),
       ...(retry_count > 0 && { retry_count, max_retries: MAX_PROVIDER_RETRIES }),
       created_at, updated_at, finished_at, actions: [...ACTIONS[status]], progress: { ...chapters, ...segments },
       ...(replacement && { replacement: { chapter_ordinal: replacement.ordinal, completed_segments: replacement.cursor,
@@ -670,9 +728,11 @@ export class AudioJobs {
       const chapters = this.#cast.getSharedChapterResults(admin, job.book_id, job);
       const ready = chapters.filter(({ ready }) => ready).map(({ chapter_ordinal }) => chapter_ordinal);
       // Finish a planned chapter first so an interrupted send still refers to its original segment.
+      const blocked = job.regeneration_json || job.attempt_started ? [] : this.#regeneratingOrdinals(job);
       const row = this.#db.prepare(`SELECT ordinal, content_hash, planned FROM audio_job_chapters
         WHERE job_id = ? AND completed = 0 AND ordinal IN (SELECT value FROM json_each(?))
-        ORDER BY planned DESC, ordinal LIMIT 1`).get(job.id, JSON.stringify(ready)) as ChapterRow | undefined;
+          AND ordinal NOT IN (SELECT value FROM json_each(?))
+        ORDER BY planned DESC, ordinal LIMIT 1`).get(job.id, JSON.stringify(ready), JSON.stringify(blocked)) as ChapterRow | undefined;
       if (!row) {
         const pending = this.#db.prepare('SELECT ordinal FROM audio_job_chapters WHERE job_id = ? AND completed = 0')
           .all(job.id) as Array<{ ordinal: number }>;
@@ -682,16 +742,31 @@ export class AudioJobs {
         }
         if (job.attempt_started) throw new AudioJobError('attempt_interrupted');
         const now = Date.now();
-        this.#db.prepare(`UPDATE audio_jobs SET status = 'waiting', error = 'chapter_analysis_pending', retry_at = ?, updated_at = ? WHERE id = ?`)
-          .run(now + POLL_MS, new Date(now).toISOString(), job.id);
+        const blockedReady = new Set(blocked.filter((ordinal) => ready.includes(ordinal)));
+        const reason = pending.some(({ ordinal }) => blockedReady.has(ordinal)) ? 'regeneration_overlap' : 'chapter_analysis_pending';
+        this.#db.prepare(`UPDATE audio_jobs SET status = 'waiting', error = ?, retry_at = ?, updated_at = ? WHERE id = ?`)
+          .run(reason, now + POLL_MS, new Date(now).toISOString(), job.id);
         return;
       }
       const { ordinal } = row;
+      if (job.regeneration_json) {
+        this.#planRegeneration(admin, job, row);
+        return;
+      }
       if (!row.planned) this.#planChapter(admin, job, row);
       const segment = this.#db.prepare(`SELECT position, source, start, end, character_id FROM audio_job_segments
         WHERE job_id = ? AND ordinal = ? AND completed = 0 ORDER BY position LIMIT 1`).get(job.id, ordinal) as SegmentRow | undefined;
       return { ordinal, segment };
     });
+  }
+
+  #regeneratingOrdinals(job: JobRow): number[] {
+    return this.#db.prepare(`SELECT DISTINCT c.ordinal FROM audio_jobs j JOIN audio_job_chapters c ON c.job_id = j.id
+      WHERE j.book_id = ? AND j.content_version = ? AND j.analysis_revision_id = ? AND j.cast_revision_id = ?
+        AND j.regeneration_json IS NOT NULL AND j.status IN ('queued', 'running', 'paused', 'waiting')
+        AND c.completed = 0 AND c.ordinal BETWEEN ? AND ?`)
+      .all(job.book_id, job.content_version, job.analysis_revision_id, job.cast_revision_id, job.chapter_start, job.chapter_end)
+      .map(({ ordinal }) => Number(ordinal));
   }
 
   #planChapter(admin: User, job: JobRow, { ordinal, content_hash }: ChapterRow): void {
@@ -702,6 +777,82 @@ export class AudioJobs {
       VALUES (?, ?, ?, ?, ?, ?, ?)`);
     for (const [position, part] of boundaries.entries()) insert.run(job.id, ordinal, position, part.source, part.start, part.end, part.character_id);
     this.#db.prepare('UPDATE audio_job_chapters SET planned = 1 WHERE job_id = ? AND ordinal = ?').run(job.id, ordinal);
+  }
+
+  #regenerationBoundaries(admin: User, job: JobRow, chapter: AudioJobChapter,
+    canonical: readonly CanonicalAudioBoundary[]): CanonicalAudioBoundary[] {
+    const { character_id: character } = JSON.parse(job.regeneration_json!) as Pick<AudioJobRegeneration, 'character_id'>;
+    const match = character === undefined ? undefined : this.#cast.regenerationMatcher(chapter);
+    const matches = (range: Pick<AudioJobAnchor, 'source' | 'start' | 'end'>) =>
+      character === undefined || match?.({ ...range, chapter_ordinal: chapter.chapter_ordinal }).includes(character);
+    const key = ({ source, start, end }: Pick<AudioJobAnchor, 'source' | 'start' | 'end'>) => JSON.stringify([source, start, end]);
+    const selected = new Map(canonical.filter(matches).map((part) => [key(part), part]));
+    for (const { source = 'text', start, end } of this.#regenerationStore().cachedChapterKeys(chapter)) {
+      const range = { source, start, end };
+      const id = key(range);
+      if (selected.has(id) || !matches(range)) continue;
+      const result = this.#cast.resolveSharedSegment(admin, job.book_id, { ...chapter, ...range });
+      const part = result.parts[0];
+      if (result.next_offset !== null || result.parts.length !== 1 || !part?.text.trim()) {
+        throw new AudioJobError('regeneration_unverified_range');
+      }
+      selected.set(id, { ...range, character_id: part.character_id });
+    }
+    return [...selected.values()];
+  }
+
+  #planRegeneration(admin: User, job: JobRow, { ordinal, content_hash }: ChapterRow): void {
+    const chapter = jobChapter(job, ordinal);
+    const source = getChapter(this.#db, job.book_id, ordinal);
+    if (source?.contentHash !== content_hash) throw new BookCastError('content_changed');
+    const canonical = canonicalChapterBoundaries(this.#cast, admin, job.book_id, job, source, job.language);
+    const segments = this.#regenerationBoundaries(admin, job, chapter, canonical);
+    this.#db.prepare('UPDATE audio_job_chapters SET planned = 1, completed = ? WHERE job_id = ? AND ordinal = ?')
+      .run(Number(segments.length === 0), job.id, ordinal);
+    if (!segments.length) return;
+    const id = randomUUID();
+    if (!this.#regenerationStore().beginRegeneration(id, chapter, segments.map((part) => ({ ...chapter, ...part })))) {
+      throw new AudioJobWait('capacity');
+    }
+    const insert = this.#db.prepare(`INSERT INTO audio_job_segments (job_id, ordinal, position, source, start, end, character_id)
+      VALUES (?, ?, ?, ?, ?, ?, ?)`);
+    for (const [position, { source, start, end, character_id }] of segments.entries()) {
+      insert.run(job.id, ordinal, position, source, start, end, character_id);
+    }
+    this.#db.prepare(`INSERT INTO audio_job_replacements (id, job_id, ordinal, book_id, content_version, cast_revision_id,
+      format, role_key, previous_voice_id, positions_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', ?)`)
+      .run(id, job.id, ordinal, job.book_id, job.content_version, job.cast_revision_id, job.format, REGENERATION_ROLE,
+        JSON.stringify(segments.map((_part, position) => position)));
+  }
+
+  #resetRegeneration(job: JobRow, replacement: ReplacementRow): void {
+    this.#discardReplacement(job.id);
+    this.#db.prepare('DELETE FROM audio_job_segments WHERE job_id = ? AND ordinal = ?').run(job.id, replacement.ordinal);
+    this.#db.prepare('UPDATE audio_job_chapters SET planned = 0 WHERE job_id = ? AND ordinal = ?').run(job.id, replacement.ordinal);
+  }
+
+  #publishRegeneration(admin: User, job: JobRow, chapter: AudioJobChapter, replacement: ReplacementRow): void {
+    const anchors = this.#replacementAnchors(job, chapter, replacement);
+    const verified = this.#regenerationBoundaries(admin, job, chapter, anchors).map((part) => ({ ...chapter, ...part }));
+    const { character_id: character } = JSON.parse(job.regeneration_json!) as Pick<AudioJobRegeneration, 'character_id'>;
+    const result = this.#regenerationStore().commitRegeneration(replacement.id, chapter, verified, {
+      wholeChapter: character === undefined, preserveNarrationPin: typeof character === 'string',
+    });
+    if (result === 'expired') throw new AudioJobError('voice_replacement_expired');
+    if (result === 'writing') throw new AudioJobWait('capacity');
+    if (result === 'ranges_changed') {
+      this.#resetRegeneration(job, replacement);
+      this.#finish(job.id, 'failed', 'regeneration_ranges_changed');
+      return;
+    }
+    if (result === 'incomplete') {
+      this.#db.prepare('UPDATE audio_job_replacements SET cursor = 0 WHERE id = ?').run(replacement.id);
+      this.#finish(job.id, 'failed', 'storage_incomplete');
+      return;
+    }
+    this.#db.prepare('DELETE FROM audio_job_replacements WHERE id = ?').run(replacement.id);
+    this.#db.prepare('UPDATE audio_job_segments SET completed = 1 WHERE job_id = ? AND ordinal = ?').run(job.id, replacement.ordinal);
+    this.#db.prepare('UPDATE audio_job_chapters SET completed = 1 WHERE job_id = ? AND ordinal = ?').run(job.id, replacement.ordinal);
   }
 
   async #runSegment(job: JobRow, signal: AbortSignal): Promise<void> {
@@ -717,7 +868,8 @@ export class AudioJobs {
     const { position, ...boundary } = segment;
     const admin = this.#guard(job, signal, ordinal);
     const anchor: AudioJobAnchor = { ...chapter, ...boundary };
-    if (!replacement && this.#options.lookupSharedAudio?.(anchor, job.format)?.inherited) {
+    const cached = replacement ? null : this.#options.lookupSharedAudio?.(anchor, job.format);
+    if (cached?.inherited || cached?.voice_independent) {
       withImmediateTransaction(this.#db, () => {
         this.#guard(job, signal, ordinal);
         this.#advanceSegment(job.id, ordinal, position);
@@ -725,11 +877,13 @@ export class AudioJobs {
       return;
     }
     const { role, text, voiceId } = this.#resolvePart(admin, anchor);
-    const preferred = replacement ? replacement.actual_voice_id ?? undefined : this.getChapterVoicePin(anchor, job.format, role);
+    const regeneration = replacement?.role_key === REGENERATION_ROLE;
+    const preferred = regeneration ? this.#regenerationStore().regenerationVoice(replacement.id, JSON.stringify(role))
+      : replacement ? replacement.actual_voice_id ?? undefined : this.getChapterVoicePin(anchor, job.format, role);
     const checkReplacement = () => {
       if (replacement) {
         const pin = this.getChapterVoicePin(chapter, job.format, role);
-        if (pin !== replacement.previous_voice_id || replacement.role_key !== JSON.stringify(role)) {
+        if (!regeneration && (pin !== replacement.previous_voice_id || replacement.role_key !== JSON.stringify(role))) {
           throw new AudioJobError('voice_pin_mismatch');
         }
         if (this.#leased(job.id).status === 'canceled') throw new AudioJobError('audio_job_inactive');
@@ -742,7 +896,7 @@ export class AudioJobs {
       if (!actualVoiceId || (pin && actualVoiceId !== pin) || actualVoiceId === replacement?.previous_voice_id) {
         throw new AudioJobError('voice_pin_mismatch');
       }
-      if (replacement && !preferred) {
+      if (replacement && !regeneration && !preferred) {
         // Preserve the selected voice even if the store write succeeds and the queue loses its lease before acknowledging it.
         const saved = this.#db.prepare(`UPDATE audio_job_replacements SET actual_voice_id = ? WHERE id = ? AND published = 0
           AND (actual_voice_id IS NULL OR actual_voice_id = ?) AND EXISTS (
@@ -757,6 +911,7 @@ export class AudioJobs {
       checkReplacement();
       // The previous lease may have sent this segment. Only a durable result can advance it automatically.
       if (job.attempt_started) throw new AudioJobError('attempt_interrupted');
+      if (!replacement && this.#regeneratingOrdinals(job).includes(ordinal)) throw new AudioJobWait('capacity');
       this.#db.prepare('UPDATE audio_jobs SET attempt_started = 1 WHERE id = ?').run(job.id);
     });
     let rendered: AudioJobRenderResult;
@@ -764,7 +919,7 @@ export class AudioJobs {
       rendered = await this.#options.render({
         anchor, bookId: job.book_id, userId: admin.id, text, voiceId,
         role, rate: 1, format: job.format, preferredVoiceId: preferred, keepVoice: preferred !== undefined,
-        replacement: replacement && { id: replacement.id, previousVoiceId: replacement.previous_voice_id },
+        replacement: replacement && { id: replacement.id, previousVoiceId: regeneration ? undefined : replacement.previous_voice_id },
         castAssigned: true, background: true, requireStorage: true, signal, beforeAttempt, beforeCommit,
       });
     } catch (error) {
@@ -837,7 +992,8 @@ export class AudioJobs {
       if (prior) throw new AudioJobError(prior.published ? 'voice_replacement_limit' : 'voice_replacement_in_progress');
       const castRoles = new Map<string | null, string | null>([[null, null]]);
       const segments = this.#chapterSegments(job.id, ordinal).filter(({ position: _position, ...part }) => {
-        if (this.#options.lookupSharedAudio?.({ ...chapter, ...part }, job.format)?.inherited) return false;
+        const cached = this.#options.lookupSharedAudio?.({ ...chapter, ...part }, job.format);
+        if (cached?.inherited || cached?.voice_independent) return false;
         if (role !== null) return part.character_id === role;
         // An unassigned character can also use the narration voice throughout the chapter.
         if (!castRoles.has(part.character_id)) {
@@ -891,6 +1047,10 @@ export class AudioJobs {
     withImmediateTransaction(this.#db, () => {
       const admin = this.#guard(job, signal, chapter.chapter_ordinal);
       if (this.#leased(job.id).status !== 'running') return;
+      if (replacement.role_key === REGENERATION_ROLE) {
+        this.#publishRegeneration(admin, job, chapter, replacement);
+        return;
+      }
       const publish = this.#options.onReplacementComplete;
       if (!publish) throw new AudioJobError('storage_disabled');
       const { id, actual_voice_id: actualVoiceId, previous_voice_id: previousVoiceId, positions_json } = replacement;
@@ -978,6 +1138,19 @@ export class AudioJobs {
 function jobChapter(job: JobRow, ordinal: number): AudioJobChapter {
   return { book_id: job.book_id, content_version: job.content_version, analysis_revision_id: job.analysis_revision_id,
     cast_revision_id: job.cast_revision_id, chapter_ordinal: ordinal };
+}
+
+function parseRegeneration(raw: unknown): AudioJobRegeneration {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new AudioJobError('invalid_audio_job', 400);
+  const { start, end, character_id, expected_cast_revision_id, confirm } = raw as Record<string, unknown>;
+  if (confirm !== true) throw new AudioJobError('regeneration_confirmation_required', 400);
+  if (Object.keys(raw).some((key) => !['start', 'end', 'character_id', 'expected_cast_revision_id', 'confirm'].includes(key)) ||
+      typeof expected_cast_revision_id !== 'string' || !expected_cast_revision_id.trim()) throw new AudioJobError('invalid_audio_job', 400);
+  if (character_id !== undefined && character_id !== null && (typeof character_id !== 'string' || !character_id.trim())) {
+    throw new BookCastError('invalid_character', 400);
+  }
+  if (!positiveInteger(start) || !positiveInteger(end) || start > end) throw new AudioJobError('invalid_selection', 400);
+  return { start, end, character_id, expected_cast_revision_id, confirm };
 }
 
 function parseCreate(input: unknown): AudioJobCreate {

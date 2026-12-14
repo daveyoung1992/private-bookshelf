@@ -108,6 +108,15 @@ try {
   const admin = await login('admin', 'dev-admin-change-me', 'zh-CN');
   const link = (name) => admin.getByRole('link', { name, exact: true });
   const button = (name) => admin.getByRole('button', { name, exact: true });
+  const choose = async (role, voice) => {
+    await button(`${role}的音色`).click();
+    await admin.getByRole('combobox', { name: `搜索${role}的音色`, exact: true }).fill(voice);
+    await admin.getByRole('option', { name: new RegExp(voice) }).click();
+  };
+  const save = async (role) => {
+    await button(`保存${role}的配音`).click();
+    await admin.getByRole('status').filter({ hasText: `${role}的配音已保存。` }).waitFor();
+  };
   await link('后台管理（书籍 / 用户）').click();
   const nav = admin.getByRole('navigation', { name: '后台导航' });
   const go = (name) => nav.getByRole('link', { name, exact: true }).click();
@@ -142,34 +151,61 @@ try {
   await admin.getByText('林舟说', { exact: true }).first().waitFor();
   assert.equal(calls.length, 0, 'analysis cannot start synthesis before the cast is confirmed');
   await link('角色配音').click();
-  await admin.getByRole('combobox', { name: /旁白/ }).selectOption('narrator-voice');
-  await admin.getByRole('combobox', { name: /林舟/ }).selectOption({ label: '林舟音色组 · 音色组 · zh-CN' });
-  await admin.getByRole('combobox', { name: /小秋/ }).selectOption('support-voice');
+  await choose('旁白', '温和旁白');
+  await save('旁白');
+  await choose('林舟', '林舟音色组');
+  await save('林舟');
+  await choose('小秋', '清亮女声');
+  await save('小秋');
+
+  await admin.setViewportSize({ width: 390, height: 844 });
+  await button('小秋的音色').click();
+  const search = admin.getByRole('combobox', { name: '搜索小秋的音色', exact: true });
+  await search.fill('zh-CN');
+  await admin.getByRole('option', { name: /清亮女声/ }).hover();
+  const candidate = button('试听候选 · 温和旁白');
+  await candidate.hover();
+  await candidate.click();
+  const candidateDialog = admin.getByRole('dialog', { name: '试听 · 小秋', exact: true });
+  await candidateDialog.getByText(/温和旁白/).waitFor().catch(async (error) => {
+    console.error('candidate audition', await admin.getByRole('dialog').allTextContents());
+    await admin.screenshot({ path: '/tmp/pbs-cast-candidate-debug.png' });
+    throw error;
+  });
+  assert.equal(await admin.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  await admin.screenshot({ path: '/tmp/pbs-admin-cast-preview-390.png' });
+  await candidateDialog.getByRole('button', { name: '关闭', exact: true }).click();
+  assert.match(await button('小秋的音色').innerText(), /清亮女声/);
+  assert.equal(await button('保存小秋的配音').count(), 0);
+  assert.equal(calls.length, 0, 'opening a candidate preview alone must not synthesize');
+  await admin.setViewportSize({ width: 900, height: 740 });
+
   const defaultLine = admin.waitForResponse((response) => new URL(response.url()).pathname.endsWith('/cast/preview') && response.request().method() === 'GET');
-  await button('试听 小秋').click();
+  await button('试听小秋').click();
   const sampleResponse = await defaultLine;
   assert.equal(sampleResponse.status(), 200);
   assert.deepEqual(await sampleResponse.json(), { text: '请跟我来。', source: 'dialogue' });
-  const audition = admin.getByRole('region', { name: '试听 小秋', exact: true });
+  const audition = admin.getByRole('dialog', { name: '试听 · 小秋', exact: true });
   const sample = audition.getByRole('textbox', { name: /试听文本/ });
-  await audition.getByText(/默认文本来源.*台词/).waitFor();
-  assert.equal(await sample.inputValue(), '请跟我来。');
+  await audition.getByRole('textbox', { name: /试听文本/ }).filter({ visible: true }).waitFor();
+  await admin.waitForFunction(() => document.querySelector('[role=dialog] textarea')?.value === '请跟我来。');
   for (const text of ['', '请在门口等我。']) {
     await sample.fill(text);
     const audio = admin.waitForResponse((response) => response.url().endsWith('/cast/preview') && response.request().method() === 'POST');
-    await audition.getByRole('button', { name: '生成试听', exact: true }).click();
+    await audition.getByRole('button', { name: /^(试听|重新试听)$/ }).click();
     assert.equal((await audio).status(), 200);
     await audition.locator('audio').waitFor();
+    const stop = audition.getByRole('button', { name: '停止', exact: true });
+    if (await stop.count()) await stop.click();
   }
   assert.deepEqual(calls.splice(0).map(({ speaker, text }) => [speaker, text]), [
     ['internal-support', '请跟我来。'], ['internal-support', '请在门口等我。'],
   ]);
   assert.equal(db.prepare('SELECT count(*) AS n FROM audio_jobs').get().n, 0);
-  await audition.getByRole('button', { name: '关闭试听', exact: true }).click();
-  await button('保存草稿').click();
-  await button('确认发布').click();
-  await button('发布配音修订').click();
-  await admin.getByRole('status').filter({ hasText: /^配音已确认。/ }).waitFor();
+  await audition.getByRole('button', { name: '关闭', exact: true }).click();
+  await button('启用分角色朗读').click();
+  await button('确认启用').click();
+  await admin.getByRole('status').filter({ hasText: /^分角色朗读已启用。/ }).waitFor();
   await admin.screenshot({ path: '/tmp/pbs-book-cast.png', fullPage: true });
   await go('音频预生成');
   await admin.getByText(/第 1 章换声重做 · 0 \/ 2 段/).waitFor();
@@ -257,12 +293,11 @@ try {
   await go('书库');
   await link(`管理《${title}》`).click();
   await link('角色配音').click();
-  await admin.getByRole('combobox', { name: /旁白/ }).selectOption('support-voice');
-  await admin.getByRole('combobox', { name: /小秋的音色/ }).selectOption('narrator-voice');
-  await button('保存草稿').click();
-  await button('确认发布').click();
-  await button('发布配音修订').click();
-  await admin.getByRole('status').filter({ hasText: /^配音已确认。/ }).waitFor();
+  await choose('旁白', '清亮女声');
+  await choose('小秋', '温和旁白');
+  await save('旁白');
+  assert.equal(await button('保存小秋的配音').isVisible(), true);
+  await save('小秋');
   await admin.screenshot({ path: '/tmp/pbs-cast-chapter-handover.png', fullPage: true });
 
   await otherButton('Voice').click();
@@ -279,17 +314,20 @@ try {
   assert.ok(calls.some(({ text, path }) => text === '第二章 来信' && path === '/narrator/api/synthesis'));
   assert.ok(!calls.some(({ text, path }) => text === '第二章 来信' && path === '/support/api/synthesis'),
     'publishing a cast change must leave completed speech alone');
-  const regeneration = admin.getByRole('region', { name: '重新生成音频', exact: true });
+  await link('重生成小秋的音频').click();
+  const regeneration = admin.getByRole('dialog');
+  await regeneration.getByRole('button', { name: '全部章节', exact: true }).click();
+  assert.equal(await regeneration.getByLabel('起始章').inputValue(), '1');
+  assert.equal(await regeneration.getByLabel('结束章').inputValue(), '2');
   await regeneration.getByLabel('起始章').fill('1');
   await regeneration.getByLabel('结束章').fill('1');
-  await regeneration.getByRole('combobox', { name: '发声对象' }).selectOption({ label: '小秋' });
-  await regeneration.getByRole('button', { name: '重新生成音频', exact: true }).click();
   const beforeManual = calls.length;
-  const published = admin.waitForResponse((response) => response.url().endsWith('/cast/regenerate') && response.status() === 200);
+  const queued = admin.waitForResponse((response) => response.url().endsWith('/cast/regeneration') && response.status() === 202);
   await regeneration.getByRole('button', { name: '确认重生成', exact: true }).click();
-  const refreshedCast = (await (await published).json()).cast_revision_id;
-  await go('音频预生成');
-  await admin.getByRole('row').filter({ hasText: refreshedCast.slice(0, 8) }).getByText('生成完成', { exact: true }).waitFor();
+  const { job_id: jobId } = await (await queued).json();
+  await admin.waitForURL(`**/admin.html#audio-jobs/*/${jobId}`);
+  await admin.getByRole('region', { name: '当前音频任务' }).getByText('生成完成', { exact: true }).waitFor();
+  await admin.screenshot({ path: '/tmp/pbs-admin-cast-regeneration-task.png' });
   assert.deepEqual(calls.slice(beforeManual).map(({ path, text }) => [path, text]), [['/narrator/api/synthesis', '请跟我来。']],
     'manual regeneration synthesizes only the selected role in the selected chapter');
   const ungranted = await login('cast-ungranted', passphrase, 'en-US');

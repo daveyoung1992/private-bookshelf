@@ -17,7 +17,7 @@ import type {
   AccessPreview, AccessSettings, AdminBook, AdminUser, BookCategory, BookDeletionInput, BookGroup, BookVersions, CleanupProfile, CleanupProfileInput,
   AiAccount, AiAccountConfig, AiAccountConfigInput, AiBookPolicy, AiCatalogAccount, AiJob, AiJobAction, AiJobDetail, AiModel, AiProbe, AiRevision, AiSelection,
   AudioCleanupResult, AudioJob, AudioJobAction, AudioJobScope, AudioStorage, AuditFilters, AuditPage,
-  BookCastActivity, BookCastAdmin, BookCastAvailability, BookCastDraftInput, BookCastPlan, BookCastPlanInput, BookCastRangeInput, BookCastRegeneration,
+  BookAudioPage, BookCastActivity, BookCastAdmin, BookCastAvailability, BookCastBindingInput, BookCastDraftInput, BookCastPlan, BookCastPlanInput, BookCastRangeInput, BookCastRegeneration,
   EpubImportPreview, ImportedBook, ProviderUsageConfig, ProviderUsageConfigInput, ProviderUsageSnapshot,
   PublicUser, ReaderStatePatch, ReaderStateSnapshot, SpeakOptions, TxtCleanupRule, TxtImportPreview, TxtPreviewSettings, Voice,
   TtsAccount, TtsAccountConfig, TtsAccountConfigInput, TtsManagedUsage, TtsReconciliationOutcome, TtsUsageAttempt, TtsVisibility, TtsVoiceConfigInput, TtsVoiceCreate, TtsVoiceGroup, TtsVoiceGroupDraft,
@@ -635,6 +635,32 @@ export class PrivateBookshelfApi {
     return this.request(`/api/admin/tts/books/${encodeURIComponent(bookId)}/cast`, { cache: 'no-store' });
   }
 
+  adminSaveBookCastBinding(bookId: string, input: BookCastBindingInput): Promise<BookCastAdmin> {
+    return this.request(`/api/admin/tts/books/${encodeURIComponent(bookId)}/cast/binding`, {
+      method: 'PUT', body: JSON.stringify(input), redirect: 'error',
+    });
+  }
+
+  adminSaveBookCastFallback(bookId: string, input: Pick<BookCastBindingInput, 'content_version' | 'analysis_revision_id' | 'expected_revision_id'>
+    & Pick<BookCastDraftInput, 'fallback'>): Promise<BookCastAdmin> {
+    return this.request(`/api/admin/tts/books/${encodeURIComponent(bookId)}/cast/fallback`, {
+      method: 'PUT', body: JSON.stringify(input), redirect: 'error',
+    });
+  }
+
+  adminBookAudio(bookId: string, { page, status, signal }: {
+    page?: number; status?: string; signal?: AbortSignal;
+  } = {}): Promise<BookAudioPage> {
+    return this.request(`/api/admin/tts/books/${encodeURIComponent(bookId)}/audio`, { signal, cache: 'no-store' },
+      true, false, { page: page === undefined ? undefined : String(page), status });
+  }
+
+  adminQueueBookCastRegeneration(bookId: string, scope: BookCastRegeneration & { expected_cast_revision_id: string }): Promise<{ job_id: string }> {
+    return this.request(`/api/admin/tts/books/${encodeURIComponent(bookId)}/cast/regeneration`, {
+      method: 'POST', body: JSON.stringify({ ...scope, confirm: true }), redirect: 'error',
+    });
+  }
+
   adminSaveBookCast(bookId: string, input: BookCastDraftInput, publish = false): Promise<BookCastAdmin> {
     return this.request(`/api/admin/tts/books/${encodeURIComponent(bookId)}/cast`, {
       method: 'PUT', body: JSON.stringify({ ...input, publish }),
@@ -656,6 +682,10 @@ export class PrivateBookshelfApi {
   async adminAudioJobs(bookId?: string): Promise<AudioJob[]> {
     return (await this.request<{ jobs: AudioJob[] }>('/api/admin/tts/audio-jobs', { cache: 'no-store' },
       true, false, { book_id: bookId })).jobs;
+  }
+
+  async adminAudioJob(id: string): Promise<AudioJob> {
+    return (await this.request<{ job: AudioJob }>(`/api/admin/tts/audio-jobs/${encodeURIComponent(id)}`, { cache: 'no-store' })).job;
   }
 
   async adminStartAudioJob(bookId: string, scope: AudioJobScope): Promise<AudioJob> {

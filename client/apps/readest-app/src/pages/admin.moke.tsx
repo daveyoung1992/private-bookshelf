@@ -262,6 +262,8 @@ export default function AdminPage() {
   const [section, pathId, subpage, detailId] = route.split('/');
   const bookTab = subpage === 'versions' || subpage === 'characters' || subpage === 'cast' || subpage === 'audio'
     ? subpage : undefined;
+  const regenerateSubject = bookTab === 'audio' && detailId === 'regenerate' ? decodeId(route.split('/')[4]) : '';
+  const regenerateCharacter = regenerateSubject === 'narration' ? null : regenerateSubject || undefined;
   const current = section === 'manual' ? 'books' : section === 'new-user' ? 'users' : section === 'new-group' ? 'collections'
     : section === 'analysis-settings' ? 'ai-providers' : section;
   const crumb = navigation.find(({ route: item }) => item === current)?.label ?? '管理后台';
@@ -286,7 +288,8 @@ export default function AdminPage() {
     }
     if (section === 'tts-usage') content = <AdminTtsUsage api={api} />;
     if (section === 'audit' && !pathId) content = <AdminAudit api={api} />;
-    if (section === 'audio-jobs') content = <AdminAudioJobs key={route} api={api} books={books} initialBookId={decodeId(pathId)} />;
+    if (section === 'audio-jobs') content = <AdminAudioJobs key={route} api={api} books={books}
+      initialBookId={decodeId(pathId)} jobId={decodeId(subpage) || undefined} />;
     if (section === 'storage') content = <AdminAudioStorage api={api} books={books} />;
     if (section === 'books' && !pathId) content = <AdminBooks books={books} categories={categories} />;
     if (book) content = <BookDetail key={book.id} book={book} categories={categories} groups={groups} busy={busy} mutate={mutate}
@@ -307,7 +310,7 @@ export default function AdminPage() {
       tab={bookTab}
       characters={<AdminAiBook key={book.id} api={api} book={book} jobId={decodeId(detailId)} />}
       cast={<AdminBookCast api={api} book={book} />}
-      audio={<AdminBookAudio api={api} book={book} />}
+      audio={<AdminBookAudio key={route} api={api} book={book} regenerateCharacter={regenerateCharacter} />}
       versions={<AdminBookVersions api={api} book={book} active={bookTab === 'versions'} busy={busy} refreshAdmin={refresh} />} />;
     if (section === 'manual') content = <ManualBook busy={busy} create={async (input) => {
       if (await mutate(() => api.adminCreateBook(input), '书籍已创建。')) window.location.hash = 'books';

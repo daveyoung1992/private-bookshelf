@@ -38,7 +38,10 @@ function TaskLink({ task }: { task: AdminTask }) {
   if (category === 'ai' && jobId) {
     return <a href={bookId ? `${bookHref(bookId, 'characters')}/${encodeURIComponent(jobId)}` : `#jobs/${encodeURIComponent(jobId)}`}>查看分析任务</a>;
   }
-  if (category === 'audio') return <a href={bookId ? audioJobsHref(bookId) : '#audio-jobs'}>查看预生成任务</a>;
+  if (category === 'audio') {
+    const href = bookId ? `${audioJobsHref(bookId)}${jobId ? `/${encodeURIComponent(jobId)}` : ''}` : '#audio-jobs';
+    return <a href={href}>查看预生成任务</a>;
+  }
   if (operation === 'audio_reclaim') return <a href='#storage'>查看音频存储与回收</a>;
   if (operation === 'reading_reclaim' || (!bookId && task.status === 'ready')) return <a href='#audit'>查看操作记录</a>;
   if (category === 'cleanup' && bookId) return <a href={bookHref(bookId, 'versions')}>前往正文版本</a>;

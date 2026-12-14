@@ -44,14 +44,14 @@ export class CastAudio {
     const { anchor, role, signal, beforeAttempt, beforeCommit } = request;
     const roleKey = JSON.stringify(role);
     const existing = this.#store.lookup(anchor);
-    if (existing?.inherited) return { actualVoiceId: existing.actual_voice_id ?? '', inherited: true };
+    if (existing?.inherited || existing?.voice_independent) return { actualVoiceId: existing.actual_voice_id ?? '', inherited: true };
     if (existing?.actual_voice_id) {
       beforeCommit(existing.actual_voice_id);
       return { actualVoiceId: existing.actual_voice_id };
     }
     if (this.#store.isWriting(anchor)) {
       const generated = await this.#waitForExisting(anchor, signal);
-      if (generated?.record.inherited) {
+      if (generated?.record.inherited || generated?.record.voice_independent) {
         generated.release();
         return { actualVoiceId: generated.record.actual_voice_id ?? '', inherited: true };
       }
@@ -96,7 +96,7 @@ export class CastAudio {
     const lease = this.#store.reserveReplacement(id, anchor, estimatedWavBytes(request.text));
     if (!lease) throw new AudioJobWait('storage_full');
     try {
-      const audio = await this.#router.speak({ ...request, excludedVoiceId: previousVoiceId });
+      const audio = await this.#router.speak(previousVoiceId === undefined ? request : { ...request, excludedVoiceId: previousVoiceId });
       signal.throwIfAborted();
       beforeCommit(audio.actualVoiceId);
       const saved = this.#store.putReplacement(id, anchor, {

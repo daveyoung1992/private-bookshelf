@@ -1,3 +1,4 @@
+import { Disclosure, DisclosureButton, DisclosurePanel } from '@headlessui/react';
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import type { AdminBook, BookCategory, BookDeletionInput, BookGroup } from '@/services/privateBookshelf';
 import {
@@ -84,27 +85,46 @@ type BookFields = {
   tags: string[];
 };
 
-function BookMetadata({ book, categories, busy, save }: {
+function BookMetadata({ book, categories, busy, save, close }: {
   book: AdminBook;
   categories: BookCategory[];
   busy: boolean;
-  save: (fields: BookFields) => void;
+  save: (fields: BookFields) => Promise<boolean>;
+  close: () => void;
 }) {
-  return <form className='pbs-admin-panel pbs-admin-stack' onSubmit={(event) => {
+  const titleField = useRef<HTMLInputElement>(null);
+  const requestInFlight = useRef(false);
+  const [error, setError] = useState('');
+  const [saving, setSaving] = useState(false);
+  useEffect(() => { titleField.current?.focus(); }, []);
+
+  return <form className='pbs-admin-inset pbs-admin-stack' aria-label='编辑书籍资料' aria-busy={saving} onSubmit={async (event) => {
     event.preventDefault();
+    if (busy || requestInFlight.current) return;
     const fields = new FormData(event.currentTarget);
     const text = (name: string) => String(fields.get(name) ?? '').trim();
-    if (!text('title')) return;
-    save({
-      title: text('title'), author: text('author'), age_min: text('age') === '' ? null : Number(text('age')),
-      category_id: text('category') || null, language: text('language'), summary: text('summary'),
-      tags: [...new Set(text('tags').split(/[,，\n]/u).map((tag) => tag.trim()).filter(Boolean))],
-    });
+    if (!text('title')) { setError('请输入书名。'); return; }
+    requestInFlight.current = true;
+    setSaving(true);
+    setError('');
+    try {
+      const saved = await save({
+        title: text('title'), author: text('author'), age_min: text('age') === '' ? null : Number(text('age')),
+        category_id: text('category') || null, language: text('language'), summary: text('summary'),
+        tags: [...new Set(text('tags').split(/[,，\n]/u).map((tag) => tag.trim()).filter(Boolean))],
+      });
+      if (saved) close();
+      else setError('资料未保存，修改已保留，可重试。');
+    } catch {
+      setError('资料未保存，修改已保留，可重试。');
+    } finally {
+      requestInFlight.current = false;
+      setSaving(false);
+    }
   }}>
-    <h2>书籍资料</h2>
-    <fieldset disabled={busy} className='pbs-admin-stack'>
+    <fieldset disabled={busy || saving} className='pbs-admin-stack'>
       <div className='pbs-admin-form-grid'>
-        <label className='pbs-admin-field'>书名<input name='title' required maxLength={300} defaultValue={book.title} /></label>
+        <label className='pbs-admin-field'>书名<input ref={titleField} name='title' required maxLength={300} defaultValue={book.title} /></label>
         <label className='pbs-admin-field'>作者<input name='author' maxLength={300} defaultValue={book.author} /></label>
         <label className='pbs-admin-field'>分类<select name='category' aria-label='分类' defaultValue={book.category_id ?? ''}>
           <option value=''>未分类</option>
@@ -115,7 +135,12 @@ function BookMetadata({ book, categories, busy, save }: {
         <label className='pbs-admin-field'>标签<input name='tags' defaultValue={book.tags?.join('，') ?? ''} placeholder='用逗号分隔' /></label>
       </div>
       <label className='pbs-admin-field'>简介<textarea name='summary' maxLength={5000} defaultValue={book.summary} /></label>
-      <button className='pbs-admin-button primary' type='submit'>保存资料</button>
+      {error && <p role='alert' className='pbs-admin-message error'>{error}</p>}
+      <div className='pbs-admin-actions'>
+        <button className='pbs-admin-button' type='button' onClick={close}>取消</button>
+        <button className='pbs-admin-button primary' type='submit'>保存资料</button>
+        {saving && <p role='status' className='pbs-admin-caption'>正在保存资料…</p>}
+      </div>
     </fieldset>
   </form>;
 }
@@ -126,16 +151,13 @@ type CoverActions = {
   remove: (id: string) => Promise<unknown>;
 };
 
-function BookCover({ book, actions, busy, mutate }: {
-  book: AdminBook; actions: CoverActions; busy: boolean; mutate: AdminMutation;
+function BookCoverEditor({ hasCover, busy, upload, remove, close }: {
+  hasCover: boolean; busy: boolean; upload: (file: File) => Promise<boolean>;
+  remove: () => Promise<boolean>; close: () => void;
 }) {
   const [file, setFile] = useState<File | null>(null);
   const [selection, setSelection] = useState('');
-  const [existing, setExisting] = useState('');
-  const [revision, setRevision] = useState(0);
   const [error, setError] = useState('');
-  const [loadError, setLoadError] = useState(false);
-  const { load, upload, remove } = actions;
 
   useEffect(() => {
     if (!file) { setSelection(''); return; }
@@ -144,30 +166,8 @@ function BookCover({ book, actions, busy, mutate }: {
     return () => URL.revokeObjectURL(url);
   }, [file]);
 
-  useEffect(() => {
-    if (!book.has_cover) { setExisting(''); return; }
-    const controller = new AbortController();
-    let url = '';
-    setExisting('');
-    setLoadError(false);
-    void load(book.id, controller.signal).then((blob) => {
-      if (controller.signal.aborted) return;
-      url = URL.createObjectURL(blob);
-      setExisting(url);
-    }).catch(() => { if (!controller.signal.aborted) setLoadError(true); });
-    return () => { controller.abort(); if (url) URL.revokeObjectURL(url); };
-  }, [book.id, book.has_cover, revision, load]);
-
-  return <section className='pbs-admin-panel pbs-admin-stack'>
-    <h2>封面</h2>
-    <div className='pbs-admin-actions'>
-      {book.has_cover && existing && <figure className='pbs-admin-cover'><img src={existing} alt='当前封面' /><figcaption>当前封面</figcaption></figure>}
-      {selection && <figure className='pbs-admin-cover'><img src={selection} alt='待上传封面' /><figcaption>待上传</figcaption></figure>}
-    </div>
-    {book.has_cover ? loadError
-      ? <p className='pbs-admin-caption'>暂时无法加载当前封面。</p>
-      : !existing && <p role='status' className='pbs-admin-caption'>正在加载封面…</p>
-      : !selection && <p className='pbs-admin-caption'>尚未设置封面。</p>}
+  return <div className='pbs-admin-inset pbs-admin-stack'>
+    {selection && <figure className='pbs-admin-cover'><img src={selection} alt='待上传封面' /><figcaption>待上传</figcaption></figure>}
     <label className='pbs-admin-field'>选择封面图片
       <input type='file' accept='image/png,image/jpeg,image/webp' disabled={busy} onChange={(event) => {
         const next = event.target.files?.[0];
@@ -184,16 +184,71 @@ function BookCover({ book, actions, busy, mutate }: {
     {error && <p role='alert' className='pbs-admin-message error'>{error}</p>}
     {file && <div className='pbs-admin-actions'>
       <button type='button' className='pbs-admin-button primary' disabled={busy} onClick={async () => {
-        if (await mutate(() => upload(book.id, file), '封面已保存。')) {
-          setFile(null);
-          setRevision((value) => value + 1);
-        }
-      }}>{book.has_cover ? '更换封面' : '上传封面'}</button>
+        if (await upload(file)) close();
+      }}>{hasCover ? '更换封面' : '上传封面'}</button>
       <button type='button' className='pbs-admin-button' disabled={busy} onClick={() => { setFile(null); setError(''); }}>清除选择</button>
     </div>}
-    {book.has_cover && <ConfirmAction label='移除封面' confirm='确认移除' disabled={busy}
-      onConfirm={() => mutate(() => remove(book.id), '封面已移除。')}>移除已保存的封面？</ConfirmAction>}
-  </section>;
+    {hasCover && <ConfirmAction label='移除封面' confirm='确认移除' disabled={busy} onConfirm={async () => {
+      const removed = await remove();
+      if (removed) close();
+      return removed;
+    }}>移除已保存的封面？</ConfirmAction>}
+  </div>;
+}
+
+function BookOverview({ book, actions, busy, mutate, children }: {
+  book: AdminBook; actions: CoverActions; busy: boolean; mutate: AdminMutation; children: ReactNode;
+}) {
+  const [existing, setExisting] = useState('');
+  const [revision, setRevision] = useState(0);
+  const [loadError, setLoadError] = useState(false);
+  const { load, upload, remove } = actions;
+
+  useEffect(() => {
+    if (!book.has_cover) { setExisting(''); return; }
+    const controller = new AbortController();
+    let url = '';
+    setExisting('');
+    setLoadError(false);
+    void load(book.id, controller.signal).then((blob) => {
+      if (controller.signal.aborted) return;
+      url = URL.createObjectURL(blob);
+      setExisting(url);
+    }).catch(() => { if (!controller.signal.aborted) setLoadError(true); });
+    return () => { controller.abort(); if (url) URL.revokeObjectURL(url); };
+  }, [book.id, book.has_cover, revision, load]);
+
+  return <Disclosure>
+    <div className='book-overview'>
+      <div className='book-cover-preview'>
+        {book.has_cover && existing
+          ? <figure className='pbs-admin-cover'><img src={existing} alt='当前封面' /></figure>
+          : <span className='book-cover-placeholder' aria-hidden='true'>{Array.from(book.title).slice(0, 2).join('') || '书'}</span>}
+        {!book.has_cover ? <small>尚未设置封面</small>
+          : loadError ? <small>暂时无法加载当前封面</small>
+          : !existing && <small role='status'>正在加载封面…</small>}
+        <DisclosureButton className='pbs-admin-button' disabled={busy}>编辑封面</DisclosureButton>
+      </div>
+      {children}
+    </div>
+    <DisclosurePanel>
+      {({ close }) => <BookCoverEditor hasCover={book.has_cover} busy={busy} close={close} upload={async (file) => {
+        if (!await mutate(() => upload(book.id, file), '封面已保存。')) return false;
+        setRevision((value) => value + 1);
+        return true;
+      }} remove={() => mutate(() => remove(book.id), '封面已移除。')} />}
+    </DisclosurePanel>
+    <style jsx>{`
+      .book-overview { display: grid; grid-template-columns: 112px minmax(0, 1fr); align-items: start; gap: clamp(12px, 2vw, 24px); }
+      .book-cover-preview { display: grid; justify-items: start; gap: 8px; min-width: 0; }
+      .book-cover-placeholder {
+        display: grid; place-items: center; width: 112px; max-width: 100%; aspect-ratio: 112 / 150;
+        border-left: 5px solid var(--admin-green); border-radius: 8px; background: #3c5a48;
+        color: #f6e3b8; font: 24px Georgia, serif;
+      }
+      @media (max-width: 340px) { .book-overview { grid-template-columns: minmax(0, 1fr); } }
+    `}</style>
+  </Disclosure>;
 }
 
 function BookDeletion({ book, busy, onDelete }: {
@@ -218,7 +273,7 @@ function BookDeletion({ book, busy, onDelete }: {
 
   useEffect(() => { if (confirmation) titleField.current?.focus(); }, [confirmation]);
 
-  return <section className='pbs-admin-panel pbs-admin-stack' aria-labelledby={headingId}>
+  return <section className='pbs-admin-panel pbs-admin-stack book-danger' aria-labelledby={headingId}>
     <h2 id={headingId}>永久删除书籍</h2>
     <p>此操作不可撤销。书籍的正文、原件和历史版本，以及阅读进度、访问授权和配音任务都会删除。</p>
     <p className='pbs-admin-caption'>已有备份和其他书籍仍引用的文件会保留。无人引用的原件和阅读文件在一小时后回收。</p>
@@ -270,6 +325,8 @@ function BookDeletion({ book, busy, onDelete }: {
       </fieldset>
     </form>}
     <style jsx>{`
+      .book-danger { border-color: color-mix(in srgb, var(--admin-red) 25%, var(--admin-line)); }
+      .book-danger h2 { color: var(--admin-red); }
       .delete-book-title { white-space: pre-wrap; }
     `}</style>
   </section>;
@@ -287,9 +344,14 @@ export function BookDetail({ book, categories, groups, busy, mutate, update, onD
   audio: ReactNode;
   tab?: BookTab;
 }) {
+  const metadataId = useId();
+  const accessId = useId();
   const memberships = groups.filter((group) => group.book_ids.includes(book.id));
+  const category = categories.find(({ id }) => id === book.category_id)?.name ?? book.category_name;
+  const subtitle = [book.author || '作者未填写', book.format, book.content_version != null && `正文 v${book.content_version}`]
+    .filter(Boolean).join(' · ');
   return <>
-    <AdminTitle title={book.title} description='书库 / 书籍详情'
+    <AdminTitle title={book.title} description={subtitle}
       actions={<a className='pbs-admin-button' href='#books'>返回书库</a>} />
     <nav className='book-tabs' aria-label='书籍管理'>
       <a href={bookHref(book.id)} aria-current={tab ? undefined : 'page'}>资料</a>
@@ -302,34 +364,68 @@ export function BookDetail({ book, categories, groups, busy, mutate, update, onD
     {tab === 'characters' && characters}
     {tab === 'cast' && cast}
     {tab === 'audio' && audio}
-    <div className='pbs-admin-grid detail' hidden={!!tab}>
-      <div>
-        <BookMetadata book={book} categories={categories} busy={busy}
-          save={(fields) => void mutate(() => update(book.id, fields), '书籍资料已保存。')} />
-        {access}
-      </div>
-      <div>
-        <section className='pbs-admin-panel pbs-admin-stack'>
-          <h2>上架状态</h2><div><BookStatus enabled={book.enabled} /></div>
-          <p className='pbs-admin-caption'>上架后，成员按访问范围和年龄限制阅读。下架会暂停访问，已设定的权限关系仍会保留。</p>
+    <div key={book.id} className='book-details' hidden={!!tab}>
+      <Disclosure as='section' className='pbs-admin-panel pbs-admin-stack' aria-labelledby={metadataId}>
+        {({ open }) => <>
+          <div className='book-details-heading'>
+            <h2 id={metadataId}>书籍资料</h2>
+            <div className='pbs-admin-actions'>
+              <BookStatus enabled={book.enabled} />
+              <DisclosureButton className='pbs-admin-button' disabled={busy}>编辑资料</DisclosureButton>
+            </div>
+          </div>
+          <div className='pbs-admin-stack' hidden={open}>
+            <BookOverview book={book} actions={covers} busy={busy} mutate={mutate}>
+              <dl className='book-metadata'>
+                <div><dt>书名</dt><dd>{book.title}</dd></div>
+                <div><dt>作者</dt><dd>{book.author || '未填写'}</dd></div>
+                <div><dt>分类</dt><dd>{category || '未分类'}</dd></div>
+                <div><dt>最低适龄</dt><dd>{book.age_min == null ? '未标注' : `${book.age_min} 岁及以上`}</dd></div>
+                <div><dt>语言</dt><dd>{book.language || '未标注'}</dd></div>
+                <div><dt>标签</dt><dd>{book.tags?.length ? book.tags.join('、') : '未设置'}</dd></div>
+                <div className='book-summary'><dt>简介</dt><dd>{book.summary || '暂无简介'}</dd></div>
+              </dl>
+            </BookOverview>
+          </div>
+          <DisclosurePanel>
+            {({ close }) => <BookMetadata book={book} categories={categories} busy={busy} close={close}
+              save={(fields) => mutate(() => update(book.id, fields), '书籍资料已保存。')} />}
+          </DisclosurePanel>
+        </>}
+      </Disclosure>
+      <Disclosure as='section' className='pbs-admin-panel pbs-admin-stack' aria-labelledby={accessId}>
+        <h2 id={accessId}>上架与读者访问</h2>
+        <div className='pbs-admin-actions book-access-actions'>
+          <DisclosureButton className='pbs-admin-button'>查看可读成员</DisclosureButton>
           {book.enabled ? <ConfirmAction label='下架书籍' confirm='确认下架' disabled={busy}
             onConfirm={() => mutate(() => update(book.id, { enabled: false }), '书籍已下架。')}>
-            下架《{book.title}》后，成员将暂时无法阅读或继续发起朗读。
+            下架《{book.title}》后，成员将暂时无法阅读或继续发起朗读。授权记录和阅读进度会保留。
           </ConfirmAction> : <button type='button' className='pbs-admin-button primary' disabled={busy}
             onClick={() => void mutate(() => update(book.id, { enabled: true }), '书籍已上架。')}>上架书籍</button>}
-        </section>
-        <BookCover book={book} actions={covers} busy={busy} mutate={mutate} />
-        <section className='pbs-admin-panel pbs-admin-stack'>
-          <h2>所属分组</h2>
+        </div>
+        <DisclosurePanel>{access}</DisclosurePanel>
+        <div className='book-groups'>
+          <h3>所属分组</h3>
           {memberships.length ? <ul>{memberships.map((group) => <li key={group.id}>
             <a href={`#collections/groups/${encodeURIComponent(group.id)}`}>{group.name}</a>
           </li>)}</ul> : <p className='pbs-admin-caption'>本书尚未加入书籍分组。</p>}
-        </section>
-      </div>
-      <div className='book-delete'><BookDeletion book={book} busy={busy} onDelete={onDelete} /></div>
+        </div>
+      </Disclosure>
+      <BookDeletion book={book} busy={busy} onDelete={onDelete} />
     </div>
     <style jsx>{`
-      .book-delete { grid-column: 1 / -1; }
+      .book-details { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; overflow-wrap: anywhere; }
+      .book-details > :global(.pbs-admin-panel) { margin-top: 0; }
+      .book-details-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
+      .book-metadata { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 18px; margin: 0; }
+      .book-metadata dt { color: var(--admin-muted); font-size: 12px; font-weight: 600; }
+      .book-metadata dd { margin: 3px 0 0; }
+      .book-summary { grid-column: 1 / -1; }
+      .book-summary dd { white-space: pre-wrap; }
+      .book-access-actions { align-items: start; }
+      .book-access-actions > :global(.pbs-admin-confirm) { min-width: 0; max-width: 100%; }
+      .book-groups { display: grid; gap: 8px; }
+      .book-groups ul { display: flex; flex-wrap: wrap; gap: 4px 14px; margin: 0; padding: 0; list-style: none; }
       .book-tabs { display: flex; flex-wrap: wrap; gap: 4px; border-bottom: 1px solid var(--admin-line); margin-bottom: 16px; }
       .book-tabs a {
         display: inline-flex; align-items: center; min-height: 44px; padding: 8px 14px;

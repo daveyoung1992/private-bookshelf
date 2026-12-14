@@ -41,7 +41,10 @@ const reasons: Readonly<Record<string, string>> = {
   voice_pin_mismatch: '本章已固定的音色与合成结果不一致。',
   voice_replacement_limit: '本章该角色已自动换声一次。请核对供应商状态后再重试。',
   voice_replacement_in_progress: '该章已有替补音色在生成。',
-  voice_replacement_expired: '暂存音频已过期。重试会用已选替补重新生成该角色的片段。',
+  voice_replacement_expired: '暂存音频已过期。重试会重新准备该章的替换片段。',
+  regeneration_overlap: '同一章节已有待处理的重生成任务。',
+  regeneration_unverified_range: '现有片段与当前正文归属无法核对。原录音仍可播放。',
+  regeneration_ranges_changed: '章节片段在重生成期间发生变化。原录音仍可播放，可重试。',
   voice_unavailable: '当前配音音色不可用。',
   no_candidate: '当前没有可用于共享预生成的音色候选。',
   voice_not_found: '绑定的音色已不可用。',
@@ -102,10 +105,10 @@ function JobControls({ job, disabled, act }: { job: Job; disabled: boolean; act:
   </div>;
 }
 
-export function AdminAudioJobs({ api, books, initialBookId }: {
-  api: PrivateBookshelfApi; books: AdminBook[]; initialBookId?: string;
+export function AdminAudioJobs({ api, books, initialBookId, jobId }: {
+  api: PrivateBookshelfApi; books: AdminBook[]; initialBookId?: string; jobId?: string;
 }) {
-  const load = useCallback(() => api.adminAudioJobs(), [api]);
+  const load = useCallback(async () => jobId ? [await api.adminAudioJob(jobId)] : api.adminAudioJobs(), [api, jobId]);
   const { data, error, loading, refresh } = useAiRead(load, '暂时无法读取音频预生成任务。', pollJobs);
   const mutation = useAiMutation();
   const [actionError, setActionError] = useState('');
@@ -131,6 +134,27 @@ export function AdminAudioJobs({ api, books, initialBookId }: {
       await refresh();
     }
   }, notice);
+
+  if (jobId) {
+    const job = data?.find(({ id }) => id === jobId);
+    return <>
+      <AdminTitle title='音频任务详情' description={job?.id}
+        actions={<a className='pbs-admin-button' href={job ? `#audio-jobs/${encodeURIComponent(job.book_id)}` : '#audio-jobs'}>返回任务队列</a>} />
+      <AudioFeedback error={actionError || mutation.error || error} notice={mutation.notice} loading={loading} />
+      {job && <section className='pbs-admin-panel pbs-admin-stack' aria-label='当前音频任务'>
+        <h2>{bookNames.get(job.book_id) ?? '书籍音频'}</h2>
+        <p>第 {job.chapter_start} 至 {job.chapter_end} 章 · 正文 v{job.content_version}
+          {job.regeneration && ` · 重生成${job.regeneration.character_id === undefined ? '全部发声对象' :
+            job.regeneration.character_id === null ? '旁白' : '所选角色'}`}</p>
+        <JobState job={job} />
+        <JobProgress progress={job.progress} />
+        <JobControls job={job} disabled={disabled} act={(action) => operate(
+          () => api.adminAudioJobAction(job.id, action), actions[action].notice,
+        )} />
+        <a href={bookHref(job.book_id, 'audio')}>查看本书章节音频</a>
+      </section>}
+    </>;
+  }
 
   return <>
     <AdminTitle title='音频预生成任务' description='配音表发布后，已分析且符合条件的章节会自动进入预生成队列。' actions={<>
@@ -164,9 +188,10 @@ export function AdminAudioJobs({ api, books, initialBookId }: {
           <td><JobProgress progress={job.progress} /></td>
           <td><JobState job={job} /></td>
           <td><AiTime value={job.updated_at} /></td>
-          <td><JobControls job={job} disabled={disabled} act={(action) => operate(
-            () => api.adminAudioJobAction(job.id, action), actions[action].notice,
-          )} /></td>
+          <td><a href={`#audio-jobs/${encodeURIComponent(job.book_id)}/${encodeURIComponent(job.id)}`}>查看任务</a>
+            <JobControls job={job} disabled={disabled} act={(action) => operate(
+              () => api.adminAudioJobAction(job.id, action), actions[action].notice,
+            )} /></td>
         </tr>)}
       </AdminTable> : <AdminEmpty>{data?.length ? '没有符合条件的任务。' : '暂无音频预生成任务。可在书籍的「角色配音」页发布配音表。'}</AdminEmpty>)}
     </section>

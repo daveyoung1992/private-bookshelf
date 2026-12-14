@@ -9,7 +9,7 @@ import { createBook, updateBook } from '../src/admin.ts';
 import { AiJobError, AiJobs, type AiJobOptions } from '../src/analysis/ai-jobs.ts';
 import { loadConfig } from '../src/config.ts';
 import { createDatabase, findUserByUsername, listChapters } from '../src/db.ts';
-import { BookCast, type BookCastDraftInput, type BookCastOptions, type BookCastRange, type BookCastSegmentRequest } from '../src/tts/book-cast.ts';
+import { BookCast, type BookCastBindingInput, type BookCastDraftInput, type BookCastOptions, type BookCastRange, type BookCastSegmentRequest } from '../src/tts/book-cast.ts';
 import { ManagedTtsSettings } from '../src/tts/managed-settings.ts';
 import { previewAdminTtsImpact } from '../src/tts/admin-impact.ts';
 
@@ -98,9 +98,9 @@ test('drafts require the current analysis source and publish atomically with a s
     { id: 'a', name: '甲' }, { id: 'b', name: '乙' }, { id: 'c', name: '丙' },
   ]);
   assert.deepEqual(first.voice_options, [
-    { id: narrator, label: narrator, kind: 'voice', language: 'zh-CN', gender: 'neutral' },
-    { id: external, label: external, kind: 'voice', language: 'zh-CN', gender: 'neutral' },
-    { id: group.id, label: group.label, kind: 'group', language: 'zh-CN', gender: 'neutral' },
+    { id: narrator, label: narrator, kind: 'voice', language: 'zh-CN', gender: 'neutral', provider: 'mock' },
+    { id: external, label: external, kind: 'voice', language: 'zh-CN', gender: 'neutral', provider: 'azure' },
+    { id: group.id, label: group.label, kind: 'group', language: 'zh-CN', gender: 'neutral', provider: 'group' },
   ]);
   assert.doesNotMatch(JSON.stringify(first), /provider_voice_id|raw-|test-credential|content_hash/);
   assert.throws(() => cast.saveDraft(book.id, { ...input, narration_voice_id: member }), error('invalid_voice', 400));
@@ -122,6 +122,100 @@ test('drafts require the current analysis source and publish atomically with a s
   cast.publish(book.id, staged.draft!.id);
   assert.throws(() => cast.assertCurrent(reader, book.id, { content_version: 1, cast_revision_id: done.published!.id }),
     error('cast_changed'));
+});
+
+test('binding saves start with a narrator, fence concurrent revisions, and disregard stale revisions', async (t) => {
+  const { cast, book, group, startJob, publishAnalysis } = fixture(t);
+  const job = await startJob();
+  const analysis = publishAnalysis(job);
+  const initial = { content_version: 1, analysis_revision_id: analysis.id, expected_revision_id: null,
+    character_id: null, voice_id: narrator } satisfies BookCastBindingInput;
+  assert.throws(() => cast.saveBinding(book.id, { ...initial, character_id: 'a' }), error('narrator_required'));
+  assert.throws(() => cast.saveBinding(book.id, { ...initial, voice_id: null }), error('invalid_cast', 400));
+  assert.throws(() => cast.saveBinding(book.id, { ...initial, voice_id: member }), error('invalid_voice', 400));
+  const first = cast.saveBinding(book.id, initial);
+  assert.equal(first.published, undefined);
+  assert.equal(first.draft?.narration_voice_id, narrator);
+  assert.equal(first.draft?.fallback, 'sentence');
+  assert.throws(() => cast.saveBinding(book.id, initial), error('draft_changed'));
+  const next = { ...initial, expected_revision_id: first.draft!.id, character_id: 'a', voice_id: group.id };
+  assert.throws(() => cast.saveBinding(book.id, { ...next, character_id: 'missing' }), error('invalid_character', 400));
+  assert.throws(() => cast.saveBinding(book.id, { ...next, content_version: 2 }), error('content_changed'));
+  const draft = cast.saveBinding(book.id, next).draft!;
+  assert.deepEqual(draft.assignments, [{ character_id: 'a', voice_id: group.id }]);
+  assert.throws(() => cast.publish(book.id, first.draft!.id), error('draft_changed'));
+  cast.publish(book.id, draft.id);
+
+  const currentAnalysis = publishAnalysis(job, analysis.id);
+  assert.throws(() => cast.saveBinding(book.id, next), error('analysis_changed'));
+  const renewed = cast.saveBinding(book.id, { ...initial, analysis_revision_id: currentAnalysis.id });
+  assert.equal(renewed.published?.id, draft.id);
+  assert.equal(renewed.published?.stale_reason, 'analysis_changed');
+  assert.deepEqual(renewed.draft?.assignments, []);
+});
+
+test('published binding edits inherit the previous publication and rebase only that line of a legacy draft', async (t) => {
+  const { db, book, jobs, settings, reader, group, range, input, startJob, publishAnalysis } = fixture(t);
+  const analysis = publishAnalysis(await startJob(), null, [{ start: 0, end: 1, characterId: 'b' }]);
+  const inherited: Parameters<NonNullable<BookCastOptions['onPublish']>>[] = [];
+  let fail = false;
+  const cast = new BookCast(db, jobs, settings, { onPublish: (next, scope, previous) => {
+    assert.equal(db.isTransaction, true);
+    assert.deepEqual(cast.publishedToken(book.id), next);
+    if (fail) throw new Error('inheritance failed');
+    inherited.push([next, scope, previous]);
+  } });
+  const published = cast.saveDraft(book.id, input(analysis.id), { publish: true }).published!;
+  const previous = cast.publishedToken(book.id);
+  const legacy = cast.saveDraft(book.id, { ...input(analysis.id), fallback: 'hold', narration_voice_id: group.id,
+    assignments: [{ character_id: 'a', voice_id: null }] }).draft!;
+  const playback = randomUUID();
+  cast.planReaderChapter(reader, book.id, range, playback);
+  const change = { content_version: 1, analysis_revision_id: analysis.id, expected_revision_id: published.id,
+    character_id: 'b', voice_id: group.id } satisfies BookCastBindingInput;
+  fail = true;
+  assert.throws(() => cast.saveBinding(book.id, change), /inheritance failed/);
+  assert.deepEqual(cast.getAdmin(book.id).draft, legacy);
+  assert.deepEqual(cast.publishedToken(book.id), previous);
+  assert.deepEqual(archivedRevisions(db), []);
+  fail = false;
+  const result = cast.saveBinding(book.id, change);
+  assert.deepEqual(inherited[1], [cast.publishedToken(book.id), undefined, previous]);
+  assert.deepEqual(archivedRevisions(db), [published.id]);
+  const changedRow = { character_id: 'b', voice_id: group.id };
+  assert.deepEqual(result.published?.assignments, [...published.assignments, changedRow]);
+  assert.equal(result.published?.fallback, 'sentence');
+  assert.equal(result.published?.narration_voice_id, narrator);
+  assert.deepEqual(result.draft?.assignments, [...legacy.assignments, changedRow]);
+  assert.equal(result.draft?.fallback, 'hold');
+  assert.equal(result.draft?.narration_voice_id, group.id);
+  assert.throws(() => cast.publish(book.id, legacy.id), error('draft_changed'));
+  assert.throws(() => cast.saveBinding(book.id, change), error('cast_changed'));
+  assert.equal(cast.resolveReaderSegment(reader, book.id, { ...range, cast_revision_id: published.id }, playback)
+    .parts[0].voice_id, narrator);
+  assert.equal(cast.resolveSegment(reader, book.id, { ...range, cast_revision_id: result.published!.id })
+    .parts[0].voice_id, group.id);
+  const reset = cast.saveBinding(book.id, { ...change, expected_revision_id: result.published!.id, voice_id: null });
+  assert.equal(cast.resolveSegment(reader, book.id, { ...range, cast_revision_id: reset.published!.id })
+    .parts[0].voice_id, narrator);
+});
+
+test('preview samples use the newest chapter and the last sourced line for each character', async (t) => {
+  const { db, book, cast, jobs, startJob } = fixture(t);
+  const [first, latest] = listChapters(db, book.id);
+  jobs.saveRevision(await startJob(), { userId: author, baseRevisionId: null, publish: true,
+    characters: [{ id: 'a', name: '甲' }, { id: 'b', name: '乙' }, { id: 'c', name: '丙' }],
+    dialogue: [
+      { chapterId: latest.id, start: 3, end: 5, characterId: 'a' },
+      { chapterId: latest.id, start: 0, end: 3, characterId: 'a' },
+      { chapterId: first.id, start: 0, end: 3, characterId: 'b' },
+      { chapterId: first.id, start: 4, end: 8, characterId: 'a' },
+    ],
+  });
+  assert.deepEqual(cast.previewSample(book.id), { text: latest.text, source: 'narration' });
+  assert.deepEqual(cast.previewSample(book.id, 'a'), { text: '的正', source: 'dialogue' });
+  assert.deepEqual(cast.previewSample(book.id, 'b'), { text: '序🦉', source: 'dialogue' });
+  assert.equal(cast.previewSample(book.id, 'c').source, 'fallback');
 });
 
 test('TTS impact compares the whole account and logical candidates against current cast bindings', async (t) => {
@@ -231,6 +325,11 @@ test('publishing and scoped regeneration run the callback in the same transactio
   assert.equal(cast.publishedToken(book.id), null);
   const published = cast.saveDraft(book.id, f.input(analysis.id), { publish: true }).published!;
   const original = cast.publishedToken(book.id)!;
+  const matchRoles = cast.regenerationMatcher(original);
+  assert.deepEqual(matchRoles({ chapter_ordinal: 1, start: 0, end: 3 }), ['a']);
+  assert.deepEqual(matchRoles({ chapter_ordinal: 1, start: 4, end: 8 }), ['b', null]);
+  assert.deepEqual(matchRoles({ chapter_ordinal: 1, source: 'heading', start: 0, end: 1 }), [null]);
+  assert.throws(() => matchRoles({ chapter_ordinal: 3, start: 0, end: 1 }), error('chapter_not_found', 404));
   assert.deepEqual(calls, [[original, undefined, undefined]]);
   cast.publish(book.id, published.id);
   assert.equal(calls.length, 1);
@@ -247,6 +346,7 @@ test('publishing and scoped regeneration run the callback in the same transactio
   const regenerated = cast.regenerate(book.id, scope);
   const current = cast.publishedToken(book.id)!;
   assert.notEqual(current.cast_revision_id, original.cast_revision_id);
+  assert.throws(() => cast.regenerationMatcher(original), error('cast_changed'));
   assert.deepEqual(calls[1], [current, scope, original]);
   assert.deepEqual(regenerated.draft, draft);
   assert.deepEqual(regenerated.published, { ...published, id: current.cast_revision_id, updated_at: regenerated.published?.updated_at });
@@ -340,7 +440,9 @@ test('newly analyzed roles use the narrator while existing live reader leases ke
   const secondCharacter = complete.characters.find(({ name }) => name === '乙')!;
   const updated = { ...draft, assignments: [...draft.assignments, { character_id: secondCharacter.id, voice_id: null }] };
   assert.equal(cast.getAdmin(book.id, { suggested: updated }).published?.id, token.cast_revision_id);
-  cast.saveDraft(book.id, updated, { publish: true });
+  const rowSaved = cast.saveBinding(book.id, { content_version: 1, analysis_revision_id: analysisId,
+    expected_revision_id: token.cast_revision_id, character_id: secondCharacter.id, voice_id: null });
+  assert.deepEqual(rowSaved.published?.assignments, updated.assignments);
   assert.equal(cast.planReaderChapter(reader, book.id, initialRange, randomUUID()).cacheable, true);
   const currentToken = cast.getSharedPlayback(reader, book.id);
   const newlyAnalyzed = cast.resolveSharedSegment(reader, book.id, { ...pending, ...currentToken });

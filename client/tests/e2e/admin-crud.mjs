@@ -146,10 +146,20 @@ try {
     await admin.getByRole('heading', { name: bookTitle, exact: true }).waitFor();
   }
   await openBook();
+  const bookNameField = admin.getByRole('textbox', { name: '书名', exact: true });
+  assert.equal(await bookNameField.count(), 0, 'book details start in read-only mode');
+  await button('编辑资料').click();
+  await bookNameField.fill('未保存书名');
+  await button('取消').click();
+  await bookNameField.waitFor({ state: 'hidden' });
+  await button('编辑资料').click();
+  assert.equal(await bookNameField.inputValue(), bookTitle);
   await admin.getByLabel('分类', { exact: true }).selectOption({ label: '测试分类' });
   await admin.getByLabel('最低适龄').fill('12');
   await button('保存资料').click();
   await admin.getByText('书籍资料已保存。', { exact: true }).waitFor();
+  await bookNameField.waitFor({ state: 'hidden' });
+  await button('编辑封面').click();
   await admin.getByLabel('选择封面图片').setInputFiles({
     name: 'cover.png', mimeType: 'image/png',
     buffer: await admin.screenshot({ clip: { x: 20, y: 20, width: 65, height: 90 } }),

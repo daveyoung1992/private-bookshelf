@@ -23,6 +23,11 @@ export type BookCastDraftInput = {
   assignments?: BookCastAssignment[];
   fallback: BookCastFallback;
 };
+export type BookCastBindingInput = Pick<BookCastDraftInput, 'content_version' | 'analysis_revision_id'> & {
+  expected_revision_id: string | null;
+  character_id: string | null;
+  voice_id: string | null;
+};
 export type BookCastToken = { content_version: number; cast_revision_id: string };
 export type BookCastSharedToken = BookCastToken & { analysis_revision_id: string };
 export type BookCastPublication = BookCastSharedToken & { book_id: string };
@@ -37,7 +42,8 @@ export type BookCastRange = {
   start: number;
   end: number;
 };
-export type BookCastRegenerationAnchor = BookCastPublication & Pick<BookCastRange, 'chapter_ordinal' | 'source' | 'start' | 'end'>;
+export type BookCastRegenerationRange = Pick<BookCastRange, 'chapter_ordinal' | 'source' | 'start' | 'end'>;
+export type BookCastRegenerationAnchor = BookCastPublication & BookCastRegenerationRange;
 export type BookCastSegmentRequest = BookCastRange & BookCastToken;
 export type BookCastSharedSegmentRequest = BookCastRange & BookCastToken & Partial<Pick<BookCastSharedToken, 'analysis_revision_id'>>;
 export type BookCastReaderActivity = 'playing' | 'paused' | 'completed' | 'ended';
@@ -45,7 +51,8 @@ export type BookCastReaderActivity = 'playing' | 'paused' | 'completed' | 'ended
 export type BookCastUnavailable = 'content_changed' | 'analysis_changed' | 'analysis_not_published'
   | 'chapter_analysis_pending' | 'chapter_cast_pending' | 'cast_not_published' | 'voice_unavailable';
 export type BookCastErrorCode = BookCastUnavailable | 'book_not_found' | 'chapter_not_found'
-  | 'invalid_cast' | 'invalid_anchor' | 'invalid_character' | 'invalid_voice' | 'draft_changed' | 'cast_changed';
+  | 'invalid_cast' | 'invalid_anchor' | 'invalid_character' | 'invalid_voice' | 'draft_changed' | 'cast_changed'
+  | 'narrator_required';
 
 export class BookCastError extends Error {
   readonly code: BookCastErrorCode;
@@ -71,6 +78,7 @@ export type BookCastPreviewSample = { text: string; source: 'dialogue' | 'narrat
 export type BookCastVoiceOption = {
   id: string; label: string; kind: 'voice' | 'group'; language: string;
   gender?: Gender;
+  provider: string;
 };
 export type BookCastRevisionDto = Required<BookCastDraftInput> & {
   id: string;
@@ -234,15 +242,22 @@ export class BookCast {
     return this.#snapshot(() => {
       this.#identity(bookId);
       if (characterId === undefined) {
-        const text = getChapter(this.#db, bookId, 1)?.text.trim();
-        if (text) return { text: previewSentence(text), source: 'narration' };
+        const chapter = this.#db.prepare('SELECT text FROM chapters WHERE book_id = ? ORDER BY ordinal DESC LIMIT 1')
+          .get(bookId) as { text: string } | undefined;
+        if (chapter?.text.trim()) return { text: previewSentence(chapter.text), source: 'narration' };
       } else {
         const analysis = this.#ai.getCastAnalysis(bookId);
         const review = analysis && this.#reviewOf(analysis);
         if (!review?.characters.some(({ id }) => id === characterId)) throw new BookCastError('invalid_character', 404);
-        for (const lines of review.dialogueByChapter.values()) {
-          const line = lines.find(({ characterId: id, quote }) => id === characterId && quote.trim());
-          if (line) return { text: previewSentence(line.quote), source: 'dialogue' };
+        const chapters = this.#db.prepare('SELECT id FROM chapters WHERE book_id = ? ORDER BY ordinal DESC')
+          .iterate(bookId);
+        for (const { id } of chapters) {
+          let latest: AiDialogue | undefined;
+          for (const line of review.dialogueByChapter.get(String(id)) ?? []) {
+            if (line.characterId !== characterId || !line.quote.trim()) continue;
+            if (!latest || line.start > latest.start || (line.start === latest.start && line.end > latest.end)) latest = line;
+          }
+          if (latest) return { text: previewSentence(latest.quote), source: 'dialogue' };
         }
       }
       return { text: '你好，我们接着讲这个故事。', source: 'fallback' };
@@ -258,18 +273,75 @@ export class BookCast {
       if (!analysis) throw new BookCastError('analysis_not_published');
       if (analysis.id !== draft.analysis_revision_id) throw new BookCastError('analysis_changed');
       validateAssignments(draft, this.#reviewOf(analysis).characters, (id) => this.#assignable(id));
-      const id = randomUUID();
-      this.#db.prepare(`INSERT INTO book_cast_revisions
-        (book_id, state, id, content_hash, content_version, analysis_revision_id, narration_voice_id,
-         assignments_json, fallback, updated_at)
-        VALUES (?, 'draft', ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT (book_id, state) DO UPDATE SET id = excluded.id, content_hash = excluded.content_hash,
-          content_version = excluded.content_version, analysis_revision_id = excluded.analysis_revision_id,
-          narration_voice_id = excluded.narration_voice_id, assignments_json = excluded.assignments_json,
-          fallback = excluded.fallback, updated_at = excluded.updated_at`)
-        .run(bookId, id, identity.content_hash, identity.content_version, analysis.id, draft.narration_voice_id,
-          JSON.stringify(draft.assignments), draft.fallback, new Date().toISOString());
-      if (publish) this.#publish(bookId, id, identity, analysis);
+      const revision = {
+        ...identity, id: randomUUID(), analysis_revision_id: analysis.id, narration_voice_id: draft.narration_voice_id,
+        assignments_json: JSON.stringify(draft.assignments), fallback: draft.fallback, updated_at: new Date().toISOString(),
+      };
+      this.#writeRevision(bookId, 'draft', revision);
+      if (publish) this.#publish(bookId, revision.id, identity, analysis);
+      return this.#admin(bookId);
+    });
+  }
+
+  /** The expected ID is the current publication, or the current draft if no publication matches. */
+  saveBinding(bookId: string, input: unknown): BookCastAdminDto {
+    const binding = parseBinding(input);
+    const { character_id, voice_id } = binding;
+    return withImmediateTransaction(this.#db, () => {
+      const identity = this.#identity(bookId);
+      this.#checkContent(identity, binding.content_version);
+      const analysis = this.#ai.getCastAnalysis(bookId);
+      if (!analysis) throw new BookCastError('analysis_not_published');
+      if (analysis.id !== binding.analysis_revision_id) throw new BookCastError('analysis_changed');
+
+      const published = this.#row(bookId, 'published');
+      const draft = this.#row(bookId, 'draft');
+      const currentPublished = published && !staleReason(identity, analysis, published) ? published : undefined;
+      const currentDraft = draft && !staleReason(identity, analysis, draft) ? draft : undefined;
+      const base = currentPublished ?? currentDraft;
+      if (binding.expected_revision_id !== (base?.id ?? null)) {
+        throw new BookCastError(currentPublished ? 'cast_changed' : 'draft_changed');
+      }
+      if (character_id !== null && !this.#reviewOf(analysis).characters.some(({ id }) => id === character_id)) {
+        throw new BookCastError('invalid_character', 400);
+      }
+      if (voice_id !== null && this.#targetLimit(bookId, voice_id) === null) throw new BookCastError('invalid_voice', 400);
+      if (character_id !== null && (!base || (!currentPublished && this.#targetLimit(bookId, base.narration_voice_id) === null))) {
+        throw new BookCastError('narrator_required');
+      }
+
+      const next = applyBinding(base, identity, binding);
+      if (currentPublished) {
+        if (currentDraft) this.#writeRevision(bookId, 'draft', applyBinding(currentDraft, identity, binding));
+        this.#replacePublication(bookId, next, currentPublished);
+      } else {
+        this.#writeRevision(bookId, 'draft', next);
+      }
+      return this.#admin(bookId);
+    });
+  }
+
+  saveFallback(bookId: string, input: unknown): BookCastAdminDto {
+    const { content_version, analysis_revision_id, expected_revision_id, fallback } = record(input,
+      ['content_version', 'analysis_revision_id', 'expected_revision_id', 'fallback']);
+    if (typeof content_version !== 'number' || !isId(analysis_revision_id) || !isId(expected_revision_id)
+      || (fallback !== 'sentence' && fallback !== 'hold')) throw new BookCastError('invalid_cast', 400);
+    return withImmediateTransaction(this.#db, () => {
+      const identity = this.#identity(bookId);
+      this.#checkContent(identity, content_version);
+      const analysis = this.#ai.getCastAnalysis(bookId);
+      if (!analysis) throw new BookCastError('analysis_not_published');
+      if (analysis.id !== analysis_revision_id) throw new BookCastError('analysis_changed');
+      const published = this.#row(bookId, 'published');
+      const draft = this.#row(bookId, 'draft');
+      const currentPublished = published && !staleReason(identity, analysis, published) ? published : undefined;
+      const currentDraft = draft && !staleReason(identity, analysis, draft) ? draft : undefined;
+      if ((currentPublished ?? currentDraft)?.id !== expected_revision_id) {
+        throw new BookCastError(currentPublished ? 'cast_changed' : 'draft_changed');
+      }
+      const update = (row: CastRow): CastRevision => ({ ...row, id: randomUUID(), updated_at: new Date().toISOString(), fallback });
+      if (currentDraft) this.#writeRevision(bookId, 'draft', update(currentDraft));
+      if (currentPublished) this.#replacePublication(bookId, update(currentPublished), currentPublished);
       return this.#admin(bookId);
     });
   }
@@ -321,23 +393,29 @@ export class BookCast {
     });
   }
 
-  /** Match analysis roles without relying on the voice metadata of an existing recording. */
-  matchesRegeneration(anchor: BookCastRegenerationAnchor, characterId: string | null): boolean {
-    return this.#snapshot(() => {
-      const { book_id, chapter_ordinal, source = 'text', start, end } = anchor;
-      const context = this.#regenerationReview;
-      const { review, voiced, chapterIds } = context && context.token.book_id === book_id
-        && context.token.content_version === anchor.content_version && context.token.cast_revision_id === anchor.cast_revision_id
-        && context.token.analysis_revision_id === anchor.analysis_revision_id ? context : this.#readRegenerationReview(anchor);
+  /** Capture a revision for matching a batch of ranges in the same operation. */
+  regenerationMatcher(token: BookCastPublication): (range: BookCastRegenerationRange) => (string | null)[] {
+    const context = this.#regenerationReview;
+    const { review, voiced, chapterIds } = context && context.token.book_id === token.book_id
+      && context.token.content_version === token.content_version && context.token.cast_revision_id === token.cast_revision_id
+      && context.token.analysis_revision_id === token.analysis_revision_id
+      ? context : this.#snapshot(() => this.#readRegenerationReview(token));
+    return ({ chapter_ordinal, source = 'text', start, end }) => {
       const chapterId = chapterIds.get(chapter_ordinal);
       if (!chapterId) throw new BookCastError('chapter_not_found', 404);
-      if (source === 'heading') return characterId === null;
-      const spans = splitDialogue(review.dialogueByChapter.get(chapterId) ?? [], start, end);
-      for (const { character_id } of spans) {
-        if (character_id === characterId || (characterId === null && character_id !== null && !voiced.has(character_id))) return true;
+      if (source === 'heading') return [null];
+      const roles = new Set<string | null>();
+      for (const { character_id } of splitDialogue(review.dialogueByChapter.get(chapterId) ?? [], start, end)) {
+        roles.add(character_id);
+        if (character_id !== null && !voiced.has(character_id)) roles.add(null);
       }
-      return false;
-    });
+      return [...roles];
+    };
+  }
+
+  /** Match analysis roles without relying on the voice metadata of an existing recording. */
+  matchesRegeneration(anchor: BookCastRegenerationAnchor, characterId: string | null): boolean {
+    return this.regenerationMatcher(anchor)(anchor).includes(characterId);
   }
 
   #readRegenerationReview(token: BookCastPublication): RegenerationReview {
@@ -624,14 +702,33 @@ export class BookCast {
     if (!draft || draft.id !== id) throw new BookCastError('draft_changed');
     const stale = staleReason(identity, analysis, draft);
     if (stale) throw new BookCastError(stale);
-    if (!this.#targetLimits(bookId, draft)) throw new BookCastError('voice_unavailable');
-    if (draft.state === 'published') return;
+    if (draft.state === 'published') {
+      if (!this.#targetLimits(bookId, draft)) throw new BookCastError('voice_unavailable');
+      return;
+    }
     const previous = published && !staleReason(identity, analysis, published) ? published : undefined;
+    this.#db.prepare("DELETE FROM book_cast_revisions WHERE id = ?").run(draft.id);
+    this.#replacePublication(bookId, { ...draft, updated_at: new Date().toISOString() }, previous);
+  }
+
+  #replacePublication(bookId: string, next: CastRevision, previous?: CastRevision): void {
+    if (!this.#targetLimits(bookId, next)) throw new BookCastError('voice_unavailable');
     this.#archivePublication(bookId, previous);
-    this.#db.prepare("DELETE FROM book_cast_revisions WHERE book_id = ? AND state = 'published'").run(bookId);
-    this.#db.prepare("UPDATE book_cast_revisions SET state = 'published', updated_at = ? WHERE id = ?")
-      .run(new Date().toISOString(), draft.id);
-    this.#onPublish?.(publicationToken(bookId, draft), undefined, previous && publicationToken(bookId, previous));
+    this.#writeRevision(bookId, 'published', next);
+    this.#onPublish?.(publicationToken(bookId, next), undefined, previous && publicationToken(bookId, previous));
+  }
+
+  #writeRevision(bookId: string, state: CastRow['state'], revision: CastRevision): void {
+    this.#db.prepare(`INSERT INTO book_cast_revisions
+      (book_id, state, id, content_hash, content_version, analysis_revision_id, narration_voice_id,
+       assignments_json, fallback, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT (book_id, state) DO UPDATE SET id = excluded.id, content_hash = excluded.content_hash,
+        content_version = excluded.content_version, analysis_revision_id = excluded.analysis_revision_id,
+        narration_voice_id = excluded.narration_voice_id, assignments_json = excluded.assignments_json,
+        fallback = excluded.fallback, updated_at = excluded.updated_at`)
+      .run(bookId, state, revision.id, revision.content_hash, revision.content_version, revision.analysis_revision_id,
+        revision.narration_voice_id, revision.assignments_json, revision.fallback, revision.updated_at);
   }
 
   #archivePublication(bookId: string, published?: CastRevision): void {
@@ -655,9 +752,10 @@ export class BookCast {
     const availability = this.#availability(bookId, identity, analysis, published);
     const chapter_results = this.#chapterResults(bookId, review, availability.reason);
     const eligible = this.#voices.publicVoices().filter(({ kind }) => kind === 'voice');
-    const groups = this.#voices.listGroups().filter(({ enabled }) => enabled).map((group) => ({ ...group, kind: 'group' as const }));
+    const groups = this.#voices.listGroups().filter(({ enabled }) => enabled)
+      .map((group) => ({ ...group, kind: 'group' as const, provider: 'group' }));
     const voice_options = [...eligible, ...groups].filter(({ id }) => this.#targetLimit(bookId, id) !== null)
-      .map(({ id, label, kind, language, gender }) => ({ id, label, kind, language, gender }));
+      .map(({ id, label, kind, language, gender, provider }) => ({ id, label, kind, language, gender, provider }));
     return {
       ...availability, characters, voice_options, chapter_results,
       analyzed_chapters: chapter_results.filter(({ analysis_ready }) => analysis_ready).map(({ chapter_ordinal }) => chapter_ordinal),
@@ -812,6 +910,32 @@ function parseRegenerationScope(value: unknown): BookCastRegenerationScope {
     throw new BookCastError('invalid_cast', 400);
   }
   return { start, end, ...(character_id !== undefined && { character_id }) };
+}
+
+function parseBinding(value: unknown): BookCastBindingInput {
+  const { content_version, analysis_revision_id, expected_revision_id, character_id, voice_id } = record(value,
+    ['content_version', 'analysis_revision_id', 'expected_revision_id', 'character_id', 'voice_id']);
+  if (typeof content_version !== 'number' || !Number.isSafeInteger(content_version) || content_version < 1
+    || !isId(analysis_revision_id) || (expected_revision_id !== null && !isId(expected_revision_id))
+    || (character_id !== null && !isId(character_id)) || (!isId(voice_id) && !(voice_id === null && character_id !== null))) {
+    throw new BookCastError('invalid_cast', 400);
+  }
+  return { content_version, analysis_revision_id, expected_revision_id, character_id, voice_id };
+}
+
+function applyBinding(base: CastRevision | undefined, identity: BookContentIdentity,
+  { analysis_revision_id, character_id, voice_id }: BookCastBindingInput): CastRevision {
+  const assignments = base ? readAssignments(base) : [];
+  if (character_id !== null) {
+    const assignment = assignments.find((row) => row.character_id === character_id);
+    if (assignment) assignment.voice_id = voice_id;
+    else assignments.push({ character_id, voice_id });
+  }
+  return {
+    ...identity, analysis_revision_id, id: randomUUID(), updated_at: new Date().toISOString(),
+    narration_voice_id: character_id === null ? voice_id! : base!.narration_voice_id,
+    assignments_json: JSON.stringify(assignments), fallback: base?.fallback ?? 'sentence',
+  };
 }
 
 function parseDraft(value: unknown): Required<BookCastDraftInput> {

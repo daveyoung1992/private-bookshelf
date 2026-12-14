@@ -76,6 +76,7 @@ export function createApp(env: NodeJS.ProcessEnv = process.env, analyzer?: Analy
   const audioJobs = new AudioJobs(db, bookCast, {
     storageEnabled: () => ttsSettings.managed && ttsSettings.listRoutingAccounts().some((account) => account.enabled && account.allowStorage),
     render: (request) => castAudio.renderJob(request),
+    regeneration: sharedAudio,
     lookupSharedAudio: (anchor) => sharedAudio.lookup(anchor),
     getCompletedChapters: (publication) => sharedAudio.getCompleteOrdinals(publication),
     getCachedChapterOrdinals: (publication) => sharedAudio.getCachedOrdinals(publication),
