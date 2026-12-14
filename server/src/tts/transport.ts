@@ -2,7 +2,43 @@ export const FISH_TTS_ENDPOINT = 'https://api.fish.audio/v1/tts';
 export const SPEECHIFY_TTS_ENDPOINT = 'https://api.speechify.ai/v1/audio/speech';
 export const MAX_AUDIO_BYTES = 16 * 1024 * 1024;
 
-export type TtsFailure = 'rate_limit' | 'quota' | 'auth' | 'unavailable' | 'timeout' | 'invalid_output';
+export type TtsFailure = 'rate_limit' | 'quota' | 'auth' | 'unavailable' | 'timeout' | 'invalid_output' | 'pronunciation_unsupported';
+
+const PRONUNCIATION_CODES = {
+  azure: ['InvalidPhoneme', 'UnsupportedPhoneme'],
+  fish: ['invalid_phoneme', 'unsupported_phoneme'],
+  speechify: ['invalid_pronunciation', 'unsupported_pronunciation'],
+} as const;
+type PronunciationProvider = keyof typeof PRONUNCIATION_CODES;
+
+async function pronunciationRejected(response: Response, provider: PronunciationProvider): Promise<boolean> {
+  const codes: readonly string[] = PRONUNCIATION_CODES[provider];
+  const reader = response.body?.getReader();
+  if (!reader) return false;
+  const chunks: Uint8Array[] = [];
+  const deadline = AbortSignal.timeout(250);
+  const stop = () => { void reader.cancel().catch(() => undefined); };
+  deadline.addEventListener('abort', stop, { once: true });
+  let size = 0;
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > 4_096) return false;
+      chunks.push(value);
+    }
+    if (deadline.aborted) return false;
+    const body = JSON.parse(Buffer.concat(chunks, size).toString('utf8'));
+    return [body?.code, body?.error?.code, body?.detail?.code].some((code) => codes.includes(code));
+  } catch {
+    return false;
+  } finally {
+    deadline.removeEventListener('abort', stop);
+    stop();
+    reader.releaseLock();
+  }
+}
 
 export class TtsProviderError extends Error {
   readonly code: TtsFailure;
@@ -17,8 +53,12 @@ export class TtsProviderError extends Error {
   }
 }
 
-function failureForResponse(response: Response): TtsProviderError {
-  void response.body?.cancel().catch(() => undefined);
+async function failureForResponse(response: Response, provider?: PronunciationProvider): Promise<TtsProviderError> {
+  if (provider && (response.status === 400 || response.status === 422)) {
+    if (await pronunciationRejected(response, provider)) return new TtsProviderError('pronunciation_unsupported');
+  } else {
+    void response.body?.cancel().catch(() => undefined);
+  }
   const after = response.headers.get('retry-after');
   const time = after && (/^\d+$/u.test(after) ? Date.now() + Number(after) * 1000 : Date.parse(after));
   const retryAt = typeof time === 'number' && Number.isFinite(time) && time > Date.now()
@@ -27,15 +67,16 @@ function failureForResponse(response: Response): TtsProviderError {
   if (response.status === 402) return new TtsProviderError('quota', { retryAt });
   if (response.status === 401 || response.status === 403) return new TtsProviderError('auth');
   if (response.status === 408 || response.status === 504) return new TtsProviderError('timeout', { uncertain: true });
-  return new TtsProviderError('unavailable', { retryAt, uncertain: response.status === 500 });
+  return new TtsProviderError('unavailable', { retryAt, uncertain: response.status >= 500 });
 }
 
 export async function fetchAudio(
   url: string, request: RequestInit, signal?: AbortSignal, timeout = AbortSignal.timeout(90_000),
+  provider?: PronunciationProvider,
 ): Promise<Response> {
   try {
     const response = await fetch(url, { ...request, redirect: 'error', signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
-    if (!response.ok) throw failureForResponse(response);
+    if (!response.ok) throw await failureForResponse(response, provider);
     return response;
   } catch (error) {
     signal?.throwIfAborted();

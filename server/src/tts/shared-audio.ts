@@ -9,14 +9,19 @@ import type { DatabaseSync } from 'node:sqlite';
 import { withImmediateTransaction } from '../db.ts';
 import { AUDIO_RECLAIM, recordReclaim } from '../task-reclaim-audit.ts';
 import type { BookCastSource, BookCastToken } from './book-cast.ts';
+import { activeAudioChapterId, audioTableExists, chapterId, isVersionedChapter, segmentId, SHARED_AUDIO_RATE } from './audio-identity.ts';
+import { DEFAULT_FORMAT } from './formats.ts';
 import { MANAGED_TTS_PROVIDERS } from './managed-settings.ts';
+import { commitTtsPlanWork, failTtsPlanWorkCommit, getTtsPlanWork } from './plan-work.ts';
 
-export const SHARED_AUDIO_RATE = 1;
+export { SHARED_AUDIO_RATE } from './audio-identity.ts';
 const DAY_MS = 86_400_000;
+export const SHARED_AUDIO_ROLLBACK_PROTECTION_MS = 7 * DAY_MS;
 const MAX_AUDIO_BYTES = 16 * 1024 * 1024;
 const OBJECT_NAME = /^[a-f0-9]{64}$/u;
 const TEMP_NAME = /^\.[a-f0-9-]{36}\.tmp$/u;
 const REGENERATION_ROLE = 'regeneration';
+const STALE_WORK = Symbol('stale shared audio work');
 
 type DiskSpace = { capacityBytes: number; freeBytes: number };
 export type SharedAudioOptions = {
@@ -36,7 +41,9 @@ export type SharedAudioOptions = {
   diskSpace?: () => DiskSpace | null;
 };
 export type SharedAudioRevision = BookCastToken & { book_id: string };
-export type SharedAudioChapter = SharedAudioRevision & { chapter_ordinal: number };
+type ManifestIdentity = { plan_revision_id?: string; manifest_id?: string; format?: string };
+export type SharedAudioChapter = SharedAudioRevision & ManifestIdentity & { chapter_ordinal: number };
+type PlaybackRevision = BookCastToken & ManifestIdentity;
 export type SharedAudioInheritanceScope = {
   chapter_start?: number;
   chapter_end?: number;
@@ -62,6 +69,7 @@ export type SharedAudioRecord = Omit<SharedAudioKey, 'rate'> & {
   actual_voice_id: string | null;
   provider: SharedAudioProvider | null;
   account_id: string | null;
+  role_key?: string | null;
   inherited: boolean;
   /** A regenerated character can share the narration role without changing its chapter voice pin. */
   voice_independent?: true;
@@ -83,6 +91,14 @@ export type SharedAudioInput = {
   provider?: string;
   accountId?: string;
   roleKey?: string;
+  characterId?: string | null;
+  voiceIndependent?: boolean;
+  renderDigest?: string;
+  appliedDigest?: string;
+  unresolvedCount?: number;
+  modelKey?: string;
+  attemptId?: string;
+  beforeCommit?: () => void;
 };
 export type SharedAudioStore = Pick<SharedAudio,
   'lookup' | 'get' | 'reserve' | 'isWriting' | 'put' | 'pin' | 'markComplete' | 'chapterVoice'>;
@@ -113,7 +129,7 @@ export type SharedAudioCleanupCandidate = SharedAudioChapter & {
   reclaimable_bytes: number;
 };
 export type SharedAudioCleanupProtection = SharedAudioChapter & {
-  reason: 'pinned' | 'read_lease' | 'write_reservation' | 'active_window' | 'playback_incomplete';
+  reason: 'pinned' | 'read_lease' | 'write_reservation' | 'active_window' | 'playback_incomplete' | 'staging' | 'rollback';
 };
 export type SharedAudioCleanupPreview = {
   usage: SharedAudioUsage;
@@ -136,6 +152,11 @@ type SegmentRow = { id: string; chapter_id: string; source: BookCastSource; star
 type ReplacementRow = { id: string; chapter_id: string; role_key: string; expected_voice: string;
   canonical_keys: string; state: SharedAudioReplacementStatus | 'discarded'; expires: number };
 type ChapterRow = SharedAudioChapter & { id: string; expected: string | null; reclaimed: number };
+type ManifestRow = { id: string; plan_id: string; storage_chapter_id: string;
+  state: 'active' | 'staging' | 'retained' | 'retired'; protect_until: number | null };
+type ManifestEntry = { manifest_id: string; position: number; character_id: string | null; part_digest: string;
+  state: 'missing' | 'ready'; object_hash: string | null; render_digest: string | null; model_key: string | null;
+  applied_digest: string | null; unresolved_count: number };
 type LeaseRow = { id: string; kind: 'read' | 'write' | 'pin'; chapter_id: string; segment_id: string | null;
   hash: string | null; bytes: number; expires: number };
 type SessionRow = { book_id: string; user_id: string; playback_id: string; ordinal: number;
@@ -166,32 +187,27 @@ function audioDirectory(db: DatabaseSync, dbPath: string): string {
 
 function chapterFields(chapter: SharedAudioChapter): SharedAudioChapter {
   const { book_id, content_version, cast_revision_id, chapter_ordinal } = chapter;
-  return { book_id, content_version, cast_revision_id, chapter_ordinal };
+  const base = { book_id, content_version, cast_revision_id, chapter_ordinal };
+  if (!isVersionedChapter(chapter)) return base;
+  const { plan_revision_id, manifest_id, format } = chapter;
+  return { ...base, plan_revision_id, manifest_id, format };
+}
+
+function indexedChapter(row: ChapterRow): ChapterRow {
+  const parts = JSON.parse(row.id);
+  if (parts.length !== 8 || parts[0] !== 'rp2') return row;
+  const [, , , , , plan_revision_id, manifest_id, format] = parts;
+  return { ...row, plan_revision_id, manifest_id, format };
 }
 
 function integer(value: number, min = 0): boolean {
   return Number.isSafeInteger(value) && value >= min;
 }
 
-function chapterId(chapter: SharedAudioChapter): string {
-  const { book_id, content_version, cast_revision_id, chapter_ordinal } = chapter;
-  if (!book_id || !cast_revision_id || !integer(content_version, 1) || !integer(chapter_ordinal, 1)) {
-    throw new TypeError('invalid shared audio chapter');
-  }
-  return JSON.stringify([book_id, content_version, cast_revision_id, chapter_ordinal]);
-}
-
-function segmentId(key: SharedAudioKey, chapter = chapterId(key)): string {
-  if ((key.source !== 'text' && key.source !== 'heading') || !integer(key.start) ||
-      !integer(key.end, key.start + 1) || (key.rate !== undefined && key.rate !== SHARED_AUDIO_RATE)) {
-    throw new TypeError('invalid shared audio range');
-  }
-  return JSON.stringify([chapter, key.source, key.start, key.end, SHARED_AUDIO_RATE]);
-}
-
 function record(chapter: SharedAudioChapter, row: SegmentRow): SharedAudioRecord {
   const { source, start, end, rate, bytes, content_type, actual_voice_id, provider, account_id } = row;
   return { ...chapterFields(chapter), source, start, end, rate, bytes, content_type, actual_voice_id, provider, account_id,
+    ...(isVersionedChapter(chapter) && { role_key: row.role_key }),
     inherited: row.inherited === 1, ...(row.voice_independent === 1 && { voice_independent: true as const }) };
 }
 
@@ -376,9 +392,104 @@ export class SharedAudio {
     return fileSize(join(this.#directory, row.hash)) === row.bytes;
   }
 
+  #manifest(chapter: SharedAudioChapter, id = chapterId(chapter)): ManifestRow | undefined {
+    if (!audioTableExists(this.#db, 'tts_audio_manifests')) return undefined;
+    return this.#db.prepare(`SELECT id, plan_id, storage_chapter_id, state, protect_until FROM tts_audio_manifests
+      WHERE storage_chapter_id = ? AND book_id = ? AND content_version = ? AND cast_revision_id = ? AND chapter_ordinal = ?
+        AND format = ? AND (? IS NULL OR (id = ? AND plan_id = ?))`)
+      .get(id, chapter.book_id, chapter.content_version, chapter.cast_revision_id, chapter.chapter_ordinal,
+        chapter.format ?? DEFAULT_FORMAT, chapter.manifest_id ?? null, chapter.manifest_id ?? null, chapter.plan_revision_id ?? null) as ManifestRow | undefined;
+  }
+
+  #entry(key: SharedAudioKey, manifest: ManifestRow | undefined): ManifestEntry | undefined {
+    if (!manifest || !audioTableExists(this.#db, 'tts_manifest_entries')) return undefined;
+    const joinPlan = isVersionedChapter(key) && audioTableExists(this.#db, 'tts_reading_parts');
+    return this.#db.prepare(`SELECT e.* FROM tts_manifest_entries e
+      ${joinPlan ? `JOIN tts_reading_parts p ON p.plan_id = ?1 AND p.position = e.position AND p.source = e.source
+        AND p.start = e.start AND p.end = e.end AND p.part_digest = e.part_digest AND p.character_id IS e.character_id` : ''}
+      WHERE e.manifest_id = ?2 AND e.source = ?3 AND e.start = ?4 AND e.end = ?5`)
+      .get({ '?2': manifest.id, '?3': key.source, '?4': key.start, '?5': key.end, ...(joinPlan && { '?1': manifest.plan_id }) }) as
+      ManifestEntry | undefined;
+  }
+
+  #writable(chapter: SharedAudioChapter, id: string, manifest = this.#manifest(chapter, id)): boolean {
+    if (!audioTableExists(this.#db, 'tts_audio_manifests')) return true;
+    if (!isVersionedChapter(chapter)) {
+      const active = activeAudioChapterId(this.#db, '?1', '?2', '?3', '?4');
+      return this.#db.prepare(`SELECT ${active} AS id`)
+        .get(chapter.book_id, chapter.content_version, chapter.cast_revision_id, chapter.chapter_ordinal)?.id === id;
+    }
+    if (chapter.format !== DEFAULT_FORMAT || (manifest?.state !== 'active' && manifest?.state !== 'staging')) return false;
+    return !audioTableExists(this.#db, 'books') || Boolean(this.#db.prepare(`SELECT 1 FROM tts_audio_manifests m
+      JOIN books b ON b.id = m.book_id AND b.content_version = m.content_version AND b.content_hash = m.content_hash
+      WHERE m.id = ?`).get(manifest.id));
+  }
+
+  #usable(key: SharedAudioKey, row: SegmentRow | undefined): boolean {
+    if (!row || !this.#present(row)) return false;
+    if (!isVersionedChapter(key) || !audioTableExists(this.#db, 'tts_audio_manifests')) return true;
+    const manifest = this.#manifest(key, row.chapter_id);
+    const entry = this.#entry(key, manifest);
+    return manifest?.state !== 'retired' && entry?.state === 'ready' && entry.object_hash === row.hash;
+  }
+
+  #readyEntry(entry: ManifestEntry | undefined, row: SegmentRow, input: Pick<SharedAudioInput,
+    'renderDigest' | 'appliedDigest' | 'unresolvedCount' | 'modelKey'>): void {
+    if (!entry) return;
+    this.#db.prepare(`UPDATE tts_manifest_entries SET state = 'ready', object_hash = ?, actual_voice_id = ?, provider = ?,
+      render_digest = ?, model_key = ?, applied_digest = ?, unresolved_count = ? WHERE manifest_id = ? AND position = ?`)
+      .run(row.hash, row.actual_voice_id, row.provider, input.renderDigest ?? null, input.modelKey ?? null,
+        input.appliedDigest ?? null, input.unresolvedCount ?? 0, entry.manifest_id, entry.position);
+  }
+
+  /** Copy a caller-verified compatible object reference. The default inherits the old cast voice. */
+  copyPart(source: SharedAudioKey, target: SharedAudioKey, inherited = true): boolean {
+    const sourceId = segmentId(source);
+    const targetChapter = chapterId(target);
+    const targetId = segmentId(target);
+    if (source.book_id !== target.book_id || source.content_version !== target.content_version ||
+        source.chapter_ordinal !== target.chapter_ordinal || source.source !== target.source ||
+        source.start !== target.start || source.end !== target.end ||
+        (source.format ?? DEFAULT_FORMAT) !== (target.format ?? DEFAULT_FORMAT)) return false;
+    return this.#writeTransaction(() => {
+      if (this.#usable(target, this.#segment(targetId))) return true;
+      const row = this.#segment(sourceId);
+      if (!row || !this.#usable(source, row)) return false;
+      if (!this.#writable(target, targetChapter) || this.isWriting(target)) return false;
+      const sourceEntry = this.#entry(source, this.#manifest(source, row.chapter_id));
+      const targetEntry = this.#entry(target, this.#manifest(target, targetChapter));
+      if (isVersionedChapter(target) && audioTableExists(this.#db, 'tts_audio_manifests') && !targetEntry) return false;
+      if (sourceEntry && targetEntry && (sourceEntry.part_digest !== targetEntry.part_digest ||
+          sourceEntry.character_id !== targetEntry.character_id)) return false;
+      const pin = !inherited && row.role_key !== null && row.inherited !== 1 && row.voice_independent !== 1
+        ? this.#chapterVoice(row.chapter_id, row.role_key) : null;
+      const currentPin = pin && this.#chapterVoice(targetChapter, row.role_key!);
+      if (pin && currentPin && (pin.actual_voice_id !== currentPin.actual_voice_id || pin.provider !== currentPin.provider)) return false;
+      this.#ensureChapter(targetChapter, target);
+      this.#db.prepare(`INSERT INTO shared_audio_segments
+        (id, chapter_id, source, start, end, rate, hash, bytes, content_type, actual_voice_id, provider, account_id,
+          role_key, inherited, voice_independent)
+        SELECT ?, ?, source, start, end, rate, hash, bytes, content_type, actual_voice_id, provider, account_id,
+          role_key, CASE WHEN ? THEN 1 ELSE inherited END, voice_independent FROM shared_audio_segments WHERE id = ?
+        ON CONFLICT(id) DO UPDATE SET hash = excluded.hash, bytes = excluded.bytes, content_type = excluded.content_type,
+          actual_voice_id = excluded.actual_voice_id, provider = excluded.provider, account_id = excluded.account_id,
+          role_key = excluded.role_key, inherited = excluded.inherited, voice_independent = excluded.voice_independent`)
+        .run(targetId, targetChapter, Number(inherited), sourceId);
+      if (pin && !currentPin) this.#pinVoice(targetChapter, row.role_key!, pin);
+      this.#readyEntry(targetEntry, row, {
+        renderDigest: sourceEntry?.render_digest ?? undefined, modelKey: sourceEntry?.model_key ?? undefined,
+        appliedDigest: sourceEntry?.applied_digest ?? undefined, unresolvedCount: sourceEntry?.unresolved_count,
+      });
+      this.#db.prepare('UPDATE shared_audio_chapters SET reclaimed = 0 WHERE id = ?').run(targetChapter);
+      return true;
+    });
+  }
+
   /** Link available clips, taking the first usable copy of each range from caller-verified compatible sources, newest first. */
   inheritRevision(target: SharedAudioRevision, sources: readonly string[], exclude?: SharedAudioInheritanceScope): number {
-    chapterId({ ...target, chapter_ordinal: 1 });
+    const identity = { ...target, chapter_ordinal: 1 };
+    chapterId(identity);
+    if (isVersionedChapter(identity)) return 0;
     const scope = exclude && ('matches' in exclude
       ? { chapter_start: exclude.start, chapter_end: exclude.end, exclude: exclude.matches }
       : exclude);
@@ -394,6 +505,13 @@ export class SharedAudio {
       const findHistory = this.#db.prepare(`SELECT c.id, c.chapter_ordinal, c.expected IS NOT NULL AS has_expected
         FROM json_each(?) AS revisions CROSS JOIN shared_audio_chapters AS c
         WHERE c.book_id = ? AND c.content_version = ? AND c.cast_revision_id = revisions.value
+          AND c.id = json_array(c.book_id, c.content_version, c.cast_revision_id, c.chapter_ordinal)
+          ${audioTableExists(this.#db, 'tts_audio_manifests') ? `AND NOT EXISTS (
+            SELECT 1 FROM tts_audio_manifests m WHERE m.book_id = c.book_id AND m.content_version = c.content_version
+              AND m.cast_revision_id = c.cast_revision_id AND m.chapter_ordinal = c.chapter_ordinal
+              AND m.format = '${DEFAULT_FORMAT}' AND m.state IN ('active', 'retained', 'retired') AND m.storage_chapter_id <> c.id
+              AND NOT EXISTS (SELECT 1 FROM tts_audio_manifests legacy WHERE legacy.storage_chapter_id = c.id
+                AND legacy.state = 'active'))` : ''}
         ORDER BY c.chapter_ordinal, revisions.key`);
       const history = findHistory.all(JSON.stringify(revisions), target.book_id, target.content_version) as
         Array<{ id: string; chapter_ordinal: number; has_expected: number }>;
@@ -416,7 +534,9 @@ export class SharedAudio {
         if (inScope && predicate === undefined && roles === undefined) continue;
         const destination = { ...target, chapter_ordinal: ordinal };
         const id = chapterId(destination);
+        if (!this.#writable(destination, id)) continue;
         const current = this.#chapterRow(id);
+        const targetManifest = this.#manifest(destination, id);
         const sizes = new Map<string, number | null>();
         const present = (row: SegmentRow) => {
           if (!sizes.has(row.hash)) sizes.set(row.hash, fileSize(join(this.#directory, row.hash)));
@@ -430,7 +550,7 @@ export class SharedAudio {
         for (const chapter of chapters) {
           for (const row of segments.all(chapter.id) as SegmentRow[]) {
             const key = { ...destination, source: row.source, start: row.start, end: row.end, rate: row.rate };
-            const segment = segmentId(key, id);
+            const segment = segmentId(key);
             const alreadyAvailable = available.has(segment);
             if ((predicate || !alreadyAvailable) && !present(row)) continue;
             if (predicate && !decisions.has(segment)) decisions.set(segment, predicate(key));
@@ -442,6 +562,7 @@ export class SharedAudio {
               hasChapter = true;
             }
             if (!copy.run(segment, id, row.id, segment, now).changes) continue;
+            this.#readyEntry(this.#entry(key, targetManifest), row, {});
             available.add(segment);
             copied += 1;
           }
@@ -463,13 +584,43 @@ export class SharedAudio {
     });
   }
 
+  /** Resolve the active physical target for a publication query. Playback uses its already bound chapter. */
+  currentChapter(chapter: SharedAudioChapter): SharedAudioChapter | null {
+    const base = { book_id: chapter.book_id, content_version: chapter.content_version,
+      cast_revision_id: chapter.cast_revision_id, chapter_ordinal: chapter.chapter_ordinal };
+    const active = activeAudioChapterId(this.#db, '?1', '?2', '?3', '?4');
+    const id = this.#db.prepare(`SELECT ${active} AS id`).get(base.book_id, base.content_version,
+      base.cast_revision_id, base.chapter_ordinal)?.id;
+    return typeof id === 'string' ? chapterFields(indexedChapter({ ...base, id, expected: null, reclaimed: 0 })) : null;
+  }
+
+  #currentChapters(revision: SharedAudioRevision): ChapterRow[] {
+    chapterId({ ...revision, chapter_ordinal: 1 });
+    const active = activeAudioChapterId(this.#db, 'c.book_id', 'c.content_version', 'c.cast_revision_id', 'c.chapter_ordinal');
+    return (this.#db.prepare(`SELECT c.* FROM shared_audio_chapters c
+      WHERE c.book_id = ? AND c.content_version = ? AND c.cast_revision_id = ? AND c.id = ${active} ORDER BY c.chapter_ordinal`)
+      .all(revision.book_id, revision.content_version, revision.cast_revision_id) as ChapterRow[]).map(indexedChapter);
+  }
+
+  #usableSegments(chapter: SharedAudioChapter, id = chapterId(chapter)): SegmentRow[] {
+    if (!isVersionedChapter(chapter) || !audioTableExists(this.#db, 'tts_audio_manifests')) {
+      return this.#chapterSegments(id).filter((row) => this.#present(row));
+    }
+    const manifest = this.#manifest(chapter, id);
+    if (!manifest || manifest.state === 'retired' || !audioTableExists(this.#db, 'tts_manifest_entries')) return [];
+    const joinPlan = audioTableExists(this.#db, 'tts_reading_parts');
+    const rows = this.#db.prepare(`SELECT s.* FROM shared_audio_segments s JOIN tts_manifest_entries e
+      ON e.manifest_id = ? AND e.source = s.source AND e.start = s.start AND e.end = s.end
+        AND e.state = 'ready' AND e.object_hash = s.hash
+      ${joinPlan ? `JOIN tts_reading_parts p ON p.plan_id = ? AND p.position = e.position AND p.source = e.source
+        AND p.start = e.start AND p.end = e.end AND p.part_digest = e.part_digest AND p.character_id IS e.character_id` : ''}
+      WHERE s.chapter_id = ?`).all(manifest.id, ...(joinPlan ? [manifest.plan_id] : []), id) as SegmentRow[];
+    return rows.filter((row) => this.#present(row));
+  }
+
   hasRevision(revision: SharedAudioRevision): boolean {
-    const rows = this.#db.prepare(`SELECT s.* FROM shared_audio_segments s
-      JOIN shared_audio_chapters c ON c.id = s.chapter_id
-      WHERE c.book_id = ? AND c.content_version = ? AND c.cast_revision_id = ?`)
-      .iterate(revision.book_id, revision.content_version, revision.cast_revision_id);
-    for (const row of rows) if (this.#present(row as SegmentRow)) return true;
-    return false;
+    return this.#writeTransaction(() => this.#currentChapters(revision)
+      .some((chapter) => this.#usableSegments(chapter, chapter.id).length > 0));
   }
 
   allowsBackgroundWrite(waitForLowWatermark: boolean): boolean {
@@ -485,38 +636,19 @@ export class SharedAudio {
   }
 
   getCompleteOrdinals(target: SharedAudioRevision): number[] {
-    chapterId({ ...target, chapter_ordinal: 1 });
-    return this.#writeTransaction(() => {
-      const chapters = this.#db.prepare(`SELECT id, chapter_ordinal, expected FROM shared_audio_chapters
-        WHERE book_id = ? AND content_version = ? AND cast_revision_id = ? AND reclaimed = 0 AND expected IS NOT NULL
-        ORDER BY chapter_ordinal`);
-      const expected = this.#db.prepare(`SELECT s.hash, s.bytes FROM json_each(?) AS required
-        LEFT JOIN shared_audio_segments AS s ON s.id = required.value AND s.chapter_id = ?`);
-      const complete: number[] = [];
-      for (const chapter of chapters.iterate(target.book_id, target.content_version, target.cast_revision_id)) {
-        const rows = expected.all(chapter.expected, chapter.id) as Array<{ hash: string | null; bytes: number }>;
-        if (rows.every(({ hash, bytes }) => hash !== null && this.#present({ hash, bytes }))) {
-          complete.push(chapter.chapter_ordinal as number);
-        }
-      }
-      return complete;
-    });
+    return this.#writeTransaction(() => this.#currentChapters(target)
+      .filter((chapter) => !chapter.reclaimed && this.#chapterUsage(chapter, this.#usableSegments(chapter, chapter.id), chapter).status === 'complete')
+      .map(({ chapter_ordinal }) => chapter_ordinal));
   }
 
   getCachedOrdinals(target: SharedAudioRevision): number[] {
-    chapterId({ ...target, chapter_ordinal: 1 });
-    const rows = this.#db.prepare(`SELECT c.chapter_ordinal, s.hash, s.bytes FROM shared_audio_chapters c
-      JOIN shared_audio_segments s ON s.chapter_id = c.id
-      WHERE c.book_id = ? AND c.content_version = ? AND c.cast_revision_id = ? ORDER BY c.chapter_ordinal`)
-      .iterate(target.book_id, target.content_version, target.cast_revision_id) as Iterable<{ chapter_ordinal: number; hash: string; bytes: number }>;
-    const cached = new Set<number>();
-    for (const row of rows) {
-      if (!cached.has(row.chapter_ordinal) && this.#present(row)) cached.add(row.chapter_ordinal);
-    }
-    return [...cached];
+    return this.#writeTransaction(() => this.#currentChapters(target)
+      .filter((chapter) => this.#usableSegments(chapter, chapter.id).length > 0)
+      .map(({ chapter_ordinal }) => chapter_ordinal));
   }
 
   cachedRanges(key: SharedAudioKey): Array<{ start: number; end: number }> {
+    if (isVersionedChapter(key)) return this.lookup(key) ? [{ start: key.start, end: key.end }] : [];
     const rows = this.#db.prepare(`SELECT start, end, hash, bytes FROM shared_audio_segments
       WHERE chapter_id = ? AND source = ? AND rate = ? AND end > ? AND start < ?
       ORDER BY start, end DESC`).all(chapterId(key), key.source, key.rate ?? SHARED_AUDIO_RATE, key.start, key.end) as
@@ -526,14 +658,24 @@ export class SharedAudio {
 
   lookup(key: SharedAudioKey): SharedAudioRecord | null {
     const row = this.#segment(segmentId(key));
-    return row && this.#present(row) ? record(key, row) : null;
+    return row && this.#usable(key, row) ? record(key, row) : null;
+  }
+
+  /** Rehash the file when verifying a frozen rollback snapshot. */
+  verifiedObjectHash(key: SharedAudioKey): string | null {
+    const row = this.#segment(segmentId(key));
+    if (!row || !this.#usable(key, row)) return null;
+    try {
+      const hash = createHash('sha256').update(readFileSync(join(this.#directory, row.hash))).digest('hex');
+      return hash === row.hash ? hash : null;
+    } catch { return null; }
   }
 
   get(key: SharedAudioKey): SharedAudioRead | null {
     const id = segmentId(key);
     return withImmediateTransaction(this.#db, () => {
       const row = this.#segment(id);
-      if (!row || !this.#present(row)) return null;
+      if (!row || !this.#usable(key, row)) return null;
       let audio: Buffer;
       try { audio = readFileSync(join(this.#directory, row.hash)); }
       catch { return null; }
@@ -546,7 +688,8 @@ export class SharedAudio {
   #lease(kind: LeaseRow['kind'], chapter: string, segment: string | null, hash: string | null,
     bytes: number, ttl: number, replacement?: string, now = this.#now()): SharedAudioLease {
     const id = randomUUID();
-    this.#db.prepare('INSERT INTO shared_audio_leases VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+    this.#db.prepare(`INSERT INTO shared_audio_leases
+      (id, kind, chapter_id, segment_id, hash, bytes, expires, replacement_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
       .run(id, kind, chapter, segment, hash, bytes, now + ttl, replacement ?? null);
     return {
       id,
@@ -570,14 +713,16 @@ export class SharedAudio {
 
   reserve(key: SharedAudioKey, estimatedBytes = 0): SharedAudioLease | null {
     const chapter = chapterId(key);
-    const id = segmentId(key, chapter);
+    const id = segmentId(key);
     if (!integer(estimatedBytes) || estimatedBytes > MAX_AUDIO_BYTES) throw new RangeError('invalid audio reservation size');
     return withImmediateTransaction(this.#db, () => {
       const now = this.#now();
-      const row = this.#segment(id);
-      if (row && this.#present(row)) return null;
+      const manifest = this.#manifest(key, chapter);
+      if (!this.#writable(key, chapter, manifest) ||
+          (isVersionedChapter(key) && manifest && !this.#entry(key, manifest))) return null;
+      if (this.#usable(key, this.#segment(id))) return null;
       this.#db.prepare("DELETE FROM shared_audio_leases WHERE kind = 'write' AND segment_id = ? AND expires <= ?").run(id, now);
-      if (this.#writer(id) || !this.#canWrite(estimatedBytes, now)) return null;
+      if (this.#writer(id) || !this.#canWrite(estimatedBytes, now, '', 0, isVersionedChapter(key))) return null;
       return this.#lease('write', chapter, id, null, estimatedBytes, this.#writeLeaseMs);
     });
   }
@@ -635,41 +780,110 @@ export class SharedAudio {
       WHERE chapter_id = ? AND role = ?`).get(id, role) as SharedAudioVoice | undefined) ?? null;
   }
 
+  #pinVoice(chapter: string, role: string, voice: SharedAudioVoice): void {
+    this.#db.prepare(`INSERT INTO shared_audio_chapter_voices (chapter_id, role, actual_voice_id, provider, account_id)
+      VALUES (?, ?, ?, ?, ?)`).run(chapter, role, voice.actual_voice_id, voice.provider, voice.account_id);
+  }
+
+  pendingWork(key: SharedAudioKey): 'capacity' | 'reconciliation_required' | null {
+    if (!audioTableExists(this.#db, 'tts_plan_work')) return null;
+    const work = getTtsPlanWork(this.#db, segmentId(key));
+    if (!work || work.state === 'completed' || (work.state === 'ready' && work.job_id === null)) return null;
+    return work.state === 'reconciliation_required' ? work.state : 'capacity';
+  }
+
+  failCommit(key: SharedAudioKey, attemptId: string | undefined, replacementId?: string): void {
+    if (attemptId && audioTableExists(this.#db, 'tts_plan_work')) {
+      const workKey = segmentId(key, replacementId === undefined ? undefined : `replacement:${replacementId}`);
+      failTtsPlanWorkCommit(this.#db, { workKey, attemptId }, this.#now());
+    }
+  }
+
+  #commitAttempt(workKey: string, attemptId: string | undefined, hash: string, now: number, manifestId?: string): void {
+    if (attemptId && audioTableExists(this.#db, 'tts_plan_work') &&
+        !commitTtsPlanWork(this.#db, { workKey, attemptId, committedHash: hash, manifestId }, now)) throw STALE_WORK;
+  }
+
+  /** Call during publication when the old chapter stops accepting writes, including if it can be rolled back. */
+  invalidateWriters(chapter: SharedAudioChapter): void {
+    this.#db.prepare("DELETE FROM shared_audio_leases WHERE chapter_id = ? AND kind = 'write'").run(chapterId(chapter));
+  }
+
+  /** Release canceled staging references once the caller has retired the manifest. */
+  releaseRetiredManifest(chapter: SharedAudioChapter): boolean {
+    const id = chapterId(chapter);
+    if (!isVersionedChapter(chapter)) return false;
+    return this.#writeTransaction(() => {
+      const manifest = this.#manifest(chapter, id);
+      const now = this.#now();
+      if (manifest?.state !== 'retired' || (manifest.protect_until ?? 0) > now) return false;
+      if (audioTableExists(this.#db, 'tts_plan_sessions') && this.#db.prepare(`SELECT 1 FROM tts_plan_sessions
+        WHERE manifest_id = ? AND mode = 'cast' AND expires > ?`).get(manifest.id, now)) return false;
+      this.invalidateWriters(chapter);
+      this.#missingEntry(id);
+      this.#db.prepare('DELETE FROM shared_audio_segments WHERE chapter_id = ?').run(id);
+      this.#db.prepare('DELETE FROM shared_audio_chapter_voices WHERE chapter_id = ?').run(id);
+      this.#db.prepare('UPDATE shared_audio_chapters SET reclaimed = 1 WHERE id = ?').run(id);
+      return true;
+    });
+  }
+
+  canWritePart(key: SharedAudioKey, reservation?: SharedAudioLease): boolean {
+    const chapter = chapterId(key);
+    const writer = this.#writer(segmentId(key));
+    const now = this.#now();
+    if (reservation ? writer?.id !== reservation.id || writer.expires <= now : writer && writer.expires > now) return false;
+    const manifest = this.#manifest(key, chapter);
+    return this.#writable(key, chapter, manifest) && (!isVersionedChapter(key) ||
+      (reservation !== undefined && (!manifest || this.#entry(key, manifest) !== undefined)));
+  }
+
   put(key: SharedAudioKey, input: SharedAudioInput, reservation?: SharedAudioLease): SharedAudioRecord | null {
     const chapter = chapterId(key);
-    const id = segmentId(key, chapter);
+    const id = segmentId(key);
     const provider = voiceProvider(input);
     if (provider === false) return null;
-    const { actualVoiceId, accountId, roleKey: role } = input;
+    const { actualVoiceId, accountId, roleKey: role, voiceIndependent, attemptId } = input;
     if (role !== undefined && (!role || !actualVoiceId || !provider)) return null;
     const hash = createHash('sha256').update(input.audio).digest('hex');
-    return withImmediateTransaction(this.#db, () => {
-      const now = this.#now();
-      const writer = this.#writer(id);
-      if (reservation ? writer?.id !== reservation.id || writer.expires <= now : writer && writer.expires > now) return null;
-      const existing = this.#segment(id);
-      const existingPresent = existing && this.#present(existing);
-      if (existingPresent && (existing.inherited === 1 || existing.voice_independent === 1)) return record(key, existing);
-      const pinned = role === undefined ? null : this.#chapterVoice(chapter, role);
-      if (pinned && (pinned.actual_voice_id !== actualVoiceId || pinned.provider !== provider)) return null;
-      if (existingPresent) return record(key, existing);
-      if (existing?.role_key != null && existing.role_key !== role) return null;
-      if (!this.#writeObject(hash, input.audio, now, reservation?.id)) return null;
-      this.#ensureChapter(chapter, key);
-      this.#db.prepare(`INSERT INTO shared_audio_segments
-        (id, chapter_id, source, start, end, rate, hash, bytes, content_type, actual_voice_id, provider, account_id, role_key)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(id) DO UPDATE SET hash = excluded.hash, bytes = excluded.bytes, content_type = excluded.content_type,
-          actual_voice_id = excluded.actual_voice_id, provider = excluded.provider, account_id = excluded.account_id,
-          role_key = excluded.role_key, inherited = 0, voice_independent = 0`)
-        .run(id, chapter, key.source, key.start, key.end, SHARED_AUDIO_RATE, hash, input.audio.byteLength, input.contentType,
-          actualVoiceId ?? null, provider, accountId ?? null, role ?? null);
-      if (role !== undefined && actualVoiceId && provider && !pinned) {
-        this.#db.prepare('INSERT INTO shared_audio_chapter_voices VALUES (?, ?, ?, ?, ?)')
-          .run(chapter, role, actualVoiceId, provider, accountId ?? null);
-      }
-      return record(key, this.#segment(id)!);
-    });
+    try {
+      return this.#writeTransaction(() => {
+        if (!this.canWritePart(key, reservation) || (!attemptId && this.pendingWork(key))) return null;
+        const entry = this.#entry(key, this.#manifest(key, chapter));
+        if (entry && input.characterId !== undefined && entry.character_id !== input.characterId) return null;
+        const existing = this.#segment(id);
+        const existingPresent = existing && this.#usable(key, existing);
+        if (existingPresent && (existing.inherited === 1 || existing.voice_independent === 1)) return record(key, existing);
+        const pinned = role === undefined || voiceIndependent ? null : this.#chapterVoice(chapter, role);
+        if (pinned && (pinned.actual_voice_id !== actualVoiceId || pinned.provider !== provider)) return null;
+        if (existingPresent) return record(key, existing);
+        if (existing?.role_key != null && existing.role_key !== role) return null;
+        input.beforeCommit?.();
+        const now = this.#now();
+        if (!this.#writeObject(hash, input.audio, now, reservation?.id, isVersionedChapter(key))) throw STALE_WORK;
+        this.#commitAttempt(id, attemptId, hash, now, key.manifest_id);
+        this.#ensureChapter(chapter, key);
+        this.#db.prepare(`INSERT INTO shared_audio_segments
+          (id, chapter_id, source, start, end, rate, hash, bytes, content_type, actual_voice_id, provider, account_id, role_key,
+            voice_independent)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(id) DO UPDATE SET hash = excluded.hash, bytes = excluded.bytes, content_type = excluded.content_type,
+            actual_voice_id = excluded.actual_voice_id, provider = excluded.provider, account_id = excluded.account_id,
+            role_key = excluded.role_key, inherited = 0, voice_independent = excluded.voice_independent`)
+          .run(id, chapter, key.source, key.start, key.end, SHARED_AUDIO_RATE, hash, input.audio.byteLength, input.contentType,
+            actualVoiceId ?? null, provider, accountId ?? null, role ?? null, Number(Boolean(voiceIndependent)));
+        if (!voiceIndependent && role !== undefined && actualVoiceId && provider && !pinned) {
+          this.#pinVoice(chapter, role, { actual_voice_id: actualVoiceId, provider, account_id: accountId ?? null });
+        }
+        const saved = this.#segment(id)!;
+        this.#readyEntry(entry, saved, input);
+        this.#db.prepare('UPDATE shared_audio_chapters SET reclaimed = 0 WHERE id = ?').run(chapter);
+        return record(key, saved);
+      });
+    } catch (error) {
+      if (error === STALE_WORK) return null;
+      throw error;
+    }
   }
 
   #writeTransaction<T>(work: () => T): T {
@@ -689,6 +903,7 @@ export class SharedAudio {
   beginReplacement(id: string, chapter: SharedAudioChapter, roleKey: string, expectedVoice: SharedAudioVoice | null,
     canonicalKeys: readonly SharedAudioKey[]): SharedAudioReplacementStatus | null {
     const chapterKey = chapterId(chapter);
+    if (isVersionedChapter(chapter)) return null;
     const keys = this.#chapterKeySet(chapterKey, canonicalKeys);
     if (!id || !roleKey || keys.size === 0) throw new TypeError('invalid shared audio replacement');
     const canonical = JSON.stringify([...keys].sort());
@@ -696,6 +911,7 @@ export class SharedAudio {
     return this.#writeTransaction(() => {
       const now = this.#now();
       this.#expireReplacements(now);
+      if (!this.#writable(chapter, chapterKey)) return null;
       const existing = this.#replacement(id);
       if (existing) {
         if (existing.chapter_id !== chapterKey || existing.role_key !== roleKey ||
@@ -708,7 +924,8 @@ export class SharedAudio {
         AND (role_key = ? OR ? = ?)`)
         .get(chapterKey, roleKey, roleKey, REGENERATION_ROLE)) return null;
       this.#ensureChapter(chapterKey, chapter);
-      this.#db.prepare(`INSERT INTO shared_audio_replacements VALUES (?, ?, ?, ?, ?, 'staging', ?)`)
+      this.#db.prepare(`INSERT INTO shared_audio_replacements (id, chapter_id, role_key, expected_voice, canonical_keys, state, expires)
+        VALUES (?, ?, ?, ?, ?, 'staging', ?)`)
         .run(id, chapterKey, roleKey, expected, canonical, now + this.#replacementLeaseMs);
       return 'staging';
     });
@@ -719,7 +936,7 @@ export class SharedAudio {
   }
 
   cachedChapterKeys(chapter: SharedAudioChapter): SharedAudioKey[] {
-    return this.#chapterSegments(chapterId(chapter)).filter((row) => this.#present(row))
+    return this.#usableSegments(chapter)
       .map(({ source, start, end, rate }) => ({ ...chapterFields(chapter), source, start, end, rate }));
   }
 
@@ -731,7 +948,7 @@ export class SharedAudio {
   #chapterKeySet(chapter: string, keys: readonly SharedAudioKey[]): Set<string> {
     return new Set(keys.map((key) => {
       if (chapterId(key) !== chapter) throw new TypeError('shared audio segment belongs to a different chapter');
-      return segmentId(key, chapter);
+      return segmentId(key);
     }));
   }
 
@@ -772,7 +989,8 @@ export class SharedAudio {
     return this.#writeTransaction(() => {
       const now = this.#now();
       const replacement = this.#activeReplacement(id, now);
-      if (!replacement || !(JSON.parse(replacement.canonical_keys) as string[]).includes(segment)) return null;
+      if (!replacement || !this.#writable(key, chapterId(key)) ||
+          !(JSON.parse(replacement.canonical_keys) as string[]).includes(segment)) return null;
       const row = this.#stagedSegment(id, segment);
       if (row && this.#present(row)) return null;
       this.#db.prepare("DELETE FROM shared_audio_leases WHERE kind = 'write' AND segment_id = ? AND expires <= ?")
@@ -790,30 +1008,39 @@ export class SharedAudio {
     const provider = voiceProvider(input);
     const { actualVoiceId, accountId, roleKey } = input;
     if (!provider || !actualVoiceId) return null;
-    return this.#writeTransaction(() => {
-      const now = this.#now();
-      const replacement = this.#activeReplacement(id, now);
-      const writer = this.#writer(writerKey);
-      if (!replacement || writer?.id !== reservation.id || writer.expires <= now) return null;
-      const role = roleKey ?? replacement.role_key;
-      if (replacement.role_key === REGENERATION_ROLE ? roleKey === undefined : role !== replacement.role_key) return null;
-      // Multiple accounts can serve the same provider voice.
-      const candidate = this.#db.prepare(`SELECT actual_voice_id, provider FROM shared_audio_replacement_segments
-        WHERE replacement_id = ? AND role_key = ? LIMIT 1`).get(id, role);
-      if (candidate && (candidate.actual_voice_id !== actualVoiceId || candidate.provider !== provider)) return null;
-      const existing = this.#stagedSegment(id, segment);
-      if (existing && this.#present(existing)) return record(key, existing);
-      const hash = createHash('sha256').update(input.audio).digest('hex');
-      if (!this.#writeObject(hash, input.audio, now, reservation.id, true)) return null;
-      this.#db.prepare(`INSERT INTO shared_audio_replacement_segments VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(replacement_id, id) DO UPDATE SET hash = excluded.hash, bytes = excluded.bytes,
-          content_type = excluded.content_type, account_id = excluded.account_id`)
-        .run(id, segment, replacement.chapter_id, key.source, key.start, key.end, SHARED_AUDIO_RATE,
-          hash, input.audio.byteLength, input.contentType, actualVoiceId, provider, accountId ?? null, role);
-      this.#db.prepare('UPDATE shared_audio_leases SET bytes = 0 WHERE id = ?').run(reservation.id);
-      this.#renewReplacement(id, this.#now());
-      return record(key, this.#stagedSegment(id, segment)!);
-    });
+    try {
+      return this.#writeTransaction(() => {
+        const now = this.#now();
+        const replacement = this.#activeReplacement(id, now);
+        const writer = this.#writer(writerKey);
+        if (!replacement || !this.#writable(key, chapterId(key)) || writer?.id !== reservation.id || writer.expires <= now) return null;
+        const role = roleKey ?? replacement.role_key;
+        if (replacement.role_key === REGENERATION_ROLE ? roleKey === undefined : role !== replacement.role_key) return null;
+        // Multiple accounts can serve the same provider voice.
+        const candidate = this.#db.prepare(`SELECT actual_voice_id, provider FROM shared_audio_replacement_segments
+          WHERE replacement_id = ? AND role_key = ? LIMIT 1`).get(id, role);
+        if (candidate && (candidate.actual_voice_id !== actualVoiceId || candidate.provider !== provider)) return null;
+        const existing = this.#stagedSegment(id, segment);
+        if (existing && this.#present(existing)) return record(key, existing);
+        input.beforeCommit?.();
+        const hash = createHash('sha256').update(input.audio).digest('hex');
+        if (!this.#writeObject(hash, input.audio, now, reservation.id, true)) throw STALE_WORK;
+        this.#commitAttempt(segmentId(key, `replacement:${id}`), input.attemptId, hash, now);
+        this.#db.prepare(`INSERT INTO shared_audio_replacement_segments
+          (replacement_id, id, chapter_id, source, start, end, rate, hash, bytes, content_type, actual_voice_id, provider, account_id, role_key)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(replacement_id, id) DO UPDATE SET hash = excluded.hash, bytes = excluded.bytes,
+            content_type = excluded.content_type, account_id = excluded.account_id`)
+          .run(id, segment, replacement.chapter_id, key.source, key.start, key.end, SHARED_AUDIO_RATE,
+            hash, input.audio.byteLength, input.contentType, actualVoiceId, provider, accountId ?? null, role);
+        this.#db.prepare('UPDATE shared_audio_leases SET bytes = 0 WHERE id = ?').run(reservation.id);
+        this.#renewReplacement(id, this.#now());
+        return record(key, this.#stagedSegment(id, segment)!);
+      });
+    } catch (error) {
+      if (error === STALE_WORK) return null;
+      throw error;
+    }
   }
 
   listLegacyByChapter(chapter: SharedAudioChapter): SharedAudioRecord[] {
@@ -830,7 +1057,10 @@ export class SharedAudio {
       if (replacement.state === 'committed') return true;
       if (replacement.state !== 'staging' || replacement.expires <= this.#now()) return false;
       const { chapter_id: chapter, role_key: role } = replacement;
+      const target = this.#chapterRow(chapter);
+      if (!target || isVersionedChapter(target) || !this.#writable(target, chapter)) return false;
       if (voicePin(this.#chapterVoice(chapter, role)) !== replacement.expected_voice) return false;
+      const manifest = this.#manifest(target, chapter);
       const required = new Set(JSON.parse(replacement.canonical_keys) as string[]);
       const legacy = this.#chapterKeySet(chapter, legacyInvalidationKeys);
       const staged = this.#db.prepare(`SELECT * FROM shared_audio_replacement_segments WHERE replacement_id = ?
@@ -842,15 +1072,23 @@ export class SharedAudio {
       const published = this.#chapterSegments(chapter);
       if (published.some((row) => required.has(row.id) &&
         (row.voice_independent === 1 || (row.role_key !== null && row.role_key !== role)))) return false;
-      const removed = new Set(published.filter((row) => row.voice_independent !== 1 && (row.role_key === role ||
-        (row.role_key === null && (required.has(row.id) || legacy.has(row.id))))).map((row) => row.id));
+      const removed = new Set(published.filter((row) => row.voice_independent !== 1 &&
+        (required.has(row.id) || (row.inherited !== 1 && (row.role_key === role ||
+          (row.role_key === null && legacy.has(row.id)))))).map((row) => row.id));
       const deleteSegment = this.#db.prepare('DELETE FROM shared_audio_segments WHERE id = ?');
+      if (manifest) {
+        for (const row of published) {
+          if (removed.has(row.id)) this.#missingEntry(chapter, row);
+        }
+      }
       for (const segment of removed) deleteSegment.run(segment);
       this.#db.prepare(`INSERT INTO shared_audio_segments
         (id, chapter_id, source, start, end, rate, hash, bytes, content_type, actual_voice_id, provider, account_id, role_key)
         SELECT id, chapter_id, source, start, end, rate, hash, bytes, content_type, actual_voice_id, provider, account_id, role_key
         FROM shared_audio_replacement_segments WHERE replacement_id = ?`).run(id);
-      this.#db.prepare(`INSERT INTO shared_audio_chapter_voices VALUES (?, ?, ?, ?, ?)
+      for (const row of staged) this.#readyEntry(this.#entry({ ...target, ...row }, manifest), row, {});
+      this.#db.prepare(`INSERT INTO shared_audio_chapter_voices (chapter_id, role, actual_voice_id, provider, account_id)
+        VALUES (?, ?, ?, ?, ?)
         ON CONFLICT(chapter_id, role) DO UPDATE SET actual_voice_id = excluded.actual_voice_id,
           provider = excluded.provider, account_id = excluded.account_id`)
         .run(chapter, role, first.actual_voice_id, first.provider, first.account_id);
@@ -872,7 +1110,8 @@ export class SharedAudio {
       const now = this.#now();
       const chapterKey = chapterId(chapter);
       const replacement = this.#activeReplacement(id, now);
-      if (!replacement || replacement.role_key !== REGENERATION_ROLE || replacement.chapter_id !== chapterKey) return 'expired';
+      if (isVersionedChapter(chapter) || !this.#writable(chapter, chapterKey) || !replacement ||
+          replacement.role_key !== REGENERATION_ROLE || replacement.chapter_id !== chapterKey) return 'expired';
       const required = this.#chapterKeySet(chapterKey, keys);
       if (JSON.stringify([...required].sort()) !== replacement.canonical_keys) return 'ranges_changed';
       const writer = this.#db.prepare(`SELECT 1 FROM shared_audio_leases WHERE chapter_id = ? AND kind = 'write'
@@ -892,14 +1131,17 @@ export class SharedAudio {
         ON CONFLICT(id) DO UPDATE SET hash = excluded.hash, bytes = excluded.bytes, content_type = excluded.content_type,
           actual_voice_id = excluded.actual_voice_id, provider = excluded.provider, account_id = excluded.account_id,
           role_key = excluded.role_key, inherited = 0, voice_independent = excluded.voice_independent`);
-      const pin = this.#db.prepare(`INSERT INTO shared_audio_chapter_voices VALUES (?, ?, ?, ?, ?)
+      const pin = this.#db.prepare(`INSERT INTO shared_audio_chapter_voices (chapter_id, role, actual_voice_id, provider, account_id)
+        VALUES (?, ?, ?, ?, ?)
         ON CONFLICT(chapter_id, role) DO UPDATE SET actual_voice_id = excluded.actual_voice_id,
           provider = excluded.provider, account_id = excluded.account_id`);
       const pinned = new Set<string | null>();
+      const manifest = this.#manifest(chapter, chapterKey);
       for (const row of staged) {
         const ownPin = !preserveNarrationPin || row.role_key !== 'null';
         insert.run(row.id, chapterKey, row.source, row.start, row.end, row.rate, row.hash, row.bytes, row.content_type,
           row.actual_voice_id, row.provider, row.account_id, row.role_key, Number(!ownPin));
+        this.#readyEntry(this.#entry({ ...chapter, ...row }, manifest), row, {});
         if (ownPin && !pinned.has(row.role_key)) {
           pin.run(chapterKey, row.role_key, row.actual_voice_id, row.provider, row.account_id);
           pinned.add(row.role_key);
@@ -931,13 +1173,14 @@ export class SharedAudio {
       SELECT json_array(?, source, start, end, rate), ?, source, start, end, rate, hash, bytes, content_type,
         actual_voice_id, provider, account_id, role_key, inherited, voice_independent FROM shared_audio_segments WHERE chapter_id = ?`)
       .run(snapshotKey, snapshotKey, chapterKey);
-    this.#db.prepare(`INSERT INTO shared_audio_chapter_voices
+    this.#db.prepare(`INSERT INTO shared_audio_chapter_voices (chapter_id, role, actual_voice_id, provider, account_id)
       SELECT ?, role, actual_voice_id, provider, account_id FROM shared_audio_chapter_voices WHERE chapter_id = ?`)
       .run(snapshotKey, chapterKey);
   }
 
   /** Resolve only the storage key after the caller has authorized the public chapter token. */
   playbackChapter<T extends SharedAudioChapter>(chapter: T, userId: string, playbackId: string): T {
+    if (isVersionedChapter(chapter)) return chapter;
     const row = this.#db.prepare(`SELECT audio_revision_id FROM shared_audio_sessions WHERE book_id = ? AND user_id = ?
       AND playback_id = ? AND ordinal = ? AND content_version = ? AND cast_revision_id = ? AND expires > ?`)
       .get(chapter.book_id, userId, playbackId, chapter.chapter_ordinal, chapter.content_version, chapter.cast_revision_id, this.#now());
@@ -1000,14 +1243,24 @@ export class SharedAudio {
     const id = chapterId(chapter);
     const expected = keys?.map((key) => {
       if (chapterId(key) !== id) throw new TypeError('shared audio segment belongs to a different chapter');
-      return segmentId(key, id);
+      return segmentId(key);
     });
-    return withImmediateTransaction(this.#db, () => {
+    return this.#writeTransaction(() => {
+      const manifest = this.#manifest(chapter, id);
+      if (!this.#writable(chapter, id, manifest)) return false;
       const chapterRow = this.#chapterRow(id);
-      const segments = this.#chapterSegments(id);
-      const present = new Set(segments.filter((row) => this.#present(row)).map((row) => row.id));
+      const segments = this.#usableSegments(chapter, id);
+      const present = new Set(segments.map((row) => row.id));
       const priorExpected = chapterRow?.expected == null ? undefined : JSON.parse(chapterRow.expected) as string[];
-      const required = [...new Set(expected ?? priorExpected ?? segments.map((row) => row.id))];
+      const planned = manifest && isVersionedChapter(chapter) && audioTableExists(this.#db, 'tts_manifest_entries')
+        ? (this.#db.prepare(`SELECT source, start, end FROM tts_manifest_entries WHERE manifest_id = ? ORDER BY position`)
+          .all(manifest.id) as Array<Pick<SharedAudioKey, 'source' | 'start' | 'end'>>)
+          .map((range) => segmentId({ ...chapter, ...range })) : undefined;
+      if (planned && expected) {
+        const requested = new Set(expected);
+        if (requested.size !== planned.length || planned.some((segment) => !requested.has(segment))) return false;
+      }
+      const required = [...new Set(planned ?? expected ?? priorExpected ?? segments.map((row) => row.id))];
       if ((!expected && required.length === 0) || !required.every((segment) => present.has(segment))) return false;
       this.#ensureChapter(id, chapter);
       this.#db.prepare('UPDATE shared_audio_chapters SET expected = ?, reclaimed = 0 WHERE id = ?')
@@ -1017,7 +1270,8 @@ export class SharedAudio {
   }
 
   #chapterRow(id: string): ChapterRow | undefined {
-    return this.#db.prepare('SELECT * FROM shared_audio_chapters WHERE id = ?').get(id) as ChapterRow | undefined;
+    const row = this.#db.prepare('SELECT * FROM shared_audio_chapters WHERE id = ?').get(id) as ChapterRow | undefined;
+    return row && indexedChapter(row);
   }
 
   #chapterSegments(id: string): SegmentRow[] {
@@ -1039,16 +1293,24 @@ export class SharedAudio {
   }
 
   chapterUsage(chapter: SharedAudioChapter): SharedAudioChapterUsage {
-    const id = chapterId(chapter);
-    return withImmediateTransaction(this.#db, () => this.#chapterUsage(chapter,
-      this.#chapterSegments(id).filter((segment) => this.#present(segment)), this.#chapterRow(id)));
+    return this.#writeTransaction(() => {
+      const target = isVersionedChapter(chapter) ? chapter : this.currentChapter(chapter);
+      if (!target) return this.#chapterUsage(chapter, []);
+      const id = chapterId(target);
+      return this.#chapterUsage(target, this.#usableSegments(target, id), this.#chapterRow(id));
+    });
   }
 
-  touch(bookId: string, userId: string, playbackId: string, ordinal: number, revision?: BookCastToken, paused = false): void {
+  touch(bookId: string, userId: string, playbackId: string, ordinal: number, revision?: PlaybackRevision, paused = false): void {
     if (!bookId || !userId || !playbackId || !integer(ordinal, 1)) throw new TypeError('invalid shared audio playback');
     if (revision) chapterId({ ...revision, book_id: bookId, chapter_ordinal: ordinal });
     const now = this.#now();
-    withImmediateTransaction(this.#db, () => {
+    this.#writeTransaction(() => {
+      if (audioTableExists(this.#db, 'tts_plan_finished')) {
+        this.#db.prepare(`DELETE FROM tts_plan_finished WHERE book_id = ? AND user_id = ? AND playback_id = ? AND EXISTS (
+          SELECT 1 FROM shared_audio_sessions WHERE book_id = ? AND user_id = ? AND playback_id = ? AND expires <= ?)`)
+          .run(bookId, userId, playbackId.toLowerCase(), bookId, userId, playbackId, now);
+      }
       this.#db.prepare(`DELETE FROM shared_audio_finished WHERE book_id = ? AND user_id = ? AND playback_id = ?
         AND NOT EXISTS (SELECT 1 FROM shared_audio_sessions WHERE book_id = ? AND user_id = ? AND playback_id = ?
           AND expires > ? AND content_version IS ? AND cast_revision_id IS ?)`).run(
@@ -1073,9 +1335,27 @@ export class SharedAudio {
   }
 
   /** Call only on the natural end of a chapter, before updating the session's ordinal. */
-  finish(bookId: string, userId: string, playbackId: string, ordinal: number, revision?: BookCastToken): boolean {
+  finish(bookId: string, userId: string, playbackId: string, ordinal: number, revision?: PlaybackRevision): boolean {
     const now = this.#now();
-    return withImmediateTransaction(this.#db, () => {
+    return this.#writeTransaction(() => {
+      const chapter = revision && { ...revision, book_id: bookId, chapter_ordinal: ordinal };
+      if (chapter) chapterId(chapter);
+      const versioned = chapter && isVersionedChapter(chapter);
+      if (audioTableExists(this.#db, 'tts_plan_sessions') && audioTableExists(this.#db, 'tts_plan_finished')) {
+        const binding = this.#db.prepare(`SELECT plan_id, manifest_id, chapter_ordinal, content_version, cast_revision_id
+          FROM tts_plan_sessions WHERE book_id = ? AND user_id = ? AND playback_id = ? AND mode = 'cast' AND expires > ?`)
+          .get(bookId, userId, playbackId.toLowerCase(), now);
+        if (binding?.manifest_id != null) {
+          if (binding.chapter_ordinal !== ordinal || (revision && (binding.content_version !== revision.content_version ||
+              binding.cast_revision_id !== revision.cast_revision_id)) || (versioned &&
+              (binding.manifest_id !== chapter.manifest_id || binding.plan_id !== chapter.plan_revision_id))) return false;
+          this.#db.prepare(`INSERT OR IGNORE INTO tts_plan_finished (book_id, user_id, playback_id, manifest_id) VALUES (?, ?, ?, ?)`)
+            .run(bookId, userId, playbackId.toLowerCase(), binding.manifest_id);
+          this.#touchBook(bookId, userId, now);
+          return true;
+        }
+      }
+      if (versioned) return false;
       const session = this.#db.prepare(`SELECT * FROM shared_audio_sessions WHERE book_id = ? AND user_id = ?
         AND playback_id = ? AND ordinal = ? AND expires > ?`).get(bookId, userId, playbackId, ordinal, now) as SessionRow | undefined;
       if (!session || (revision && session.content_version !== null &&
@@ -1094,8 +1374,8 @@ export class SharedAudio {
 
   #unambiguousRevision(bookId: string, ordinal: number): BookCastToken | undefined {
     const revisions = this.#db.prepare(`SELECT content_version, cast_revision_id FROM shared_audio_chapters c
-      WHERE book_id = ? AND chapter_ordinal = ? AND NOT EXISTS (
-        SELECT 1 FROM shared_audio_playback_snapshots s WHERE s.chapter_id = c.id) LIMIT 2`).all(bookId, ordinal) as BookCastToken[];
+      WHERE book_id = ? AND chapter_ordinal = ? AND id = json_array(book_id, content_version, cast_revision_id, chapter_ordinal)
+        AND NOT EXISTS (SELECT 1 FROM shared_audio_playback_snapshots s WHERE s.chapter_id = c.id) LIMIT 2`).all(bookId, ordinal) as BookCastToken[];
     return revisions.length === 1 ? revisions[0] : undefined;
   }
 
@@ -1121,9 +1401,17 @@ export class SharedAudio {
   removeBookReferences(bookId: string): void {
     if (!this.#db.isTransaction) throw new Error('shared audio book removal requires an active transaction');
     // Pins and reservations can exist before the first segment creates a chapter row.
-    const chapterPrefix = `[${JSON.stringify(bookId)},`;
-    this.#db.prepare(`DELETE FROM shared_audio_leases WHERE kind <> 'read' AND instr(chapter_id, ?) = 1`)
-      .run(chapterPrefix);
+    const book = JSON.stringify(bookId);
+    this.#db.prepare(`DELETE FROM shared_audio_leases WHERE kind <> 'read'
+      AND (instr(chapter_id, ?) = 1 OR instr(chapter_id, ?) = 1)`).run(`[${book},`, `["rp2",${book},`);
+    const manifests = audioTableExists(this.#db, 'tts_audio_manifests');
+    if (manifests && audioTableExists(this.#db, 'tts_manifest_entries')) {
+      this.#db.prepare(`UPDATE tts_manifest_entries SET state = 'missing', object_hash = NULL WHERE manifest_id IN (
+        SELECT id FROM tts_audio_manifests WHERE book_id = ?)`).run(bookId);
+    }
+    for (const table of ['tts_plan_finished', 'tts_plan_sessions', 'tts_plan_redispatches', 'tts_plan_work']) {
+      if (audioTableExists(this.#db, table)) this.#db.prepare(`DELETE FROM ${table} WHERE book_id = ?`).run(bookId);
+    }
     for (const table of ['shared_audio_replacement_segments', 'shared_audio_replacements',
       'shared_audio_chapter_voices', 'shared_audio_segments', 'shared_audio_playback_snapshots']) {
       this.#db.prepare(`DELETE FROM ${table} WHERE chapter_id IN (
@@ -1181,7 +1469,7 @@ export class SharedAudio {
       list.push(segment);
       byChapter.set(segment.chapter_id, list);
     }
-    const chapters: ChapterSnapshot[] = rows.map((row) => {
+    const chapters: ChapterSnapshot[] = rows.map(indexedChapter).map((row) => {
       const members = byChapter.get(row.id) ?? [];
       const present = members.filter((segment) => files.objects.get(segment.hash) === segment.bytes);
       return { row, segments: members, usage: this.#chapterUsage(row, present, row) };
@@ -1241,9 +1529,19 @@ export class SharedAudio {
     const preview: SharedAudioCleanupPreview = {
       usage, target_bytes: target, reclaimable_bytes: usage.orphan_bytes, candidates: [], protected: [],
     };
-    const sessions = this.#db.prepare('SELECT * FROM shared_audio_sessions WHERE expires > ?').all(now) as SessionRow[];
+    const legacySessions = this.#db.prepare('SELECT * FROM shared_audio_sessions WHERE expires > ?').all(now) as SessionRow[];
+    const sessionKey = (row: SessionRow) => JSON.stringify([row.book_id, row.user_id, row.playback_id.toLowerCase()]);
+    const sessions = new Map(legacySessions.map((row) => [sessionKey(row), row]));
+    if (audioTableExists(this.#db, 'tts_plan_sessions')) {
+      const bound = this.#db.prepare(`SELECT book_id, user_id, playback_id, chapter_ordinal AS ordinal, content_version,
+        cast_revision_id, expires, 0 AS paused FROM tts_plan_sessions WHERE mode = 'cast' AND expires > ?`).all(now) as SessionRow[];
+      for (const session of bound) sessions.set(sessionKey(session), session);
+    }
+    const manifests = audioTableExists(this.#db, 'tts_audio_manifests')
+      ? this.#db.prepare('SELECT id, plan_id, storage_chapter_id, state, protect_until FROM tts_audio_manifests').all() as ManifestRow[] : [];
+    const manifestByChapter = new Map(manifests.map((manifest) => [manifest.storage_chapter_id, manifest]));
     const byBook = new Map<string, SessionRow[]>();
-    for (const session of sessions) {
+    for (const session of sessions.values()) {
       const bookSessions = byBook.get(session.book_id) ?? [];
       bookSessions.push(session);
       byBook.set(session.book_id, bookSessions);
@@ -1253,6 +1551,11 @@ export class SharedAudio {
     const completed = new Set(finished.map((row) => JSON.stringify([
       row.book_id, row.user_id, row.playback_id, row.content_version, row.cast_revision_id, row.ordinal,
     ])));
+    if (audioTableExists(this.#db, 'tts_plan_finished')) {
+      for (const row of this.#db.prepare('SELECT book_id, user_id, playback_id, manifest_id FROM tts_plan_finished').iterate()) {
+        completed.add(JSON.stringify([row.book_id, row.user_id, row.playback_id, row.manifest_id]));
+      }
+    }
     const leaseKinds = new Map<string, Set<LeaseRow['kind']>>();
     const leasedHashes = new Set<string>();
     for (const lease of leases) {
@@ -1272,12 +1575,15 @@ export class SharedAudio {
       bookBytes.set(row.book_id, (bookBytes.get(row.book_id) ?? 0) + chapter.usage.bytes);
       const active = byBook.get(row.book_id) ?? [];
       const kinds = leaseKinds.get(row.id);
+      const manifest = manifestByChapter.get(row.id);
       let protection: SharedAudioCleanupProtection['reason'] | undefined;
-      if (kinds?.has('pin')) protection = 'pinned';
+      if (manifest?.state === 'staging') protection = 'staging';
+      else if (manifest?.state === 'retained' && (manifest.protect_until ?? 0) > now) protection = 'rollback';
+      else if (kinds?.has('pin')) protection = 'pinned';
       else if (kinds?.has('write')) protection = 'write_reservation';
       else if (kinds?.has('read')) protection = 'read_lease';
       else if (active.some((session) => Math.abs(session.ordinal - row.chapter_ordinal) <= 1)) protection = 'active_window';
-      else if (active.some((session) => !this.#leftCompletedChapter(session, row, completed))) protection = 'playback_incomplete';
+      else if (active.some((session) => !this.#leftCompletedChapter(session, row, completed, manifest?.id))) protection = 'playback_incomplete';
       if (protection) preview.protected.push({ ...chapterFields(row), reason: protection });
       else if (!approved || approved.has(row.id)) eligible.push({ ...chapter, reason: active.length ? 'completed_chapter' : 'cold_book' });
     }
@@ -1311,12 +1617,14 @@ export class SharedAudio {
     return preview;
   }
 
-  #leftCompletedChapter(session: SessionRow, chapter: ChapterRow, completed: Set<string>): boolean {
+  #leftCompletedChapter(session: SessionRow, chapter: ChapterRow, completed: Set<string>, manifestId = chapter.manifest_id): boolean {
     if (session.ordinal <= chapter.chapter_ordinal + 1) return false;
     if (session.content_version !== null && (session.content_version !== chapter.content_version ||
         session.cast_revision_id !== chapter.cast_revision_id)) return false;
     const prefix = [chapter.book_id, session.user_id, session.playback_id];
-    return completed.has(JSON.stringify([...prefix, chapter.content_version, chapter.cast_revision_id, chapter.chapter_ordinal]));
+    return completed.has(JSON.stringify(manifestId === undefined
+      ? [...prefix, chapter.content_version, chapter.cast_revision_id, chapter.chapter_ordinal]
+      : [chapter.book_id, session.user_id, session.playback_id.toLowerCase(), manifestId]));
   }
 
   previewCleanup(): SharedAudioCleanupPreview {
@@ -1350,6 +1658,7 @@ export class SharedAudio {
       const mark = this.#db.prepare('UPDATE shared_audio_chapters SET reclaimed = 1 WHERE id = ?');
       for (const chapter of reclaimed) {
         const id = chapterId(chapter);
+        this.#missingEntry(id);
         deleteSegments.run(id);
         deleteVoices.run(id);
         mark.run(id);
@@ -1360,6 +1669,13 @@ export class SharedAudio {
         SELECT 1 FROM shared_audio_sessions s WHERE s.book_id = shared_audio_finished.book_id
           AND s.user_id = shared_audio_finished.user_id AND s.playback_id = shared_audio_finished.playback_id
           AND s.expires > ?)`).run(now);
+      if (audioTableExists(this.#db, 'tts_plan_finished') && audioTableExists(this.#db, 'tts_plan_sessions')) {
+        this.#db.prepare(`DELETE FROM tts_plan_finished AS f WHERE NOT EXISTS (
+          SELECT 1 FROM tts_plan_sessions s WHERE s.book_id = f.book_id AND s.user_id = f.user_id AND s.playback_id = f.playback_id
+            AND s.mode = 'cast' AND s.expires > ?)
+          AND NOT EXISTS (SELECT 1 FROM shared_audio_sessions s WHERE s.book_id = f.book_id AND s.user_id = f.user_id
+            AND lower(s.playback_id) = f.playback_id AND s.expires > ?)`).run(now, now);
+      }
       return { reclaimed, target: fresh.target_bytes };
     });
     const reclaimedBytes = withImmediateTransaction(this.#db, () => {
@@ -1391,15 +1707,31 @@ export class SharedAudio {
     return bytes;
   }
 
+  #missingEntry(chapter: string, range?: Pick<SegmentRow, 'source' | 'start' | 'end'>): void {
+    if (!audioTableExists(this.#db, 'tts_manifest_entries') || !audioTableExists(this.#db, 'tts_audio_manifests')) return;
+    this.#db.prepare(`UPDATE tts_manifest_entries SET state = 'missing', object_hash = NULL, actual_voice_id = NULL,
+      provider = NULL, render_digest = NULL, model_key = NULL, applied_digest = NULL, unresolved_count = 0
+      WHERE manifest_id = (SELECT id FROM tts_audio_manifests WHERE storage_chapter_id = ?)
+        ${range ? 'AND source = ? AND start = ? AND end = ?' : ''}`)
+      .run(chapter, ...(range ? [range.source, range.start, range.end] : []));
+  }
+
   #expiredPlaybackSnapshots(now: number): string[] {
+    const manifests = audioTableExists(this.#db, 'tts_audio_manifests');
+    const planSessions = manifests && audioTableExists(this.#db, 'tts_plan_sessions');
     return this.#db.prepare(`SELECT p.chapter_id FROM shared_audio_playback_snapshots p
-      WHERE NOT EXISTS (SELECT 1 FROM shared_audio_sessions s WHERE s.audio_revision_id = p.audio_revision_id AND s.expires > ?)
-        AND NOT EXISTS (SELECT 1 FROM shared_audio_leases l WHERE l.chapter_id = p.chapter_id AND l.expires > ?)`)
-      .all(now, now).map(({ chapter_id }) => String(chapter_id));
+      WHERE NOT EXISTS (SELECT 1 FROM shared_audio_sessions s WHERE s.audio_revision_id = p.audio_revision_id AND s.expires > ?1)
+        AND NOT EXISTS (SELECT 1 FROM shared_audio_leases l WHERE l.chapter_id = p.chapter_id AND l.expires > ?1)
+        ${manifests ? `AND NOT EXISTS (SELECT 1 FROM tts_audio_manifests m WHERE m.storage_chapter_id = p.chapter_id AND (
+          m.state IN ('active', 'staging') OR (m.state = 'retained' AND m.protect_until > ?1)
+          ${planSessions ? 'OR EXISTS (SELECT 1 FROM tts_plan_sessions s WHERE s.manifest_id = m.id AND s.expires > ?1)' : ''}
+        ))` : ''}`)
+      .all(now).map(({ chapter_id }) => String(chapter_id));
   }
 
   #prunePlaybackSnapshots(now: number): void {
     for (const id of this.#expiredPlaybackSnapshots(now)) {
+      this.#missingEntry(id);
       for (const table of ['shared_audio_segments', 'shared_audio_chapter_voices', 'shared_audio_playback_snapshots']) {
         this.#db.prepare(`DELETE FROM ${table} WHERE chapter_id = ?`).run(id);
       }

@@ -1,5 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { getBookContentIdentity, withImmediateTransaction } from '../db.ts';
+import { activeAudioChapterId, audioTableExists } from './audio-identity.ts';
 import { BookCastError, type BookCast, type BookCastAdminDto, type BookCastSource } from './book-cast.ts';
 import type { ManagedTtsSettings } from './managed-settings.ts';
 
@@ -17,28 +18,47 @@ type AudioRow = {
 
 // The inventory reads only the requested publication's reference index. The reader still
 // checks object files and access before serving audio.
-const chapters = `WITH inventory AS (
-  SELECT c.ordinal AS chapter_ordinal, c.title, a.id AS audio_id, a.expected, a.reclaimed,
-    (SELECT count(*) FROM shared_audio_segments s WHERE s.chapter_id = a.id) AS segments,
-    EXISTS (SELECT 1 FROM audio_jobs j JOIN audio_job_chapters task ON task.job_id = j.id
-      WHERE j.book_id = $book AND j.content_version = $version AND j.cast_revision_id = $revision
-        AND j.status = 'failed' AND task.ordinal = c.ordinal AND task.completed = 0
-        AND task.ordinal = (SELECT min(p.ordinal) FROM audio_job_chapters p WHERE p.job_id = j.id AND p.completed = 0)) AS failed
-  FROM chapters c LEFT JOIN shared_audio_chapters a
-    ON a.book_id = $book AND a.content_version = $version AND a.cast_revision_id = $revision AND a.chapter_ordinal = c.ordinal
-  WHERE c.book_id = $book
-), classified AS (
-  SELECT *, CASE
-    WHEN expected IS NOT NULL AND NOT EXISTS (
-      SELECT 1 FROM json_each(expected) e WHERE NOT EXISTS (
-        SELECT 1 FROM shared_audio_segments s WHERE s.id = e.value AND s.chapter_id = inventory.audio_id
-      )
-    ) THEN 'complete'
-    WHEN failed THEN 'failed'
-    WHEN segments > 0 THEN 'partial'
-    WHEN reclaimed THEN 'reclaimed'
-    ELSE 'empty' END AS status FROM inventory
-)`;
+function inventory(db: DatabaseSync) {
+  const active = activeAudioChapterId(db, '$book', '$version', '$revision', 'c.ordinal');
+  const entries = audioTableExists(db, 'tts_audio_manifests') && audioTableExists(db, 'tts_manifest_entries');
+  const taskManifest = entries && db.prepare('PRAGMA table_info(audio_job_chapters)').all().some(({ name }) => name === 'manifest_id');
+  const legacy = 'json_array($book, CAST($version AS INTEGER), $revision, c.ordinal)';
+  return `WITH targets AS (
+    SELECT c.ordinal AS chapter_ordinal, c.title, ${active} AS target_id, ${legacy} AS legacy_id
+    FROM chapters c WHERE c.book_id = $book
+  ), refs AS (
+    SELECT t.chapter_ordinal, s.id, s.hash, s.bytes FROM targets t JOIN shared_audio_segments s ON s.chapter_id = t.target_id
+    ${entries ? `WHERE t.target_id = t.legacy_id OR EXISTS (
+      SELECT 1 FROM tts_audio_manifests m JOIN tts_manifest_entries e ON e.manifest_id = m.id
+      WHERE m.storage_chapter_id = t.target_id AND e.source = s.source AND e.start = s.start AND e.end = s.end
+        AND e.state = 'ready' AND e.object_hash = s.hash)` : ''}
+  ), inventory AS (
+    SELECT t.chapter_ordinal, t.title, a.expected, a.reclaimed,
+      ${entries ? `CASE WHEN t.target_id <> t.legacy_id THEN (
+        SELECT count(*) FROM tts_manifest_entries e WHERE e.manifest_id = m.id
+      ) ELSE json_array_length(a.expected) END` : 'json_array_length(a.expected)'} AS expected_segments,
+      (SELECT count(*) FROM refs s WHERE s.chapter_ordinal = t.chapter_ordinal) AS segments,
+      EXISTS (SELECT 1 FROM audio_jobs j JOIN audio_job_chapters task ON task.job_id = j.id
+        WHERE j.book_id = $book AND j.content_version = $version AND j.cast_revision_id = $revision
+          AND j.status = 'failed' AND task.ordinal = t.chapter_ordinal AND task.completed = 0
+          AND ${taskManifest ? 'CASE WHEN t.target_id = t.legacy_id THEN task.manifest_id IS NULL ELSE task.manifest_id = m.id END'
+            : 't.target_id = t.legacy_id'}
+          AND task.ordinal = (SELECT min(p.ordinal) FROM audio_job_chapters p WHERE p.job_id = j.id AND p.completed = 0)) AS failed
+    FROM targets t LEFT JOIN shared_audio_chapters a ON a.id = t.target_id
+    ${entries ? 'LEFT JOIN tts_audio_manifests m ON m.storage_chapter_id = t.target_id' : ''}
+  ), classified AS (
+    SELECT *, CASE
+      WHEN expected IS NOT NULL AND json_array_length(expected) = expected_segments AND NOT EXISTS (
+        SELECT 1 FROM json_each(expected) e WHERE NOT EXISTS (
+          SELECT 1 FROM refs s WHERE s.id = e.value AND s.chapter_ordinal = inventory.chapter_ordinal
+        )
+      ) THEN 'complete'
+      WHEN failed THEN 'failed'
+      WHEN segments > 0 THEN 'partial'
+      WHEN reclaimed THEN 'reclaimed'
+      ELSE 'empty' END AS status FROM inventory
+  )`;
+}
 
 export function withAudioBindingStatus(db: DatabaseSync, casts: Pick<BookCast, 'regenerationMatcher'>,
   settings: Pick<ManagedTtsSettings, 'getRoutingGroup'>, data: BookCastAdminDto) {
@@ -52,18 +72,27 @@ export function withAudioBindingStatus(db: DatabaseSync, casts: Pick<BookCast, '
   const assignments = new Map(published.assignments.map(({ character_id, voice_id }) => [character_id, voice_id]));
   accept(null, published.narration_voice_id);
   for (const { id } of data.characters) accept(id, assignments.get(id) ?? published.narration_voice_id);
-  const rows = db.prepare(`SELECT c.chapter_ordinal, s.source, s.start, s.end, s.actual_voice_id
+  const active = activeAudioChapterId(db, 'c.book_id', 'c.content_version', 'c.cast_revision_id', 'c.chapter_ordinal');
+  const legacy = 'c.id = json_array(c.book_id, c.content_version, c.cast_revision_id, c.chapter_ordinal)';
+  const entries = audioTableExists(db, 'tts_audio_manifests') && audioTableExists(db, 'tts_manifest_entries');
+  const rows = db.prepare(`SELECT c.chapter_ordinal, s.source, s.start, s.end, s.actual_voice_id,
+    (${legacy}) AS legacy, ${entries ? 'e.character_id' : 'NULL'} AS character_id
     FROM shared_audio_chapters c JOIN shared_audio_segments s ON s.chapter_id = c.id
-    WHERE c.book_id = ? AND c.content_version = ? AND c.cast_revision_id = ? AND s.inherited = 1 AND s.actual_voice_id IS NOT NULL`)
+    ${entries ? `LEFT JOIN tts_audio_manifests m ON m.storage_chapter_id = c.id
+      LEFT JOIN tts_manifest_entries e ON e.manifest_id = m.id AND e.source = s.source AND e.start = s.start AND e.end = s.end
+        AND e.state = 'ready' AND e.object_hash = s.hash` : ''}
+    WHERE c.book_id = ? AND c.content_version = ? AND c.cast_revision_id = ? AND c.id = ${active}
+      AND s.inherited = 1 AND s.actual_voice_id IS NOT NULL ${entries ? `AND (${legacy} OR e.manifest_id IS NOT NULL)` : ''}`)
     .iterate(data.book_id, data.content_version, published.id) as Iterable<{
       chapter_ordinal: number; source: BookCastSource; start: number; end: number; actual_voice_id: string;
+      legacy: number; character_id: string | null;
     }>;
   let match: ReturnType<typeof casts.regenerationMatcher> | undefined;
   const outdated = new Set<string | null>();
-  for (const { actual_voice_id, ...segment } of rows) {
-    match ??= casts.regenerationMatcher({ book_id: data.book_id, content_version: data.content_version,
+  for (const { actual_voice_id, legacy, character_id, ...segment } of rows) {
+    if (legacy) match ??= casts.regenerationMatcher({ book_id: data.book_id, content_version: data.content_version,
       cast_revision_id: published.id, analysis_revision_id: published.analysis_revision_id });
-    for (const role of match(segment)) {
+    for (const role of legacy ? match!(segment) : [character_id]) {
       const accepted = current.get(role);
       if (accepted && !accepted.has(actual_voice_id)) outdated.add(role);
     }
@@ -83,11 +112,12 @@ export function listAdminBookAudio(db: DatabaseSync, cast: Pick<BookCast, 'publi
     if (!identity) throw new BookCastError('book_not_found', 404);
     const token = cast.publishedToken(bookId);
     const binding = { $book: bookId, $version: identity.content_version, $revision: token?.cast_revision_id ?? null, $status: status };
+    const chapters = inventory(db);
     const count = db.prepare(`${chapters} SELECT count(*) AS total, count(*) FILTER (WHERE $status IS NULL OR status = $status) AS filtered
       FROM classified`).get(binding) as { total: number; filtered: number };
     const rows = db.prepare(`${chapters} SELECT chapter_ordinal, title, status, segments,
-      json_array_length(expected) AS expected_segments, coalesce((SELECT sum(bytes) FROM (
-        SELECT max(bytes) AS bytes FROM shared_audio_segments s WHERE s.chapter_id = classified.audio_id GROUP BY s.hash
+      expected_segments, coalesce((SELECT sum(bytes) FROM (
+        SELECT max(bytes) AS bytes FROM refs s WHERE s.chapter_ordinal = classified.chapter_ordinal GROUP BY s.hash
       )), 0) AS bytes FROM classified WHERE $status IS NULL OR status = $status
       ORDER BY chapter_ordinal LIMIT $limit OFFSET $offset`).all({ ...binding, $limit: pageSize, $offset: (page - 1) * pageSize }) as AudioRow[];
     return { content_version: identity.content_version, cast_revision_id: token?.cast_revision_id ?? null,

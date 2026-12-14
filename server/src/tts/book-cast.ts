@@ -5,6 +5,8 @@ import type { AiCastAnalysis as CastAnalysis, AiCharacter, AiDialogue, AiJobs } 
 import { findUserById, getBookContentIdentity, getChapter, withImmediateTransaction, type BookContentIdentity } from '../db.ts';
 import type { Gender, User } from '../types.ts';
 import type { ManagedTtsSettings } from './managed-settings.ts';
+import { atomic, type ReadingPlanStore } from './reading-plan-store.ts';
+import type { AudioJobPlan, AudioJobReading } from './audio-jobs.ts';
 
 const MAX_PARTS = 64;
 const MAX_WINDOW_UTF16 = 16_384;
@@ -45,7 +47,9 @@ export type BookCastRange = {
 export type BookCastRegenerationRange = Pick<BookCastRange, 'chapter_ordinal' | 'source' | 'start' | 'end'>;
 export type BookCastRegenerationAnchor = BookCastPublication & BookCastRegenerationRange;
 export type BookCastSegmentRequest = BookCastRange & BookCastToken;
-export type BookCastSharedSegmentRequest = BookCastRange & BookCastToken & Partial<Pick<BookCastSharedToken, 'analysis_revision_id'>>;
+export type BookCastSharedSegmentRequest = BookCastRange & BookCastToken & Partial<Pick<BookCastSharedToken, 'analysis_revision_id'>> & {
+  plan_revision_id?: string; manifest_id?: string; format?: string;
+};
 export type BookCastReaderActivity = 'playing' | 'paused' | 'completed' | 'ended';
 
 export type BookCastUnavailable = 'content_changed' | 'analysis_changed' | 'analysis_not_published'
@@ -114,7 +118,7 @@ export type BookCastPlan = BookCastToken & {
 /** In-process result for synthesis. It contains the private cast's target IDs and original text. */
 export type BookCastResolution = Omit<BookCastPlan, 'parts'> & {
   narration_voice_id: string;
-  parts: Array<BookCastPart & { voice_id: string; text: string }>;
+  parts: Array<BookCastPart & { voice_id: string; text: string; reading?: AudioJobReading }>;
 };
 
 type CastRevision = Omit<Required<BookCastDraftInput>, 'assignments'> & BookContentIdentity & {
@@ -164,6 +168,16 @@ export class BookCast {
   readonly #onPublish: BookCastOptions['onPublish'];
   #review?: CastReview;
   #regenerationReview?: RegenerationReview;
+  #plans?: ReadingPlanStore;
+  getAudioPlan?: (user: User, bookId: string, token: BookCastSharedToken, ordinal: number, manifestId?: string) => AudioJobPlan | null;
+
+  attachReadingPlans(plans: ReadingPlanStore) {
+    this.#plans = plans;
+    this.getAudioPlan = (user, bookId, token, ordinal, manifestId) => {
+      this.assertSharedCurrent(user, bookId, { ...token, chapter_ordinal: ordinal });
+      return plans.jobPlan(bookId, ordinal, token.cast_revision_id, token.analysis_revision_id, manifestId);
+    };
+  }
 
   constructor(db: DatabaseSync, aiJobs: AnalysisSource, settings: VoiceSettings, { now = Date.now, onPublish }: BookCastOptions = {}) {
     this.#db = db;
@@ -518,7 +532,7 @@ export class BookCast {
       throw new BookCastError('invalid_anchor', 400);
     }
     const id = readerPlaybackId(playbackId, ordinal);
-    withImmediateTransaction(this.#db, () => {
+    atomic(this.#db, () => {
       const now = this.#now();
       const { lease } = this.#readerPublication(user, bookId, token, id, ordinal, now);
       if (!lease) {
@@ -575,7 +589,22 @@ export class BookCast {
 
   /** Server-only resolution. Every new provider attempt still needs live routing checks. */
   resolveSharedSegment(user: User, bookId: string, input: BookCastSharedSegmentRequest): BookCastResolution {
-    return this.#snapshot(() => this.#resolve(bookId, input, this.#sharedPublication(user, bookId, input), { shared: true }));
+    return this.#snapshot(() => {
+      const publication = this.#sharedPublication(user, bookId, input);
+      const result = this.#resolve(bookId, input, publication, { shared: true });
+      if (input.plan_revision_id === undefined && input.manifest_id === undefined) return result;
+      if (!this.#plans || !input.plan_revision_id || !input.manifest_id) throw new BookCastError('invalid_anchor',400);
+      const {plan,manifest} = this.#plans.pinned(bookId,input.chapter_ordinal,input.plan_revision_id,input.manifest_id,input.cast_revision_id);
+      if (!manifest || !['active','staging'].includes(manifest.state) || manifest.format !== input.format ||
+          plan.analysis_revision_id !== publication.analysis.id) throw new BookCastError('cast_changed');
+      const target = plan.parts.find(p=>p.source===result.source && p.start===input.start && p.end===input.end);
+      const part = result.parts[0];
+      if (!target || result.parts.length !== 1 || result.next_offset !== null || !part || target.character_id !== part.character_id) {
+        throw new BookCastError('invalid_anchor',400);
+      }
+      part.reading = {start:target.start,marks:target.pronunciations};
+      return result;
+    });
   }
 
   #resolve(bookId: string, input: BookCastRange, { publication, analysis, limits, lease }: Publication & {

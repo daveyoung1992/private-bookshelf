@@ -2,9 +2,10 @@ import type { DatabaseSync } from 'node:sqlite';
 import { findUserById, withImmediateTransaction } from '../db.ts';
 import type { AudioJobs } from './audio-jobs.ts';
 import type { BookCastSharedToken } from './book-cast.ts';
-import type { SharedAudio, SharedAudioInheritanceScope } from './shared-audio.ts';
+import type { SharedAudio, SharedAudioChapter, SharedAudioInheritanceScope } from './shared-audio.ts';
 
-export type CastAudioRevision = BookCastSharedToken & { book_id: string };
+export type CastAudioRevision = BookCastSharedToken & { book_id: string } &
+  Pick<SharedAudioChapter, 'plan_revision_id' | 'manifest_id' | 'format'>;
 type LegacyRevision = CastAudioRevision & { content_hash: string };
 
 /** Each publication inherits once so an intentional regeneration cannot be undone at startup. */
@@ -22,7 +23,9 @@ export class CastAudioLineage {
 
   publish(next: CastAudioRevision, previous: CastAudioRevision | null | undefined,
     regeneration?: SharedAudioInheritanceScope): void {
-    if (previous && previous.book_id === next.book_id && previous.content_version === next.content_version &&
+    if (next.manifest_id === undefined && next.plan_revision_id === undefined &&
+        previous && previous.manifest_id === undefined && previous.plan_revision_id === undefined &&
+        previous.book_id === next.book_id && previous.content_version === next.content_version &&
         previous.analysis_revision_id === next.analysis_revision_id && previous.cast_revision_id !== next.cast_revision_id) {
       this.#store.inheritRevision(next, [previous.cast_revision_id], regeneration);
     }

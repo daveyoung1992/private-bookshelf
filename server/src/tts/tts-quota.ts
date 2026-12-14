@@ -2,11 +2,13 @@ import { closeSync, constants, fstatSync, openSync, readSync } from 'node:fs';
 import type { DatabaseSync } from 'node:sqlite';
 import { withImmediateTransaction } from '../db.ts';
 import type { TtsFailure } from './provider.ts';
+import { recoverTtsPlanWorkStates } from './plan-work.ts';
+import type { Estimate, SpeechUnit } from './prepare-speech.ts';
 
 export type TtsBilling = 'auto' | 'plan' | 'payg';
 
 type WindowPeriod = '1h' | '5h' | 'day' | 'week' | 'month' | 'other';
-type UsageUnit = 'characters' | 'seconds' | 'credits' | 'requests' | 'tokens' | 'percent';
+type UsageUnit = Exclude<SpeechUnit, 'currency'>;
 export const TTS_ATTEMPT_STATUSES = ['pending', 'succeeded', 'rejected', 'uncertain'] as const;
 export type AttemptStatus = typeof TTS_ATTEMPT_STATUSES[number];
 export type TtsReconciliationOutcome = 'charged' | 'not_charged';
@@ -21,7 +23,8 @@ export type TtsQuotaFile = {
   valid_until?: string;
   windows?: {
     period: WindowPeriod;
-    unit: UsageUnit;
+    unit: UsageUnit | 'currency';
+    currency?: string;
     starts_at?: string;
     reset_at?: string;
     used?: number;
@@ -39,7 +42,8 @@ export type TtsQuotaFile = {
 
 type NormalizedWindow = {
   period: WindowPeriod;
-  unit: UsageUnit;
+  unit: UsageUnit | 'currency';
+  currency: string | null;
   starts_at: string | null;
   reset_at: string | null;
   used: number | null;
@@ -49,6 +53,9 @@ type NormalizedWindow = {
   local_chars: number | null;
   reserved_chars: number | null;
   effective_used: number | null;
+  local_usage: number | null;
+  reserved_usage: number | null;
+  usage_unknown: boolean;
 };
 
 type NormalizedBalance = {
@@ -56,6 +63,8 @@ type NormalizedBalance = {
   unit: Exclude<UsageUnit, 'percent'> | null;
   remaining: number | null;
   insufficient: boolean | null;
+  effective_remaining: number | null;
+  usage_unknown: boolean;
 };
 
 export type AccountQuotaSnapshot = {
@@ -76,6 +85,10 @@ export type TtsUsageAttempt = {
   book_id: string | null;
   provider: string | null;
   requested_chars: number;
+  work_key: string | null;
+  request_bytes: number | null;
+  estimates: Estimate[] | null;
+  render_digest: string | null;
   status: AttemptStatus;
   error: TtsFailure | 'canceled' | null;
   started_at: string;
@@ -92,36 +105,61 @@ type AttemptInput = {
   provider: string;
   userId: string;
   chars: number;
+  workKey?: string;
+  requestBytes?: number;
+  estimates?: readonly Estimate[];
+  renderDigest?: string;
 };
 
 export function insertTtsAttempt(db: DatabaseSync, attempt: AttemptInput, now: number, dispatched = false): void {
   db.prepare(`INSERT INTO managed_tts_attempts
-    (id, account_id, voice_id, group_id, book_id, provider, user_id, requested_chars, started_at, lease_until, dispatched_at, status)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')`)
+    (id, account_id, voice_id, group_id, book_id, provider, user_id, requested_chars, started_at, lease_until, dispatched_at,
+      work_key, request_bytes, estimates_json, render_digest, status)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')`)
     .run(attempt.id, attempt.accountId, attempt.voiceId, attempt.groupId, attempt.bookId, attempt.provider,
-      attempt.userId, attempt.chars, now, now + TTS_RESERVATION_MS, dispatched ? now : null);
+      attempt.userId, attempt.chars, now, now + TTS_RESERVATION_MS, dispatched ? now : null, attempt.workKey ?? null,
+      attempt.requestBytes ?? null, attempt.estimates ? JSON.stringify(attempt.estimates) : null, attempt.renderDigest ?? null);
 }
 
 /** Reclaim unsent reservations and retain potentially billable attempts after a crash. */
 export function recoverExpiredTtsAttempts(db: DatabaseSync, now: number): void {
-  db.prepare(`DELETE FROM managed_tts_attempts
-    WHERE status = 'pending' AND lease_until <= ? AND dispatched_at IS NULL`).run(now);
-  db.prepare(`UPDATE managed_tts_attempts SET status = 'uncertain', error = 'timeout', finished_at = lease_until
-    WHERE status = 'pending' AND lease_until <= ? AND dispatched_at IS NOT NULL`).run(now);
+  const recover = () => {
+    db.prepare(`DELETE FROM managed_tts_attempts
+      WHERE status = 'pending' AND lease_until <= ? AND dispatched_at IS NULL`).run(now);
+    db.prepare(`UPDATE managed_tts_attempts SET status = 'uncertain', error = 'timeout', finished_at = lease_until
+      WHERE status = 'pending' AND lease_until <= ? AND dispatched_at IS NOT NULL`).run(now);
+    recoverTtsPlanWorkStates(db, now);
+  };
+  if (db.isTransaction) recover();
+  else withImmediateTransaction(db, recover);
 }
 
 export function finishTtsAttempt(db: DatabaseSync, id: string, status: Exclude<AttemptStatus, 'pending'>,
   error: TtsUsageAttempt['error'], now: number,
 ): void {
-  db.prepare(`UPDATE managed_tts_attempts SET status = ?, error = ?, finished_at = ?, latency_ms = MAX(1, ? - started_at)
-    WHERE id = ? AND dispatched_at IS NOT NULL
-      AND NOT EXISTS (SELECT 1 FROM tts_attempt_reconciliations WHERE attempt_id = ?)`).run(status, error, now, now, id, id);
+  const finish = () => {
+    const updated = db.prepare(`UPDATE managed_tts_attempts SET status = ?, error = ?, finished_at = ?, latency_ms = MAX(1, ? - started_at)
+      WHERE id = ? AND dispatched_at IS NOT NULL AND (status = 'pending' OR (status = 'uncertain' AND ? = 'succeeded'))
+        AND NOT EXISTS (SELECT 1 FROM tts_attempt_reconciliations WHERE attempt_id = ?)
+      RETURNING work_key`).get(status, error, now, now, id, status, id);
+    if (!updated?.work_key) return;
+    const state = { succeeded: 'awaiting_commit', uncertain: 'reconciliation_required', rejected: 'ready' }[status];
+    db.prepare(`UPDATE tts_plan_work SET state = ?, updated_at = ?, retry_job_id = NULL, job_id = CASE WHEN ? = 'ready' THEN NULL ELSE job_id END
+      WHERE work_key = ? AND attempt_id = ? AND state = 'dispatched'`).run(state, now, state, updated.work_key, id);
+  };
+  if (db.isTransaction) finish();
+  else withImmediateTransaction(db, finish);
 }
 
 type QuotaAccount = { id: string; billing: TtsBilling; quotaFile?: string };
 type Hold = { code: TtsFailure; blocked_at: number; retry_at: number | null };
 
-type LocalMeter = { local: number; pending: number };
+type LocalMeter = { local: number; pending: number; unknown: boolean };
+type MeterRow = { requested_chars: number; status: AttemptStatus; dispatched_at: number | null; estimates_json: string | null };
+
+function estimateAmount(estimates: readonly Estimate[], unit: SpeechUnit, currency?: string | null): number | null {
+  return estimates.find((estimate) => estimate.unit === unit && (estimate.currency ?? null) === (currency ?? null))?.amount ?? null;
+}
 
 function object(value: unknown): Record<string, unknown> | null {
   return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null;
@@ -174,7 +212,9 @@ function readQuotaFile(path: string): Record<string, unknown> | null {
 function normalizeWindow(value: unknown, asOf: number, now: number): NormalizedWindow | null {
   const raw = object(value);
   if (!raw || typeof raw.period !== 'string' || !PERIODS.includes(raw.period)
-    || typeof raw.unit !== 'string' || !UNITS.includes(raw.unit)) return null;
+    || typeof raw.unit !== 'string' || (raw.unit !== 'currency' && !UNITS.includes(raw.unit))) return null;
+  const currency = raw.unit === 'currency' && typeof raw.currency === 'string' && /^[A-Z]{3}$/u.test(raw.currency) ? raw.currency : null;
+  if (raw.unit === 'currency' && currency === null) return null;
   const start = quotaTime(raw.starts_at);
   const reset = quotaTime(raw.reset_at);
   if ((raw.starts_at !== undefined && start === null) || (raw.reset_at !== undefined && reset === null)
@@ -186,11 +226,13 @@ function normalizeWindow(value: unknown, asOf: number, now: number): NormalizedW
   if (typeof raw.exhausted !== 'boolean' && used === null && percent === null && limit === null) return null;
   const computed = usagePercent(used, limit);
   const usedPercent = computed === null ? percent : Math.max(computed, percent ?? 0);
-  const exhausted = raw.exhausted === true || (usedPercent !== null && usedPercent >= 100)
-    ? true : raw.exhausted === false || usedPercent !== null ? false : null;
+  const exhausted = raw.unit === 'percent' ? (typeof raw.exhausted === 'boolean' ? raw.exhausted : null)
+    : raw.exhausted === true || (usedPercent !== null && usedPercent >= 100)
+      ? true : raw.exhausted === false || usedPercent !== null ? false : null;
   return {
     period: raw.period as WindowPeriod,
-    unit: raw.unit as UsageUnit,
+    unit: raw.unit as UsageUnit | 'currency',
+    currency,
     starts_at: iso(start),
     reset_at: iso(reset),
     used,
@@ -200,6 +242,9 @@ function normalizeWindow(value: unknown, asOf: number, now: number): NormalizedW
     local_chars: null,
     reserved_chars: null,
     effective_used: null,
+    local_usage: null,
+    reserved_usage: null,
+    usage_unknown: false,
   };
 }
 
@@ -217,19 +262,24 @@ function normalizeBalance(value: unknown): NormalizedBalance | null {
   const remaining = Boolean(currency) !== Boolean(unit) ? signedAmount(raw.remaining) : null;
   const insufficient = raw.insufficient === true || (remaining !== null && remaining <= 0)
     ? true : raw.insufficient === false || remaining !== null ? false : null;
-  return insufficient === null ? null : { currency, unit, remaining, insufficient };
+  return insufficient === null ? null : { currency, unit, remaining, insufficient, effective_remaining: remaining, usage_unknown: false };
 }
 
-export function quotaAllows(snapshot: AccountQuotaSnapshot, chars: number): boolean {
+export function quotaAllows(snapshot: AccountQuotaSnapshot, estimates: readonly Estimate[], reserveChars = 0): boolean {
+  const fits = (unit: SpeechUnit, available: number | null, currency?: string | null) => {
+    const estimate = estimateAmount(estimates, unit, currency);
+    const reserve = unit === 'characters' ? reserveChars : 0;
+    return available === null || (estimate === null ? reserve <= available : estimate + reserve <= available);
+  };
   const balance = snapshot.balance;
-  return snapshot.holds.length === 0 && balance?.insufficient !== true
-    && !(balance?.unit === 'characters' && balance.remaining !== null && balance.remaining < chars)
-    && snapshot.windows.every((window) => window.exhausted !== true
-      && (window.effective_used === null || window.limit === null || chars <= window.limit - window.effective_used));
+  return snapshot.holds.length === 0 && balance?.insufficient !== true &&
+    (!balance || fits(balance.unit ?? 'currency', balance.effective_remaining, balance.currency)) &&
+    snapshot.windows.every((window) => window.exhausted !== true && (window.unit === 'percent' ||
+      fits(window.unit, window.effective_used === null || window.limit === null ? null : window.limit - window.effective_used, window.currency)));
 }
 
 function recovered(snapshot: AccountQuotaSnapshot): boolean {
-  if (!quotaAllows(snapshot, 1)) return false;
+  if (!quotaAllows(snapshot, [{ unit: 'characters', amount: 1 }])) return false;
   const windowAvailable = snapshot.windows.some((window) => window.exhausted === false);
   const balanceAvailable = snapshot.balance?.insufficient === false;
   if (snapshot.billing === 'plan') return windowAvailable;
@@ -279,7 +329,7 @@ export class TtsQuota {
         PRIMARY KEY (account_id, connection_key, code)
       );
     `);
-    withImmediateTransaction(db, () => {
+    const migrate = () => {
       const columns = db.prepare('PRAGMA table_info(managed_tts_attempts)').all();
       if (!columns.some(({ name }) => name === 'book_id')) db.exec('ALTER TABLE managed_tts_attempts ADD COLUMN book_id TEXT');
       if (!columns.some(({ name }) => name === 'provider')) db.exec('ALTER TABLE managed_tts_attempts ADD COLUMN provider TEXT');
@@ -288,7 +338,24 @@ export class TtsQuota {
         // Legacy rows carry no dispatch marker. Preserve their original timestamp and conservative metering.
         db.exec('UPDATE managed_tts_attempts SET dispatched_at = started_at');
       }
+      for (const [name, type] of [['work_key', 'TEXT'], ['request_bytes', 'INTEGER'], ['estimates_json', 'TEXT'],
+        ['render_digest', 'TEXT'], ['committed_hash', 'TEXT']]) {
+        if (!columns.some((column) => column.name === name)) db.exec(`ALTER TABLE managed_tts_attempts ADD COLUMN ${name} ${type}`);
+      }
       db.exec(`
+        CREATE INDEX IF NOT EXISTS tts_attempts_work_idx ON managed_tts_attempts(work_key) WHERE work_key IS NOT NULL;
+        CREATE TABLE IF NOT EXISTS tts_plan_work (
+          work_key TEXT PRIMARY KEY, book_id TEXT NOT NULL, manifest_id TEXT, attempt_id TEXT, job_id TEXT, retry_job_id TEXT,
+          state TEXT NOT NULL CHECK (state IN ('ready', 'reserved', 'dispatched', 'awaiting_commit', 'reconciliation_required', 'completed')),
+          committed_hash TEXT, updated_at INTEGER NOT NULL
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS tts_plan_work_attempt_idx ON tts_plan_work(attempt_id) WHERE attempt_id IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS tts_plan_work_job_idx ON tts_plan_work(job_id) WHERE job_id IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS tts_plan_work_book_idx ON tts_plan_work(book_id);
+        CREATE TABLE IF NOT EXISTS tts_plan_redispatches (
+          attempt_id TEXT PRIMARY KEY REFERENCES managed_tts_attempts(id), book_id TEXT NOT NULL, work_key TEXT NOT NULL,
+          actor_id TEXT NOT NULL, job_id TEXT NOT NULL, created_at INTEGER NOT NULL
+        );
         CREATE INDEX IF NOT EXISTS tts_attempts_dispatch_idx ON managed_tts_attempts(dispatched_at);
         CREATE INDEX IF NOT EXISTS tts_attempts_book_idx ON managed_tts_attempts(book_id, dispatched_at);
         CREATE INDEX IF NOT EXISTS tts_attempts_provider_idx ON managed_tts_attempts(provider, dispatched_at);
@@ -299,7 +366,12 @@ export class TtsQuota {
           actor_id TEXT NOT NULL
         );
       `);
-    });
+      if (!db.prepare('PRAGMA table_info(tts_plan_work)').all().some(({ name }) => name === 'retry_job_id')) {
+        db.exec('ALTER TABLE tts_plan_work ADD COLUMN retry_job_id TEXT');
+      }
+    };
+    if (db.isTransaction) migrate();
+    else withImmediateTransaction(db, migrate);
   }
 
   recoverExpired(now: number): void {
@@ -318,14 +390,33 @@ export class TtsQuota {
   }
 
   dispatch(id: string, now: number): boolean {
-    const result = this.#db.prepare(`UPDATE managed_tts_attempts SET dispatched_at = ?
-      WHERE id = ? AND status = 'pending' AND dispatched_at IS NULL AND lease_until > ?`).run(now, id, now);
-    return result.changes === 1;
+    const dispatch = () => {
+      const result = this.#db.prepare(`UPDATE managed_tts_attempts AS a SET dispatched_at = ?
+        WHERE id = ? AND status = 'pending' AND dispatched_at IS NULL AND lease_until > ?
+          AND (work_key IS NULL OR EXISTS (SELECT 1 FROM tts_plan_work w
+            WHERE w.work_key = a.work_key AND w.attempt_id = a.id AND w.state = 'reserved'))
+        RETURNING work_key`).get(now, id, now);
+      if (result?.work_key) {
+        this.#db.prepare(`UPDATE tts_plan_work SET state = 'dispatched', updated_at = ?
+          WHERE work_key = ? AND attempt_id = ? AND state = 'reserved'`).run(now, result.work_key, id);
+      }
+      return result !== undefined;
+    };
+    return this.#db.isTransaction ? dispatch() : withImmediateTransaction(this.#db, dispatch);
   }
 
   /** Release a reservation when the preflight check prevents the provider call. */
-  release(id: string): void {
-    this.#db.prepare('DELETE FROM managed_tts_attempts WHERE id = ? AND dispatched_at IS NULL').run(id);
+  release(id: string, now: number): void {
+    const release = () => {
+      const removed = this.#db.prepare(`DELETE FROM managed_tts_attempts WHERE id = ? AND dispatched_at IS NULL
+        RETURNING work_key`).get(id);
+      if (removed?.work_key) {
+        this.#db.prepare(`UPDATE tts_plan_work SET state = 'ready', attempt_id = NULL, job_id = retry_job_id, updated_at = ?
+          WHERE work_key = ? AND attempt_id = ? AND state = 'reserved'`).run(now, removed.work_key, id);
+      }
+    };
+    if (this.#db.isTransaction) release();
+    else withImmediateTransaction(this.#db, release);
   }
 
   finish(id: string, status: Exclude<AttemptStatus, 'pending'>, error: TtsUsageAttempt['error'], now: number): void {
@@ -358,25 +449,43 @@ export class TtsQuota {
     const validUntil = quotaTime(raw?.valid_until);
     if (raw && asOf !== null && asOf <= now && (raw.valid_until === undefined || (validUntil !== null && validUntil > now))) {
       const windows = Array.isArray(raw.windows) ? raw.windows : [];
-      let local: LocalMeter | undefined;
+      const rows = this.#db.prepare(`SELECT requested_chars, status, dispatched_at, estimates_json FROM managed_tts_attempts
+        WHERE account_id = ? AND (status = 'pending' OR (status IN ('succeeded', 'uncertain') AND finished_at >= ?))`)
+        .all(account.id, asOf) as MeterRow[];
       for (const value of windows) {
         const window = normalizeWindow(value, asOf, now);
         if (!window) continue;
-        if (window.unit === 'characters' && window.limit !== null) {
-          const estimate = window.used ?? (window.used_percent === null ? null : window.limit * (window.used_percent / 100));
-          if (estimate !== null) {
-            local ??= this.#meter(account.id, asOf);
-            window.local_chars = local.local;
-            window.reserved_chars = local.pending;
-            window.effective_used = Math.ceil(estimate) + local.local + local.pending;
-            const effectivePercent = usagePercent(window.effective_used, window.limit) ?? 0;
-            window.used_percent = Math.min(100, Math.max(window.used_percent ?? 0, effectivePercent));
-            window.exhausted ||= window.effective_used >= window.limit;
+        if (window.unit !== 'percent') {
+          const estimate = window.used ?? (window.used_percent === null || window.limit === null
+            ? null : window.limit * (window.used_percent / 100));
+          const meter = this.#meter(rows, window.unit, window.currency, quotaTime(window.starts_at));
+          window.local_usage = meter.local;
+          window.reserved_usage = meter.pending;
+          window.usage_unknown = meter.unknown;
+          if (window.unit === 'characters') {
+            window.local_chars = meter.local;
+            window.reserved_chars = meter.pending;
+          }
+          if (estimate !== null && window.limit !== null) {
+            const used = window.unit === 'characters' || window.unit === 'requests' || window.unit === 'tokens'
+              ? Math.ceil(estimate) : estimate;
+            window.effective_used = used + meter.local + meter.pending;
+            const effectivePercent = usagePercent(window.effective_used, window.limit);
+            if (effectivePercent !== null) {
+              window.used_percent = Math.min(100, Math.max(window.used_percent ?? 0, effectivePercent));
+              window.exhausted ||= effectivePercent >= 100;
+            }
           }
         }
         snapshot.windows.push(window);
       }
       snapshot.balance = normalizeBalance(raw.balance);
+      if (snapshot.balance?.remaining != null) {
+        const meter = this.#meter(rows, snapshot.balance.unit ?? 'currency', snapshot.balance.currency, null);
+        snapshot.balance.effective_remaining = snapshot.balance.remaining - meter.local - meter.pending;
+        snapshot.balance.usage_unknown = meter.unknown;
+        if (snapshot.balance.effective_remaining <= 0) snapshot.balance.insufficient = true;
+      }
       if (snapshot.windows.length || snapshot.balance !== null) {
         snapshot.status = 'known';
         snapshot.as_of = iso(asOf);
@@ -397,12 +506,17 @@ export class TtsQuota {
     return snapshot;
   }
 
-  #meter(accountId: string, asOf: number): LocalMeter {
-    const local = this.#db.prepare(`SELECT COALESCE(SUM(requested_chars), 0) AS chars FROM managed_tts_attempts
-      WHERE account_id = ? AND status IN ('succeeded', 'uncertain') AND finished_at >= ?`)
-      .get(accountId, asOf) as { chars: number };
-    const pending = this.#db.prepare(`SELECT COALESCE(SUM(requested_chars), 0) AS chars FROM managed_tts_attempts
-      WHERE account_id = ? AND status = 'pending'`).get(accountId) as { chars: number };
-    return { local: local.chars, pending: pending.chars };
+  #meter(rows: readonly MeterRow[], unit: SpeechUnit, currency: string | null, start: number | null): LocalMeter {
+    const meter = { local: 0, pending: 0, unknown: false };
+    for (const row of rows) {
+      if (start !== null && row.dispatched_at !== null && row.dispatched_at < start) continue;
+      const usage = row.estimates_json === null
+        ? unit === 'characters' ? row.requested_chars : unit === 'requests' ? 1 : null
+        : estimateAmount(JSON.parse(row.estimates_json) as Estimate[], unit, currency);
+      if (usage === null) meter.unknown = true;
+      else if (row.status === 'pending') meter.pending += usage;
+      else meter.local += usage;
+    }
+    return meter;
   }
 }

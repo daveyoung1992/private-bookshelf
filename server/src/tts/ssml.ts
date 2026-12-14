@@ -21,9 +21,20 @@ export type Prosody = {
   volume?: string;
 };
 
-export function buildSsml(text: string, options: Prosody): string {
+export type SpeechPart = { text: string; ipa?: string; alias?: string };
+
+export function renderSsmlParts(parts: readonly SpeechPart[], escapeText = escapeXml): string {
+  return parts.map(({ text, ipa, alias }) => {
+    const body = escapeText(text);
+    if (ipa !== undefined) return `<phoneme alphabet="ipa" ph="${escapeXml(ipa)}">${body}</phoneme>`;
+    if (alias !== undefined) return `<sub alias="${escapeXml(alias)}">${body}</sub>`;
+    return body;
+  }).join('');
+}
+
+export function buildSsml(text: string | readonly SpeechPart[], options: Prosody): string {
   const { voiceName, language = "zh-CN", rate, pitch, volume } = options;
-  let inner = escapeXml(text);
+  let inner = renderSsmlParts(typeof text === 'string' ? [{ text }] : text);
   const attrs = [rate && `rate="${escapeXml(rate)}"`, pitch && `pitch="${escapeXml(pitch)}"`, volume && `volume="${escapeXml(volume)}"`]
     .filter(Boolean)
     .join(" ");

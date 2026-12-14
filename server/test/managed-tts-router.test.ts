@@ -10,8 +10,11 @@ import {
   type ManagedRoutingVoice, type ManagedRouterOptions, type ManagedSpeakRequest,
 } from '../src/tts/managed-router.ts';
 import { TtsProviderError, type SynthesisResult } from '../src/tts/provider.ts';
-import { TTS_RESERVATION_MS, type TtsQuotaFile } from '../src/tts/tts-quota.ts';
+import { insertTtsAttempt, TTS_RESERVATION_MS, type TtsQuotaFile } from '../src/tts/tts-quota.ts';
 import { listTtsAttemptUsage, reconcileTtsAttempt, trackUnmanagedTtsAttempt, TtsUsageError } from '../src/tts/usage.ts';
+import { approveTtsPlanRedispatch, assertTtsPlanWorkDispatchable, commitTtsPlanWork, failTtsPlanWorkCommit,
+  getTtsPlanWork, recoverTtsPlanWork, releaseNotChargedTtsPlanWork, reserveTtsPlanWork } from '../src/tts/plan-work.ts';
+import { withImmediateTransaction } from '../src/db.ts';
 
 const START = Date.parse('2026-04-03T10:00:00Z');
 const HOUR = 60 * 60_000;
@@ -668,7 +671,8 @@ test('SQLite reservations share concurrency and 5-hour, weekly and monthly chara
   assert.equal(pending[0].reserved_chars, 3);
   assert.equal(pending[1].reserved_chars, 3);
   assert.equal(pending[2].reserved_chars, 3);
-  assert.equal(pending[3].effective_used, null);
+  assert.equal(pending[3].effective_used, 2);
+  assert.equal(pending[3].usage_unknown, true);
   provider.resolve();
   await active;
   assert.equal(router.listUsage().accounts[0].windows[0].local_chars, 3);
@@ -723,8 +727,9 @@ test('usage normalizes upstream windows and never serializes arbitrary fields, c
   const usage = router.listUsage();
   assert.deepEqual(usage.accounts[0].windows.map(({ period, unit, used, limit, effective_used }) => (
     [period, unit, used, limit, effective_used]
-  )), [['5h', 'seconds', 42, 100, null], ['week', 'characters', 2, null, null], ['month', 'credits', null, null, null]]);
-  assert.deepEqual(usage.accounts[0].balance, { currency: 'USD', unit: null, remaining: 2, insufficient: false });
+  )), [['5h', 'seconds', 42, 100, 42], ['week', 'characters', 2, null, null], ['month', 'credits', null, null, null]]);
+  assert.deepEqual(usage.accounts[0].balance, { currency: 'USD', unit: null, remaining: 2, insufficient: false,
+    effective_remaining: 2, usage_unknown: true });
   assert.equal(usage.accounts[1].status, 'unknown');
   assert.doesNotMatch(JSON.stringify(usage), /private-|reader|示例|quotaFile/);
 });
@@ -805,7 +810,7 @@ test('legacy attempt migration retains timestamps and explicitly leaves attribut
   assert.deepEqual(usage.attempts, [{
     id: 'legacy', account_id: 'a', voice_id: 'voice-a', group_id: null, book_id: null, provider: null,
     requested_chars: 5, status: 'succeeded', error: null, started_at: stamp(START - 2), finished_at: stamp(START),
-    reconciliation: null,
+    reconciliation: null, work_key: null, request_bytes: null, estimates: null, render_digest: null,
   }]);
   assert.equal(router.listUsage(new URLSearchParams('book_id=book')).summary.requests, 1);
 });
@@ -864,6 +869,184 @@ test('legacy routing records the actual adapter and book without entering manage
     ['rejected', 'book-2', 'legacy:qwen'], ['succeeded', 'book-2', 'legacy:qwen'],
   ]);
   assert.equal(usage.summary.chars, 6);
+});
+
+test('candidate size and same-unit quota are evaluated per voice even on the same account', async (t) => {
+  const f = fixture(t);
+  const account = f.accounts.get('a')!;
+  account.connection = { provider: 'fish' };
+  account.speechMeters = [{ unit: 'credits', basis: 'request_bytes', multiplier: 1 }];
+  f.voices.get('voice-b')!.accountId = 'a';
+  f.voices.get('voice-a')!.providerVoiceId = 'x'.repeat(140);
+  f.voices.get('voice-b')!.providerVoiceId = 'fish-default';
+  const provider = deferred();
+  account.maxConcurrency = 2;
+  const router = f.makeRouter(async (_, input) => {
+    assert.equal(input.prepared?.originalChars, 3);
+    await provider.waiting;
+    return audio;
+  });
+  const dir = tempDirectory(t);
+  snapshot(account, dir, { as_of: stamp(START - 1), windows: [
+    { period: '5h', unit: 'characters', used: 0, limit: 1 },
+    { period: 'day', unit: 'percent', used_percent: 100 },
+    { period: 'week', unit: 'credits', used: 0, limit: 105 },
+  ] });
+  const active = router.speak(request);
+  assert.deepEqual(f.calls, ['voice-b']);
+  assert.equal(router.listUsage().accounts[0].windows[0].usage_unknown, true);
+  assert.ok(router.listUsage().accounts[0].windows[2].reserved_usage! > 0);
+  await assert.rejects(router.speak(request), errorCode('no_candidate'));
+  provider.resolve();
+  const result = await active;
+  const [attempt] = router.listUsage().attempts;
+  assert.equal(attempt.requested_chars, 3);
+  assert.equal(attempt.estimates?.find(({ unit }) => unit === 'credits')?.amount, attempt.request_bytes);
+  assert.equal(attempt.render_digest, result.renderDigest);
+  assert.equal(attempt.work_key, null);
+  account.maxRequestBytes = 8;
+  await assert.rejects(router.speak(request), errorCode('speech_too_long'));
+  assert.equal(router.listUsage().summary.requests, 1);
+});
+
+test('a confirmed pronunciation rejection is terminal and leaves no account hold', async (t) => {
+  const f = fixture(t);
+  for (const account of f.accounts.values()) account.allowStorage = true;
+  const router = f.makeRouter(async () => { throw new TtsProviderError('pronunciation_unsupported'); });
+  const job = { ...request, castAssigned: true, background: true, requireStorage: true, workKey: 'reading' };
+  await assert.rejects(router.speak(job), (error) => {
+    assert.equal(router.canReplacePinnedVoice(job, 'voice-a', error), false);
+    return providerCode('pronunciation_unsupported')(error);
+  });
+  assert.deepEqual(f.calls, ['voice-a']);
+  assert.equal(getTtsPlanWork(f.db, job.workKey)?.state, 'ready');
+  assert.deepEqual(router.listUsage().accounts[0].holds, []);
+  assert.equal(router.listUsage().attempts[0].status, 'rejected');
+});
+
+test('shared work restores unsent reservations, then blocks expired dispatch across connections', async (t) => {
+  const path = join(tempDirectory(t), 'shared.sqlite');
+  const f = fixture(t, ['a'], path);
+  const otherDb = new DatabaseSync(path);
+  t.after(() => otherDb.close());
+  f.accounts.get('a')!.allowStorage = true;
+  const provider = deferred();
+  const router = f.makeRouter(async () => { await provider.waiting; return audio; });
+  const other = f.makeRouter(undefined, otherDb);
+  const job = { ...request, workKey: 'shared', jobId: 'job' };
+  withImmediateTransaction(f.db, () => {
+    insertTtsAttempt(f.db, { id: 'unsent', workKey: job.workKey, accountId: 'a', voiceId: 'voice-a', provider: 'mock',
+      groupId: null, bookId: 'book', userId: 'reader', chars: 3 }, START);
+    reserveTtsPlanWork(f.db, { ...job, bookId: 'book' }, 'unsent', START);
+  });
+  assert.equal(getTtsPlanWork(otherDb, job.workKey)?.state, 'reserved');
+  f.clock.now += TTS_RESERVATION_MS;
+  recoverTtsPlanWork(otherDb, f.clock.now);
+  assert.equal(getTtsPlanWork(otherDb, job.workKey)?.attempt_id, null);
+  f.db.exec('CREATE TABLE test_preflight (attempt_started INTEGER)');
+  await assert.rejects(router.speak({ ...job, beforeAttempt() {
+    assert.equal(f.db.isTransaction, true);
+    f.db.exec('INSERT INTO test_preflight VALUES (1)');
+    throw new Error('preflight failed');
+  } }), /preflight failed/);
+  assert.deepEqual(f.db.prepare('SELECT * FROM test_preflight').all(), []);
+  assert.equal(getTtsPlanWork(otherDb, job.workKey)?.job_id, null);
+  assert.equal(router.listUsage().summary.requests, 0);
+  const call = router.speak(job);
+  const oldAttempt = getTtsPlanWork(otherDb, job.workKey)!.attempt_id!;
+  assert.equal(getTtsPlanWork(otherDb, job.workKey)?.state, 'dispatched');
+  await assert.rejects(other.speak(job), errorCode('capacity'));
+  f.clock.now += TTS_RESERVATION_MS;
+  await assert.rejects(other.speak(job), errorCode('reconciliation_required'));
+  assert.equal(getTtsPlanWork(otherDb, job.workKey)?.state, 'reconciliation_required');
+  assert.equal(other.listUsage().attempts[0].status, 'uncertain');
+  f.db.exec(`CREATE TABLE audit_log (id TEXT PRIMARY KEY, at TEXT, actor_id TEXT, actor_username TEXT,
+    action TEXT, target TEXT, outcome TEXT, detail TEXT)`);
+  const admin = { id: 'admin', username: 'operator', role: 'admin' } as const;
+  reconcileTtsAttempt(f.db, oldAttempt, 'not_charged', admin, f.clock.now);
+  await assert.rejects(other.speak(job), errorCode('reconciliation_required'));
+  assert.equal(releaseNotChargedTtsPlanWork(f.db, { ...job, bookId: 'book', attemptId: oldAttempt }, f.clock.now), true);
+  await assert.rejects(other.speak({ ...job, jobId: undefined }), errorCode('capacity'));
+  const retry = await other.speak(job);
+  provider.resolve();
+  await assert.rejects(call, errorCode('reconciliation_required'));
+  assert.equal(other.listUsage().attempts.find(({ id }) => id === oldAttempt)?.status, 'uncertain');
+  assert.equal(commitTtsPlanWork(f.db, { workKey: job.workKey, attemptId: oldAttempt, committedHash: 'stale' }), false);
+  assert.equal(commitTtsPlanWork(f.db, { workKey: job.workKey, attemptId: retry.attemptId!, committedHash: 'current' }), true);
+});
+
+test('foreground reconciliation keeps billing uncertainty and releases only an explicitly uncharged work key', async (t) => {
+  const f = fixture(t, ['a']);
+  f.accounts.get('a')!.allowStorage = true;
+  f.db.exec(`CREATE TABLE audit_log (id TEXT PRIMARY KEY, at TEXT, actor_id TEXT, actor_username TEXT,
+    action TEXT, target TEXT, outcome TEXT, detail TEXT)`);
+  const router = f.makeRouter(async () => { throw new TtsProviderError('unavailable', { uncertain: true }); });
+  const admin = { id: 'admin', username: 'operator', role: 'admin' } as const;
+  const charged = { ...request, workKey: 'charged' };
+  await assert.rejects(router.speak(charged), errorCode('reconciliation_required'));
+  const chargedId = getTtsPlanWork(f.db, charged.workKey)!.attempt_id!;
+  const approval = { workKey: charged.workKey, attemptId: chargedId, bookId: 'book', actorId: admin.id };
+  assert.throws(() => approveTtsPlanRedispatch(f.db, approval, () => 'target'), errorCode('reconciliation_required'));
+  reconcileTtsAttempt(f.db, chargedId, 'charged', admin, f.clock.now);
+  await assert.rejects(router.speak(charged), errorCode('reconciliation_required'));
+  assert.equal(approveTtsPlanRedispatch(f.db, approval, () => 'target'), 'target');
+  await assert.rejects(router.speak(charged), errorCode('capacity'));
+  assert.equal(router.listUsage().accounts[0].holds[0].code, 'unavailable');
+  f.clock.now += 20_000;
+  const free = { ...request, workKey: 'free' };
+  await assert.rejects(router.speak(free), errorCode('reconciliation_required'));
+  const freeId = getTtsPlanWork(f.db, free.workKey)!.attempt_id!;
+  reconcileTtsAttempt(f.db, freeId, 'not_charged', admin, f.clock.now);
+  assert.equal(getTtsPlanWork(f.db, free.workKey)?.state, 'ready');
+  assert.equal(router.listUsage().attempts.find(({ id }) => id === freeId)?.status, 'uncertain');
+  assert.equal(router.listUsage().accounts[0].holds[0].code, 'unavailable');
+  f.clock.now += 20_000;
+  assert.notEqual((await f.makeRouter().speak(free)).attemptId, freeId);
+});
+
+test('a successful but uncommitted charge needs one atomic approval before another paid dispatch', async (t) => {
+  const f = fixture(t, ['a']);
+  f.accounts.get('a')!.allowStorage = true;
+  const router = f.makeRouter();
+  const work = { ...request, workKey: 'shared' };
+  const { attemptId } = await router.speak(work);
+  const attempt = { workKey: work.workKey, attemptId: attemptId! };
+  assert.equal(failTtsPlanWorkCommit(f.db, attempt, f.clock.now), true);
+  assert.equal(router.listUsage().attempts[0].status, 'succeeded');
+  await assert.rejects(router.speak(work), errorCode('reconciliation_required'));
+  const approval = { ...attempt, actorId: 'admin', bookId: 'book' };
+  f.db.exec('CREATE TABLE test_jobs (id TEXT PRIMARY KEY)');
+  withImmediateTransaction(f.db, () => {
+    assert.throws(() => approveTtsPlanRedispatch(f.db, approval, () => {
+      f.db.exec("INSERT INTO test_jobs VALUES ('failed')");
+      throw new Error('enqueue failed');
+    }), /enqueue failed/);
+    assert.equal(getTtsPlanWork(f.db, work.workKey)?.state, 'reconciliation_required');
+    assert.deepEqual(f.db.prepare('SELECT * FROM test_jobs').all(), []);
+    assert.equal(approveTtsPlanRedispatch(f.db, approval, () => {
+      f.db.exec("INSERT INTO test_jobs VALUES ('approved')");
+      return 'approved';
+    }), 'approved');
+  });
+  assert.throws(() => approveTtsPlanRedispatch(f.db, approval, () => 'duplicate'), errorCode('reconciliation_required'));
+  await assert.rejects(router.speak(work), errorCode('capacity'));
+  const retry = await router.speak({ ...work, jobId: 'approved' });
+  const current = { workKey: work.workKey, attemptId: retry.attemptId!, committedHash: 'audio', manifestId: 'manifest' };
+  assert.throws(() => withImmediateTransaction(f.db, () => {
+    assert.equal(commitTtsPlanWork(f.db, current), true);
+    throw new Error('object transaction rolled back');
+  }), /object transaction rolled back/);
+  assert.equal(getTtsPlanWork(f.db, work.workKey)?.state, 'awaiting_commit');
+  assert.equal(commitTtsPlanWork(f.db, current), true);
+  assert.equal(getTtsPlanWork(f.db, work.workKey)?.committed_hash, 'audio');
+  assert.equal(getTtsPlanWork(f.db, work.workKey)?.manifest_id, 'manifest');
+  assertTtsPlanWorkDispatchable(f.db, { workKey: work.workKey, bookId: 'book' }, f.clock.now);
+  const refill = await router.speak(work);
+  assert.notEqual(refill.attemptId, retry.attemptId);
+  assert.equal(getTtsPlanWork(f.db, work.workKey)?.committed_hash, null);
+  assert.equal(f.db.prepare('SELECT committed_hash FROM managed_tts_attempts WHERE id = ?').get(retry.attemptId!)?.committed_hash, 'audio');
+  assert.deepEqual(f.db.prepare('PRAGMA foreign_key_check').all(), []);
+  assert.equal(f.db.prepare('PRAGMA integrity_check').get()?.integrity_check, 'ok');
 });
 
 test('rotate follows order, weight interleaves configured shares, and fast uses actual recent latency', async (t) => {

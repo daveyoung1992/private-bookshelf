@@ -9,6 +9,7 @@ import { publicVoice } from "./catalog.ts";
 import { DEFAULT_FORMAT, FORMAT_CONTENT_TYPE } from "./formats.ts";
 import { FISH_TTS_ENDPOINT, SPEECHIFY_TTS_ENDPOINT } from "./transport.ts";
 import type { ManagedRoutingAccount, ManagedRoutingGroup, ManagedRoutingSettings, ManagedRoutingVoice } from "./managed-router.ts";
+import type { PronunciationCapability, SpeechMeter } from './prepare-speech.ts';
 
 export class TtsSettingsError extends Error {
   readonly status: 400 | 404;
@@ -29,8 +30,8 @@ const DEPLOYMENT_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const CONTROL_CHARACTERS = /[\x00-\x1f\x7f]/;
 const MAX_ACCOUNTS_FILE_BYTES = 4 * 1024 * 1024;
 const ACCOUNT_FIELDS = ["label", "local", "base_url", "region", "model", "model_label", "max_parallel",
-  "allow_storage", "billing", "free", "background_reserve_chars"] as const;
-const VOICE_FIELDS = ["label", "language", "gender", "provider_voice_id", "visibility"] as const;
+  "allow_storage", "billing", "free", "background_reserve_chars", "max_rendered_chars", "max_request_bytes", "speech_meters"] as const;
+const VOICE_FIELDS = ["label", "language", "gender", "provider_voice_id", "visibility", "pronunciation"] as const;
 export const MANAGED_TTS_PROVIDERS = ['qwen', 'azure', 'mock', 'fish', 'speechify'] as const;
 
 const DIRECT_TTS_CONNECTIONS = {
@@ -92,6 +93,9 @@ export type TtsRoutingAccount = {
   allowStorage: boolean;
   backgroundReserveChars: number;
   quotaFile?: string;
+  maxRenderedChars?: number;
+  maxRequestBytes?: number;
+  speechMeters?: readonly SpeechMeter[];
 };
 export type TtsRouterAccount = TtsRoutingAccount & ManagedRoutingAccount & { connection: TtsConnection };
 export type TtsCandidate = {
@@ -111,6 +115,7 @@ export type TtsResolvedTarget = {
 type ConfiguredVoice = {
   voice: ProviderVoice & { provider: TtsConnection["provider"] };
   visibility: TtsVoiceVisibility;
+  pronunciation?: PronunciationCapability;
 };
 type ConfiguredAccount = {
   account: TtsRoutingAccount;
@@ -280,13 +285,14 @@ function targetFields(connection: TtsConnection): { base_url?: string; region?: 
 }
 
 function accountFields(entry: ConfiguredAccount) {
-  const { local, maxParallel, free, billing, allowStorage, backgroundReserveChars } = entry.account;
+  const { local, maxParallel, free, billing, allowStorage, backgroundReserveChars, maxRenderedChars, maxRequestBytes, speechMeters } = entry.account;
   return { label: entry.label, local, max_parallel: maxParallel, free, billing, allow_storage: allowStorage,
-    background_reserve_chars: backgroundReserveChars, model_label: entry.modelLabel, ...connectionFields(entry.connection) };
+    background_reserve_chars: backgroundReserveChars, model_label: entry.modelLabel, max_rendered_chars: maxRenderedChars,
+    max_request_bytes: maxRequestBytes, speech_meters: speechMeters, ...connectionFields(entry.connection) };
 }
 
-function voiceFields({ voice, visibility }: ConfiguredVoice) {
-  return { label: voice.label, language: voice.language, gender: voice.gender, provider_voice_id: voice.providerVoiceId, visibility };
+function voiceFields({ voice, visibility, pronunciation }: ConfiguredVoice) {
+  return { label: voice.label, language: voice.language, gender: voice.gender, provider_voice_id: voice.providerVoiceId, visibility, pronunciation };
 }
 
 function formatsFor(provider: TtsConnection["provider"]): string[] {
@@ -295,7 +301,7 @@ function formatsFor(provider: TtsConnection["provider"]): string[] {
   return provider === "mock" ? formats.filter((format) => format.startsWith("riff-")) : formats;
 }
 
-function maxTextCodepoints(provider: TtsConnection["provider"]): number {
+export function maxTextCodepoints(provider: TtsConnection["provider"]): number {
   if (provider === "qwen") return 240;
   if (provider === "fish" || provider === "speechify") return 500;
   return 2000;
@@ -326,6 +332,31 @@ function readAccountsFile(path: string): string {
   }
 }
 
+function optionalLimit(value: unknown, path: string, fail: Invalid): number | undefined {
+  if (value === undefined || value === null) return;
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) fail(`${path} must be a positive safe integer`);
+  return value;
+}
+
+function parseSpeechMeters(value: unknown, path: string, fail: Invalid): SpeechMeter[] | undefined {
+  if (value === undefined || value === null) return;
+  if (!Array.isArray(value) || value.length > 16) fail(`${path} must be an array with at most 16 entries`);
+  const seen = new Set<string>();
+  return value.map((entry) => {
+    const meter = fields(entry, ['unit', 'basis', 'multiplier', 'currency'], path, fail);
+    const unit = choice(meter.unit, ['characters', 'seconds', 'credits', 'requests', 'tokens', 'currency'], `${path}.unit`, fail);
+    const basis = choice(meter.basis, ['text_codepoints', 'request_bytes', 'requests'], `${path}.basis`, fail);
+    const multiplier = meter.multiplier;
+    const currency = typeof meter.currency === 'string' && /^[A-Z]{3}$/u.test(meter.currency) ? meter.currency : undefined;
+    if (typeof multiplier !== 'number' || !Number.isFinite(multiplier) || multiplier <= 0 || multiplier > Number.MAX_SAFE_INTEGER ||
+        (unit === 'currency' ? currency === undefined : meter.currency !== undefined)) fail(`${path} has an invalid multiplier or currency`);
+    const key = currency ?? unit;
+    if (seen.has(key)) fail(`${path} must not repeat a unit or currency`);
+    seen.add(key);
+    return { unit, basis, multiplier, ...(currency ? { currency } : {}) };
+  });
+}
+
 function parseAccount(
   id: string, provider: TtsConnection["provider"], input: Record<string, unknown>, path: string, fail: Invalid,
   credential: { key?: string; reference?: string; field: "api_key_env" | "api_key" }, quotaFile?: string,
@@ -349,7 +380,10 @@ function parseAccount(
   const connectionKey = createHash("sha256")
     .update(JSON.stringify([provider, local, connectionTarget(connection), credential.reference])).digest("hex");
   return { account: { id, provider, local, maxParallel, free, billing, quotaFile, connectionKey,
-    allowStorage, backgroundReserveChars }, connection, label, modelLabel, credentialReference: credential.reference, voices: new Map() };
+    allowStorage, backgroundReserveChars, maxRenderedChars: optionalLimit(input.max_rendered_chars, `${path}.max_rendered_chars`, fail),
+    maxRequestBytes: optionalLimit(input.max_request_bytes, `${path}.max_request_bytes`, fail),
+    speechMeters: parseSpeechMeters(input.speech_meters, `${path}.speech_meters`, fail) },
+    connection, label, modelLabel, credentialReference: credential.reference, voices: new Map() };
 }
 
 function parseVoice(
@@ -367,7 +401,18 @@ function parseVoice(
   };
   const visibility = input.visibility === undefined ? "public"
     : choice(input.visibility, VISIBILITIES, `${path}.visibility`, fail);
-  return { voice, visibility };
+  let pronunciation: PronunciationCapability | undefined;
+  if (input.pronunciation !== undefined && input.pronunciation !== null) {
+    const name = `${path}.pronunciation`;
+    const value = fields(input.pronunciation, ['mode', 'model', 'language', 'voice'], name, fail);
+    pronunciation = {
+      mode: choice(value.mode, ['azure-ipa', 'fish-pinyin', 'speechify-sub'], `${name}.mode`, fail),
+      model: deploymentId(value.model, `${name}.model`, fail), language: languageTag(value.language, `${name}.language`, fail),
+      voice: text(value.voice, `${name}.voice`, fail),
+    };
+    if (!pronunciation.mode.startsWith(`${provider}-`)) fail(`${name}.mode must match the voice provider`);
+  }
+  return { voice, visibility, pronunciation };
 }
 
 function loadAccounts(env: NodeJS.ProcessEnv, store?: ProviderConfigStore): Map<string, ConfiguredAccount> {
@@ -399,7 +444,7 @@ function loadAccounts(env: NodeJS.ProcessEnv, store?: ProviderConfigStore): Map<
     if (!Array.isArray(input.voices)) configError(`${path}.voices must be an array`);
     for (const [voiceIndex, entry] of input.voices.entries()) {
       const voicePath = `${path}.voices[${voiceIndex}]`;
-      const value = fields(entry, ["id", "label", "language", "gender", "provider_voice_id", "visibility"], voicePath, configError);
+      const value = fields(entry, ["id", ...VOICE_FIELDS], voicePath, configError);
       const voiceId = deploymentId(value.id, `${voicePath}.id`, configError);
       if (voiceIds.has(voiceId)) configError(`${voicePath}.id must be globally unique`);
       voiceIds.add(voiceId);
@@ -643,6 +688,7 @@ export class ManagedTtsSettings implements ManagedRoutingSettings<TtsRouterAccou
       enabled: this.#accountEnabled(account.id),
       maxConcurrency: account.maxParallel,
       maxChars: maxTextCodepoints(account.provider),
+      maxRenderedChars: account.provider === 'qwen' ? Math.min(240, account.maxRenderedChars ?? Infinity) : account.maxRenderedChars,
     }));
   }
 
@@ -656,6 +702,7 @@ export class ManagedTtsSettings implements ManagedRoutingSettings<TtsRouterAccou
       formats: [...entry.voice.formats],
       accountId: entry.parent.account.id,
       visibility: ROUTER_VISIBILITY[visibility],
+      pronunciation: entry.pronunciation && { ...entry.pronunciation },
       enabled: visibility !== "off" && this.#accountEnabled(entry.parent.account.id),
       free: entry.parent.account.free,
     };

@@ -40,6 +40,33 @@ function status(expected: number) {
   return (error: unknown) => error instanceof TtsSettingsError && error.status === expected;
 }
 
+test('provider metering and pronunciation opt-in are scoped to the configured account and voice', async () => {
+  using db = new DatabaseSync(':memory:');
+  const store = new ProviderConfigStore(db, ':memory:');
+  const fishVoice = { ...mockVoice, id: 'fish-voice', provider_voice_id: 'fish-default',
+    pronunciation: { mode: 'fish-pinyin', model: 's3-pro-free', language: 'zh-CN', voice: 'fish-default' } };
+  const fish = { id: 'fish', label: 'Fish', provider: 'fish', local: false, api_key_env: 'TTS_FIXTURE_KEY',
+    max_request_bytes: 256, speech_meters: [{ unit: 'credits', basis: 'request_bytes', multiplier: 0.5 }], voices: [fishVoice] };
+  const settings = new ManagedTtsSettings(db, env([fish]), store);
+  const calls: string[] = [];
+  const router = new ManagedTtsRouter(db, settings, { async synthesize(_account, request) {
+    assert.equal(request.prepared?.payload.kind, 'json');
+    if (request.prepared?.payload.kind === 'json') calls.push(JSON.parse(request.prepared.payload.body).text);
+    return { audio: Buffer.from('test'), contentType: 'audio/x-wav', provider: 'fish' };
+  } });
+  const request = { text: '曾牛', rate: 1, format: DEFAULT_FORMAT, voiceId: fishVoice.id, bookId: null, userId: 'reader',
+    reading: { start: 0, marks: [{ start: 0, end: 1, original: '曾', pinyin: ['zeng1'], replacement: '增' }] } };
+  await router.speak(request);
+  settings.saveAccountConfig(fish.id, { model: 's3-pro' });
+  await router.speak(request);
+  settings.saveVoiceConfig(fish.id, fishVoice.id, { pronunciation: { ...fishVoice.pronunciation, model: 's3-pro' } });
+  await router.speak(request);
+  assert.deepEqual(calls, ['<|phoneme_start|>zeng1<|phoneme_end|>牛', '增牛', '<|phoneme_start|>zeng1<|phoneme_end|>牛']);
+  assert.doesNotMatch(JSON.stringify(settings.publicVoices()), /pronunciation|speech_meters|fish-default/u);
+  assert.ok(router.listUsage().attempts.every(({ request_bytes, estimates }) =>
+    estimates?.find(({ unit }) => unit === 'credits')?.amount === request_bytes! / 2));
+});
+
 test("managed TTS requires an explicit catalog and an empty catalog is authoritative", () => {
   using db = new DatabaseSync(":memory:");
   const legacy = new ManagedTtsSettings(db, { PBS_TTS_PROVIDER: "mock" });

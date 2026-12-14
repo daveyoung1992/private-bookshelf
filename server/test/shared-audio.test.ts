@@ -8,6 +8,10 @@ import { DatabaseSync } from 'node:sqlite';
 import test, { type TestContext } from 'node:test';
 import { Worker } from 'node:worker_threads';
 import { withImmediateTransaction } from '../src/db.ts';
+import { AudioFlights } from '../src/tts/audio-flights.ts';
+import { chapterId, segmentId } from '../src/tts/audio-identity.ts';
+import { CastAudio } from '../src/tts/cast-audio.ts';
+import { DEFAULT_FORMAT } from '../src/tts/formats.ts';
 import { SharedAudio, SHARED_AUDIO_RATE, type SharedAudioKey, type SharedAudioOptions } from '../src/tts/shared-audio.ts';
 
 const revision = { content_version: 1, cast_revision_id: 'published-cast' };
@@ -36,6 +40,185 @@ function setup(t: TestContext, options: SharedAudioOptions = {}) {
   };
   return { db, dbPath, options: config, store: new SharedAudio(db, dbPath, config), time, objects: `${dbPath}.audio` };
 }
+
+function manifestTables(db: DatabaseSync) {
+  db.exec(`CREATE TABLE tts_audio_manifests (id TEXT PRIMARY KEY, book_id TEXT, content_version INTEGER, content_hash TEXT,
+    chapter_ordinal INTEGER, plan_id TEXT, cast_revision_id TEXT, format TEXT, storage_chapter_id TEXT UNIQUE, state TEXT,
+    parent_id TEXT, protect_until INTEGER, retained_ready_json TEXT, created_at INTEGER);
+    CREATE TABLE tts_manifest_entries (manifest_id TEXT, position INTEGER, source TEXT, start INTEGER, end INTEGER,
+      character_id TEXT, part_digest TEXT, state TEXT, render_digest TEXT, object_hash TEXT, actual_voice_id TEXT,
+      provider TEXT, model_key TEXT, applied_digest TEXT, unresolved_count INTEGER DEFAULT 0, PRIMARY KEY(manifest_id, position));
+    CREATE TABLE tts_plan_sessions (book_id TEXT, user_id TEXT, playback_id TEXT, mode TEXT, protocol INTEGER,
+      chapter_ordinal INTEGER, content_version INTEGER, plan_id TEXT, manifest_id TEXT, cast_revision_id TEXT, expires INTEGER);
+    CREATE TABLE tts_plan_finished (book_id TEXT, user_id TEXT, playback_id TEXT, manifest_id TEXT,
+      PRIMARY KEY(book_id, user_id, playback_id, manifest_id));`);
+}
+
+function addManifest(db: DatabaseSync, anchor: SharedAudioKey, manifestId: string, state: string, protectUntil: number | null = null) {
+  const segment = { ...anchor, plan_revision_id: `plan-${manifestId}`, manifest_id: manifestId, format: DEFAULT_FORMAT };
+  db.prepare(`INSERT INTO tts_audio_manifests (id, book_id, content_version, content_hash, chapter_ordinal, plan_id,
+    cast_revision_id, format, storage_chapter_id, state, protect_until, retained_ready_json)
+    VALUES (?, ?, ?, 'content-hash', ?, ?, ?, ?, ?, ?, ?, '[]')`).run(manifestId, segment.book_id, segment.content_version,
+    segment.chapter_ordinal, segment.plan_revision_id, segment.cast_revision_id, segment.format, chapterId(segment), state, protectUntil);
+  db.prepare(`INSERT INTO tts_manifest_entries (manifest_id, position, source, start, end, character_id, part_digest, state)
+    VALUES (?, 0, ?, ?, ?, 'role', 'part-digest', 'missing')`).run(manifestId, segment.source, segment.start, segment.end);
+  return segment;
+}
+
+const voice = { provider: 'fish', actualVoiceId: 'old-voice', roleKey: '"role"' };
+
+test('versioned leases fence writes, retain exact playback keys and commit rendering metadata with the object', (t) => {
+  const { db, store, objects } = setup(t);
+  manifestTables(db);
+  db.exec(`CREATE TABLE tts_plan_work (work_key TEXT PRIMARY KEY, book_id TEXT, manifest_id TEXT, attempt_id TEXT,
+    job_id TEXT, state TEXT, committed_hash TEXT, updated_at INTEGER);
+    CREATE TABLE managed_tts_attempts (id TEXT PRIMARY KEY, committed_hash TEXT);`);
+  const legacy = key('versioned');
+  const legacyLease = store.reserve(legacy)!;
+  const old = addManifest(db, legacy, 'old', 'active');
+  const next = addManifest(db, legacy, 'next', 'staging');
+  const oldLease = store.reserve(old)!;
+  const nextLease = store.reserve(next)!;
+  assert.ok(oldLease && nextLease);
+  assert.notEqual(segmentId(old), segmentId(next));
+  assert.equal(store.put(legacy, audio(), legacyLease), null);
+  assert.equal(store.put(next, audio(), oldLease), null);
+  assert.equal(store.put(next, audio()), null);
+  assert.deepEqual(store.playbackChapter(old, 'reader', 'playback'), old);
+  assert.equal(store.currentChapter(legacy)?.manifest_id, 'old');
+  db.prepare("INSERT INTO tts_plan_work (work_key, book_id, attempt_id, state) VALUES (?, ?, 'right', 'awaiting_commit')")
+    .run(segmentId(next), legacy.book_id);
+  db.exec("INSERT INTO managed_tts_attempts (id) VALUES ('right')");
+  const input = { ...audio(), ...voice, renderDigest: 'render', modelKey: 'model', appliedDigest: 'applied', unresolvedCount: 2 };
+  assert.equal(store.put(next, { ...input, attemptId: 'stale' }, nextLease), null);
+  assert.equal(store.lookup(next), null);
+  assert.ok(store.put(next, { ...input, attemptId: 'right' }, nextLease));
+  assert.deepEqual(store.getCachedOrdinals(legacy), []);
+  const ready = db.prepare(`SELECT state, object_hash, render_digest, model_key, applied_digest, unresolved_count
+    FROM tts_manifest_entries WHERE manifest_id = 'next'`).get()!;
+  assert.deepEqual(Object.values(ready), ['ready', createHash('sha256').update(input.audio).digest('hex'), 'render', 'model', 'applied', 2]);
+  assert.equal(db.prepare('SELECT committed_hash FROM tts_plan_work').get()?.committed_hash, ready.object_hash);
+  assert.equal(store.verifiedObjectHash(next), ready.object_hash);
+  const path = join(objects, String(ready.object_hash));
+  writeFileSync(path, Buffer.alloc(input.audio.byteLength));
+  assert.equal(store.verifiedObjectHash(next), null);
+  writeFileSync(path, input.audio);
+  db.exec("UPDATE tts_audio_manifests SET state = 'retained' WHERE id = 'old'; UPDATE tts_audio_manifests SET state = 'active' WHERE id = 'next'");
+  assert.equal(store.put(old, input, oldLease), null);
+  assert.equal(store.currentChapter(legacy)?.manifest_id, 'next');
+  assert.deepEqual(store.getCachedOrdinals(legacy), [1]);
+  assert.deepEqual(store.cachedRanges({ ...next, end: 5 }), []);
+  assert.equal(store.markComplete(next, []), false);
+  assert.equal(store.markComplete(next, [next]), true);
+});
+
+test('copyPart preserves the actual rendering and pins only for unchanged audio, including inside publication transactions', (t) => {
+  const { db, store } = setup(t);
+  manifestTables(db);
+  const base = key('inherit-manifest');
+  assert.ok(store.put(base, audio()));
+  const previous = addManifest(db, base, 'previous', 'active');
+  const changedCast = addManifest(db, { ...base, cast_revision_id: 'new-cast' }, 'changed-cast', 'staging');
+  const sameCast = addManifest(db, base, 'same-cast', 'staging');
+  const outOfScope = addManifest(db, { ...base, chapter_ordinal: 2 }, 'other-chapter', 'staging');
+  const lease = store.reserve(previous)!;
+  assert.ok(store.put(previous, { ...audio(), ...voice, characterId: 'role', renderDigest: 'original-render' }, lease));
+  lease.release();
+  assert.equal(store.copyPart(previous, outOfScope), false);
+  const writer = store.reserve(changedCast)!;
+  assert.equal(store.copyPart(previous, changedCast), false);
+  writer.release();
+  withImmediateTransaction(db, () => {
+    assert.equal(store.copyPart(previous, changedCast), true);
+    assert.equal(store.copyPart(previous, sameCast, false), true);
+  });
+  assert.equal(store.lookup(changedCast)?.inherited, true);
+  assert.equal(store.lookup(changedCast)?.actual_voice_id, voice.actualVoiceId);
+  assert.equal(store.chapterVoice(changedCast, voice.roleKey), null);
+  assert.equal(store.lookup(sameCast)?.inherited, false);
+  assert.equal(store.chapterVoice(sameCast, voice.roleKey)?.actual_voice_id, voice.actualVoiceId);
+  assert.ok(db.prepare('SELECT render_digest FROM tts_manifest_entries WHERE state = ?').all('ready')
+    .every((row) => row.render_digest === 'original-render'));
+  assert.equal(store.inheritRevision({ ...base, cast_revision_id: 'legacy-new' }, [base.cast_revision_id]), 0);
+  assert.equal(store.previewCleanup().protected.find(({ manifest_id }) => manifest_id === 'same-cast')?.reason, 'staging');
+  db.exec("UPDATE tts_audio_manifests SET state = 'retired' WHERE id = 'same-cast'");
+  assert.equal(store.releaseRetiredManifest(sameCast), true);
+  assert.equal(store.lookup(sameCast), null);
+  assert.equal(db.prepare("SELECT state FROM tts_manifest_entries WHERE manifest_id = 'same-cast'").get()?.state, 'missing');
+  assert.ok(store.lookup(changedCast));
+  assert.equal(store.usage().objects, 1);
+});
+
+test('only the finished manifest is eligible for reclamation after its rollback protection expires', (t) => {
+  const { db, store, time } = setup(t, { capacityBytes: 100 });
+  manifestTables(db);
+  const base = key('finished-manifest');
+  const old = addManifest(db, base, 'old', 'active');
+  const current = addManifest(db, base, 'current', 'staging');
+  const write = (segment: SharedAudioKey, text: string) => {
+    const lease = store.reserve(segment)!;
+    assert.ok(store.put(segment, { ...audio(text), ...voice }, lease));
+    lease.release();
+  };
+  write(old, 'a'.repeat(48));
+  write(current, 'b'.repeat(48));
+  const protection = time.now + 100;
+  db.prepare("UPDATE tts_audio_manifests SET state = 'retained', protect_until = ? WHERE id = 'old'").run(protection);
+  db.exec("UPDATE tts_audio_manifests SET state = 'active' WHERE id = 'current'");
+  db.prepare(`INSERT INTO tts_plan_sessions VALUES (?, 'reader', 'playback', 'cast', 1, 1, 1, ?, ?, ?, ?)`)
+    .run(base.book_id, old.plan_revision_id, old.manifest_id, old.cast_revision_id, time.now + 10_000);
+  assert.equal(store.finish(base.book_id, 'reader', 'playback', 1, current), false);
+  assert.equal(store.finish(base.book_id, 'reader', 'playback', 1, old), true);
+  db.exec('UPDATE tts_plan_sessions SET chapter_ordinal = 4, manifest_id = NULL');
+  assert.deepEqual(store.previewCleanup().protected.map(({ manifest_id, reason }) => [manifest_id, reason]).sort(),
+    [['current', 'playback_incomplete'], ['old', 'rollback']]);
+  time.now = protection;
+  assert.deepEqual(store.previewCleanup().candidates.map(({ manifest_id }) => manifest_id), ['old']);
+  assert.deepEqual(store.cleanup().reclaimed.map(({ manifest_id }) => manifest_id), ['old']);
+  assert.equal(store.lookup(old), null);
+  assert.ok(store.lookup(current));
+  assert.equal(db.prepare("SELECT state FROM tts_manifest_entries WHERE manifest_id = 'old'").get()?.state, 'missing');
+  assert.equal(db.prepare("SELECT retained_ready_json FROM tts_audio_manifests WHERE id = 'old'").get()?.retained_ready_json, '[]');
+});
+
+test('foreground synthesis needs a versioned write lease and forwards the exact work key and reading', async (t) => {
+  const { db, store, time } = setup(t, { capacityBytes: 800_000 });
+  manifestTables(db);
+  const anchor = addManifest(db, key('foreground'), 'current', 'active');
+  const reading = { start: 0, marks: [{ start: 0, end: 1, original: '重', pinyin: ['chóng'], replacement: null }] };
+  const request = { bookId: anchor.book_id, userId: 'reader', voiceId: 'voice', text: '重庆。', rate: 1, format: DEFAULT_FORMAT,
+    reading, signal: new AbortController().signal, beforeAttempt: () => {} };
+  let sends = 0;
+  const castAudio = new CastAudio(store, { canReplacePinnedVoice: () => false, speak: async (routing) => {
+    routing.beforeAttempt?.();
+    assert.equal(routing.workKey, segmentId(anchor));
+    assert.deepEqual(routing.reading, reading);
+    sends += 1;
+    return { ...audio(), provider: 'fish', actualVoiceId: 'voice', accountId: 'account', storageAllowed: true };
+  } });
+  await assert.rejects(castAudio.generateShared(anchor, 'role', request, () => {}), { code: 'storage_full' });
+  assert.equal(sends, 0);
+  time.free = 800_000;
+  const result = await castAudio.generateShared(anchor, 'role', request, () => {});
+  assert.equal(result.cacheHit, false);
+  assert.equal(sends, 1);
+  assert.ok(store.lookup(anchor));
+  await assert.rejects(castAudio.generateShared(anchor, 'role', { ...request, keepVoice: true, preferredVoiceId: 'other' }, () => {}),
+    { code: 'voice_pin_mismatch' });
+  assert.equal(sends, 1);
+});
+
+test('simultaneous reader requests are merged only within the same physical manifest', async () => {
+  const flights = new AudioFlights();
+  const first = { ...key('flight'), plan_revision_id: 'plan', manifest_id: 'first', format: DEFAULT_FORMAT };
+  const second = { ...first, manifest_id: 'second' };
+  const waiter = () => ({ signal: new AbortController().signal, authorize: () => {} });
+  let sends = 0;
+  const generate = async () => ({ ...audio(String(++sends)), provider: 'fish' as const, actualVoiceId: 'voice', accountId: 'account', storageAllowed: true });
+  const results = await Promise.all([flights.run(first, waiter(), generate), flights.run(first, waiter(), generate),
+    flights.run(second, waiter(), generate)]);
+  assert.deepEqual(results.map(({ audio }) => audio.toString()), ['1', '1', '2']);
+});
 
 test('Fish Audio and Speechify clips retain their provider and voice when written and read back', (t) => {
   const { store } = setup(t);

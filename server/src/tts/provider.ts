@@ -1,6 +1,6 @@
 import type { Config } from "../config.ts";
 import type { ProviderVoice } from "../types.ts";
-import { buildSsml, rateToSsml } from "./ssml.ts";
+import { speechPayload, type Prepared, type SpeechReading } from './prepare-speech.ts';
 import { contentTypeFor, DEFAULT_FORMAT, TTS_STREAM_CONTENT_TYPE, TTS_STREAM_FORMAT } from "./formats.ts";
 import { buildSineWav } from "./wav.ts";
 import { FishTtsProvider, SpeechifyTtsProvider } from './cloud-providers.ts';
@@ -14,6 +14,8 @@ export type SynthesisRequest = {
   voice: ProviderVoice;
   rate: number;
   format: string;
+  prepared?: Prepared;
+  reading?: SpeechReading;
 };
 
 export type SynthesisResult = {
@@ -150,11 +152,8 @@ export class AzureTtsProvider implements TtsProvider {
   #requestAudio(request: SynthesisRequest, signal?: AbortSignal, timeout?: AbortSignal): Promise<Response> {
     const region = this.config.azureSpeechRegion;
     const url = `https://${region}.tts.speech.microsoft.com/cognitiveservices/v1`;
-    const ssml = buildSsml(request.text, {
-      voiceName: request.voice.providerVoiceId,
-      language: request.voice.language,
-      rate: rateToSsml(request.rate),
-    });
+    const payload = speechPayload('azure', request);
+    if (payload.kind !== 'ssml') throw new Error('invalid prepared Azure payload');
     return fetchAudio(url, {
       method: "POST",
       headers: {
@@ -164,8 +163,8 @@ export class AzureTtsProvider implements TtsProvider {
         "X-Microsoft-OutputFormat": request.format,
         "User-Agent": "private-bookshelf/0.1",
       },
-      body: ssml,
-    }, signal, timeout);
+      body: payload.xml,
+    }, signal, timeout, 'azure');
   }
 }
 
@@ -180,13 +179,15 @@ export class QwenTtsProvider implements TtsProvider {
   async synthesize(request: SynthesisRequest, signal?: AbortSignal): Promise<SynthesisResult> {
     if (request.format !== DEFAULT_FORMAT) throw new Error('unsupported format for Qwen');
     if ([...request.text].length > 240) throw new Error('Qwen text exceeds 240 characters');
+    const payload = speechPayload('qwen', request);
+    if (payload.kind !== 'json') throw new Error('invalid prepared Qwen payload');
     const response = await fetchAudio(`${this.config.qwenUrl}/api/synthesis`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         ...(this.config.qwenToken ? { Authorization: `Bearer ${this.config.qwenToken}` } : {}),
       },
-      body: JSON.stringify({ text: request.text, speaker: request.voice.providerVoiceId, language: 'Chinese' }),
+      body: payload.body,
     }, signal);
     if (!/^audio\/(?:x-)?wav\b/i.test(response.headers.get('content-type') ?? '')) {
       void response.body?.cancel().catch(() => undefined);

@@ -1,3 +1,4 @@
+import { segmentId } from './audio-identity.ts';
 import type { ManagedSynthesisResult } from './managed-router.ts';
 import type { SharedAudioKey } from './shared-audio.ts';
 
@@ -16,7 +17,7 @@ export class AudioFlights {
     generate: (signal: AbortSignal, authorize: () => void) => Promise<ManagedSynthesisResult>): Promise<ManagedSynthesisResult> {
     waiter.signal.throwIfAborted();
     waiter.authorize();
-    const id = JSON.stringify([key.book_id, key.content_version, key.cast_revision_id, key.chapter_ordinal, key.source, key.start, key.end]);
+    const id = segmentId(key);
     let work = this.#active.get(id);
     if (!work || work.controller.signal.aborted) {
       const controller = new AbortController();

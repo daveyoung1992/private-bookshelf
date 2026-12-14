@@ -15,7 +15,7 @@ type Category = typeof categories[number];
 type Status = typeof statuses[number];
 type Format = 'txt' | 'epub';
 type Phase = 'previewing' | 'publishing' | 'invalid_preview' | 'awaiting_confirmation';
-type Operation = Phase | 'imported' | 'revision' | 'restore' | 'analysis' | 'audio' | 'reading_reclaim' | 'audio_reclaim';
+type Operation = Phase | 'imported' | 'revision' | 'restore' | 'analysis' | 'reading_analysis' | 'audio' | 'reading_reclaim' | 'audio_reclaim';
 
 export type ImportTaskSnapshot = {
   id: string;
@@ -57,7 +57,7 @@ type Sources = {
   db: DatabaseSync;
   imports: Pick<TxtImports, 'taskSnapshots'>;
   epubImports: Pick<EpubImports, 'taskSnapshots'>;
-  aiJobs: Pick<AiJobs, 'get'>;
+  aiJobs: Pick<AiJobs, 'get' | 'readingJobs'>;
   audioJobs: Pick<AudioJobs, 'get'>;
   readingFileGc: Pick<ReadingFileGc, 'queueStatus'>;
 };
@@ -117,6 +117,10 @@ const taskRows = `WITH versions AS (
     j.book_id, b.title, j.content_version, j.updated_at, j.id, NULL
   FROM ai_analysis_jobs j JOIN books b ON b.id = j.book_id
   UNION ALL
+  SELECT 'reading:' || j.id, 'ai', 'reading_analysis', NULL, CASE j.status WHEN 'waiting_quota' THEN 'waiting' ELSE j.status END,
+    j.book_id, b.title, j.content_version, j.updated_at, j.id, NULL
+  FROM tts_reading_jobs j JOIN books b ON b.id = j.book_id
+  UNION ALL
   SELECT 'audio:' || j.id, 'audio', 'audio', NULL, CASE WHEN j.error = 'cast_superseded' THEN 'superseded' ELSE j.status END,
     j.book_id, b.title, j.content_version, j.updated_at, j.id, NULL
   FROM audio_jobs j JOIN books b ON b.id = j.book_id
@@ -142,7 +146,8 @@ const safeReasons = new Set([
   'chapter_too_large', 'capacity', 'no_candidate', 'storage_full', 'storage_disabled', 'storage_incomplete',
   'voice_storage_disabled', 'content_changed', 'analysis_changed', 'cast_changed', 'cast_superseded',
   'cast_not_published', 'analysis_not_published', 'chapter_analysis_pending', 'chapter_cast_pending', 'chapter_not_found',
-  'voice_pin_mismatch', 'voice_replacement_limit', 'voice_replacement_in_progress', 'voice_replacement_expired',
+  'reconciliation_required', 'redispatch_required', 'layout_mismatch', 'unsplittable', 'plan_changed', 'diff_stale',
+  'pronunciation_unsupported', 'speech_too_long', 'voice_pin_mismatch', 'voice_replacement_limit', 'voice_replacement_in_progress', 'voice_replacement_expired',
   'voice_unavailable', 'voice_not_found', 'attempt_interrupted', 'admin_required', 'render_failed',
 ]);
 
@@ -164,6 +169,10 @@ function reclaimResult(operation: Operation, detail: string | null): ReclaimResu
 }
 
 function publicTask(sources: Sources, { reclaim_detail, ...row }: TaskRow): Task {
+  if (row.operation === 'reading_analysis' && row.job_id) {
+    const job = sources.aiJobs.readingJobs.get(row.job_id);
+    return job ? { ...row, progress: { completed: job.completed, total: job.total }, retry_at: job.retry_at, reason: jobReason(job.error) } : row;
+  }
   if (row.category === 'ai' && row.job_id) {
     const job = sources.aiJobs.get(row.job_id);
     if (job) return { ...row, progress: { completed: job.completedChapters, total: job.totalChapters },

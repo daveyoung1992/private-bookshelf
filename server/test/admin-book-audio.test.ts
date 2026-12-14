@@ -1,9 +1,63 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createBook, createUser, parseUserInput } from '../src/admin.ts';
+import { getBookContentIdentity } from '../src/db.ts';
+import { listAdminBookAudio } from '../src/tts/admin-book-audio.ts';
+import { chapterId } from '../src/tts/audio-identity.ts';
+import { DEFAULT_FORMAT } from '../src/tts/formats.ts';
+import { initReadingPlanSchema } from '../src/tts/reading-plan-schema.ts';
+import { SharedAudio, type SharedAudioKey } from '../src/tts/shared-audio.ts';
 import { auth, jsonBody, startTestServer } from './helpers.ts';
 
 const adminPassphrase = ['local', 'audio', 'inventory'].join('-');
+
+test('inventory counts only the active manifest and uses its whole roster for the expected count', async (t) => {
+  const app = await startTestServer({ [['PBS_ADMIN', 'PASS' + 'WORD'].join('_')]: adminPassphrase });
+  t.after(() => app.close());
+  const db = app.db;
+  initReadingPlanSchema(db);
+  const book = createBook(db, { title: '远岸', chapters: [{ title: '书名', text: '渡船穿过水面。' }] });
+  const { content_version, content_hash } = getBookContentIdentity(db, book.id)!;
+  const token = { book_id: book.id, content_version, cast_revision_id: 'cast', analysis_revision_id: 'analysis' };
+  const cast = { publishedToken: () => token };
+  const base = { ...token, chapter_ordinal: 1, source: 'text' as const, start: 0, end: 2 };
+  const store = new SharedAudio(db, ':memory:');
+  const save = (key: SharedAudioKey, text: string) => {
+    const lease = store.reserve(key)!;
+    assert.ok(store.put(key, { audio: Buffer.from(text), contentType: 'audio/wav' }, lease));
+    lease.release();
+  };
+  save(base, 'legacy');
+  assert.equal(store.markComplete(base, [base]), true);
+  for (const [manifest_id, state] of [['active', 'active'], ['retained', 'retained'], ['staging', 'staging']] as const) {
+    const plan_revision_id = `plan-${manifest_id}`;
+    const segment = { ...base, plan_revision_id, manifest_id, format: DEFAULT_FORMAT };
+    db.prepare(`INSERT INTO tts_reading_plans (id, book_id, content_version, content_hash, chapter_ordinal, chapter_hash,
+      rules_version, input_digest, origin, diagnostics_json, created_at) VALUES (?, ?, ?, ?, 1, 'chapter', 'rules', ?, 'rules', '[]', 0)`)
+      .run(plan_revision_id, book.id, content_version, content_hash, plan_revision_id);
+    db.prepare(`INSERT INTO tts_reading_parts (plan_id, position, source, start, end, sentence_start, text_hash, pronunciations_json, part_digest)
+      VALUES (?, 0, 'text', 0, 2, 0, 'text', '[]', 'first'), (?, 1, 'text', 2, 4, 0, 'text', '[]', 'second')`)
+      .run(plan_revision_id, plan_revision_id);
+    db.prepare(`INSERT INTO tts_audio_manifests (id, book_id, content_version, content_hash, chapter_ordinal, plan_id,
+      cast_revision_id, format, storage_chapter_id, state, created_at) VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, 0)`)
+      .run(manifest_id, book.id, content_version, content_hash, plan_revision_id, token.cast_revision_id, DEFAULT_FORMAT,
+        chapterId(segment), state === 'retained' ? 'staging' : state);
+    db.prepare(`INSERT INTO tts_manifest_entries (manifest_id, position, source, start, end, part_digest)
+      SELECT ?, position, source, start, end, part_digest FROM tts_reading_parts WHERE plan_id = ?`)
+      .run(manifest_id, plan_revision_id);
+    save(segment, manifest_id);
+    if (state === 'retained') {
+      const second = { ...segment, start: 2, end: 4 };
+      save(second, 'more audio');
+      assert.equal(store.markComplete(segment, [segment, second]), true);
+      db.prepare("UPDATE tts_audio_manifests SET state = 'retained' WHERE id = ?").run(manifest_id);
+    }
+  }
+  const inventory = listAdminBookAudio(db, cast, book.id, new URLSearchParams());
+  assert.deepEqual(inventory.chapters.map((row) => ({ ...row })), [{ chapter_ordinal: 1, title: '书名', status: 'partial',
+    segments: 1, expected_segments: 2, bytes: Buffer.byteLength('active') }]);
+  assert.equal(listAdminBookAudio(db, cast, book.id, new URLSearchParams({ status: 'complete' })).filtered_total, 0);
+});
 
 test('chapter audio inventory includes never-generated chapters and paginates the current book', async (t) => {
   const app = await startTestServer({ [['PBS_ADMIN', 'PASS' + 'WORD'].join('_')]: adminPassphrase });

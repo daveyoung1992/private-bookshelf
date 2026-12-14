@@ -34,6 +34,14 @@ import type { ManagedSpeakRequest, ManagedSynthesisResult } from './tts/managed-
 import { listTtsAttemptUsage, monthlyCharsUsed, reconcileTtsAttempt, recordUsage, trackUnmanagedTtsAttempt, TtsUsageError, usageReport, usageSummary } from "./tts/usage.ts";
 import { AUDIT_ACTIONS, auditPage, auditReport, AuditQueryError, recordAudit } from "./audit.ts";
 import { routeAdminTasks } from './admin-tasks.ts';
+import { ReadingPlanError, type ReadingRange } from './tts/reading-plan.ts';
+import { ReadingDraftError } from './tts/reading-drafts.ts';
+import { atomic, physical, PlanConflict, type ReadingPlanStore } from './tts/reading-plan-store.ts';
+import type { ReadingSessions } from './tts/reading-sessions.ts';
+import { segmentId } from './tts/audio-identity.ts';
+import { getTtsPlanWork, getTtsPlanWorkForAttempt } from './tts/plan-work.ts';
+import type { ReadingPlanDiffs } from './tts/reading-plan-diff.ts';
+import { handleReadingAdmin, auditionReadingPlan } from './tts/admin-reading-plan.ts';
 import { listAdminBookAudio, withAudioBindingStatus } from './tts/admin-book-audio.ts';
 import { AiModelCatalogError } from './analysis/ai-model-catalog.ts';
 import { previewAdminTtsImpact } from './tts/admin-impact.ts';
@@ -87,6 +95,9 @@ type Ctx = {
   providerUsage: ProviderUsage;
   ttsSettings: ManagedTtsSettings;
   ttsRouter: ManagedTtsRouter<TtsRouterAccount> | null;
+  plans: ReadingPlanStore;
+  diffs: ReadingPlanDiffs;
+  reading: ReadingSessions;
   bookCast: BookCast;
   castPlayback: CastPlayback;
   sharedAudio: SharedAudio;
@@ -289,9 +300,13 @@ export function createHandler(ctxBase: Omit<Ctx, "req" | "res" | "url" | "user" 
         json(res, error.status, { error: error.message, code: error.code });
       } else if (error instanceof TtsSettingsError || error instanceof CleanupProfileError) {
         json(res, error.status, { error: error.message });
+      } else if (error instanceof PlanConflict || error instanceof ReadingPlanError || error instanceof ReadingDraftError) {
+        json(res, error.status, {error: error.code === 'content_changed' ? 'book content version changed' : error.code, code:error.code});
       } else if (error instanceof ManagedTtsRoutingError || error instanceof TtsProviderError) {
         const code = error.code;
-        const status = code === 'voice_not_found' || code === 'unsupported_format' ? 400
+        const status = code === 'reconciliation_required' ? 409
+          : code === 'speech_too_long' || code === 'pronunciation_unsupported' ? 422
+          : code === 'voice_not_found' || code === 'unsupported_format' ? 400
           : code === 'rate_limit' || code === 'quota' ? 429 : 503;
         json(res, status, { error: 'speech unavailable', code });
       } else if (error instanceof BookCastError) {
@@ -707,6 +722,20 @@ async function routeTtsAdmin(ctx: Ctx, method: string, path: string) {
   const audit = (operation: string, target?: string) => recordAudit(db, {
     actor_id: admin.id, actor_username: admin.username, action: `admin.tts.${operation}`, target, outcome: 'success',
   });
+  if (section === 'books' && id && action === 'reading-plan') {
+    const tail=parts.slice(3);
+    const body=method==='GET'?{}:objectBody(ctx);
+    res.setHeader('Cache-Control','no-store');
+    if (method==='POST' && tail.length===1 && tail[0]==='audition') {
+      if (!ttsRouter) throw new HttpError(503,'managed TTS is not configured');
+      replyAudio(res,await auditionReadingPlan(ctx.diffs,ttsRouter,admin,id,body,responseSignal(res),
+        ()=>assertCurrentAdmin(ctx,admin),ctx.config.ttsMonthlyCharLimit));
+      return;
+    }
+    const result=handleReadingAdmin(ctx.diffs,ctx.audioJobs,ctx.aiJobs,admin,id,method,tail,body,ctx.url.searchParams);
+    json(res,result.status,result.data);
+    return;
+  }
   if (section === 'accounts' && !id && method === 'GET') {
     json(res, 200, { managed: ttsSettings.managed, accounts: ttsSettings.accounts() });
     return;
@@ -741,7 +770,13 @@ async function routeTtsAdmin(ctx: Ctx, method: string, path: string) {
   }
   if (section === 'usage' && !id && method === 'GET') {
     const usage = ttsRouter?.listUsage(ctx.url.searchParams) ?? { accounts: [], ...listTtsAttemptUsage(db, ctx.url.searchParams) };
-    json(res, 200, { ...usage, accounts: usage.accounts.map((account) => ({
+    const attempts=usage.attempts.map(attempt=>{
+      const work=getTtsPlanWorkForAttempt(db,attempt.id);
+      if (work?.state!=='reconciliation_required'||work.committed_hash) return attempt;
+      const eligible=attempt.status==='succeeded'||attempt.reconciliation?.outcome==='charged';
+      return {...attempt,redispatch_eligible:eligible};
+    });
+    json(res, 200, { ...usage, attempts, accounts: usage.accounts.map((account) => ({
       ...account, official: ctx.providerUsage.snapshot('tts', account.account_id),
     })) });
     return;
@@ -806,9 +841,17 @@ async function routeTtsAdmin(ctx: Ctx, method: string, path: string) {
     return;
   }
   if (section === 'books' && id && action === 'cast' && parts.length === 4 && parts[3] === 'regeneration' && method === 'POST') {
-    const job = ctx.audioJobs.queueRegeneration(admin, id, objectBody(ctx));
+    const body=objectBody(ctx);
+    const {start,end,character_id,expected_cast_revision_id,confirm}=body;
+    if (confirm!==true) throw new AudioJobError('regeneration_confirmation_required',400);
+    if (Object.keys(body).some(k=>!['start','end','character_id','expected_cast_revision_id','confirm'].includes(k)) ||
+        typeof start!=='number'||typeof end!=='number'||typeof expected_cast_revision_id!=='string'||
+        (character_id!=null&&typeof character_id!=='string')) throw new AudioJobError('invalid_audio_job',400);
+    if (ctx.bookCast.publishedToken(id)?.cast_revision_id!==expected_cast_revision_id) throw new BookCastError('cast_changed');
+    const diff=ctx.diffs.preview(admin,id,{start,end,purpose:'regenerate',publishedOnly:true,character_id:character_id as string|null|undefined});
+    const result=ctx.diffs.apply(admin,id,diff.diff_id,ctx.audioJobs);
     audit('cast.regenerate', id);
-    json(res, 202, { job_id: job.id });
+    json(res, 202, result);
     return;
   }
   if (section === 'books' && id && action === 'cast' && parts.length === 4 && parts[3] === 'regenerate' && method === 'POST') {
@@ -1011,7 +1054,7 @@ async function route(ctx: Ctx): Promise<void> {
       license: "AGPL-3.0-only",
       capabilities: {
         voices: ctx.ttsSettings.managed ? ctx.ttsSettings.publicVoices().length > 0 : ctx.config.ttsProvider !== 'disabled',
-        analysis: true, multi_voice: !ctx.ttsSettings.managed, upstream_sources: false, anchor_speech: true,
+        analysis: true, multi_voice: !ctx.ttsSettings.managed, upstream_sources: false, anchor_speech: true, reading_plan_v1: true,
         tts_provider: ctx.ttsSettings.managed ? 'managed' : ctx.config.ttsProvider,
         analyzer_version: ctx.worker.version,
       },
@@ -1444,6 +1487,26 @@ async function routeBook(ctx: Ctx, method: string, bookId: string, tail: string)
     json(res, 200, { book: publicBook(book) });
     return;
   }
+  if (method === 'POST' && tail === 'speech-plan') {
+    const body = objectBody(ctx);
+    const { voice_id, mode, content_version, playback_id, chapter_ordinal, source, start, end, plan_revision_id } = body;
+    const fields = new Set(['voice_id','mode','content_version','playback_id','chapter_ordinal','source','start','end','plan_revision_id']);
+    if (Object.keys(body).some(k=>!fields.has(k)) || typeof voice_id!=='string' || !voice_id ||
+        (mode!=='buffered' && mode!=='pcm') || typeof content_version!=='string' || !validPlaybackId(playback_id) ||
+        typeof chapter_ordinal!=='number' || !Number.isSafeInteger(chapter_ordinal) || chapter_ordinal<1 ||
+        (source!=='text' && source!=='heading') || typeof start!=='number' || typeof end!=='number' ||
+        (plan_revision_id!==undefined && typeof plan_revision_id!=='string')) throw new PlanConflict('invalid_anchor',400);
+    requireContentVersion(content_version,bookVersionToken(book));
+    const voice = ctx.ttsSettings.managed ? ctx.ttsSettings.resolveTarget(voice_id,{bookId}) : null;
+    if (ctx.ttsSettings.managed ? !voice?.candidates.length : !getVoice(db,voice_id)?.enabled) throw new BookCastError('invalid_voice',400);
+    if (mode==='pcm' && (!voice || voice.candidates.length!==1 || voice.candidates[0]?.voice.provider!=='azure' ||
+        ctx.ttsSettings.getRoutingGroup(voice_id))) throw new PlanConflict('unsupported_format',400);
+    const page = ctx.reading.open({bookId,userId:user.id,playbackId:playback_id,ordinal:chapter_ordinal,mode:'single'},
+      {source,start,end},{plan_revision_id},true);
+    json(res,200,{content_version,chapter_ordinal,source,plan_revision_id:page.plan.id,
+      parts:page.parts.map(({start,end})=>({start,end})),next_offset:page.next_offset});
+    return;
+  }
   if (method === 'GET' && tail === 'book-cast') {
     const status = ctx.bookCast.getPlayback(user, bookId);
     if (status.reason === 'voice_unavailable') {
@@ -1458,16 +1521,21 @@ async function routeBook(ctx: Ctx, method: string, bookId: string, tail: string)
     return;
   }
   if (method === 'POST' && tail === 'book-cast/activity') {
-    const { playback_id, chapter_ordinal, content_version, cast_revision_id, state } = objectBody(ctx);
+    const activity = objectBody(ctx);
+    const { playback_id, chapter_ordinal, content_version, cast_revision_id, state } = activity;
     if (!validPlaybackId(playback_id) || typeof chapter_ordinal !== 'number' || !Number.isSafeInteger(chapter_ordinal) ||
         chapter_ordinal < 1 || !getChapter(db, bookId, chapter_ordinal) || typeof content_version !== 'number' ||
         typeof cast_revision_id !== 'string' || (state !== 'playing' && state !== 'paused' && state !== 'completed' && state !== 'ended')) {
       throw new BookCastError('invalid_anchor', 400);
     }
     const token = { content_version, cast_revision_id };
-    ctx.bookCast.readerActivity(user, bookId, token, playback_id, chapter_ordinal, state);
-    if (state === 'completed') ctx.sharedAudio.finish(bookId, user.id, playback_id, chapter_ordinal, token);
-    else ctx.sharedAudio.touch(bookId, user.id, playback_id, chapter_ordinal, token, state !== 'playing');
+    atomic(db,()=>{
+      if (state === 'completed') ctx.sharedAudio.finish(bookId, user.id, playback_id, chapter_ordinal, token);
+      else ctx.sharedAudio.touch(bookId, user.id, playback_id, chapter_ordinal, token, state !== 'playing');
+      ctx.reading.activity({bookId,userId:user.id,playbackId:playback_id,ordinal:chapter_ordinal,mode:'cast'},
+        {plan_revision_id:activity.plan_revision_id,manifest_id:activity.manifest_id},cast_revision_id,state);
+      ctx.bookCast.readerActivity(user, bookId, token, playback_id, chapter_ordinal, state);
+    });
     json(res, 200, { ok: true });
     return;
   }
@@ -1575,6 +1643,13 @@ function validPlaybackId(value: unknown): value is string {
 
 function readCastRange(body: Record<string, unknown>, speak: boolean): BookCastRange {
   const fields = new Set(['chapter_ordinal', 'source', 'start', 'end', 'content_version', 'cast_revision_id', 'playback_id']);
+  fields.add('plan_revision_id');
+  fields.add('manifest_id');
+  if (!speak) fields.add('plan_protocol');
+  if ((!speak && body.plan_protocol !== undefined && body.plan_protocol !== 1) ||
+      (body.plan_protocol === 1 && !validPlaybackId(body.playback_id)) ||
+      (body.plan_revision_id !== undefined && typeof body.plan_revision_id !== 'string') ||
+      (body.manifest_id != null && typeof body.manifest_id !== 'string')) throw new BookCastError('invalid_anchor',400);
   if (speak) for (const key of ['rate', 'sentence_start']) fields.add(key);
   const { chapter_ordinal, source, start, end, content_version, cast_revision_id } = body;
   if (Object.keys(body).some((key) => !fields.has(key)) ||
@@ -1590,11 +1665,23 @@ async function routeBookCast(ctx: Ctx, bookId: string, user: User, speak: boolea
   const { req, res, db, ttsSettings, ttsRouter, bookCast, castPlayback, sharedAudio, castAudio } = ctx;
   const body = objectBody(ctx);
   const range = readCastRange(body, speak);
-  const { playback_id } = body;
+  const { playback_id,plan_revision_id,manifest_id } = body;
+  const binding = {bookId,userId:user.id,playbackId:typeof playback_id==='string'?playback_id:'',ordinal:range.chapter_ordinal,mode:'cast' as const};
+  const claim = {plan_revision_id,manifest_id};
+  const requested = {...range,source:range.source!} as ReadingRange;
   if (!speak) {
     if (playback_id !== undefined && !validPlaybackId(playback_id)) throw new BookCastError('invalid_anchor', 400);
     const plan = bookCast.planReaderChapter(user, bookId, range, playback_id);
+    const modern = body.plan_protocol===1;
+    if (modern && range.cast_revision_id!==undefined && plan_revision_id===undefined) throw new PlanConflict();
+    const analysisId=bookCast.getSharedPlayback(user,bookId).analysis_revision_id;
+    const page = ctx.reading.open(binding,requested,claim,modern,{id:plan.cast_revision_id,cacheable:plan.cacheable,analysisId});
     if (playback_id) sharedAudio.touch(bookId, user.id, playback_id, range.chapter_ordinal, plan);
+    const revisions = modern ? {plan_protocol:1,plan_revision_id:page.plan.id,manifest_id:page.manifest?.id??null} : {};
+    if (page.plan.origin!=='legacy') {
+      json(res,200,{...plan,...revisions,parts:page.parts.map(({start,end,character_id})=>({start,end,character_id:plan.cacheable?character_id:null})),next_offset:page.next_offset});
+      return;
+    }
     const chapter = getChapter(db, bookId, range.chapter_ordinal)!;
     const text = plan.source === 'heading' ? chapter.title : chapter.text;
     const { book } = requireBook(ctx, bookId);
@@ -1623,7 +1710,7 @@ async function routeBookCast(ctx: Ctx, bookId: string, user: User, speak: boolea
       if (cursor < part.end) result.push(...gap(part.end));
       return result;
     });
-    json(res, 200, { ...plan, parts });
+    json(res, 200, { ...plan, ...revisions, parts });
     return;
   }
   const { rate, sentence_start } = body;
@@ -1639,25 +1726,34 @@ async function routeBookCast(ctx: Ctx, bookId: string, user: User, speak: boolea
       (sentence_start > range.start && /[\p{L}\p{N}\p{S}]/u.test(part.text.slice(0, sentence_start - range.start)))) {
     throw new BookCastError('invalid_anchor', 400);
   }
-  const key: SharedAudioKey = { ...token, book_id: bookId, chapter_ordinal: range.chapter_ordinal, source: result.source,
+  const target = ctx.reading.resolve(binding,requested,claim,{id:token.cast_revision_id,cacheable:result.cacheable,
+    analysisId:bookCast.getSharedPlayback(user,bookId).analysis_revision_id});
+  const selected=target.part;
+  if (selected && result.cacheable && selected.character_id!==part.character_id) throw new BookCastError('invalid_anchor',400);
+  const key: SharedAudioKey = { ...token, ...(target.manifest && physical(target.manifest)), book_id: bookId, chapter_ordinal: range.chapter_ordinal, source: result.source,
     start: range.start, end: range.end };
   const beforeAttempt = () => {
     const current = ctx.sessions.authenticate(bearerToken(req.headers.authorization));
     if (current?.id !== user.id) throw new HttpError(401, 'authentication required');
     bookCast.assertReaderCurrent(current, bookId, token, playback_id, range.chapter_ordinal);
+    if (plan_revision_id!==undefined) ctx.reading.check(binding,claim,token.cast_revision_id);
   };
   const affinity = JSON.stringify([user.id, bookId, result.cast_revision_id, playback_id, range.chapter_ordinal]);
   const role = part.voice_id === result.narration_voice_id ? null : part.character_id;
   const roleKey = JSON.stringify(role);
   const previous = castPlayback.get(affinity, roleKey);
-  const sentence = range.source === 'heading' ? -sentence_start - 1 : sentence_start;
+  const origin=selected?.sentence_start??sentence_start;
+  const sentence = range.source === 'heading' ? -origin - 1 : origin;
   const retainVoice = !!previous && (result.fallback === 'hold' ||
-    (range.start > sentence_start && previous.sentenceStart === sentence));
+    (range.start > origin && previous.sentenceStart === sentence));
   const canUseVoice = (voice: string | null) => !retainVoice || previous?.voiceId === voice;
   const send = (audio: SynthesisResult, actualVoiceId: string | null, cacheHit: boolean) => {
     beforeAttempt();
-    bookCast.readerActivity(user, bookId, token, playback_id, range.chapter_ordinal, 'playing');
-    sharedAudio.touch(bookId, user.id, playback_id, range.chapter_ordinal, token);
+    atomic(db,()=>{
+      ctx.reading.activity(binding,claim,token.cast_revision_id,'playing');
+      bookCast.readerActivity(user, bookId, token, playback_id, range.chapter_ordinal, 'playing');
+      sharedAudio.touch(bookId, user.id, playback_id, range.chapter_ordinal, token);
+    });
     sharedAudio.recordPlayback(key, user.id, { cacheHit, durationMs: wavDuration(audio.audio) });
     if (actualVoiceId) castPlayback.put(affinity, roleKey, { voiceId: actualVoiceId, sentenceStart: sentence });
     res.setHeader('X-PBS-Audio-Rate', 'client');
@@ -1665,7 +1761,7 @@ async function routeBookCast(ctx: Ctx, bookId: string, user: User, speak: boolea
     replyAudio(res, audio);
   };
   const storageKey = sharedAudio.playbackChapter(key, user.id, playback_id);
-  const cached = result.cacheable === false ? null : sharedAudio.get(storageKey);
+  const cached = !result.cacheable || target.temporary ? null : sharedAudio.get(storageKey);
   if (cached) {
     const preserveCache = cached.record.inherited || cached.record.voice_independent;
     if (preserveCache || canUseVoice(cached.record.actual_voice_id)) {
@@ -1682,7 +1778,7 @@ async function routeBookCast(ctx: Ctx, bookId: string, user: User, speak: boolea
   }
 
   if (!ttsRouter) throw new HttpError(503, 'managed TTS is not configured');
-  const text = part.text.trim();
+  const text = selected ? part.text : part.text.trim();
   const chars = [...text].length;
   if (ctx.config.ttsMonthlyCharLimit > 0 && monthlyCharsUsed(db, user.id) + chars > ctx.config.ttsMonthlyCharLimit) {
     throw new HttpError(429, 'monthly TTS character budget exceeded');
@@ -1691,6 +1787,7 @@ async function routeBookCast(ctx: Ctx, bookId: string, user: User, speak: boolea
   const pinned = result.cacheable === false ? undefined : sharedAudio.chapterVoice(storageKey, roleKey)?.actual_voice_id;
   const request = {
     voiceId: part.voice_id, bookId, userId: user.id, text, rate: 1, format: DEFAULT_FORMAT, castAssigned: true,
+    ...(selected && {reading:{start:selected.start,marks:selected.pronunciations}}),
     preferredVoiceId: previous?.voiceId ?? pinned, keepVoice: retainVoice,
     signal: responseSignal(res), beforeAttempt,
   } satisfies ManagedSpeakRequest;
@@ -1701,7 +1798,10 @@ async function routeBookCast(ctx: Ctx, bookId: string, user: User, speak: boolea
   };
   const candidates = ttsSettings.resolveTarget(part.voice_id, { admin: true })?.candidates
     .filter(({ account }) => ttsSettings.canSendBook(bookId, account.id)) ?? [];
-  if (castAudio && storageKey.cast_revision_id === key.cast_revision_id && result.cacheable !== false && !cached &&
+  if (target.manifest && !target.temporary && getTtsPlanWork(db,segmentId(key))?.state==='reconciliation_required') {
+    throw new PlanConflict('reconciliation_required');
+  }
+  if (castAudio && !target.temporary && target.manifest?.state==='active' && storageKey.cast_revision_id === key.cast_revision_id && result.cacheable !== false && !cached &&
       (!retainVoice || pinned === previous?.voiceId) &&
       (sharedAudio.isWriting(key) || (candidates.length > 0 && candidates.every(({ account }) => account.allowStorage)))) {
     try {
@@ -1711,7 +1811,8 @@ async function routeBookCast(ctx: Ctx, bookId: string, user: User, speak: boolea
         return;
       }
     } catch (error) {
-      if (!(error instanceof ManagedTtsRoutingError) || error.code !== 'no_candidate') throw error;
+      const noSpace = error instanceof AudioJobError && error.code==='storage_full' && !sharedAudio.pendingWork(key);
+      if (!noSpace && (!(error instanceof ManagedTtsRoutingError) || error.code !== 'no_candidate')) throw error;
     }
   }
   const audio = await ttsRouter.speak(request);
@@ -1732,7 +1833,7 @@ function wavDuration(audio: Buffer): number {
 }
 
 const SPEECH_ANCHOR_FIELDS = new Set([
-  'book_id', 'content_version', 'voice_id', 'rate', 'chapter_ordinal', 'source', 'start', 'end',
+  'book_id', 'content_version', 'voice_id', 'rate', 'chapter_ordinal', 'source', 'start', 'end', 'playback_id', 'plan_revision_id',
 ]);
 
 function readSpeechAnchor(body: Record<string, unknown>) {
@@ -1771,6 +1872,11 @@ async function routeSpeak(ctx: Ctx, streaming: boolean): Promise<void> {
   const anchored = streaming || (ttsRouter !== null && bookId !== null) ||
     ['chapter_ordinal', 'source', 'start', 'end'].some((key) => Object.hasOwn(body, key));
   const anchor = anchored ? readSpeechAnchor(body) : null;
+  const planned=body.playback_id!==undefined || body.plan_revision_id!==undefined;
+  if (planned && (!anchor || !validPlaybackId(body.playback_id) || typeof body.plan_revision_id!=='string')) {
+    throw new PlanConflict('invalid_anchor',400);
+  }
+  const binding = planned && anchor ? {bookId:anchor.book_id,userId:user.id,playbackId:String(body.playback_id),ordinal:anchor.chapter_ordinal,mode:'single' as const} : null;
   if (bookId === null && body.content_version !== undefined) throw new HttpError(400, 'book_id required for content version');
 
   const voiceId = typeof body.voice_id === 'string' ? body.voice_id : '';
@@ -1794,6 +1900,7 @@ async function routeSpeak(ctx: Ctx, streaming: boolean): Promise<void> {
       throw new HttpError(404, "book not found");
     }
     requireBookWriteVersion(body.content_version, book);
+    if (binding) ctx.reading.check(binding,{plan_revision_id:body.plan_revision_id});
   };
   checkBook();
 
@@ -1816,7 +1923,9 @@ async function routeSpeak(ctx: Ctx, streaming: boolean): Promise<void> {
     recordAudit(db, { actor_id: user.id, actor_username: user.username,
       action: AUDIT_ACTIONS.speak, target: bookId, outcome: 'success', detail: `chars=${chars}` });
   };
-  const request = { voiceId, bookId, userId: user.id, text, rate, format, signal, beforeAttempt: checkBook };
+  const selected = binding && anchor ? ctx.reading.resolve(binding,anchor,{plan_revision_id:body.plan_revision_id}).part : undefined;
+  const reading = selected ? {start:selected.start,marks:selected.pronunciations}:undefined;
+  const request = { voiceId, bookId, userId: user.id, text, reading, rate, format, signal, beforeAttempt: checkBook };
   if (streaming && ttsRouter) {
     await ttsRouter.speakStream(request, (audio) => relayPcm(res, audio, signal, checkBook));
     track('azure');
@@ -1830,7 +1939,7 @@ async function routeSpeak(ctx: Ctx, streaming: boolean): Promise<void> {
     try {
       const provider = providerForVoice(voice, config);
       result = await trackUnmanagedTtsAttempt(db, { provider: provider.id, voiceId, bookId, userId: user.id, chars, signal },
-        () => provider.synthesize({ text, voice, rate, format }, signal));
+        () => provider.synthesize({ text, voice, rate, format, reading }, signal));
     } catch (error) {
       const message = error instanceof Error ? error.message : 'synthesis failed';
       if (message.startsWith('unsupported format') || message.startsWith('format ') || message.includes('not available')) {

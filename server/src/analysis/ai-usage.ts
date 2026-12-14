@@ -1,5 +1,21 @@
 import type { DatabaseSync } from 'node:sqlite';
 import type { AiUsage } from './ai-provider.ts';
+import type { AiSelection } from './ai-jobs.ts';
+
+function usageValue(value: unknown): number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : 0;
+}
+
+export function recordAnalysisUsage(db: DatabaseSync, jobId: string, chapterId: string,
+  selection: AiSelection, usage: Partial<AiUsage>): void {
+  const input = usageValue(usage.input_tokens);
+  const output = usageValue(usage.output_tokens);
+  db.prepare(`INSERT INTO ai_analysis_usage
+    (job_id, chapter_id, account_id, model_id, at, input_tokens, output_tokens, total_tokens, calls)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+    .run(jobId, chapterId, selection.accountId, selection.modelId, new Date().toISOString(), input, output,
+      usage.total_tokens === undefined ? input + output : usageValue(usage.total_tokens), usageValue(usage.calls ?? 1));
+}
 
 export type AiUsageRow = AiUsage & { account_id: string; model_id: string; month: string };
 

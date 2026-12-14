@@ -358,10 +358,10 @@ test('active readers finish an old cast chapter and only the next chapter takes 
   await hear(speak(reader, cachedPlayback, 3, refreshedCast, storedBreak, longChapter.length), 'new');
   const full = await object(await plan(reader, 3, cachedPlayback, refreshedCast));
   assert.deepEqual(full.parts.map(({ start, end }: { start: number; end: number }) => [start, end]),
-    [[0, storedBreak], [storedBreak, longChapter.length]]);
+    [[0, longChapter.length]], 'noncanonical legacy subranges cannot split a v2 sentence');
   for (const { start, end } of full.parts) {
     const res = await speak(reader, cachedPlayback, 3, refreshedCast, start, end);
-    assert.equal(res.headers.get('x-pbs-audio-source'), 'shared');
+    assert.equal(res.headers.get('x-pbs-audio-source'), 'live', 'the first exact request fills the canonical clip');
     assert.deepEqual(Buffer.from(await res.arrayBuffer()), voices.new);
   }
   const offsetPlan = await object(await post(`${path}/plan`, reader, {
@@ -382,5 +382,5 @@ test('active readers finish an old cast chapter and only the next chapter takes 
     { title: '第二章', text: secondChapter }] }, 'PUT'));
   const stale = await object(await speak(reader, playback, 2, newCast, 0, secondChapter.length), 409);
   assert.equal(stale.error, 'book content version changed');
-  assert.deepEqual(sent, ['old', 'old', 'new', 'new', 'new', 'new', 'new']);
+  assert.deepEqual(sent, ['old', 'old', 'new', 'new', 'new', 'new', 'new', 'new']);
 });

@@ -28,6 +28,10 @@ import { AudioJobs, AudioJobError } from './tts/audio-jobs.ts';
 import { CastAudio, sharedAudioOptions } from './tts/cast-audio.ts';
 import { CastAudioLineage } from './tts/cast-audio-lineage.ts';
 import { SharedAudio } from './tts/shared-audio.ts';
+import { ReadingPlanStore } from './tts/reading-plan-store.ts';
+import { ReadingSessions } from './tts/reading-sessions.ts';
+import { ReadingPlanDiffs } from './tts/reading-plan-diff.ts';
+import { recoverTtsPlanWork } from './tts/plan-work.ts';
 import type { Analyzer } from "./analysis/analyzer.ts";
 
 export function createApp(env: NodeJS.ProcessEnv = process.env, analyzer?: Analyzer): {
@@ -65,18 +69,31 @@ export function createApp(env: NodeJS.ProcessEnv = process.env, analyzer?: Analy
   const bookCast: BookCast = new BookCast(db, aiJobs, ttsSettings, {
     onPublish: (publication, scope, previous) => {
       const characterId = scope?.character_id;
+      plans.inherit(publication,previous,scope);
       lineage.publish(publication, previous, scope && {
         chapter_start: scope.start, chapter_end: scope.end,
         ...(characterId !== undefined && { exclude: (key) => bookCast.matchesRegeneration({ ...publication, ...key }, characterId) }),
       });
     },
   });
+  const plans = new ReadingPlanStore(db,sharedAudio,aiJobs);
+  bookCast.attachReadingPlans(plans);
+  const reading = new ReadingSessions(plans);
+  const diffs = new ReadingPlanDiffs(plans,bookCast,ttsSettings);
   const castPlayback = new CastPlayback();
   const castAudio = new CastAudio(sharedAudio, ttsRouter);
   const audioJobs = new AudioJobs(db, bookCast, {
     storageEnabled: () => ttsSettings.managed && ttsSettings.listRoutingAccounts().some((account) => account.enabled && account.allowStorage),
     render: (request) => castAudio.renderJob(request),
     regeneration: sharedAudio,
+    assertPlanDiffCurrent: (jobId,id,chapter) => diffs.check(jobId,id,chapter),
+    onPlanChapterComplete: (jobId,id,chapter) => diffs.check(jobId,id,chapter,true),
+    onPlanDiffDiscard: (jobId,id) => diffs.discard(jobId,id),
+    onPlanReplacementStart: input => diffs.startReplacement(input),
+    onPlanReplacementComplete: input => diffs.completeReplacement(input),
+    onPlanReplacementDiscard: (_id,target) => {
+      plans.discardStage(target.manifest_id);
+    },
     lookupSharedAudio: (anchor) => sharedAudio.lookup(anchor),
     getCompletedChapters: (publication) => sharedAudio.getCompleteOrdinals(publication),
     getCachedChapterOrdinals: (publication) => sharedAudio.getCachedOrdinals(publication),
@@ -103,12 +120,13 @@ export function createApp(env: NodeJS.ProcessEnv = process.env, analyzer?: Analy
   });
   const server = createServer(createHandler({
     db, config, sessions, worker, imports, epubImports, aiSettings, aiJobs, ttsSettings, bookCast, castPlayback,
-    sharedAudio, audioJobs, castSuggestions, providerUsage, cleanupProfiles, readingFileGc, readerState,
+    sharedAudio, audioJobs, castSuggestions, providerUsage, cleanupProfiles, readingFileGc, readerState, plans, reading, diffs,
     get ttsRouter() { return ttsSettings.managed ? ttsRouter : null; },
     get castAudio() { return ttsSettings.managed ? castAudio : null; },
   }));
   let audioCleanup: ReturnType<typeof setInterval> | undefined;
   server.once('listening', () => {
+    recoverTtsPlanWork(db);
     aiJobs.recoverFailedTimeouts();
     aiJobs.startScheduler();
     providerUsage.start();
@@ -116,8 +134,9 @@ export function createApp(env: NodeJS.ProcessEnv = process.env, analyzer?: Analy
     if (ttsSettings.managed) lineage.recover(audioJobs);
     audioJobs.startScheduler();
     audioCleanup = setInterval(() => {
-      if (!ttsSettings.managed) return;
       try {
+        db.prepare('DELETE FROM tts_plan_sessions WHERE expires<=?').run(Date.now());
+        if (!ttsSettings.managed) return;
         bookCast.pruneReaderLeases();
         const preview = sharedAudio.previewCleanup();
         if (preview.usage.needs_cleanup) sharedAudio.cleanup(preview);

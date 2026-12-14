@@ -1,5 +1,6 @@
 import { setTimeout as sleep } from 'node:timers/promises';
 import { AudioFlights } from './audio-flights.ts';
+import { isVersionedChapter, segmentId } from './audio-identity.ts';
 import { AudioJobError, AudioJobVoiceUnavailable, AudioJobWait, type AudioJobRenderRequest, type AudioJobRenderResult, type AudioJobReplacement } from './audio-jobs.ts';
 import { ManagedTtsRoutingError, type ManagedSpeakRequest, type ManagedSynthesisResult, type ManagedTtsRouter } from './managed-router.ts';
 import type { SharedAudio, SharedAudioKey, SharedAudioRead, SharedAudioOptions } from './shared-audio.ts';
@@ -43,6 +44,7 @@ export class CastAudio {
     if (request.replacement) return this.#renderReplacement(request, request.replacement);
     const { anchor, role, signal, beforeAttempt, beforeCommit } = request;
     const roleKey = JSON.stringify(role);
+    this.#checkFormat(anchor, request.format);
     const existing = this.#store.lookup(anchor);
     if (existing?.inherited || existing?.voice_independent) return { actualVoiceId: existing.actual_voice_id ?? '', inherited: true };
     if (existing?.actual_voice_id) {
@@ -62,24 +64,36 @@ export class CastAudio {
         } finally { generated.release(); }
       }
       generated?.release();
+      if (this.#store.pendingWork(anchor) === 'reconciliation_required') throw new AudioJobError('reconciliation_required', 409);
       throw new AudioJobWait('capacity');
     }
+    if (this.#store.pendingWork(anchor) === 'reconciliation_required') throw new AudioJobError('reconciliation_required', 409);
     this.#checkBackgroundSpace();
     const lease = this.#store.reserve(anchor, estimatedWavBytes(request.text));
-    if (!lease) throw new AudioJobWait('storage_full');
-    const pinned = this.#store.chapterVoice(anchor, roleKey)?.actual_voice_id ?? request.preferredVoiceId;
-    const routing = { ...request, preferredVoiceId: pinned, keepVoice: !!pinned, beforeAttempt };
+    if (!lease) {
+      if (this.#store.pendingWork(anchor) === 'reconciliation_required') throw new AudioJobError('reconciliation_required', 409);
+      throw new AudioJobWait(this.#store.isWriting(anchor) ? 'capacity' : 'storage_full');
+    }
+    const pinned = (request.voiceIndependent ? undefined : this.#store.chapterVoice(anchor, roleKey)?.actual_voice_id) ?? request.preferredVoiceId;
+    const routing: ManagedSpeakRequest = { ...request, preferredVoiceId: pinned, keepVoice: !!pinned,
+      workKey: segmentId(anchor), beforeAttempt: () => {
+        if (!this.#store.canWritePart(anchor, lease)) throw new AudioJobWait('capacity');
+        beforeAttempt();
+      } };
+    let audio: ManagedSynthesisResult | undefined;
     try {
-      const audio = await this.#router.speak(routing);
+      audio = await this.#router.speak(routing);
       signal.throwIfAborted();
-      beforeCommit(audio.actualVoiceId);
+      const actualVoiceId = audio.actualVoiceId;
       const saved = this.#store.put(anchor, {
-        ...audio, roleKey, cacheable: audio.storageAllowed,
+        ...audio, roleKey, cacheable: audio.storageAllowed, voiceIndependent: request.voiceIndependent,
+        characterId: anchor.character_id, beforeCommit: () => beforeCommit(actualVoiceId),
       }, lease);
       if (!saved) throw new AudioJobError('storage_full');
-      return { actualVoiceId: saved.actual_voice_id ?? audio.actualVoiceId };
+      return { actualVoiceId: saved.actual_voice_id ?? actualVoiceId };
     } catch (error) {
-      if (pinned && this.#router.canReplacePinnedVoice(routing, pinned, error)) throw new AudioJobVoiceUnavailable(pinned);
+      this.#store.failCommit(anchor, audio?.attemptId);
+      if (!audio && pinned && this.#router.canReplacePinnedVoice(routing, pinned, error)) throw new AudioJobVoiceUnavailable(pinned);
       throw error;
     } finally { lease.release(); }
   }
@@ -87,6 +101,7 @@ export class CastAudio {
   async #renderReplacement(request: AudioJobRenderRequest, { id, previousVoiceId }: AudioJobReplacement): Promise<{ actualVoiceId: string }> {
     if (!this.#store.renewReplacement(id)) throw new AudioJobError('voice_replacement_expired');
     const { anchor, role, signal, beforeCommit } = request;
+    if (isVersionedChapter(anchor)) throw new AudioJobError('voice_replacement_expired');
     const existing = this.#store.lookupReplacement(id, anchor);
     if (existing?.actual_voice_id) {
       beforeCommit(existing.actual_voice_id);
@@ -95,15 +110,20 @@ export class CastAudio {
     this.#checkBackgroundSpace();
     const lease = this.#store.reserveReplacement(id, anchor, estimatedWavBytes(request.text));
     if (!lease) throw new AudioJobWait('storage_full');
+    let audio: ManagedSynthesisResult | undefined;
     try {
-      const audio = await this.#router.speak(previousVoiceId === undefined ? request : { ...request, excludedVoiceId: previousVoiceId });
+      const routing: ManagedSpeakRequest = { ...request, workKey: segmentId(anchor, `replacement:${id}`), excludedVoiceId: previousVoiceId };
+      audio = await this.#router.speak(routing);
       signal.throwIfAborted();
-      beforeCommit(audio.actualVoiceId);
+      const actualVoiceId = audio.actualVoiceId;
       const saved = this.#store.putReplacement(id, anchor, {
-        ...audio, roleKey: JSON.stringify(role), cacheable: audio.storageAllowed,
+        ...audio, roleKey: JSON.stringify(role), cacheable: audio.storageAllowed, beforeCommit: () => beforeCommit(actualVoiceId),
       }, lease);
       if (!saved?.actual_voice_id) throw new AudioJobError('storage_full');
       return { actualVoiceId: saved.actual_voice_id };
+    } catch (error) {
+      this.#store.failCommit(anchor, audio?.attemptId, id);
+      throw error;
     } finally { lease.release(); }
   }
 
@@ -112,9 +132,14 @@ export class CastAudio {
     if (this.#waitingForLowWatermark) throw new AudioJobWait('storage_full');
   }
 
+  #checkFormat(key: SharedAudioKey, format: string): void {
+    if (isVersionedChapter(key) && key.format !== format) throw new ManagedTtsRoutingError('unsupported_format');
+  }
+
   /** Shared real-time audio must come from a storage-authorized account. */
   async generateShared(key: SharedAudioKey, role: string | null, request: ManagedSpeakRequest & { signal: AbortSignal; beforeAttempt: () => void },
     onSynthesis: (result: ManagedSynthesisResult) => void): Promise<{ audio: ManagedSynthesisResult; cacheHit: boolean }> {
+    this.#checkFormat(key, request.format);
     const roleKey = JSON.stringify(role);
     let generated = false;
     const audio = await this.#flights.run(key, { signal: request.signal, authorize: request.beforeAttempt }, async (signal, authorize) => {
@@ -124,26 +149,47 @@ export class CastAudio {
         try { authorize(); return storedAudio(ready); }
         finally { ready.release(); }
       }
-      if (waitingOnWriter || this.#store.isWriting(key)) throw new AudioJobError('capacity', 503);
-      const lease = this.#store.reserve(key, estimatedWavBytes(request.text));
-      if (!lease && this.#store.isWriting(key)) throw new AudioJobError('capacity', 503);
+      const lease = waitingOnWriter ? null : this.#store.reserve(key, estimatedWavBytes(request.text));
+      if (!lease) {
+        const raced = this.#store.get(key);
+        if (raced) {
+          try { authorize(); return storedAudio(raced); }
+          finally { raced.release(); }
+        }
+        const pending = this.#store.pendingWork(key);
+        if (pending === 'reconciliation_required') throw new AudioJobError(pending, 409);
+        if (pending || waitingOnWriter || this.#store.isWriting(key)) throw new AudioJobError('capacity', 503);
+        if (isVersionedChapter(key)) throw new AudioJobError('storage_full', 503);
+      }
+      let selected: ManagedSynthesisResult | undefined;
       try {
         const pinned = this.#store.chapterVoice(key, roleKey)?.actual_voice_id;
-        const selected = await this.#router.speak({ ...request, signal, beforeAttempt: authorize, requireStorage: true,
-          preferredVoiceId: pinned ?? request.preferredVoiceId, keepVoice: !!pinned || request.keepVoice });
+        const routing: ManagedSpeakRequest = { ...request, signal, requireStorage: true, workKey: lease ? segmentId(key) : undefined,
+          preferredVoiceId: pinned ?? request.preferredVoiceId, keepVoice: !!pinned || request.keepVoice,
+          beforeAttempt: () => {
+            if (lease && !this.#store.canWritePart(key, lease)) throw new AudioJobError('capacity', 503);
+            authorize();
+          } };
+        selected = await this.#router.speak(routing);
         generated = true;
         onSynthesis(selected);
         authorize();
-        if (lease) this.#store.put(key, { ...selected, roleKey, cacheable: selected.storageAllowed }, lease);
+        if (lease && !this.#store.put(key, { ...selected, roleKey, cacheable: selected.storageAllowed, beforeCommit: authorize }, lease)) {
+          this.#store.failCommit(key, selected.attemptId);
+        }
         return selected;
       } catch (error) {
-        // The live caller handles a shared-audio miss by synthesizing without a storage requirement.
-        if (error instanceof ManagedTtsRoutingError && error.code === 'voice_storage_disabled') {
+        this.#store.failCommit(key, selected?.attemptId);
+        // Legacy callers can switch to live routing only after a pre-dispatch storage rejection.
+        if (!selected && !isVersionedChapter(key) && error instanceof ManagedTtsRoutingError && error.code === 'voice_storage_disabled') {
           throw new ManagedTtsRoutingError('no_candidate');
         }
         throw error;
       } finally { lease?.release(); }
     });
+    if (isVersionedChapter(key) && request.keepVoice && request.preferredVoiceId && audio.actualVoiceId !== request.preferredVoiceId) {
+      throw new AudioJobError('voice_pin_mismatch', 409);
+    }
     return { audio, cacheHit: !generated };
   }
 

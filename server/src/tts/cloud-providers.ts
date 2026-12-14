@@ -1,9 +1,8 @@
 import { DEFAULT_FORMAT } from './formats.ts';
 import type { SynthesisRequest, SynthesisResult, TtsProvider } from './provider.ts';
-import { rateToSsml } from './ssml.ts';
+import { speechPayload, TTS_WAV_SAMPLE_RATE as SAMPLE_RATE } from './prepare-speech.ts';
 import { FISH_TTS_ENDPOINT, SPEECHIFY_TTS_ENDPOINT, TtsProviderError, fetchAudio, readAudio } from './transport.ts';
 
-const SAMPLE_RATE = 24_000;
 const WAV_HEADER_BYTES = 44;
 const FISH_PROVISIONAL_RIFF_SIZE = 0xffffff24;
 const SPEECHIFY_PROVISIONAL_RIFF_SIZE = 0xffffffff;
@@ -14,15 +13,15 @@ function invalidOutput(): TtsProviderError {
 }
 
 async function postAudio(
-  url: string, headers: Record<string, string>, body: object, wav: boolean, signal?: AbortSignal,
+  provider: 'fish' | 'speechify', url: string, headers: Record<string, string>, body: string, wav: boolean, signal?: AbortSignal,
 ): Promise<Buffer> {
   signal?.throwIfAborted();
   const timeout = AbortSignal.timeout(90_000);
   const response = await fetchAudio(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...headers },
-    body: JSON.stringify(body),
-  }, signal, timeout);
+    body,
+  }, signal, timeout, provider);
   const mediaType = response.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase();
   if (!mediaType || !(wav ? WAV_TYPES.includes(mediaType) : mediaType === 'application/json')) {
     void response.body?.cancel().catch(() => undefined);
@@ -130,17 +129,12 @@ export class FishTtsProvider implements TtsProvider {
 
   async synthesize(request: SynthesisRequest, signal?: AbortSignal): Promise<SynthesisResult> {
     if (request.format !== DEFAULT_FORMAT) throw new Error('unsupported format for Fish Audio');
-    const reference = request.voice.providerVoiceId;
-    const audio = await postAudio(FISH_TTS_ENDPOINT, {
+    const payload = speechPayload('fish', request, this.#model);
+    if (payload.kind !== 'json') throw new Error('invalid prepared Fish payload');
+    const audio = await postAudio(this.id, FISH_TTS_ENDPOINT, {
       Authorization: `Bearer ${this.#apiKey}`,
       model: this.#model,
-    }, {
-      text: request.text,
-      format: 'wav',
-      sample_rate: SAMPLE_RATE,
-      prosody: { speed: request.rate },
-      ...(reference === 'fish-default' ? {} : { reference_id: reference }),
-    }, true, signal);
+    }, payload.body, true, signal);
     return wavResult(audio, this.id);
   }
 }
@@ -157,17 +151,12 @@ export class SpeechifyTtsProvider implements TtsProvider {
 
   async synthesize(request: SynthesisRequest, signal?: AbortSignal): Promise<SynthesisResult> {
     if (request.format !== DEFAULT_FORMAT) throw new Error('unsupported format for Speechify');
-    const text = request.text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
-    const input = `<speak><prosody rate="${rateToSsml(request.rate)}">${text}</prosody></speak>`;
-    const bytes = await postAudio(SPEECHIFY_TTS_ENDPOINT, {
+    const payload = speechPayload('speechify', request, this.#model);
+    if (payload.kind !== 'json') throw new Error('invalid prepared Speechify payload');
+    const bytes = await postAudio(this.id, SPEECHIFY_TTS_ENDPOINT, {
       Authorization: `Bearer ${this.#apiKey}`,
       Accept: 'application/json',
-    }, {
-      input,
-      voice_id: request.voice.providerVoiceId,
-      model: this.#model,
-      audio_format: 'wav',
-    }, false, signal);
+    }, payload.body, false, signal);
     return wavResult(speechifyWav(bytes), this.id);
   }
 }

@@ -683,6 +683,88 @@ function coverPath(packageRoot: Element, packagePath: string, metadata: Element,
   return null;
 }
 
+const compactReadingText = (text: string) => text.replace(/\s/gu, "");
+const readingLines = (text: string) => text.split(/\r\n|[\r\n\u2028\u2029]/u).map(compactReadingText).filter(Boolean);
+
+/** Verify the actual published spine and body against the chapter offsets used by the reader. */
+export function verifyReadingEpubLayout(bytes: Buffer, bookId: string, chapters: Array<Pick<Chapter, "ordinal" | "title" | "text">>): boolean {
+  const mismatch = () => new EpubDocumentError("EPUB_INVALID_PACKAGE");
+  const files = readEpubZip(bytes);
+  const container = readXml(files.get("META-INF/container.xml") ?? Buffer.alloc(0));
+  const rootfiles = first(container, "rootfiles");
+  const rootfile = rootfiles && children(rootfiles, "rootfile").find((item) => {
+    const type = item.getAttribute("media-type");
+    // The TXT reading generator historically omitted media-type.
+    return type === MIME_OPF || (!type && item.getAttribute("full-path") === "EPUB/book.opf");
+  });
+  const path = rootfile?.getAttribute("full-path") ?? "";
+  const packageBytes = files.get(path);
+  if (!packageBytes || container.localName !== "container" || container.namespaceURI !== CONTAINER) throw mismatch();
+  const root = readXml(packageBytes);
+  const metadata = first(root, "metadata");
+  const manifest = first(root, "manifest");
+  const spine = first(root, "spine");
+  if (root.localName !== "package" || root.namespaceURI !== OPF || !metadata || !manifest || !spine) throw mismatch();
+  const generated = path === "EPUB/book.opf" && root.getAttribute("unique-identifier") === "book" &&
+    children(metadata, "identifier", DC).some((id) => id.getAttribute("id") === "book" && id.textContent === bookId);
+  const items = new Map<string, string>();
+  for (const item of children(manifest, "item")) {
+    const id = item.getAttribute("id");
+    const ref = resolveReference(path, item.getAttribute("href") ?? "");
+    if (!id || items.has(id) || !ref || ref.fragment) throw mismatch();
+    items.set(id, ref.path);
+  }
+  const order = children(spine, "itemref");
+  if (order.length !== chapters.length || !order.length || order.length > MAX_CHAPTERS) throw mismatch();
+  const visited = new Set<string>();
+  const decoration = (element: Element) => element.hasAttribute("cfi-inert") || /^(style|script)$/iu.test(element.localName ?? "");
+  const textParts: EpubTextPart[] = [];
+  function collect(node: Node) {
+    if (node.nodeType === 3 || node.nodeType === 4) textParts.push({ value: node.nodeValue ?? "" });
+    if (!isElement(node) || decoration(node)) return;
+    const block = BLOCK.has(node.localName ?? "");
+    if (block) textParts.push(null);
+    for (const child of Array.from(node.childNodes)) collect(child);
+    if (block && !VOID.has(node.localName ?? "")) textParts.push(null);
+  }
+  const sameLines = (actual: string[], expected: string[]) =>
+    actual.length === expected.length && actual.every((line, index) => line === expected[index]);
+  for (const [index, item] of order.entries()) {
+    const chapter = chapters[index]!;
+    const member = items.get(item.getAttribute("idref") ?? "");
+    const document = member && files.get(member);
+    if (!member || !document || visited.has(member) || chapter.ordinal !== index + 1) throw mismatch();
+    visited.add(member);
+    const html = readXml(document, true);
+    const body = first(html, "body");
+    if (html.localName !== "html" || html.namespaceURI !== XHTML || !body) throw mismatch();
+    if (generated) {
+      if (member !== `EPUB/chapter-${chapter.ordinal}.xhtml`) throw mismatch();
+      const [heading, ...paragraphs] = elements(body).filter((element) => !decoration(element));
+      if (heading?.localName !== "h1" || paragraphs.some((element) => element.localName !== "p")) throw mismatch();
+      // Check the whole body, including loose text and inline nodes, before separating the h1.
+      textParts.length = 0;
+      collect(body);
+      const rendered = compactReadingText(extractEpubText(textParts));
+      textParts.length = 0;
+      collect(heading);
+      const title = compactReadingText(extractEpubText(textParts));
+      if (title !== compactReadingText(chapter.title) || rendered !== title + compactReadingText(chapter.text)) throw mismatch();
+      const lines = paragraphs.map((paragraph) => {
+        textParts.length = 0;
+        collect(paragraph);
+        return compactReadingText(extractEpubText(textParts));
+      }).filter(Boolean);
+      if (!sameLines(lines, chapter.text.split(/\r?\n/u).map(compactReadingText).filter(Boolean))) throw mismatch();
+    } else {
+      textParts.length = 0;
+      collect(body);
+      if (!sameLines(readingLines(extractEpubText(textParts)), readingLines(chapter.text))) throw mismatch();
+    }
+  }
+  return generated;
+}
+
 export function parseEpub(bytes: Buffer): ParsedEpub;
 export function parseEpub(bytes: Buffer, options: EpubCleanupOptions): ParsedEpubWithCleanup;
 export function parseEpub(bytes: Buffer, options: EpubCleanupOptions | undefined): ParsedEpub | ParsedEpubWithCleanup;
