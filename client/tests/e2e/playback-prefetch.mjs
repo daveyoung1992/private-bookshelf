@@ -58,10 +58,18 @@ createBook(db, { title, language: 'zh-CN', chapters: [
 server.listen(0, '127.0.0.1');
 await once(server, 'listening');
 const api = `http://127.0.0.1:${server.address().port}`;
+const { capabilities } = await (await fetch(`${api}/api/capabilities`)).json();
 const browser = await launchBrowser();
 try {
   const reader = await browser.newPage({ viewport: { width: 900, height: 740 }, locale: 'en-US' });
   reader.setDefaultTimeout(12_000);
+  const planRequests = [];
+  const speechRequests = [];
+  reader.on('request', (request) => {
+    if (request.method() !== 'POST' || !request.url().startsWith(`${api}/api/`)) return;
+    if (request.url().endsWith('/speech-plan')) planRequests.push(request.postDataJSON());
+    if (request.url() === `${api}/api/tts/speak`) speechRequests.push(request.postDataJSON());
+  });
   await reader.addInitScript(() => {
     const observed = new Set();
     const audioState = { started: 0, ended: 0, get playing() {
@@ -111,10 +119,36 @@ try {
   await reader.waitForFunction(() => window.prefetchAudio.playing === 0);
   assert.deepEqual(calls, [heading, first, second]);
   assert.equal(await reader.evaluate(() => window.prefetchAudio.started), 2);
+  if (capabilities.reading_plan_v1 === true) {
+    assert.equal(speechRequests.length, 3);
+    assert.equal(planRequests.length, 3);
+    const [initial, ...continuations] = planRequests;
+    assert.match(initial.playback_id, /^[0-9a-f-]{36}$/i);
+    assert.equal(Object.hasOwn(initial, 'plan_revision_id'), false);
+    assert.ok(speechRequests[0].plan_revision_id);
+    for (const [index, plan] of planRequests.entries()) {
+      const speech = speechRequests[index];
+      assert.equal(plan.mode, 'buffered');
+      assert.equal(Object.hasOwn(plan, 'text'), false);
+      for (const key of ['content_version', 'playback_id', 'chapter_ordinal', 'source', 'voice_id']) {
+        assert.equal(plan[key], speech[key]);
+      }
+      assert.equal(speech.playback_id, initial.playback_id);
+      assert.equal(speech.plan_revision_id, speechRequests[0].plan_revision_id);
+    }
+    for (const continuation of continuations) assert.equal(continuation.plan_revision_id, speechRequests[0].plan_revision_id);
+  } else {
+    assert.equal(planRequests.length, 0);
+    assert.ok(speechRequests.every((speech) => !Object.hasOwn(speech, 'plan_revision_id') && !Object.hasOwn(speech, 'playback_id')));
+  }
   await reader.mouse.move(450, 732);
   const restarted = reader.waitForResponse((response) => response.url() === `${api}/api/tts/speak` && response.status() === 200);
   await button('Speak').click();
   await restarted;
+  if (capabilities.reading_plan_v1 === true) {
+    assert.notEqual(planRequests.at(-1).playback_id, planRequests[0].playback_id);
+    assert.equal(Object.hasOwn(planRequests.at(-1), 'plan_revision_id'), false);
+  }
   console.log('[prefetch] PASS: one next block starts during playback, is used once, cancels on stop, and the reader can restart');
 } finally {
   releaseDelayedAudio.resolve();

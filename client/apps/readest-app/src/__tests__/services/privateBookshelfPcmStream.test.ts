@@ -58,11 +58,12 @@ function feed() {
 
 async function setup(
   respond: () => Response,
-  options: { catalog?: Voice[]; contentVersion?: string; chapterText?: string } = {},
+  options: { catalog?: Voice[]; contentVersion?: string; chapterText?: string; readingPlan?: boolean } = {},
 ) {
   const context = new FakeContext();
   vi.mocked(getRunningPcmContext).mockResolvedValue(context as unknown as AudioContext);
   const requests = vi.fn((_url: URL, _init: RequestInit | undefined) => respond());
+  const plans = vi.fn<(input: Record<string, unknown>) => void>();
   const api = new PrivateBookshelfApi({
     host: { baseUrl: 'https://books.example.org' },
     session: () => ({ accessToken: 'test-token', refreshToken: 'test-refresh' }),
@@ -70,11 +71,21 @@ async function setup(
       const url = new URL(String(input));
       if (url.pathname === '/api/voices') return Response.json({ voices: options.catalog ?? [voice] });
       if (url.pathname === '/api/capabilities') {
-        return Response.json({ capabilities: options.chapterText === undefined ? {} : { anchor_speech: true } });
+        return Response.json({ capabilities: {
+          anchor_speech: options.chapterText !== undefined, reading_plan_v1: options.readingPlan,
+        } });
       }
       if (url.pathname === '/api/books/test-book/chapters/7') {
         expect(url.searchParams.get('content_version')).toBe('v1:test');
         return Response.json({ chapter: { ordinal: 7, title: '测试', text: options.chapterText, content_version: 'v1:test' } });
+      }
+      if (options.readingPlan && url.pathname === '/api/books/test-book/speech-plan') {
+        const input = JSON.parse(String(init?.body));
+        plans(input);
+        return Response.json({
+          content_version: input.content_version, chapter_ordinal: 7, source: 'text',
+          plan_revision_id: 'plan-7', parts: [{ start: input.start, end: input.end }], next_offset: null,
+        });
       }
       return requests(url, init);
     },
@@ -84,7 +95,7 @@ async function setup(
     bookId: 'test-book', contentVersion: options.contentVersion ?? 'v1:test', onAudioStarted,
   });
   expect(await client.init()).toBe(true);
-  return { client, context, onAudioStarted, requests };
+  return { client, context, onAudioStarted, requests, plans };
 }
 
 describe('PrivateBookshelf native PCM', () => {
@@ -149,6 +160,37 @@ describe('PrivateBookshelf native PCM', () => {
     expect(JSON.parse(String(request?.body))).toEqual({
       text: '甲', rate: 1.25, voice_id: voice.id, book_id: 'test-book', content_version: 'v1:test',
     });
+  });
+
+  it('uses the negotiated PCM plan and submits its anchored clip once', async () => {
+    const { body, controller } = feed();
+    const chapterText = '𠀀'.repeat(121) + '。';
+    const { client, context, onAudioStarted, requests, plans } = await setup(() => new Response(body, { headers }), {
+      chapterText, readingPlan: true,
+    });
+    const document = new DOMParser().parseFromString(`<p>${chapterText}</p>`, 'text/html');
+    const range = document.createRange();
+    range.selectNodeContents(document.querySelector('p')!);
+    const onMark = vi.fn();
+    const pending = client.speakAnchored([{ chapter: 7, mark: 'pcm', range }], new AbortController().signal, onMark).next();
+    controller.enqueue(Uint8Array.of(0, 1));
+    controller.close();
+    await waitFor(() => expect(context.sources[0]?.start).toHaveBeenCalledOnce());
+    expect(onMark).not.toHaveBeenCalled();
+    const playbackId = plans.mock.lastCall?.[0]['playback_id'];
+    expect(playbackId).toMatch(/^[0-9a-f-]{36}$/i);
+    const bounds = { content_version: 'v1:test', chapter_ordinal: 7, source: 'text', start: 0, end: chapterText.length,
+      playback_id: playbackId, voice_id: voice.id };
+    expect(plans.mock.calls).toEqual([[{ ...bounds, mode: 'pcm' }]]);
+    expect(requests.mock.calls.map(([url, init]) => [url.pathname, JSON.parse(String(init?.body))])).toEqual([
+      ['/api/tts/stream', { ...bounds, book_id: 'test-book', plan_revision_id: 'plan-7', rate: 1 }],
+    ]);
+    context.currentTime = 0.05;
+    await waitFor(() => expect(onMark).toHaveBeenCalledWith('pcm'));
+    expect(onMark.mock.invocationCallOrder[0]).toBeLessThan(onAudioStarted.mock.invocationCallOrder[0]!);
+    context.sources[0]!.onended?.();
+    expect((await pending).value?.code).toBe('end');
+    await client.shutdown();
   });
 
   it.each(['stop', 'voice', 'chapter'] as const)('cancels an open reader and scheduled sources on %s', async (action) => {

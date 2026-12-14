@@ -6,8 +6,9 @@ import type {
   PrivateBookshelfApi,
 } from '@/services/privateBookshelf';
 import { useAiRead } from './AdminAiState';
-import { audioBytes, AudioFeedback, audioJobsHref, AudioProgress } from './AdminAudioUi';
+import { audioBytes, AudioFeedback, audioJobsHref, AudioProgress, readingPlanHref } from './AdminAudioUi';
 import { AdminCastRegeneration } from './AdminCastRegeneration';
+import { AdminReadingPlan } from './AdminReadingPlan';
 import { bookHref } from './AdminBooks';
 import { AdminEmpty, AdminStatus, AdminTable } from './AdminUi';
 
@@ -121,6 +122,21 @@ export function AdminBookAudio({
     setDialog({ target: regenerateCharacter });
   }, [autoOpen, autoRequest, data, regenerateCharacter]);
 
+  const planHref = readingPlanHref(book.id);
+  const hash = typeof window === 'undefined' ? '' : window.location.hash;
+  if (hash === planHref || hash.startsWith(`${planHref}/`)) {
+    let jobId: string | undefined;
+    try { jobId = decodeURIComponent(hash.slice(planHref.length + 1)) || undefined; }
+    catch { jobId = undefined; }
+    return <>
+      <div className='pbs-admin-actions'>
+        <a className='pbs-admin-button' href={bookHref(book.id, 'audio')}>返回章节音频</a>
+        <a className='pbs-admin-button' href={audioJobsHref(book.id)}>查看预生成任务</a>
+      </div>
+      <AdminReadingPlan api={api} bookId={book.id} cast={cast.data} initialJobId={jobId} onAudioChange={refresh} />
+    </>;
+  }
+
   return (
     <section
       className='pbs-admin-panel pbs-admin-stack'
@@ -146,6 +162,7 @@ export function AdminBookAudio({
           )}
         </div>
         <div className='pbs-admin-actions'>
+          <a className='pbs-admin-button' href={planHref}>朗读计划</a>
           <button
             type='button'
             className='pbs-admin-button primary'

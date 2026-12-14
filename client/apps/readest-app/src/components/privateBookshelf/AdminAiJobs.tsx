@@ -4,6 +4,7 @@ import { bookHref } from './AdminBooks';
 import { AdminEmpty, AdminStatus, AdminTable, AdminTitle, ConfirmAction, matchesSearch } from './AdminUi';
 import { AiFeedback, AiTime, aiReason, useAiMutation, useAiRead } from './AdminAiState';
 import { AdminAiReview } from './AdminAiReview';
+import { readingPlanHref } from './AdminAudioUi';
 
 const statuses: Record<Job['status'], string> = {
   queued: '排队中', running: '分析中', paused: '已暂停', waiting_quota: '等待额度',
@@ -214,6 +215,7 @@ export function AdminAiBook({ api, book, jobId }: { api: PrivateBookshelfApi; bo
   return <>
     <div className='pbs-admin-actions' style={{ marginBottom: 16 }}>
       <a className='pbs-admin-button' href='#jobs'>返回任务列表</a>
+      <a className='pbs-admin-button' href={readingPlanHref(book.id)}>朗读计划</a>
     </div>
     <section className='pbs-admin-panel pbs-admin-stack'>
       <div className='pbs-admin-actions'>

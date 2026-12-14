@@ -1,7 +1,9 @@
-import { useCallback, useState } from 'react';
+import { useCallback, useRef, useState } from 'react';
 import type { PrivateBookshelfApi, TtsAccount, TtsAccountQuota, TtsUsageAttempt, TtsVoiceGroup } from '@/services/privateBookshelf';
+import { readingPlanAdmin } from '@/services/privateBookshelf/readingPlanAdmin';
 import { AiFeedback, AiTime, aiReason, useAiMutation, useAiRead } from './AdminAiState';
-import { AdminEmpty, AdminStatus, AdminTable, AdminTitle } from './AdminUi';
+import { audioJobsHref } from './AdminAudioUi';
+import { AdminEmpty, AdminStatus, AdminTable, AdminTitle, ConfirmAction } from './AdminUi';
 import { AdminProviderUsage, providerUsagePeriods } from './AdminProviderUsage';
 import { ttsProviderLabel } from './AdminTts';
 import { AdminTtsFeedback, AdminTtsTabs, ttsAccountHref, ttsBillingLabel, ttsGroupHref } from './AdminTtsUi';
@@ -52,13 +54,19 @@ function RoutingRecords({ quotas, accounts }: { quotas: TtsAccountQuota[]; accou
   </section>;
 }
 
-function AttemptsTable({ attempts, accounts, groups, books, disabled, onReconcile }: {
+function canRedispatch(attempt: TtsUsageAttempt) {
+  return !!attempt.book_id && attempt.redispatch_eligible === true &&
+    (attempt.status === 'succeeded' || (attempt.status === 'uncertain' && attempt.reconciliation?.outcome === 'charged'));
+}
+
+function AttemptsTable({ attempts, accounts, groups, books, disabled, onReconcile, onRedispatch }: {
   attempts: TtsUsageAttempt[];
   accounts: Map<string, TtsAccount>;
   groups: Map<string, TtsVoiceGroup>;
   books: Map<string, string>;
   disabled: boolean;
   onReconcile: (attempt: TtsUsageAttempt) => void;
+  onRedispatch: (attempt: TtsUsageAttempt) => Promise<boolean>;
 }) {
   if (!attempts.length) return <AdminEmpty>没有符合条件的合成请求。</AdminEmpty>;
 
@@ -82,7 +90,10 @@ function AttemptsTable({ attempts, accounts, groups, books, disabled, onReconcil
         <td>{attempt.reconciliation ? <>{settlementLabel[attempt.reconciliation.outcome]}<br />
           <small><AiTime value={attempt.reconciliation.reconciled_at} /></small></> : attempt.status === 'uncertain'
           ? <button type='button' className='pbs-admin-button' disabled={disabled}
-              onClick={() => onReconcile(attempt)}>结清</button> : '—'}</td>
+              onClick={() => onReconcile(attempt)}>结清</button> : '—'}
+          {canRedispatch(attempt) && <ConfirmAction label='批准重发' confirm='确认重新计费' disabled={disabled}
+            onConfirm={() => onRedispatch(attempt)}>批准后将为缺失的音频重新发起合成，并产生新的用量。</ConfirmAction>}
+        </td>
       </tr>;
     })}
   </AdminTable>;
@@ -105,10 +116,21 @@ function UsageSelect({ label, all, value, onChange, options }: {
   </label>;
 }
 
+function usageRouteFilters(): Filters {
+  if (typeof window === 'undefined') return {};
+  const [section, book, reconciliation] = window.location.hash.split('/');
+  if (section !== '#tts-usage' || !book) return {};
+  try {
+    return { book_id: decodeURIComponent(book), ...(reconciliation === 'unresolved' ? { reconciliation } : {}) };
+  } catch { return {}; }
+}
+
 export function AdminTtsUsage({ api }: { api: PrivateBookshelfApi }) {
-  const [filters, setFilters] = useState<Filters>({});
+  const [filters, setFilters] = useState<Filters>(usageRouteFilters);
   const [cursors, setCursors] = useState<string[]>([]);
   const [target, setTarget] = useState<TtsUsageAttempt>();
+  const [redispatched, setRedispatched] = useState<{ bookId: string; jobId: string }>();
+  const redispatchIds = useRef(new Map<string, string>());
   const mutation = useAiMutation();
   const query = new URLSearchParams({ limit: '25' });
   for (const [field, value] of Object.entries(filters)) {
@@ -169,6 +191,22 @@ export function AdminTtsUsage({ api }: { api: PrivateBookshelfApi }) {
     }
   }
 
+  async function redispatch(attempt: TtsUsageAttempt) {
+    const bookId = attempt.book_id;
+    if (!bookId || !canRedispatch(attempt)) return false;
+    return mutation.run(async () => {
+      const requestId = redispatchIds.current.get(attempt.id) ?? crypto.randomUUID();
+      redispatchIds.current.set(attempt.id, requestId);
+      try {
+        const { job_id: jobId } = await readingPlanAdmin(api, bookId).redispatch(attempt.id, requestId);
+        setRedispatched({ bookId, jobId });
+        redispatchIds.current.delete(attempt.id);
+      } finally {
+        await page.refresh();
+      }
+    }, '已批准重发并提交音频任务。');
+  }
+
   const disabled = loading || !!error || mutation.busy;
   const next = usage?.next_cursor;
   return <>
@@ -225,6 +263,9 @@ export function AdminTtsUsage({ api }: { api: PrivateBookshelfApi }) {
             对账时请用供应商账单、请求明细或支持确认核对账号、请求时间及扣费。仅有余额或汇总变化时请保留待结清状态。</p>
         </details>
         <AiFeedback error={mutation.error} notice={mutation.notice} />
+        {filters.reconciliation === 'unresolved' && <button type='button' className='pbs-admin-button' disabled={disabled}
+          onClick={() => setFilter('reconciliation')}>查看已对账及可重发请求</button>}
+        {redispatched && <a href={`${audioJobsHref(redispatched.bookId)}/${encodeURIComponent(redispatched.jobId)}`}>查看重发任务</a>}
         {target && <section className='pbs-admin-inset pbs-admin-stack' aria-label='确认对账'>
           <strong>结清 {target.book_id ? books.get(target.book_id) ?? target.book_id : '未归属'} 的请求</strong>
           <p>{target.provider ? ttsProviderLabel(target.provider) : '供应商未知'} · {accounts.get(target.account_id)?.label ?? target.account_id}
@@ -237,7 +278,8 @@ export function AdminTtsUsage({ api }: { api: PrivateBookshelfApi }) {
               {settlementLabel[outcome]}</button>)}
           </div>
         </section>}
-        <AttemptsTable attempts={attempts} accounts={accounts} groups={groups} books={books} disabled={disabled} onReconcile={setTarget} />
+        <AttemptsTable attempts={attempts} accounts={accounts} groups={groups} books={books} disabled={disabled}
+          onReconcile={setTarget} onRedispatch={redispatch} />
         {(cursors.length > 0 || next) && <div className='pbs-admin-actions'>
           <button type='button' className='pbs-admin-button' disabled={disabled || !cursors.length}
             onClick={() => { setCursors(cursors.slice(0, -1)); setTarget(undefined); }}>上一页</button>

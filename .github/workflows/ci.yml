@@ -117,6 +117,7 @@ jobs:
           node tests/e2e/reader-state.mjs
           node tests/e2e/admin-crud.mjs
           node tests/e2e/admin-audit.mjs
+          node tests/e2e/reading-plan.mjs
           node tests/e2e/epub-import.mjs
           node tests/e2e/ai-analysis.mjs
           node tests/e2e/tts-managed.mjs

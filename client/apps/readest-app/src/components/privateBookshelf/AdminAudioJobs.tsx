@@ -2,7 +2,7 @@ import { useCallback, useState } from 'react';
 import { ApiError, type AdminBook, type PrivateBookshelfApi } from '@/services/privateBookshelf';
 import { AiTime, useAiMutation, useAiRead } from './AdminAiState';
 import { AdminAudioForm } from './AdminAudioForm';
-import { AudioBookRef, AudioFeedback, AudioProgress } from './AdminAudioUi';
+import { AudioBookRef, AudioFeedback, audioJobsHref, AudioProgress, ttsUsageHref } from './AdminAudioUi';
 import { bookHref } from './AdminBooks';
 import { AdminEmpty, AdminStatus, AdminTable, AdminTitle, ConfirmAction } from './AdminUi';
 
@@ -49,6 +49,8 @@ const reasons: Readonly<Record<string, string>> = {
   no_candidate: '当前没有可用于共享预生成的音色候选。',
   voice_not_found: '绑定的音色已不可用。',
   attempt_interrupted: '上次生成中断，请确认后重试。',
+  reconciliation_required: '请在合成记录中核对上一笔请求的扣费结果。',
+  redispatch_required: '请在合成记录中批准重新计费。',
   timeout: '供应商响应超时。',
   unavailable: '供应商暂不可用。',
   auth: '供应商鉴权失败。',
@@ -67,17 +69,25 @@ const pollJobs = (jobs: Job[]) => jobs.some((job) => {
   return status === 'queued' || status === 'running' || status === 'waiting';
 });
 
+function dispatchBlock(job: Job) {
+  if (job.actions.includes('retry') || job.actions.includes('resume')) return undefined;
+  return job.error === 'reconciliation_required' || job.error === 'redispatch_required' ? job.error : undefined;
+}
+
 function JobState({ job }: { job: Job }) {
   const status = jobStatus(job);
   if (status === 'superseded') return <AdminStatus active={false}>{statuses.superseded}</AdminStatus>;
   const waitingForAnalysis = status === 'waiting' && job.error === 'chapter_analysis_pending';
+  const block = dispatchBlock(job);
+  const reason = block ?? (job.error === 'reconciliation_required' || job.error === 'redispatch_required' ? null : job.error);
   const { retry_count: retries, max_retries: maxRetries } = job;
   return <div>
     <AdminStatus active={status === 'running' || status === 'ready'}>
-      {waitingForAnalysis ? '等待章节分析' : statuses[status]}
+      {block === 'reconciliation_required' ? '待对账' : block === 'redispatch_required' ? '待批准重发'
+        : waitingForAnalysis ? '等待章节分析' : statuses[status]}
     </AdminStatus>
     {job.replacement && <><br /><small>第 {job.replacement.chapter_ordinal} 章换声重做 · {job.replacement.completed_segments} / {job.replacement.total_segments} 段</small></>}
-    {job.error && <><br /><small>{Object.hasOwn(reasons, job.error) ? reasons[job.error] : '任务暂时无法继续。'}</small></>}
+    {reason && <><br /><small>{Object.hasOwn(reasons, reason) ? reasons[reason] : '任务暂时无法继续。'}</small></>}
     {retries != null && <><br /><small>自动重试 {retries}{maxRetries != null ? ` / ${maxRetries}` : ''} 次</small></>}
     {retries == null && maxRetries != null && <><br /><small>最多自动重试 {maxRetries} 次</small></>}
     {job.retry_at && <><br /><small>预计重试 <AiTime value={job.retry_at} /></small></>}
@@ -94,7 +104,11 @@ function JobProgress({ progress }: { progress: Job['progress'] }) {
 
 function JobControls({ job, disabled, act }: { job: Job; disabled: boolean; act: (action: Action) => Promise<boolean> }) {
   if (jobStatus(job) === 'superseded') return null;
+  const block = dispatchBlock(job);
   return <div className='pbs-admin-actions'>
+    {block && <a href={ttsUsageHref(job.book_id, block === 'reconciliation_required')}>
+      {block === 'reconciliation_required' ? '处理对账' : '处理重发'}
+    </a>}
     {job.actions.map((action) => action === 'cancel'
       ? <ConfirmAction key={action} label={actions.cancel.label} confirm='确认取消任务' disabled={disabled} onConfirm={() => act('cancel')}>
         取消后停止调度新片段。已写入的共享音频可继续使用。
@@ -139,7 +153,11 @@ export function AdminAudioJobs({ api, books, initialBookId, jobId }: {
     const job = data?.find(({ id }) => id === jobId);
     return <>
       <AdminTitle title='音频任务详情' description={job?.id}
-        actions={<a className='pbs-admin-button' href={job ? `#audio-jobs/${encodeURIComponent(job.book_id)}` : '#audio-jobs'}>返回任务队列</a>} />
+        actions={<>
+          <a className='pbs-admin-button' href={job ? audioJobsHref(job.book_id) : '#audio-jobs'}>返回任务队列</a>
+          <button type='button' className='pbs-admin-button' disabled={loading || mutation.busy}
+            onClick={() => void refresh()}>刷新任务</button>
+        </>} />
       <AudioFeedback error={actionError || mutation.error || error} notice={mutation.notice} loading={loading} />
       {job && <section className='pbs-admin-panel pbs-admin-stack' aria-label='当前音频任务'>
         <h2>{bookNames.get(job.book_id) ?? '书籍音频'}</h2>

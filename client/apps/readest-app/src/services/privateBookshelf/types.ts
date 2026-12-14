@@ -296,12 +296,13 @@ export type BookCastAdmin = BookCastAvailability & {
   suggestion_source?: 'metadata' | 'ai';
   published?: BookCastRevision; draft?: BookCastRevision;
 };
-export type BookCastRangeInput = {
-  chapter_ordinal: number; source: 'heading' | 'text'; start: number; end: number;
+export type BookCastPlanRevision = { plan_revision_id: string; manifest_id: string | null };
+type BookCastRevisionFields = Partial<BookCastPlanRevision>;
+export type BookCastRangeInput = SpeechRange & BookCastRevisionFields & {
   content_version: number; cast_revision_id?: string;
 };
-export type BookCastPlanInput = BookCastRangeInput & { playback_id?: string };
-export type BookCastActivity = {
+export type BookCastPlanInput = BookCastRangeInput & { plan_protocol?: 1; playback_id?: string };
+export type BookCastActivity = BookCastRevisionFields & {
   content_version: number; cast_revision_id: string; chapter_ordinal: number; playback_id: string;
   state: 'playing' | 'paused' | 'completed' | 'ended';
 };
@@ -309,7 +310,11 @@ export type BookCastPlan = {
   book_id: string; chapter_ordinal: number; source: 'heading' | 'text'; fallback: 'sentence' | 'hold';
   content_version: number; cast_revision_id: string; parts: { start: number; end: number; character_id: string | null }[];
   next_offset: number | null;
-};
+  cacheable?: boolean;
+} & (
+  | { plan_protocol?: never; plan_revision_id?: never; manifest_id?: never }
+  | (BookCastPlanRevision & { plan_protocol: 1; cacheable: boolean })
+);
 export type BookCastBindingInput = {
   content_version: number;
   analysis_revision_id: string;
@@ -404,6 +409,7 @@ export type TtsAccountQuota = {
 };
 export type TtsReconciliationOutcome = 'charged' | 'not_charged';
 export type TtsUsageAttempt = {
+  redispatch_eligible?: boolean;
   id: string; account_id: string; voice_id: string; group_id: string | null; book_id: string | null; provider: string | null;
   requested_chars: number; status: 'pending' | 'succeeded' | 'rejected' | 'uncertain'; error: string | null;
   started_at: string; finished_at: string | null;
@@ -427,6 +433,7 @@ export type Capabilities = {
     upstream_sources: boolean;
     tts_provider: string;
     anchor_speech?: boolean;
+    reading_plan_v1?: boolean;
   };
 };
 
@@ -510,11 +517,20 @@ export type AiJobDetail = {
 };
 
 /** Half-open UTF-16 offsets into the server's chapter text or title. */
-export type SpeechAnchor = {
-  chapter_ordinal: number;
-  source: 'text' | 'heading';
-  start: number;
-  end: number;
+type SpeechRange = { chapter_ordinal: number; source: 'text' | 'heading'; start: number; end: number };
+
+export type SpeechAnchor = SpeechRange & (
+  | { playback_id?: never; plan_revision_id?: never }
+  | { playback_id: string; plan_revision_id: string }
+);
+
+export type SpeechPlanInput = SpeechRange & {
+  content_version: string; playback_id: string; voice_id: string; mode: 'buffered' | 'pcm'; plan_revision_id?: string;
+};
+export type SpeechPlan = Pick<SpeechPlanInput, 'content_version' | 'chapter_ordinal' | 'source'> & {
+  plan_revision_id: string;
+  parts: { start: number; end: number }[];
+  next_offset: number | null;
 };
 
 export type SpeakOptions = { voiceId: string; rate?: number; signal?: AbortSignal } & (

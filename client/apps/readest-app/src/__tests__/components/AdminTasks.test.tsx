@@ -33,3 +33,21 @@ test('loads the mounted task page, navigates to existing details, and queries fi
   await waitFor(() => expect(load).toHaveBeenLastCalledWith({ category: 'ai', status: 'ready', limit: 30, offset: 0 }));
   expect(await screen.findByText('暂无符合条件的任务。')).toBeTruthy();
 });
+
+test('routes supplemental reading analysis and blocked audio work to their own admin entries', async () => {
+  const load = vi.fn(async (): Promise<AdminTaskPage> => ({
+    tasks: [
+      { ...analysis, id: 'reading:r1', operation: 'reading_analysis' as AdminTask['operation'], job_id: 'r/1' },
+      { ...analysis, id: 'audio:a1', category: 'audio', operation: 'audio', status: 'failed', reason: 'reconciliation_required' },
+      { ...analysis, id: 'audio:a2', category: 'audio', operation: 'audio', status: 'failed', reason: 'redispatch_required' },
+    ],
+    next_offset: null,
+    reading_file_queue: null,
+  }));
+  render(<AdminTasks load={load} />);
+  expect((await screen.findByRole('link', { name: '查看朗读补分析' })).getAttribute('href'))
+    .toBe('#books/book%2F1/audio/reading-plan/r%2F1');
+  expect(screen.getByRole('link', { name: '处理对账' }).getAttribute('href')).toBe('#tts-usage/book%2F1/unresolved');
+  expect(screen.getByRole('link', { name: '处理重发' }).getAttribute('href')).toBe('#tts-usage/book%2F1');
+  expect(screen.queryByRole('link', { name: '查看分析任务' })).toBeNull();
+});

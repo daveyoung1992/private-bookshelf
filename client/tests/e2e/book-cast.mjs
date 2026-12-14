@@ -262,11 +262,19 @@ try {
   await player.getByRole('button', { name: 'Pause', exact: true }).click();
   await readButton('Voice').click();
   await readButton('温和旁白').click();
-  const single = reader.waitForResponse((response) => response.url() === `${api}/api/tts/speak` && response.status() === 200);
+  // A single voice follows the same plan. The lead-in and the quoted dialogue are distinct clips.
+  const singleParts = [];
+  const single = reader.waitForResponse((response) => {
+    if (response.url() !== `${api}/api/tts/speak` || response.status() !== 200) return false;
+    const request = response.request().postDataJSON();
+    assert.equal(request.voice_id, 'narrator-voice');
+    assert.equal(request.plan_revision_id, heard.request().postDataJSON().plan_revision_id);
+    singleParts.push(readAnchoredSpeech(db, request));
+    return singleParts.at(-1) === '请跟我来。';
+  });
   await player.getByRole('button', { name: 'Play', exact: true }).click();
-  const singleRequest = (await single).request().postDataJSON();
-  assert.equal(singleRequest.voice_id, 'narrator-voice');
-  assert.match(readAnchoredSpeech(db, singleRequest), /请跟我来/);
+  await single;
+  assert.deepEqual(singleParts, ['小秋答：', '请跟我来。']);
   await reader.close();
 
   const otherReader = await login('cast-reader-two', passphrase, 'en-US');

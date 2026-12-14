@@ -13,7 +13,7 @@ export type AdminTask = {
   id: string;
   category: AdminTaskCategory;
   operation: 'previewing' | 'publishing' | 'invalid_preview' | 'awaiting_confirmation' | 'imported' | 'revision'
-    | 'restore' | 'analysis' | 'audio' | 'reading_reclaim' | 'audio_reclaim';
+    | 'restore' | 'analysis' | 'reading_analysis' | 'audio' | 'reading_reclaim' | 'audio_reclaim';
   format: 'txt' | 'epub' | null;
   status: AdminTaskStatus;
   book_id: string | null;

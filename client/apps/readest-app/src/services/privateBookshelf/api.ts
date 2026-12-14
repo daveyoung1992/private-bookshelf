@@ -19,7 +19,7 @@ import type {
   AudioCleanupResult, AudioJob, AudioJobAction, AudioJobScope, AudioStorage, AuditFilters, AuditPage,
   BookAudioPage, BookCastActivity, BookCastAdmin, BookCastAvailability, BookCastBindingInput, BookCastDraftInput, BookCastPlan, BookCastPlanInput, BookCastRangeInput, BookCastRegeneration,
   EpubImportPreview, ImportedBook, ProviderUsageConfig, ProviderUsageConfigInput, ProviderUsageSnapshot,
-  PublicUser, ReaderStatePatch, ReaderStateSnapshot, SpeakOptions, TxtCleanupRule, TxtImportPreview, TxtPreviewSettings, Voice,
+  PublicUser, ReaderStatePatch, ReaderStateSnapshot, SpeakOptions, SpeechPlan, SpeechPlanInput, TxtCleanupRule, TxtImportPreview, TxtPreviewSettings, Voice,
   TtsAccount, TtsAccountConfig, TtsAccountConfigInput, TtsManagedUsage, TtsReconciliationOutcome, TtsUsageAttempt, TtsVisibility, TtsVoiceConfigInput, TtsVoiceCreate, TtsVoiceGroup, TtsVoiceGroupDraft,
 } from './types';
 
@@ -57,6 +57,10 @@ function speechBody(options: SpeakOptions): Record<string, unknown> {
       source: options.anchor.source,
       start: options.anchor.start,
       end: options.anchor.end,
+      ...(options.anchor.playback_id !== undefined ? {
+        playback_id: options.anchor.playback_id,
+        plan_revision_id: options.anchor.plan_revision_id,
+      } : {}),
     } : { text: options.text }),
     voice_id: options.voiceId,
     rate: options.rate ?? 1,
@@ -70,7 +74,8 @@ async function apiError(response: Response, operation: string, path = ''): Promi
   const message = `${operation}: ${response.status}`;
   const readerState = /^\/api\/me\/books\/[^/]+\/reader-state$/u.test(path);
   const codeResponse = path.startsWith('/api/admin/ai/') || path.startsWith('/api/admin/tts/') || readerState ||
-    path === '/api/tts/speak' || path === PCM_STREAM_PATH || /\/book-cast(?:\/|$)/.test(path);
+    path === '/api/tts/speak' || path === PCM_STREAM_PATH || /\/book-cast(?:\/|$)/.test(path) ||
+    /^\/api\/books\/[^/]+\/speech-plan$/u.test(path);
   const epubUpload = path === '/api/admin/epub-imports' && response.status === 422;
   if (response.status === 409 || epubUpload || codeResponse) {
     const body: { error?: unknown; code?: unknown } | null = await response.json().catch(() => null);
@@ -276,6 +281,15 @@ export class PrivateBookshelfApi {
     return this.synthesize('/api/tts/speak', body, options.signal);
   }
 
+  planSpeech(bookId: string, input: SpeechPlanInput, signal: AbortSignal): Promise<SpeechPlan> {
+    const { content_version, playback_id, chapter_ordinal, source, start, end, voice_id, mode, plan_revision_id } = input;
+    return this.request(`/api/books/${encodeURIComponent(bookId)}/speech-plan`, {
+      method: 'POST', signal, body: JSON.stringify({
+        content_version, playback_id, chapter_ordinal, source, start, end, voice_id, mode, plan_revision_id,
+      }),
+    });
+  }
+
   async streamSpeech(options: SpeakOptions): Promise<ReadableStream<Uint8Array>> {
     const response = await this.synthesisResponse(PCM_STREAM_PATH, speechBody(options), options.signal);
     const contentType = response.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase();
@@ -302,7 +316,7 @@ export class PrivateBookshelfApi {
       },
       body: JSON.stringify(body),
       signal,
-      ...(path === PCM_STREAM_PATH ? { redirect: 'error' } : {}),
+      redirect: 'error',
     });
     if (!response.ok) throw await apiError(response, 'synthesis failed', path);
     return response;
@@ -609,7 +623,21 @@ export class PrivateBookshelfApi {
   speakBookCast(bookId: string, input: BookCastRangeInput & {
     cast_revision_id: string; playback_id: string; sentence_start: number; rate: number;
   }, signal: AbortSignal) {
-    return this.synthesize(`/api/books/${encodeURIComponent(bookId)}/book-cast/speak`, input, signal);
+    const { content_version, chapter_ordinal, source, start, end, cast_revision_id, playback_id,
+      sentence_start, rate, plan_revision_id, manifest_id } = input;
+    return this.synthesize(`/api/books/${encodeURIComponent(bookId)}/book-cast/speak`, {
+      content_version, chapter_ordinal, source, start, end, cast_revision_id, playback_id, sentence_start, rate,
+      plan_revision_id, manifest_id,
+    }, signal);
+  }
+
+  readingPlanAdmin<T>(bookId: string, tail: string, init: RequestInit = {}, query?: Record<string, string>): Promise<T> {
+    return this.request(`/api/admin/tts/books/${encodeURIComponent(bookId)}/reading-plan${tail}`, init, true, false, query);
+  }
+
+  async readingPlanAudition(bookId: string, body: Record<string, unknown>, signal?: AbortSignal): Promise<Blob> {
+    const response = await this.synthesisResponse(`/api/admin/tts/books/${encodeURIComponent(bookId)}/reading-plan/audition`, body, signal);
+    return response.blob();
   }
 
   adminSuggestBookCast(bookId: string, signal?: AbortSignal): Promise<{

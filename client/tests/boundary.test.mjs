@@ -193,6 +193,17 @@ test('Step 3a: own-protocol contract and foliate renderer are present', () => {
   assert.match(readPage, /分页阅读/);
 });
 
+test('the Reader negotiates reading plan v1 within the existing API contract', () => {
+  const { readingPlan } = JSON.parse(read('contract/private-bookshelf.v1.json'));
+  assert.equal(readingPlan.capability, 'capabilities.reading_plan_v1');
+  assert.equal(readingPlan.singleVoice.query, 'POST /api/books/{id}/speech-plan');
+  assert.deepEqual(readingPlan.singleVoice.mode, ['buffered', 'pcm']);
+  assert.deepEqual(readingPlan.singleVoice.part, ['start', 'end']);
+  assert.equal(readingPlan.bookCast.planProtocol, 1);
+  assert.deepEqual(readingPlan.bookCast.continuation, ['cast_revision_id', 'plan_revision_id', 'manifest_id']);
+  assert.ok(readingPlan.errors[409].includes('plan_changed'));
+});
+
 test('Step 3b: own TTS client plays audio and the controller bridge is opt-in only', () => {
   const client = read('apps/readest-app/src/services/privateBookshelf/PrivateBookshelfTTSClient.ts');
   assert.match(client, /play\(result: AudioResult/);

@@ -176,6 +176,48 @@
     "nativeStream": "Enabled public Azure standalone voices may advertise stream_format pcm_s16le_24000_mono. POST /api/tts/stream requires the same chapter anchor, accepts at most 240 code points, and returns raw 24 kHz mono signed 16-bit little-endian PCM with X-PBS-Audio-Format. A manual restart begins at the failed sentence. No automatic retry.",
     "previews": "fixed server sentence; administrators may preview enabled group-only voices or hidden groups"
   },
+  "readingPlan": {
+    "capability": "capabilities.reading_plan_v1",
+    "admin": {
+      "prefix": "/api/admin/tts/books/{id}/reading-plan",
+      "review": "GET with chapter_ordinal, offset and limit. Positions use UTF-16 half-open ranges within heading or text.",
+      "analysis": "POST /analyze, GET /jobs/{id}, POST /jobs/{id}/action. The task operation is reading_analysis.",
+      "draft": "PUT /annotations with expected_draft_id and operations. POST /audition synthesizes one authorized preview once.",
+      "migration": "POST /diff prepares an estimate without synthesis. POST /apply with diff_id, request_id and confirm=true publishes verified chapters. POST /rollback checks expected_generation, plan_revision_id and manifest_id.",
+      "billing": "POST /redispatch requires an eligible attempt_id, a request_id and confirm=true. Approval can only be consumed once.",
+      "base": ["content_version", "content_hash", "analysis_revision_id", "cast_revision_id", "dictionary_revision_id"]
+    },
+    "singleVoice": {
+      "query": "POST /api/books/{id}/speech-plan",
+      "request": ["content_version", "playback_id", "chapter_ordinal", "source", "start", "end", "voice_id", "mode"],
+      "response": ["content_version", "chapter_ordinal", "source", "plan_revision_id", "parts", "next_offset"],
+      "contentVersion": "v<integer>:<content_hash>",
+      "mode": ["buffered", "pcm"],
+      "part": ["start", "end"],
+      "continuation": ["plan_revision_id"],
+      "synthesis": "POST /api/tts/speak and POST /api/tts/stream add playback_id and plan_revision_id to the existing chapter anchor."
+    },
+    "bookCast": {
+      "query": "POST /api/books/{id}/book-cast/plan",
+      "request": ["content_version", "playback_id", "chapter_ordinal", "source", "start", "end", "plan_protocol"],
+      "contentVersion": "integer",
+      "planProtocol": 1,
+      "response": ["book_id", "content_version", "chapter_ordinal", "source", "cast_revision_id", "fallback", "cacheable", "parts", "next_offset", "plan_protocol", "plan_revision_id", "manifest_id"],
+      "part": ["start", "end", "character_id"],
+      "continuation": ["cast_revision_id", "plan_revision_id", "manifest_id"],
+      "synthesisAndActivity": "Add plan_revision_id and manifest_id to the existing speak and activity requests. Echo null manifest_id explicitly. plan_protocol is used only by plan."
+    },
+    "pagination": "Advance start to next_offset with the original end. Reuse the playback UUID and chapter revision on the same chapter. Omit revisions when first binding a chapter. A null next_offset ends the range.",
+    "compatibility": "Use the existing requests when reading_plan_v1 is absent or false. Book file and chapter content version tokens and anchor_speech keep their existing meaning.",
+    "errors": {
+      "400": ["invalid_anchor"],
+      "409": ["plan_changed", "layout_mismatch", "reconciliation_required"],
+      "422": ["unsplittable", "pronunciation_unsupported", "speech_too_long"],
+      "429": ["quota", "rate_limit"],
+      "503": ["no_candidate"]
+    },
+    "renewal": "Use a new playback UUID after plan_changed. A synthesis POST already submitted requires explicit user replay."
+  },
   "tts": {
     "voiceCatalog": "sanitized server entries only: id, label, language, gender, provider, formats, enabled",
     "customServiceForm": false,
