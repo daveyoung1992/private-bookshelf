@@ -73,7 +73,7 @@ flowchart LR
 
 ## 4. 多供应商 TTS 和角色音色组
 
-关于朗读分段、按位置纠音、供应商转换及旧音频迁移，参见[AI 语义断句、多音字纠音与多供应商 TTS 适配方案](tts-reading-plan.md)（设计提案，尚未实施）。
+关于朗读分段、按位置纠音、供应商转换及旧音频迁移，参见[AI 语义断句、多音字纠音与多供应商 TTS 适配方案](tts-reading-plan.md)和[朗读计划使用说明](tts-reading-plan-operations.md)。
 
 ### 用量与分组路由
 
