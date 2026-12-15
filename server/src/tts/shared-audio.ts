@@ -1,8 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto';
 import {
-  closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync,
-  readdirSync, renameSync, rmSync, statfsSync, unlinkSync, writeFileSync,
+  closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync,
+  readdirSync, renameSync, rmSync, statfsSync, unlinkSync, writeFileSync, type BigIntStats,
 } from 'node:fs';
+import { open, type FileHandle } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
@@ -10,6 +11,10 @@ import { withImmediateTransaction } from '../db.ts';
 import { AUDIO_RECLAIM, recordReclaim } from '../task-reclaim-audit.ts';
 import type { BookCastSource, BookCastToken } from './book-cast.ts';
 import { activeAudioChapterId, audioTableExists, chapterId, isVersionedChapter, segmentId, SHARED_AUDIO_RATE } from './audio-identity.ts';
+import {
+  AUDIO_VALIDATION_VERSION, audioFileIdentity, createAudioMetadataTable, inspectAudio, saveAudioMetadata,
+  type AudioMetadata, type AudioMetadataRow,
+} from './audio-metadata.ts';
 import { DEFAULT_FORMAT } from './formats.ts';
 import { MANAGED_TTS_PROVIDERS } from './managed-settings.ts';
 import { commitTtsPlanWork, failTtsPlanWorkCommit, getTtsPlanWork } from './plan-work.ts';
@@ -22,6 +27,9 @@ const OBJECT_NAME = /^[a-f0-9]{64}$/u;
 const TEMP_NAME = /^\.[a-f0-9-]{36}\.tmp$/u;
 const REGENERATION_ROLE = 'regeneration';
 const STALE_WORK = Symbol('stale shared audio work');
+const READ_FLAGS = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
+const MEDIA_FIELDS = 'm.status AS media_status, m.file_identity, m.validation_version, m.data_offset, m.data_length';
+const MEDIA_JOIN = 'LEFT JOIN shared_audio_media_metadata m ON m.hash = s.hash';
 
 type DiskSpace = { capacityBytes: number; freeBytes: number };
 export type SharedAudioOptions = {
@@ -149,6 +157,8 @@ type SegmentRow = { id: string; chapter_id: string; source: BookCastSource; star
   rate: typeof SHARED_AUDIO_RATE; hash: string; bytes: number; content_type: string;
   actual_voice_id: string | null; provider: SharedAudioProvider | null; account_id: string | null; role_key: string | null;
   inherited?: number; voice_independent?: number };
+type MediaSegmentRow = SegmentRow & AudioMetadataRow;
+type MediaObject = Pick<SegmentRow, 'hash' | 'bytes'> & AudioMetadataRow;
 type ReplacementRow = { id: string; chapter_id: string; role_key: string; expected_voice: string;
   canonical_keys: string; state: SharedAudioReplacementStatus | 'discarded'; expires: number };
 type ChapterRow = SharedAudioChapter & { id: string; expected: string | null; reclaimed: number };
@@ -349,6 +359,7 @@ export class SharedAudio {
         PRIMARY KEY (book_id, user_id, day, cache_hit)
       );
     `);
+    createAudioMetadataTable(db);
     withImmediateTransaction(db, () => {
       const segmentColumns = new Set(db.prepare('PRAGMA table_info(shared_audio_segments)').all().map((column) => column.name));
       if (!segmentColumns.has('role_key')) db.exec('ALTER TABLE shared_audio_segments ADD COLUMN role_key TEXT');
@@ -384,12 +395,35 @@ export class SharedAudio {
     }
   }
 
-  #segment(id: string): SegmentRow | undefined {
-    return this.#db.prepare('SELECT * FROM shared_audio_segments WHERE id = ?').get(id) as SegmentRow | undefined;
+  #segment(id: string): MediaSegmentRow | undefined {
+    return this.#db.prepare(`SELECT s.*, ${MEDIA_FIELDS} FROM shared_audio_segments s ${MEDIA_JOIN} WHERE s.id = ?`)
+      .get(id) as MediaSegmentRow | undefined;
   }
 
-  #present(row: Pick<SegmentRow, 'hash' | 'bytes'>): boolean {
-    return fileSize(join(this.#directory, row.hash)) === row.bytes;
+  #objectStat(hash: string): BigIntStats | undefined {
+    if (!OBJECT_NAME.test(hash)) throw new Error('audio_corrupt');
+    try { return lstatSync(join(this.#directory, hash), { bigint: true, throwIfNoEntry: false }); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOTDIR') return undefined;
+      throw new Error('audio_corrupt');
+    }
+  }
+
+  #presentFile(row: MediaObject): BigIntStats | undefined {
+    if (row.media_status === 'corrupt') throw new Error('audio_corrupt');
+    const stat = this.#objectStat(row.hash);
+    if (!stat && row.media_status !== 'ready') return undefined;
+    if (!stat?.isFile() || Number(stat.size) !== row.bytes ||
+        (row.media_status === 'ready' && row.file_identity !== audioFileIdentity(stat))) throw new Error('audio_corrupt');
+    return stat;
+  }
+
+  #present(row: MediaObject, rejectCorrupt = true): boolean {
+    try { return this.#presentFile(row) !== undefined; }
+    catch (error) {
+      if (rejectCorrupt) throw error;
+      return false;
+    }
   }
 
   #manifest(chapter: SharedAudioChapter, id = chapterId(chapter)): ManifestRow | undefined {
@@ -425,8 +459,11 @@ export class SharedAudio {
       WHERE m.id = ?`).get(manifest.id));
   }
 
-  #usable(key: SharedAudioKey, row: SegmentRow | undefined): boolean {
-    if (!row || !this.#present(row)) return false;
+  #usable(key: SharedAudioKey, row: MediaSegmentRow | undefined): boolean {
+    return row !== undefined && this.#matchesManifest(key, row) && this.#present(row);
+  }
+
+  #matchesManifest(key: SharedAudioKey, row: SegmentRow): boolean {
     if (!isVersionedChapter(key) || !audioTableExists(this.#db, 'tts_audio_manifests')) return true;
     const manifest = this.#manifest(key, row.chapter_id);
     const entry = this.#entry(key, manifest);
@@ -515,7 +552,8 @@ export class SharedAudio {
         ORDER BY c.chapter_ordinal, revisions.key`);
       const history = findHistory.all(JSON.stringify(revisions), target.book_id, target.content_version) as
         Array<{ id: string; chapter_ordinal: number; has_expected: number }>;
-      const segments = this.#db.prepare('SELECT * FROM shared_audio_segments WHERE chapter_id = ?');
+      const segments = this.#db.prepare(`SELECT s.*, ${MEDIA_FIELDS} FROM shared_audio_segments s ${MEDIA_JOIN}
+        WHERE s.chapter_id = ?`);
       const copy = this.#db.prepare(`INSERT INTO shared_audio_segments
         (id, chapter_id, source, start, end, rate, hash, bytes, content_type, actual_voice_id, provider, account_id, role_key, inherited)
         SELECT ?, ?, source, start, end, rate, hash, bytes, content_type, actual_voice_id, provider, account_id, role_key, 1
@@ -537,18 +575,18 @@ export class SharedAudio {
         if (!this.#writable(destination, id)) continue;
         const current = this.#chapterRow(id);
         const targetManifest = this.#manifest(destination, id);
-        const sizes = new Map<string, number | null>();
-        const present = (row: SegmentRow) => {
-          if (!sizes.has(row.hash)) sizes.set(row.hash, fileSize(join(this.#directory, row.hash)));
-          return sizes.get(row.hash) === row.bytes;
+        const availability = new Map<string, boolean>();
+        const present = (row: MediaSegmentRow) => {
+          if (!availability.has(row.hash)) availability.set(row.hash, this.#present(row));
+          return availability.get(row.hash);
         };
-        const available = new Set((segments.all(id) as SegmentRow[]).filter(present).map((row) => row.id));
+        const available = new Set((segments.all(id) as MediaSegmentRow[]).filter(present).map((row) => row.id));
         const decisions = new Map<string, boolean>();
         let retainedAnchor = false;
         let copied = 0;
         let hasChapter = current !== undefined;
         for (const chapter of chapters) {
-          for (const row of segments.all(chapter.id) as SegmentRow[]) {
+          for (const row of segments.all(chapter.id) as MediaSegmentRow[]) {
             const key = { ...destination, source: row.source, start: row.start, end: row.end, rate: row.rate };
             const segment = segmentId(key);
             const alreadyAvailable = available.has(segment);
@@ -602,20 +640,20 @@ export class SharedAudio {
       .all(revision.book_id, revision.content_version, revision.cast_revision_id) as ChapterRow[]).map(indexedChapter);
   }
 
-  #usableSegments(chapter: SharedAudioChapter, id = chapterId(chapter)): SegmentRow[] {
+  #usableSegments(chapter: SharedAudioChapter, id = chapterId(chapter), rejectCorrupt = false): SegmentRow[] {
     if (!isVersionedChapter(chapter) || !audioTableExists(this.#db, 'tts_audio_manifests')) {
-      return this.#chapterSegments(id).filter((row) => this.#present(row));
+      return this.#chapterSegments(id).filter((row) => this.#present(row, rejectCorrupt));
     }
     const manifest = this.#manifest(chapter, id);
     if (!manifest || manifest.state === 'retired' || !audioTableExists(this.#db, 'tts_manifest_entries')) return [];
     const joinPlan = audioTableExists(this.#db, 'tts_reading_parts');
-    const rows = this.#db.prepare(`SELECT s.* FROM shared_audio_segments s JOIN tts_manifest_entries e
+    const rows = this.#db.prepare(`SELECT s.*, ${MEDIA_FIELDS} FROM shared_audio_segments s ${MEDIA_JOIN} JOIN tts_manifest_entries e
       ON e.manifest_id = ? AND e.source = s.source AND e.start = s.start AND e.end = s.end
         AND e.state = 'ready' AND e.object_hash = s.hash
       ${joinPlan ? `JOIN tts_reading_parts p ON p.plan_id = ? AND p.position = e.position AND p.source = e.source
         AND p.start = e.start AND p.end = e.end AND p.part_digest = e.part_digest AND p.character_id IS e.character_id` : ''}
-      WHERE s.chapter_id = ?`).all(manifest.id, ...(joinPlan ? [manifest.plan_id] : []), id) as SegmentRow[];
-    return rows.filter((row) => this.#present(row));
+      WHERE s.chapter_id = ?`).all(manifest.id, ...(joinPlan ? [manifest.plan_id] : []), id) as MediaSegmentRow[];
+    return rows.filter((row) => this.#present(row, rejectCorrupt));
   }
 
   hasRevision(revision: SharedAudioRevision): boolean {
@@ -649,10 +687,10 @@ export class SharedAudio {
 
   cachedRanges(key: SharedAudioKey): Array<{ start: number; end: number }> {
     if (isVersionedChapter(key)) return this.lookup(key) ? [{ start: key.start, end: key.end }] : [];
-    const rows = this.#db.prepare(`SELECT start, end, hash, bytes FROM shared_audio_segments
-      WHERE chapter_id = ? AND source = ? AND rate = ? AND end > ? AND start < ?
-      ORDER BY start, end DESC`).all(chapterId(key), key.source, key.rate ?? SHARED_AUDIO_RATE, key.start, key.end) as
-      Array<Pick<SegmentRow, 'start' | 'end' | 'hash' | 'bytes'>>;
+    const rows = this.#db.prepare(`SELECT s.start, s.end, s.hash, s.bytes, ${MEDIA_FIELDS} FROM shared_audio_segments s ${MEDIA_JOIN}
+      WHERE s.chapter_id = ? AND s.source = ? AND s.rate = ? AND s.end > ? AND s.start < ?
+      ORDER BY s.start, s.end DESC`).all(chapterId(key), key.source, key.rate ?? SHARED_AUDIO_RATE, key.start, key.end) as
+      Array<MediaObject & Pick<SegmentRow, 'start' | 'end'>>;
     return rows.filter((row) => this.#present(row)).map(({ start, end }) => ({ start, end }));
   }
 
@@ -661,28 +699,206 @@ export class SharedAudio {
     return row && this.#usable(key, row) ? record(key, row) : null;
   }
 
+  #boundSegment(key: SharedAudioKey, id: string): MediaSegmentRow | undefined {
+    const row = this.#segment(id);
+    return row && this.#matchesManifest(key, row) ? row : undefined;
+  }
+
+  #sameFile(hash: string, identity: string): boolean {
+    const stat = this.#objectStat(hash);
+    return Boolean(stat?.isFile() && audioFileIdentity(stat) === identity);
+  }
+
+  #leaseRead(row: SegmentRow, now = this.#now()): SharedAudioLease {
+    return this.#lease('read', row.chapter_id, row.id, row.hash, 0, this.#readLeaseMs, undefined, now);
+  }
+
+  /** Index one existing object so callers can prepare legacy clips in bounded batches. */
+  async indexMedia(key: SharedAudioKey): Promise<{ hash: string; offset: number; length: number } | null> {
+    const id = segmentId(key);
+    const row = this.#boundSegment(key, id);
+    if (!row) return null;
+    const stat = this.#objectStat(row.hash);
+    if (!stat) {
+      if (row.media_status === 'corrupt') throw new Error('audio_corrupt');
+      return null;
+    }
+    const identity = audioFileIdentity(stat);
+    if (stat.isFile() && Number(stat.size) === row.bytes && row.file_identity === identity) {
+      if (row.media_status === 'corrupt') throw new Error('audio_corrupt');
+      if (row.validation_version === AUDIO_VALIDATION_VERSION) {
+        return row.media_status === 'ready' ? { hash: row.hash, offset: row.data_offset!, length: row.data_length! } : null;
+      }
+    }
+    const { lease, expires } = this.#writeTransaction(() => {
+      const current = this.#boundSegment(key, id);
+      if (current?.hash !== row.hash || current.bytes !== row.bytes) throw new Error('audio_corrupt');
+      const now = this.#now();
+      return { lease: this.#leaseRead(row, now), expires: now + this.#readLeaseMs };
+    });
+    try {
+      let metadata: AudioMetadata = { status: 'corrupt' };
+      if (stat.isFile() && Number(stat.size) === row.bytes && integer(row.bytes, 1) && row.bytes <= MAX_AUDIO_BYTES) {
+        const bytes = await this.#readObject(row.hash, identity, 0, row.bytes);
+        if (createHash('sha256').update(bytes).digest('hex') === row.hash) metadata = inspectAudio(bytes);
+      }
+      const current = this.#writeTransaction(() => {
+        const now = this.#now();
+        const latest = this.#objectStat(row.hash);
+        if (now >= expires || !latest || audioFileIdentity(latest) !== identity) throw new Error('audio_corrupt');
+        saveAudioMetadata(this.#db, row.hash, identity, metadata, now);
+        const bound = this.#boundSegment(key, id);
+        return bound?.hash === row.hash && bound.bytes === row.bytes;
+      });
+      if (!current || metadata.status === 'corrupt') throw new Error('audio_corrupt');
+      return metadata.status === 'ready' ? { hash: row.hash, offset: metadata.data_offset!, length: metadata.data_length! } : null;
+    } finally { lease.release(); }
+  }
+
+  #currentMedia(key: SharedAudioKey, id: string, hash: string): MediaSegmentRow | undefined {
+    if (!OBJECT_NAME.test(hash)) return undefined;
+    const row = this.#boundSegment(key, id);
+    return row?.hash === hash && row.media_status === 'ready' && row.validation_version === AUDIO_VALIDATION_VERSION &&
+      row.file_identity !== null ? row : undefined;
+  }
+
+  /** Check a fixed object binding inside the caller's short transaction. */
+  mediaCurrent(key: SharedAudioKey, hash: string): boolean {
+    const row = this.#currentMedia(key, segmentId(key), hash);
+    if (!row) return false;
+    return this.#present(row, false);
+  }
+
+  /** Reserve the physical objects together. One transaction per response rather than two per 64 KiB.
+   * Each individual read still checks the live binding, file identity and lease deadline. */
+  async withMediaReader<T>(keys: SharedAudioKey[], parts: { hash: string }[],
+    serve: (read: (index: number, start: number, end: number) => Promise<Buffer>) => Promise<T>): Promise<T> {
+    const now = this.#now();
+    const leases = this.#writeTransaction(() => keys.map((key, index) => {
+      const id = segmentId(key);
+      const hash = parts[index]!.hash;
+      const row = this.#currentMedia(key, id, hash);
+      if (!row) throw new Error('audio_corrupt');
+      const lease = this.#leaseRead(row, now);
+      this.#mediaReaders.set(lease, { id, hash, expires: now + this.#readLeaseMs });
+      return lease;
+    }));
+    try {
+      return await serve((index, start, end) => this.readMedia(keys[index]!, parts[index]!.hash, start, end, leases[index]));
+    } finally {
+      this.#writeTransaction(() => {
+        for (const lease of leases) {
+          this.#mediaReaders.delete(lease);
+          lease.release();
+        }
+      });
+    }
+  }
+
+  readonly #mediaReaders = new WeakMap<SharedAudioLease, { id: string; hash: string; expires: number }>();
+
+  /** Read an absolute, half-open source range under a short-lived physical object lease. */
+  async readMedia(key: SharedAudioKey, hash: string, start: number, end: number, held?: SharedAudioLease): Promise<Buffer> {
+    if (!integer(start) || !integer(end, start)) throw new RangeError('invalid shared audio byte range');
+    const id = segmentId(key);
+    const now = this.#now();
+    const reservation = held && this.#mediaReaders.get(held);
+    if (held && (!reservation || reservation.id !== id || reservation.hash !== hash || reservation.expires <= now)) {
+      throw new Error('audio_corrupt');
+    }
+    const acquire = () => {
+      const row = this.#currentMedia(key, id, hash);
+      if (!row) throw new Error('audio_corrupt');
+      if (end > row.bytes || end > MAX_AUDIO_BYTES) throw new RangeError('invalid shared audio byte range');
+      return { row, lease: held ?? this.#leaseRead(row, now) };
+    };
+    const { row, lease } = held ? acquire() : this.#writeTransaction(acquire);
+    const identity = row.file_identity!;
+    try {
+      const audio = await this.#readObject(hash, identity, start, end);
+      const current = this.#currentMedia(key, id, hash);
+      if (this.#now() >= (reservation?.expires ?? now + this.#readLeaseMs) || current?.file_identity !== identity || !this.#sameFile(hash, identity)) {
+        throw new Error('audio_corrupt');
+      }
+      return audio;
+    } finally { if (!held) lease.release(); }
+  }
+
+  async #readObject(hash: string, identity: string, start: number, end: number): Promise<Buffer> {
+    let file: FileHandle | undefined;
+    try {
+      file = await open(join(this.#directory, hash), READ_FLAGS);
+      const before = await file.stat({ bigint: true });
+      if (!before.isFile() || audioFileIdentity(before) !== identity) throw new Error('audio_corrupt');
+      const buffer = Buffer.allocUnsafe(end - start);
+      let offset = 0;
+      while (offset < buffer.length) {
+        const { bytesRead } = await file.read(buffer, offset, buffer.length - offset, start + offset);
+        if (bytesRead === 0) throw new Error('audio_corrupt');
+        offset += bytesRead;
+      }
+      if (audioFileIdentity(await file.stat({ bigint: true })) !== identity) throw new Error('audio_corrupt');
+      return buffer;
+    } catch { throw new Error('audio_corrupt'); }
+    finally {
+      try { await file?.close(); }
+      catch { throw new Error('audio_corrupt'); }
+    }
+  }
+
+  #readVerified(row: MediaSegmentRow, stat: BigIntStats): Buffer {
+    const identity = audioFileIdentity(stat);
+    let audio: Buffer;
+    let fd: number | undefined;
+    try {
+      fd = openSync(join(this.#directory, row.hash), READ_FLAGS);
+      if (audioFileIdentity(fstatSync(fd, { bigint: true })) !== identity) throw new Error('audio_corrupt');
+      audio = readFileSync(fd);
+      if (audioFileIdentity(fstatSync(fd, { bigint: true })) !== identity) throw new Error('audio_corrupt');
+    } catch { throw new Error('audio_corrupt'); }
+    finally { if (fd !== undefined) closeSync(fd); }
+    if (!this.#sameFile(row.hash, identity)) throw new Error('audio_corrupt');
+    if (audio.length !== row.bytes || createHash('sha256').update(audio).digest('hex') !== row.hash ||
+        (row.media_status === null && inspectAudio(audio).status === 'corrupt')) {
+      this.#writeTransaction(() => {
+        if (this.#sameFile(row.hash, identity) && this.#db.prepare('SELECT 1 FROM shared_audio_objects WHERE hash = ?').get(row.hash)) {
+          saveAudioMetadata(this.#db, row.hash, identity, { status: 'corrupt' }, this.#now());
+        }
+      });
+      throw new Error('audio_corrupt');
+    }
+    return audio;
+  }
+
   /** Rehash the file when verifying a frozen rollback snapshot. */
   verifiedObjectHash(key: SharedAudioKey): string | null {
-    const row = this.#segment(segmentId(key));
-    if (!row || !this.#usable(key, row)) return null;
+    const row = this.#boundSegment(key, segmentId(key));
+    if (!row) return null;
     try {
-      const hash = createHash('sha256').update(readFileSync(join(this.#directory, row.hash))).digest('hex');
-      return hash === row.hash ? hash : null;
-    } catch { return null; }
+      const stat = this.#presentFile(row);
+      if (!stat || (row.file_identity !== null && row.file_identity !== audioFileIdentity(stat))) return null;
+      this.#readVerified(row, stat);
+      return row.hash;
+    } catch (error) {
+      if (error instanceof Error && error.message === 'audio_corrupt') return null;
+      throw error;
+    }
   }
 
   get(key: SharedAudioKey): SharedAudioRead | null {
-    const id = segmentId(key);
-    return withImmediateTransaction(this.#db, () => {
-      const row = this.#segment(id);
-      if (!row || !this.#usable(key, row)) return null;
-      let audio: Buffer;
-      try { audio = readFileSync(join(this.#directory, row.hash)); }
-      catch { return null; }
-      if (audio.byteLength !== row.bytes) return null;
-      const { release, renew } = this.#lease('read', row.chapter_id, id, row.hash, 0, this.#readLeaseMs);
-      return { audio, contentType: row.content_type, record: record(key, row), release, renew };
+    const selected = this.#writeTransaction(() => {
+      const row = this.#boundSegment(key, segmentId(key));
+      const stat = row && this.#presentFile(row);
+      return row && stat ? { row, stat, lease: this.#leaseRead(row) } : null;
     });
+    if (!selected) return null;
+    const { row, stat, lease: { release, renew } } = selected;
+    try {
+      return { audio: this.#readVerified(row, stat), contentType: row.content_type, record: record(key, row), release, renew };
+    } catch (error) {
+      release();
+      throw error;
+    }
   }
 
   #lease(kind: LeaseRow['kind'], chapter: string, segment: string | null, hash: string | null,
@@ -845,7 +1061,7 @@ export class SharedAudio {
     if (provider === false) return null;
     const { actualVoiceId, accountId, roleKey: role, voiceIndependent, attemptId } = input;
     if (role !== undefined && (!role || !actualVoiceId || !provider)) return null;
-    const hash = createHash('sha256').update(input.audio).digest('hex');
+    const { audio, hash, metadata } = this.#prepareObject(input.audio);
     try {
       return this.#writeTransaction(() => {
         if (!this.canWritePart(key, reservation) || (!attemptId && this.pendingWork(key))) return null;
@@ -860,7 +1076,7 @@ export class SharedAudio {
         if (existing?.role_key != null && existing.role_key !== role) return null;
         input.beforeCommit?.();
         const now = this.#now();
-        if (!this.#writeObject(hash, input.audio, now, reservation?.id, isVersionedChapter(key))) throw STALE_WORK;
+        if (!this.#writeObject(hash, audio, metadata, now, reservation?.id, isVersionedChapter(key))) throw STALE_WORK;
         this.#commitAttempt(id, attemptId, hash, now, key.manifest_id);
         this.#ensureChapter(chapter, key);
         this.#db.prepare(`INSERT INTO shared_audio_segments
@@ -870,7 +1086,7 @@ export class SharedAudio {
           ON CONFLICT(id) DO UPDATE SET hash = excluded.hash, bytes = excluded.bytes, content_type = excluded.content_type,
             actual_voice_id = excluded.actual_voice_id, provider = excluded.provider, account_id = excluded.account_id,
             role_key = excluded.role_key, inherited = 0, voice_independent = excluded.voice_independent`)
-          .run(id, chapter, key.source, key.start, key.end, SHARED_AUDIO_RATE, hash, input.audio.byteLength, input.contentType,
+          .run(id, chapter, key.source, key.start, key.end, SHARED_AUDIO_RATE, hash, audio.length, input.contentType,
             actualVoiceId ?? null, provider, accountId ?? null, role ?? null, Number(Boolean(voiceIndependent)));
         if (!voiceIndependent && role !== undefined && actualVoiceId && provider && !pinned) {
           this.#pinVoice(chapter, role, { actual_voice_id: actualVoiceId, provider, account_id: accountId ?? null });
@@ -936,7 +1152,7 @@ export class SharedAudio {
   }
 
   cachedChapterKeys(chapter: SharedAudioChapter): SharedAudioKey[] {
-    return this.#usableSegments(chapter)
+    return this.#usableSegments(chapter, chapterId(chapter), true)
       .map(({ source, start, end, rate }) => ({ ...chapterFields(chapter), source, start, end, rate }));
   }
 
@@ -970,9 +1186,9 @@ export class SharedAudio {
       WHERE id = ? AND state = 'staging' AND expires > ?`).run(now + this.#replacementLeaseMs, id, now).changes === 1;
   }
 
-  #stagedSegment(replacement: string, id: string): SegmentRow | undefined {
-    return this.#db.prepare('SELECT * FROM shared_audio_replacement_segments WHERE replacement_id = ? AND id = ?')
-      .get(replacement, id) as SegmentRow | undefined;
+  #stagedSegment(replacement: string, id: string): MediaSegmentRow | undefined {
+    return this.#db.prepare(`SELECT s.*, ${MEDIA_FIELDS} FROM shared_audio_replacement_segments s ${MEDIA_JOIN}
+      WHERE s.replacement_id = ? AND s.id = ?`).get(replacement, id) as MediaSegmentRow | undefined;
   }
 
   lookupReplacement(id: string, key: SharedAudioKey): SharedAudioRecord | null {
@@ -1008,6 +1224,7 @@ export class SharedAudio {
     const provider = voiceProvider(input);
     const { actualVoiceId, accountId, roleKey } = input;
     if (!provider || !actualVoiceId) return null;
+    const { audio, hash, metadata } = this.#prepareObject(input.audio);
     try {
       return this.#writeTransaction(() => {
         const now = this.#now();
@@ -1023,8 +1240,7 @@ export class SharedAudio {
         const existing = this.#stagedSegment(id, segment);
         if (existing && this.#present(existing)) return record(key, existing);
         input.beforeCommit?.();
-        const hash = createHash('sha256').update(input.audio).digest('hex');
-        if (!this.#writeObject(hash, input.audio, now, reservation.id, true)) throw STALE_WORK;
+        if (!this.#writeObject(hash, audio, metadata, now, reservation.id, true)) throw STALE_WORK;
         this.#commitAttempt(segmentId(key, `replacement:${id}`), input.attemptId, hash, now);
         this.#db.prepare(`INSERT INTO shared_audio_replacement_segments
           (replacement_id, id, chapter_id, source, start, end, rate, hash, bytes, content_type, actual_voice_id, provider, account_id, role_key)
@@ -1032,7 +1248,7 @@ export class SharedAudio {
           ON CONFLICT(replacement_id, id) DO UPDATE SET hash = excluded.hash, bytes = excluded.bytes,
             content_type = excluded.content_type, account_id = excluded.account_id`)
           .run(id, segment, replacement.chapter_id, key.source, key.start, key.end, SHARED_AUDIO_RATE,
-            hash, input.audio.byteLength, input.contentType, actualVoiceId, provider, accountId ?? null, role);
+            hash, audio.length, input.contentType, actualVoiceId, provider, accountId ?? null, role);
         this.#db.prepare('UPDATE shared_audio_leases SET bytes = 0 WHERE id = ?').run(reservation.id);
         this.#renewReplacement(id, this.#now());
         return record(key, this.#stagedSegment(id, segment)!);
@@ -1063,9 +1279,8 @@ export class SharedAudio {
       const manifest = this.#manifest(target, chapter);
       const required = new Set(JSON.parse(replacement.canonical_keys) as string[]);
       const legacy = this.#chapterKeySet(chapter, legacyInvalidationKeys);
-      const staged = this.#db.prepare(`SELECT * FROM shared_audio_replacement_segments WHERE replacement_id = ?
-        ORDER BY source, start, end`)
-        .all(id) as SegmentRow[];
+      const staged = this.#db.prepare(`SELECT s.*, ${MEDIA_FIELDS} FROM shared_audio_replacement_segments s ${MEDIA_JOIN}
+        WHERE s.replacement_id = ? ORDER BY s.source, s.start, s.end`).all(id) as MediaSegmentRow[];
       const first = staged[0];
       if (!first || staged.length !== required.size || staged.some((row) => !required.has(row.id) ||
           row.actual_voice_id !== first.actual_voice_id || row.provider !== first.provider || !this.#present(row))) return false;
@@ -1119,8 +1334,8 @@ export class SharedAudio {
         UNION ALL SELECT 1 FROM shared_audio_replacements WHERE id <> ? AND chapter_id = ? AND state = 'staging' AND expires > ?`)
         .get(chapterKey, now, id, chapterKey, now);
       if (writer) return 'writing';
-      const staged = this.#db.prepare('SELECT * FROM shared_audio_replacement_segments WHERE replacement_id = ?')
-        .all(id) as SegmentRow[];
+      const staged = this.#db.prepare(`SELECT s.*, ${MEDIA_FIELDS} FROM shared_audio_replacement_segments s ${MEDIA_JOIN}
+        WHERE s.replacement_id = ?`).all(id) as MediaSegmentRow[];
       if (staged.length !== required.size || staged.some((row) => !required.has(row.id) || !this.#present(row))) return 'incomplete';
 
       this.#snapshotPlaybackChapter(chapter, chapterKey, now);
@@ -1203,30 +1418,53 @@ export class SharedAudio {
     for (const row of expired) this.#finishReplacement(row.id as string, 'discarded');
   }
 
-  #writeObject(hash: string, audio: Uint8Array, now: number, reservationId?: string, includeUnindexed = false): boolean {
+  #prepareObject(input: Uint8Array) {
+    // A caller's commit hook must not change the bytes after validation.
+    const audio = Buffer.from(input);
+    return { audio, hash: createHash('sha256').update(audio).digest('hex'), metadata: inspectAudio(audio) };
+  }
+
+  #writeObject(hash: string, audio: Buffer, metadata: AudioMetadata, now: number,
+    reservationId?: string, includeUnindexed = false): boolean {
     const bytes = audio.byteLength;
     const destination = join(this.#directory, hash);
-    const previousSize = fileSize(destination);
-    if (previousSize !== bytes && (!this.#canWrite(bytes, now, reservationId, previousSize ?? 0, includeUnindexed) ||
-        !this.#writeFile(destination, audio))) return false;
+    const previous = this.#objectStat(hash);
+    if (previous?.isFile()) {
+      const saved = this.#db.prepare('SELECT file_identity, status, validation_version FROM shared_audio_media_metadata WHERE hash = ?').get(hash);
+      if (Number(previous.size) === bytes && saved?.file_identity === audioFileIdentity(previous)) {
+        if (saved.status === 'corrupt' && metadata.status !== 'corrupt') throw new Error('audio_corrupt');
+        if (saved.validation_version !== AUDIO_VALIDATION_VERSION) {
+          saveAudioMetadata(this.#db, hash, String(saved.file_identity), metadata, now);
+        }
+        return true;
+      }
+    }
+    if (!this.#canWrite(bytes, now, reservationId, previous?.isFile() ? Number(previous.size) : 0, includeUnindexed)) return false;
+    const identity = this.#writeFile(destination, audio);
+    if (!identity) return false;
     this.#db.prepare('INSERT INTO shared_audio_objects VALUES (?, ?) ON CONFLICT(hash) DO UPDATE SET bytes = excluded.bytes')
       .run(hash, bytes);
+    saveAudioMetadata(this.#db, hash, identity, metadata, now);
     return true;
   }
 
-  #writeFile(destination: string, audio: Uint8Array): boolean {
+  #writeFile(destination: string, audio: Buffer): string | null {
     const temporary = join(this.#directory, `.${randomUUID()}.tmp`);
     try {
       mkdirSync(this.#directory, { recursive: true, mode: 0o700 });
       writeFileSync(temporary, audio, { flag: 'wx', mode: 0o600, flush: true });
+      const staged = lstatSync(temporary, { bigint: true });
       renameSync(temporary, destination);
+      const stored = lstatSync(destination, { bigint: true });
+      if (!stored.isFile() || stored.dev !== staged.dev || stored.ino !== staged.ino ||
+          stored.size !== staged.size || stored.mtimeNs !== staged.mtimeNs) return null;
       if (process.platform !== 'win32') {
         syncDirectory(this.#directory);
         syncDirectory(dirname(this.#directory));
       }
-      return true;
+      return audioFileIdentity(stored);
     } catch {
-      return false;
+      return null;
     } finally {
       try { rmSync(temporary, { force: true }); }
       catch { /* Cleanup can retry once the directory is writable. */ }
@@ -1274,8 +1512,9 @@ export class SharedAudio {
     return row && indexedChapter(row);
   }
 
-  #chapterSegments(id: string): SegmentRow[] {
-    return this.#db.prepare('SELECT * FROM shared_audio_segments WHERE chapter_id = ?').all(id) as SegmentRow[];
+  #chapterSegments(id: string): MediaSegmentRow[] {
+    return this.#db.prepare(`SELECT s.*, ${MEDIA_FIELDS} FROM shared_audio_segments s ${MEDIA_JOIN} WHERE s.chapter_id = ?`)
+      .all(id) as MediaSegmentRow[];
   }
 
   #chapterUsage(chapter: SharedAudioChapter, segments: SegmentRow[], row?: ChapterRow): SharedAudioChapterUsage {
@@ -1457,21 +1696,17 @@ export class SharedAudio {
   #snapshot(now: number) {
     const rows = this.#db.prepare('SELECT * FROM shared_audio_chapters ORDER BY book_id, content_version, cast_revision_id, chapter_ordinal')
       .all() as ChapterRow[];
-    const segments = this.#db.prepare('SELECT * FROM shared_audio_segments').all() as SegmentRow[];
+    const segments = this.#db.prepare(`SELECT s.*, m.status AS media_status FROM shared_audio_segments s ${MEDIA_JOIN}`)
+      .all() as Array<SegmentRow & Pick<AudioMetadataRow, 'media_status'>>;
     const snapshots = new Set(this.#db.prepare('SELECT chapter_id FROM shared_audio_playback_snapshots').all()
       .map(({ chapter_id }) => String(chapter_id)));
     const leases = this.#activeLeases(now);
     const limits = this.#limits();
     const files = this.#files(segments, leases);
-    const byChapter = new Map<string, SegmentRow[]>();
-    for (const segment of segments) {
-      const list = byChapter.get(segment.chapter_id) ?? [];
-      list.push(segment);
-      byChapter.set(segment.chapter_id, list);
-    }
+    const byChapter = Map.groupBy(segments, (segment) => segment.chapter_id);
     const chapters: ChapterSnapshot[] = rows.map(indexedChapter).map((row) => {
       const members = byChapter.get(row.id) ?? [];
-      const present = members.filter((segment) => files.objects.get(segment.hash) === segment.bytes);
+      const present = members.filter((segment) => segment.media_status !== 'corrupt' && files.objects.get(segment.hash) === segment.bytes);
       return { row, segments: members, usage: this.#chapterUsage(row, present, row) };
     });
     const orphanBytes = this.#sumBytes(files.orphans);

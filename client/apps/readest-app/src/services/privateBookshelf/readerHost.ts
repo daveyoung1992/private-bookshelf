@@ -1,5 +1,6 @@
 import type { Book, BookConfig, BookNote } from '@/types/book';
 import type { FoliateView } from '@/types/view';
+import { eventDispatcher } from '@/utils/event';
 import { ApiError, type PrivateBookshelfApi, type ReadingProgress } from './api';
 import { bookmarkChapter, bookmarkUpsert, changedReaderPreferences, mergeReaderStatePatches, restoreBookmark } from './readerState';
 import type { ReaderBookmark, ReaderPreferences, ReaderStatePatch, ReaderStateSnapshot } from './types';
@@ -27,6 +28,10 @@ export class PrivateReaderBook {
   private writing?: Promise<void>;
   private needsRevision = false;
   private speechPlaying = false;
+  private progressConflict = false;
+  private speechWritesFrozen = false;
+  private playbackNavigation = 0;
+  private virtualNavigation = 0;
   private readerStateLoaded = false;
   private savedVoiceId: string | null = null;
   private restoredTheme?: string;
@@ -146,8 +151,7 @@ export class PrivateReaderBook {
       } catch (error) {
         if (this.signal.aborted) return;
         if (isBookContentVersionConflict(error)) {
-          this.contentVersionChanged = true;
-          this.onContentVersionConflict();
+          this.handleContentVersionConflict();
           return;
         }
         const status = error instanceof ApiError ? error.status : 0;
@@ -168,17 +172,52 @@ export class PrivateReaderBook {
   }
 
   playbackChanged(playing: boolean) {
+    if (playing && !this.speechPlaying && !this.progressConflict) this.speechWritesFrozen = false;
     this.speechPlaying = playing;
     if (!playing) void this.flush();
   }
 
+  async followPlayback(navigate: () => unknown, virtual = false): Promise<void> {
+    this.playbackNavigation++;
+    if (virtual) this.virtualNavigation++;
+    try {
+      await navigate();
+    } finally {
+      this.playbackNavigation--;
+      if (virtual) this.virtualNavigation--;
+    }
+  }
+
   relocate(cfi: string | undefined, index: number, reason: string) {
-    if (this.signal.aborted || (this.speechPlaying && reason !== 'speech')) return;
+    if (this.signal.aborted || this.contentVersionChanged) return;
     if (!cfi?.startsWith('epubcfi(') || !Number.isInteger(index) || index < 0) return;
-    if (cfi === this.progress?.cfi && !this.pending && !this.writing && !this.needsRevision) return;
     if (!['page', 'scroll', 'snap', 'navigation', 'speech'].includes(reason)) return;
+    if (reason === 'speech') {
+      if (this.speechWritesFrozen) return;
+    } else {
+      if (this.virtualNavigation || (this.speechWritesFrozen && this.playbackNavigation)) return;
+      if (this.progressConflict) {
+        this.progressConflict = false;
+      } else if (this.speechPlaying) {
+        return;
+      }
+    }
+    if (cfi === this.progress?.cfi && !this.pending && !this.writing && !this.needsRevision) return;
     this.pending = { chapter: index + 1, position: 0, cfi };
     if (!this.timer) this.timer = setTimeout(() => void this.flush(), 400);
+  }
+
+  private discardPendingProgress() {
+    this.pending = undefined;
+    clearTimeout(this.timer);
+    this.timer = undefined;
+  }
+
+  private handleContentVersionConflict() {
+    if (this.contentVersionChanged) return;
+    this.contentVersionChanged = true;
+    this.discardPendingProgress();
+    this.onContentVersionConflict();
   }
 
   async flush(): Promise<void> {
@@ -194,7 +233,7 @@ export class PrivateReaderBook {
   }
 
   private async writePending() {
-    while (this.pending && !this.signal.aborted) {
+    while (this.pending && !this.signal.aborted && !this.contentVersionChanged && !this.progressConflict) {
       const location = this.pending;
       this.pending = undefined;
       try {
@@ -202,22 +241,27 @@ export class PrivateReaderBook {
           this.progress = await this.api.getProgress(this.bookId, this.signal, this.contentVersion);
           this.needsRevision = false;
         }
-        if (this.signal.aborted || location.cfi === this.progress?.cfi) continue;
+        if (this.signal.aborted || this.contentVersionChanged || location.cfi === this.progress?.cfi) continue;
         const result = await this.api.saveReadingProgress(this.bookId, {
           ...location, revision: this.progress?.revision ?? 0,
           ...(this.contentVersion === null ? {} : { content_version: this.contentVersion }),
         }, this.signal);
         this.progress = { ...location, revision: result.revision };
       } catch (error) {
-        this.pending = undefined;
+        this.discardPendingProgress();
         if (this.signal.aborted) return;
         if (isBookContentVersionConflict(error)) {
-          this.onContentVersionConflict();
+          this.handleContentVersionConflict();
           return;
         }
         this.needsRevision = true;
         const status = error instanceof ApiError ? error.status : 0;
+        // The progress endpoint exposes only content-version and revision conflicts.
+        // The API adapter preserves the former and normalizes the latter to status 409.
         if (status === 409) {
+          this.progressConflict = true;
+          this.speechWritesFrozen = true;
+          void eventDispatcher.dispatch('private-reading-progress-conflict', { bookHash: this.book.hash });
           this.report('另一设备已更新进度。继续翻页或跳章后，将保存新的位置。');
         } else if ([401, 403, 404].includes(status)) {
           this.report('登录已失效或书籍已不可读。', true);

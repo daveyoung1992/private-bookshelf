@@ -53,7 +53,10 @@ checklist to read before making changes.
 - `Dockerfile.server`, `client/Dockerfile.static`, `docker-compose.yml`,
   `deploy/nginx.example.conf` and `.dockerignore` are LOCAL build/documentation
   artifacts: never bake credentials into an image, never publish the API port
-  directly, never deploy from an agent session. `docs/decisions.md` holds the
+  directly. Use the managed test-site workflow below. The only environment is
+  the owner's development/test site. There is no production instance or other
+  user cohort. Enable new playback functionality site-wide without account
+  allowlists. Do not add backward-compatibility requirements for old data. `docs/decisions.md` holds the
   closed decisions (offline cache, upstream cleanup, playback chain, Tauri);
   `docs/RELEASE_CHECKLIST.md` is the single handoff list for human-only items.
 - Keep deployment settings outside Git. Bind containers to loopback and use a TLS reverse proxy.

@@ -149,7 +149,7 @@ type RegenerationReview = {
   chapterIds: Map<number, string>;
 };
 type Playback = Publication & { limits: Map<string, number> };
-type AnalysisSource = Pick<AiJobs, 'getCastAnalysis'>;
+type AnalysisSource = Pick<AiJobs, 'getCastAnalysis'> & Partial<Pick<AiJobs, 'getCastAnalysisId'>>;
 type VoiceSettings = Pick<ManagedTtsSettings, 'getRoutingGroup' | 'getRoutingVoice' | 'resolveTarget'
   | 'canSendBook' | 'publicVoices' | 'listGroups'>;
 
@@ -489,7 +489,7 @@ export class BookCast {
     if (input.cast_revision_id !== undefined) {
       return toPlan(this.resolveReaderSegment(user, bookId, { ...input, cast_revision_id: input.cast_revision_id }, id));
     }
-    return withImmediateTransaction(this.#db, () => {
+    return atomic(this.#db, () => {
       const now = this.#now();
       const current = this.#readerPublication(user, bookId, input, id, ordinal, now);
       const { publication, analysis, lease } = current;
@@ -516,6 +516,31 @@ export class BookCast {
     const id = readerPlaybackId(playbackId, input.chapter_ordinal);
     return this.#snapshot(() => this.#resolve(bookId, input,
       this.#readerPublication(user, bookId, input, id, input.chapter_ordinal, this.#now())));
+  }
+
+  /** The media lease namespace cannot be supplied through the UUID-only clip protocol. */
+  checkMediaLease(user: User, bookId: string, token: BookCastToken, leaseId: string, ordinal: number) {
+    if (!leaseId.startsWith('media:')) throw new BookCastError('invalid_anchor', 400);
+    // Reading WAV blocks only needs the analysis revision. Avoid materializing every chapter ID
+    // in a large book thousands of times. Re-evaluate the current revision on every check.
+    if (this.#ai.getCastAnalysisId) {
+      const identity = this.#readableIdentity(user, bookId);
+      this.#checkContent(identity, token.content_version);
+      const analysisId = this.#ai.getCastAnalysisId(bookId);
+      const now = this.#now();
+      const valid = this.#db.prepare(`SELECT 1 FROM book_cast_reader_leases l JOIN book_cast_revisions r
+        ON r.book_id=l.book_id AND r.state='published' AND r.analysis_revision_id=l.analysis_revision_id
+        AND r.content_hash=l.content_hash AND r.content_version=l.content_version
+        WHERE l.book_id=? AND l.user_id=? AND l.playback_id=? AND l.chapter_ordinal=? AND l.cast_revision_id=?
+          AND l.expires_at>? AND l.state<>'completed' AND l.content_hash=? AND l.content_version=? AND l.analysis_revision_id=?
+          AND (r.id=l.cast_revision_id OR EXISTS (SELECT 1 FROM book_cast_archive a WHERE a.book_id=l.book_id
+            AND a.id=l.cast_revision_id AND a.content_hash=l.content_hash AND a.content_version=l.content_version
+            AND a.analysis_revision_id=l.analysis_revision_id))`)
+        .get(bookId, user.id, leaseId, ordinal, token.cast_revision_id, now, identity.content_hash, identity.content_version, analysisId);
+      if (valid) return;
+    }
+    const { lease } = this.#readerPublication(user, bookId, token, leaseId, ordinal, this.#now());
+    if (!lease) throw new BookCastError('cast_changed');
   }
 
   /** Reader authorization fence for cache access and each outbound synthesis attempt. */

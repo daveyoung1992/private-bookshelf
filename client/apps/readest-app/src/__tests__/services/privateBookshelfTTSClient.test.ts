@@ -1317,6 +1317,118 @@ describe('private mode TTSController', () => {
     expect(client.shutdown).toHaveBeenCalled();
   });
 
+  it('keeps failed private resume paused and coalesces repeated Play commands', async () => {
+    const client = makePrivateClient();
+    const resume = vi.mocked(client.resume).mockResolvedValueOnce(false);
+    registerPrivateBookshelfTTSClient(async () => client);
+    const controller = makeController();
+    await controller.init();
+    controller.detachView();
+    try {
+      controller.state = 'paused';
+      await Promise.all([controller.start(), controller.start()]);
+      expect(resume).toHaveBeenCalledTimes(1);
+      expect(controller.state).toBe('paused');
+
+      await controller.start();
+      expect(resume).toHaveBeenCalledTimes(2);
+      expect(controller.state).toBe('playing');
+    } finally {
+      await controller.shutdown();
+    }
+  });
+
+  it('delegates exact time, sentence stepping, and paused rate changes to the virtual client', async () => {
+    const client = Object.assign(makePrivateClient(), {
+      getVirtualPlaybackInfo: vi.fn<() => {
+        sessionId: string; position: number; duration: number; measuredFraction: number;
+      } | null>().mockReturnValue(null),
+      seekVirtualTime: vi.fn().mockReturnValue(true),
+      stepVirtualSentence: vi.fn().mockReturnValue(true),
+    });
+    registerPrivateBookshelfTTSClient(async () => client);
+    const controller = makeController();
+    await controller.init();
+    controller.detachView();
+    try {
+      expect(controller.supportsPlaybackInfo()).toBe(false);
+      client.getVirtualPlaybackInfo.mockReturnValue({
+        sessionId: 'chapter-one', position: 3.2, duration: 101, measuredFraction: 1,
+      });
+      expect(controller.supportsPlaybackInfo()).toBe(true);
+      expect(controller.getPlaybackInfo()).toMatchObject({ sessionId: 'chapter-one', position: 3.2 });
+      await controller.seekToTime(4.25);
+      expect(client.seekVirtualTime).toHaveBeenCalledWith(4.25);
+      client.seekVirtualTime.mockReturnValue(false);
+      await expect(controller.seekToTime(8)).rejects.toThrow('Virtual playback seek failed');
+      await controller.forward();
+      await controller.backward();
+      expect(client.stepVirtualSentence.mock.calls).toEqual([[1], [-1]]);
+      controller.state = 'paused';
+      await controller.setRate(1.5);
+      expect(controller.state).toBe('paused');
+      expect(controller.getPlaybackInfo()?.playbackRate).toBe(1.5);
+      expect(client.stop).not.toHaveBeenCalled();
+    } finally {
+      await controller.shutdown();
+    }
+  });
+
+  it('publishes a virtual range and skips remaining Foliate paragraphs on virtual chapter end', async () => {
+    const docs = ['<p>第一句。</p><p>同章的下一段。</p>', '<p>第二章第一句。</p>'].map((html) =>
+      new DOMParser().parseFromString(html, 'text/html'),
+    );
+    const view = {
+      tts: null,
+      book: { sections: docs.map((doc, i) => ({
+        id: `OPS/chapter-${i + 1}.xhtml`, createDocument: async () => doc,
+      })) },
+      language: { isCJK: true },
+      renderer: { primaryIndex: 0, getContents: () => [{ index: 0, doc: docs[0] }] },
+      getCFI: vi.fn().mockReturnValue('epubcfi(/6/2)'),
+    };
+    const client = new PrivateBookshelfTTSClient({} as PrivateBookshelfApi);
+    vi.spyOn(client, 'init').mockResolvedValue(true);
+    vi.spyOn(client, 'getAllVoices').mockResolvedValue([{ id: 'cast', name: 'Cast', lang: 'zh-CN' }]);
+    vi.spyOn(client, 'usesBookCast').mockReturnValue(true);
+    const info = { sessionId: 'one', position: 0, duration: 100, measuredFraction: 1, playbackRate: 1 };
+    const clock = vi.spyOn(client, 'getVirtualPlaybackInfo').mockReturnValue(null);
+    const speak = vi.spyOn(client, 'speakBookCast').mockImplementationOnce(async function* (
+      _marks, _signal, _mark, _lookahead, virtualMark, virtualEnd,
+    ) {
+      clock.mockReturnValue(info);
+      client.onVirtualState?.(false);
+      client.onVirtualState?.(true);
+      const range = docs[0]!.createRange();
+      range.selectNodeContents(docs[0]!.querySelectorAll('p')[1]!);
+      virtualMark?.(range, range.toString());
+      virtualEnd?.();
+      clock.mockReturnValue(null);
+      yield { code: 'end' };
+    }).mockImplementation(async function* (_marks, signal) {
+      await new Promise<void>((resolve) => signal.addEventListener('abort', () => resolve(), { once: true }));
+      yield { code: 'end' };
+    });
+    registerPrivateBookshelfTTSClient(async () => client);
+    const controller = new TTSController(null, view as never);
+    const position = vi.fn();
+    controller.addEventListener('tts-position', position);
+    try {
+      await controller.init();
+      await controller.initViewTTS();
+      const range = docs[0]!.createRange();
+      range.selectNodeContents(docs[0]!.querySelector('p')!);
+      await controller.speak(controller.startFromRange(range)!);
+      await vi.waitFor(() => expect(speak).toHaveBeenCalledTimes(2));
+      expect(speak.mock.calls.map(([marks]) => marks[0]?.chapter)).toEqual([1, 2]);
+      expect(position).toHaveBeenCalledWith(expect.objectContaining({
+        detail: expect.objectContaining({ cfi: 'epubcfi(/6/2)', sectionIndex: 0 }),
+      }));
+    } finally {
+      await controller.shutdown();
+    }
+  });
+
   it('aborts the start without falling back when the private factory is unavailable', async () => {
     registerPrivateBookshelfTTSClient(vi.fn().mockResolvedValue(null));
     const controller = makeController();

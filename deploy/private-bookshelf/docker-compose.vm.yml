@@ -7,6 +7,9 @@ services:
     container_name: private-bookshelf-api
     working_dir: /app/server
     command: ["node", "src/main.ts"]
+    environment:
+      PBS_CONTINUOUS_PLAYBACK_ENABLED: "true"
+      PBS_VIRTUAL_AUDIO_ENABLED: "true"
     env_file:
       - .env
       - path: .ai.env

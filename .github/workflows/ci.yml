@@ -124,6 +124,9 @@ jobs:
           node tests/e2e/book-cast.mjs
           node tests/e2e/playback-prefetch.mjs
           node tests/e2e/mobile-listening.mjs
+          node --experimental-transform-types tests/e2e/virtual-chapter.mjs
+          PBS_TEST_LONG_CHAPTER=1 node --experimental-transform-types tests/e2e/virtual-chapter.mjs
+          node --experimental-transform-types tests/e2e/progressive-chapter.mjs
           node tests/e2e/tts-native-stream.mjs
           node tests/e2e/provider-config.mjs
       - name: Stop local services

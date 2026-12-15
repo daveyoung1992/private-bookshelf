@@ -5,6 +5,7 @@ export type TTSPlaybackInfo = {
   position: number;
   duration: number;
   measuredFraction: number;
+  sessionId?: string;
 };
 
 // Suppress poll updates briefly after a seek so the optimistic thumb never
@@ -27,11 +28,23 @@ export const usePlaybackInfo = ({ bookKey, isEink, onGetPlaybackInfo }: UsePlayb
   const pausedRef = useRef(false);
   const suppressUntilRef = useRef(0);
   const lastPositionRef = useRef(0);
+  const clockRef = useRef<{ bookKey: string; sessionId?: string }>({ bookKey });
+  const seekGeneration = useRef(0);
 
   const refresh = useCallback(() => {
-    if (pausedRef.current) return;
-    if (Date.now() < suppressUntilRef.current) return;
     const next = onGetPlaybackInfo();
+    const changed = clockRef.current.bookKey !== bookKey ||
+      clockRef.current.sessionId !== next?.sessionId;
+    if (changed) {
+      clockRef.current = { bookKey, sessionId: next?.sessionId };
+      seekGeneration.current++;
+      pausedRef.current = false;
+      suppressUntilRef.current = 0;
+      lastPositionRef.current = 0;
+      setInfo(null);
+      setDisplayTotal(null);
+    }
+    if (pausedRef.current || Date.now() < suppressUntilRef.current) return;
     if (!next) {
       // Keep the last-known values rendered (stale) across chapter
       // transitions and while the lazy timeline builds — no row blink.
@@ -40,7 +53,7 @@ export const usePlaybackInfo = ({ bookKey, isEink, onGetPlaybackInfo }: UsePlayb
     }
     let position = next.position;
     if (
-      position < lastPositionRef.current &&
+      next.sessionId === undefined && position < lastPositionRef.current &&
       lastPositionRef.current - position < MONOTONIC_SLACK_SEC
     ) {
       position = lastPositionRef.current;
@@ -51,23 +64,27 @@ export const usePlaybackInfo = ({ bookKey, isEink, onGetPlaybackInfo }: UsePlayb
     // Quantize the displayed total: only follow estimate drift when it moves
     // by more than 2%, so the chapter length reads stable, not twitchy.
     setDisplayTotal((prev) =>
-      prev === null || Math.abs(next.duration - prev) / prev > 0.02 ? next.duration : prev,
+      changed || next.sessionId !== undefined || prev === null ||
+      Math.abs(next.duration - prev) / prev > 0.02 ? next.duration : prev,
     );
-  }, [onGetPlaybackInfo]);
+  }, [bookKey, onGetPlaybackInfo]);
 
   useEffect(() => {
     refresh();
-    if (isEink) {
-      // No 1s repaints on e-ink: follow sentence-level position events only.
-      const handler = (event: CustomEvent) => {
-        const detail = event.detail as { bookKey?: string; kind?: string };
-        if (detail.bookKey === bookKey && detail.kind === 'sentence') refresh();
-      };
-      eventDispatcher.on('tts-position', handler);
-      return () => eventDispatcher.off('tts-position', handler);
-    }
-    const interval = setInterval(refresh, 1000);
-    return () => clearInterval(interval);
+    const handleClockChange = (event: CustomEvent) => {
+      if (event.detail?.bookKey === bookKey) refresh();
+    };
+    const handlePosition = (event: CustomEvent) => {
+      if (event.detail?.kind === 'sentence') handleClockChange(event);
+    };
+    eventDispatcher.on('tts-playback-info-change', handleClockChange);
+    if (isEink) eventDispatcher.on('tts-position', handlePosition);
+    const interval = isEink ? undefined : setInterval(refresh, 1000);
+    return () => {
+      eventDispatcher.off('tts-playback-info-change', handleClockChange);
+      if (isEink) eventDispatcher.off('tts-position', handlePosition);
+      clearInterval(interval);
+    };
   }, [refresh, isEink, bookKey]);
 
   const setRefreshPaused = useCallback((paused: boolean) => {
@@ -79,10 +96,13 @@ export const usePlaybackInfo = ({ bookKey, isEink, onGetPlaybackInfo }: UsePlayb
   // snap-back never happens — the caller restores visibly and says why.
   const applySeek = useCallback((seconds: number) => {
     const previous = lastPositionRef.current;
-    suppressUntilRef.current = Date.now() + SEEK_SUPPRESS_MS;
+    const generation = ++seekGeneration.current;
+    suppressUntilRef.current = clockRef.current.sessionId === undefined
+      ? Date.now() + SEEK_SUPPRESS_MS : 0;
     lastPositionRef.current = seconds;
     setInfo((prev) => (prev ? { ...prev, position: seconds } : prev));
     return () => {
+      if (generation !== seekGeneration.current) return;
       suppressUntilRef.current = 0;
       lastPositionRef.current = previous;
       setInfo((prev) => (prev ? { ...prev, position: previous } : prev));
@@ -96,6 +116,8 @@ export const usePlaybackInfo = ({ bookKey, isEink, onGetPlaybackInfo }: UsePlayb
     position: info?.position ?? 0,
     total,
     measuredFraction: info?.measuredFraction ?? 0,
+    sessionId: info?.sessionId,
+    refresh,
     setRefreshPaused,
     applySeek,
   };

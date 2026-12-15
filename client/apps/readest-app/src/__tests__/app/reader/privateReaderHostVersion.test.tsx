@@ -127,6 +127,15 @@ it('keeps revision-conflict recovery versioned and discards old CFI writes after
   expect(screen.getByRole('status').textContent).toContain('另一设备已更新进度');
   expect(privateReaderBooks.get(entry.book.hash)).toBe(entry);
 
+  const requestCountBeforeLateMarks = fetchImpl.mock.calls.length;
+  await act(async () => {
+    entry.relocate('epubcfi(/6/8)', 2, 'speech');
+    await entry.followPlayback(() => entry.relocate('epubcfi(/6/10)', 3, 'navigation'));
+    entry.relocate('epubcfi(/6/12)', 3, 'speech');
+    await entry.flush();
+  });
+  expect(fetchImpl).toHaveBeenCalledTimes(requestCountBeforeLateMarks);
+
   await act(async () => {
     entry.relocate(newCfi, 1, 'navigation');
     await entry.flush();

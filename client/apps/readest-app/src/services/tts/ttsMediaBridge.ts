@@ -13,12 +13,12 @@
 
 import { buildTTSMediaMetadata } from '@/utils/ttsMetadata';
 import { fetchImageAsBase64 } from '@/utils/image';
-import { getMediaSession, TauriMediaSession } from '@/libs/mediaSession';
+import { getMediaSession, IOSCompositeMediaSession, TauriMediaSession } from '@/libs/mediaSession';
 import { isTauriAppPlatform } from '@/services/environment';
 import { getOSPlatform } from '@/utils/misc';
 import { notifyCarPlayState } from './carPlaySession';
 import { SILENCE_DATA } from './TTSData';
-import type { PlaybackSource } from '@/services/playback/playbackSource';
+import type { PlaybackInfo, PlaybackSource } from '@/services/playback/playbackSource';
 import type { TTSMark, TTSMediaMetadataMode } from './types';
 
 export interface TTSMediaBridgeMeta {
@@ -57,11 +57,6 @@ export const unblockAudio = (): void => {
   if (unblockerAudio) return;
   unblockerAudio = document.createElement('audio');
   unblockerAudio.setAttribute('x-webkit-airplay', 'deny');
-  unblockerAudio.addEventListener('play', () => {
-    if ('mediaSession' in navigator) {
-      navigator.mediaSession.metadata = null;
-    }
-  });
   unblockerAudio.preload = 'auto';
   unblockerAudio.loop = true;
   unblockerAudio.src = SILENCE_DATA;
@@ -75,15 +70,25 @@ export const unblockAudio = (): void => {
   });
 };
 
+// Transfer the element started in the original tap to the book player. WebKit grants playback
+// permission per element. Changing its source preserves that permission across chapter changes.
+export const takeUnlockedAudio = (): HTMLAudioElement | undefined => {
+  const audio = unblockerAudio;
+  if (!audio) return;
+  unblockerAudio = null;
+  audio.loop = false;
+  audio.pause();
+  return audio;
+};
+
 export const releaseUnblockAudio = (): void => {
   if (!unblockerAudio) return;
+  const audio = unblockerAudio;
+  unblockerAudio = null;
   try {
-    unblockerAudio.pause();
-    unblockerAudio.currentTime = 0;
-    unblockerAudio.removeAttribute('src');
-    unblockerAudio.src = '';
-    unblockerAudio.load();
-    unblockerAudio = null;
+    audio.pause();
+    audio.removeAttribute('src');
+    audio.load();
     console.log('Unblock audio released');
   } catch (err) {
     console.warn('Error releasing unblock audio:', err);
@@ -93,6 +98,7 @@ export const releaseUnblockAudio = (): void => {
 // ---------------------------------------------------------------------------
 
 type BridgeMediaSession = TauriMediaSession | MediaSession;
+type ClockInfo = PlaybackInfo & { sessionId?: string; playbackRate?: number };
 
 export class TTSMediaBridge {
   #resolveMediaSession: () => BridgeMediaSession | null;
@@ -115,6 +121,9 @@ export class TTSMediaBridge {
   #previousSectionLabel: string | undefined;
   #onSpeakMark: ((e: Event) => void) | null = null;
   #onStateChange: ((e: Event) => void) | null = null;
+  #onInfoChange: (() => void) | null = null;
+  #binding: object | null = null;
+  #starting = false;
   // A nexttrack/previoustrack from the car (or lock screen) makes the
   // controller stop() then advance a paragraph — a ~1s round trip. While it
   // is in flight the controller churns (stop -> transient paused, timeline
@@ -150,18 +159,32 @@ export class TTSMediaBridge {
     // captured session for the awaited calls so they can't deref null, then
     // bail before wiring handlers onto a torn-down session (READEST-1A).
     const mediaSession = this.#mediaSession;
+    const binding = {};
+    this.#binding = binding;
+    this.#coverArtwork = '/icon.png';
+    this.#onInfoChange = () => {
+      void this.#updatePlaybackState();
+      if (this.#getClockInfo()?.sessionId) void this.#updateMetadata(undefined);
+      void this.#updatePositionState();
+    };
+    controller.addEventListener('tts-playback-info-change', this.#onInfoChange);
+    if (!(mediaSession instanceof TauriMediaSession)) this.#registerActionHandlers();
 
     // Fetch the cover once as a data URL, reused by the native session and by
     // every navigator.mediaSession metadata refresh (see #coverArtwork).
+    let artwork = '';
     try {
-      this.#coverArtwork = await fetchImageAsBase64(meta.coverImageUrl || '/icon.png');
+      artwork = await fetchImageAsBase64(meta.coverImageUrl || '/icon.png');
     } catch {
       try {
-        this.#coverArtwork = await fetchImageAsBase64('/icon.png');
+        artwork = await fetchImageAsBase64('/icon.png');
       } catch {
-        this.#coverArtwork = '';
+        // The web metadata can still use the static icon.
       }
     }
+    if (this.#binding !== binding) return;
+    this.#coverArtwork = artwork;
+    this.#previousSectionLabel = undefined;
     this.#pushArtwork = true;
 
     if (mediaSession instanceof TauriMediaSession) {
@@ -174,18 +197,18 @@ export class TTSMediaBridge {
         bookTitle: meta.title,
         bookAuthor: meta.author,
       });
+      if (this.#binding !== binding) return;
       await mediaSession.updateMetadata({
         title: meta.title,
         artist: meta.author,
         album: meta.title,
         artwork: this.#coverArtwork,
       });
+      if (this.#binding !== binding) return;
       this.#pushArtwork = false;
     }
 
-    if (this.#mediaSession !== mediaSession) return;
-
-    this.#registerActionHandlers();
+    if (mediaSession instanceof TauriMediaSession) this.#registerActionHandlers();
 
     // Mirror the session onto CarPlay (iOS only; no-op elsewhere).
     void notifyCarPlayState({ active: true, title: meta.title, author: meta.author });
@@ -203,14 +226,8 @@ export class TTSMediaBridge {
     this.#onStateChange = () => {
       void this.#updatePlaybackState();
       // Pause/resume must also refresh the timeline. The scrubber's playbackRate
-      // and frozen position only change on state transitions, not on marks — the
-      // media session updated solely on tts-speak-mark, so a mid-sentence pause
-      // never reached the car/lock screen (stale play icon, a timeline that kept
-      // running). This pushes the paused rate/position immediately.
-      // Transit 'stopped' (every paragraph advance) must NOT push: it reads a
-      // non-playing state and its rate-0 write races the follow-up 'playing'
-      // write — landing last, it left CarPlay showing paused with a frozen
-      // clock while audio kept playing.
+      // and frozen position can change between sentence marks. Publish the
+      // current position on pause/resume and skip transient paragraph stops.
       const ctrl = this.#controller;
       if (ctrl && !(ctrl.state === 'stopped' && !ctrl.terminated)) {
         void this.#updatePositionState();
@@ -218,6 +235,7 @@ export class TTSMediaBridge {
     };
     controller.addEventListener('tts-speak-mark', this.#onSpeakMark);
     controller.addEventListener('tts-state-change', this.#onStateChange);
+    this.#onInfoChange();
   }
 
   unbind(): void {
@@ -227,6 +245,9 @@ export class TTSMediaBridge {
       }
       if (this.#onStateChange) {
         this.#controller.removeEventListener('tts-state-change', this.#onStateChange);
+      }
+      if (this.#onInfoChange) {
+        this.#controller.removeEventListener('tts-playback-info-change', this.#onInfoChange);
       }
       void notifyCarPlayState({ active: false });
     }
@@ -249,6 +270,12 @@ export class TTSMediaBridge {
           // Unsupported actions on this engine.
         }
       }
+      const webSession = this.#getWebSession(mediaSession);
+      if (webSession) {
+        this.#clearPositionState(webSession);
+        webSession.metadata = null;
+        webSession.playbackState = 'none';
+      }
       if (mediaSession instanceof TauriMediaSession) {
         void mediaSession.setActive({ active: false });
       }
@@ -259,6 +286,9 @@ export class TTSMediaBridge {
     this.#mediaSession = null;
     this.#onSpeakMark = null;
     this.#onStateChange = null;
+    this.#onInfoChange = null;
+    this.#binding = null;
+    this.#starting = false;
     this.#lastSectionLabel = undefined;
     this.#previousSectionLabel = undefined;
     this.#pushArtwork = true;
@@ -267,15 +297,38 @@ export class TTSMediaBridge {
   #registerActionHandlers(): void {
     const mediaSession = this.#mediaSession;
     if (!mediaSession) return;
-    const controller = () => this.#controller;
+    const binding = this.#binding;
+    const controller = () => this.#binding === binding ? this.#controller : null;
+    const run = (promise: Promise<void>) => void promise.catch((error) => {
+      console.warn('Media Session command failed:', error);
+    });
+    const play = () => {
+      const ctrl = controller();
+      if (!ctrl?.state.includes('paused') || this.#starting) return;
+      this.#starting = true;
+      run(ctrl.start().finally(() => {
+        if (this.#binding === binding) this.#starting = false;
+      }));
+    };
+    let pausing = false;
+    const pause = () => {
+      const ctrl = controller();
+      if (!ctrl || pausing || (ctrl.state !== 'playing' && !this.#starting)) return;
+      pausing = true;
+      run(ctrl.pause().finally(() => { pausing = false; }));
+    };
+    const seek = (seconds: number) => {
+      const ctrl = controller();
+      if (Number.isFinite(seconds) && ctrl?.supportsPlaybackInfo()) run(ctrl.seekToTime(seconds));
+    };
 
     const togglePlay = () => {
       const ctrl = controller();
       if (!ctrl) return;
       if (ctrl.state === 'playing') {
-        void ctrl.pause();
+        pause();
       } else if (ctrl.state.includes('paused')) {
-        void ctrl.start();
+        play();
       }
     };
     // 'play'/'pause' must be DIRECTIONAL, not toggles: audio-focus events
@@ -284,14 +337,8 @@ export class TTSMediaBridge {
     // while paused would START speaking from the phone speaker. The
     // single-button toggle surfaces route through the separate 'toggle'
     // action instead.
-    mediaSession.setActionHandler('play', () => {
-      const ctrl = controller();
-      if (ctrl?.state.includes('paused')) void ctrl.start();
-    });
-    mediaSession.setActionHandler('pause', () => {
-      const ctrl = controller();
-      if (ctrl?.state === 'playing') void ctrl.pause();
-    });
+    mediaSession.setActionHandler('play', play);
+    mediaSession.setActionHandler('pause', pause);
     if (mediaSession instanceof TauriMediaSession) {
       // Custom action (not in the web MediaSession vocabulary): iOS
       // togglePlayPauseCommand (lock-screen center button, headset click).
@@ -299,29 +346,45 @@ export class TTSMediaBridge {
     }
     // 'stop' keeps its long-standing pause mapping; the hard stop lives in
     // the in-app surfaces (panel, now-playing bar).
-    mediaSession.setActionHandler('stop', () => {
+    const relativeSeek = (direction: -1 | 1, offset?: number) => {
       const ctrl = controller();
-      if (ctrl?.state === 'playing') void ctrl.pause();
-    });
-    mediaSession.setActionHandler('seekforward', () => void controller()?.forward(true));
-    mediaSession.setActionHandler('seekbackward', () => void controller()?.backward(true));
+      if (!ctrl) return;
+      const info = this.#getClockInfo();
+      if (info?.sessionId) {
+        seek(Math.min(info.duration, Math.max(0, info.position + direction * (offset ?? 10))));
+      } else {
+        run(direction === 1 ? ctrl.forward(true) : ctrl.backward(true));
+      }
+    };
+    mediaSession.setActionHandler('stop', pause);
+    if (mediaSession instanceof TauriMediaSession) {
+      mediaSession.setActionHandler('seekforward', () => relativeSeek(1));
+      mediaSession.setActionHandler('seekbackward', () => relativeSeek(-1));
+    } else {
+      mediaSession.setActionHandler('seekforward', (details) => relativeSeek(1, details.seekOffset));
+      mediaSession.setActionHandler('seekbackward', (details) => relativeSeek(-1, details.seekOffset));
+    }
     mediaSession.setActionHandler('nexttrack', () => {
-      this.#beginSkip();
-      void controller()?.forward();
+      const ctrl = controller();
+      if (!ctrl) return;
+      if (!this.#getClockInfo()?.sessionId) this.#beginSkip();
+      run(ctrl.forward());
     });
     mediaSession.setActionHandler('previoustrack', () => {
-      this.#beginSkip();
-      void controller()?.backward();
+      const ctrl = controller();
+      if (!ctrl) return;
+      if (!this.#getClockInfo()?.sessionId) this.#beginSkip();
+      run(ctrl.backward());
     });
     if (mediaSession instanceof TauriMediaSession) {
       mediaSession.setActionHandler('seekto', ((positionMs: number) => {
-        void controller()?.seekToTime(positionMs / 1000);
+        seek(positionMs / 1000);
       }) as (position: number) => void);
     } else {
       try {
         mediaSession.setActionHandler('seekto', (details: MediaSessionActionDetails) => {
           if (typeof details.seekTime === 'number') {
-            void controller()?.seekToTime(details.seekTime);
+            seek(details.seekTime);
           }
         });
       } catch {
@@ -337,18 +400,17 @@ export class TTSMediaBridge {
     const liveLabel = meta.getSectionLabel?.();
     if (liveLabel) this.#lastSectionLabel = liveLabel;
 
+    const metadataMode = this.#getClockInfo()?.sessionId ? 'chapter' : meta.metadataMode;
     const metadata = buildTTSMediaMetadata({
       markText: mark?.text || '',
       markName: mark?.name || '',
       sectionLabel: this.#lastSectionLabel || '',
       title: meta.title,
       author: meta.author,
-      ttsMediaMetadata: meta.metadataMode,
+      ttsMediaMetadata: metadataMode,
       previousSectionLabel: this.#previousSectionLabel,
     });
-    if (meta.metadataMode === 'chapter') {
-      this.#previousSectionLabel = this.#lastSectionLabel;
-    }
+    this.#previousSectionLabel = metadataMode === 'chapter' ? this.#lastSectionLabel : undefined;
     if (!metadata.shouldUpdate) return;
 
     if (mediaSession instanceof TauriMediaSession) {
@@ -370,7 +432,7 @@ export class TTSMediaBridge {
         this.#pushArtwork = false;
       }
       await mediaSession.updateMetadata(payload);
-    } else {
+    } else if (typeof MediaMetadata === 'function') {
       // Declare the artwork's REAL mime type: fetchImageAsBase64 emits a JPEG
       // data URL by default, and WebKit silently drops mediaSession artwork
       // whose declared type mismatches the data (the lock-screen cover stayed
@@ -386,43 +448,67 @@ export class TTSMediaBridge {
     }
   }
 
-  // Clamped, never skipped: skipping when the position overshoots an
-  // estimated duration would freeze the lock-screen scrubber.
+  #getClockInfo(): ClockInfo | null {
+    return this.#controller?.getPlaybackInfo() ?? null;
+  }
+
+  #getWebSession(session: BridgeMediaSession): MediaSession | null {
+    if (session instanceof IOSCompositeMediaSession) return navigator.mediaSession ?? null;
+    return session instanceof TauriMediaSession ? null : session;
+  }
+
+  #clearPositionState(session: MediaSession) {
+    try {
+      session.setPositionState?.();
+    } catch {
+      // Some engines do not support position state.
+    }
+  }
+
   async #updatePositionState(): Promise<void> {
     const mediaSession = this.#mediaSession;
     const ctrl = this.#controller;
-    if (!mediaSession || !ctrl) return;
-    // Hold position/playing steady through a skip: a stray mark mid-transition
-    // must not push the timeline reset or a paused state to the car.
-    if (this.#skipping) return;
-    await ctrl.ensureTimeline();
-    // Re-check AFTER the await: a paragraph transit ('playing' -> 'stopped' ->
-    // 'playing') that began while the timeline resolved would otherwise be
-    // read as paused and pushed as a rate-0 write — racing the follow-up
-    // 'playing' write and, landing last, freezing the car/lock-screen card in
-    // a paused state over live audio. A terminal stop still pushes (rate 0).
-    if (this.#controller !== ctrl || (ctrl.state === 'stopped' && !ctrl.terminated)) return;
-    const info = ctrl.getPlaybackInfo();
-    if (!info || !Number.isFinite(info.duration) || info.duration <= 0) return;
+    const binding = this.#binding;
+    if (!mediaSession || !ctrl || this.#skipping) return;
+    if (!this.#getClockInfo()?.sessionId) await ctrl.ensureTimeline();
+    if (this.#binding !== binding || this.#skipping) return;
+    const webSession = this.#getWebSession(mediaSession);
+    const info = this.#getClockInfo();
+    if (!info || !Number.isFinite(info.duration) || info.duration <= 0 ||
+        !Number.isFinite(info.position) || ctrl.terminated) {
+      if (webSession) this.#clearPositionState(webSession);
+      if (mediaSession instanceof TauriMediaSession && ctrl.state !== 'stopped') {
+        await mediaSession.updatePlaybackState({ playing: ctrl.state === 'playing', duration: 0, position: 0 });
+      }
+      return;
+    }
+    if (ctrl.state === 'stopped') return;
     const position = Math.min(Math.max(info.position, 0), info.duration);
+    const playing = ctrl.state === 'playing';
     if (mediaSession instanceof TauriMediaSession) {
-      await mediaSession.updatePlaybackState({
-        playing: ctrl.state === 'playing',
+      // Publish the web mirror below so its position always uses a positive rate.
+      const state = {
+        playing,
         position: Math.round(position * 1000),
         duration: Math.round(info.duration * 1000),
-      });
-    } else if ('setPositionState' in mediaSession) {
+      };
+      if (mediaSession instanceof IOSCompositeMediaSession) {
+        void TauriMediaSession.prototype.updatePlaybackState.call(mediaSession, state);
+      } else {
+        void mediaSession.updatePlaybackState(state);
+      }
+    }
+    if (webSession) {
       try {
-        // playbackRate 0 while paused freezes the lock-screen / CarPlay scrubber
-        // and flips the transport glyph to "play"; 1 lets it advance in sync.
-        mediaSession.setPositionState({
+        webSession.playbackState = playing ? 'playing' : 'paused';
+        const rate = info.playbackRate ?? 1;
+        webSession.setPositionState?.({
           duration: info.duration,
           position,
-          playbackRate: ctrl.state === 'playing' ? 1 : 0,
+          playbackRate: Number.isFinite(rate) && rate > 0 ? rate : 1,
         });
       } catch {
-        // Transiently inconsistent states reject on some engines; the next
-        // mark updates again.
+        // Position state is optional on the web.
       }
     }
   }

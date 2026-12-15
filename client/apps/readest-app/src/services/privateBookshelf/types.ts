@@ -301,7 +301,9 @@ type BookCastRevisionFields = Partial<BookCastPlanRevision>;
 export type BookCastRangeInput = SpeechRange & BookCastRevisionFields & {
   content_version: number; cast_revision_id?: string;
 };
-export type BookCastPlanInput = BookCastRangeInput & { plan_protocol?: 1; playback_id?: string };
+export type BookCastPlanInput = BookCastRangeInput & {
+  plan_protocol?: 1; playback_id?: string; listening_process_id?: string;
+};
 export type BookCastActivity = BookCastRevisionFields & {
   content_version: number; cast_revision_id: string; chapter_ordinal: number; playback_id: string;
   state: 'playing' | 'paused' | 'completed' | 'ended';
@@ -310,7 +312,7 @@ export type BookCastPlan = {
   book_id: string; chapter_ordinal: number; source: 'heading' | 'text'; fallback: 'sentence' | 'hold';
   content_version: number; cast_revision_id: string; parts: { start: number; end: number; character_id: string | null }[];
   next_offset: number | null;
-  cacheable?: boolean;
+  cacheable?: boolean; process_generation?: string;
 } & (
   | { plan_protocol?: never; plan_revision_id?: never; manifest_id?: never }
   | (BookCastPlanRevision & { plan_protocol: 1; cacheable: boolean })
@@ -421,6 +423,11 @@ export type TtsManagedUsage = {
   summary?: TtsAttemptCounts & { by_status: Record<TtsUsageAttempt['status'], TtsAttemptCounts> };
 };
 
+export type VirtualPart = {
+  index: number; source: 'heading' | 'text'; start: number; end: number; sentence_start: number;
+  start_sample: number; end_sample: number;
+};
+
 export type Capabilities = {
   name: string;
   api_version: string;
@@ -434,6 +441,7 @@ export type Capabilities = {
     tts_provider: string;
     anchor_speech?: boolean;
     reading_plan_v1?: boolean;
+    virtual_chapter_v1?: boolean;
   };
 };
 

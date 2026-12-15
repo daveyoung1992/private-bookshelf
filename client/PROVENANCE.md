@@ -386,3 +386,9 @@ hygiene / `docker compose config` 通过。
 - `TTSController` 根据显式注册选择私有模式。分角色模式读取 Foliate 朗读标记的原文 Range，发送经整章核对的正文坐标。`vendor/foliate-js/tts.js` 增加只读 `getRangeForMark()` 和 `peekNextBlock()`，分别复制定位范围和预览同章下一段，保留当前游标。私有模式下 `useTTSControl` 选择当前音色时保留现有会话，并向 `TTSPlayerSheet` 提供可按名称、语言和供应商搜索的托管目录。私有宿主映射完整服务端书 ID，
   串行使用 `PrivateBookshelfTTSClient`。引擎不可用时结束本次播放；未注册
   的宿主保持原引擎选择。相关更改在本仓，vendor 锁定版本沿用前述记录。
+
+## P5 私有书架连续听书实验
+
+- 私有协议新增章节会话、带鉴权的 WAV 范围读取、时间轴、播放覆盖和代次关闭。`services/privateBookshelf/` 的适配器在明确启用时按已发布录音清单播放，未满足条件继续逐段朗读。
+- 上游 `services/tts/TTSController.ts` 与 `ttsMediaBridge.ts` 接入私有章节时钟、章末切换、倍速、暂停和控制中心定位，释放连续模式中竞争的静音元素。系统位置接口暂停时也使用非零速率。
+- `app/reader/hooks/useTTSControl.ts`、`app/reader/components/tts/usePlaybackInfo.ts` 和 `TTSScrubber.tsx` 复用原界面，处理精确时钟更新、跟随正文、取消拖动和跨设备冲突。显式注册边界及三个 vendor 版本不变。阅读器增加同源渐进播放，`public/reader-audio-sw.js` 只转发页面登记的 WAV，权限由书架 API 逐次检查。临时媒体地址和凭据仅在当前会话使用，不引入离线缓存或第三方播放库。

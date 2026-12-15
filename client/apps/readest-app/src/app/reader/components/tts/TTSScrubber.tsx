@@ -1,9 +1,8 @@
 import clsx from 'clsx';
-import { ChangeEvent, useMemo, useRef, useState } from 'react';
+import { ChangeEvent, useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from '@/hooks/useTranslation';
 import { formatPlaybackTime } from '@/utils/time';
 import { eventDispatcher } from '@/utils/event';
-import { throttle } from '@/utils/throttle';
 import { TTSPlaybackInfo, usePlaybackInfo } from './usePlaybackInfo';
 
 type TTSScrubberProps = {
@@ -28,57 +27,86 @@ const TTSScrubber = ({
   const _ = useTranslation();
   const playback = usePlaybackInfo({ bookKey, isEink, onGetPlaybackInfo });
   const [dragValue, setDragValue] = useState<number | null>(null);
-  const dragValueRef = useRef<number | null>(null);
-  const keyboardCommitRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const gesture = useRef<{ value: number; sessionId?: string } | null>(null);
+  const cancelled = useRef(false);
+  const keyboardCommit = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const previewTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const lastPreview = useRef(-Infinity);
+  const { refresh, setRefreshPaused, sessionId } = playback;
 
-  // Live location preview while the thumb moves, throttled so a fast drag
-  // doesn't relocate the reader on every pixel. The trailing emit can land
-  // after release; the committed seek owns navigation from that point, so
-  // it must not redraw a preview nothing would clear.
-  const throttledPreview = useMemo(
-    () =>
-      onSeekPreview
-        ? throttle((seconds: number) => {
-            if (dragValueRef.current === null) return;
-            onSeekPreview(seconds);
-          }, 100)
-        : null,
-    [onSeekPreview],
-  );
+  const clearGesture = useCallback(() => {
+    clearTimeout(keyboardCommit.current);
+    clearTimeout(previewTimer.current);
+    keyboardCommit.current = undefined;
+    previewTimer.current = undefined;
+    lastPreview.current = -Infinity;
+    gesture.current = null;
+    setRefreshPaused(false);
+  }, [setRefreshPaused]);
 
-  const commitSeek = (seconds: number) => {
-    dragValueRef.current = null;
+  const cancelGesture = useCallback(() => {
+    if (gesture.current) cancelled.current = true;
+    clearGesture();
     setDragValue(null);
-    playback.setRefreshPaused(false);
-    const rollback = playback.applySeek(seconds);
-    onSeek(seconds).catch(() => {
-      // A silent snap-back is the exact violation the optimistic thumb
-      // prevents — restore visibly and say why.
+    refresh();
+  }, [clearGesture, refresh]);
+
+  useEffect(() => {
+    cancelGesture();
+    window.addEventListener('blur', cancelGesture);
+    return () => {
+      window.removeEventListener('blur', cancelGesture);
+      if (gesture.current) cancelled.current = true;
+      clearGesture();
+    };
+  }, [bookKey, sessionId, cancelGesture, clearGesture, onSeekPreview]);
+
+  const commitSeek = () => {
+    const target = gesture.current;
+    if (!target) return;
+    const current = onGetPlaybackInfo();
+    if (!current || current.sessionId !== target.sessionId) {
+      cancelGesture();
+      return;
+    }
+    clearGesture();
+    setDragValue(null);
+    const rollback = playback.applySeek(target.value);
+    void onSeek(target.value).then(() => {
+      if (target.sessionId !== undefined) refresh();
+    }).catch(() => {
       rollback();
-      eventDispatcher.dispatch('toast', { message: _('Failed to seek'), type: 'error' });
+      refresh();
+      void eventDispatcher.dispatch('toast', { message: _('Failed to seek'), type: 'error' });
     });
   };
 
   const handleChange = (e: ChangeEvent<HTMLInputElement>) => {
-    // React fires range onChange continuously during a drag; track the value
-    // and commit only on pointer/key release.
+    if (cancelled.current) return;
     const value = parseFloat(e.target.value);
-    dragValueRef.current = value;
+    if (gesture.current && gesture.current.sessionId !== sessionId) {
+      cancelGesture();
+      return;
+    }
+    gesture.current = { value, sessionId };
     setDragValue(value);
-    playback.setRefreshPaused(true);
-    throttledPreview?.(value);
-  };
-
-  const handlePointerCommit = () => {
-    if (dragValueRef.current !== null) commitSeek(dragValueRef.current);
+    setRefreshPaused(true);
+    if (sessionId !== undefined || !onSeekPreview || previewTimer.current !== undefined) return;
+    const preview = () => {
+      previewTimer.current = undefined;
+      if (!gesture.current) return;
+      lastPreview.current = Date.now();
+      onSeekPreview(gesture.current.value);
+    };
+    const remaining = 100 - (Date.now() - lastPreview.current);
+    if (remaining <= 0) preview();
+    else previewTimer.current = setTimeout(preview, remaining);
   };
 
   const handleKeyUp = () => {
-    // Holding an arrow key must not fire a network seek per press.
-    if (keyboardCommitRef.current) clearTimeout(keyboardCommitRef.current);
-    keyboardCommitRef.current = setTimeout(() => {
-      if (dragValueRef.current !== null) commitSeek(dragValueRef.current);
-    }, 500);
+    if (!gesture.current) return;
+    clearTimeout(keyboardCommit.current);
+    keyboardCommit.current = setTimeout(commitSeek, 500);
   };
 
   const { ready, stale, total, measuredFraction } = playback;
@@ -99,12 +127,31 @@ const TTSScrubber = ({
         type='range'
         min={0}
         max={total || 1}
-        step={1}
+        step={sessionId === undefined ? 1 : 0.1}
         value={position}
         disabled={!ready || stale}
         onChange={handleChange}
-        onPointerUp={handlePointerCommit}
-        onTouchEnd={handlePointerCommit}
+        onPointerDown={(event) => {
+          if (keyboardCommit.current !== undefined) cancelGesture();
+          cancelled.current = false;
+          event.currentTarget.setPointerCapture?.(event.pointerId);
+        }}
+        onPointerUp={commitSeek}
+        onTouchStart={() => { cancelled.current = false; }}
+        onTouchEnd={commitSeek}
+        onPointerCancel={cancelGesture}
+        onTouchCancel={cancelGesture}
+        onLostPointerCapture={cancelGesture}
+        onBlur={cancelGesture}
+        onKeyDown={(event) => {
+          if (event.key === 'Escape') {
+            cancelGesture();
+            return;
+          }
+          cancelled.current = false;
+          clearTimeout(keyboardCommit.current);
+          keyboardCommit.current = undefined;
+        }}
         onKeyUp={handleKeyUp}
         style={{
           background: `linear-gradient(to right, currentColor 0% ${playedPct}%, color-mix(in srgb, currentColor 40%, transparent) ${playedPct}% ${bufferedPct}%, color-mix(in srgb, currentColor 15%, transparent) ${bufferedPct}% 100%)`,

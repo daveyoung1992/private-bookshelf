@@ -38,6 +38,53 @@ function textNodes(root: Node): Text[] {
   return texts;
 }
 
+/** Reverse the same whitespace alignment for a whole chapter. Store offsets per text node, not per mark. */
+export function createMediaRanges(document: Document, chapter: Chapter) {
+  const root = document.body;
+  if (!root) return () => null;
+  const entries: { node: Text; start: number; offsets: number[] }[] = [];
+  let rendered = '';
+  for (const node of textNodes(root)) {
+    const offsets = indexText(node.data);
+    if (!offsets.length) continue;
+    entries.push({ node, start: rendered.length, offsets });
+    rendered += compact(node.data);
+  }
+  const title = compact(chapter.title);
+  const body = compact(chapter.text);
+  const first = Array.from(root.children).find(element => !isReaderDecoration(element));
+  const heading = first?.localName === 'h1' && compact(first.textContent ?? '') === title && rendered === title + body;
+  if (!heading && rendered !== body) return () => null;
+  const tables = { heading: heading ? indexText(chapter.title) : [], text: indexText(chapter.text) };
+  function point(position: number) {
+    let lo = 0, hi = entries.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (entries[mid]!.start <= position) lo = mid + 1;
+      else hi = mid;
+    }
+    const entry = entries[lo - 1];
+    if (!entry) return;
+    const offset = entry.offsets[position - entry.start];
+    return offset === undefined ? undefined : { node: entry.node, offset };
+  }
+  return ({ source, start, end }: Pick<CastRange, 'source' | 'start' | 'end'>) => {
+    const table = tables[source];
+    const text = source === 'text' ? chapter.text : chapter.title;
+    if (start < 0 || end > text.length || start >= end || splitsSurrogatePair(text, start) || splitsSurrogatePair(text, end)) return null;
+    const shift = source === 'text' && heading ? title.length : 0;
+    const from = table.findIndex(i => i >= start);
+    const to = table.findLastIndex(i => i < end);
+    if (from < 0 || to < from) return null;
+    const a = point(shift + from), b = point(shift + to);
+    if (!a || !b || !root.contains(a.node) || !root.contains(b.node)) return null;
+    const range = document.createRange();
+    range.setStart(a.node, a.offset);
+    range.setEnd(b.node, b.offset + 1);
+    return range;
+  };
+}
+
 /** Align a whole chapter first, then locate by DOM position even for identical dialogue. */
 export function createCastAnchor(document: Document, chapter: Chapter) {
   const body = document.body;

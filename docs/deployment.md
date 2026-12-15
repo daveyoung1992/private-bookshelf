@@ -52,6 +52,16 @@ Qwen 的 `base_url` 对应 `/api/synthesis` 上一级路径。本地账号用 `l
 
 
 
+### 开发测试站整章播放
+
+网关 Compose 直接启用 `PBS_CONTINUOUS_PLAYBACK_ENABLED` 和 `PBS_VIRTUAL_AUDIO_ENABLED`。所有有阅读权限的登录都可使用。浏览器需要支持 Web Locks。完整预生成的章节通过 Bearer 授权加载为单条 WAV，单章最大 96 MiB。同源 HTTPS 的阅读页先用 `/readest/reader-audio-sw.js` 做无缓存媒体转发。浏览器先读取两个探测字节，确认 206、长度和 WAV 签名后直接播放。若 Service Worker、媒体转发或探测不可用，回退为整章 Blob，需等该章下载完毕。最多预取下一章，预取未完成时不等待。跨章时重新鉴权并核对音频指纹。不缓存到离线书库，已交付的字节无法远程收回。
+
+网关应透传 Authorization、Range、If-Match、206、Content-Range 和 X-Playback-Revision，禁止媒体缓存及压缩改写，脱敏媒体路径。手机验收见[连续音频方案](continuous-audio-playback-plan.md#72-手机真机对照)。
+
+已有对象按需索引。在本地副本上可用 `node server/scripts/index-audio.mjs --db <已有库路径>` 只读预览。备份后显式追加 `--apply --batch-size 20 --delay-ms 100` 写入一批，按返回的 `next_cursor` 配合 `--cursor` 续跑。索引不会触发合成。发现损坏先核实原始对象，修复后重做校验，不自动调用供应商。数据库和录音迁移到新文件系统后要重新校验文件身份。
+
+回退时关闭任一开关，按现有本地构建和人工发布流程重新加载配置，重新打开阅读器。避免删除音频和会话表。已发送的音频不会被撤回。旧部署无法识别新增的登录族记录，降级前按现有恢复手册验证数据兼容性。
+
 ### 共享语音存储
 
 管理员发布角色配音后，可在「音频预生成」选择前几章、指定范围或全书。背景合成只使用托管 TTS 中已通过 `allow_storage: true` 明确允许保存和复用的账号。可用 `background_reserve_chars` 保留一部分字符额度供实时朗读。并发上限大于一的账号给实时朗读留一个位置。并发上限为一时，单个在途后台片段结束后才释放该位置。

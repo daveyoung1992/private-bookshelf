@@ -948,7 +948,11 @@ export class AudioJobs {
     if ((row.target_manifest_id && plan?.manifest_id !== row.target_manifest_id) || (job.diff_id && !plan)) {
       throw new AudioJobError('diff_stale');
     }
-    if (plan && job.workflow_version === 1) throw new AudioJobError('plan_changed');
+    // On upgrade an existing automatic job can finish a pinned legacy chapter. Only a
+    // fresh, unplanned chapter may then adopt the current workflow. Never replay an attempt.
+    const adopt = plan && job.workflow_version === 1;
+    if (adopt && (row.planned || job.regeneration_json || job.attempt_started || job.attempt_work_key ||
+        job.retry_count || job.diff_id || job.redispatch_key)) throw new AudioJobError('plan_changed');
     if (plan && job.regeneration_json) throw new AudioJobError('diff_stale');
     if (plan && (!plan.plan_revision_id || !plan.manifest_id || plan.format !== job.format)) throw new AudioJobError('plan_changed');
     const mustPlan = !row.planned || (row.manifest_id ?? null) !== (plan?.manifest_id ?? null)
@@ -965,6 +969,15 @@ export class AudioJobs {
       if (regeneration) {
         this.#planRegeneration(job, ordinal, regeneration);
         return;
+      }
+      if (adopt) {
+        const changed = this.#db.prepare(`UPDATE audio_jobs SET workflow_version=2
+          WHERE id=? AND workflow_version=1 AND automatic=1 AND owner=? AND status='running'
+          AND attempt_started=0 AND attempt_work_key IS NULL AND NOT EXISTS (
+            SELECT 1 FROM audio_job_segments WHERE job_id=? AND ordinal=?)`)
+          .run(job.id, this.#owner, job.id, ordinal);
+        if (!changed.changes) throw new AudioJobError('plan_changed');
+        job.workflow_version = 2;
       }
       if (mustPlan) {
         this.#db.prepare('DELETE FROM audio_job_segments WHERE job_id = ? AND ordinal = ?').run(job.id, ordinal);

@@ -5,6 +5,7 @@ import { AnalysisWorker } from "./analysis/worker.ts";
 import { Sessions } from "./auth.ts";
 import { loadConfig } from "./config.ts";
 import { createDatabase } from "./db.ts";
+import { PlaybackSessions } from './tts/playback-sessions.ts';
 import { createHandler } from "./http.ts";
 import { TxtImports } from "./txt-imports.ts";
 import { EpubImports } from './epub-imports.ts';
@@ -118,7 +119,9 @@ export function createApp(env: NodeJS.ProcessEnv = process.env, analyzer?: Analy
     onReplacementDiscard: (id) => sharedAudio.discardReplacement(id),
     autoStart: false,
   });
+  const playback = new PlaybackSessions(env, sessions, plans, bookCast);
   const server = createServer(createHandler({
+    playback,
     db, config, sessions, worker, imports, epubImports, aiSettings, aiJobs, ttsSettings, bookCast, castPlayback,
     sharedAudio, audioJobs, castSuggestions, providerUsage, cleanupProfiles, readingFileGc, readerState, plans, reading, diffs,
     get ttsRouter() { return ttsSettings.managed ? ttsRouter : null; },
@@ -135,6 +138,7 @@ export function createApp(env: NodeJS.ProcessEnv = process.env, analyzer?: Analy
     audioJobs.startScheduler();
     audioCleanup = setInterval(() => {
       try {
+        playback.prune();
         db.prepare('DELETE FROM tts_plan_sessions WHERE expires<=?').run(Date.now());
         if (!ttsSettings.managed) return;
         bookCast.pruneReaderLeases();

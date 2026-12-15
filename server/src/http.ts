@@ -3,6 +3,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { open } from 'node:fs/promises';
 import { pipeline } from 'node:stream/promises';
 import { readableBook, listVisibleBooks } from "./acl.ts";
+import type { PlaybackSessions } from './tts/playback-sessions.ts';
 import { bearerToken, Sessions } from "./auth.ts";
 import type { Config } from "./config.ts";
 import {
@@ -83,6 +84,7 @@ type Ctx = {
   db: DatabaseSync;
   config: Config;
   sessions: Sessions;
+  playback: PlaybackSessions;
   worker: AnalysisWorker;
   imports: TxtImports;
   cleanupProfiles: CleanupProfiles;
@@ -123,6 +125,13 @@ function applyCors(req: IncomingMessage, res: ServerResponse, allowed: string[])
     ? "Authorization, Content-Type, X-Upload-Filename" : "Authorization, Content-Type";
   res.setHeader("Access-Control-Allow-Headers", allowHeaders);
   res.setHeader("Access-Control-Expose-Headers", "X-PBS-Content-Version, X-TTS-Provider, X-PBS-Audio-Rate, X-PBS-Audio-Source, X-PBS-Audio-Format");
+  if (uploadPath?.startsWith('/api/playback-sessions/')) {
+    res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, POST, DELETE, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, Range');
+    res.setHeader('Access-Control-Expose-Headers', 'Content-Range, Accept-Ranges, Content-Length, X-Playback-Revision');
+  } else if (uploadPath?.includes('/listening-processes/')) {
+    res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, If-Match');
+  }
   res.setHeader("Access-Control-Max-Age", "600");
 }
 
@@ -293,7 +302,10 @@ export function createHandler(ctxBase: Omit<Ctx, "req" | "res" | "url" | "user" 
         res.destroy();
         return;
       }
-      if (error instanceof HttpError || error instanceof ImportError || error instanceof CoverError) {
+      res.removeHeader('X-Playback-Revision');
+      if (error instanceof Error && error.message === 'audio_corrupt') {
+        json(res, 409, { error: 'audio_corrupt', code: 'audio_corrupt' });
+      } else if (error instanceof HttpError || error instanceof ImportError || error instanceof CoverError) {
         if (!req.readableEnded) res.setHeader("Connection", "close");
         json(res, error.status, { error: error.message, ...(error instanceof ImportError && error.code ? { code: error.code } : {}) });
       } else if (error instanceof BookDeletionError || error instanceof ReaderStateError || error instanceof TtsUsageError) {
@@ -1008,6 +1020,26 @@ async function route(ctx: Ctx): Promise<void> {
   const path = url.pathname;
   const method = req.method ?? "GET";
 
+  const create = /^\/api\/books\/([^/]+)\/playback-sessions$/.exec(path);
+  const processPath = /^\/api\/books\/([^/]+)\/listening-processes\/([^/]+)$/.exec(path);
+  const media = /^\/api\/playback-sessions\/([^/]+)(?:\/(timeline|audio|next-audio|activity))?$/.exec(path);
+  if (create || processPath || media) {
+    res.setHeader('Cache-Control', 'private, no-store');
+    if (req.headers.origin && !ctx.config.corsOrigins.includes(req.headers.origin) &&
+        req.headers.origin !== 'https://' + req.headers.host && req.headers.origin !== 'http://' + req.headers.host) {
+      throw new HttpError(403, 'origin denied');
+    }
+    if (create && method === 'POST') {
+      json(res, 200, await ctx.playback.open(req, decodeURIComponent(create[1]!), objectBody(ctx), responseSignal(res)));
+    } else if (processPath && (method === 'GET' || method === 'DELETE')) {
+      json(res, 200, ctx.playback.control(req, decodeURIComponent(processPath[1]!), processPath[2]!));
+    } else if (media) {
+      const result = await ctx.playback.resource(req, res, media[1]!, media[2] ?? '', url, objectBody(ctx));
+      if (result) json(res, 200, result);
+    } else throw new HttpError(405, 'method not allowed');
+    return;
+  }
+
   if (path === '/api/admin/tasks' && method === 'GET') {
     routeAdminTasks(ctx, json);
     return;
@@ -1053,6 +1085,7 @@ async function route(ctx: Ctx): Promise<void> {
       source_url: ctx.config.sourceUrl || null,
       license: "AGPL-3.0-only",
       capabilities: {
+        ...(ctx.playback.enabled && { virtual_chapter_v1: true }),
         voices: ctx.ttsSettings.managed ? ctx.ttsSettings.publicVoices().length > 0 : ctx.config.ttsProvider !== 'disabled',
         analysis: true, multi_voice: !ctx.ttsSettings.managed, upstream_sources: false, anchor_speech: true, reading_plan_v1: true,
         tts_provider: ctx.ttsSettings.managed ? 'managed' : ctx.config.ttsProvider,
@@ -1529,9 +1562,14 @@ async function routeBook(ctx: Ctx, method: string, bookId: string, tail: string)
       throw new BookCastError('invalid_anchor', 400);
     }
     const token = { content_version, cast_revision_id };
+    const process = ctx.playback.compat(ctx.req, bookId, user, playback_id, chapter_ordinal);
     atomic(db,()=>{
-      if (state === 'completed') ctx.sharedAudio.finish(bookId, user.id, playback_id, chapter_ordinal, token);
-      else ctx.sharedAudio.touch(bookId, user.id, playback_id, chapter_ordinal, token, state !== 'playing');
+      if (state === 'completed') {
+        const finished = ctx.sharedAudio.finish(bookId, user.id, playback_id, chapter_ordinal, token);
+        if (finished && process && typeof activity.manifest_id === 'string') {
+          db.prepare('INSERT OR IGNORE INTO tts_plan_finished VALUES(?,?,?,?)').run(bookId, user.id, process.id, activity.manifest_id);
+        }
+      } else ctx.sharedAudio.touch(bookId, user.id, process?.id ?? playback_id, chapter_ordinal, token, state !== 'playing');
       ctx.reading.activity({bookId,userId:user.id,playbackId:playback_id,ordinal:chapter_ordinal,mode:'cast'},
         {plan_revision_id:activity.plan_revision_id,manifest_id:activity.manifest_id},cast_revision_id,state);
       ctx.bookCast.readerActivity(user, bookId, token, playback_id, chapter_ordinal, state);
@@ -1645,7 +1683,7 @@ function readCastRange(body: Record<string, unknown>, speak: boolean): BookCastR
   const fields = new Set(['chapter_ordinal', 'source', 'start', 'end', 'content_version', 'cast_revision_id', 'playback_id']);
   fields.add('plan_revision_id');
   fields.add('manifest_id');
-  if (!speak) fields.add('plan_protocol');
+  if (!speak) { fields.add('plan_protocol'); fields.add('listening_process_id'); }
   if ((!speak && body.plan_protocol !== undefined && body.plan_protocol !== 1) ||
       (body.plan_protocol === 1 && !validPlaybackId(body.playback_id)) ||
       (body.plan_revision_id !== undefined && typeof body.plan_revision_id !== 'string') ||
@@ -1658,7 +1696,8 @@ function readCastRange(body: Record<string, unknown>, speak: boolean): BookCastR
       (cast_revision_id !== undefined && typeof cast_revision_id !== 'string')) {
     throw new BookCastError('invalid_anchor', 400);
   }
-  return { chapter_ordinal, source, start, end, content_version, cast_revision_id };
+  return { chapter_ordinal, source, start, end, content_version,
+    cast_revision_id: typeof cast_revision_id === 'string' ? cast_revision_id : undefined };
 }
 
 async function routeBookCast(ctx: Ctx, bookId: string, user: User, speak: boolean) {
@@ -1671,13 +1710,19 @@ async function routeBookCast(ctx: Ctx, bookId: string, user: User, speak: boolea
   const requested = {...range,source:range.source!} as ReadingRange;
   if (!speak) {
     if (playback_id !== undefined && !validPlaybackId(playback_id)) throw new BookCastError('invalid_anchor', 400);
-    const plan = bookCast.planReaderChapter(user, bookId, range, playback_id);
     const modern = body.plan_protocol===1;
     if (modern && range.cast_revision_id!==undefined && plan_revision_id===undefined) throw new PlanConflict();
-    const analysisId=bookCast.getSharedPlayback(user,bookId).analysis_revision_id;
-    const page = ctx.reading.open(binding,requested,claim,modern,{id:plan.cast_revision_id,cacheable:plan.cacheable,analysisId});
-    if (playback_id) sharedAudio.touch(bookId, user.id, playback_id, range.chapter_ordinal, plan);
-    const revisions = modern ? {plan_protocol:1,plan_revision_id:page.plan.id,manifest_id:page.manifest?.id??null} : {};
+    if (body.listening_process_id !== undefined && !modern) throw new BookCastError('invalid_anchor', 400);
+    const prepare = () => {
+      const process = ctx.playback.compat(req, bookId, user, binding.playbackId, range.chapter_ordinal, body.listening_process_id);
+      const plan = bookCast.planReaderChapter(user, bookId, range, binding.playbackId || undefined);
+      const analysisId = bookCast.getSharedPlayback(user,bookId).analysis_revision_id;
+      const page = ctx.reading.open(binding,requested,claim,modern,{id:plan.cast_revision_id,cacheable:plan.cacheable,analysisId});
+      if (binding.playbackId) sharedAudio.touch(bookId, user.id, process?.id ?? binding.playbackId, range.chapter_ordinal, plan);
+      return { plan, page, process };
+    };
+    const { plan, page, process } = body.listening_process_id === undefined ? prepare() : atomic(db, prepare);
+    const revisions = modern ? {...(process && {process_generation: process.generation}),plan_protocol:1,plan_revision_id:page.plan.id,manifest_id:page.manifest?.id??null} : {};
     if (page.plan.origin!=='legacy') {
       json(res,200,{...plan,...revisions,parts:page.parts.map(({start,end,character_id})=>({start,end,character_id:plan.cacheable?character_id:null})),next_offset:page.next_offset});
       return;
@@ -1685,7 +1730,7 @@ async function routeBookCast(ctx: Ctx, bookId: string, user: User, speak: boolea
     const chapter = getChapter(db, bookId, range.chapter_ordinal)!;
     const text = plan.source === 'heading' ? chapter.title : chapter.text;
     const { book } = requireBook(ctx, bookId);
-    const storageChapter = playback_id ? sharedAudio.playbackChapter(plan, user.id, playback_id) : plan;
+    const storageChapter = binding.playbackId ? sharedAudio.playbackChapter(plan, user.id, process?.id ?? binding.playbackId) : plan;
     const cached = plan.cacheable ? sharedAudio.cachedRanges({
       ...storageChapter, start: range.start, end: plan.next_offset ?? range.end,
     }) : [];
@@ -1713,6 +1758,7 @@ async function routeBookCast(ctx: Ctx, bookId: string, user: User, speak: boolea
     json(res, 200, { ...plan, ...revisions, parts });
     return;
   }
+  const process = ctx.playback.compat(req, bookId, user, binding.playbackId, range.chapter_ordinal);
   const { rate, sentence_start } = body;
   if (!range.cast_revision_id || !validPlaybackId(playback_id) ||
       typeof rate !== 'number' || !Number.isFinite(rate) || rate < 0.5 || rate > 2 ||
@@ -1735,6 +1781,7 @@ async function routeBookCast(ctx: Ctx, bookId: string, user: User, speak: boolea
   const beforeAttempt = () => {
     const current = ctx.sessions.authenticate(bearerToken(req.headers.authorization));
     if (current?.id !== user.id) throw new HttpError(401, 'authentication required');
+    if (process) ctx.playback.compat(req, bookId, current, playback_id, range.chapter_ordinal);
     bookCast.assertReaderCurrent(current, bookId, token, playback_id, range.chapter_ordinal);
     if (plan_revision_id!==undefined) ctx.reading.check(binding,claim,token.cast_revision_id);
   };
@@ -1752,7 +1799,7 @@ async function routeBookCast(ctx: Ctx, bookId: string, user: User, speak: boolea
     atomic(db,()=>{
       ctx.reading.activity(binding,claim,token.cast_revision_id,'playing');
       bookCast.readerActivity(user, bookId, token, playback_id, range.chapter_ordinal, 'playing');
-      sharedAudio.touch(bookId, user.id, playback_id, range.chapter_ordinal, token);
+      sharedAudio.touch(bookId, user.id, process?.id ?? playback_id, range.chapter_ordinal, token);
     });
     sharedAudio.recordPlayback(key, user.id, { cacheHit, durationMs: wavDuration(audio.audio) });
     if (actualVoiceId) castPlayback.put(affinity, roleKey, { voiceId: actualVoiceId, sentenceStart: sentence });
@@ -1760,7 +1807,7 @@ async function routeBookCast(ctx: Ctx, bookId: string, user: User, speak: boolea
     res.setHeader('X-PBS-Audio-Source', cacheHit ? 'shared' : 'live');
     replyAudio(res, audio);
   };
-  const storageKey = sharedAudio.playbackChapter(key, user.id, playback_id);
+  const storageKey = sharedAudio.playbackChapter(key, user.id, process?.id ?? playback_id);
   const cached = !result.cacheable || target.temporary ? null : sharedAudio.get(storageKey);
   if (cached) {
     const preserveCache = cached.record.inherited || cached.record.voice_independent;
@@ -1783,7 +1830,7 @@ async function routeBookCast(ctx: Ctx, bookId: string, user: User, speak: boolea
   if (ctx.config.ttsMonthlyCharLimit > 0 && monthlyCharsUsed(db, user.id) + chars > ctx.config.ttsMonthlyCharLimit) {
     throw new HttpError(429, 'monthly TTS character budget exceeded');
   }
-  sharedAudio.touch(bookId, user.id, playback_id, range.chapter_ordinal, token);
+  sharedAudio.touch(bookId, user.id, process?.id ?? playback_id, range.chapter_ordinal, token);
   const pinned = result.cacheable === false ? undefined : sharedAudio.chapterVoice(storageKey, roleKey)?.actual_voice_id;
   const request = {
     voiceId: part.voice_id, bookId, userId: user.id, text, rate: 1, format: DEFAULT_FORMAT, castAssigned: true,

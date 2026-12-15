@@ -1,0 +1,286 @@
+import type { PlaybackSession } from './playbackSession';
+import type { VirtualPart } from './types';
+
+const HZ = 24_000;
+type ChapterMedia = NonNullable<Awaited<ReturnType<PlaybackSession['open']>>>;
+type Activity = Parameters<PlaybackSession['activity']>[0];
+
+/** All times are in original media seconds. Only the element applies playbackRate. */
+export class ChapterAudioPlayer {
+  private media: ChapterMedia;
+  private pausedAt?: number;
+  private reconnect?: AbortController;
+  private readonly player: HTMLAudioElement;
+  private readonly session: PlaybackSession;
+  private readonly mark: (part: VirtualPart) => void;
+  private readonly state: (playing: boolean) => void;
+  private active = false;
+  private lastPart = -1;
+  private previous?: number;
+  private playedMs = 0;
+  private intervals: number[][] = [];
+  private rate: number;
+  private seeking = false;
+  private desired = true;
+  private disposed = false;
+  private fail?: (error: unknown) => void;
+  private url: string;
+  private readonly fallbackRequest = new AbortController();
+  private switching = false;
+
+  private sourceUrl(media: ChapterMedia) {
+    return media.audio instanceof Blob ? URL.createObjectURL(media.audio) : media.audio.url;
+  }
+
+  private releaseSource() {
+    if (this.media.audio instanceof Blob) URL.revokeObjectURL(this.url);
+    else this.media.audio.release();
+  }
+  private readonly canAdvance: () => boolean;
+
+  constructor(session: PlaybackSession, media: ChapterMedia, createAudio: (url: string) => HTMLAudioElement,
+    rate: number, mark: (part: VirtualPart) => void, state: (playing: boolean) => void,
+    canAdvance: () => boolean = () => true) {
+    this.canAdvance = canAdvance;
+    this.session = session;
+    this.media = media;
+    this.rate = rate;
+    this.mark = mark;
+    this.state = state;
+    const { parts, duration, start } = media;
+    if (!parts.length || start < 0 || start >= duration ||
+        parts.some((p,i) => p.index !== i || p.end <= p.start || p.end_sample <= p.start_sample ||
+          p.start_sample !== (parts[i-1]?.end_sample ?? 0)) ||
+        parts.at(-1)!.end_sample !== Math.round(duration * HZ) ||
+        !parts.some(p => p.start_sample === Math.round(start * HZ))) throw new Error('章节音频时间轴与正文不一致。');
+    this.url = this.sourceUrl(media);
+    try {
+      this.player = createAudio(this.url);
+      this.player.playbackRate = rate;
+      if (start > 0) this.player.currentTime = start;
+    } catch (error) {
+      this.releaseSource();
+      throw error;
+    }
+  }
+
+  info() {
+    return { sessionId: this.media.sid, position: this.sample() / HZ, duration: this.media.duration,
+      measuredFraction: 1, playbackRate: this.rate };
+  }
+
+  private sample() {
+    const end = this.media.parts.at(-1)!.end_sample;
+    return Math.max(0, Math.min(end, Math.round(this.player.currentTime * HZ)));
+  }
+
+  private partAt(position: number) {
+    const { parts } = this.media;
+    let low = 0, high = parts.length - 1;
+    while (low < high) {
+      const mid = (low + high) >>> 1;
+      if (parts[mid]!.end_sample <= position) low = mid + 1;
+      else high = mid;
+    }
+    return parts[low]!;
+  }
+
+  private observe() {
+    if (!this.active || this.seeking || this.player.seeking || this.disposed) return;
+    const now = this.sample();
+    if (this.previous !== undefined && now > this.previous) {
+      const last = this.intervals.at(-1);
+      if (last && last[1] === this.previous) last[1] = now;
+      else this.intervals.push([this.previous, now]);
+      this.playedMs += (now - this.previous) / 24 / this.rate;
+    }
+    this.previous = now;
+    if (!this.player.ended && this.desired && this.canAdvance() &&
+        this.media.duration - now / HZ <= 60 * this.rate) this.media.prepareNext?.();
+    const part = this.partAt(now);
+    if (part.index !== this.lastPart && !this.player.ended) {
+      this.lastPart = part.index;
+      this.mark(part);
+    }
+  }
+
+  private async report(state: Activity) {
+    const intervals = this.intervals.splice(0, 256);
+    try {
+      await this.session.activity(state, this.sample(), Math.round(this.playedMs), intervals);
+    } catch (error) {
+      this.intervals.unshift(...intervals);
+      throw error;
+    }
+  }
+
+  setRate(rate: number) {
+    this.observe();
+    this.player.playbackRate = rate;
+    this.rate = rate;
+  }
+
+  seek(seconds: number) {
+    if (!Number.isFinite(seconds) || this.disposed) return false;
+    this.observe();
+    this.previous = undefined;
+    this.seeking = true;
+    const target = Math.round(Math.max(0, Math.min(seconds, this.media.duration)) * HZ);
+    try {
+      this.player.currentTime = target / HZ;
+      return true;
+    } catch {
+      this.seeking = false;
+      return false;
+    }
+  }
+
+  step(direction: -1 | 1) {
+    const current = this.partAt(this.sample());
+    const parts = this.media.parts;
+    const same = (a: VirtualPart, b: VirtualPart) => a.source === b.source && a.sentence_start === b.sentence_start;
+    let index = current.index + direction;
+    while (parts[index] && same(current, parts[index]!)) index += direction;
+    if (!parts[index]) return false;
+    while (index > 0 && same(parts[index]!, parts[index - 1]!)) index--;
+    return this.seek(parts[index]!.start_sample / HZ);
+  }
+
+  pause() {
+    this.desired = false;
+    this.reconnect?.abort();
+    this.player.pause();
+  }
+
+  async resume() {
+    if (this.disposed) return false;
+    this.desired = true;
+    if (this.pausedAt && Date.now() - this.pausedAt >= 240_000 && this.media.reopen) {
+      // Reacquire a bounded, authorized resource before resuming an expired paused lease.
+      const request = this.reconnect = new AbortController();
+      const position = this.sample();
+      try {
+        const next = await this.media.reopen(this.partAt(position), request.signal);
+        if (this.disposed || request.signal.aborted || !this.desired) return false;
+        if (!next || JSON.stringify(next.parts) !== JSON.stringify(this.media.parts)) throw new Error('章节已变化，请重新开始朗读。');
+        this.releaseSource();
+        this.media = next;
+        this.url = this.sourceUrl(next);
+        this.player.src = this.url;
+        this.player.playbackRate = this.rate;
+        this.player.currentTime = position / HZ;
+        this.playedMs = 0;
+        this.intervals = [];
+        this.previous = undefined;
+        this.pausedAt = undefined;
+      } catch (error) {
+        if (!request.signal.aborted) this.fail?.(error);
+        return false;
+      } finally {
+        if (this.reconnect === request) this.reconnect = undefined;
+      }
+    }
+    try {
+      await this.player.play();
+      return !this.disposed && this.desired && !this.player.paused;
+    } catch {
+      if (!this.disposed) this.state(false);
+      return false;
+    }
+  }
+
+  async run(signal: AbortSignal) {
+    const { player } = this;
+    let heartbeat: ReturnType<typeof setInterval> | undefined;
+    const events = new AbortController();
+    const session = typeof navigator !== 'undefined'
+      ? (navigator as Navigator & { audioSession?: { type: string } }).audioSession : undefined;
+    const priorType = session?.type;
+    try {
+      if (session && priorType === 'auto') session.type = 'playback';
+    } catch { /* Optional platform hint. */ }
+    try {
+      await new Promise<void>((resolve, reject) => {
+        this.fail = reject;
+        const listen = (name: string, handler: () => void) => player.addEventListener(name, () => {
+          try { handler(); } catch (e) { reject(e); }
+        }, { signal: events.signal });
+        signal.throwIfAborted();
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true, signal: events.signal });
+        const notify = (state: Activity) => { void this.report(state).catch(reject); };
+        listen('playing', () => {
+          if (!this.desired || signal.aborted) { player.pause(); return; }
+          this.active = true;
+          this.pausedAt = undefined;
+          this.state(true);
+          this.observe();
+          notify('playing');
+        });
+        listen('timeupdate', () => this.observe());
+        listen('seeking', () => { this.seeking = true; this.previous = undefined; });
+        listen('seeked', () => { this.seeking = false; this.observe(); });
+        listen('pause', () => {
+          if (player.ended || !player.paused || player.error || this.switching) return;
+          this.observe();
+          this.previous = undefined;
+          this.active = this.desired = false;
+          this.pausedAt = Date.now();
+          this.state(false);
+          notify('paused');
+        });
+        // Some WebKit versions bypass the worker for native media despite a successful fetch probe.
+        // Keep the same element and recover exactly once via the authenticated complete WAV.
+        const recover = async () => {
+          if (this.switching || this.disposed || signal.aborted) return;
+          const source = this.media.audio;
+          if (source instanceof Blob) throw new Error('章节音频播放失败。');
+          this.switching = true;
+          const position = this.previous ?? Math.max(this.sample(), Math.round(this.media.start * HZ));
+          this.active = false;
+          source.release();
+          const audio = await source.fallback(AbortSignal.any([signal, this.fallbackRequest.signal]));
+          if (this.disposed || signal.aborted) return;
+          this.media = { ...this.media, audio };
+          this.url = this.sourceUrl(this.media);
+          player.src = this.url;
+          player.playbackRate = this.rate;
+          player.currentTime = position / HZ;
+          this.switching = false;
+          if (this.desired) await this.resume();
+        };
+        listen('error', () => { void recover().catch(reject); });
+        listen('ended', () => {
+          if (!player.ended) return;
+          this.observe();
+          resolve();
+        });
+        heartbeat = setInterval(() => {
+          if (this.active && !player.paused) { this.observe(); notify('playing'); }
+        }, 30_000);
+        void player.play().catch(error => {
+          if (this.desired && !this.active && !signal.aborted) {
+            if (error?.name === 'NotAllowedError') { this.desired = false; this.state(false); }
+            else if (!(this.media.audio instanceof Blob)) void recover().catch(reject);
+            else reject(error);
+          }
+        });
+      });
+      signal.throwIfAborted();
+      await this.report('completed'); // The server alone determines whether all required audio was heard.
+    } finally {
+      this.disposed = true;
+      this.fallbackRequest.abort();
+      this.reconnect?.abort();
+      this.fail = undefined;
+      clearInterval(heartbeat);
+      events.abort();
+      try {
+        if (priorType === 'auto' && session?.type === 'playback') session.type = priorType;
+      } catch { /* The browser manages its own audio session. */ }
+      player.pause();
+      player.removeAttribute('src');
+      player.load();
+      this.releaseSource();
+    }
+  }
+}

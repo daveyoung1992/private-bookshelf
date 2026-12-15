@@ -421,7 +421,7 @@ export class AiJobs {
     };
   }
 
-  getCastAnalysis(bookId: string): AiCastAnalysis | null {
+  private currentCastJob(bookId: string) {
     const published = this.getPublishedRevision(bookId);
     const job = this.db.prepare(`SELECT j.id FROM books b
       JOIN ai_analysis_jobs j ON j.book_id = b.id AND j.content_hash = b.content_hash AND j.content_version = b.content_version
@@ -431,10 +431,21 @@ export class AiJobs {
       ) ORDER BY j.rowid DESC LIMIT 1`).get(bookId, published?.id ?? null, published?.id ?? null, published?.id ?? null);
     if (!job) return null;
     const jobId = job.id as string;
+    return { jobId, published, id: published?.id ?? `progressive:${jobId}` };
+  }
+
+  getCastAnalysisId(bookId: string): string | null {
+    return this.currentCastJob(bookId)?.id ?? null;
+  }
+
+  getCastAnalysis(bookId: string): AiCastAnalysis | null {
+    const binding = this.currentCastJob(bookId);
+    if (!binding) return null;
+    const { jobId, published, id } = binding;
     const completedChapterIds = this.db.prepare(`SELECT chapter_id FROM ai_analysis_chapters
       WHERE job_id = ? AND candidate_json IS NOT NULL ORDER BY ordinal`).all(jobId).map((row) => row.chapter_id as string);
     return {
-      id: published?.id ?? `progressive:${jobId}`,
+      id,
       completedChapterIds,
       read: published?.read ?? (() => mergeChapters(jobId, this.chapterCandidates(jobId, completedChapterIds.length))),
     };
