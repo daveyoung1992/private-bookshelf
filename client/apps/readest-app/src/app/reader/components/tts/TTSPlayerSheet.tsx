@@ -529,6 +529,11 @@ const TTSPlayerSheet = ({
             {sectionLabel && (
               <span className='text-base-content/70 line-clamp-1 text-sm'>{sectionLabel}</span>
             )}
+            {isPrivateMode && selectedVoice === BOOK_CAST_VOICE && (
+              <span className='badge badge-sm badge-outline mt-1' role='status'>
+                {hasTimeline ? '整章播放' : '逐段播放'}
+              </span>
+            )}
           </div>
           {hasTimeline ? (
             <TTSScrubber

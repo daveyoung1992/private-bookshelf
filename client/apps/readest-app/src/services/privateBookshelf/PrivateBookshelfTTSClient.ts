@@ -75,6 +75,7 @@ async function queryPlan<T>(request: Promise<T>): Promise<T> {
 
 function planErrorMessage(error: unknown): string | undefined {
   if (!(error instanceof ApiError)) return;
+  if (error.status === 401) return '登录已过期，请返回书架重新登录。';
   switch (error.code) {
     case 'plan_changed': return '朗读计划已更新。请再按播放，从当前句重试。';
     case 'invalid_anchor':

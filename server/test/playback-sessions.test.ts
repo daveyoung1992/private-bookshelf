@@ -266,6 +266,21 @@ test('playback sessions serve generated chapters through the authenticated virtu
     assert.equal((await json<{ completed: boolean }>(await report(reopened.sid, { ...partial, sequence: 2, played_ms: 180 }))).completed, true);
   });
 
+  await t.test('an untracked login must sign in again and cannot fall back to per-clip synthesis', async () => {
+    const token = await loginReaderAgain();
+    const isolated = await openVirtual(createBody(), token);
+    const lost = app.db.prepare('DELETE FROM session_families WHERE family=(SELECT family FROM media_chapters WHERE sid=?)')
+      .run(isolated.sid);
+    assert.equal(lost.changes, 1);
+    await expectStatus(await app.request('/api/books', auth(token)), 401);
+    await expectStatus(await open(createBody(), token), 401);
+    await expectStatus(await app.request(isolated.audio_path, auth(token)), 401);
+    await expectStatus(await send(bookPath + '/book-cast/plan', token, {}), 401);
+    const fresh = await openVirtual(createBody(), await loginReaderAgain());
+    assert.equal(fresh.mode, 'virtual');
+    await expectStatus(await app.request(fresh.audio_path, auth(reader)), 404);
+  });
+
   await t.test('logout closes even a previously buffered chapter session', async () => {
     const token = await loginReaderAgain();
     const session = await json<{sid: string}>(await open(createBody(), token));

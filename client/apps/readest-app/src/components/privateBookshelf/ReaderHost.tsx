@@ -167,7 +167,9 @@ export default function ReaderHost() {
     };
     void open().catch((error: unknown) => {
       if (signal.aborted) return;
-      if (isBookContentVersionConflict(error)) {
+      if (error instanceof ApiError && error.status === 401) {
+        report('登录已过期，请返回书架重新登录。', true);
+      } else if (isBookContentVersionConflict(error)) {
         reportContentVersionConflict();
       } else {
         report('无法打开这本书，请检查登录状态与书籍权限。', true);

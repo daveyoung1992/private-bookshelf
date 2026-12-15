@@ -115,7 +115,7 @@ export class PlaybackSessions {
   }
 
   private owner(req: IncomingMessage, bookId?: string): Owner {
-    const owner = this.sessions.authenticateMedia(bearerToken(req.headers.authorization));
+    const owner = this.sessions.authenticateSession(bearerToken(req.headers.authorization));
     if (!owner) throw new PlanConflict('authentication_required', 401);
     if (bookId && !readableBook(this.db, owner.user, bookId)) throw missing();
     return owner;
@@ -224,13 +224,6 @@ export class PlaybackSessions {
   }
 
   async open(req: IncomingMessage, book: string, body: Input, signal: AbortSignal) {
-    // Old logins may keep using the authenticated clip protocol until the next sign-in.
-    const access = bearerToken(req.headers.authorization);
-    const authenticated = this.sessions.authenticate(access);
-    if (authenticated && !this.sessions.authenticateMedia(access)) {
-      if (!readableBook(this.db, authenticated, book)) throw missing();
-      return empty('mode_disabled');
-    }
     const owner = this.owner(req, book);
     if (!this.enabled) return empty('mode_disabled');
     const { request_id, playback_id, chapter_ordinal: ordinal, content_version, reader_version, cast_revision_id: castId,

@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { createHash, randomBytes } from "node:crypto";
+import { createHash } from "node:crypto";
 import { test } from "node:test";
 import { Sessions, revokeUserSessions } from "../src/auth.ts";
 import { loadConfig } from "../src/config.ts";
-import { createDatabase, findUserByUsername } from "../src/db.ts";
+import { createDatabase } from "../src/db.ts";
 
 const config = loadConfig({ PBS_DB_PATH: ":memory:", PBS_TTS_PROVIDER: "mock" });
 
@@ -27,7 +27,7 @@ function familyRows(db: ReturnType<typeof createDatabase>, family: string) {
   return {
     sessions: (db.prepare("SELECT COUNT(*) AS n FROM sessions WHERE family = ?").get(family) as { n: number }).n,
     consumed: (db.prepare("SELECT COUNT(*) AS n FROM session_consumed_refresh WHERE family = ?").get(family) as { n: number }).n,
-    media: (db.prepare("SELECT COUNT(*) AS n FROM session_media_families WHERE family = ?").get(family) as { n: number }).n,
+    registered: (db.prepare("SELECT COUNT(*) AS n FROM session_families WHERE family = ?").get(family) as { n: number }).n,
   };
 }
 
@@ -35,21 +35,21 @@ test("new logins persist consumed refresh hashes without plaintext tokens", (t) 
   const db = setup(t);
   const sessions = new Sessions(db);
   const first = adminLogin(sessions);
-  const firstMedia = sessions.authenticateMedia(first.accessToken);
+  const firstMedia = sessions.authenticateSession(first.accessToken);
   assert.ok(firstMedia);
   assert.equal(firstMedia.user.id, sessions.authenticate(first.accessToken)?.id);
   assert.match(firstMedia.family, /^[a-f0-9]{64}$/);
-  assert.equal(sessions.authenticateMedia(undefined), null);
-  assert.equal(sessions.authenticateMedia("not-a-token"), null);
-  assert.equal(sessions.authenticateMedia(first.refreshToken), null);
+  assert.equal(sessions.authenticateSession(undefined), null);
+  assert.equal(sessions.authenticateSession("not-a-token"), null);
+  assert.equal(sessions.authenticateSession(first.refreshToken), null);
   assert.equal(sessions.authenticate(first.refreshToken), null);
 
   const second = sessions.rotate(first.refreshToken);
   assert.ok(second);
   const third = sessions.rotate(second.refreshToken);
   assert.ok(third);
-  assert.equal(sessions.authenticateMedia(third.accessToken)?.family, firstMedia.family);
-  assert.equal(sessions.authenticateMedia(first.accessToken)?.family, firstMedia.family);
+  assert.equal(sessions.authenticateSession(third.accessToken)?.family, firstMedia.family);
+  assert.equal(sessions.authenticateSession(first.accessToken)?.family, firstMedia.family);
 
   const consumed = db.prepare(`SELECT token_hash, family, user_id FROM session_consumed_refresh
     ORDER BY consumed_at, token_hash`).all() as Array<{ token_hash: string; family: string; user_id: string }>;
@@ -61,12 +61,12 @@ test("new logins persist consumed refresh hashes without plaintext tokens", (t) 
     assert.equal(row.family, firstMedia.family);
     assert.equal(row.user_id, firstMedia.user.id);
   }
-  assert.equal(familyRows(db, firstMedia.family).media, 1);
+  assert.equal(familyRows(db, firstMedia.family).registered, 1);
 
   const dump = JSON.stringify({
     sessions: db.prepare("SELECT token_hash, rotated_from, family FROM sessions").all(),
     consumed: db.prepare("SELECT token_hash, family, user_id FROM session_consumed_refresh").all(),
-    mediaFamilies: db.prepare("SELECT family, user_id FROM session_media_families").all(),
+    loginFamilies: db.prepare("SELECT family, user_id FROM session_families").all(),
   });
   for (const token of [first.accessToken, first.refreshToken, second.accessToken, second.refreshToken,
     third.accessToken, third.refreshToken]) {
@@ -80,11 +80,11 @@ test("replaying the earliest refresh token after multiple rotations revokes its 
   const first = adminLogin(sessions);
   const rotatedOnce = sessions.rotate(first.refreshToken)!;
   const rotatedTwice = sessions.rotate(rotatedOnce.refreshToken)!;
-  const firstFamily = sessions.authenticateMedia(rotatedTwice.accessToken)!.family;
+  const firstFamily = sessions.authenticateSession(rotatedTwice.accessToken)!.family;
 
   const independent = adminLogin(sessions);
   const independentRotated = sessions.rotate(independent.refreshToken)!;
-  const independentFamily = sessions.authenticateMedia(independentRotated.accessToken)!.family;
+  const independentFamily = sessions.authenticateSession(independentRotated.accessToken)!.family;
   assert.notEqual(independentFamily, firstFamily);
 
   const revoked: string[] = [];
@@ -93,21 +93,21 @@ test("replaying the earliest refresh token after multiple rotations revokes its 
   assert.equal(sessions.rotate(first.refreshToken), null);
   assert.deepEqual(revoked, [firstFamily]);
   assert.equal(sessions.authenticate(rotatedTwice.accessToken), null);
-  assert.equal(sessions.authenticateMedia(rotatedTwice.accessToken), null);
+  assert.equal(sessions.authenticateSession(rotatedTwice.accessToken), null);
   assert.equal(sessions.authenticate(rotatedOnce.accessToken), null);
   assert.equal(sessions.rotate(rotatedTwice.refreshToken), null);
-  assert.deepEqual(familyRows(db, firstFamily), { sessions: 0, consumed: 0, media: 0 });
+  assert.deepEqual(familyRows(db, firstFamily), { sessions: 0, consumed: 0, registered: 0 });
 
   // A repeat replay is already revoked and must not fire the callback again.
   assert.equal(sessions.rotate(first.refreshToken), null);
   assert.deepEqual(revoked, [firstFamily]);
 
   assert.ok(sessions.authenticate(independentRotated.accessToken));
-  assert.equal(sessions.authenticateMedia(independentRotated.accessToken)?.family, independentFamily);
+  assert.equal(sessions.authenticateSession(independentRotated.accessToken)?.family, independentFamily);
   const nextIndependent = sessions.rotate(independentRotated.refreshToken);
   assert.ok(nextIndependent);
-  assert.equal(sessions.authenticateMedia(nextIndependent.accessToken)?.family, independentFamily);
-  assert.equal(familyRows(db, independentFamily).media, 1);
+  assert.equal(sessions.authenticateSession(nextIndependent.accessToken)?.family, independentFamily);
+  assert.equal(familyRows(db, independentFamily).registered, 1);
 });
 
 test("logout revokes the whole family, including all rotated successors, atomically", (t) => {
@@ -116,10 +116,10 @@ test("logout revokes the whole family, including all rotated successors, atomica
   const first = adminLogin(sessions);
   const rotatedOnce = sessions.rotate(first.refreshToken)!;
   const rotatedTwice = sessions.rotate(rotatedOnce.refreshToken)!;
-  const family = sessions.authenticateMedia(rotatedTwice.accessToken)!.family;
+  const family = sessions.authenticateSession(rotatedTwice.accessToken)!.family;
 
   const independent = adminLogin(sessions);
-  const independentFamily = sessions.authenticateMedia(independent.accessToken)!.family;
+  const independentFamily = sessions.authenticateSession(independent.accessToken)!.family;
   assert.notEqual(independentFamily, family);
 
   const revoked: string[] = [];
@@ -136,16 +136,16 @@ test("logout revokes the whole family, including all rotated successors, atomica
   assert.equal(rowsGoneDuringCallback, true, "callback runs after deletes inside the revocation transaction");
   assert.equal(sessions.authenticate(first.accessToken), null);
   assert.equal(sessions.authenticate(rotatedTwice.accessToken), null);
-  assert.equal(sessions.authenticateMedia(rotatedTwice.accessToken), null);
+  assert.equal(sessions.authenticateSession(rotatedTwice.accessToken), null);
   assert.equal(sessions.rotate(rotatedTwice.refreshToken), null);
-  assert.deepEqual(familyRows(db, family), { sessions: 0, consumed: 0, media: 0 });
+  assert.deepEqual(familyRows(db, family), { sessions: 0, consumed: 0, registered: 0 });
 
   // Invalid logout tokens and the other login are untouched.
   sessions.logout("not-a-token");
   sessions.logout(undefined);
   assert.deepEqual(revoked, [family]);
   assert.ok(sessions.authenticate(independent.accessToken));
-  assert.equal(sessions.authenticateMedia(independent.accessToken)?.family, independentFamily);
+  assert.equal(sessions.authenticateSession(independent.accessToken)?.family, independentFamily);
   assert.equal(familyRows(db, independentFamily).sessions, 2);
 });
 
@@ -154,27 +154,27 @@ test("onFamilyRevoked failures roll back logout and replay revocation", (t) => {
   const sessions = new Sessions(db);
   const first = adminLogin(sessions);
   const second = sessions.rotate(first.refreshToken)!;
-  const family = sessions.authenticateMedia(second.accessToken)!.family;
+  const family = sessions.authenticateSession(second.accessToken)!.family;
 
   sessions.onFamilyRevoked = () => {
     throw new Error("media cleanup failed");
   };
   assert.throws(() => sessions.logout(second.accessToken), /media cleanup failed/);
-  assert.equal(sessions.authenticateMedia(second.accessToken)?.family, family);
+  assert.equal(sessions.authenticateSession(second.accessToken)?.family, family);
   assert.ok(familyRows(db, family).sessions > 0);
-  assert.equal(familyRows(db, family).media, 1);
+  assert.equal(familyRows(db, family).registered, 1);
 
   const third = sessions.rotate(second.refreshToken);
   assert.ok(third);
   assert.throws(() => sessions.rotate(first.refreshToken), /media cleanup failed/);
-  assert.equal(sessions.authenticateMedia(third.accessToken)?.family, family);
+  assert.equal(sessions.authenticateSession(third.accessToken)?.family, family);
   assert.equal(sessions.rotate(third.refreshToken)?.accessToken !== undefined, true);
 
   const revoked: string[] = [];
   sessions.onFamilyRevoked = (revokedFamily) => revoked.push(revokedFamily);
   assert.equal(sessions.rotate(first.refreshToken), null);
   assert.deepEqual(revoked, [family]);
-  assert.equal(sessions.authenticateMedia(third.accessToken), null);
+  assert.equal(sessions.authenticateSession(third.accessToken), null);
 });
 
 test("prune cleans expired families and consumed rows while keeping active logins usable", (t) => {
@@ -182,11 +182,11 @@ test("prune cleans expired families and consumed rows while keeping active login
   const sessions = new Sessions(db);
   const expired = adminLogin(sessions);
   const expiredNext = sessions.rotate(expired.refreshToken)!;
-  const expiredFamily = sessions.authenticateMedia(expiredNext.accessToken)!.family;
+  const expiredFamily = sessions.authenticateSession(expiredNext.accessToken)!.family;
 
   const active = adminLogin(sessions);
   const activeNext = sessions.rotate(active.refreshToken)!;
-  const activeFamily = sessions.authenticateMedia(activeNext.accessToken)!.family;
+  const activeFamily = sessions.authenticateSession(activeNext.accessToken)!.family;
   assert.notEqual(activeFamily, expiredFamily);
 
   const revoked: string[] = [];
@@ -197,82 +197,51 @@ test("prune cleans expired families and consumed rows while keeping active login
 
   assert.ok(sessions.prune() > 0);
   assert.deepEqual(revoked, [expiredFamily]);
-  assert.deepEqual(familyRows(db, expiredFamily), { sessions: 0, consumed: 0, media: 0 });
-  assert.equal(sessions.authenticateMedia(expiredNext.accessToken), null);
+  assert.deepEqual(familyRows(db, expiredFamily), { sessions: 0, consumed: 0, registered: 0 });
+  assert.equal(sessions.authenticateSession(expiredNext.accessToken), null);
   assert.equal(sessions.rotate(expiredNext.refreshToken), null);
 
-  assert.equal(sessions.authenticateMedia(activeNext.accessToken)?.family, activeFamily);
-  assert.equal(sessions.authenticateMedia(active.accessToken)?.family, activeFamily);
+  assert.equal(sessions.authenticateSession(activeNext.accessToken)?.family, activeFamily);
+  assert.equal(sessions.authenticateSession(active.accessToken)?.family, activeFamily);
 
   // Expired consumed rows are cleaned even while the family still authenticates.
   db.prepare("UPDATE session_consumed_refresh SET expires_at = ? WHERE family = ?").run(past, activeFamily);
   assert.ok(sessions.prune() >= 0);
   assert.equal(familyRows(db, activeFamily).consumed, 0);
-  assert.equal(sessions.authenticateMedia(activeNext.accessToken)?.family, activeFamily);
+  assert.equal(sessions.authenticateSession(activeNext.accessToken)?.family, activeFamily);
 
   const future = Date.now() + 8 * 24 * 60 * 60 * 1000;
   assert.ok(sessions.prune(future) > 0);
   assert.ok(revoked.includes(activeFamily));
-  assert.deepEqual(familyRows(db, activeFamily), { sessions: 0, consumed: 0, media: 0 });
+  assert.deepEqual(familyRows(db, activeFamily), { sessions: 0, consumed: 0, registered: 0 });
   assert.equal(sessions.authenticate(activeNext.accessToken), null);
-  assert.equal(sessions.authenticateMedia(activeNext.accessToken), null);
+  assert.equal(sessions.authenticateSession(activeNext.accessToken), null);
 });
 
-test("historical families keep old authentication but never gain media capability", (t) => {
+test("upgrading keeps tracked logins and rejects incomplete login chains consistently", (t) => {
   const db = setup(t);
-  const admin = findUserByUsername(db, config.adminUsername)!;
-  const now = Date.now();
-  const timestamp = new Date(now).toISOString();
-  const insertSession = db.prepare(`INSERT INTO sessions
-    (token_hash, user_id, kind, expires_at, created_at, rotated_from, family)
-    VALUES (?, ?, ?, ?, ?, ?, ?)`);
-
-  const legacyAccess = randomBytes(32).toString("base64url");
-  const legacyRefresh = randomBytes(32).toString("base64url");
-  const legacyFamily = sha256(legacyRefresh);
-  insertSession.run(sha256(legacyAccess), admin.id, "access", now + 60_000, timestamp, null, legacyFamily);
-  insertSession.run(sha256(legacyRefresh), admin.id, "refresh", now + 60_000, timestamp, null, legacyFamily);
-
-  const oldConsumed = randomBytes(32).toString("base64url");
-  const oneHopAccess = randomBytes(32).toString("base64url");
-  const oneHopRefresh = randomBytes(32).toString("base64url");
-  const oneHopFamily = sha256(oneHopRefresh);
-  insertSession.run(sha256(oneHopAccess), admin.id, "access", now + 60_000, timestamp, null, oneHopFamily);
-  insertSession.run(sha256(oneHopRefresh), admin.id, "refresh", now + 60_000, timestamp, sha256(oldConsumed), oneHopFamily);
+  const initial = new Sessions(db);
+  const good = adminLogin(initial);
+  const current = initial.rotate(good.refreshToken)!;
+  const untracked = adminLogin(initial);
+  const old = initial.rotate(untracked.refreshToken)!;
+  const family = initial.authenticateSession(current.accessToken)!.family;
+  db.prepare('DELETE FROM session_families WHERE family=?').run(sha256(untracked.refreshToken));
+  db.exec('ALTER TABLE session_families RENAME TO session_media_families');
 
   const sessions = new Sessions(db);
-  assert.equal(sessions.authenticate(legacyAccess)?.id, admin.id);
-  assert.equal(sessions.authenticateMedia(legacyAccess), null);
-  assert.equal(sessions.authenticate(oneHopAccess)?.id, admin.id);
-  assert.equal(sessions.authenticateMedia(oneHopAccess), null);
-  assert.equal(familyRows(db, legacyFamily).media, 0);
-
-  const rotated = sessions.rotate(legacyRefresh);
-  assert.ok(rotated);
-  assert.equal(sessions.authenticate(rotated.accessToken)?.id, admin.id);
-  assert.equal(sessions.authenticateMedia(rotated.accessToken), null, "rotation cannot upgrade a legacy family");
-  assert.equal(sessions.authenticateMedia(legacyAccess), null);
-  assert.equal(familyRows(db, legacyFamily).media, 0);
-  assert.equal(familyRows(db, legacyFamily).consumed, 1);
-
-  const fresh = adminLogin(sessions);
-  const freshMedia = sessions.authenticateMedia(fresh.accessToken);
-  assert.ok(freshMedia);
-  assert.equal(freshMedia.user.id, admin.id);
-  assert.notEqual(freshMedia.family, legacyFamily);
-
-  const revoked: string[] = [];
-  sessions.onFamilyRevoked = (family) => revoked.push(family);
-  assert.equal(sessions.rotate(legacyRefresh), null);
-  assert.ok(revoked.includes(legacyFamily));
-  assert.equal(sessions.authenticateMedia(rotated.accessToken), null);
-  assert.equal(sessions.authenticateMedia(fresh.accessToken)?.family, freshMedia.family);
-
-  // A pre-upgrade single-hop chain can still be revoked via rotated_from.
-  assert.equal(sessions.rotate(oldConsumed), null);
-  assert.ok(revoked.includes(oneHopFamily));
-  assert.equal(sessions.authenticate(oneHopAccess), null);
-  assert.equal(sessions.authenticateMedia(fresh.accessToken)?.family, freshMedia.family);
+  assert.equal(sessions.authenticate(old.accessToken), null);
+  assert.equal(sessions.authenticateSession(old.accessToken), null);
+  assert.equal(sessions.rotate(old.refreshToken), null);
+  assert.equal(sessions.authenticateSession(current.accessToken)?.family, family);
+  assert.ok(sessions.authenticate(current.accessToken));
+  const next = sessions.rotate(current.refreshToken)!;
+  assert.equal(sessions.authenticateSession(next.accessToken)?.family, family);
+  assert.equal(sessions.rotate(good.refreshToken), null);
+  assert.equal(sessions.authenticate(next.accessToken), null);
+  const signedIn = adminLogin(sessions);
+  assert.ok(sessions.authenticateSession(signedIn.accessToken));
+  assert.equal(db.prepare('PRAGMA foreign_key_check').all().length, 0);
 });
 
 test("account-wide revocation deletes every family and invokes the callback", (t) => {
@@ -281,8 +250,8 @@ test("account-wide revocation deletes every family and invokes the callback", (t
   const first = adminLogin(sessions);
   const firstNext = sessions.rotate(first.refreshToken)!;
   const second = adminLogin(sessions);
-  const firstFamily = sessions.authenticateMedia(firstNext.accessToken)!.family;
-  const secondFamily = sessions.authenticateMedia(second.accessToken)!.family;
+  const firstFamily = sessions.authenticateSession(firstNext.accessToken)!.family;
+  const secondFamily = sessions.authenticateSession(second.accessToken)!.family;
   assert.notEqual(firstFamily, secondFamily);
 
   const revoked: string[] = [];
@@ -291,9 +260,9 @@ test("account-wide revocation deletes every family and invokes the callback", (t
   revokeUserSessions(db, user.id);
 
   assert.deepEqual(new Set(revoked), new Set([firstFamily, secondFamily]));
-  assert.deepEqual(familyRows(db, firstFamily), { sessions: 0, consumed: 0, media: 0 });
-  assert.deepEqual(familyRows(db, secondFamily), { sessions: 0, consumed: 0, media: 0 });
+  assert.deepEqual(familyRows(db, firstFamily), { sessions: 0, consumed: 0, registered: 0 });
+  assert.deepEqual(familyRows(db, secondFamily), { sessions: 0, consumed: 0, registered: 0 });
   assert.equal(sessions.authenticate(firstNext.accessToken), null);
-  assert.equal(sessions.authenticateMedia(second.accessToken), null);
+  assert.equal(sessions.authenticateSession(second.accessToken), null);
   assert.equal(sessions.rotate(firstNext.refreshToken), null);
 });

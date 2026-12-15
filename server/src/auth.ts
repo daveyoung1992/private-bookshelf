@@ -13,9 +13,8 @@ import type { PublicUser, User } from "./types.ts";
  * other than login/refresh.
  *
  * Consumed refresh token hashes are retained with their family id in SQLite
- * so replay detection still works after multiple rotations. Families created
- * before that tracking existed remain valid for ordinary authentication but
- * are not eligible for media authentication until the user logs in again.
+ * so replay detection still works after multiple rotations. All authenticated
+ * endpoints share the same login family and revocation checks.
  */
 type LoginSession = {
   accessToken: string;
@@ -24,7 +23,7 @@ type LoginSession = {
   user: PublicUser;
 };
 
-type MediaAuthentication = {
+type AuthenticatedSession = {
   user: User;
   family: string;
 };
@@ -83,48 +82,29 @@ export class Sessions {
     insert.run(hash(refreshToken), user.id, "refresh", now + this.refreshTtlMs, timestamp,
       context?.rotatedFrom ?? null, family);
     if (!context) {
-      // Only families born after consumed-token tracking exists are eligible
-      // for media authentication. Rotating a historical family keeps it
-      // historical because its earlier consumed tokens cannot be recovered.
-      this.db.prepare(`INSERT OR IGNORE INTO session_media_families
+      this.db.prepare(`INSERT INTO session_families
         (family, user_id, created_at) VALUES (?, ?, ?)`).run(family, user.id, timestamp);
     }
     return { accessToken, refreshToken, accessExpiresInMs: this.accessTtlMs, user: publicUser(user) };
   }
 
   authenticate(token: string | undefined): User | null {
-    if (!token) return null;
-    const row = this.db.prepare(`SELECT user_id, expires_at FROM sessions
-      WHERE token_hash = ? AND kind = 'access'`).get(hash(token)) as
-      | { user_id: string; expires_at: number } | undefined;
-    if (!row) return null;
-    if (row.expires_at <= Date.now()) {
-      this.db.prepare("DELETE FROM sessions WHERE token_hash = ?").run(hash(token));
-      return null;
-    }
-    const user = findUserById(this.db, row.user_id);
-    return user && !user.disabled ? user : null;
+    return this.authenticateSession(token)?.user ?? null;
   }
 
-  /**
-   * Internal-only authentication for media resources. Returns the verified
-   * login family so callers can bind media sessions to it. Historical families
-   * without reliable consumed-token tracking are deliberately rejected.
-   */
-  authenticateMedia(token: string | undefined): MediaAuthentication | null {
+  /** Media resources use the same identity as the shelf, with the family retained for ownership checks. */
+  authenticateSession(token: string | undefined): AuthenticatedSession | null {
     if (!token) return null;
     const tokenHash = hash(token);
-    const row = this.db.prepare(`SELECT user_id, expires_at, family FROM sessions
-      WHERE token_hash = ? AND kind = 'access'`).get(tokenHash) as
+    const row = this.db.prepare(`SELECT s.user_id, s.expires_at, s.family FROM sessions s
+      JOIN session_families f ON f.family=s.family AND f.user_id=s.user_id
+      WHERE s.token_hash = ? AND s.kind = 'access'`).get(tokenHash) as
       | { user_id: string; expires_at: number; family: string } | undefined;
     if (!row) return null;
     if (row.expires_at <= Date.now()) {
       this.db.prepare("DELETE FROM sessions WHERE token_hash = ?").run(tokenHash);
       return null;
     }
-    const tracked = this.db.prepare(`SELECT 1 AS present FROM session_media_families
-      WHERE family = ? AND user_id = ?`).get(row.family, row.user_id);
-    if (!tracked) return null;
     const user = findUserById(this.db, row.user_id);
     return user && !user.disabled ? { user, family: row.family } : null;
   }
@@ -136,8 +116,9 @@ export class Sessions {
   rotate(refreshToken: string): LoginSession | null {
     const tokenHash = hash(refreshToken);
     return inImmediateTransaction(this.db, () => {
-      const row = this.db.prepare(`SELECT user_id, expires_at, family FROM sessions
-        WHERE token_hash = ? AND kind = 'refresh'`).get(tokenHash) as
+      const row = this.db.prepare(`SELECT s.user_id, s.expires_at, s.family FROM sessions s
+        JOIN session_families f ON f.family=s.family AND f.user_id=s.user_id
+        WHERE s.token_hash = ? AND s.kind = 'refresh'`).get(tokenHash) as
         | { user_id: string; expires_at: number; family: string } | undefined;
       if (!row) {
         this.revokeFamily(tokenHash);
@@ -177,23 +158,15 @@ export class Sessions {
   }
 
   private revokeFamily(consumedHash: string): void {
-    // Prefer the persistent consumed-token mapping, which covers any number of
-    // rotations. Retain the legacy rotated_from lookup so a single-hop chain
-    // created before the mapping existed can still be revoked.
-    const families = new Set<string>();
     const consumed = this.db.prepare("SELECT family FROM session_consumed_refresh WHERE token_hash = ?")
       .get(consumedHash) as { family: string } | undefined;
-    if (consumed) families.add(consumed.family);
-    const rows = this.db.prepare("SELECT DISTINCT family FROM sessions WHERE rotated_from = ?")
-      .all(consumedHash) as Array<{ family: string }>;
-    for (const { family } of rows) families.add(family);
-    for (const family of families) this.revokeFamilyById(family);
+    if (consumed) this.revokeFamilyById(consumed.family);
   }
 
   private revokeFamilyById(family: string): number {
     const removedSessions = Number(this.db.prepare("DELETE FROM sessions WHERE family = ?").run(family).changes);
     this.db.prepare("DELETE FROM session_consumed_refresh WHERE family = ?").run(family);
-    this.db.prepare("DELETE FROM session_media_families WHERE family = ?").run(family);
+    this.db.prepare("DELETE FROM session_families WHERE family = ?").run(family);
     this.onFamilyRevoked?.(family);
     return removedSessions;
   }
@@ -207,7 +180,7 @@ export class Sessions {
           UNION
           SELECT family FROM session_consumed_refresh
           UNION
-          SELECT family FROM session_media_families
+          SELECT family FROM session_families
         ) AS known
         WHERE NOT EXISTS (
           SELECT 1 FROM sessions live
@@ -225,6 +198,10 @@ export class Sessions {
 }
 
 function ensureSessionSchema(db: DatabaseSync): void {
+  // Keep the existing verifiable logins. Never invent missing refresh history from access tokens.
+  if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='session_media_families'").get()) {
+    db.exec('ALTER TABLE session_media_families RENAME TO session_families; DROP INDEX IF EXISTS session_media_families_user_idx');
+  }
   db.exec(`
     CREATE TABLE IF NOT EXISTS session_consumed_refresh (
       token_hash TEXT PRIMARY KEY,
@@ -235,12 +212,12 @@ function ensureSessionSchema(db: DatabaseSync): void {
     );
     CREATE INDEX IF NOT EXISTS session_consumed_refresh_family_idx ON session_consumed_refresh(family);
     CREATE INDEX IF NOT EXISTS session_consumed_refresh_expires_idx ON session_consumed_refresh(expires_at);
-    CREATE TABLE IF NOT EXISTS session_media_families (
+    CREATE TABLE IF NOT EXISTS session_families (
       family TEXT PRIMARY KEY,
       user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       created_at TEXT NOT NULL
     );
-    CREATE INDEX IF NOT EXISTS session_media_families_user_idx ON session_media_families(user_id);
+    CREATE INDEX IF NOT EXISTS session_families_user_idx ON session_families(user_id);
   `);
 }
 
@@ -262,11 +239,11 @@ export function revokeUserSessions(db: DatabaseSync, userId: string): void {
       UNION
       SELECT family FROM session_consumed_refresh WHERE user_id = ?
       UNION
-      SELECT family FROM session_media_families WHERE user_id = ?
+      SELECT family FROM session_families WHERE user_id = ?
     `).all(userId, userId, userId) as Array<{ family: string }>;
     db.prepare("DELETE FROM sessions WHERE user_id = ?").run(userId);
     db.prepare("DELETE FROM session_consumed_refresh WHERE user_id = ?").run(userId);
-    db.prepare("DELETE FROM session_media_families WHERE user_id = ?").run(userId);
+    db.prepare("DELETE FROM session_families WHERE user_id = ?").run(userId);
     const callback = sessionsByDb.get(db)?.onFamilyRevoked;
     if (callback) {
       for (const { family } of families) callback(family);

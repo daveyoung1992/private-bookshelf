@@ -275,7 +275,9 @@ test('Reader plays a partial native WAV, seeks, and advances without synthesis',
 
     stage = 'dragging the scrubber beyond the seven-second prefix';
     await button('Open Read Aloud player').click();
-    const slider = page.getByRole('dialog', { name: 'Read Aloud' }).getByRole('slider', { name: 'Chapter progress' });
+    const sheet = page.getByRole('dialog', { name: 'Read Aloud' });
+    await sheet.getByText('整章播放', { exact: true }).waitFor();
+    const slider = sheet.getByRole('slider', { name: 'Chapter progress' });
     await page.waitForFunction((duration) => {
       const input = document.querySelector('input.tts-scrubber');
       return input && !input.disabled && Number(input.max) === duration;
