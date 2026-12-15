@@ -27,6 +27,12 @@ export type TTSVoicesGroup = {
   disabled?: boolean;
 };
 
+export type TTSMediaMark = {
+  text: string;
+  sectionLabel?: string;
+  paragraphStart: boolean;
+};
+
 export type TTSMark = {
   offset: number;
   name: string;

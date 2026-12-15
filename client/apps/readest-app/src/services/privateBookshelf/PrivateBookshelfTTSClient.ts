@@ -21,7 +21,7 @@
  */
 
 import type { TTSClient, TTSCapabilities, TTSMessageEvent } from '../tts/TTSClient';
-import type { TTSGranularity, TTSVoice, TTSVoicesGroup } from '../tts/types';
+import type { TTSGranularity, TTSMediaMark, TTSVoice, TTSVoicesGroup } from '../tts/types';
 import { ApiError, type PrivateBookshelfApi } from './api';
 import { PCM_STREAM_FORMAT, type BookCastActivity, type BookCastPlan, type Chapter, type SpeakOptions, type SpeechAnchor, type SpeechPlan, type SpeechPlanInput, type Voice } from './types';
 import { ChapterAudioPlayer } from './chapterAudioPlayer';
@@ -711,7 +711,7 @@ export class PrivateBookshelfTTSClient implements TTSClient {
 
   async *speakBookCast(
     marks: CastMark[], playbackSignal: AbortSignal, onMark: (mark: string) => void, lookahead?: CastMark,
-    onVirtualMark?: (range: Range, text: string) => void, onVirtualEnded?: () => void,
+    onVirtualMark?: (range: Range, mark: TTSMediaMark) => void, onVirtualEnded?: () => void,
     canAdvance?: () => boolean,
   ): AsyncGenerator<TTSMessageEvent> {
     const { bookId, contentVersion } = this;
@@ -778,7 +778,15 @@ export class PrivateBookshelfTTSClient implements TTSClient {
               const player = new ChapterAudioPlayer(session, media, this.createChapterAudio, this.rate, part => {
                 if (signal.aborted) return;
                 const target = ranges[part.index]!;
-                onVirtualMark(target, target.toString());
+                const previous = media.parts[part.index - 1];
+                const { title, text } = anchor.chapter;
+                const original = part.source === 'heading' ? title : text;
+                onVirtualMark(target, {
+                  text: original.slice(part.start, part.end),
+                  sectionLabel: title,
+                  paragraphStart: !previous || previous.source !== part.source ||
+                    /[\r\n\u2028\u2029]/u.test(original.slice(previous.end, part.start)),
+                });
                 this.onAudioStarted?.();
               }, playing => { if (!signal.aborted) this.onVirtualState?.(playing); }, canAdvance);
               this.virtualPlayer = player;

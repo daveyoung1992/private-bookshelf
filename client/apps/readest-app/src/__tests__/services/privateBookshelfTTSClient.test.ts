@@ -1401,7 +1401,7 @@ describe('private mode TTSController', () => {
       client.onVirtualState?.(true);
       const range = docs[0]!.createRange();
       range.selectNodeContents(docs[0]!.querySelectorAll('p')[1]!);
-      virtualMark?.(range, range.toString());
+      virtualMark?.(range, { text: range.toString(), sectionLabel: 'Chapter 1', paragraphStart: true });
       virtualEnd?.();
       clock.mockReturnValue(null);
       yield { code: 'end' };

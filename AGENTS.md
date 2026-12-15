@@ -56,7 +56,9 @@ checklist to read before making changes.
   directly. Use the managed test-site workflow below. The only environment is
   the owner's development/test site. There is no production instance or other
   user cohort. Enable new playback functionality site-wide without account
-  allowlists. Do not add backward-compatibility requirements for old data. `docs/decisions.md` holds the
+  allowlists. Replace superseded code and delete unused paths. Do not retain
+  duplicate implementations for compatibility or rollback. Use Git history
+  for code rollback and preserve runtime data backups. `docs/decisions.md` holds the
   closed decisions (offline cache, upstream cleanup, playback chain, Tauri);
   `docs/RELEASE_CHECKLIST.md` is the single handoff list for human-only items.
 - Keep deployment settings outside Git. Bind containers to loopback and use a TLS reverse proxy.

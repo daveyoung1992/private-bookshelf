@@ -387,7 +387,9 @@ hygiene / `docker compose config` 通过。
   串行使用 `PrivateBookshelfTTSClient`。引擎不可用时结束本次播放；未注册
   的宿主保持原引擎选择。相关更改在本仓，vendor 锁定版本沿用前述记录。
 
-## P5 私有书架连续听书实验
+## P5 私有书架连续听书
+
+- 系统媒体卡片由 `ttsMediaBridge.ts` 统一发布，移除旧的 `utils/ttsMetadata.ts` 映射和阅读器固定图标。更新 `TTSController.ts`、朗读标记类型和 `useTTSControl.ts`，让当前录音提供章节与正文。私有宿主通过书籍权限接口读取封面，在浏览器内生成独立缩略图，不把书库地址和凭据交给系统播放器。
 
 - 私有协议新增章节会话、带鉴权的 WAV 范围读取、时间轴、播放覆盖和代次关闭。`services/privateBookshelf/` 的适配器在明确启用时按已发布录音清单播放，未满足条件继续逐段朗读。
 - 上游 `services/tts/TTSController.ts` 与 `ttsMediaBridge.ts` 接入私有章节时钟、章末切换、倍速、暂停和控制中心定位，释放连续模式中竞争的静音元素。系统位置接口暂停时也使用非零速率。

@@ -1,6 +1,7 @@
 import type { Book, BookConfig, BookNote } from '@/types/book';
 import type { FoliateView } from '@/types/view';
 import { eventDispatcher } from '@/utils/event';
+import { playbackArtwork } from './playbackArtwork';
 import { ApiError, type PrivateBookshelfApi, type ReadingProgress } from './api';
 import { bookmarkChapter, bookmarkUpsert, changedReaderPreferences, mergeReaderStatePatches, restoreBookmark } from './readerState';
 import type { ReaderBookmark, ReaderPreferences, ReaderStatePatch, ReaderStateSnapshot } from './types';
@@ -52,7 +53,15 @@ export class PrivateReaderBook {
     private readonly signal: AbortSignal,
     private readonly report: (message: string, locked?: boolean) => void,
     private readonly onContentVersionConflict: () => void,
+    private readonly hasCover: boolean,
   ) {}
+
+  readonly loadArtwork = async () => {
+    this.signal.throwIfAborted();
+    const cover = this.hasCover ? await this.api.bookCover(this.bookId, this.signal).catch(() => null) : null;
+    this.signal.throwIfAborted();
+    return playbackArtwork(this.book.title, this.book.author, cover);
+  };
 
   get location() { return this.progress?.cfi; }
   get voiceId() { return this.savedVoiceId; }

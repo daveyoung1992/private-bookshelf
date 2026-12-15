@@ -121,7 +121,7 @@ export async function playbackFixture(t: Pick<TestContext, 'after'>, options: {
     app.login(otherName, passphrase)]);
   const send = (path: string, token: string, body: unknown, method = 'POST') =>
     app.request(path, auth(token, jsonBody(body, { method })));
-  const book = createBook(app.db, { title: 'Playback session fixture', language: 'zh-CN', chapters: [
+  const book = createBook(app.db, { title: 'Playback session fixture', author: '测试作者', language: 'zh-CN', chapters: [
     ...completeChapters.map(([title, ...sentences]) => ({ title, text: sentences.join('') })),
     ...(options.browser ? [] : [{ title: partialHeading, text: partialText }]),
   ] });

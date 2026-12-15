@@ -77,7 +77,7 @@ function create(state: ReaderStateSnapshot | null = empty) {
   const report = vi.fn();
   const revisionConflict = vi.fn();
   const entry = new PrivateReaderBook(book, 'book', new File([], 'book.epub'), contentVersion, api, null,
-    controller.signal, report, revisionConflict);
+    controller.signal, report, revisionConflict, false);
   entry.restoreReaderState(state);
   privateReaderBooks.set(book.hash, entry);
   const view = {

@@ -6,7 +6,8 @@ import { test } from 'node:test';
 import { createServer, request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { pipeline } from 'node:stream/promises';
-import { playbackFixture, sampleRate } from '../../../server/test/playback-fixture.ts';
+import { setBookCover } from '../../../server/src/book-covers.ts';
+import { completeChapters, playbackFixture, sampleRate } from '../../../server/test/playback-fixture.ts';
 import { listTtsAttemptUsage } from '../../../server/src/tts/usage.ts';
 import { launchBrowser } from './_launch.mjs';
 
@@ -175,6 +176,26 @@ test('Reader plays a partial native WAV, seeks, and advances without synthesis',
     await context.route((url) => ['http:', 'https:'].includes(url.protocol) && url.origin !== proxy.origin,
       (route) => route.abort());
     const page = await context.newPage();
+    // A solid colour lets us distinguish authenticated book artwork from a generic icon.
+    const png = await page.evaluate(() => {
+      const canvas = document.createElement('canvas');
+      canvas.width = 32;
+      canvas.height = 48;
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#bd3044';
+      ctx.fillRect(0, 0, 32, 48);
+      return canvas.toDataURL().split(',')[1];
+    });
+    setBookCover(app.db, book.id, Buffer.from(png, 'base64'));
+    const checkCard = async (chapter, part) => {
+      const expected = { title: completeChapters[chapter][part], artist: [book.title, book.author].join(' · '),
+        album: completeChapters[chapter][0] };
+      await page.waitForFunction(({ title, artist, album }) => {
+        const meta = navigator.mediaSession.metadata;
+        return meta?.title === title && meta.artist === artist && meta.album === album &&
+          meta.artwork[0]?.type === 'image/jpeg' && meta.artwork[0].src.startsWith('data:image/jpeg;base64,');
+      }, expected, { timeout: 4500 });
+    };
     page.setDefaultTimeout(12_000);
     await page.addInitScript(observeAudio);
     const button = (name) => page.getByRole('button', { name, exact: true });
@@ -222,6 +243,17 @@ test('Reader plays a partial native WAV, seeks, and advances without synthesis',
       return element.currentSrc === src && !element.paused && !element.seeking
         && element.currentTime > time + 0.6 && element.currentTime < prefixSeconds;
     }, { ...first, prefixSeconds });
+    stage = 'checking the opening Media Session title, byline and authenticated artwork';
+    await checkCard(0, 0);
+    assert.ok(await page.evaluate(async () => {
+      const image = new Image();
+      image.src = navigator.mediaSession.metadata.artwork[0].src;
+      await image.decode();
+      const ctx = document.createElement('canvas').getContext('2d');
+      ctx.drawImage(image, 0, 0, 1, 1);
+      const [r, g, b] = ctx.getImageData(0, 0, 1, 1).data;
+      return image.width === 512 && image.height === 512 && r > g + 50 && r > b + 40;
+    }), 'the artwork must contain the actual fixture cover');
     const requests = chapterRequests();
     assert.ok(requests[0]?.range === 'bytes=0-1' && requests[0].status === 206 && requests[0].authorized
       && requests[0].start === 0 && requests[0].end === 1 && requests[0].total === wavBytes(chapterDuration),
@@ -262,6 +294,8 @@ test('Reader plays a partial native WAV, seeks, and advances without synthesis',
         && element.currentTime > seek.time + 0.25;
     }, first.index);
 
+    stage = 'checking the media text after a seek';
+    await checkCard(0, 1);
     stage = 'playing through the end of chapter 1 into chapter 2';
     await dragScrubber(page, slider, 0.96);
     await page.waitForFunction(({ index, chapterDuration }) => {
@@ -273,6 +307,8 @@ test('Reader plays a partial native WAV, seeks, and advances without synthesis',
         && document.querySelector('foliate-view')?.renderer.primaryIndex === 1;
     }, { index: first.index, chapterDuration }, { timeout: 20_000 });
 
+    stage = 'checking the new audio chapter independently of the displayed page';
+    await checkCard(1, 0);
     stage = 'checking synthesis requests and provider usage';
     assert.ok(!proxy.posts.some((path) => path === '/api/tts/speak' || path === '/api/tts/stream'
       || path === `${bookPath}/book-cast/speak`), 'playback must not request per-segment synthesis');

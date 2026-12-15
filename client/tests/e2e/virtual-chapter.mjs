@@ -190,6 +190,18 @@ test('Reader plays two pre-generated cast chapters as real virtual WAVs', { time
       })), errors);
     }
     await waitForClock(0);
+    const expectedArtist = [book.title, book.author].join(' · ');
+    await page.waitForFunction(({ artist, title }) => {
+      const card = navigator.mediaSession.metadata;
+      return card?.title === title && card.album === title && card.artist === artist && card.artwork[0]?.src.startsWith('data:image/jpeg;');
+    }, { artist: expectedArtist, title: completeChapters[0][0] });
+    const artwork = await page.evaluate(async () => {
+      const image = new Image();
+      image.src = navigator.mediaSession.metadata.artwork[0].src;
+      await image.decode();
+      return [image.width, image.height];
+    });
+    assert.deepEqual(artwork, [512, 512], 'a book without cover gets its own title page');
     await button('Open Read Aloud player').click();
     const player = page.getByRole('dialog', { name: 'Read Aloud' });
     await player.getByRole('button', { name: 'Pause', exact: true }).click();
@@ -224,7 +236,15 @@ test('Reader plays two pre-generated cast chapters as real virtual WAVs', { time
     await player.getByRole('button', { name: 'Play', exact: true }).click();
     await waitForClock(0, interruptedAt + 0.25);
     assert.equal(await page.evaluate(() => window.virtualChapter.media.length), 1);
+    for (const sentence of completeChapters[0].slice(1)) {
+      await page.waitForFunction(text => navigator.mediaSession.metadata?.title === text, sentence);
+      assert.equal(await page.evaluate(() => window.virtualChapter.media.length), 1);
+    }
     await waitForClock(1);
+    assert.deepEqual(await page.evaluate(() => {
+      const { title, artist, album } = navigator.mediaSession.metadata;
+      return [title, artist, album];
+    }), [completeChapters[1][0], expectedArtist, completeChapters[1][0]]);
     await page.waitForFunction(() => document.querySelector('foliate-view')?.renderer.primaryIndex === 1);
     await page.waitForFunction(() => window.virtualChapter.media[1]?.events.some(({ event }) => event === 'ended'),
       undefined, { timeout: 20_000 });

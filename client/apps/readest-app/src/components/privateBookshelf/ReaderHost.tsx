@@ -159,7 +159,7 @@ export default function ReaderHost() {
         createdAt: now, updatedAt: now,
       };
       entry = new PrivateReaderBook(
-        book, id, file, contentVersion, api, progress, signal, report, reportContentVersionConflict,
+        book, id, file, contentVersion, api, progress, signal, report, reportContentVersionConflict, detail.has_cover,
       );
       if (savedState) entry.restoreReaderState(savedState);
       privateReaderBooks.set(readerHash, entry);

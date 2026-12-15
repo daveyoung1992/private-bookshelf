@@ -21,9 +21,9 @@ import {
   getPrivateBookshelfTTSClient,
   hasPrivateBookshelfTTSClient,
 } from '@/services/privateBookshelf/registerTTSClient';
-import {
-  isPrivateReader, privateReaderBooks, privateShelfUrl,
-} from '@/services/privateBookshelf/readerHost';
+import { privateReaderBooks } from '@/services/privateBookshelf/readerHost';
+import { fetchImageAsBase64 } from '@/utils/image';
+import type { Book } from '@/types/book';
 import { eventDispatcher } from '@/utils/event';
 import { genSSMLRaw, parseSSMLLang } from '@/utils/ssml';
 import { throttle } from '@/utils/throttle';
@@ -50,7 +50,13 @@ interface UseTTSControlProps {
 // one sentence is sounding. Fine enough that the turn is not noticeably late,
 // coarse enough to cost nothing next to the audio clock it reads.
 const PAGE_FOLLOW_INTERVAL_MS = 200;
-const privateArtwork = isPrivateReader ? `${privateShelfUrl}icon.png` : null;
+
+function mediaBook(bookKey: string, book: Book) {
+  const entry = privateReaderBooks.get(getBookHashFromKey(bookKey));
+  const { title, author } = entry?.book ?? book;
+  const loadArtwork = entry?.loadArtwork ?? (() => fetchImageAsBase64(book.coverImageUrl || '/icon.png'));
+  return { bookKey, title, author, loadArtwork };
+}
 
 export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProps) => {
   const _ = useTranslation();
@@ -313,10 +319,7 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
         const bookData = getBookData(bookKey);
         if (bookData?.book) {
           ttsSessionManager.adopt(bookKey, {
-            bookKey,
-            title: bookData.book.title,
-            author: bookData.book.author,
-            coverImageUrl: privateArtwork || bookData.book.coverImageUrl || null,
+            ...mediaBook(bookKey, bookData.book),
             metadataMode: getViewSettings(bookKey)?.ttsMediaMetadata ?? 'sentence',
             getSectionLabel: () => getProgress(bookKey)?.sectionLabel,
           });
@@ -939,10 +942,7 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
         ttsControllerRef.current = ttsController;
         setTtsController(ttsController);
         ttsSessionManager.claim(bookKey, ttsController, {
-          bookKey,
-          title: bookData.book.title,
-          author: bookData.book.author,
-          coverImageUrl: privateArtwork || bookData.book.coverImageUrl || null,
+          ...mediaBook(bookKey, bookData.book),
           metadataMode: viewSettings.ttsMediaMetadata ?? 'sentence',
           getSectionLabel: () => getProgress(bookKey)?.sectionLabel,
         });

@@ -11,6 +11,7 @@ import {
   TTSHighlightGranularity,
   TTSHighlightOptions,
   TTSMark,
+  TTSMediaMark,
   TTSVoice,
 } from './types';
 import { createTTSNodeFilter } from './nodeFilter';
@@ -1632,9 +1633,9 @@ export class TTSController extends EventTarget {
                 ...mark, allowLookahead: isUnchangedCastMark(mark.mark),
               })),
               signal, onMark, lookahead?.rangeMark,
-              (range, text) => {
+              (range, mark) => {
                 if (!signal.aborted && sectionIndex === this.#ttsSectionIndex) {
-                  this.#dispatchVirtualMark(range, text);
+                  this.#dispatchVirtualMark(range, mark);
                 }
               },
               () => {
@@ -2144,7 +2145,7 @@ export class TTSController extends EventTarget {
     return tts.getLastRange();
   }
 
-  #dispatchVirtualMark(range: Range, text: string) {
+  #dispatchVirtualMark(range: Range, mark: TTSMediaMark) {
     this.#resetSpeakWords();
     this.#virtualRange = range.cloneRange();
     try {
@@ -2155,13 +2156,15 @@ export class TTSController extends EventTarget {
     } catch {
       // A range may no longer be available in a detached or replaced view.
     }
-    this.dispatchEvent(new CustomEvent('tts-speak-mark', { detail: { text } }));
+    this.dispatchEvent(new CustomEvent<TTSMediaMark>('tts-speak-mark', { detail: mark }));
   }
 
   dispatchSpeakMark(mark?: TTSMark): { sectionIndex: number; sentenceIndex: number } | null {
     let located: { sectionIndex: number; sentenceIndex: number } | null = null;
     this.#resetSpeakWords();
-    this.dispatchEvent(new CustomEvent('tts-speak-mark', { detail: mark || { text: '' } }));
+    if (mark?.text) this.dispatchEvent(new CustomEvent<TTSMediaMark>('tts-speak-mark', {
+      detail: { text: mark.text, paragraphStart: mark.name === '0' },
+    }));
     if (mark && mark.name !== '-1') {
       try {
         // When the active client highlights word-by-word, suppress the

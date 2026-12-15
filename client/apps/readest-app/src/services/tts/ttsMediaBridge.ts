@@ -11,21 +11,19 @@
 // playing HTMLMediaElement is required (iOS lock screen, desktop Chromium
 // media keys), and must survive hook unmount for a detached session.
 
-import { buildTTSMediaMetadata } from '@/utils/ttsMetadata';
-import { fetchImageAsBase64 } from '@/utils/image';
 import { getMediaSession, IOSCompositeMediaSession, TauriMediaSession } from '@/libs/mediaSession';
 import { isTauriAppPlatform } from '@/services/environment';
 import { getOSPlatform } from '@/utils/misc';
 import { notifyCarPlayState } from './carPlaySession';
 import { SILENCE_DATA } from './TTSData';
 import type { PlaybackInfo, PlaybackSource } from '@/services/playback/playbackSource';
-import type { TTSMark, TTSMediaMetadataMode } from './types';
+import type { TTSMediaMark, TTSMediaMetadataMode } from './types';
 
 export interface TTSMediaBridgeMeta {
   bookKey: string;
   title: string;
   author: string;
-  coverImageUrl: string | null;
+  loadArtwork: () => Promise<string>;
   metadataMode: TTSMediaMetadataMode;
   // False when this session's audio plays through a WebView media element, so
   // the native media session leaves audio focus alone — see
@@ -105,20 +103,10 @@ export class TTSMediaBridge {
   #mediaSession: BridgeMediaSession | null = null;
   #controller: PlaybackSource | null = null;
   #meta: TTSMediaBridgeMeta | null = null;
-  // Cover fetched once per bind as a data URL. iOS navigator.mediaSession only
-  // renders lock-screen / CarPlay artwork from a fetchable URL, and the book
-  // cover is often a blob/tauri URL the media session can't load; a data URL
-  // always resolves. The web path re-sends it on every update (each is a full
-  // replace); the native path pushes it once — see #pushArtwork.
-  #coverArtwork = '/icon.png';
-  // Push artwork on the first native metadata write after a bind. Later mark
-  // updates omit it: Swift merges into the existing nowPlayingInfo, so the
-  // cover survives, and re-decoding a multi-MB base64 image per sentence does
-  // not. Sending artwork: '' instead is what used to wipe the cover — empty
-  // string is truthy for the WebKit mirror and non-nil for Swift's optional.
-  #pushArtwork = true;
+  #coverArtwork = '';
+  #spokenText = '';
   #lastSectionLabel: string | undefined;
-  #previousSectionLabel: string | undefined;
+  #pushArtwork = false;
   #onSpeakMark: ((e: Event) => void) | null = null;
   #onStateChange: ((e: Event) => void) | null = null;
   #onInfoChange: (() => void) | null = null;
@@ -147,6 +135,7 @@ export class TTSMediaBridge {
       // Re-bind on adopt: refresh the meta (new bookKey / live label source)
       // without re-registering listeners or re-activating the session.
       this.#meta = meta;
+      await this.#publishMetadata();
       return;
     }
     this.unbind();
@@ -161,66 +150,46 @@ export class TTSMediaBridge {
     const mediaSession = this.#mediaSession;
     const binding = {};
     this.#binding = binding;
-    this.#coverArtwork = '/icon.png';
+    this.#lastSectionLabel = meta.getSectionLabel?.();
     this.#onInfoChange = () => {
       void this.#updatePlaybackState();
-      if (this.#getClockInfo()?.sessionId) void this.#updateMetadata(undefined);
       void this.#updatePositionState();
     };
     controller.addEventListener('tts-playback-info-change', this.#onInfoChange);
-    if (!(mediaSession instanceof TauriMediaSession)) this.#registerActionHandlers();
-
-    // Fetch the cover once as a data URL, reused by the native session and by
-    // every navigator.mediaSession metadata refresh (see #coverArtwork).
-    let artwork = '';
-    try {
-      artwork = await fetchImageAsBase64(meta.coverImageUrl || '/icon.png');
-    } catch {
-      try {
-        artwork = await fetchImageAsBase64('/icon.png');
-      } catch {
-        // The web metadata can still use the static icon.
-      }
-    }
-    if (this.#binding !== binding) return;
-    this.#coverArtwork = artwork;
-    this.#previousSectionLabel = undefined;
-    this.#pushArtwork = true;
-
     if (mediaSession instanceof TauriMediaSession) {
       await mediaSession.setActive({
         active: true,
         ownsAudioFocus: meta.ownsAudioFocus ?? true,
-        // bookKey is `${hash}-${uniqueId()}`; the hash alone addresses the book
-        // for a readest://book/{hash} resume deep link from the car.
         bookHash: meta.bookKey.split('-')[0],
         bookTitle: meta.title,
         bookAuthor: meta.author,
       });
       if (this.#binding !== binding) return;
-      await mediaSession.updateMetadata({
-        title: meta.title,
-        artist: meta.author,
-        album: meta.title,
-        artwork: this.#coverArtwork,
-      });
-      if (this.#binding !== binding) return;
-      this.#pushArtwork = false;
     }
-
-    if (mediaSession instanceof TauriMediaSession) this.#registerActionHandlers();
-
-    // Mirror the session onto CarPlay (iOS only; no-op elsewhere).
+    this.#registerActionHandlers();
     void notifyCarPlayState({ active: true, title: meta.title, author: meta.author });
 
     this.#onSpeakMark = (e: Event) => {
-      const mark = (e as CustomEvent<TTSMark>).detail;
+      const mark = (e as CustomEvent<TTSMediaMark>).detail;
       // Only end the hold once the skipped-to segment is actually playing. A
       // stray mark from the aborted segment (stop() during forward/backward)
       // would otherwise clear the hold early and let the position push below
       // surface a paused/stale state — the residual backward flicker.
       if (this.#controller?.state === 'playing') this.#endSkip();
-      void this.#updateMetadata(mark);
+      const text = mark.text.trim();
+      if (text && this.#meta) {
+        // The displayed page can still be in the previous chapter while the phone is locked.
+        const label = mark.sectionLabel ?? this.#meta.getSectionLabel?.() ?? this.#lastSectionLabel;
+        const newSection = label !== this.#lastSectionLabel;
+        this.#lastSectionLabel = label;
+        const mode = this.#meta.metadataMode;
+        if (mode === 'sentence' || (mode === 'paragraph' && (mark.paragraphStart || newSection || !this.#spokenText))) {
+          this.#spokenText = text;
+          void this.#publishMetadata();
+        } else if (mode === 'chapter' && newSection) {
+          void this.#publishMetadata();
+        }
+      }
       void this.#updatePositionState();
     };
     this.#onStateChange = () => {
@@ -236,6 +205,13 @@ export class TTSMediaBridge {
     controller.addEventListener('tts-speak-mark', this.#onSpeakMark);
     controller.addEventListener('tts-state-change', this.#onStateChange);
     this.#onInfoChange();
+    // Subscribe before loading a protected cover so even an immediate first mark is retained.
+    void this.#publishMetadata();
+    const artwork = await meta.loadArtwork().catch(() => '');
+    if (this.#binding !== binding || !artwork) return;
+    this.#coverArtwork = artwork;
+    this.#pushArtwork = true;
+    await this.#publishMetadata();
   }
 
   unbind(): void {
@@ -290,8 +266,9 @@ export class TTSMediaBridge {
     this.#binding = null;
     this.#starting = false;
     this.#lastSectionLabel = undefined;
-    this.#previousSectionLabel = undefined;
-    this.#pushArtwork = true;
+    this.#spokenText = '';
+    this.#coverArtwork = '';
+    this.#pushArtwork = false;
   }
 
   #registerActionHandlers(): void {
@@ -393,58 +370,25 @@ export class TTSMediaBridge {
     }
   }
 
-  async #updateMetadata(mark: TTSMark | undefined): Promise<void> {
-    const mediaSession = this.#mediaSession;
+  async #publishMetadata(): Promise<void> {
+    const session = this.#mediaSession;
     const meta = this.#meta;
-    if (!mediaSession || !meta) return;
-    const liveLabel = meta.getSectionLabel?.();
-    if (liveLabel) this.#lastSectionLabel = liveLabel;
-
-    const metadataMode = this.#getClockInfo()?.sessionId ? 'chapter' : meta.metadataMode;
-    const metadata = buildTTSMediaMetadata({
-      markText: mark?.text || '',
-      markName: mark?.name || '',
-      sectionLabel: this.#lastSectionLabel || '',
-      title: meta.title,
-      author: meta.author,
-      ttsMediaMetadata: metadataMode,
-      previousSectionLabel: this.#previousSectionLabel,
-    });
-    this.#previousSectionLabel = metadataMode === 'chapter' ? this.#lastSectionLabel : undefined;
-    if (!metadata.shouldUpdate) return;
-
-    if (mediaSession instanceof TauriMediaSession) {
-      // Never send artwork: '' — that wiped the cover on every speak-mark
-      // (empty string is truthy for the web mirror and for Swift's optional).
-      // Push the cover once after bind; later updates keep title/artist only.
-      const payload: {
-        title: string;
-        artist: string;
-        album: string;
-        artwork?: string;
-      } = {
-        title: metadata.title,
-        artist: metadata.artist,
-        album: metadata.album,
-      };
-      if (this.#pushArtwork && this.#coverArtwork) {
-        payload.artwork = this.#coverArtwork;
-        this.#pushArtwork = false;
-      }
-      await mediaSession.updateMetadata(payload);
+    if (!session || !meta) return;
+    // Many lock screens show only title and artist. Keep the book identifiable even when
+    // the album field is hidden. Clock-only events never replace the current sentence.
+    const metadata = {
+      title: (meta.metadataMode !== 'chapter' && this.#spokenText) || this.#lastSectionLabel || meta.title,
+      artist: [meta.title, meta.author].filter(Boolean).join(' · '),
+      album: this.#lastSectionLabel || meta.title,
+    };
+    const src = this.#coverArtwork;
+    if (session instanceof TauriMediaSession) {
+      const artwork = this.#pushArtwork ? src : undefined;
+      this.#pushArtwork = false;
+      await session.updateMetadata({ ...metadata, ...(artwork && { artwork }) });
     } else if (typeof MediaMetadata === 'function') {
-      // Declare the artwork's REAL mime type: fetchImageAsBase64 emits a JPEG
-      // data URL by default, and WebKit silently drops mediaSession artwork
-      // whose declared type mismatches the data (the lock-screen cover stayed
-      // blank with a hardcoded image/png). sizes is a hint; omit rather than lie.
-      const artworkSrc = this.#coverArtwork || '/icon.png';
-      const artworkType = /^data:(image\/[a-z+]+)/.exec(artworkSrc)?.[1];
-      mediaSession.metadata = new MediaMetadata({
-        title: metadata.title,
-        artist: metadata.artist,
-        album: metadata.album,
-        artwork: [artworkType ? { src: artworkSrc, type: artworkType } : { src: artworkSrc }],
-      });
+      const type = /^data:(image[/][a-z+]+)/.exec(src)?.[1];
+      session.metadata = new MediaMetadata({ ...metadata, artwork: src ? [{ src, type }] : [] });
     }
   }
 
