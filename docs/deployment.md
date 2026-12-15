@@ -209,8 +209,10 @@ node server/scripts/backup.mjs "$PBS_DB_PATH" ./backups
 
 ```bash
 # 前端有改动时先在本机重新构建
-cd client && corepack pnpm build
-# 本地源 → VM：带时间戳备份，rsync 同步 server/ + out/ + scripts/ + compose/nginx
+(cd client && corepack pnpm build)
+# 只有静态前端变化时，先同步资源再更新入口，保留正在播放的连接
+bash deploy/private-bookshelf/deploy.sh --web-only
+# 服务端、Web 服务脚本或部署配置有变化时，改用完整部署
 bash deploy/private-bookshelf/deploy.sh
 ```
 

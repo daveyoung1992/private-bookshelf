@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Deploy local source to a self-hosted instance.
-# Usage (from the repo root):  bash deploy/private-bookshelf/deploy.sh
+# Usage (from the repo root): bash deploy/private-bookshelf/deploy.sh [--web-only]
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -14,6 +14,23 @@ done
 VM_DIR="${PBS_VM_DIR:-/srv/private-bookshelf}"
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 echo "[pbs] target ${VM_HOST}:${VM_DIR} (stamp ${STAMP})"
+
+if [[ $# == 1 && $1 == --web-only ]]; then
+  # The running web service bind-mounts out/. Publish assets before entry pages so
+  # listeners can finish their current chapter without restarting either container.
+  test -s "$REPO_ROOT/client/out/readest/reader.html"
+  test -d "$REPO_ROOT/client/out/readest/_next/static"
+  ssh "$VM_HOST" "test -s '$VM_DIR/out/readest/reader.html' && curl -fsS -o /dev/null --max-time 5 http://127.0.0.1:8787/api/health"
+  rsync -az --exclude '*.html' "$REPO_ROOT/client/out/" "$VM_HOST:$VM_DIR/out/"
+  rsync -az --include '*/' --include '*.html' --exclude '*' "$REPO_ROOT/client/out/" "$VM_HOST:$VM_DIR/out/"
+  curl_path=http://127.0.0.1:3001/readest/reader.html
+  ssh "$VM_HOST" "curl -fsS --max-time 10 '$curl_path'" | cmp - "$REPO_ROOT/client/out/readest/reader.html"
+  echo "[pbs] verified static Reader without service restarts"
+  exit 0
+elif [[ $# != 0 ]]; then
+  echo 'Usage: deploy.sh [--web-only]' >&2
+  exit 2
+fi
 
 ssh "$VM_HOST" "mkdir -p '${VM_DIR}/server' '${VM_DIR}/out' '${VM_DIR}/scripts'"
 
