@@ -7,7 +7,7 @@ import { DEFAULT_FORMAT } from './formats.ts';
 import { ManagedTtsRoutingError } from './managed-router.ts';
 import { TtsProviderError } from './provider.ts';
 import { audioTableExists, segmentId } from './audio-identity.ts';
-import { getTtsPlanWork, recoverTtsPlanWork, releaseNotChargedTtsPlanWork } from './plan-work.ts';
+import { getTtsPlanWork, recoverTtsPlanWork } from './plan-work.ts';
 import type { SharedAudio } from './shared-audio.ts';
 
 export type AudioJobSelection = { kind: 'first'; count: number }
@@ -22,8 +22,8 @@ export type AudioJobErrorCode = BookCastError['code'] | AudioJobWaitReason
   | 'attempt_interrupted' | 'cast_superseded' | 'voice_pin_mismatch' | 'voice_replacement_limit' | 'voice_replacement_in_progress' | 'voice_replacement_expired'
   | 'voice_storage_disabled' | 'voice_not_found'
   | 'regeneration_confirmation_required' | 'regeneration_overlap' | 'regeneration_unverified_range' | 'regeneration_ranges_changed'
-  | 'auth' | 'unavailable' | 'timeout' | 'invalid_output' | 'render_failed' | 'reconciliation_required'
-  | 'redispatch_required' | 'diff_stale' | 'plan_changed' | 'layout_mismatch' | 'unsplittable'
+  | 'auth' | 'unavailable' | 'timeout' | 'invalid_output' | 'render_failed'
+  | 'diff_stale' | 'plan_changed' | 'layout_mismatch' | 'unsplittable'
   | 'pronunciation_unsupported' | 'speech_too_long';
 
 export class AudioJobError extends Error {
@@ -34,15 +34,6 @@ export class AudioJobError extends Error {
     super(code);
     this.code = code;
     this.status = status;
-  }
-}
-
-class AudioJobWorkBlocked extends AudioJobError {
-  readonly workKey: string;
-
-  constructor(workKey: string, code: 'reconciliation_required' | 'redispatch_required') {
-    super(code);
-    this.workKey = workKey;
   }
 }
 
@@ -206,7 +197,6 @@ type JobRow = BookCastSharedToken & {
   diff_id: string | null;
   workflow_version: number;
   attempt_work_key: string | null;
-  redispatch_key: string | null;
   chapter_start: number;
   chapter_end: number;
   requested_by: string;
@@ -214,6 +204,7 @@ type JobRow = BookCastSharedToken & {
   error: AudioJobErrorCode | null;
   wait_count: number;
   retry_count: number;
+  publication_retry_count: number;
   retry_at: number | null;
   created_at: string;
   updated_at: string;
@@ -247,7 +238,7 @@ type AudioJobCast = Pick<BookCast, 'getSharedPlayback' | 'getSharedChapterResult
 const LEASE_MS = 30_000;
 const POLL_MS = 1_000;
 const MAX_WAITS = 8;
-const MAX_PROVIDER_RETRIES = 10;
+const MAX_RETRIES = 10;
 const RECOVERABLE_LEGACY_FAILURES = new Set<AudioJobErrorCode>(['unavailable', 'timeout', 'cast_changed']);
 const AUDIBLE_TEXT = /[\p{L}\p{N}\p{S}]/u;
 const REGENERATION_ROLE = 'regeneration';
@@ -396,6 +387,7 @@ export class AudioJobs {
       if (!columns.some(({ name }) => name === 'automatic')) db.exec('ALTER TABLE audio_jobs ADD COLUMN automatic INTEGER');
       if (!columns.some(({ name }) => name === 'regeneration_json')) db.exec('ALTER TABLE audio_jobs ADD COLUMN regeneration_json TEXT');
       migrateAudioJobPlans(db);
+      this.#recoverJobs(Date.now());
     });
     if (options.autoStart !== false) this.startScheduler();
   }
@@ -441,32 +433,15 @@ export class AudioJobs {
       { diff: { id: diffId, targets } });
   }
 
-  /** Enqueue only the approved foreground work key inside approveTtsPlanRedispatch's transaction. */
-  queuePlanRedispatch(admin: User, anchor: AudioJobAnchor): AudioJobDto {
-    if (!this.#db.isTransaction || !this.#cast.getAudioPlan || !anchor.manifest_id || anchor.format !== DEFAULT_FORMAT) {
-      throw new AudioJobError('plan_changed');
-    }
-    const work = getTtsPlanWork(this.#db, segmentId(anchor));
-    if (!work?.attempt_id || work.book_id !== anchor.book_id || work.job_id !== null || work.state !== 'ready') {
-      throw new AudioJobError('reconciliation_required');
-    }
-    const token = this.#cast.getSharedPlayback(this.#admin(admin.id), anchor.book_id);
-    if (token.cast_revision_id !== anchor.cast_revision_id || token.content_version !== anchor.content_version
-      || token.analysis_revision_id !== anchor.analysis_revision_id) throw new AudioJobError('plan_changed');
-    return this.#create(admin, { book_id: anchor.book_id, selection: { kind: 'range', start: anchor.chapter_ordinal, end: anchor.chapter_ordinal } },
-      { redispatch: anchor });
-  }
-
   /** Recover legacy jobs after the caller has migrated shared references into the current publication. */
   ensureAutomatic(admin: User, bookId: string, { recover = false } = {}): AudioJobDto {
     return this.#create(admin, { book_id: bookId, selection: { kind: 'all' } }, { automatic: true, recover });
   }
 
   #create(user: User, { book_id, selection, format = DEFAULT_FORMAT }: AudioJobCreate,
-    { automatic = false, recover = false, regeneration, diff, redispatch }: {
+    { automatic = false, recover = false, regeneration, diff }: {
       automatic?: boolean; recover?: boolean;
       diff?: { id: string; targets: AudioJobPlanTarget[] };
-      redispatch?: AudioJobAnchor;
       regeneration?: Pick<AudioJobRegeneration, 'character_id' | 'expected_cast_revision_id'>;
     } = {}): AudioJobDto {
     const create = () => {
@@ -493,7 +468,7 @@ export class AudioJobs {
         this.#supersede({ book_id, ...token }, format, selectionJson);
         const existing = this.#db.prepare(`SELECT * FROM audio_jobs WHERE book_id = ? AND content_version = ?
           AND analysis_revision_id = ? AND cast_revision_id = ? AND format = ? AND selection_json = ?
-          AND workflow_version = ? AND diff_id IS NULL AND regeneration_json IS NULL AND redispatch_key IS NULL AND status <> 'superseded'
+          AND workflow_version = ? AND diff_id IS NULL AND regeneration_json IS NULL AND status <> 'superseded'
           ORDER BY rowid DESC LIMIT 1`).get(book_id, token.content_version, token.analysis_revision_id,
           token.cast_revision_id, format, selectionJson, workflow) as JobRow | undefined;
         if (existing) {
@@ -508,7 +483,7 @@ export class AudioJobs {
       const chapters = this.#db.prepare('SELECT ordinal FROM chapters WHERE book_id = ? ORDER BY ordinal')
         .all(book_id) as { ordinal: number }[];
       const [first, last] = selectedRange(chapters, selection);
-      if (regeneration || redispatch) this.#assertRegenerationRange({ book_id, ...token }, first, last);
+      if (regeneration) this.#assertRegenerationRange({ book_id, ...token }, first, last);
       for (const { ordinal } of diff?.targets ?? []) {
         if (!chapters.some((chapter) => chapter.ordinal === ordinal)) throw new AudioJobError('invalid_selection', 400);
         this.#assertRegenerationRange({ book_id, ...token }, ordinal, ordinal);
@@ -517,12 +492,11 @@ export class AudioJobs {
       const now = new Date().toISOString();
       this.#db.prepare(`INSERT INTO audio_jobs (id, book_id, content_hash, content_version, analysis_revision_id,
         cast_revision_id, language, format, selection_json, chapter_start, chapter_end, requested_by, automatic,
-        regeneration_json, status, created_at, updated_at, diff_id, workflow_version, redispatch_key)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?)`)
+        regeneration_json, status, created_at, updated_at, diff_id, workflow_version)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?)`)
         .run(id, book_id, book.contentHash, token.content_version, token.analysis_revision_id, token.cast_revision_id,
           book.language, format, selectionJson, first, last, admin.id, Number(automatic),
-          regeneration ? JSON.stringify({ character_id: regeneration.character_id }) : null, now, now, diff?.id ?? null, workflow,
-          redispatch ? segmentId(redispatch) : null);
+          regeneration ? JSON.stringify({ character_id: regeneration.character_id }) : null, now, now, diff?.id ?? null, workflow);
       if (diff) {
         this.#db.prepare(`INSERT INTO audio_job_chapters (job_id, ordinal, content_hash, target_manifest_id)
           SELECT ?, c.ordinal, c.content_hash, json_extract(t.value, '$.manifest_id') FROM chapters c JOIN json_each(?) t
@@ -570,8 +544,7 @@ export class AudioJobs {
   }
 
   #recoverAutomatic(admin: User, job: JobRow): void {
-    if (job.workflow_version !== 1 || job.attempt_work_key || job.error === 'reconciliation_required'
-      || job.error === 'redispatch_required') return;
+    if (job.workflow_version !== 1 || job.attempt_work_key) return;
     const mayRetryLegacyFailure = job.status === 'failed' && job.retry_count === 0 && job.error !== null
       && RECOVERABLE_LEGACY_FAILURES.has(job.error);
     // Retain the durable cursor of unclear attempts, scheduled retries and staged replacements.
@@ -610,7 +583,7 @@ export class AudioJobs {
     let shared = complete.size > 0;
     for (const row of chapters) {
       const { ordinal, content_hash, planned } = row;
-      // Keep the next segment unchanged until the existing request is reconciled by its worker.
+      // Keep the next segment unchanged until the worker checks its stored audio.
       if (!ready.has(ordinal) || ordinal === protectedOrdinal) continue;
       if (!complete.has(ordinal) && getCachedChapterOrdinals && !cached.has(ordinal)) continue;
       if (!planned) {
@@ -653,9 +626,8 @@ export class AudioJobs {
     const change = () => {
       const job = this.#row(id);
       if (!job) throw new AudioJobError('audio_job_not_found', 404);
-      if (action === 'retry' || action === 'resume') {
-        this.#assertAttemptUnlocked(job);
-        if (job.diff_id && job.error === 'diff_stale') throw new AudioJobError('diff_stale');
+      if ((action === 'retry' || action === 'resume') && job.diff_id && job.error === 'diff_stale') {
+        throw new AudioJobError('diff_stale');
       }
       if (!ACTIONS[job.status].includes(action)) throw new AudioJobError('invalid_audio_job_action');
       if (action === 'resume' || action === 'retry') this.#assertStorage();
@@ -679,10 +651,11 @@ export class AudioJobs {
       const now = new Date().toISOString();
       this.#db.prepare(`UPDATE audio_jobs SET status = ?, updated_at = ?, finished_at = ?, error = ?, retry_at = ?,
         wait_count = CASE WHEN ? THEN 0 ELSE wait_count END, retry_count = CASE WHEN ? THEN 0 ELSE retry_count END,
+        publication_retry_count = CASE WHEN ? THEN 0 ELSE publication_retry_count END,
         attempt_started = CASE WHEN ? THEN 0 ELSE attempt_started END,
         attempt_work_key = CASE WHEN ? THEN NULL ELSE attempt_work_key END WHERE id = ?`)
         .run(status, now, status === 'canceled' ? now : null, preserveWait ? job.error : null, preserveWait ? job.retry_at : null,
-          reset, reset, reset, reset, id);
+          reset, reset, reset, reset, reset, id);
       if (action === 'cancel') this.#discardStaging(job);
       return this.#dto(this.#row(id)!);
     };
@@ -757,7 +730,8 @@ export class AudioJobs {
 
   #dto(row: JobRow): AudioJobDto {
     const { id, book_id, content_version, analysis_revision_id, cast_revision_id, format, chapter_start, chapter_end,
-      status, error, retry_at, retry_count, created_at, updated_at, finished_at } = row;
+      status, error, retry_at, created_at, updated_at, finished_at } = row;
+    const retry_count = Math.max(row.retry_count, row.publication_retry_count);
     const chapters = this.#db.prepare(`SELECT count(*) AS chapters_total, coalesce(sum(planned), 0) AS chapters_planned,
       coalesce(sum(completed), 0) AS chapters_completed, coalesce(min(ordinal) FILTER (WHERE completed = 0 AND planned = 1),
         min(ordinal) FILTER (WHERE completed = 0)) AS current_chapter_ordinal
@@ -771,9 +745,9 @@ export class AudioJobs {
       selection: JSON.parse(row.selection_json) as AudioJobSelection, status, error, retry_at: retry_at === null ? null : new Date(retry_at).toISOString(),
       ...(row.regeneration_json && { regeneration: JSON.parse(row.regeneration_json) as AudioJobDto['regeneration'] }),
       ...(row.diff_id && { diff_id: row.diff_id }),
-      ...(retry_count > 0 && { retry_count, max_retries: MAX_PROVIDER_RETRIES }),
-      created_at, updated_at, finished_at, actions: (this.#attemptBlock(row) && !this.#notCharged(row))
-        || (row.diff_id && error === 'diff_stale' && status === 'failed') ? ['cancel'] : [...ACTIONS[status]],
+      ...(retry_count > 0 && { retry_count, max_retries: MAX_RETRIES }),
+      created_at, updated_at, finished_at,
+      actions: row.diff_id && error === 'diff_stale' && status === 'failed' ? ['cancel'] : [...ACTIONS[status]],
       progress: { ...chapters, ...segments },
       ...(replacement && { replacement: { chapter_ordinal: replacement.ordinal, completed_segments: replacement.cursor,
         total_segments: replacement.total_segments } }),
@@ -797,6 +771,15 @@ export class AudioJobs {
     this.#timer.unref();
   }
 
+  #recoverJobs(now: number): void {
+    const updatedAt = new Date(now).toISOString();
+    this.#db.prepare(`UPDATE audio_jobs SET status = CASE WHEN status = 'running' THEN 'queued' ELSE status END,
+      owner = NULL, lease_until = NULL, updated_at = ? WHERE lease_until <= ?`).run(updatedAt, now);
+    this.#db.prepare(`UPDATE audio_jobs SET status = 'queued', error = NULL, retry_at = NULL, finished_at = NULL,
+      attempt_started = 1, updated_at = ? WHERE owner IS NULL AND status = 'failed'
+      AND error IN ('reconciliation_required', 'redispatch_required')`).run(updatedAt);
+  }
+
   #claim(): JobRow | undefined {
     return withImmediateTransaction(this.#db, () => {
       const now = Date.now();
@@ -804,8 +787,7 @@ export class AudioJobs {
         this.#db.prepare("SELECT 1 FROM pragma_table_info('managed_tts_attempts') WHERE name = 'work_key'").get()) {
         recoverTtsPlanWork(this.#db, now);
       }
-      this.#db.prepare(`UPDATE audio_jobs SET status = CASE WHEN status = 'running' THEN 'queued' ELSE status END,
-        owner = NULL, lease_until = NULL, updated_at = ? WHERE lease_until <= ?`).run(new Date(now).toISOString(), now);
+      this.#recoverJobs(now);
       if (this.#db.prepare('SELECT 1 FROM audio_jobs WHERE owner IS NOT NULL').get()) return;
       const row = this.#db.prepare(`SELECT id FROM audio_jobs WHERE status = 'queued'
         OR (status = 'waiting' AND retry_at <= ?) ORDER BY updated_at, rowid LIMIT 1`).get(now) as { id: string } | undefined;
@@ -840,7 +822,7 @@ export class AudioJobs {
       await this.#runSegment(job, controller.signal);
     } catch (error) {
       if (!this.#closed && !controller.signal.aborted) {
-        try { this.#fail(job, error); } catch { /* The in-flight marker survives until recovery. */ }
+        try { this.#fail(id, error); } catch { /* The in-flight marker survives until recovery. */ }
       }
     } finally {
       clearInterval(heartbeat);
@@ -952,7 +934,7 @@ export class AudioJobs {
     // fresh, unplanned chapter may then adopt the current workflow. Never replay an attempt.
     const adopt = plan && job.workflow_version === 1;
     if (adopt && (row.planned || job.regeneration_json || job.attempt_started || job.attempt_work_key ||
-        job.retry_count || job.diff_id || job.redispatch_key)) throw new AudioJobError('plan_changed');
+        job.retry_count || job.diff_id)) throw new AudioJobError('plan_changed');
     if (plan && job.regeneration_json) throw new AudioJobError('diff_stale');
     if (plan && (!plan.plan_revision_id || !plan.manifest_id || plan.format !== job.format)) throw new AudioJobError('plan_changed');
     const mustPlan = !row.planned || (row.manifest_id ?? null) !== (plan?.manifest_id ?? null)
@@ -1011,10 +993,8 @@ export class AudioJobs {
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
     for (const [position, part] of parts.entries()) {
       if (job.diff_id && part.skip) continue;
-      if (job.redispatch_key && (!plan || segmentId({ ...jobChapter(job, ordinal), ...planIdentity(plan), ...part }) !== job.redispatch_key)) continue;
       insert.run(job.id, ordinal, position, part.source, part.start, part.end, part.character_id, Number(Boolean(job.diff_id && part.voice_independent)));
     }
-    if (job.redispatch_key && !this.#chapterSegments(job.id, ordinal).length) throw new AudioJobError('plan_changed');
     this.#db.prepare(`UPDATE audio_job_chapters SET planned = 1, key_version = ?, plan_revision_id = ?, manifest_id = ?, format = ?,
       plan_generation = ? WHERE job_id = ? AND ordinal = ?`).run(plan ? 2 : 1, plan?.plan_revision_id ?? null, plan?.manifest_id ?? null,
         plan?.format ?? null, plan && !job.diff_id ? this.#planGeneration(job, ordinal) : null, job.id, ordinal);
@@ -1084,12 +1064,12 @@ export class AudioJobs {
     }
     if (result === 'incomplete') {
       this.#db.prepare('UPDATE audio_job_replacements SET cursor = 0 WHERE id = ?').run(replacement.id);
-      this.#finish(job.id, 'failed', 'storage_incomplete');
+      this.#retryPublication(job.id);
       return;
     }
     this.#db.prepare('DELETE FROM audio_job_replacements WHERE id = ?').run(replacement.id);
     this.#db.prepare('UPDATE audio_job_segments SET completed = 1 WHERE job_id = ? AND ordinal = ?').run(job.id, replacement.ordinal);
-    this.#db.prepare('UPDATE audio_job_chapters SET completed = 1 WHERE job_id = ? AND ordinal = ?').run(job.id, replacement.ordinal);
+    this.#markChapterComplete(job.id, replacement.ordinal);
   }
 
   #chapterRow(jobId: string, ordinal: number): ChapterRow {
@@ -1200,18 +1180,10 @@ export class AudioJobs {
       guardTarget();
       if (this.#leased(job.id).status !== 'running') throw new AudioJobError('audio_job_inactive');
       checkReplacement();
-      const pending = getTtsPlanWork(this.#db, workKey);
-      const blocked = this.#workBlock(workKey);
-      if (blocked) throw new AudioJobWorkBlocked(workKey, blocked);
-      if (!anchor.manifest_id && !replacement && this.#db.prepare(`SELECT 1 FROM audio_jobs j
-        WHERE j.id <> ? AND j.book_id = ? AND j.content_version = ? AND j.cast_revision_id = ? AND j.workflow_version = 1
-          AND j.attempt_started = 1 AND j.attempt_work_key IS NULL AND (SELECT ordinal FROM audio_job_chapters c
-            WHERE c.job_id = j.id AND c.completed = 0 ORDER BY planned DESC, ordinal LIMIT 1) = ?`)
-        .get(job.id, job.book_id, job.content_version, job.cast_revision_id, ordinal)) throw new AudioJobError('reconciliation_required');
-      // A matching ledger reservation proves that recovery found a dispatchable attempt.
-      if (job.attempt_started && (!pending || !['ready', 'reserved'].includes(pending.state))) {
-        throw new AudioJobError(job.attempt_work_key || anchor.manifest_id ? 'reconciliation_required' : 'attempt_interrupted');
-      }
+      // The router reserves this job's work before calling beforeAttempt.
+      this.#assertWorkIdle(workKey, job.id);
+      // The renderer checked the target for a durable object. Back off before sending again after a restart.
+      if (job.attempt_started) throw new AudioJobError('attempt_interrupted');
       if (!replacement && !job.diff_id && !job.regeneration_json && this.#regeneratingOrdinals(job).includes(ordinal)) {
         throw new AudioJobWait('capacity');
       }
@@ -1228,14 +1200,9 @@ export class AudioJobs {
         castAssigned: true, background: true, requireStorage: true, signal, beforeAttempt, beforeCommit,
       });
     } catch (error) {
-      if (!(error instanceof AudioJobVoiceUnavailable)) {
-        if (this.#workBlock(workKey)) {
-          this.#db.prepare('UPDATE audio_jobs SET attempt_work_key = ? WHERE id = ? AND owner = ? AND lease_until > ?')
-            .run(workKey, job.id, this.#owner, Date.now());
-        }
-        throw error;
-      }
-      if (this.#workBlock(workKey) || job.attempt_started) throw new AudioJobError('reconciliation_required');
+      if (!(error instanceof AudioJobVoiceUnavailable)) throw error;
+      this.#assertWorkIdle(workKey);
+      if (job.attempt_started) throw new AudioJobError('attempt_interrupted');
       this.#guard(job, signal, ordinal);
       this.#resetAttempt(job.id);
       if (replacement) throw new AudioJobError('voice_replacement_limit');
@@ -1374,17 +1341,14 @@ export class AudioJobs {
     });
   }
 
+  #assertWorkIdle(key: string, reservingJobId?: string): void {
+    const work = getTtsPlanWork(this.#db, key);
+    if (work?.state === 'dispatched' || work?.state === 'awaiting_commit'
+      || (work?.state === 'reserved' && work.job_id !== reservingJobId)) throw new AudioJobWait('capacity');
+  }
+
   #assertReplacementWorkIdle(anchors: readonly AudioJobAnchor[]): void {
-    for (const anchor of anchors) {
-      const key = segmentId(anchor);
-      const work = getTtsPlanWork(this.#db, key);
-      if (!work) continue;
-      const blocked = this.#workBlock(key);
-      if (blocked) throw new AudioJobWorkBlocked(key, blocked);
-      if (work.state === 'reserved' || work.state === 'dispatched' || work.state === 'awaiting_commit') {
-        throw new AudioJobWait('capacity');
-      }
-    }
+    for (const anchor of anchors) this.#assertWorkIdle(segmentId(anchor));
   }
 
   #beginPlanReplacement(input: AudioJobPlanReplacementStart): AudioPlanIdentity {
@@ -1432,7 +1396,7 @@ export class AudioJobs {
       if (!this.#options.onPlanReplacementComplete?.({ id: stage.id, jobId: job.id, chapter, role, anchors, target,
         actualVoiceId, previousVoiceId: stage.previous_voice_id }, admin)) {
         this.#db.prepare('UPDATE tts_manifest_replacements SET cursor = 0 WHERE id = ?').run(stage.id);
-        this.#finish(job.id, 'failed', 'storage_incomplete');
+        this.#retryPublication(job.id);
         return;
       }
       this.#recordRoleSwitch(job, stage.ordinal, stage.role_key, stage.id);
@@ -1493,9 +1457,9 @@ export class AudioJobs {
       }
       const anchors = this.#replacementAnchors(job, chapter, replacement);
       if (!publish({ id, chapter, format: job.format, role, previousVoiceId, actualVoiceId, anchors }, admin)) {
-        // An explicit retry checks durable staging again with the same ID and voice.
+        // The renderer checks durable staging again with the same ID and voice.
         this.#db.prepare('UPDATE audio_job_replacements SET cursor = 0 WHERE id = ?').run(id);
-        this.#finish(job.id, 'failed', 'storage_incomplete');
+        this.#retryPublication(job.id);
         return;
       }
       this.#recordRoleSwitch(job, chapter.chapter_ordinal, replacement.role_key, id);
@@ -1514,21 +1478,18 @@ export class AudioJobs {
     const { id } = job;
     const { chapter_ordinal: ordinal } = chapter;
     this.#guard(job, signal, ordinal);
-    let stored = true;
-    if (this.#options.onChapterComplete) {
-      const plan = this.#chapterSegments(id, ordinal);
-      stored = this.#options.onChapterComplete(chapter, plan.map(({ position: _position, ...part }) => ({ ...chapter, ...part })));
-    }
+    const publish = this.#options.onChapterComplete;
+    const parts = publish ? this.#chapterSegments(id, ordinal) : [];
+    const stored = !publish || publish(chapter, parts.map(({ position: _position, ...part }) => ({ ...chapter, ...part })));
     withImmediateTransaction(this.#db, () => {
       this.#guard(job, signal, ordinal);
       const { status } = this.#leased(id);
       if (!stored) {
-        // The renderer will check which segments are still present before any new synthesis.
-        this.#db.prepare('UPDATE audio_job_segments SET completed = 0 WHERE job_id = ? AND ordinal = ?').run(id, ordinal);
-        if (status === 'running') this.#finish(id, 'failed', 'storage_incomplete');
+        this.#recheckChapter(job, chapter, parts);
+        if (status !== 'canceled') this.#retryPublication(id);
         return;
       }
-      this.#db.prepare('UPDATE audio_job_chapters SET completed = 1 WHERE job_id = ? AND ordinal = ?').run(id, ordinal);
+      this.#markChapterComplete(id, ordinal);
       if (status === 'running'
         && !this.#db.prepare('SELECT 1 FROM audio_job_chapters WHERE job_id = ? AND completed = 0').get(id)) {
         this.#finish(id, 'ready');
@@ -1542,32 +1503,50 @@ export class AudioJobs {
       this.#guard(job, signal, ordinal);
       if (this.#leased(job.id).status !== 'running') return;
       this.#guardManifest(job, chapter);
-      const anchors = this.#chapterSegments(job.id, ordinal).map(({ position: _position, ...part }) => ({ ...chapter, ...part }));
+      const parts = this.#chapterSegments(job.id, ordinal);
+      const anchors = parts.map(({ position: _position, ...part }) => ({ ...chapter, ...part }));
       const lookup = this.#options.lookupSharedAudio;
-      if (lookup && anchors.some((anchor) => !lookup(anchor, job.format))) {
-        this.#db.prepare('UPDATE audio_job_segments SET completed = 0 WHERE job_id = ? AND ordinal = ?').run(job.id, ordinal);
-        this.#finish(job.id, 'failed', 'storage_incomplete');
+      if (lookup && this.#recheckChapter(job, chapter, parts)) {
+        this.#retryPublication(job.id);
         return;
       }
       if (job.diff_id) {
         if (!this.#options.onPlanChapterComplete) throw new AudioJobError('storage_disabled');
         this.#options.onPlanChapterComplete(job.id, job.diff_id, chapter);
         this.#invalidateChapterPlans(job, ordinal);
-      } else if (!job.redispatch_key && this.#options.onChapterComplete && !this.#options.onChapterComplete(chapter, anchors)) {
-        this.#db.prepare('UPDATE audio_job_segments SET completed = 0 WHERE job_id = ? AND ordinal = ?').run(job.id, ordinal);
-        this.#finish(job.id, 'failed', 'storage_incomplete');
+      } else if (this.#options.onChapterComplete && !this.#options.onChapterComplete(chapter, anchors)) {
+        this.#recheckChapter(job, chapter, parts);
+        this.#retryPublication(job.id);
         return;
       }
-      this.#db.prepare('UPDATE audio_job_chapters SET completed = 1 WHERE job_id = ? AND ordinal = ?').run(job.id, ordinal);
+      this.#markChapterComplete(job.id, ordinal);
       if (!this.#db.prepare('SELECT 1 FROM audio_job_chapters WHERE job_id = ? AND completed = 0').get(job.id)) this.#finish(job.id, 'ready');
     });
+  }
+
+  #recheckChapter(job: JobRow, chapter: AudioJobChapter, parts: SegmentRow[]): boolean {
+    const lookup = this.#options.lookupSharedAudio;
+    const missing = parts.filter(({ position: _position, ...part }) => !lookup?.({ ...chapter, ...part }, job.format));
+    const reset = this.#db.prepare('UPDATE audio_job_segments SET completed = 0 WHERE job_id = ? AND ordinal = ? AND position = ?');
+    for (const { position } of missing) reset.run(job.id, chapter.chapter_ordinal, position);
+    return missing.length > 0;
+  }
+
+  #markChapterComplete(id: string, ordinal: number): void {
+    this.#db.prepare('UPDATE audio_job_chapters SET completed = 1 WHERE job_id = ? AND ordinal = ?').run(id, ordinal);
+    this.#db.prepare('UPDATE audio_jobs SET publication_retry_count = 0 WHERE id = ?').run(id);
+  }
+
+  #retryPublication(id: string): void {
+    // Rechecking segments may advance their cursor again. Keep publication failures on their own budget.
+    this.#retryFailure(this.#leased(id), 'storage_incomplete', { code: 'storage_incomplete', kind: 'retry' }, true);
   }
 
   #invalidateChapterPlans(job: JobRow, ordinal: number): void {
     // A pending ordinary task must bind the newly published target. Keep interrupted work and terminal history intact.
     const rows = this.#db.prepare(`SELECT j.id FROM audio_jobs j JOIN audio_job_chapters c ON c.job_id = j.id
       WHERE j.book_id = ? AND j.content_version = ? AND j.cast_revision_id = ? AND c.ordinal = ? AND c.completed = 0
-        AND j.workflow_version = 2 AND j.diff_id IS NULL AND j.regeneration_json IS NULL AND j.redispatch_key IS NULL
+        AND j.workflow_version = 2 AND j.diff_id IS NULL AND j.regeneration_json IS NULL
         AND j.attempt_started = 0 AND j.attempt_work_key IS NULL AND j.status IN ('queued', 'waiting', 'paused')`)
       .all(job.book_id, job.content_version, job.cast_revision_id, ordinal);
     for (const { id } of rows) {
@@ -1577,99 +1556,40 @@ export class AudioJobs {
     }
   }
 
-  #workBlock(workKey: string): 'reconciliation_required' | 'redispatch_required' | undefined {
-    const work = getTtsPlanWork(this.#db, workKey);
-    if (!work || work.state !== 'reconciliation_required') return;
-    const attempt = work.attempt_id && audioTableExists(this.#db, 'managed_tts_attempts')
-      ? this.#db.prepare(`SELECT a.status, r.outcome FROM managed_tts_attempts a
-        LEFT JOIN tts_attempt_reconciliations r ON a.id = r.attempt_id WHERE a.id = ?`).get(work.attempt_id) : undefined;
-    return attempt?.status === 'succeeded' || attempt?.outcome === 'charged' ? 'redispatch_required' : 'reconciliation_required';
-  }
-
-  #attemptBlock(job: JobRow): 'reconciliation_required' | 'redispatch_required' | undefined {
-    if (job.status !== 'failed' && job.status !== 'paused') return;
-    const key = job.attempt_work_key;
-    if (key) {
-      const work = getTtsPlanWork(this.#db, key);
-      if (work) return work.state === 'dispatched' || work.state === 'awaiting_commit' ? 'reconciliation_required' : this.#workBlock(key);
-    }
-    if (job.error === 'reconciliation_required' || job.error === 'redispatch_required') return job.error;
-  }
-
-  #notCharged(job: JobRow): boolean {
-    return Boolean(job.attempt_work_key && audioTableExists(this.#db, 'tts_attempt_reconciliations') && this.#db.prepare(`SELECT 1
-      FROM tts_plan_work w JOIN tts_attempt_reconciliations r ON r.attempt_id = w.attempt_id
-      WHERE w.work_key = ? AND w.job_id = ? AND w.state = 'reconciliation_required' AND w.committed_hash IS NULL
-        AND r.outcome = 'not_charged'`).get(job.attempt_work_key, job.id));
-  }
-
-  #assertAttemptUnlocked(job: JobRow): void {
-    const blocked = this.#attemptBlock(job);
-    if (!blocked) return;
-    const key = job.attempt_work_key;
-    const work = key ? getTtsPlanWork(this.#db, key) : null;
-    if (blocked === 'reconciliation_required' && work?.attempt_id && audioTableExists(this.#db, 'tts_attempt_reconciliations')
-      && releaseNotChargedTtsPlanWork(this.#db, { workKey: work.work_key, attemptId: work.attempt_id, bookId: job.book_id, jobId: job.id })) return;
-    throw new AudioJobError(blocked);
-  }
-
   #finish(id: string, status: 'ready' | 'failed', error: AudioJobErrorCode | null = null): void {
     const now = new Date().toISOString();
     this.#db.prepare(`UPDATE audio_jobs SET status = ?, error = ?, updated_at = ?, retry_at = NULL, finished_at = ?
       WHERE id = ?`).run(status, error, now, now, id);
   }
 
-  #fail(claim: JobRow, error: unknown): void {
+  #fail(id: string, error: unknown): void {
     withImmediateTransaction(this.#db, () => {
-      const { id } = claim;
       const job = this.#leased(id);
       if (job.status !== 'running' && job.status !== 'paused') return;
       const { code, wait } = renderFailure(error, Boolean(job.attempt_started));
-      const workKey = error instanceof AudioJobWorkBlocked ? error.workKey : job.attempt_work_key;
-      const work = workKey ? getTtsPlanWork(this.#db, workKey) : null;
-      const blocked = workKey && this.#workBlock(workKey);
-      if (claim.attempt_started && wait && (work?.state === 'reserved' || work?.state === 'dispatched' || work?.state === 'awaiting_commit')) {
-        const now = Date.now();
-        this.#db.prepare(`UPDATE audio_jobs SET status = ?, error = 'capacity', retry_at = ?, updated_at = ? WHERE id = ?`)
-          .run(job.status === 'paused' ? 'paused' : 'waiting', now + POLL_MS, new Date(now).toISOString(), id);
-        return;
+      if (['content_changed', 'analysis_changed', 'cast_changed', 'cast_not_published', 'analysis_not_published', 'plan_changed', 'diff_stale'].includes(code)) {
+        this.#discardStaging(job);
       }
-      if (blocked || code === 'reconciliation_required' || code === 'redispatch_required' || code === 'attempt_interrupted'
-        || (claim.attempt_started && wait && (!work || work.state !== 'ready'))) {
-        if (!work && workKey) {
-          this.#db.prepare(`INSERT OR IGNORE INTO tts_plan_work (work_key, book_id, job_id, state, updated_at)
-            VALUES (?, ?, ?, 'reconciliation_required', ?)`).run(workKey, job.book_id, id, Date.now());
-        }
-        this.#db.prepare('UPDATE audio_jobs SET attempt_work_key = ? WHERE id = ?').run(workKey, id);
-        this.#finish(id, 'failed', blocked || 'reconciliation_required');
-        return;
-      }
-      const stale = ['content_changed', 'analysis_changed', 'cast_changed', 'cast_not_published', 'analysis_not_published', 'plan_changed', 'diff_stale'].includes(code);
-      if (stale && (work?.state === 'dispatched' || work?.state === 'awaiting_commit')) {
-        this.#finish(id, 'failed', 'reconciliation_required');
-        return;
-      }
-      if (stale) this.#discardStaging(job);
-      if (job.attempt_started && !stale && !(error instanceof TtsProviderError) && !(error instanceof AudioJobWait && wait)
-        && work?.state !== 'ready' && work?.state !== 'completed') {
-        this.#finish(id, 'failed', 'redispatch_required');
-        return;
-      }
-      const providerRetry = wait && isProviderRetry(wait.code);
-      const count = providerRetry ? job.retry_count : job.wait_count;
-      const retryAt = wait && count < (providerRetry ? MAX_PROVIDER_RETRIES : MAX_WAITS) ? nextRetry(wait, count) : null;
-      if (retryAt === null) {
-        this.#db.prepare('UPDATE audio_jobs SET attempt_started = 0, attempt_work_key = NULL WHERE id = ?').run(id);
-        if (job.status === 'running' || this.#replacement(id) || this.#planReplacement(id) || code === 'voice_replacement_limit' || providerRetry) {
-          this.#finish(id, 'failed', code);
-        }
-        return;
-      }
-      this.#db.prepare(`UPDATE audio_jobs SET status = ?, error = ?, retry_at = ?, attempt_started = 0, attempt_work_key = NULL,
-        retry_count = retry_count + ?, wait_count = wait_count + ?, updated_at = ? WHERE id = ?`)
-        .run(job.status === 'paused' ? 'paused' : 'waiting', code, retryAt, Number(providerRetry), Number(!providerRetry),
-          new Date().toISOString(), id);
+      this.#retryFailure(job, code, wait);
     });
+  }
+
+  #retryFailure(job: JobRow, code: AudioJobErrorCode, wait?: RetryWait, publication = false): void {
+    const { id, status } = job;
+    const retry = wait?.kind === 'retry';
+    const count = publication ? job.publication_retry_count : retry ? job.retry_count : job.wait_count;
+    const retryAt = wait && count < (retry ? MAX_RETRIES : MAX_WAITS) ? nextRetry(wait, count) : null;
+    this.#db.prepare('UPDATE audio_jobs SET attempt_started = 0, attempt_work_key = NULL WHERE id = ?').run(id);
+    if (retryAt === null) {
+      if (status === 'running' || retry || this.#replacement(id) || this.#planReplacement(id) || code === 'voice_replacement_limit') {
+        this.#finish(id, 'failed', code);
+      }
+      return;
+    }
+    this.#db.prepare(`UPDATE audio_jobs SET status = ?, error = ?, retry_at = ?, retry_count = retry_count + ?,
+      wait_count = wait_count + ?, publication_retry_count = publication_retry_count + ?, updated_at = ? WHERE id = ?`)
+      .run(status === 'paused' ? 'paused' : 'waiting', code, retryAt, Number(retry && !publication), Number(!retry), Number(publication),
+        new Date().toISOString(), id);
   }
 }
 
@@ -1680,7 +1600,8 @@ function migrateAudioJobPlans(db: DatabaseSync): void {
       if (!existing.has(name)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${type}`);
     }
   };
-  addColumns('audio_jobs', { workflow_version: 'INTEGER NOT NULL DEFAULT 1', diff_id: 'TEXT', attempt_work_key: 'TEXT', redispatch_key: 'TEXT' });
+  addColumns('audio_jobs', { workflow_version: 'INTEGER NOT NULL DEFAULT 1', diff_id: 'TEXT', attempt_work_key: 'TEXT',
+    publication_retry_count: 'INTEGER NOT NULL DEFAULT 0' });
   addColumns('audio_job_chapters', { key_version: 'INTEGER NOT NULL DEFAULT 1', plan_revision_id: 'TEXT', manifest_id: 'TEXT',
     format: 'TEXT', target_manifest_id: 'TEXT', plan_generation: 'INTEGER' });
   addColumns('audio_job_segments', { voice_independent: 'INTEGER NOT NULL DEFAULT 0' });
@@ -1713,10 +1634,6 @@ function migrateAudioJobPlans(db: DatabaseSync): void {
       manifest_id TEXT, attempt_id TEXT, job_id TEXT, state TEXT NOT NULL, committed_hash TEXT, updated_at INTEGER NOT NULL
     );
     CREATE INDEX IF NOT EXISTS tts_plan_work_attempt ON tts_plan_work(attempt_id);
-    CREATE TABLE IF NOT EXISTS tts_plan_redispatches (
-      attempt_id TEXT PRIMARY KEY, book_id TEXT NOT NULL REFERENCES books(id) ON DELETE CASCADE,
-      work_key TEXT NOT NULL, actor_id TEXT NOT NULL, job_id TEXT, created_at TEXT NOT NULL
-    );
   `);
   if (db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'tts_audio_manifests' AND type = 'table'").get()) {
     db.exec(`CREATE TRIGGER IF NOT EXISTS tts_manifest_pins_delete AFTER DELETE ON tts_audio_manifests
@@ -1791,33 +1708,31 @@ function selectedRange(chapters: { ordinal: number }[], selection: AudioJobSelec
   throw new AudioJobError('invalid_selection', 400);
 }
 
-type RetryWait = { code: AudioJobWaitReason | 'unavailable' | 'timeout'; retryAt?: string };
-
-function isProviderRetry(code: RetryWait['code']): boolean {
-  return code === 'unavailable' || code === 'timeout' || code === 'rate_limit' || code === 'quota';
-}
+type RetryWait = { code: AudioJobErrorCode; kind: 'wait' | 'retry'; retryAt?: string };
 
 function renderFailure(error: unknown, attempted: boolean): { code: AudioJobErrorCode; wait?: RetryWait } {
-  if (error instanceof AudioJobError || error instanceof BookCastError) return { code: error.code };
-  if (error instanceof ManagedTtsRoutingError) {
-    if (error.code !== 'capacity' && error.code !== 'no_candidate') return { code: error.code };
-    error = new AudioJobWait(error.code);
-  }
   if (error instanceof AudioJobWait) {
-    const canWaitAfterAttempt = error.code === 'quota' || error.code === 'rate_limit';
-    return { code: error.code, wait: attempted && !canWaitAfterAttempt ? undefined : error };
+    const { code, retryAt } = error;
+    return { code, wait: { code, retryAt, kind: code === 'quota' || code === 'rate_limit' ? 'retry' : 'wait' } };
   }
   if (error instanceof TtsProviderError) {
-    if (error.uncertain) return { code: 'reconciliation_required' };
-    const { code, retryAt } = error;
-    const retryable = code === 'unavailable' || code === 'timeout' || code === 'quota' || code === 'rate_limit';
-    return { code, wait: retryable ? { code, retryAt } : undefined };
+    const { code, retryAt, uncertain } = error;
+    const retryable = uncertain || code === 'unavailable' || code === 'timeout' || code === 'quota' || code === 'rate_limit';
+    const retryCode = uncertain && code === 'quota' && !Number.isFinite(Date.parse(retryAt ?? '')) ? 'unavailable' : code;
+    return { code, wait: retryable ? { code: retryCode, retryAt, kind: 'retry' } : undefined };
   }
-  const code = (error as { code?: unknown } | null)?.code;
-  if (code === 'no_candidate' || code === 'voice_not_found' || code === 'unsupported_format' || code === 'diff_stale'
-    || code === 'plan_changed' || code === 'layout_mismatch' || code === 'unsplittable' || code === 'content_changed'
-    || code === 'analysis_changed' || code === 'storage_incomplete' || code === 'reconciliation_required') return { code };
-  return { code: 'render_failed' };
+  const reason = (error as { code?: unknown } | null)?.code;
+  if (reason === 'no_candidate' || reason === 'capacity') return { code: reason, wait: { code: reason, kind: 'wait' } };
+  if (reason === 'attempt_interrupted' || reason === 'storage_incomplete' || reason === 'storage_full') {
+    return { code: reason, wait: { code: reason, kind: 'retry' } };
+  }
+  if (error instanceof AudioJobError || error instanceof BookCastError || error instanceof ManagedTtsRoutingError) return { code: error.code };
+  if (reason === 'voice_not_found' || reason === 'unsupported_format' || reason === 'diff_stale' || reason === 'plan_changed'
+    || reason === 'layout_mismatch' || reason === 'unsplittable' || reason === 'content_changed' || reason === 'analysis_changed') {
+    return { code: reason };
+  }
+  const code = 'render_failed';
+  return { code, wait: attempted ? { code, kind: 'retry' } : undefined };
 }
 
 function nextRetry(wait: RetryWait, waitCount: number): number | null {

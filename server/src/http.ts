@@ -32,15 +32,13 @@ import { AudioJobError, canonicalBoundaries, type AudioJobs } from './tts/audio-
 import type { CastAudio } from './tts/cast-audio.ts';
 import type { SharedAudio, SharedAudioKey } from './tts/shared-audio.ts';
 import type { ManagedSpeakRequest, ManagedSynthesisResult } from './tts/managed-router.ts';
-import { listTtsAttemptUsage, monthlyCharsUsed, reconcileTtsAttempt, recordUsage, trackUnmanagedTtsAttempt, TtsUsageError, usageReport, usageSummary } from "./tts/usage.ts";
+import { listTtsAttemptUsage, monthlyCharsUsed, recordUsage, trackUnmanagedTtsAttempt, TtsUsageError, usageReport, usageSummary } from "./tts/usage.ts";
 import { AUDIT_ACTIONS, auditPage, auditReport, AuditQueryError, recordAudit } from "./audit.ts";
 import { routeAdminTasks } from './admin-tasks.ts';
 import { ReadingPlanError, type ReadingRange } from './tts/reading-plan.ts';
 import { ReadingDraftError } from './tts/reading-drafts.ts';
 import { atomic, physical, PlanConflict, type ReadingPlanStore } from './tts/reading-plan-store.ts';
 import type { ReadingSessions } from './tts/reading-sessions.ts';
-import { segmentId } from './tts/audio-identity.ts';
-import { getTtsPlanWork, getTtsPlanWorkForAttempt } from './tts/plan-work.ts';
 import type { ReadingPlanDiffs } from './tts/reading-plan-diff.ts';
 import { handleReadingAdmin, auditionReadingPlan } from './tts/admin-reading-plan.ts';
 import { listAdminBookAudio, withAudioBindingStatus } from './tts/admin-book-audio.ts';
@@ -316,8 +314,7 @@ export function createHandler(ctxBase: Omit<Ctx, "req" | "res" | "url" | "user" 
         json(res, error.status, {error: error.code === 'content_changed' ? 'book content version changed' : error.code, code:error.code});
       } else if (error instanceof ManagedTtsRoutingError || error instanceof TtsProviderError) {
         const code = error.code;
-        const status = code === 'reconciliation_required' ? 409
-          : code === 'speech_too_long' || code === 'pronunciation_unsupported' ? 422
+        const status = code === 'speech_too_long' || code === 'pronunciation_unsupported' ? 422
           : code === 'voice_not_found' || code === 'unsupported_format' ? 400
           : code === 'rate_limit' || code === 'quota' ? 429 : 503;
         json(res, status, { error: 'speech unavailable', code });
@@ -782,21 +779,9 @@ async function routeTtsAdmin(ctx: Ctx, method: string, path: string) {
   }
   if (section === 'usage' && !id && method === 'GET') {
     const usage = ttsRouter?.listUsage(ctx.url.searchParams) ?? { accounts: [], ...listTtsAttemptUsage(db, ctx.url.searchParams) };
-    const attempts=usage.attempts.map(attempt=>{
-      const work=getTtsPlanWorkForAttempt(db,attempt.id);
-      if (work?.state!=='reconciliation_required'||work.committed_hash) return attempt;
-      const eligible=attempt.status==='succeeded'||attempt.reconciliation?.outcome==='charged';
-      return {...attempt,redispatch_eligible:eligible};
-    });
-    json(res, 200, { ...usage, attempts, accounts: usage.accounts.map((account) => ({
+    json(res, 200, { ...usage, accounts: usage.accounts.map((account) => ({
       ...account, official: ctx.providerUsage.snapshot('tts', account.account_id),
     })) });
-    return;
-  }
-  if (section === 'usage' && id && action === 'reconcile' && parts.length === 3 && method === 'POST') {
-    const body = objectBody(ctx);
-    if (Object.keys(body).length !== 1) throw new HttpError(400, 'billing outcome required');
-    json(res, 200, { attempt: reconcileTtsAttempt(db, id, body.outcome, admin) });
     return;
   }
   if (section === 'audio-jobs' && !id && method === 'GET') {
@@ -1845,9 +1830,6 @@ async function routeBookCast(ctx: Ctx, bookId: string, user: User, speak: boolea
   };
   const candidates = ttsSettings.resolveTarget(part.voice_id, { admin: true })?.candidates
     .filter(({ account }) => ttsSettings.canSendBook(bookId, account.id)) ?? [];
-  if (target.manifest && !target.temporary && getTtsPlanWork(db,segmentId(key))?.state==='reconciliation_required') {
-    throw new PlanConflict('reconciliation_required');
-  }
   if (castAudio && !target.temporary && target.manifest?.state==='active' && storageKey.cast_revision_id === key.cast_revision_id && result.cacheable !== false && !cached &&
       (!retainVoice || pinned === previous?.voiceId) &&
       (sharedAudio.isWriting(key) || (candidates.length > 0 && candidates.every(({ account }) => account.allowStorage)))) {

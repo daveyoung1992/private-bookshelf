@@ -21,7 +21,7 @@ const statusLabels: Readonly<Record<string, string>> = {
   queued: '排队中', running: '进行中', waiting: '等待资源', waiting_quota: '等待额度', paused: '已暂停',
   ready: '已完成', completed: '已完成', failed: '失败', canceled: '已取消', superseded: '已替换',
   active: '已生效', published: '已发布', legacy: '旧版计划', pending: '待补齐', missing: '待补齐',
-  partial: '部分完成', complete: '完整可播', reconciliation_required: '待对账',
+  partial: '部分完成', complete: '完整可播',
 };
 const actionLabels: Record<ReadingPlanAnalysisAction, string> = {
   pause: '暂停', resume: '恢复', cancel: '取消补分析', retry: '重试',

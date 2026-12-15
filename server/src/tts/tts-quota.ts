@@ -11,7 +11,6 @@ type WindowPeriod = '1h' | '5h' | 'day' | 'week' | 'month' | 'other';
 type UsageUnit = Exclude<SpeechUnit, 'currency'>;
 export const TTS_ATTEMPT_STATUSES = ['pending', 'succeeded', 'rejected', 'uncertain'] as const;
 export type AttemptStatus = typeof TTS_ATTEMPT_STATUSES[number];
-export type TtsReconciliationOutcome = 'charged' | 'not_charged';
 const PERIODS: readonly string[] = ['1h', '5h', 'day', 'week', 'month', 'other'];
 const UNITS: readonly string[] = ['characters', 'seconds', 'credits', 'requests', 'tokens', 'percent'];
 const MAX_FILE_BYTES = 256 * 1024;
@@ -93,7 +92,6 @@ export type TtsUsageAttempt = {
   error: TtsFailure | 'canceled' | null;
   started_at: string;
   finished_at: string | null;
-  reconciliation: { outcome: TtsReconciliationOutcome; reconciled_at: string; actor_id: string } | null;
 };
 
 type AttemptInput = {
@@ -140,11 +138,10 @@ export function finishTtsAttempt(db: DatabaseSync, id: string, status: Exclude<A
   const finish = () => {
     const updated = db.prepare(`UPDATE managed_tts_attempts SET status = ?, error = ?, finished_at = ?, latency_ms = MAX(1, ? - started_at)
       WHERE id = ? AND dispatched_at IS NOT NULL AND (status = 'pending' OR (status = 'uncertain' AND ? = 'succeeded'))
-        AND NOT EXISTS (SELECT 1 FROM tts_attempt_reconciliations WHERE attempt_id = ?)
-      RETURNING work_key`).get(status, error, now, now, id, status, id);
+      RETURNING work_key`).get(status, error, now, now, id, status);
     if (!updated?.work_key) return;
-    const state = { succeeded: 'awaiting_commit', uncertain: 'reconciliation_required', rejected: 'ready' }[status];
-    db.prepare(`UPDATE tts_plan_work SET state = ?, updated_at = ?, retry_job_id = NULL, job_id = CASE WHEN ? = 'ready' THEN NULL ELSE job_id END
+    const state = status === 'succeeded' ? 'awaiting_commit' : 'ready';
+    db.prepare(`UPDATE tts_plan_work SET state = ?, updated_at = ?, job_id = CASE WHEN ? = 'ready' THEN NULL ELSE job_id END
       WHERE work_key = ? AND attempt_id = ? AND state = 'dispatched'`).run(state, now, state, updated.work_key, id);
   };
   if (db.isTransaction) finish();
@@ -345,30 +342,18 @@ export class TtsQuota {
       db.exec(`
         CREATE INDEX IF NOT EXISTS tts_attempts_work_idx ON managed_tts_attempts(work_key) WHERE work_key IS NOT NULL;
         CREATE TABLE IF NOT EXISTS tts_plan_work (
-          work_key TEXT PRIMARY KEY, book_id TEXT NOT NULL, manifest_id TEXT, attempt_id TEXT, job_id TEXT, retry_job_id TEXT,
-          state TEXT NOT NULL CHECK (state IN ('ready', 'reserved', 'dispatched', 'awaiting_commit', 'reconciliation_required', 'completed')),
+          work_key TEXT PRIMARY KEY, book_id TEXT NOT NULL, manifest_id TEXT, attempt_id TEXT, job_id TEXT,
+          state TEXT NOT NULL CHECK (state IN ('ready', 'reserved', 'dispatched', 'awaiting_commit', 'completed')),
           committed_hash TEXT, updated_at INTEGER NOT NULL
         );
         CREATE UNIQUE INDEX IF NOT EXISTS tts_plan_work_attempt_idx ON tts_plan_work(attempt_id) WHERE attempt_id IS NOT NULL;
         CREATE INDEX IF NOT EXISTS tts_plan_work_job_idx ON tts_plan_work(job_id) WHERE job_id IS NOT NULL;
         CREATE INDEX IF NOT EXISTS tts_plan_work_book_idx ON tts_plan_work(book_id);
-        CREATE TABLE IF NOT EXISTS tts_plan_redispatches (
-          attempt_id TEXT PRIMARY KEY REFERENCES managed_tts_attempts(id), book_id TEXT NOT NULL, work_key TEXT NOT NULL,
-          actor_id TEXT NOT NULL, job_id TEXT NOT NULL, created_at INTEGER NOT NULL
-        );
         CREATE INDEX IF NOT EXISTS tts_attempts_dispatch_idx ON managed_tts_attempts(dispatched_at);
         CREATE INDEX IF NOT EXISTS tts_attempts_book_idx ON managed_tts_attempts(book_id, dispatched_at);
         CREATE INDEX IF NOT EXISTS tts_attempts_provider_idx ON managed_tts_attempts(provider, dispatched_at);
-        CREATE TABLE IF NOT EXISTS tts_attempt_reconciliations (
-          attempt_id TEXT PRIMARY KEY REFERENCES managed_tts_attempts(id),
-          outcome TEXT NOT NULL CHECK (outcome IN ('charged', 'not_charged')),
-          reconciled_at INTEGER NOT NULL,
-          actor_id TEXT NOT NULL
-        );
+        UPDATE tts_plan_work SET state = 'ready', job_id = NULL WHERE state = 'reconciliation_required';
       `);
-      if (!db.prepare('PRAGMA table_info(tts_plan_work)').all().some(({ name }) => name === 'retry_job_id')) {
-        db.exec('ALTER TABLE tts_plan_work ADD COLUMN retry_job_id TEXT');
-      }
     };
     if (db.isTransaction) migrate();
     else withImmediateTransaction(db, migrate);
@@ -411,7 +396,7 @@ export class TtsQuota {
       const removed = this.#db.prepare(`DELETE FROM managed_tts_attempts WHERE id = ? AND dispatched_at IS NULL
         RETURNING work_key`).get(id);
       if (removed?.work_key) {
-        this.#db.prepare(`UPDATE tts_plan_work SET state = 'ready', attempt_id = NULL, job_id = retry_job_id, updated_at = ?
+        this.#db.prepare(`UPDATE tts_plan_work SET state = 'ready', attempt_id = NULL, job_id = NULL, updated_at = ?
           WHERE work_key = ? AND attempt_id = ? AND state = 'reserved'`).run(now, removed.work_key, id);
       }
     };

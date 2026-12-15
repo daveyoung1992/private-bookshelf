@@ -122,8 +122,5 @@ export function readingPlanAdmin(api: PrivateBookshelfApi, bookId: string) {
       ...readingPlanBase(page), chapter_ordinal: page.chapter_ordinal, expected_generation: page.generation,
       ...target, request_id: requestId, confirm: true,
     }),
-    redispatch: (attemptId: string, requestId: string) => write<{ job_id: string }>('/redispatch', {
-      attempt_id: attemptId, request_id: requestId, confirm: true,
-    }),
   };
 }

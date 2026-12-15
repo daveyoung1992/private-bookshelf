@@ -62,7 +62,7 @@ function legacyParts(store: ReadingPlanStore, manifest: Manifest, plan: Plan, ch
   const jobs = db.prepare(`SELECT j.id FROM audio_jobs j JOIN audio_job_chapters c ON c.job_id = j.id
     WHERE j.book_id = ? AND j.content_version = ? AND j.content_hash = ? AND j.cast_revision_id = ?
       AND j.analysis_revision_id = ? AND j.format = ? AND j.regeneration_json IS NULL
-      AND j.diff_id IS NULL AND j.redispatch_key IS NULL AND c.ordinal = ? AND c.content_hash = ? AND c.completed = 1
+      AND j.diff_id IS NULL AND c.ordinal = ? AND c.content_hash = ? AND c.completed = 1
       AND c.key_version = 1 AND c.plan_revision_id IS NULL AND c.manifest_id IS NULL AND c.target_manifest_id IS NULL`)
     .all(book_id, content_version, content_hash, cast_revision_id, analysis, format, chapter_ordinal, chapter.contentHash);
   const segments = db.prepare(`SELECT position, source, start, end, character_id, completed FROM audio_job_segments

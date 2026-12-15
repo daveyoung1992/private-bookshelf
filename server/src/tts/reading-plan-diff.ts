@@ -25,8 +25,6 @@ import {
   type Plan,
   type ReadingPlanStore,
 } from './reading-plan-store.ts';
-import { segmentId } from './audio-identity.ts';
-import { approveTtsPlanRedispatch } from './plan-work.ts';
 
 export type Selection = {
   start: number;
@@ -527,41 +525,5 @@ export class ReadingPlanDiffs {
       this.store.advance(plan);
     } else throw stale();
     return { generation: generation + 1, plan_revision_id: planId, manifest_id: manifestId };
-  }
-  redispatch(admin: User, bookId: string, attemptId: string, jobs: AudioJobs) {
-    const work = this.db
-      .prepare('SELECT work_key FROM tts_plan_work WHERE book_id=? AND attempt_id=?')
-      .get(bookId, attemptId);
-    if (!work) throw stale();
-    const workKey = String(work.work_key);
-    const [storage, source, start, end] = JSON.parse(workKey);
-    const row = this.db
-      .prepare(
-        `SELECT id FROM tts_audio_manifests WHERE storage_chapter_id=? AND book_id=? AND state IN ('active','staging')`,
-      )
-      .get(storage, bookId);
-    if (!row) throw stale();
-    const m = this.store.manifest(String(row.id));
-    const token = this.cast.getSharedPlayback(admin, bookId);
-    if (m.cast_revision_id !== token.cast_revision_id || m.content_version !== token.content_version) throw stale();
-    const plan = this.store.load(m.plan_id);
-    const part = plan.parts.find((p) => p.source === source && p.start === start && p.end === end);
-    if (!part) throw stale();
-    const anchor = {
-      ...token,
-      ...identity(m),
-      book_id: bookId,
-      chapter_ordinal: m.chapter_ordinal,
-      source,
-      start,
-      end,
-      character_id: part.character_id,
-    };
-    if (segmentId(anchor) !== workKey || this.store.audio.lookup(anchor)) throw stale();
-    return {
-      job_id: approveTtsPlanRedispatch(this.db, { workKey, bookId, attemptId, actorId: admin.id }, (w) =>
-        w.job_id ? jobs.action(w.job_id, 'retry').id : jobs.queuePlanRedispatch(admin, anchor).id,
-      ),
-    };
   }
 }

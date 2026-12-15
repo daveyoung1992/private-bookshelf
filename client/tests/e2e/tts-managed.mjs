@@ -137,18 +137,15 @@ try {
   finishTtsAttempt(db, attemptId, 'uncertain', 'timeout', now + 1);
   await go('TTS 用量');
   await admin.getByRole('combobox', { name: /^书籍/ }).selectOption(`value:${bookId}`);
-  await admin.getByRole('combobox', { name: /^对账状态/ }).selectOption('value:unresolved');
-  await admin.getByText('筛选合计 · 1 次 · 17 字符', { exact: true }).waitFor();
-  await button('结清').click();
-  const settlement = admin.getByRole('region', { name: '确认对账' });
-  await settlement.getByText(new RegExp(attemptId)).waitFor();
-  await settlement.getByRole('button', { name: '确认未收费', exact: true }).click();
-  await admin.getByText('没有符合条件的合成请求。', { exact: true }).waitFor();
-  const reconciled = db.prepare('SELECT outcome FROM tts_attempt_reconciliations WHERE attempt_id=?').get(attemptId);
-  assert.equal(reconciled?.outcome, 'not_charged');
+  const unknown = admin.getByRole('row', { name: /17.*结果未知/ });
+  await unknown.waitFor();
+  assert.equal(await unknown.getByRole('button', { name: '结清', exact: true }).count(), 0);
+  assert.equal(await unknown.getByRole('button', { name: '批准重发', exact: true }).count(), 0);
+  assert.equal(await admin.getByRole('combobox', { name: /^对账状态/ }).count(), 0);
+  assert.equal(await admin.getByRole('columnheader', { name: '对账', exact: true }).count(), 0);
   assert.deepEqual([...origins].sort(), [api, shelf.origin].sort());
   assert.deepEqual(errors.filter((message) => !message.startsWith('Transition was aborted')), []);
-  console.log('[tts] PASS: visibility, group setup, quota window, fallback, account attribution and Reader speech');
+  console.log('[tts] PASS: visibility, group setup, quota window, fallback, account attribution, uncertain status and Reader speech');
 } finally {
   await browser.close();
   await Promise.all([server, upstream].map((listener) => new Promise((resolve) => listener.close(resolve))));

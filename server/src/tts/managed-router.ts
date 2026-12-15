@@ -200,14 +200,10 @@ export class ManagedTtsRouter<Account extends ManagedRoutingAccount = ManagedRou
       } catch (failure) {
         if (request.signal?.aborted) {
           this.#quota.finish(candidate.attemptId, 'uncertain', 'canceled', this.#now());
-          if (request.workKey) throw new ManagedTtsRoutingError('reconciliation_required');
           request.signal.throwIfAborted();
         }
         const error = this.#recordProviderFailure(candidate, failure, signal.aborted);
-        if (error.uncertain) {
-          if (request.workKey) throw new ManagedTtsRoutingError('reconciliation_required');
-          throw error;
-        }
+        if (error.uncertain) throw error;
         if (error.code === 'pronunciation_unsupported') throw error;
         lastError = error;
         if (!candidate.fallback) break;
@@ -218,9 +214,10 @@ export class ManagedTtsRouter<Account extends ManagedRoutingAccount = ManagedRou
         const work = getTtsPlanWork(this.#db, request.workKey);
         if (request.signal?.aborted) {
           failTtsPlanWorkCommit(this.#db, { workKey: request.workKey, attemptId: candidate.attemptId }, this.#now());
+          request.signal.throwIfAborted();
         }
-        if (request.signal?.aborted || work?.state !== 'awaiting_commit' || work.attempt_id !== candidate.attemptId) {
-          throw new ManagedTtsRoutingError('reconciliation_required');
+        if (work?.state !== 'awaiting_commit' || work.attempt_id !== candidate.attemptId) {
+          throw new ManagedTtsRoutingError('capacity');
         }
       }
       request.signal?.throwIfAborted();

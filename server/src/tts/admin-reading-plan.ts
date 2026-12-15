@@ -154,7 +154,7 @@ export function handleReadingAdmin(
     audit();
     return ok(result);
   }
-  if (!['analyze', 'apply', 'redispatch', 'rollback'].includes(op)) throw new PlanConflict('not_found', 404);
+  if (!['analyze', 'apply', 'rollback'].includes(op)) throw new PlanConflict('not_found', 404);
   const requestId = id(body.request_id);
   if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/iu.test(requestId)) invalid();
   const command = [admin.id, bookId, op, requestId] as const;
@@ -180,7 +180,7 @@ export function handleReadingAdmin(
         checkFields(body, ['request_id', 'diff_id', 'confirm']);
         const result = diffs.apply(admin, bookId, id(body.diff_id), jobs);
         response = ok(result, result.job_id ? 202 : 200);
-      } else if (op === 'rollback') {
+      } else {
         checkFields(body, [
           ...common,
           'request_id',
@@ -200,9 +200,6 @@ export function handleReadingAdmin(
             nullableId(body.manifest_id),
           ),
         );
-      } else {
-        checkFields(body, ['request_id', 'confirm', 'attempt_id']);
-        response = ok(diffs.redispatch(admin, bookId, id(body.attempt_id), jobs), 202);
       }
     }
     db.prepare(

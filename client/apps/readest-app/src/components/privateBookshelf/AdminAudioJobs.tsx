@@ -2,7 +2,7 @@ import { useCallback, useState } from 'react';
 import { ApiError, type AdminBook, type PrivateBookshelfApi } from '@/services/privateBookshelf';
 import { AiTime, useAiMutation, useAiRead } from './AdminAiState';
 import { AdminAudioForm } from './AdminAudioForm';
-import { AudioBookRef, AudioFeedback, audioJobsHref, AudioProgress, ttsUsageHref } from './AdminAudioUi';
+import { AudioBookRef, AudioFeedback, audioJobsHref, AudioProgress } from './AdminAudioUi';
 import { bookHref } from './AdminBooks';
 import { AdminEmpty, AdminStatus, AdminTable, AdminTitle, ConfirmAction } from './AdminUi';
 
@@ -28,7 +28,7 @@ const reasons: Readonly<Record<string, string>> = {
   storage_full: '共享音频存储空间不足。',
   storage_disabled: '服务端暂未启用共享音频存储。',
   voice_storage_disabled: '所选音色的供应商未启用共享音频保存。可实时听书，或在启用保存后重试。',
-  storage_incomplete: '部分音频文件缺失，请重试以补齐。',
+  storage_incomplete: '部分音频文件缺失。',
   content_changed: '绑定的正文已变更，请为当前版本创建新任务。',
   analysis_changed: '绑定的人物分析已变更，请核对当前配音。',
   cast_changed: '绑定的配音已变更，请为当前配音创建新任务。',
@@ -48,9 +48,7 @@ const reasons: Readonly<Record<string, string>> = {
   voice_unavailable: '当前配音音色不可用。',
   no_candidate: '当前没有可用于共享预生成的音色候选。',
   voice_not_found: '绑定的音色已不可用。',
-  attempt_interrupted: '上次生成中断，请确认后重试。',
-  reconciliation_required: '请在合成记录中核对上一笔请求的扣费结果。',
-  redispatch_required: '请在合成记录中批准重新计费。',
+  attempt_interrupted: '上次生成中断。',
   timeout: '供应商响应超时。',
   unavailable: '供应商暂不可用。',
   auth: '供应商鉴权失败。',
@@ -69,22 +67,15 @@ const pollJobs = (jobs: Job[]) => jobs.some((job) => {
   return status === 'queued' || status === 'running' || status === 'waiting';
 });
 
-function dispatchBlock(job: Job) {
-  if (job.actions.includes('retry') || job.actions.includes('resume')) return undefined;
-  return job.error === 'reconciliation_required' || job.error === 'redispatch_required' ? job.error : undefined;
-}
-
 function JobState({ job }: { job: Job }) {
   const status = jobStatus(job);
   if (status === 'superseded') return <AdminStatus active={false}>{statuses.superseded}</AdminStatus>;
   const waitingForAnalysis = status === 'waiting' && job.error === 'chapter_analysis_pending';
-  const block = dispatchBlock(job);
-  const reason = block ?? (job.error === 'reconciliation_required' || job.error === 'redispatch_required' ? null : job.error);
+  const reason = job.error;
   const { retry_count: retries, max_retries: maxRetries } = job;
   return <div>
     <AdminStatus active={status === 'running' || status === 'ready'}>
-      {block === 'reconciliation_required' ? '待对账' : block === 'redispatch_required' ? '待批准重发'
-        : waitingForAnalysis ? '等待章节分析' : statuses[status]}
+      {waitingForAnalysis ? '等待章节分析' : statuses[status]}
     </AdminStatus>
     {job.replacement && <><br /><small>第 {job.replacement.chapter_ordinal} 章换声重做 · {job.replacement.completed_segments} / {job.replacement.total_segments} 段</small></>}
     {reason && <><br /><small>{Object.hasOwn(reasons, reason) ? reasons[reason] : '任务暂时无法继续。'}</small></>}
@@ -104,11 +95,7 @@ function JobProgress({ progress }: { progress: Job['progress'] }) {
 
 function JobControls({ job, disabled, act }: { job: Job; disabled: boolean; act: (action: Action) => Promise<boolean> }) {
   if (jobStatus(job) === 'superseded') return null;
-  const block = dispatchBlock(job);
   return <div className='pbs-admin-actions'>
-    {block && <a href={ttsUsageHref(job.book_id, block === 'reconciliation_required')}>
-      {block === 'reconciliation_required' ? '处理对账' : '处理重发'}
-    </a>}
     {job.actions.map((action) => action === 'cancel'
       ? <ConfirmAction key={action} label={actions.cancel.label} confirm='确认取消任务' disabled={disabled} onConfirm={() => act('cancel')}>
         取消后停止调度新片段。已写入的共享音频可继续使用。

@@ -85,6 +85,11 @@ test('publishes the Private Bookshelf own-protocol contract', () => {
   assert.equal(ownContract.progressApi.method, 'PUT');
   assert.equal(ownContract.progressApi.credentials, 'omit');
   assert.ok(ownContract.securityBoundaries.length >= 5);
+  assert.ok(!('billing' in ownContract.readingPlan.admin));
+  assert.deepEqual(ownContract.readingPlan.errors['409'], ['plan_changed', 'layout_mismatch']);
+  assert.match(ownContract.managedTts.attemptUsage, /uncertain.*result unknown/i);
+  assert.match(ownContract.managedTts.recovery, /bounded automatic retries/i);
+  assert.doesNotMatch(JSON.stringify(ownContract), /reconcile|redispatch/i);
 });
 
 test('pins self-contained Reader vendors and public provenance', () => {

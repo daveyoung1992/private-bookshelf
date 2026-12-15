@@ -64,14 +64,11 @@ export class CastAudio {
         } finally { generated.release(); }
       }
       generated?.release();
-      if (this.#store.pendingWork(anchor) === 'reconciliation_required') throw new AudioJobError('reconciliation_required', 409);
       throw new AudioJobWait('capacity');
     }
-    if (this.#store.pendingWork(anchor) === 'reconciliation_required') throw new AudioJobError('reconciliation_required', 409);
     this.#checkBackgroundSpace();
     const lease = this.#store.reserve(anchor, estimatedWavBytes(request.text));
     if (!lease) {
-      if (this.#store.pendingWork(anchor) === 'reconciliation_required') throw new AudioJobError('reconciliation_required', 409);
       throw new AudioJobWait(this.#store.isWriting(anchor) ? 'capacity' : 'storage_full');
     }
     const pinned = (request.voiceIndependent ? undefined : this.#store.chapterVoice(anchor, roleKey)?.actual_voice_id) ?? request.preferredVoiceId;
@@ -157,7 +154,6 @@ export class CastAudio {
           finally { raced.release(); }
         }
         const pending = this.#store.pendingWork(key);
-        if (pending === 'reconciliation_required') throw new AudioJobError(pending, 409);
         if (pending || waitingOnWriter || this.#store.isWriting(key)) throw new AudioJobError('capacity', 503);
         if (isVersionedChapter(key)) throw new AudioJobError('storage_full', 503);
       }

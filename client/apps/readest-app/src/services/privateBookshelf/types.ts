@@ -409,13 +409,10 @@ export type TtsAccountQuota = {
   holds: { code: string; retry_at: string | null }[];
   official?: ProviderUsageSnapshot;
 };
-export type TtsReconciliationOutcome = 'charged' | 'not_charged';
 export type TtsUsageAttempt = {
-  redispatch_eligible?: boolean;
   id: string; account_id: string; voice_id: string; group_id: string | null; book_id: string | null; provider: string | null;
   requested_chars: number; status: 'pending' | 'succeeded' | 'rejected' | 'uncertain'; error: string | null;
   started_at: string; finished_at: string | null;
-  reconciliation: { outcome: TtsReconciliationOutcome; reconciled_at: string; actor_id: string } | null;
 };
 type TtsAttemptCounts = { requests: number; chars: number };
 export type TtsManagedUsage = {

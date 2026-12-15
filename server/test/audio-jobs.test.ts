@@ -20,8 +20,7 @@ import { ManagedTtsSettings } from '../src/tts/managed-settings.ts';
 import { TtsProviderError } from '../src/tts/provider.ts';
 import { SharedAudio } from '../src/tts/shared-audio.ts';
 import { segmentId } from '../src/tts/audio-identity.ts';
-import { approveTtsPlanRedispatch, failTtsPlanWorkCommit, getTtsPlanWork } from '../src/tts/plan-work.ts';
-import { reconcileTtsAttempt } from '../src/tts/usage.ts';
+import { getTtsPlanWork } from '../src/tts/plan-work.ts';
 import { ReadingPlanStore } from '../src/tts/reading-plan-store.ts';
 
 const mainText = 'Dr. Smith came. Then left.\n\n “Hello!” and “Goodbye!”\n 🦉 \n！！！';
@@ -332,13 +331,17 @@ test('waiting is bounded and missing storage references are rechecked on retry',
   let invalidate = true;
   const sent: string[] = [];
   const render = persistentRenderer(stored, (request) => { sent.push(request.text); return 'narrator'; });
-  const jobs = queue(t, f, { render: async (request) => {
-    if (holdSpace) throw new AudioJobWait('storage_full');
-    return render(request);
-  }, onChapterComplete: (_chapter, keys) => {
-    if (invalidate) stored.delete(JSON.stringify(keys[0]));
-    return keys.every((key) => stored.has(JSON.stringify(key)));
-  } });
+  const jobs = queue(t, f, {
+    lookupSharedAudio: (anchor) => stored.has(JSON.stringify(anchor)) ? {} : null,
+    render: async (request) => {
+      if (holdSpace) throw new AudioJobWait('storage_full');
+      return render(request);
+    },
+    onChapterComplete: (_chapter, keys) => {
+      if (invalidate) stored.delete(JSON.stringify(keys[0]));
+      return keys.every((key) => stored.has(JSON.stringify(key)));
+    },
+  });
   const job = jobs.create(f.admin, { book_id: f.book.id, selection: { kind: 'range', start: 2, end: 2 } });
   jobs.startScheduler();
   const waiting = await status(jobs, job.id, 'waiting');
@@ -350,12 +353,18 @@ test('waiting is bounded and missing storage references are rechecked on retry',
   assert.deepEqual(sent, []);
   holdSpace = false;
   jobs.action(job.id, 'retry');
-  assert.equal((await status(jobs, job.id, 'failed')).error, 'storage_incomplete');
+  await until(() => jobs.get(job.id)?.error === 'storage_incomplete');
+  assert.equal(jobs.get(job.id)?.status, 'waiting');
+  assert.equal(jobs.get(job.id)?.progress.segments_completed, 1);
   assert.deepEqual(sent, ['Chapter two', 'Another chapter.']);
+  // Rechecking segments in a failed publication must not reset the publication retry budget.
+  f.db.prepare('UPDATE audio_jobs SET publication_retry_count = 10, retry_at = 0 WHERE id = ?').run(job.id);
+  assert.equal((await status(jobs, job.id, 'failed')).error, 'storage_incomplete');
+  assert.equal(jobs.get(job.id)?.retry_count, 10);
   invalidate = false;
   jobs.action(job.id, 'retry');
   await status(jobs, job.id, 'ready');
-  assert.deepEqual(sent, ['Chapter two', 'Another chapter.', 'Chapter two']);
+  assert.deepEqual(sent, ['Chapter two', 'Another chapter.', 'Chapter two', 'Chapter two']);
 });
 
 test('worker drains a paused segment and rejects stale delivery after a new publication', async (t) => {
@@ -424,7 +433,7 @@ test('two SQLite workers share one background slot even while a canceled segment
   assert.equal(first.get(held.id)?.progress.segments_completed, 1);
 });
 
-test('restart trusts durable audio and blocks a possible charged send without an attempt record', async (t) => {
+test('restart trusts durable audio and backs off before resending an interrupted segment without an attempt record', async (t) => {
   const directory = mkdtempSync(join(tmpdir(), 'pbs-audio-jobs-'));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const dbPath = join(directory, 'library.db');
@@ -450,9 +459,14 @@ test('restart trusts durable audio and blocks a possible charged send without an
   const interrupted = jobs.create(restarted.admin, { book_id: f.book.id, selection: { kind: 'range', start: 3, end: 3 } });
   restarted.db.prepare(`UPDATE audio_jobs SET status = 'running', owner = 'another-worker', lease_until = 1, attempt_started = 1 WHERE id = ?`)
     .run(interrupted.id);
-  assert.equal((await status(jobs, interrupted.id, 'failed')).error, 'reconciliation_required');
-  assert.throws(() => jobs.action(interrupted.id, 'retry'), { code: 'reconciliation_required' });
+  const waiting = await status(jobs, interrupted.id, 'waiting');
+  assert.equal(waiting.error, 'attempt_interrupted');
+  assert.equal(waiting.retry_count, 1);
+  assert.ok(Date.parse(waiting.retry_at!) > Date.now());
   assert.deepEqual(sent, ['Another chapter.']);
+  restarted.db.prepare('UPDATE audio_jobs SET retry_at = 0 WHERE id = ?').run(interrupted.id);
+  await status(jobs, interrupted.id, 'ready');
+  assert.deepEqual(sent, ['Another chapter.', 'Chapter three', 'Last chapter.']);
 });
 
 function replacementStore(f: ReturnType<typeof open>, dbPath = ':memory:', now = Date.now) {
@@ -975,7 +989,7 @@ test('replacement quota waits are bounded and explicit retry keeps the stage and
   assert.equal(jobs.getChapterVoicePin(first, job.format, 'speaker'), 'speaker');
 });
 
-test('a reclaimed queue pin can rebuild narration including unassigned dialogue, and a failed publish keeps it fixed', async (t) => {
+test('a failed replacement publication retries with the original stage and voice', async (t) => {
   const f = await fixture(t);
   const group = f.draft.assignments?.[0]?.voice_id;
   assert.ok(group);
@@ -1004,13 +1018,13 @@ test('a reclaimed queue pin can rebuild narration including unassigned dialogue,
     .run(f.book.id, token.content_version, token.cast_revision_id, job.format);
   assert.equal(store.chapterVoice(chapter, 'null'), null);
   jobs.startScheduler();
-  assert.equal((await status(jobs, job.id, 'failed')).error, 'storage_incomplete');
+  assert.equal((await status(jobs, job.id, 'waiting')).error, 'storage_incomplete');
   assert.equal(jobs.get(job.id)?.progress.segments_completed, 0);
   assert.equal(jobs.getChapterVoicePin(chapter, job.format, null), 'speaker');
   assert.equal(store.chapterVoice(chapter, 'null'), null);
   assert.deepEqual(sent, ['Chapter one', 'Dr. Smith came.', 'Then left.', '“Hello!”', 'and', '“Goodbye!”', '🦉']);
   publish = true;
-  jobs.action(job.id, 'retry');
+  f.db.prepare('UPDATE audio_jobs SET retry_at = 0 WHERE id = ?').run(job.id);
   assert.equal((await status(jobs, job.id, 'ready')).progress.segments_completed, 7);
   assert.equal(sent.length, 7);
   assert.equal(jobs.getChapterVoicePin(chapter, job.format, null), 'backup');
@@ -1064,7 +1078,7 @@ test('expired staging requires explicit retry, with a fresh ID and the same voic
   }
 });
 
-test('a restarted replacement with possible charges cannot clear the attempt marker through an automatic wait', async (t) => {
+test('a restarted replacement resumes the same staging cursor after an automatic wait', async (t) => {
   const f = await fixture(t);
   const store = replacementStore(f);
   const sent: string[] = [];
@@ -1098,11 +1112,15 @@ test('a restarted replacement with possible charges cannot clear the attempt mar
     return options.render!(request);
   } });
   jobs.startScheduler();
-  assert.equal((await status(jobs, job.id, 'failed')).error, 'reconciliation_required');
+  const waiting = await status(jobs, job.id, 'waiting');
+  assert.equal(waiting.error, 'quota');
+  assert.equal(waiting.retry_count, 1);
+  assert.deepEqual(waiting.replacement, { chapter_ordinal: 1, completed_segments: 0, total_segments: 2 });
   assert.equal(sent.length, beforeRestart);
   block = false;
-  assert.throws(() => jobs.action(job.id, 'retry'), { code: 'reconciliation_required' });
-  assert.equal(sent.length, beforeRestart);
+  f.db.prepare('UPDATE audio_jobs SET retry_at = 0 WHERE id = ?').run(job.id);
+  await status(jobs, job.id, 'ready');
+  assert.deepEqual(sent.slice(beforeRestart), ['“Hello!”', '“Goodbye!”']);
 });
 
 function planFixture(f: Awaited<ReturnType<typeof fixture>>) {
@@ -1273,7 +1291,7 @@ test('queue migration backfills only published automatic role switches and is id
     ALTER TABLE audio_jobs DROP COLUMN diff_id;
     ALTER TABLE audio_jobs DROP COLUMN workflow_version;
     ALTER TABLE audio_jobs DROP COLUMN attempt_work_key;
-    ALTER TABLE audio_jobs DROP COLUMN redispatch_key;
+    ALTER TABLE audio_jobs DROP COLUMN publication_retry_count;
     ALTER TABLE audio_job_chapters DROP COLUMN key_version;
     ALTER TABLE audio_job_chapters DROP COLUMN plan_revision_id;
     ALTER TABLE audio_job_chapters DROP COLUMN manifest_id;
@@ -1305,50 +1323,17 @@ test('queue migration backfills only published automatic role switches and is id
   }
 });
 
-test('approved redispatch of a foreground write failure queues only the original v2 segment', async (t) => {
-  const f = await fixture(t);
-  const { db, admin, book, token } = f;
-  const parts = canonicalChapterBoundaries(f.cast, admin, book.id, token, f.chapters[1]);
-  const plan = { plan_revision_id: 'plan', manifest_id: 'active', format: DEFAULT_FORMAT, parts };
-  planFixture(f).active.set(2, plan);
-  const anchor: AudioJobAnchor = { ...token, book_id: book.id, chapter_ordinal: 2, plan_revision_id: plan.plan_revision_id,
-    manifest_id: plan.manifest_id, format: plan.format, ...parts[1] };
-  const workKey = segmentId(anchor);
-  const store = replacementStore(f);
-  const sent: string[] = [];
-  const router = new ManagedTtsRouter(db, {
-    listRoutingAccounts: () => f.settings.listRoutingAccounts().map((account) => ({ ...account, allowStorage: true })),
-    getRoutingVoice: (id) => f.settings.getRoutingVoice(id), getRoutingGroup: (id) => f.settings.getRoutingGroup(id),
-    canSendBook: (bookId, accountId) => f.settings.canSendBook(bookId, accountId),
-  }, { synthesize: async (_account, { text }) => {
-    sent.push(text);
-    return { audio: Buffer.from(text), provider: 'mock', contentType: 'audio/wav' };
-  } });
-  const audio = new CastAudio(store, router);
-  const jobs = queue(t, f, { render: (request) => audio.renderJob(request), lookupSharedAudio: (key) => store.lookup(key),
-    onChapterComplete: () => assert.fail('a one-segment redispatch must not mark the whole chapter complete') });
-  await router.speak({ workKey, bookId: book.id, userId: admin.id, text: 'Another chapter.', voiceId: 'narrator', rate: 1,
-    format: DEFAULT_FORMAT, beforeAttempt: () => {}, requireStorage: true });
-  const attemptId = getTtsPlanWork(db, workKey)?.attempt_id;
-  assert.ok(attemptId);
-  assert.equal(failTtsPlanWorkCommit(db, { workKey, attemptId }), true);
-  const approved = approveTtsPlanRedispatch(db, { attemptId, workKey, bookId: book.id, actorId: admin.id },
-    () => jobs.queuePlanRedispatch(admin, anchor).id);
-  jobs.startScheduler();
-  const job = await status(jobs, approved, 'ready');
-  assert.equal(job.progress.segments_total, 1);
-  assert.deepEqual(sent, ['Another chapter.', 'Another chapter.']);
-  assert.ok(store.lookup(anchor));
-  assert.equal(getTtsPlanWork(db, workKey)?.state, 'completed');
-});
-
-test('uncertain sends require reconciliation, charged work requires approval and a retry uses the frozen key', async (t) => {
-  for (const outcome of ['not_charged', 'charged'] as const) await t.test(outcome, async (t) => {
+test('v2 jobs retry uncertain sends and failed writes on the same target after pause and restart', async (t) => {
+  for (const failure of ['uncertain', 'write'] as const) await t.test(failure, async (t) => {
     const f = await fixture(t);
     const store = replacementStore(f);
     const { db, admin, book } = f;
+    f.cast.attachReadingPlans(new ReadingPlanStore(db, store, f.analyses));
     const sent: string[] = [];
+    const bodyKeys: string[] = [];
     let fail = true;
+    const put = store.put.bind(store);
+    store.put = (key, input, lease) => fail && failure === 'write' && key.source === 'text' ? null : put(key, input, lease);
     const router = new ManagedTtsRouter(db, {
       listRoutingAccounts: () => f.settings.listRoutingAccounts().map((account) => ({ ...account, allowStorage: true })),
       getRoutingVoice: (id) => f.settings.getRoutingVoice(id),
@@ -1356,35 +1341,117 @@ test('uncertain sends require reconciliation, charged work requires approval and
       canSendBook: (bookId, accountId) => f.settings.canSendBook(bookId, accountId),
     }, { synthesize: async (_account, { text }) => {
       sent.push(text);
-      if (fail) throw new TtsProviderError('unavailable', { uncertain: true });
+      if (fail && failure === 'uncertain' && text === 'Another chapter.') throw new TtsProviderError('timeout', { uncertain: true });
       return { audio: Buffer.from(text), provider: 'mock', contentType: 'audio/wav' };
     } });
     const audio = new CastAudio(store, router);
-    const jobs = queue(t, f, { render: (request) => audio.renderJob(request) });
-    const job = jobs.create(admin, { book_id: book.id, selection: { kind: 'range', start: 2, end: 2 } });
-    jobs.startScheduler();
-    const blocked = await status(jobs, job.id, 'failed');
-    assert.equal(blocked.error, 'reconciliation_required');
-    assert.deepEqual(blocked.actions, ['cancel']);
-    assert.throws(() => jobs.action(job.id, 'retry'), { code: 'reconciliation_required' });
-    const { attempt_id, work_key } = db.prepare('SELECT attempt_id, work_key FROM tts_plan_work WHERE job_id = ?').get(job.id)!;
-    const usage = reconcileTtsAttempt(db, String(attempt_id), outcome, admin);
-    assert.equal(usage.status, 'uncertain');
-    assert.deepEqual(sent, ['Chapter two']);
+    const options: Partial<AudioJobOptions> = {
+      lookupSharedAudio: (key) => store.lookup(key), onChapterComplete: (chapter, keys) => store.markComplete(chapter, keys),
+      render: (request) => {
+        if (request.anchor.source === 'text') bodyKeys.push(request.workKey);
+        return audio.renderJob(request);
+      },
+    };
+    const old = queue(t, f, options);
+    const { id } = old.create(admin, { book_id: book.id, selection: { kind: 'range', start: 2, end: 2 } });
+    old.startScheduler();
+    const first = await status(old, id, 'waiting');
+    assert.equal(first.error, failure === 'uncertain' ? 'timeout' : 'storage_full');
+    assert.equal(first.progress.segments_completed, 1);
+    assert.equal(first.retry_count, 1);
+    assert.ok(Date.parse(first.retry_at!) > Date.now());
+    const workKey = bodyKeys[0];
+    const original = getTtsPlanWork(db, workKey)!;
+    assert.equal(original.state, 'ready');
+    assert.equal(db.prepare('SELECT status FROM managed_tts_attempts WHERE id = ?').get(original.attempt_id)?.status,
+      failure === 'uncertain' ? 'uncertain' : 'succeeded');
+    assert.equal(old.action(id, 'pause').retry_at, first.retry_at);
+    old.close();
+
+    const jobs = queue(t, f, options);
+    assert.equal(jobs.get(id)?.status, 'paused');
+    assert.equal(jobs.get(id)?.retry_count, 1);
+    assert.equal(jobs.action(id, 'resume').retry_at, first.retry_at);
     fail = false;
-    // Expire the simulated account hold independently of the administrative settlement.
     db.prepare('UPDATE managed_tts_holds SET retry_at = 0').run();
-    if (outcome === 'not_charged') {
-      assert.deepEqual(jobs.get(job.id)?.actions, ['retry', 'cancel']);
-      jobs.action(job.id, 'retry');
-    } else {
-      assert.throws(() => jobs.action(job.id, 'retry'), { code: 'redispatch_required' });
-      const input = { attemptId: String(attempt_id), workKey: String(work_key), bookId: book.id, actorId: admin.id };
-      assert.equal(approveTtsPlanRedispatch(db, input, () => jobs.action(job.id, 'retry').id), job.id);
-      assert.throws(() => approveTtsPlanRedispatch(db, input, () => assert.fail('duplicate approval')), { code: 'reconciliation_required' });
-    }
-    await status(jobs, job.id, 'ready');
-    assert.deepEqual(sent, ['Chapter two', 'Chapter two', 'Another chapter.']);
-    assert.equal(getTtsPlanWork(db, String(work_key))?.state, 'completed');
+    db.prepare('UPDATE audio_jobs SET retry_at = 0 WHERE id = ?').run(id);
+    jobs.startScheduler();
+    assert.equal((await status(jobs, id, 'ready')).progress.segments_completed, 2);
+    assert.deepEqual(sent, ['Chapter two', 'Another chapter.', 'Another chapter.']);
+    assert.deepEqual(bodyKeys, [workKey, workKey]);
+    assert.equal(getTtsPlanWork(db, workKey)?.state, 'completed');
+    assert.notEqual(getTtsPlanWork(db, workKey)?.attempt_id, original.attempt_id);
   });
+});
+
+test('startup recovers both legacy failed reasons and keeps progress, pause and cancellation', async (t) => {
+  const f = await fixture(t);
+  const { db, admin, book } = f;
+  const old = queue(t, f);
+  const create = () => old.create(admin, { book_id: book.id, selection: { kind: 'range', start: 2, end: 2 } }).id;
+  const failed = ['reconciliation_required', 'redispatch_required'].map((reason) => ({ id: create(), reason }));
+  const paused = old.action(create(), 'pause').id;
+  const canceled = old.action(create(), 'cancel').id;
+  const [heading, body] = canonicalChapterBoundaries(f.cast, admin, book.id, f.token, f.chapters[1]);
+  for (const { id, reason } of failed) {
+    db.prepare('UPDATE audio_job_chapters SET planned = 1 WHERE job_id = ?').run(id);
+    db.prepare(`INSERT INTO audio_job_segments (job_id, ordinal, position, source, start, end, completed)
+      VALUES (?, 2, 0, 'heading', ?, ?, 1), (?, 2, 1, 'text', ?, ?, 0)`).run(id, heading.start, heading.end, id, body.start, body.end);
+    db.prepare(`UPDATE audio_jobs SET status = 'failed', error = ?, retry_count = 1, finished_at = 'old' WHERE id = ?`).run(reason, id);
+  }
+  old.close();
+  const sent: string[] = [];
+  const jobs = queue(t, f, { render: persistentRenderer(new Map(), (request) => { sent.push(request.text); return 'narrator'; }) });
+  for (const { id } of failed) {
+    const recovered = jobs.get(id)!;
+    assert.equal(recovered.status, 'queued');
+    assert.equal(recovered.error, null);
+    assert.equal(recovered.finished_at, null);
+    assert.equal(recovered.progress.segments_completed, 1);
+    assert.equal(recovered.retry_count, 1);
+  }
+  jobs.startScheduler();
+  for (const { id } of failed) {
+    const waiting = await status(jobs, id, 'waiting');
+    assert.equal(waiting.error, 'attempt_interrupted');
+    assert.equal(waiting.retry_count, 2);
+  }
+  assert.deepEqual(sent, []);
+  db.prepare("UPDATE audio_jobs SET retry_at = 0 WHERE status = 'waiting'").run();
+  for (const { id } of failed) assert.equal((await status(jobs, id, 'ready')).progress.segments_completed, 2);
+  assert.deepEqual(sent, ['Another chapter.']);
+  assert.equal(jobs.get(paused)?.status, 'paused');
+  assert.equal(jobs.get(canceled)?.status, 'canceled');
+});
+
+test('a job waits while another attempt owns its target and can be canceled during backoff', async (t) => {
+  const f = await fixture(t);
+  const { db, admin, book, token } = f;
+  const sent: string[] = [];
+  const jobs = queue(t, f, { render: async (request) => {
+    request.beforeAttempt();
+    sent.push(request.text);
+    return { actualVoiceId: 'narrator' };
+  } });
+  const { id } = jobs.create(admin, { book_id: book.id, selection: { kind: 'range', start: 2, end: 2 } });
+  const [heading] = canonicalChapterBoundaries(f.cast, admin, book.id, token, f.chapters[1]);
+  const key = segmentId({ ...token, book_id: book.id, chapter_ordinal: 2, ...heading });
+  db.prepare('INSERT INTO tts_plan_work (work_key, book_id, state, updated_at) VALUES (?, ?, ?, ?)')
+    .run(key, book.id, 'reserved', Date.now());
+  jobs.startScheduler();
+  for (const [count, state] of ['reserved', 'dispatched', 'awaiting_commit'].entries()) {
+    await until(() => db.prepare('SELECT wait_count FROM audio_jobs WHERE id = ?').get(id)?.wait_count === count + 1);
+    assert.equal(jobs.get(id)?.error, 'capacity');
+    assert.equal(getTtsPlanWork(db, key)?.state, state);
+    assert.deepEqual(sent, []);
+    if (state === 'awaiting_commit') break;
+    db.prepare('UPDATE tts_plan_work SET state = ? WHERE work_key = ?').run(state === 'reserved' ? 'dispatched' : 'awaiting_commit', key);
+    db.prepare('UPDATE audio_jobs SET retry_at = 0 WHERE id = ?').run(id);
+  }
+  assert.equal(jobs.action(id, 'cancel').status, 'canceled');
+  db.prepare("UPDATE tts_plan_work SET state = 'ready' WHERE work_key = ?").run(key);
+  const next = jobs.create(admin, { book_id: book.id, selection: { kind: 'range', start: 2, end: 2 } });
+  await status(jobs, next.id, 'ready');
+  assert.deepEqual(sent, ['Chapter two', 'Another chapter.']);
+  assert.equal(jobs.get(id)?.status, 'canceled');
 });

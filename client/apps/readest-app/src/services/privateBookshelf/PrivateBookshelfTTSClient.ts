@@ -87,7 +87,6 @@ function planErrorMessage(error: unknown): string | undefined {
     case 'pronunciation_unsupported': return '所选音色无法朗读这一段。请选择其他音色。';
     case 'quota':
     case 'rate_limit': return '朗读额度暂时不可用。请稍后重试。';
-    case 'reconciliation_required': return '上一笔合成用量待确认。请联系管理员。';
     default: return undefined;
   }
 }

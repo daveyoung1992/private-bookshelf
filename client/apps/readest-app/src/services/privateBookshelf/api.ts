@@ -21,7 +21,7 @@ import type {
   BookAudioPage, BookCastActivity, BookCastAdmin, BookCastAvailability, BookCastBindingInput, BookCastDraftInput, BookCastPlan, BookCastPlanInput, BookCastRangeInput, BookCastRegeneration,
   EpubImportPreview, ImportedBook, ProviderUsageConfig, ProviderUsageConfigInput, ProviderUsageSnapshot,
   PublicUser, ReaderStatePatch, ReaderStateSnapshot, SpeakOptions, SpeechPlan, SpeechPlanInput, TxtCleanupRule, TxtImportPreview, TxtPreviewSettings, Voice,
-  TtsAccount, TtsAccountConfig, TtsAccountConfigInput, TtsManagedUsage, TtsReconciliationOutcome, TtsUsageAttempt, TtsVisibility, TtsVoiceConfigInput, TtsVoiceCreate, TtsVoiceGroup, TtsVoiceGroupDraft,
+  TtsAccount, TtsAccountConfig, TtsAccountConfigInput, TtsManagedUsage, TtsVisibility, TtsVoiceConfigInput, TtsVoiceCreate, TtsVoiceGroup, TtsVoiceGroupDraft,
   VirtualPart,
 } from './types';
 
@@ -969,12 +969,6 @@ export class PrivateBookshelfApi {
 
   adminTtsUsage(filters = new URLSearchParams()): Promise<TtsManagedUsage> {
     return this.request('/api/admin/tts/usage', { cache: 'no-store' }, true, false, Object.fromEntries(filters));
-  }
-
-  async adminTtsReconcileAttempt(id: string, outcome: TtsReconciliationOutcome): Promise<TtsUsageAttempt> {
-    return (await this.request<{ attempt: TtsUsageAttempt }>(`/api/admin/tts/usage/${encodeURIComponent(id)}/reconcile`, {
-      method: 'POST', body: JSON.stringify({ outcome }), redirect: 'error',
-    })).attempt;
   }
 
   adminBookVersions(id: string, signal?: AbortSignal): Promise<BookVersions> {

@@ -3,7 +3,7 @@ import type {
   AdminTask, AdminTaskCategory, AdminTaskPage, AdminTaskQuery, AdminTaskStatus,
 } from '@/services/privateBookshelf/adminTasks';
 import { aiReason, AiTime, useAiRead } from './AdminAiState';
-import { AudioProgress, AudioVersionLabel, audioJobsHref, readingPlanHref, ttsUsageHref } from './AdminAudioUi';
+import { AudioProgress, AudioVersionLabel, audioJobsHref, readingPlanHref } from './AdminAudioUi';
 import { bookHref } from './AdminBooks';
 import { AdminEmpty, AdminStatus, AdminTable, AdminTitle } from './AdminUi';
 
@@ -30,7 +30,6 @@ const audioReasons: Readonly<Record<string, string>> = {
   content_changed: '绑定的正文版本已变化。', analysis_changed: '绑定的人物分析已变化。',
   voice_unavailable: '配音音色当前不可用。', voice_storage_disabled: '供应商未启用共享音频保存。',
   attempt_interrupted: '上次生成中断。',
-  reconciliation_required: '请先核对供应商用量。', redispatch_required: '请在合成记录中批准重发。',
 };
 
 const pollFirstPage = () => true;
@@ -46,10 +45,7 @@ function TaskLink({ task }: { task: Task }) {
   }
   if (category === 'audio') {
     const href = bookId ? `${audioJobsHref(bookId)}${jobId ? `/${encodeURIComponent(jobId)}` : ''}` : '#audio-jobs';
-    return <><a href={href}>查看预生成任务</a>
-      {bookId && task.reason === 'reconciliation_required' && <><br /><a href={ttsUsageHref(bookId, true)}>处理对账</a></>}
-      {bookId && task.reason === 'redispatch_required' && <><br /><a href={ttsUsageHref(bookId)}>处理重发</a></>}
-    </>;
+    return <a href={href}>查看预生成任务</a>;
   }
   if (operation === 'audio_reclaim') return <a href='#storage'>查看音频存储与回收</a>;
   if (operation === 'reading_reclaim' || (!bookId && task.status === 'ready')) return <a href='#audit'>查看操作记录</a>;
@@ -77,7 +73,7 @@ function TaskState({ task }: { task: AdminTask }) {
     : aiReason(task.reason, '请到任务详情查看原因。'));
   return <>
     <AdminStatus active={task.status === 'running' || task.status === 'ready'}>
-      {task.reason === 'reconciliation_required' ? '待对账' : task.reason === 'redispatch_required' ? '待批准重发' : statuses[task.status]}
+      {statuses[task.status]}
     </AdminStatus>
     {task.operation === 'invalid_preview' && <><br /><small>请返回原预览页检查拆章或清理规则。</small></>}
     {task.category === 'reclaim' && task.status === 'failed' && !task.reclaim && <><br /><small>本次回收执行出错。</small></>}

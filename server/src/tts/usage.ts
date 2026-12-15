@@ -1,16 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
-import { recordAudit } from '../audit.ts';
 import { withImmediateTransaction } from '../db.ts';
-import type { UsageRow, User } from '../types.ts';
+import type { UsageRow } from '../types.ts';
 import { TtsProviderError } from './provider.ts';
-import { releaseUnchargedForegroundWork } from './plan-work.ts';
 import {
   finishTtsAttempt, insertTtsAttempt, quotaTime, recoverExpiredTtsAttempts, TTS_ATTEMPT_STATUSES,
-  type AttemptStatus, type TtsReconciliationOutcome, type TtsUsageAttempt,
+  type AttemptStatus, type TtsUsageAttempt,
 } from './tts-quota.ts';
-
-export type { TtsReconciliationOutcome } from './tts-quota.ts';
 
 /** Local usage accounting, adapted from TTS core `usage.ts` / `reports.py` (ISC). */
 export function recordUsage(
@@ -83,21 +79,17 @@ export type TtsAttemptUsage = {
   summary: AttemptCounts & { by_status: Record<AttemptStatus, AttemptCounts> };
 };
 
-type AttemptRow = Omit<TtsUsageAttempt, 'started_at' | 'finished_at' | 'reconciliation' | 'estimates'> & {
+type AttemptRow = Omit<TtsUsageAttempt, 'started_at' | 'finished_at' | 'estimates'> & {
   estimates_json: string | null;
   rowid: number;
   started_at: number;
   finished_at: number | null;
-  outcome: TtsReconciliationOutcome | null;
-  reconciled_at: number | null;
-  actor_id: string | null;
 };
 
-const attemptSource = 'managed_tts_attempts a LEFT JOIN tts_attempt_reconciliations r ON a.id = r.attempt_id';
+const attemptSource = 'managed_tts_attempts a';
 const attemptProjection = `SELECT a.rowid, a.id, a.account_id, a.voice_id, a.group_id, a.book_id, a.provider,
     a.requested_chars, a.work_key, a.request_bytes, a.estimates_json, a.render_digest,
-    a.status, a.error, a.dispatched_at AS started_at, a.finished_at,
-    r.outcome, r.reconciled_at, r.actor_id FROM ${attemptSource}`;
+    a.status, a.error, a.dispatched_at AS started_at, a.finished_at FROM ${attemptSource}`;
 
 export class TtsUsageError extends Error {
   readonly code: string;
@@ -141,14 +133,12 @@ function periodBoundary(value: string | null): number | undefined {
 }
 
 function projectAttempt(row: AttemptRow): TtsUsageAttempt {
-  const { rowid: _rowid, started_at, finished_at, outcome, reconciled_at, actor_id, estimates_json, ...attempt } = row;
+  const { rowid: _rowid, started_at, finished_at, estimates_json, ...attempt } = row;
   return {
     ...attempt,
     estimates: estimates_json === null ? null : JSON.parse(estimates_json) as TtsUsageAttempt['estimates'],
     started_at: new Date(started_at).toISOString(),
     finished_at: finished_at === null ? null : new Date(finished_at).toISOString(),
-    reconciliation: outcome !== null && reconciled_at !== null && actor_id !== null
-      ? { outcome, reconciled_at: new Date(reconciled_at).toISOString(), actor_id } : null,
   };
 }
 
@@ -191,16 +181,6 @@ export function listTtsAttemptUsage(db: DatabaseSync, params = new URLSearchPara
   if (from !== undefined) { predicates.push('a.dispatched_at >= ?'); values.push(from); }
   if (to !== undefined) { predicates.push('a.dispatched_at < ?'); values.push(to); }
 
-  const reconciliation = params.get('reconciliation');
-  if (reconciliation === 'unresolved') {
-    predicates.push("a.status = 'uncertain' AND r.outcome IS NULL");
-  } else if (reconciliation === 'charged' || reconciliation === 'not_charged') {
-    predicates.push('r.outcome = ?');
-    values.push(reconciliation);
-  } else if (reconciliation !== null) {
-    invalidQuery();
-  }
-
   const where = predicates.join(' AND ');
   const read = () => {
     const by_status = { pending: { requests: 0, chars: 0 }, succeeded: { requests: 0, chars: 0 },
@@ -230,29 +210,6 @@ export function listTtsAttemptUsage(db: DatabaseSync, params = new URLSearchPara
     recoverExpiredTtsAttempts(db, now);
     return read();
   });
-}
-
-/** Store an explicit administrative billing decision independently of response and quota accounting. */
-export function reconcileTtsAttempt(db: DatabaseSync, attemptId: string, outcome: unknown,
-  admin: Pick<User, 'id' | 'username' | 'role'>, now = Date.now(),
-): TtsUsageAttempt {
-  if (admin.role !== 'admin') throw new TtsUsageError('tts_reconciliation_forbidden', 403);
-  if (outcome !== 'charged' && outcome !== 'not_charged') throw new TtsUsageError('invalid_tts_reconciliation', 400);
-  const reconcile = () => {
-    recoverExpiredTtsAttempts(db, now);
-    const find = db.prepare(`${attemptProjection} WHERE a.id = ? AND a.dispatched_at IS NOT NULL`);
-    const row = find.get(attemptId) as AttemptRow | undefined;
-    if (!row) throw new TtsUsageError('tts_attempt_not_found', 404);
-    if (row.outcome === outcome) return projectAttempt(row);
-    if (row.status !== 'uncertain' || row.outcome !== null) throw new TtsUsageError('tts_reconciliation_conflict', 409);
-    db.prepare(`INSERT INTO tts_attempt_reconciliations (attempt_id, outcome, reconciled_at, actor_id)
-      VALUES (?, ?, ?, ?)`).run(attemptId, outcome, now, admin.id);
-    if (outcome === 'not_charged') releaseUnchargedForegroundWork(db, attemptId, now);
-    recordAudit(db, { actor_id: admin.id, actor_username: admin.username, action: 'admin.tts.usage.reconcile',
-      target: attemptId, outcome: 'success', detail: outcome, at: new Date(now).toISOString() });
-    return projectAttempt({ ...row, outcome, reconciled_at: now, actor_id: admin.id });
-  };
-  return db.isTransaction ? reconcile() : withImmediateTransaction(db, reconcile);
 }
 
 /** Legacy routing uses the same ledger after HTTP input and provider preflight have passed. */

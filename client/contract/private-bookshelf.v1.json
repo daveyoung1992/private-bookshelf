@@ -176,7 +176,7 @@
     "groups": "GET|POST /api/admin/tts/groups, PUT|DELETE /api/admin/tts/groups/{id}",
     "operations": "POST /api/admin/tts/preview, GET /api/admin/tts/usage, POST /api/admin/tts/books/{id}/cast/suggest",
     "changeImpact": "POST /api/admin/tts/impact. Admin-only read-only preview of affected public voices, group routes and draft or published book cast bindings.",
-    "attemptUsage": "GET /api/admin/tts/usage reports dispatched attempts with filters for book, provider, account, group, status and billing period. POST /api/admin/tts/usage/{id}/reconcile records the administrator's verified charged or not_charged decision separately from the request status. No automatic inference from aggregate snapshots.",
+    "attemptUsage": "GET /api/admin/tts/usage reports dispatched attempts with filters for book, provider, account, group, status and billing period. Attempts with unknown outcome retain status uncertain (result unknown).",
     "castPreview": "GET /api/admin/tts/books/{id}/cast/preview?character_id= returns the most recent verified dialogue or a sample. POST accepts voice_id, optional character_id and optional text up to 120 code points. It uses an enabled configured voice and never saves the cast or starts generation.",
     "castBindings": "PUT /api/admin/tts/books/{id}/cast/binding and PUT /api/admin/tts/books/{id}/cast/fallback update an individual binding or fallback policy against the expected content, analysis and cast revisions. First publication remains explicit.",
     "bookAudio": "GET /api/admin/tts/books/{id}/audio lists the current book's chapter inventory with optional page and status. POST /api/admin/tts/books/{id}/cast/regeneration requires an inclusive range, expected cast revision and confirm=true. Returns job_id. Existing recordings remain available until a chapter's selected replacement clips are complete.",
@@ -184,7 +184,8 @@
     "routing": "book ACL, publication token, voice and account eligibility, and quota checked before each attempt; upstream usage attributed to the actual candidate",
     "singleVoice": "When capabilities.anchor_speech is true, the private Reader uses chapter_ordinal, source (text or heading), UTF-16 start and end, book_id and current content_version. The server resolves the text. Managed book playback does not accept client-provided text.",
     "nativeStream": "Enabled public Azure standalone voices may advertise stream_format pcm_s16le_24000_mono. POST /api/tts/stream requires the same chapter anchor, accepts at most 240 code points, and returns raw 24 kHz mono signed 16-bit little-endian PCM with X-PBS-Audio-Format. A manual restart begins at the failed sentence. No automatic retry.",
-    "previews": "fixed server sentence; administrators may preview enabled group-only voices or hidden groups"
+    "previews": "fixed server sentence; administrators may preview enabled group-only voices or hidden groups",
+    "recovery": "Uncertain attempts retain status uncertain (result unknown). The server recovers eligible work with bounded automatic retries."
   },
   "readingPlan": {
     "capability": "capabilities.reading_plan_v1",
@@ -194,7 +195,6 @@
       "analysis": "POST /analyze, GET /jobs/{id}, POST /jobs/{id}/action. The task operation is reading_analysis.",
       "draft": "PUT /annotations with expected_draft_id and operations. POST /audition synthesizes one authorized preview once.",
       "migration": "POST /diff prepares an estimate without synthesis. POST /apply with diff_id, request_id and confirm=true publishes verified chapters. POST /rollback checks expected_generation, plan_revision_id and manifest_id.",
-      "billing": "POST /redispatch requires an eligible attempt_id, a request_id and confirm=true. Approval can only be consumed once.",
       "base": ["content_version", "content_hash", "analysis_revision_id", "cast_revision_id", "dictionary_revision_id"]
     },
     "singleVoice": {
@@ -221,7 +221,7 @@
     "compatibility": "Use the existing requests when reading_plan_v1 is absent or false. Book file and chapter content version tokens and anchor_speech keep their existing meaning.",
     "errors": {
       "400": ["invalid_anchor"],
-      "409": ["plan_changed", "layout_mismatch", "reconciliation_required"],
+      "409": ["plan_changed", "layout_mismatch"],
       "422": ["unsplittable", "pronunciation_unsupported", "speech_too_long"],
       "429": ["quota", "rate_limit"],
       "503": ["no_candidate"]

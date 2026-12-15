@@ -31,9 +31,9 @@
 
 | 批次 | 代码范围 | 合并前出口 |
 |---|---|---|
-| A　规则分段 | 第 2–4 节的版本设施、编译器、读写路径与第 7.3 节的派发保护（含第 7.2 节 work_key 增列、第 8 节 /redispatch 和现有对账入口联动），以及第 5 节的计划协议和 Reader | 不依赖 AI 即可复现并消除 240 字与分页硬切。新旧客户端、存量库、单音色与分角色均有回归 |
+| A　规则分段 | 第 2–4 节的版本设施、编译器、读写路径与第 7.3 节的派发保护（含第 7.2 节 work_key 增列），以及第 5 节的计划协议和 Reader | 不依赖 AI 即可复现并消除 240 字与分页硬切。新旧客户端、存量库、单音色与分角色均有回归 |
 | B　语义和纠音 | 第 6 节和第 8 节的分析、词典草稿、人工修订 | 新书每个新分析块共用一次模型请求，老书按章补分析。建议只进入草稿，适配器未就绪时不把旧录音标成已纠正 |
-| C　供应商执行 | 第 7 节、试听、模拟计费与故障处理 | 各候选独立转换，未知扣费不再自动重发，真实能力未验证的音色走保守路径 |
+| C　供应商执行 | 第 7 节、试听、模拟计费与故障处理 | 各候选独立转换，路由层对结果未知的请求不立即切换候选，真实能力未验证的音色走保守路径 |
 | D　存量迁移 | 第 4、8 节的差异发布、回滚和管理界面 | 管理员可预览、按范围确认、恢复中断、回滚。任何批次升级都不自动重做全书 |
 
 先写失败用例再改实现。每批同改服务端、客户端、契约和相关测试。只在该批所需的读写、恢复、权限检查和错误处理都可用后声明能力。A 期现存录音按旧版本读取，新书和无旧任务、无录音的章节可使用新计划。B/C 期已有录音的计划变更留在草稿，待 D 的迁移路径发布。已有正常配音发布、自动生成已分析新章和正常播放不应被补分析阻塞。
@@ -66,7 +66,7 @@
 | `tts_manifest_entries` | `manifest_id, position, part_digest, state, render_digest?, object_hash?, actual_voice_id?, provider?, model_key?, applied_digest?, unresolved_count`。主键 manifest_id + position。按计划位置映射至 R，缺段为 missing、成品为 ready。对象的实际引用仍由 shared_audio_segments 持有，元数据单独存在不能计为命中 |
 | `tts_plan_diffs` | `id PK, book_id, created_by, base_json, target_json, operations_json, status, job_id?, expires_at`。基准含各章 generation、配音、分析、词典、当前清单、目标摘要和路由配置版本摘要。保存冻结差异和执行结果，不能保存请求密钥。按 book_id/status 索引 |
 | `tts_plan_sessions` | `book_id, user_id, playback_id, mode, protocol, chapter_ordinal, content_version, plan_id, manifest_id?, cast_revision_id?, temporary_ranges_json?, expires`。主键为前四项，mode 为 single 或 cast，protocol 为 0（旧）或 1（新），按 expires 清理。与原租约同事务更新，不能凭此表延长已有权限 |
-| `tts_plan_work` | `work_key PK, book_id, manifest_id?, attempt_id?, job_id?, state, committed_hash?, updated_at`。按 attempt_id 反查。共享工作在成功落盘事务中写 committed_hash。回收不抹掉已提交历史，下一次补齐用新尝试编号并重置本次提交标记。保存派发、等待对账、已完成等状态。每次派发的明细仍以原用量账为准，见第 7 节 |
+| `tts_plan_work` | `work_key PK, book_id, manifest_id?, attempt_id?, job_id?, state, committed_hash?, updated_at`。按 attempt_id 反查。共享工作在成功落盘事务中写 committed_hash。回收不抹掉已提交历史，下一次补齐用新尝试编号并重置本次提交标记。保存派发、等待提交、已完成等状态。每次派发的明细仍以原用量账为准，见第 7 节 |
 
 增设 `tts_plan_commands(actor_id,book_id,operation,request_id,input_digest,result_json)`，前四列为联合主键，存储第 8 节命令的幂等结果引用。词典、建议和补分析表见第 6 节。章计划是有序的原文位置清单，录音清单才持有成品状态。缓存回收时同步将对应条目标为 missing 并释放对象引用，不得删除原文计划。跨表约束不能用外键表达的部分在同一写事务核验，包括 plan_id、manifest_id、B、角色和位置是否匹配。
 
@@ -107,7 +107,7 @@
 |---|---|
 | `S/tts/book-cast.ts:#reviewOf, #readerPublication, #sharedPublication, planReaderChapter, resolveReaderSegment, planSharedChapter, resolveSharedSegment` | 继续用当前 publication 和租约核验正文、分析、角色和配音。按选中的 plan_id 返回角色范围，音色只在服务端解析。无分析的已发布配音章沿用 `narration_only` 和 `cacheable:false`，实时旁白不进入共享缓存，后台仍报 `chapter_analysis_pending`。该章分析完成时新会话才取可共享版 |
 | `S/tts/audio-jobs.ts:#planChapter, #nextSegment, #resolvePart, #runSegment, #completeChapter` | 首次规划把具体版本和有序片段同事务写进任务。取下一段时检查任务 owner、章节摘要、目标修订、位置和角色，按原文取文及标音。缓存匹配仍须验证对象存在和长度。所有目标可用才 `markComplete`，expected 从完整目标集合生成，不从已缓存的行推断 |
-| `S/tts/cast-audio.ts:renderJob, generateShared` | 前台 `AudioFlights.run` 与后台 `renderJob` 现靠 SQLite 写租约协调。v2 共享分支用同一工作键先查成品、抢写租约，再预约和发送。当前 `generateShared` 在 reserve 未取到租约且无人写入时也能发送。改为此时后台等待，前台仅可在确认无在途、无待对账且允许实时播放后，在派发前选定不落盘路径。已发送的共享请求不能转实时路径再发一次。等待者只读结果。提交前复查授权、目标、固定音色、写租约、存储许可。文件先落盘，随后同事务更新段索引和清单条目，异常只留可回收孤儿文件 |
+| `S/tts/cast-audio.ts:renderJob, generateShared` | 前台 `AudioFlights.run` 与后台 `renderJob` 现靠 SQLite 写租约协调。v2 共享分支用同一工作键先查成品、抢写租约，再预约和发送。当前 `generateShared` 在 reserve 未取到租约且无人写入时也能发送。改为此时后台等待，前台仅可在确认无在途请求且允许实时播放后，在派发前选定不落盘路径。已发送的共享请求不能转实时路径再发一次。等待者只读结果。提交前复查授权、目标、固定音色、写租约、存储许可。文件先落盘，随后同事务更新段索引和清单条目，异常只留可回收孤儿文件 |
 | `S/http.ts:routeBookCast` | 删除 v2 中按 `cachedRanges` 拼合计划的分支。先校验会话和计划片段，再查实际清单。读者音色不可用时保留当前合法缓存可播的行为，不能因其他修订有录音就判定可用。保留 `sentence_start`、`hold/sentence`、角色亲和、固定合成 rate=1、响应头 `X-PBS-Audio-Rate: client` 和 `X-PBS-Audio-Source: shared/live`。命中只记播放，真实发送才记合成 |
 | `S/tts/cast-audio-lineage.ts:publish/recover` 与 `SharedAudio.inheritRevision` | 现有 `cast_audio_lineage` 只按 cast_revision_id 防重复。保留旧发布标记，v2 再按目标 manifest_id 和来源清单记录继承来源。只换配音且计划相同时，按当前策略继承旧声，已有可用目标优先。保留继承来源的真实音色与适配摘要，不改写成新音色。不得覆盖正在写入的目标或恢复已退役的半句 |
 | `AudioJobs.ensureAutomatic, #recoverAutomatic, #seedAutomatic, #copyChapterPlan, #supersede, #guard` | 候选任务选择和去重加入工作流版本与目标身份。跨修订不能复制完成标志、位置或游标。仅同一计划可复用结构，完成状态仍须逐项验证目标成品。启动恢复和自动入队不能复活已被新计划取代的任务。已派发且成品不明按第 7 节恢复。`#create` 查自动任务时排除 diff_id 非空的任务，`#assertRegenerationRange` 与 `#regeneratingOrdinals` 同时覆盖原 regeneration_json、diff 及其未完成暂存。范围重叠时在派发前拒绝，普通补齐跳过被占用的章，释放后重新绑定当前目标。 |
@@ -127,7 +127,7 @@
 4. 确认时先验证管理员、书籍、差异所有者与参数摘要。已受理的相同命令先返回既有结果，不因自身发布导致的基准变化或预览过期而报冲突。仅首次受理再验证有效期、目标摘要、基准 generation 和依赖版本，防止预览后正文、分析、配音、词典、候选配置或录音可用性变化。变更返回 `409 diff_stale`，不追加计费。有付费工作时一次确认只创建一份任务，重入返回原 job_id。复用现有 `AudioJobs` 持久队列和单 worker 槽位，新增 `queuePlanDiff`。事务内以 diff_id 唯一领取，命令记录、任务和冻结目标一起写入。无论换几个 request_id，同一份已确认差异均返回先前结果。跨章逐章创建 staging，不能因后续章节失败重新派发前章。冻结目标按位置写入 staging，reuse 只复制已核实的对象引用，仅按顺序处理已确认的计费目标，未选中的历史缺段保留 missing。无配音时只发布计划，无需创建音频任务或挑选账号。
 5. 自动替补改 `#startReplacement/#restartReplacement/#publishReplacement`、手动路径改 `#planRegeneration/#resetRegeneration/#publishRegeneration`。旧版跳过 inherited，`commitReplacement` 又按 role_key 删除，可能漏段。手动按 `character_id` 精确选原文角色。指定人物借用旁白时只重录其台词并标 `voice_independent`，标题、其他旁白及旁白固定音色保持不变。只有自动替补按实际发声角色取齐该章相关目标，算入 inherited 与回退旁白的台词。独立重录的 `voice_independent` 仅在仍兼容且不属于本次替换时保留。暂存、校验、切换用同一集合。替补新增费用超授权范围时暂停并重新预览。
 6. 扩展 `SharedAudio` 的暂存方法和 `app.ts` 回调。v2 直接向独立 staging 物理章写入，不能调用会原地覆盖旧章的 legacy 提交分支。对未选中的合法缺段原样保留 missing，手动局部重录不自动补齐无关缺段。每章完成后比较全部目标及文件，事务中再次核验基准和所有者，把旧 active 置 retained、新版置 active、更新 plan head 和 generation、完成该章任务。自动替补发生在未完成章时先校验该角色全量和其余已完成项，其他未生成项保持 missing，原任务未完成部分在发布事务内重新绑定新清单并保持未完成，不得整章标完成。普通迁移不允许把需替换的既有成品静默变为 missing。首次无旧录音可发布待补齐清单。跨章任务按章提交，失败不影响已完成章。每章首次派发前及发布前复核该章基准和受理时的草稿。若前章已按同一差异推进书级词典头，后续章校验该差异记录的目标词典，不能因自身进度判为过期。外部修改触发 diff_stale，重新预览仅处理余下范围。
-7. 旧会话从 `playbackChapter` 获取租约绑定的清单，不写入新清单。旧任务迟到只结算用量，不发布。暂停保留进度，取消释放 staging 引用，失败恢复先验证文件和待对账工作。转为 retained 时在 `tts_audio_manifests.retained_ready_json` 冻结该次切换时所有 ready 位置、来源、范围和对象哈希。legacy 占位按实际段键冻结。此快照不随回收状态改变，回滚前逐个核对索引、文件和哈希，有任何原 ready 项丢失或内容不符就拒绝。保护期内保留上一有效清单，建议首版 7 天，作为服务端可测试常量。此期限为新设计默认值。回滚验证同书、正文、人物、配音、权限、原计划及其已发布成品仍完整，原子切回并递增 generation。原来就部分可播的清单要保留缺段状态，不能标成完整。后续发布重新比对最新版词典。
+7. 旧会话从 `playbackChapter` 获取租约绑定的清单，不写入新清单。旧任务迟到只结算用量，不发布。暂停保留进度，取消释放 staging 引用，失败恢复先验证文件和在途工作。转为 retained 时在 `tts_audio_manifests.retained_ready_json` 冻结该次切换时所有 ready 位置、来源、范围和对象哈希。legacy 占位按实际段键冻结。此快照不随回收状态改变，回滚前逐个核对索引、文件和哈希，有任何原 ready 项丢失或内容不符就拒绝。保护期内保留上一有效清单，建议首版 7 天，作为服务端可测试常量。此期限为新设计默认值。回滚验证同书、正文、人物、配音、权限、原计划及其已发布成品仍完整，原子切回并递增 generation。原来就部分可播的清单要保留缺段状态，不能标成完整。后续发布重新比对最新版词典。
 8. `SharedAudio.#preview/#cleanup/reclaimUnreferenced/#prunePlaybackSnapshots` 需考虑读写租约、管理员固定、staging、回滚保护、活动窗口和同哈希多引用。旧 `#snapshotPlaybackChapter` 只服务活跃会话，不能承担无人收听时的回滚。`shared_audio_finished` 的主键只到配音、章节，无法区分同一配音下的两份录音清单。v2 另建 `tts_plan_finished(book_id,user_id,playback_id,manifest_id)` 四列联合主键，按清单关联章节及计划。`finish` 仅记录自然播完的绑定清单，`#preview` 与 `#leftCompletedChapter` 按 manifest_id 精确判断，不能用旧清单完成状态回收新录音。`#unambiguousRevision` 只供 legacy 使用。保护到期后按已有水位规则回收。缺少冻结快照中任一成品的旧清单不可直接回滚。同步调整 `removeBookReferences` 与 `S/book-deletion.ts:deleteBookPermanently`，清理会话、词典、计划、暂存和工作记录，保留去正文的计费审计。保持 `S/http.ts` 的删除顺序。先由 `deleteBookPermanently` 在事务内验证书名和期望版本、清理引用并删除书籍，再与现有 `aiJobs.abortBook`、`audioJobs.abortBook`、`castSuggestions.abortBook` 一起终止该书的补分析。删除校验失败时不得取消任务。所有迟到回调在提交前重查书籍和版本，不能重建已删除的数据。
 
 ## 5. Reader 协议与客户端改动
@@ -169,7 +169,7 @@
 - 同章只差边缘空白或标点可对齐到完整计划段。若浏览器高亮切穿了可朗读位置，只为该高亮范围按角色、句界及长度重新划出临时片段。用服务端会话记录短期授权的临时 R 和请求范围，绑定源、修订与用户，只在当前会话使用，在 temporary_ranges_json 中仅保留当前页及一页预取的来源、原范围、片段 R 和服务端 sentence_start，切章或会话失效立即清空。不得写入共享缓存。若边界落在受保护词内或原文对不上，拒绝并提示重新定位，不猜测偏移。
 - `P/PrivateBookshelfTTSClient.ts:init` 读取新能力。分角色在 `fetchCastClip, castKey, prefetchCast, castActivity` 保存并传递修订。单音色增加与 `castPlayback` 分离的会话对象，首次起播生成 UUID，句间 `stop(true)`、预取和自然衔接复用，主动停播、切书和会话失效时销毁。单音色在 `speakAnchored` 和 `prefetchSingleAnchor` 调用新增 `api.planSpeech` 取代 `splitSpeechAnchor` 在缓冲、流式和下一句预取三个调用点的本地切段，保留旧服务器分支。由 `speechBody` 写入新增字段，更新 `SpeechAnchor, SpeakOptions, Capabilities, BookCastRangeInput, BookCastPlan, BookCastActivity`。预取前确定流式或缓冲能力，复用已准备的缓冲结果，不再为同一段发流式请求。保留首段 `onMark → TTSController.dispatchSpeakMark` 的高亮和 `tts-position` 起播位置事件。它只表示正在读哪句，不能据此标为听完。分角色在末段成功播放后才调用 `recordCastCoverage`，取消、失败和预取不记完成。单音色不向分角色上报完成。
 - `singleAnchorKey/castKey` 纳入 playback_id、书籍、正文、章节、来源、修订、原文范围、当前音色与倍速。未取得修订的预取只保存计划请求，拿到绑定后才合成。同章最多一个后继，切章、跳句、换声、计划失效、会话中断清除 `SpeechLookahead`。停播与暂停继续现有播放器行为。不要修改 `TTSController` 默认注册顺序。
-- 新增 `ReadingPlanError` 并在 HTTP 已知错误分支返回 `{error,code}`。401 未认证，403 非管理员，404 不可见书籍，400 invalid_anchor，409 plan_changed、diff_stale、layout_mismatch 或 reconciliation_required，422 unsplittable、pronunciation_unsupported 或 speech_too_long，429 quota/rate_limit，503 no_candidate。保留正文冲突的 `book content version changed` 响应及既有 cast 错误。扩展 `P/api.ts:apiError` 的新路径和界面提示。普通 request 有 401 刷新重发分支，所有付费 POST 必须沿用 `synthesize/streamSpeech` 的发送前刷新和单次发送语义，不能走会自动重发的封装。只对幂等 GET 做有限网络重试。
+- 新增 `ReadingPlanError` 并在 HTTP 已知错误分支返回 `{error,code}`。401 未认证，403 非管理员，404 不可见书籍，400 invalid_anchor，409 plan_changed、diff_stale 或 layout_mismatch，422 unsplittable、pronunciation_unsupported 或 speech_too_long，429 quota/rate_limit，503 no_candidate。保留正文冲突的 `book content version changed` 响应及既有 cast 错误。扩展 `P/api.ts:apiError` 的新路径和界面提示。普通 request 有 401 刷新重发分支，所有付费 POST 必须沿用 `synthesize/streamSpeech` 的发送前刷新和单次发送语义，不能走会自动重发的封装。只对幂等 GET 做有限网络重试。
 
 ## 6. AI 分析、断点和词典
 
@@ -246,20 +246,18 @@ type Prepared = {
 
 ### 7.3 扣费不明的状态机
 
-这是方案要求的行为变更。当前路由器遇 uncertain 会停止切换，但 `audio-jobs.ts:renderFailure` 仍按 timeout 或 unavailable 排重试，现有自动重试测试也覆盖这一点。仅改路由器无法保证账务一致。
+前台每次主动请求只发送一次。后台按共享工作键检查成品、在途状态和重试次数。用量模块记录每次派发的结果，路由按账号额度和冷却时间选择候选。
 
 | 事件 | 原子状态与后续操作 |
 |---|---|
 | 取到工作 | 检查目标成品、写租约、tts_plan_work 和历史派发。命中直接返回，其他 worker 持有活跃租约则等待。工作占用、创建 pending 和绑定 attempt_id 同事务。dispatch 与工作状态更新必须一起成功。所有后续写入按 work_key 和当前 attempt_id 比较更新，旧尝试的迟到响应只结算自己的账，不得解锁或覆盖新尝试 |
 | 尚未 dispatch 即失败 | 释放 pending 预约，清除对应工作占用及无派发证据的 attempt_started。重启时同样核对已过期且未 dispatch 的预约，不能仅凭该标志认定已扣费，不计供应商调用 |
 | 明确拒绝 | attempts 记 rejected。按错误类别决定是否允许下一候选或队列重试。明确可重试的临时错误保持现有最多 10 次上限 |
-| 未知扣费、已派发后取消、失联或过期 | attempts 记 uncertain。工作置 reconciliation_required。任务进入 failed 并显示待对账，保留游标，禁止 retry、自动恢复和替补越过此检查。前台同键只读已有成品，无成品返回 409 |
-| 成功回包、文件提交异常 | 先核对是否已有同键有效成品。已知成功但未存成的请求保留 succeeded 和错误说明，不把它伪造成未扣费。要求显式批准重新生成 |
+| 已派发后取消、失联或过期 | 用量记为 uncertain，释放工作占用。后台仅对仍有效的任务检查成品、退避重试，暂停和取消继续生效 |
+| 成功回包、文件提交异常 | 保留 succeeded，释放工作占用。检查同键成品，仅对缺段重新生成 |
 | 正常完成 | 同步清单、成品和工作完成状态。后续正常回收导致的缺段属于新的补齐操作，要区分曾成功提交与从未提交 |
 
-重启时先运行现有 `recoverExpiredTtsAttempts`，再核对 `audio_jobs.attempt_started`、工作记录、实际对象及 `tts_attempt_reconciliations`。沿用 `POST /api/admin/tts/usage/{id}/reconcile` 和 `S/tts/usage.ts:reconcileTtsAttempt`，原始状态不改写。`not_charged` 只解除本次重发限制，有关联任务时由管理员操作 retry，无原任务时释放同键限制，允许下一次正常补齐，仍须通过配额检查。保留 `manual settlements preserve unknown status and quota` 的保守记账，人工对账不修改原状态、窗口用量或清除 hold。`charged` 且无成品须经管理员明确批准重新计费。
-
-**批准重发**　在 `tts_plan_redispatches(attempt_id PRIMARY KEY,book_id,work_key,actor_id,job_id,created_at)` 登记审批、解锁该工作并入队，三步同事务完成。原任务可续跑时保留其冻结目标与游标。前台产生的共享工作没有原任务时新建只含该目标的补齐任务。只要是同一 attempt，即使换 request_id 也只能消费一次批准。`AudioJobs.action`、`#fail` 和自动恢复入口在清空 attempt_started 或创建替补前都要查工作状态，后端拒绝未解锁的重试，界面同步隐藏操作。
+重启时运行 `recoverExpiredTtsAttempts`，核对工作记录和实际对象。旧版因用量状态停下的失败任务按原进度重新入队。已有用量和账号冷却继续生效。
 
 **实时交付**　仅共享工作需要成品提交，主动单音色、预览和不可缓存实时播放以成功交付结束，不因没有持久文件卡住后续播放。新版单音色每次主动起播创建独立请求身份，取消、暂停和页面重连不能触发自动补发。未托管的原有 `trackUnmanagedTtsAttempt` 继续原记账行为，不向其注入托管账号。不能从账号总余额推断某次请求是否成功，也不能把客户端重播当成自动重试。
 
@@ -277,13 +275,12 @@ type Prepared = {
 | POST /diff | 公共基准、草稿 ID、首尾章、可选 character_id、用途 migrate 或 regenerate | 200，返回 diff_id、有效期、基准及目标摘要、逐章数量、所需连带范围、单位估算与未知项。不得触发付费请求 |
 | POST /apply | diff_id、request_id、confirm=true | 202，返回原有 AudioJobs 的 job_id，向现有任务页跳转。无音频工作时同事务完成指针更新并返回 200、job_id=null、结果清单。若只涉及单音色则清单也为空 |
 | POST /rollback | 公共基准、章、目标旧计划及旧清单 ID、request_id、confirm=true | 200，返回切回后的 generation 和两个修订。旧对象不可用返回 409，不能隐式重生成 |
-| POST /redispatch | attempt_id、request_id、confirm=true | 前台或后台发起的共享工作均可申请。仅当仍是当前目标的最新尝试且从未提交成品，允许以下两种情况。uncertain 已对账为 charged，或 succeeded 但落盘失败（无需且不能走 uncertain 对账）。成功返回 202 与任务 ID。已被替换、已有成品、审批已消费或尚待对账时拒绝 |
 
 公共基准采用 `{content_version:number,content_hash,analysis_revision_id,cast_revision_id,dictionary_revision_id}`，后三者可显式为 null。回滚时传 expected_generation。单章和多章 diff 均由服务端固化每章 generation，apply 只传 diff_id、request_id 和 confirm。草稿并发字段名用 expected_draft_id，引用草稿用 draft_id。首尾章字段为 start 和 end，均含端点，与原文半开区间区分。character_id 省略表示全部、null 表示旁白、字符串表示指定原文角色。无草稿时允许传 null，diff 可仅由新规则、现有建议和当前词典生成。request_id 是 UUID，按管理员、书籍、操作、request_id 设持久唯一键，记录参数摘要和结果引用，重复请求同参返回原结果，异参返回 409。不能因网络中断重复入队。后台修改不改变当前读者会话中的原文。
 
 在 `C/pages/admin.moke.tsx` 现有书籍详情的 audio 插槽，经 `U/AdminAudioBook.tsx:AdminBookAudio` 提供“朗读计划”入口。人物页 `AdminAiJobs.tsx` 可链接到该处。复用 `AdminUi.tsx` 的 AdminTable、AdminStatus、ConfirmAction、`AdminCastRegeneration.tsx` 的 Headless UI 对话框和现有样式。按章节展示原文、计划断点、角色、目标拼音、来源、待复核与实际未落实项。编辑先保存草稿，试听需明确提示用量。差异预览展示估算和无法估算项，二次确认后执行。不要把服务器内部 actual_voice_id、真实 voiceName、模型路径或账号密钥下发到读者。
 
-在 `S/admin-tasks.ts` 的 tasks 查询中把补分析映射到现有 ai 分类，新增 operation=reading_analysis，使用独立 ID 前缀，在 `publicTask` 判断 `row.category === 'ai'` 之前先分流 reading_analysis，避免调用普通 AiJobs 读取补任务。迁移沿用 audio 分类，区分待对账与普通失败。同步 `P/types.ts, api.ts` 和 `U/AdminTasks.tsx, AdminAudioJobs.tsx, AdminTtsUsage.tsx` 的类型、筛选、状态文案与链接。新操作审计用 admin.tts.reading_plan 前缀，记录操作名、目标 ID、计数、结果。不得把用户输入和原文带入错误或日志。所有付费操作在出账前复查管理员或阅读授权，禁用账号、暂停与撤权均需覆盖。
+在 `S/admin-tasks.ts` 的 tasks 查询中把补分析映射到现有 ai 分类，新增 operation=reading_analysis，使用独立 ID 前缀，在 `publicTask` 判断 `row.category === 'ai'` 之前先分流 reading_analysis，避免调用普通 AiJobs 读取补任务。迁移沿用 audio 分类，显示实际失败原因和重试时间。同步 `P/types.ts, api.ts` 和 `U/AdminTasks.tsx, AdminAudioJobs.tsx, AdminTtsUsage.tsx` 的类型、筛选、状态文案与链接。新操作审计用 admin.tts.reading_plan 前缀，记录操作名、目标 ID、计数、结果。不得把用户输入和原文带入错误或日志。所有付费操作在出账前复查管理员或阅读授权，禁用账号、暂停与撤权均需覆盖。
 
 ## 9. 可执行的测试与交付检查
 
@@ -330,7 +327,7 @@ set -e
 | B1　`ai-provider.test.ts, ai-jobs.test.ts` | 同块两次“曾”、跨块“重重”、同引文重叠、非法音节、恶意标签、旧正负索引检查点、缺字段和空数组、截断 JSON、切换模型后续跑。按实际模型一请求一笔，保持人物 ID、人工对白和旧成果。补任务 ID 不等于普通任务 ID 时建议仍可应用。验证首块失败后重启换模型，同坐标标题和正文均有标音 |
 | B2　新增 `server/test/reading-hints.test.ts` | “曾牛曾经”依次 zeng1/ceng2。“不甚了了”末两字 liao3 liao3，“了了心愿”开头 liao3 le5，“他走了”末字 le5，禁止以 liao2 liao2 的“寥寥”替代。“重重迷雾中，他重重地摔了一跤。”分别 chong2 chong2 与 zhong4 zhong4。“两人相遇后去听相声。”分别 xiang1 yu4 与 xiang4 sheng5。验证人工标注、固定词冲突和撤销 |
 | C1　`tts-cloud-providers.test.ts, tts-stream-provider.test.ts, tts-managed-settings.test.ts` | 断言最终请求体、转义一次、数调和单次出现、原生能力关闭、无替换时原文、目录上限。Azure 缓冲和流式读音一致，Fish 和 Qwen 看不到 Azure 标签。流撤权、取消、非法 PCM 和音频过大均不自动重发 |
-| C2　`managed-tts-router.test.ts, managed-tts-http.test.ts` | 同账号两个音色准备后大小不同。剩 2 积分预计 3 积分拒发。并发占满与其他候选超长不改计划。输入拒绝不持有账号或整章换声。401、429、402、明确拒绝、未知扣费分开断言。502 扣费不明禁止替补。分别模拟前台共享请求扣费无成品、成功后落盘失败、明确未扣费、已回收的历史成品。跨连接并发预约、重启、旧请求迟到和重复批准均不重复派发。 |
+| C2　`managed-tts-router.test.ts, managed-tts-http.test.ts` | 同账号两个音色准备后大小不同。剩 2 积分预计 3 积分拒发。并发占满与其他候选超长不改计划。输入拒绝不持有账号或整章换声。401、429、402、明确拒绝、未知扣费分开断言。502 扣费不明禁止替补。分别模拟前台共享请求扣费无成品、成功后落盘失败、明确未扣费、已回收的历史成品。跨连接并发预约和重启均保护在途请求，旧请求迟到不能覆盖新成品。 |
 | D1　新增 `server/test/reading-plan-migration.test.ts` | 用旧表和临时 WAV 构造老库，含无会话、活跃快照、暂停任务、半句和已完成章。连续迁移两次，无网络调用，文件哈希不变。切换时模拟失败与重启、旧进程退出后两个新版 worker 争抢同一任务、两管理员并发、旧重生成与差异任务交叠、不同请求号重复确认同一差异、陈旧差异、权限变化。只发布完整目标，旧任务不覆盖新清单 |
 | D2　`audio-jobs.test.ts, shared-audio.test.ts, admin-book-audio.test.ts, book-deletion.test.ts` | 一个词只改依赖片段，两个半句变整句只派发一个目标。同角色跨清单保持一次自动替补上限，手动重录借旁白音色的人物不能连带标题。原缺段与回收丢段分别验证。继承与独立重录并存不缺句，章节数不翻倍。无人收听也能回滚，保护期内不能回收引用，过期缺文件不允许假回滚。删除书籍不留计划、私有正文和可读音频引用 |
 | 跨批次　客户端及浏览器 | 扩展第 9.1 节 Vitest、`client/tests/boundary.test.mjs`、`client/tests/e2e/_speech-anchor.mjs` 与相关脚本。覆盖旧服务端/新客户端、旧客户端/新服务端、计划查询、单音色、PCM、单段预取、换章、换声、跳句、失效、管理员修订和确认，核对请求次数与高亮时序 |

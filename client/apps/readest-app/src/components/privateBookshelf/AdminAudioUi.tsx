@@ -12,10 +12,6 @@ export function readingPlanHref(bookId: string, jobId?: string) {
   return `${bookHref(bookId, 'audio')}/reading-plan${jobId ? `/${encodeURIComponent(jobId)}` : ''}`;
 }
 
-export function ttsUsageHref(bookId: string, unresolved = false) {
-  return `#tts-usage/${encodeURIComponent(bookId)}${unresolved ? '/unresolved' : ''}`;
-}
-
 export function audioChapterKey(chapter: AudioChapter) {
   return JSON.stringify([chapter.book_id, chapter.content_version, chapter.cast_revision_id, chapter.chapter_ordinal]);
 }

@@ -168,21 +168,17 @@ test('revocation during a PCM stream interrupts the response without retrying sy
   f.streams[0].enqueue(Uint8Array.of(3, 0));
   await assert.rejects(audio.read());
   const query = `?provider=azure&book_id=${f.book.id}`;
-  const [attempt] = (await f.usage(query)).attempts;
+  const usage = await f.usage(query);
+  const [attempt] = usage.attempts;
   assert.equal(attempt.status, 'uncertain');
+  assert.equal(attempt.error, 'canceled');
+  assert.equal('reconciliation' in attempt, false);
+  assert.equal('redispatch_eligible' in attempt, false);
+  assert.deepEqual(usage.summary.by_status.uncertain, { requests: 1, chars: 8 });
+  assert.equal((await f.usage(`${query}&reconciliation=charged`)).summary.requests, 1);
   assert.equal(f.calls.length, 1);
   assert.equal((await f.speak(f.reader)).status, 404);
-
-  const reconcile = (token: string, body: Record<string, unknown>) => f.app.request(`/api/admin/tts/usage/${attempt.id}/reconcile`,
-    auth(token, jsonBody(body)));
-  assert.equal((await reconcile(f.reader, { outcome: 'charged' })).status, 403);
-  assert.equal((await reconcile(f.admin, { outcome: 'charged', note: 'raw provider evidence' })).status, 400);
-  const settled = await reconcile(f.admin, { outcome: 'charged' });
-  assert.equal(settled.status, 200);
-  const { attempt: closed } = await settled.json();
-  assert.equal(closed.reconciliation.outcome, 'charged');
-  assert.equal(closed.status, 'uncertain');
-  assert.equal((await reconcile(f.admin, { outcome: 'not_charged' })).status, 409);
-  assert.equal((await f.usage(`${query}&reconciliation=unresolved`)).summary.requests, 0);
-  assert.equal((await f.usage(`${query}&reconciliation=charged`)).summary.by_status.uncertain.requests, 1);
+  const reconcile = await f.app.request(`/api/admin/tts/usage/${attempt.id}/reconcile`,
+    auth(f.admin, jsonBody({ outcome: 'charged' })));
+  assert.equal(reconcile.status, 404);
 });

@@ -1001,11 +1001,11 @@ export class SharedAudio {
       VALUES (?, ?, ?, ?, ?)`).run(chapter, role, voice.actual_voice_id, voice.provider, voice.account_id);
   }
 
-  pendingWork(key: SharedAudioKey): 'capacity' | 'reconciliation_required' | null {
+  pendingWork(key: SharedAudioKey): 'capacity' | null {
     if (!audioTableExists(this.#db, 'tts_plan_work')) return null;
     const work = getTtsPlanWork(this.#db, segmentId(key));
-    if (!work || work.state === 'completed' || (work.state === 'ready' && work.job_id === null)) return null;
-    return work.state === 'reconciliation_required' ? work.state : 'capacity';
+    if (!work || work.state === 'completed' || work.state === 'ready') return null;
+    return 'capacity';
   }
 
   failCommit(key: SharedAudioKey, attemptId: string | undefined, replacementId?: string): void {
@@ -1648,7 +1648,7 @@ export class SharedAudio {
       this.#db.prepare(`UPDATE tts_manifest_entries SET state = 'missing', object_hash = NULL WHERE manifest_id IN (
         SELECT id FROM tts_audio_manifests WHERE book_id = ?)`).run(bookId);
     }
-    for (const table of ['tts_plan_finished', 'tts_plan_sessions', 'tts_plan_redispatches', 'tts_plan_work']) {
+    for (const table of ['tts_plan_finished', 'tts_plan_sessions', 'tts_plan_work']) {
       if (audioTableExists(this.#db, table)) this.#db.prepare(`DELETE FROM ${table} WHERE book_id = ?`).run(bookId);
     }
     for (const table of ['shared_audio_replacement_segments', 'shared_audio_replacements',
