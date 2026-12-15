@@ -84,7 +84,8 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
   const pageFollowTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const previousSectionLabelRef = useRef<string | undefined>(undefined);
   const ttsControllerRef = useRef<TTSController | null>(null);
-  const isStartingTTSRef = useRef(false);
+  const isAdoptingTTSRef = useRef(false);
+  const startingTTSRef = useRef<AbortController | null>(null);
   // Last broadcast playback state, so a follower engaging mid-session can be
   // replayed the current state on demand (see handleTTSSyncRequest).
   const playbackStateRef = useRef<'playing' | 'paused' | 'stopped'>('stopped');
@@ -169,6 +170,10 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
   const handleTTSTogglePlay = async (event: CustomEvent) => {
     const detail = event.detail as { bookKey: string } | undefined;
     if (detail?.bookKey !== bookKey) return;
+    if (startingTTSRef.current) {
+      await handleStop(bookKey);
+      return;
+    }
     const ttsController = ttsControllerRef.current;
     if (!ttsController) return;
     if (ttsController.state === 'playing') {
@@ -210,11 +215,14 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
       eventDispatcher.off('tts-set-rate', handleTTSSetRate);
       eventDispatcher.off('tts-highlight-sentence', handleTTSHighlightSentence);
       eventDispatcher.off('tts-sync-request', handleTTSSyncRequest);
+      const startup = startingTTSRef.current;
+      startup?.abort();
+      startingTTSRef.current = null;
       if (ttsControllerRef.current) {
         const controller = ttsControllerRef.current;
         const bookHash = getBookHashFromKey(bookKey);
         const session = ttsSessionManager.getSessionByHash(bookHash);
-        if (session?.controller === controller && !controller.terminated) {
+        if (!startup && session?.controller === controller && !controller.terminated) {
           // Ownership transfers to the manager: the session keeps playing
           // headless (route unmount, deep-link book switch, split-view pane
           // close all funnel through this cleanup).
@@ -245,6 +253,8 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
       ) {
         return;
       }
+      startingTTSRef.current?.abort();
+      startingTTSRef.current = null;
       ttsControllerRef.current = null;
       setTtsController(null);
       setIsPlaying(false);
@@ -291,10 +301,10 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
 
     let cancelled = false;
     const tryAdopt = async (): Promise<boolean> => {
-      if (cancelled || isStartingTTSRef.current) return false;
+      if (cancelled || startingTTSRef.current || isAdoptingTTSRef.current) return false;
       const view = getView(bookKey);
       if (!view) return false;
-      isStartingTTSRef.current = true;
+      isAdoptingTTSRef.current = true;
       try {
         const controller = sessionController;
         ttsControllerRef.current = controller;
@@ -334,7 +344,7 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
       } catch (err) {
         console.warn('TTS session adoption failed:', err);
       } finally {
-        isStartingTTSRef.current = false;
+        isAdoptingTTSRef.current = false;
       }
       return true;
     };
@@ -819,6 +829,8 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
   const handleStop = useCallback(
     async (bookKey: string) => {
       const ttsController = ttsControllerRef.current;
+      startingTTSRef.current?.abort();
+      startingTTSRef.current = null;
       // Reset all UI/session state up front — including the TTS toggle
       // (ttsEnabled) and indicator that color the TTS icon — so disabling TTS
       // always takes effect immediately. The teardown below is best-effort and
@@ -827,6 +839,7 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
       ttsControllerRef.current = null;
       setTtsController(null);
       setIsPlaying(false);
+      setIsPaused(false);
       emitPlaybackState('stopped');
       onRequestHidePanel?.();
       setShowIndicator(false);
@@ -856,8 +869,8 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
     // Guard against concurrent starts (e.g. rapid double-clicks on the TTS
     // icon). Without this, both invocations race past the `await`s below and
     // end up creating two TTSController instances that speak simultaneously.
-    if (isStartingTTSRef.current) return;
-    isStartingTTSRef.current = true;
+    if (startingTTSRef.current || isAdoptingTTSRef.current) return;
+    const startup = startingTTSRef.current = new AbortController();
 
     try {
       const view = getView(bookKey);
@@ -962,8 +975,11 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
         // Must precede init(): it decides whether this session plays the book's
         // own narration or a synthesized voice.
         ttsController.useNarration = viewSettings.ttsUseNarration ?? true;
+        const isCurrentStart = () => !startup.signal.aborted && ttsControllerRef.current === ttsController;
         await ttsController.init();
+        if (!isCurrentStart()) return;
         await ttsController.initViewTTS(ttsFromIndex);
+        if (!isCurrentStart()) return;
         ttsController.updateHighlightOptions(
           getTTSHighlightOptions(
             viewSettings.ttsHighlightOptions,
@@ -999,7 +1015,9 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
           // Narrating a selection is an ordinary session started at that point,
           // so it must not be treated as a one-shot utterance that stops the
           // session the moment the first clip ends.
-          ttsController.speak(ssml, oneTime && !narrateSelection, () => handleStop(bookKey));
+          void ttsController.speak(ssml, oneTime && !narrateSelection, () => {
+            if (isCurrentStart()) void handleStop(bookKey);
+          });
           ttsController.setTargetLang(getTTSTargetLang() || '');
         } else {
           // Nothing to speak: roll back the optimistic playing state.
@@ -1009,6 +1027,7 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
         setTtsClientsInitialized(true);
         setTTSEnabled(bookKey, true);
       } catch (error) {
+        if (startup.signal.aborted) return;
         setShowIndicator(false);
         setIsPlaying(false);
         eventDispatcher.dispatch('toast', {
@@ -1018,7 +1037,7 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
         console.error(error);
       }
     } finally {
-      isStartingTTSRef.current = false;
+      if (startingTTSRef.current === startup) startingTTSRef.current = null;
     }
   };
 
@@ -1083,6 +1102,10 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
 
   // Playback callbacks
   const handleTogglePlay = useCallback(async () => {
+    if (startingTTSRef.current) {
+      await handleStop(bookKey);
+      return;
+    }
     const ttsController = ttsControllerRef.current;
     if (!ttsController) return;
 
@@ -1105,7 +1128,7 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
         await ttsController.start();
       }
     }
-  }, [isPlaying, isPaused]);
+  }, [bookKey, handleStop, isPlaying, isPaused]);
 
   const handleBackward = useCallback(async (byMark = false) => {
     const ttsController = ttsControllerRef.current;
@@ -1122,6 +1145,10 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
   }, []);
 
   const handlePause = useCallback(async () => {
+    if (startingTTSRef.current) {
+      await handleStop(bookKey);
+      return;
+    }
     const ttsController = ttsControllerRef.current;
     if (ttsController) {
       setIsPlaying(false);
@@ -1130,7 +1157,7 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
       await ttsController.pause();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [bookKey, handleStop]);
 
   // The pauses between sentences and between paragraphs are derived from the
   // playback rate, so every entry point that changes the rate has to re-derive
@@ -1189,8 +1216,9 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
       }
       if (ttsController.state === 'playing') {
         await ttsController.stop();
+        if (ttsControllerRef.current !== ttsController) return;
         await ttsController.setRate(rate);
-        await ttsController.start();
+        if (ttsControllerRef.current === ttsController) await ttsController.start();
       } else {
         await ttsController.setRate(rate);
       }

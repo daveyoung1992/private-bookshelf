@@ -1,6 +1,7 @@
 import { MAX_VIRTUAL_AUDIO_BYTES, PrivateBookshelfApi, VirtualAudioLimitError, type PlaybackSessionCreateResponse } from './api';
 import type { VirtualPart } from './types';
 import type { ProgressiveAudio } from './progressiveAudio';
+import { waitForSpeech } from './speechLookahead';
 
 const MAX_DURATION_SECONDS = (MAX_VIRTUAL_AUDIO_BYTES - 44) / 48_000;
 const ACTIVITY_TIMEOUT_MS = 10_000;
@@ -11,6 +12,7 @@ type Revision = { plan_revision_id: string; manifest_id: string };
 type PlaybackResult = {
   audio: Blob | ProgressiveAudio; parts: VirtualPart[]; sid: string; duration: number; start: number;
   prepareNext?: () => void;
+  cancelPreparation?: () => void;
   reopen?: (part: VirtualPart, signal: AbortSignal) => Promise<PlaybackResult | null>;
 };
 type PlaybackState = 'playing' | 'paused' | 'completed' | 'ended';
@@ -62,6 +64,7 @@ export class PlaybackSession {
   private readonly readerVersion: string;
   private processGeneration: string | undefined;
   private currentSid: string | undefined;
+  private endedSid: string | undefined;
   private readonly sids = new Set<string>();
   private sequence = 0;
   private activityQueue: Promise<void> = Promise.resolve();
@@ -128,6 +131,7 @@ export class PlaybackSession {
 
     if (this.prepared && (this.prepared.chapter !== chapter || this.prepared.cast !== castRevision)) this.discardPrepared();
     this.openController?.abort();
+    this.activityController?.abort();
     const epoch = ++this.openEpoch;
     const controller = new AbortController();
     const abortFromCaller = () => controller.abort(signal.reason);
@@ -220,6 +224,10 @@ export class PlaybackSession {
           reopen: plan_revision_id && manifest_id ? (part: VirtualPart, nextSignal: AbortSignal) =>
             this.open(chapter, castRevision, part.source, part.start, nextSignal, requireRevision, { plan_revision_id, manifest_id }) : undefined,
           prepareNext: created.media_revision ? () => this.prepareNext(activeSid, chapter, castRevision) : undefined,
+          cancelPreparation: () => {
+            // Pause and in-chapter seeking keep a completed download. Handover rechecks its revision.
+            if (activeSid === this.currentSid && !this.prepared?.ready) this.discardPrepared();
+          },
           audio, parts, sid, duration: created.duration_ms! / 1000, start: created.start_position_ms! / 1000,
         };
       } catch (error) {
@@ -245,29 +253,36 @@ export class PlaybackSession {
     }
   }
 
-  activity(state: PlaybackState, positionSample: number, playedMs: number, intervals: number[][]): Promise<void> {
-    const sid = this.currentSid;
-    if (!sid || this.closed) return Promise.resolve();
+  activity(state: PlaybackState, positionSample: number, playedMs: number, intervals: number[][],
+    rate = 1, sid = this.currentSid): Promise<void> {
+    if (!sid || sid !== this.currentSid || this.closed || sid === this.endedSid) return Promise.resolve();
     const sequence = ++this.sequence;
+    const epoch = this.openEpoch;
     if (!Number.isSafeInteger(positionSample) || positionSample < 0 || !Number.isFinite(playedMs) || playedMs < 0 ||
+      !Number.isFinite(rate) || rate < 0.5 || rate > 2 ||
       !intervals.every((range) => range.length === 2 && Number.isSafeInteger(range[0]) && range[0]! >= 0 &&
         Number.isSafeInteger(range[1]) && range[1]! >= range[0]!)) return Promise.reject(new Error('invalid playback activity'));
+    if (state === 'ended') {
+      this.endedSid = sid;
+      this.activityController?.abort();
+    }
     const payload = {
       sequence,
       state,
       position_sample: positionSample,
       played_ms: playedMs,
+      rate,
       intervals: intervals.map((interval) => [...interval]),
     };
     const send = this.activityQueue.then(() => {
-      if (this.closed || !this.sids.has(sid)) return;
-      return withTimeout((signal) => {
-        const controller = new AbortController();
-        this.activityController = controller;
-        const abort = () => controller.abort(signal.reason);
-        signal.addEventListener('abort', abort, { once: true });
-        return this.api.postPlaybackActivity(sid, payload, controller.signal).finally(() => {
-          signal.removeEventListener('abort', abort);
+      if (state !== 'ended' && (this.closed || epoch !== this.openEpoch || !this.sids.has(sid) || sid === this.endedSid)) return;
+      return withTimeout((timeout) => {
+        if (state === 'ended') return this.api.postPlaybackActivity(sid, payload, timeout);
+        const controller = this.activityController = new AbortController();
+        const signal = AbortSignal.any([timeout, controller.signal]);
+        return waitForSpeech(this.api.postPlaybackActivity(sid, payload, signal), signal).catch((error: unknown) => {
+          if (!controller.signal.aborted) throw error;
+        }).finally(() => {
           if (this.activityController === controller) this.activityController = undefined;
         });
       }, ACTIVITY_TIMEOUT_MS);

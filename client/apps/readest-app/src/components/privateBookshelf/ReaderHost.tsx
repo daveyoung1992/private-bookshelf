@@ -112,8 +112,8 @@ export default function ReaderHost() {
     });
 
     registerPrivateBookshelfBookIdResolver((bookHash) => privateReaderBooks.get(bookHash)?.bookId);
-    registerPrivateBookshelfTTSClient(async ({ bookHash, bookId, bookKey }) => {
-      if (signal.aborted || !hasSession() || !entry || bookHash !== entry.book.hash || bookId !== entry.bookId) {
+    registerPrivateBookshelfTTSClient(async ({ bookHash, bookId, bookKey, signal: startup }) => {
+      if (startup?.aborted || signal.aborted || !hasSession() || !entry || bookHash !== entry.book.hash || bookId !== entry.bookId) {
         return null;
       }
       const snapshot = entry;
@@ -136,7 +136,7 @@ export default function ReaderHost() {
           if (Number.isInteger(index) && index >= 0) snapshot.relocate(cfi, index, 'speech');
         },
       });
-      return (await client.init()) && !signal.aborted ? client : null;
+      return (await client.init(startup)) && !signal.aborted ? client : null;
     });
 
     const open = async () => {

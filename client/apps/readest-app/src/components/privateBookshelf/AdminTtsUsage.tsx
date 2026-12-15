@@ -10,7 +10,9 @@ const attemptStatus = { pending: '处理中', succeeded: '成功', rejected: '�
 const providers = ['azure', 'fish', 'speechify', 'qwen', 'mock'];
 const count = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 12 });
 
-type Filters = Partial<Record<'account_id' | 'provider' | 'book_id' | 'month' | 'from' | 'to' | 'group_id' | 'status', string>>;
+const sources = { immediate: '即时朗读', background: '后台生产', preview: '试听' };
+const budgets = { personal: '个人', public: '书库', admin: '管理' };
+type Filters = Partial<Record<'source' | 'account_id' | 'provider' | 'book_id' | 'month' | 'from' | 'to' | 'group_id' | 'status', string>>;
 
 function QuotaCard({ api, id, account, quota, disabled }: {
   api: PrivateBookshelfApi;
@@ -58,7 +60,7 @@ function AttemptsTable({ attempts, accounts, groups, books }: {
 }) {
   if (!attempts.length) return <AdminEmpty>没有符合条件的合成请求。</AdminEmpty>;
 
-  return <AdminTable headings={['请求时间', '书籍', '实际供应商账号', '实际音色', '音色组', '请求字符', '请求状态']}>
+  return <AdminTable headings={['请求时间', '书籍', '来源 / 预算', '实际供应商账号', '实际音色', '音色组', '请求字符', '请求状态']}>
     {attempts.map((attempt) => {
       const account = accounts.get(attempt.account_id);
       const group = attempt.group_id ? groups.get(attempt.group_id) : undefined;
@@ -66,6 +68,8 @@ function AttemptsTable({ attempts, accounts, groups, books }: {
       return <tr key={attempt.id}>
         <td><AiTime value={attempt.started_at} /></td>
         <td>{attempt.book_id ? books.get(attempt.book_id) ?? attempt.book_id : '未归属'}</td>
+        <td>{attempt.source ? sources[attempt.source] : '历史记录'}
+          {attempt.budget && <><br /><small>{budgets[attempt.budget]}预算</small></>}</td>
         <td>{account ? <a href={ttsAccountHref(account.id)}>{account.label}</a>
           : attempt.account_id.startsWith('legacy:') ? '默认账号' : attempt.account_id}
           <br /><small>{attempt.provider ? ttsProviderLabel(attempt.provider) : '供应商未知'}</small></td>
@@ -198,6 +202,8 @@ export function AdminTtsUsage({ api }: { api: PrivateBookshelfApi }) {
         </details>
         <UsageSelect label='音色组' all='全部音色组' options={groupOptions} value={filters.group_id}
           onChange={(value) => setFilter('group_id', value)} />
+        <UsageSelect label='请求来源' all='全部来源' options={new Map(Object.entries(sources))} value={filters.source}
+          onChange={(value) => setFilter('source', value)} />
         <UsageSelect label='请求状态' all='全部状态' options={new Map(Object.entries(attemptStatus))} value={filters.status}
           onChange={(value) => setFilter('status', value)} />
       </fieldset>

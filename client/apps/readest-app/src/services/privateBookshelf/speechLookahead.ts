@@ -12,22 +12,30 @@ export function waitForSpeech<T>(request: Promise<T>, signal: AbortSignal): Prom
 
 /** One synthesis ahead. Failures are consumed in order, never retried here. */
 export class SpeechLookahead<T> {
-  private slot?: { key: string; abort: AbortController; result: Promise<Outcome<T>> };
+  private slot?: { key: string; abort: AbortController; result: Promise<Outcome<T>>; dispatched: boolean };
 
   constructor(private readonly session: AbortSignal) {}
 
-  start(key: string, fetch: (signal: AbortSignal) => Promise<T>): void {
+  start(key: string, fetch: (signal: AbortSignal, markSent: () => void) => Promise<T>): void {
     if (this.slot || this.session.aborted) return;
     const abort = new AbortController();
     const signal = AbortSignal.any([abort.signal, this.session]);
     const result = Promise.resolve().then(() => {
       signal.throwIfAborted();
-      return fetch(signal);
+      return fetch(signal, () => {
+        signal.throwIfAborted();
+        slot.dispatched = true;
+      });
     }).then<Outcome<T>, Outcome<T>>(
       (value) => ({ ok: true, value }),
       (error: unknown) => ({ ok: false, error }),
     );
-    this.slot = { key, abort, result };
+    const slot = { key, abort, result, dispatched: false };
+    this.slot = slot;
+  }
+
+  cancelUnsent(): void {
+    if (this.slot && !this.slot.dispatched) this.clear();
   }
 
   take(key: string, signal: AbortSignal): Promise<T> | undefined {
@@ -37,16 +45,13 @@ export class SpeechLookahead<T> {
       this.clear();
       return;
     }
-    this.slot = undefined;
-    // Once demanded, the request belongs to the new foreground playback.
-    const abort = () => slot.abort.abort();
-    if (signal.aborted) abort();
-    else signal.addEventListener('abort', abort, { once: true });
+    // A pause can cancel the waiter while leaving the dispatched request available for resume.
     return waitForSpeech(slot.result, signal).then((result) => {
       signal.throwIfAborted();
+      if (this.slot === slot) this.slot = undefined;
       if (!result.ok) throw result.error;
       return result.value;
-    }).finally(() => signal.removeEventListener('abort', abort));
+    });
   }
 
   clear(): void {

@@ -1,7 +1,7 @@
 import { DEFAULT_FORMAT } from './formats.ts';
 import type { SynthesisRequest, SynthesisResult, TtsProvider } from './provider.ts';
 import { speechPayload, TTS_WAV_SAMPLE_RATE as SAMPLE_RATE } from './prepare-speech.ts';
-import { FISH_TTS_ENDPOINT, SPEECHIFY_TTS_ENDPOINT, TtsProviderError, fetchAudio, readAudio } from './transport.ts';
+import { FISH_TTS_ENDPOINT, SPEECHIFY_TTS_ENDPOINT, TtsProviderError, fetchAudio, readBody } from './transport.ts';
 
 const WAV_HEADER_BYTES = 44;
 const FISH_PROVISIONAL_RIFF_SIZE = 0xffffff24;
@@ -29,12 +29,14 @@ async function postAudio(
     throw invalidOutput();
   }
   try {
-    const bytes = await readAudio(response, wav, signal);
+    const bytes = await readBody(response, wav ? 'wav' : 'json', signal);
     signal?.throwIfAborted();
     return bytes;
   } catch (error) {
     signal?.throwIfAborted();
-    if (timeout.aborted) throw new TtsProviderError('timeout', { uncertain: true });
+    if (timeout.aborted) {
+      throw new TtsProviderError('timeout', { uncertain: true, delivery: 'unknown', scope: 'network' });
+    }
     throw error;
   }
 }

@@ -250,7 +250,7 @@ export async function auditionReadingPlan(
   const chars = [...text].length;
   if (monthlyLimit > 0 && monthlyCharsUsed(db, admin.id) + chars > monthlyLimit) throw new PlanConflict('quota', 429);
   const audio = await router.speak({
-    bookId,
+    preview: true, bookId,
     userId: admin.id,
     text,
     voiceId,

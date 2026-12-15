@@ -7,6 +7,7 @@ import { DatabaseSync } from 'node:sqlite';
 import test, { type TestContext } from 'node:test';
 import { withImmediateTransaction } from '../src/db.ts';
 import { segmentId } from '../src/tts/audio-identity.ts';
+import { AUDIO_VALIDATION_VERSION } from '../src/tts/audio-metadata.ts';
 import { CastAudio } from '../src/tts/cast-audio.ts';
 import { DEFAULT_FORMAT } from '../src/tts/formats.ts';
 import { SharedAudio, type SharedAudioKey } from '../src/tts/shared-audio.ts';
@@ -61,7 +62,7 @@ test('media uses one index per object and assembles virtual WAV ranges byte for 
   assert.equal(db.prepare('SELECT count(*) AS n FROM shared_audio_media_metadata').get()?.n, 2);
   const fields = db.prepare(`SELECT format, sample_rate, channels, bits_per_sample, sample_count, validation_version, validated_at
     FROM shared_audio_media_metadata WHERE hash = ?`).get(hashes[0]!)!;
-  assert.deepEqual(Object.values(fields), ['pcm', 24_000, 1, 16, 3, 1, 1_000]);
+  assert.deepEqual(Object.values(fields), ['pcm', 24_000, 1, 16, 3, AUDIO_VALIDATION_VERSION, 1_000]);
   withImmediateTransaction(db, () => assert.equal(store.mediaCurrent(anchors[0]!, hashes[0]!), true));
 
   const virtual = virtualWav(parts.map((part) => part!));
@@ -141,10 +142,33 @@ test('separates unsupported and missing media from malformed RIFF', async (t) =>
   tooLarge.writeUInt32LE(0xffffffff, 4);
   for (const [i, bytes] of [wav(Buffer.alloc(0)), truncated, odd, tooLarge].entries()) {
     const anchor = key(`bad-${i}`);
-    put(anchor, bytes);
+    assert.equal(store.put(anchor, { audio: bytes, contentType: 'audio/wav' }), null);
+    const path = objectPath(put(anchor, wav(Buffer.from([i, 0]))));
+    writeFileSync(path, bytes);
     await assert.rejects(store.indexMedia(anchor), corrupt);
     assert.throws(() => store.get(anchor), corrupt);
   }
+});
+
+test('a missing indexed object invalidates every reference and allows a fresh reservation', (t) => {
+  const { db, store, put, objectPath } = setup(t);
+  const anchor = key('missing');
+  const alias = key('alias');
+  const bytes = wav(Buffer.from([1, 2]));
+  const hash = put(anchor, bytes);
+  assert.equal(put(alias, bytes), hash);
+  store.markComplete(anchor, [anchor]);
+  store.markComplete(alias, [alias]);
+  rmSync(objectPath(hash));
+  assert.equal(store.get(anchor), null);
+  assert.equal(db.prepare('SELECT count(*) AS n FROM shared_audio_segments').get()?.n, 0);
+  assert.equal(store.lookup(alias), null);
+  assert.deepEqual(store.getCompleteOrdinals(alias), []);
+  const write = store.reserve(alias, bytes.length)!;
+  assert.ok(store.put(alias, { audio: bytes, contentType: 'audio/wav' }, write));
+  write.release();
+  assert.deepEqual(store.getCompleteOrdinals(alias), [1]);
+  assert.equal(store.lookup(anchor), null);
 });
 
 test('same-length hash corruption quarantines all references and blocks paid fallback until revalidation', async (t) => {
@@ -183,9 +207,8 @@ test('same-length hash corruption quarantines all references and blocks paid fal
   }, () => {}), corrupt);
   assert.equal(paid, 0);
   writeFileSync(objectPath(hash), audio);
-  assert.throws(() => mirror.get(inherited), corrupt);
-  assert.deepEqual(await store.indexMedia(inherited), { hash, offset: 44, length: 4 });
-  const restored = mirror.get(original)!;
+  const restored = mirror.get(inherited)!;
+  assert.deepEqual(await store.indexMedia(original), { hash, offset: 44, length: 4 });
   assert.deepEqual(restored.audio, audio);
   restored.release();
   assert.equal(leases(), 0);

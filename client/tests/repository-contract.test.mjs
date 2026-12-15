@@ -92,6 +92,21 @@ test('publishes the Private Bookshelf own-protocol contract', () => {
   assert.doesNotMatch(JSON.stringify(ownContract), /reconcile|redispatch/i);
 });
 
+test('publishes inventory controls, targeted generation, and playback activity fields', () => {
+  assert.match(ownContract.bookCast.inventory.read, /GET \/api\/admin\/tts\/inventory/);
+  assert.match(ownContract.bookCast.inventory.control, /\/inventory\/\{bookId\}\/pause or \/resume/);
+  assert.deepEqual(Object.keys(ownContract.bookCast.inventory.item), [
+    'book_id', 'priority', 'positions', 'continuous_ready', 'target', 'allocated',
+    'playable_ms', 'next_ordinal', 'paused', 'reason',
+  ]);
+  assert.match(ownContract.bookCast.generation, /kind: range, start, end/);
+  assert.match(ownContract.bookCast.activity, /Optional fields are sequence, rate, remaining_ms, played_ms, cache_hit and clip/);
+  assert.deepEqual(ownContract.bookCast.generationErrors, [
+    'invalid_input', 'invalid_request', 'voice_unavailable', 'model_unavailable', 'dispatch_limit',
+  ]);
+  assert.match(ownContract.chapterPlayback.activity, /optional rate/);
+});
+
 test('pins self-contained Reader vendors and public provenance', () => {
   assert.equal(rootPackage.license, 'AGPL-3.0-only');
   assert.equal(appPackage.license, 'AGPL-3.0-only');

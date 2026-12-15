@@ -11,6 +11,7 @@ import { DatabaseSync } from 'node:sqlite';
 import test, { type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { chapterId } from '../src/tts/audio-identity.ts';
+import { AUDIO_VALIDATION_VERSION } from '../src/tts/audio-metadata.ts';
 import { DEFAULT_FORMAT } from '../src/tts/formats.ts';
 import { SharedAudio } from '../src/tts/shared-audio.ts';
 import { buildSineWav } from '../src/tts/wav.ts';
@@ -318,7 +319,7 @@ test('apply processes bounded batches by cursor and stays idempotent', (t) => {
   const before = db.prepare(`SELECT hash, status, format, sample_rate, channels, bits_per_sample,
     data_offset, data_length, sample_count, validation_version, validated_at
     FROM shared_audio_media_metadata ORDER BY hash`).all();
-  assert.ok(before.every((row) => row.status === 'ready' && row.validation_version === 1 &&
+  assert.ok(before.every((row) => row.status === 'ready' && row.validation_version === AUDIO_VALIDATION_VERSION &&
     row.sample_count === 240 && row.bits_per_sample === 16));
   db.close();
 
@@ -355,11 +356,16 @@ test('apply reports safe statistics for corrupt, unsupported and missing objects
       clips: [
         { audio: valid },
         { audio: corrupt },
-        { audio: unsupported, contentType: 'audio/mpeg' },
+        { audio: wav(315) },
         { audio: missing },
       ],
     });
-    const [validHash, corruptHash, unsupportedHash, missingHash] = seeded.hashes as [string, string, string, string];
+    const [validHash, corruptHash, placeholderHash, missingHash] = seeded.hashes as [string, string, string, string];
+    // Simulate an unsupported recording admitted to an older versioned manifest.
+    const unsupportedHash = fx.seedLegacy('unsupported', unsupported);
+    fx.db.prepare('UPDATE shared_audio_segments SET hash = ?, bytes = ?, content_type = ? WHERE hash = ?')
+      .run(unsupportedHash, unsupported.length, 'audio/mpeg', placeholderHash);
+    fx.db.prepare('UPDATE tts_manifest_entries SET object_hash = ? WHERE object_hash = ?').run(unsupportedHash, placeholderHash);
     const corruptBytes = Buffer.from(corrupt);
     corruptBytes[corruptBytes.length - 1] = corruptBytes[corruptBytes.length - 1]! ^ 0xff;
     writeFileSync(join(fx.audioDir, corruptHash), corruptBytes);
@@ -384,6 +390,7 @@ test('apply reports safe statistics for corrupt, unsupported and missing objects
 
   const db = fixture.open();
   const rows = db.prepare('SELECT status FROM shared_audio_media_metadata').all().map((row) => row.status).sort();
+  assert.equal(db.prepare("SELECT count(*) AS n FROM tts_manifest_entries WHERE state = 'missing' AND object_hash IS NULL").get()?.n, 1);
   db.close();
   assert.deepEqual(rows, ['corrupt', 'ready', 'unsupported']);
 });

@@ -5,7 +5,7 @@ import { contentTypeFor, DEFAULT_FORMAT, TTS_STREAM_CONTENT_TYPE, TTS_STREAM_FOR
 import { buildSineWav } from "./wav.ts";
 import { FishTtsProvider, SpeechifyTtsProvider } from './cloud-providers.ts';
 import type { TtsConnection } from './managed-settings.ts';
-import { fetchAudio, MAX_AUDIO_BYTES, readAudio, TtsProviderError } from './transport.ts';
+import { assertPcmResponse, fetchAudio, looksTextual, MAX_AUDIO_BYTES, readAudio, TtsProviderError, type AudioFormat } from './transport.ts';
 
 export { TtsProviderError, type TtsFailure } from './transport.ts';
 
@@ -30,14 +30,23 @@ export type SynthesisStreamResult = {
   provider: string;
 };
 
+function bufferedFormat(format: string): Exclude<AudioFormat, 'json' | 'pcm'> {
+  if (format.startsWith('riff-')) return 'wav';
+  if (format.includes('mp3')) return 'mp3';
+  if (format.startsWith('webm-')) return 'webm';
+  if (format.startsWith('ogg-')) return 'ogg';
+  throw new Error(`unsupported format: ${format}`);
+}
+
 function readPcmStream(response: Response, timeout: AbortSignal, signal?: AbortSignal): ReadableStream<Uint8Array> {
   const body = response.body;
-  if (!body) throw new TtsProviderError('invalid_output', { uncertain: true });
+  if (!body) throw new TtsProviderError('invalid_output', { uncertain: true, delivery: 'unknown', scope: 'provider' });
   const reader = body.getReader();
   const lifetime = signal ? AbortSignal.any([signal, timeout]) : timeout;
   let size = 0;
   let stopped = false;
   let onAbort: () => void;
+  const prefix: number[] = [];
 
   function stop(cancel: boolean): void {
     stopped = true;
@@ -60,17 +69,28 @@ function readPcmStream(response: Response, timeout: AbortSignal, signal?: AbortS
         const { done, value } = await reader.read();
         if (stopped) return;
         if (done) {
-          if (size === 0 || size % 2 !== 0) throw new TtsProviderError('invalid_output', { uncertain: true });
+          if (size === 0 || size % 2 !== 0 || looksTextual(Uint8Array.from(prefix))) {
+            throw new TtsProviderError('invalid_output', { uncertain: true, delivery: 'unknown', scope: 'provider' });
+          }
           controller.close();
           stop(false);
           return;
         }
+        if (prefix.length < 64) {
+          for (const byte of value) {
+            prefix.push(byte);
+            if (prefix.length >= 64) break;
+          }
+        }
         size += value.byteLength;
-        if (size > MAX_AUDIO_BYTES) throw new TtsProviderError('invalid_output', { uncertain: true });
+        if (size > MAX_AUDIO_BYTES || (prefix.length >= 16 && looksTextual(Uint8Array.from(prefix)))) {
+          throw new TtsProviderError('invalid_output', { uncertain: true, delivery: 'unknown', scope: 'provider' });
+        }
         controller.enqueue(value);
       } catch (error) {
         if (stopped) return;
-        controller.error(error instanceof TtsProviderError ? error : new TtsProviderError('unavailable', { uncertain: true }));
+        controller.error(error instanceof TtsProviderError ? error
+          : new TtsProviderError('unavailable', { uncertain: true, delivery: 'unknown', scope: 'network' }));
         stop(true);
       }
     },
@@ -135,8 +155,9 @@ export class AzureTtsProvider implements TtsProvider {
   async synthesize(request: SynthesisRequest, signal?: AbortSignal): Promise<SynthesisResult> {
     const contentType = contentTypeFor(request.format);
     if (!contentType) throw new Error(`unsupported format: ${request.format}`);
+    const format = bufferedFormat(request.format);
     const response = await this.#requestAudio(request, signal);
-    const audio = await readAudio(response, contentType.startsWith('audio/x-wav'), signal);
+    const audio = await readAudio(response, format, signal);
     return { audio, contentType, provider: this.id };
   }
 
@@ -146,6 +167,12 @@ export class AzureTtsProvider implements TtsProvider {
     }
     const timeout = AbortSignal.timeout(90_000);
     const response = await this.#requestAudio(request, signal, timeout);
+    try {
+      assertPcmResponse(response);
+    } catch (error) {
+      void response.body?.cancel().catch(() => undefined);
+      throw error;
+    }
     return { stream: readPcmStream(response, timeout, signal), contentType: TTS_STREAM_CONTENT_TYPE, provider: this.id };
   }
 
@@ -189,11 +216,7 @@ export class QwenTtsProvider implements TtsProvider {
       },
       body: payload.body,
     }, signal);
-    if (!/^audio\/(?:x-)?wav\b/i.test(response.headers.get('content-type') ?? '')) {
-      void response.body?.cancel().catch(() => undefined);
-      throw new TtsProviderError('invalid_output', { uncertain: true });
-    }
-    const audio = await readAudio(response, true, signal);
+    const audio = await readAudio(response, 'wav', signal);
     return { audio, contentType: 'audio/x-wav', provider: this.id };
   }
 }

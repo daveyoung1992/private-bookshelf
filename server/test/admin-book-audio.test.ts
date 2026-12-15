@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import { createBook, createUser, parseUserInput } from '../src/admin.ts';
 import { getBookContentIdentity } from '../src/db.ts';
 import { listAdminBookAudio } from '../src/tts/admin-book-audio.ts';
+import { buildSineWav } from '../src/tts/wav.ts';
 import { chapterId } from '../src/tts/audio-identity.ts';
 import { DEFAULT_FORMAT } from '../src/tts/formats.ts';
 import { initReadingPlanSchema } from '../src/tts/reading-plan-schema.ts';
@@ -22,9 +23,10 @@ test('inventory counts only the active manifest and uses its whole roster for th
   const cast = { publishedToken: () => token };
   const base = { ...token, chapter_ordinal: 1, source: 'text' as const, start: 0, end: 2 };
   const store = new SharedAudio(db, ':memory:');
+  const wave = (text: string) => buildSineWav({ sampleRate: 24000, durationMs: 50, frequencyHz: 200 + text.charCodeAt(0) });
   const save = (key: SharedAudioKey, text: string) => {
     const lease = store.reserve(key)!;
-    assert.ok(store.put(key, { audio: Buffer.from(text), contentType: 'audio/wav' }, lease));
+    assert.ok(store.put(key, { audio: wave(text), contentType: 'audio/wav' }, lease));
     lease.release();
   };
   save(base, 'legacy');
@@ -55,7 +57,7 @@ test('inventory counts only the active manifest and uses its whole roster for th
   }
   const inventory = listAdminBookAudio(db, cast, book.id, new URLSearchParams());
   assert.deepEqual(inventory.chapters.map((row) => ({ ...row })), [{ chapter_ordinal: 1, title: '书名', status: 'partial',
-    segments: 1, expected_segments: 2, bytes: Buffer.byteLength('active') }]);
+    segments: 1, expected_segments: 2, bytes: wave('active').length }]);
   assert.equal(listAdminBookAudio(db, cast, book.id, new URLSearchParams({ status: 'complete' })).filtered_total, 0);
 });
 

@@ -86,14 +86,33 @@ describe('PlaybackSession', () => {
     expect(calls.filter(({ url }) => url.pathname.endsWith('/timeline'))).toHaveLength(2);
     expect(calls.find(({ url }) => url.pathname.endsWith('/audio'))?.init).toMatchObject({ cache: 'no-store', redirect: 'error' });
 
-    await session.activity('playing', 1200, 500, [[0, 1200]]);
+    await session.activity('playing', 1200, 500, [[0, 1200]], 1.5);
     const activity = calls.find(({ url }) => url.pathname.endsWith('/activity'))!;
     expect(JSON.parse(String(activity.init?.body))).toEqual({
-      sequence: 1, state: 'playing', position_sample: 1200, played_ms: 500, intervals: [[0, 1200]],
+      sequence: 1, state: 'playing', position_sample: 1200, played_ms: 500, intervals: [[0, 1200]], rate: 1.5,
     });
     await session.close();
     const close = calls.find(({ url, init }) => url.pathname.includes('/listening-processes/') && init?.method === 'DELETE')!;
     expect(new Headers(close.init?.headers).get('if-match')).toBe(generation);
+  });
+
+  it('aborts and drops older activity before sending the stopped position', async () => {
+    const { api } = setup();
+    const session = new PlaybackSession(api, 'book', 'v1:hash');
+    await session.open(1, 'cast', 'text', 0, new AbortController().signal);
+    const late = Promise.withResolvers<void>();
+    const send = vi.spyOn(api, 'postPlaybackActivity').mockResolvedValue(undefined).mockReturnValueOnce(late.promise);
+    const start = session.activity('playing', 0, 0, [], 2);
+    await vi.waitFor(() => expect(send).toHaveBeenCalledOnce());
+    const heartbeat = session.activity('playing', 12_000, 250, [[0, 12_000]], 2);
+    const end = session.activity('ended', 24_000, 500, [[0, 24_000]], 2);
+    await session.close();
+    await Promise.all([start, heartbeat, end]);
+    expect(send.mock.calls[0]?.[2]?.aborted).toBe(true);
+    expect(send.mock.calls.map(([, activity]) => [activity.state, activity.sequence])).toEqual([
+      ['playing', 1], ['ended', 3],
+    ]);
+    late.resolve();
   });
 
   it('returns null before any request when loginId or Web Locks are missing', async () => {

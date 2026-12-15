@@ -4,6 +4,14 @@ type AudioVersion = { content_version: number; cast_revision_id: string };
 type BookAudioVersion = AudioVersion & { book_id: string };
 type AudioChapter = BookAudioVersion & { chapter_ordinal: number };
 
+export const audioFailureLabels = {
+  invalid_input: '本次合成的输入无效，请检查章节内容或朗读计划。',
+  invalid_request: '供应商拒绝了合成请求，请检查合成配置。',
+  voice_unavailable: '当前配音音色不可用。',
+  model_unavailable: '当前合成模型不可用，请检查供应商配置。',
+  dispatch_limit: '已达到实际派发次数上限。',
+};
+
 export function audioJobsHref(bookId: string) {
   return `#audio-jobs/${encodeURIComponent(bookId)}`;
 }

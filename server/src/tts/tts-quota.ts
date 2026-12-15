@@ -11,6 +11,11 @@ type WindowPeriod = '1h' | '5h' | 'day' | 'week' | 'month' | 'other';
 type UsageUnit = Exclude<SpeechUnit, 'currency'>;
 export const TTS_ATTEMPT_STATUSES = ['pending', 'succeeded', 'rejected', 'uncertain'] as const;
 export type AttemptStatus = typeof TTS_ATTEMPT_STATUSES[number];
+export const TTS_ATTEMPT_SOURCES = ['immediate', 'background', 'preview'] as const;
+export type TtsAttemptSource = typeof TTS_ATTEMPT_SOURCES[number];
+export const TTS_ATTEMPT_BUDGETS = ['personal', 'public', 'admin'] as const;
+export type TtsAttemptBudget = typeof TTS_ATTEMPT_BUDGETS[number];
+export const MAX_DISPATCHES_PER_TARGET = 11;
 const PERIODS: readonly string[] = ['1h', '5h', 'day', 'week', 'month', 'other'];
 const UNITS: readonly string[] = ['characters', 'seconds', 'credits', 'requests', 'tokens', 'percent'];
 const MAX_FILE_BYTES = 256 * 1024;
@@ -83,6 +88,8 @@ export type TtsUsageAttempt = {
   group_id: string | null;
   book_id: string | null;
   provider: string | null;
+  source: TtsAttemptSource | null;
+  budget: TtsAttemptBudget | null;
   requested_chars: number;
   work_key: string | null;
   request_bytes: number | null;
@@ -103,6 +110,10 @@ type AttemptInput = {
   provider: string;
   userId: string;
   chars: number;
+  source?: TtsAttemptSource;
+  budget?: TtsAttemptBudget;
+  jobId?: string;
+  budgetKey?: string;
   workKey?: string;
   requestBytes?: number;
   estimates?: readonly Estimate[];
@@ -112,20 +123,30 @@ type AttemptInput = {
 export function insertTtsAttempt(db: DatabaseSync, attempt: AttemptInput, now: number, dispatched = false): void {
   db.prepare(`INSERT INTO managed_tts_attempts
     (id, account_id, voice_id, group_id, book_id, provider, user_id, requested_chars, started_at, lease_until, dispatched_at,
-      work_key, request_bytes, estimates_json, render_digest, status)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')`)
+      work_key, request_bytes, estimates_json, render_digest, source, budget, job_id, budget_key, status)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')`)
     .run(attempt.id, attempt.accountId, attempt.voiceId, attempt.groupId, attempt.bookId, attempt.provider,
       attempt.userId, attempt.chars, now, now + TTS_RESERVATION_MS, dispatched ? now : null, attempt.workKey ?? null,
-      attempt.requestBytes ?? null, attempt.estimates ? JSON.stringify(attempt.estimates) : null, attempt.renderDigest ?? null);
+      attempt.requestBytes ?? null, attempt.estimates ? JSON.stringify(attempt.estimates) : null, attempt.renderDigest ?? null,
+      attempt.source ?? null, attempt.budget ?? null, attempt.jobId ?? null, attempt.budgetKey ?? null);
 }
 
 /** Reclaim unsent reservations and retain potentially billable attempts after a crash. */
-export function recoverExpiredTtsAttempts(db: DatabaseSync, now: number): void {
+export function recoverExpiredTtsReservations(db: DatabaseSync, now: number): void {
   const recover = () => {
     db.prepare(`DELETE FROM managed_tts_attempts
       WHERE status = 'pending' AND lease_until <= ? AND dispatched_at IS NULL`).run(now);
     db.prepare(`UPDATE managed_tts_attempts SET status = 'uncertain', error = 'timeout', finished_at = lease_until
       WHERE status = 'pending' AND lease_until <= ? AND dispatched_at IS NOT NULL`).run(now);
+  };
+  if (db.isTransaction) recover();
+  else withImmediateTransaction(db, recover);
+}
+
+/** Scheduler recovery also reconciles plan work rows after expired attempts are settled. */
+export function recoverExpiredTtsAttempts(db: DatabaseSync, now: number): void {
+  const recover = () => {
+    recoverExpiredTtsReservations(db, now);
     recoverTtsPlanWorkStates(db, now);
   };
   if (db.isTransaction) recover();
@@ -336,11 +357,22 @@ export class TtsQuota {
         db.exec('UPDATE managed_tts_attempts SET dispatched_at = started_at');
       }
       for (const [name, type] of [['work_key', 'TEXT'], ['request_bytes', 'INTEGER'], ['estimates_json', 'TEXT'],
-        ['render_digest', 'TEXT'], ['committed_hash', 'TEXT']]) {
+        ['render_digest', 'TEXT'], ['committed_hash', 'TEXT'], ['source', 'TEXT'], ['budget', 'TEXT'],
+        ['job_id', 'TEXT'], ['budget_key', 'TEXT']]) {
         if (!columns.some((column) => column.name === name)) db.exec(`ALTER TABLE managed_tts_attempts ADD COLUMN ${name} ${type}`);
       }
       db.exec(`
         CREATE INDEX IF NOT EXISTS tts_attempts_work_idx ON managed_tts_attempts(work_key) WHERE work_key IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS tts_attempts_budget_idx ON managed_tts_attempts(budget_key) WHERE budget_key IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS tts_attempts_source_idx ON managed_tts_attempts(account_id, source, status);
+        CREATE TABLE IF NOT EXISTS managed_tts_scoped_holds (
+          scope TEXT NOT NULL,
+          scope_key TEXT NOT NULL,
+          code TEXT NOT NULL,
+          blocked_at INTEGER NOT NULL,
+          retry_at INTEGER,
+          PRIMARY KEY (scope, scope_key, code)
+        );
         CREATE TABLE IF NOT EXISTS tts_plan_work (
           work_key TEXT PRIMARY KEY, book_id TEXT NOT NULL, manifest_id TEXT, attempt_id TEXT, job_id TEXT,
           state TEXT NOT NULL CHECK (state IN ('ready', 'reserved', 'dispatched', 'awaiting_commit', 'completed')),
@@ -359,14 +391,55 @@ export class TtsQuota {
     else withImmediateTransaction(db, migrate);
   }
 
+  /** Usage maintenance: settle expired reservations without touching scheduler plan work. */
   recoverExpired(now: number): void {
-    recoverExpiredTtsAttempts(this.#db, now);
+    recoverExpiredTtsReservations(this.#db, now);
   }
 
   inFlight(accountId: string): number {
     const row = this.#db.prepare(`SELECT COUNT(*) AS count FROM managed_tts_attempts
       WHERE account_id = ? AND status = 'pending'`).get(accountId) as { count: number };
     return row.count;
+  }
+
+  foregroundInFlight(accountId: string): number {
+    const row = this.#db.prepare(`SELECT COUNT(*) AS count FROM managed_tts_attempts
+      WHERE account_id = ? AND status = 'pending' AND (source IS NULL OR source <> 'background')`).get(accountId) as { count: number };
+    return row.count;
+  }
+
+  lastDispatchedAt(accountId: string, source: TtsAttemptSource): number | null {
+    const row = this.#db.prepare(`SELECT MAX(dispatched_at) AS last FROM managed_tts_attempts
+      WHERE account_id = ? AND source = ? AND dispatched_at IS NOT NULL`).get(accountId, source) as { last: number | null };
+    return row.last;
+  }
+
+  /** Actual dispatches since the target's last valid commit. Provider success alone does not reset the budget. */
+  dispatchesSinceSuccess(budgetKey: string): number {
+    const row = this.#db.prepare(`SELECT COUNT(*) AS count FROM managed_tts_attempts
+      WHERE budget_key = ? AND dispatched_at IS NOT NULL AND rowid > COALESCE((
+        SELECT MAX(rowid) FROM managed_tts_attempts
+        WHERE budget_key = ? AND dispatched_at IS NOT NULL AND status = 'succeeded' AND committed_hash IS NOT NULL
+      ), 0)`).get(budgetKey, budgetKey) as { count: number };
+    return row.count;
+  }
+
+  scopedHolds(scope: string, scopeKey: string, now: number): { code: TtsFailure; retry_at: string | null }[] {
+    this.#db.prepare(`DELETE FROM managed_tts_scoped_holds
+      WHERE scope = ? AND scope_key = ? AND retry_at IS NOT NULL AND retry_at <= ?`).run(scope, scopeKey, now);
+    const rows = this.#db.prepare(`SELECT code, retry_at FROM managed_tts_scoped_holds
+      WHERE scope = ? AND scope_key = ? AND (retry_at IS NULL OR retry_at > ?) ORDER BY code`)
+      .all(scope, scopeKey, now) as { code: TtsFailure; retry_at: number | null }[];
+    return rows.map(({ code, retry_at }) => ({ code, retry_at: iso(retry_at) }));
+  }
+
+  holdScoped(scope: string, scopeKey: string, code: TtsFailure, now: number, retryAt: number | null): void {
+    this.#db.prepare(`INSERT INTO managed_tts_scoped_holds (scope, scope_key, code, blocked_at, retry_at)
+      VALUES (?, ?, ?, ?, ?) ON CONFLICT(scope, scope_key, code) DO UPDATE SET
+      retry_at = CASE WHEN managed_tts_scoped_holds.retry_at IS NULL OR excluded.retry_at IS NULL THEN NULL
+        ELSE MAX(managed_tts_scoped_holds.retry_at, excluded.retry_at) END,
+      blocked_at = MAX(managed_tts_scoped_holds.blocked_at, excluded.blocked_at)`)
+      .run(scope, scopeKey, code, now, retryAt);
   }
 
   /** Caller holds a write transaction covering the eligibility check and reservation. */
@@ -425,7 +498,7 @@ export class TtsQuota {
     return row.latency;
   }
 
-  snapshot(account: QuotaAccount, connectionKey: string, now: number): AccountQuotaSnapshot {
+  snapshot(account: QuotaAccount, connectionKey: string, now: number, options: { readOnly?: boolean } = {}): AccountQuotaSnapshot {
     const snapshot: AccountQuotaSnapshot = {
       account_id: account.id, billing: account.billing, status: 'unknown', as_of: null, windows: [], balance: null, holds: [],
     };
@@ -482,8 +555,10 @@ export class TtsQuota {
     const hasRecovered = recovered(snapshot);
     for (const hold of holds) {
       if (hold.code === 'quota' && asOf !== null && asOf > hold.blocked_at && hasRecovered) {
-        this.#db.prepare(`DELETE FROM managed_tts_holds WHERE account_id = ? AND connection_key = ?
-          AND code = 'quota' AND blocked_at = ?`).run(account.id, connectionKey, hold.blocked_at);
+        if (!options.readOnly) {
+          this.#db.prepare(`DELETE FROM managed_tts_holds WHERE account_id = ? AND connection_key = ?
+            AND code = 'quota' AND blocked_at = ?`).run(account.id, connectionKey, hold.blocked_at);
+        }
       } else {
         snapshot.holds.push({ code: hold.code, retry_at: iso(hold.retry_at) });
       }

@@ -27,7 +27,6 @@ function AudioScopeFields({ api, book, busy, start }: {
     return { cast, version };
   }, [api, book.id]);
   const { data, error, loading, refresh } = useAiRead(load, '暂时无法读取本书的发布版本及章节数。');
-  const [mode, setMode] = useState<AudioScope['mode']>('first');
   const [validation, setValidation] = useState('');
   const chapters = data?.version?.chapter_count;
   const reason = data?.cast.reason;
@@ -41,20 +40,15 @@ function AudioScopeFields({ api, book, busy, start }: {
     event.preventDefault();
     if (disabled || chapters === undefined) return;
     const fields = new FormData(event.currentTarget);
-    const first = Number(fields.get('first'));
     const startOrdinal = Number(fields.get('start'));
     const end = Number(fields.get('end'));
     const inRange = (value: number) => Number.isSafeInteger(value) && value >= 1 && value <= chapters;
-    if (mode === 'first' && !inRange(first)) {
-      setValidation(`请输入 1 至 ${chapters} 之间的章数。`);
-      return;
-    }
-    if (mode === 'range' && (!inRange(startOrdinal) || !inRange(end) || end < startOrdinal)) {
+    if (!inRange(startOrdinal) || !inRange(end) || end < startOrdinal) {
       setValidation(`请输入第 1 至 ${chapters} 章之间的连续范围，结束章不能早于起始章。`);
       return;
     }
     setValidation('');
-    start(book.id, mode === 'first' ? { mode, first } : mode === 'range' ? { mode, start: startOrdinal, end } : { mode });
+    start(book.id, { start: startOrdinal, end });
   }
 
   return <form className='pbs-admin-stack' onSubmit={submit} onChange={() => setValidation('')}>
@@ -73,19 +67,12 @@ function AudioScopeFields({ api, book, busy, start }: {
       <button className='pbs-admin-button' type='button' disabled={busy || loading} onClick={() => void refresh()}>刷新版本</button>
     </div>
     <fieldset key={data?.version?.version} className='pbs-admin-stack' disabled={disabled}>
-      <label className='pbs-admin-field'>预生成范围<select value={mode} onChange={(event) => setMode(event.target.value as AudioScope['mode'])}>
-        <option value='first'>前几章</option><option value='range'>指定范围</option><option value='all'>全书</option>
-      </select></label>
-      {mode === 'first' && <label className='pbs-admin-field'>从第 1 章开始，生成章数
-        <input name='first' type='number' min={1} max={chapters} defaultValue={Math.min(3, chapters || 1)} required />
-      </label>}
-      {mode === 'range' && <div className='pbs-admin-form-grid'>
+      <div className='pbs-admin-form-grid'>
         <label className='pbs-admin-field'>起始章<input name='start' type='number' min={1} max={chapters} required /></label>
         <label className='pbs-admin-field'>结束章<input name='end' type='number' min={1} max={chapters} required /></label>
-      </div>}
-      {mode === 'all' && chapters !== undefined && <p className='pbs-admin-caption'>将为当前发布版本的 {chapters} 章安排生成。</p>}
+      </div>
       {validation && <p role='alert' className='pbs-admin-message error'>{validation}</p>}
-      <button className='pbs-admin-button primary' type='submit'>创建预生成任务</button>
+      <button className='pbs-admin-button primary' type='submit'>创建定向补齐任务</button>
     </fieldset>
   </form>;
 }
@@ -100,9 +87,9 @@ export function AdminAudioForm({ api, books, initialBookId, busy, start }: {
   const [bookId, setBookId] = useState(initialBookId ?? '');
   const book = books.find((entry) => entry.id === bookId);
   return <section className='pbs-admin-panel pbs-admin-stack'>
-    <h2>新建预生成任务</h2>
+    <h2>按章节范围补齐</h2>
     <label className='pbs-admin-field'>书籍
-      <select value={book ? bookId : ''} disabled={busy} onChange={(event) => setBookId(event.target.value)}>
+      <select aria-label='选择补齐书籍' value={book ? bookId : ''} disabled={busy} onChange={(event) => setBookId(event.target.value)}>
         <option value=''>选择书籍</option>
         {books.map((entry) => <option key={entry.id} value={entry.id}>{entry.title}{entry.enabled ? '' : ' · 未上架'}</option>)}
       </select>

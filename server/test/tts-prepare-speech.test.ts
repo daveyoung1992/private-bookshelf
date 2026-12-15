@@ -4,6 +4,7 @@ import { DEFAULT_FORMAT, TTS_STREAM_FORMAT } from '../src/tts/formats.ts';
 import { prepareSpeech, type SpeechInput, type SpeechTarget } from '../src/tts/prepare-speech.ts';
 import { AzureTtsProvider, TtsProviderError } from '../src/tts/provider.ts';
 import { fetchAudio } from '../src/tts/transport.ts';
+import { buildSineWav } from '../src/tts/wav.ts';
 import type { ProviderVoice } from '../src/types.ts';
 
 const text = '🌱曾牛曾经<&';
@@ -81,12 +82,10 @@ test('Azure buffered and raw PCM send the prepared XML verbatim', async (t) => {
   t.mock.method(globalThis, 'fetch', async (_url: unknown, options: RequestInit) => {
     calls.push(String(options.body));
     if ((options.headers as Record<string, string>)['X-Microsoft-OutputFormat'] === TTS_STREAM_FORMAT) {
-      return new Response(Uint8Array.of(1, 2));
+      return new Response(Uint8Array.of(1, 2), { headers: { 'content-type': 'audio/raw' } });
     }
-    const wav = Buffer.alloc(44);
-    wav.write('RIFF');
-    wav.write('WAVE', 8);
-    return new Response(wav);
+    const wav = buildSineWav({ sampleRate: 24_000, durationMs: 20, frequencyHz: 220 });
+    return new Response(Uint8Array.from(wav), { headers: { 'content-type': 'audio/wav' } });
   });
   const provider = new AzureTtsProvider({ azureSpeechKey: 'test-placeholder', azureSpeechRegion: 'invalid' });
   const target: SpeechTarget = { provider: 'azure', voice, pronunciation: { mode: 'azure-ipa', model: 'default',
@@ -106,12 +105,13 @@ test('gateway errors retain possible charge, and only a provider-specific reject
     new Response(JSON.stringify({ code: 'invalid_phoneme' }), { status: 400 }),
     new Response(JSON.stringify({ code: 'invalid_phoneme', filler: 'x'.repeat(5000) }), { status: 422 })];
   t.mock.method(globalThis, 'fetch', async () => responses.shift()!);
-  for (const [provider, code, uncertain] of [
-    ['fish', 'unavailable', true], ['fish', 'unavailable', true], ['fish', 'pronunciation_unsupported', false],
-    ['speechify', 'unavailable', false], ['fish', 'unavailable', false],
+  for (const [provider, code, uncertain, scope] of [
+    ['fish', 'unavailable', true, 'provider'], ['fish', 'unavailable', true, 'provider'],
+    ['fish', 'pronunciation_unsupported', false, 'input'], ['speechify', 'invalid_input', false, 'input'],
+    ['fish', 'invalid_input', false, 'input'],
   ] as const) {
     await assert.rejects(fetchAudio('https://provider.invalid', { method: 'POST' }, undefined, undefined, provider),
       (error) => error instanceof TtsProviderError && error.code === code && error.uncertain === uncertain &&
-        !error.message.includes('never surfaced'));
+        error.scope === scope && !error.message.includes('never surfaced'));
   }
 });

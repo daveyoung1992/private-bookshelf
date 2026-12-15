@@ -1,6 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite';
-import { findUserById, withImmediateTransaction } from '../db.ts';
-import type { AudioJobs } from './audio-jobs.ts';
+import { withImmediateTransaction } from '../db.ts';
 import type { BookCastSharedToken } from './book-cast.ts';
 import type { SharedAudio, SharedAudioChapter, SharedAudioInheritanceScope } from './shared-audio.ts';
 
@@ -33,7 +32,7 @@ export class CastAudioLineage {
   }
 
   /** Recover publications made before cache inheritance was available. */
-  recover(audioJobs: AudioJobs): void {
+  recover(): void {
     const rows = this.#db.prepare(`SELECT r.book_id, r.id AS cast_revision_id, r.content_version,
       r.content_hash, r.analysis_revision_id FROM book_cast_revisions r JOIN books b ON b.id = r.book_id
       WHERE r.state = 'published' AND b.content_hash = r.content_hash AND b.content_version = r.content_version
@@ -49,11 +48,6 @@ export class CastAudioLineage {
           if (sources.length) this.#store.inheritRevision(row, sources.map(({ cast_revision_id }) => cast_revision_id));
           this.#record(row.cast_revision_id);
         });
-        const request = this.#db.prepare(`SELECT requested_by FROM audio_jobs WHERE book_id = ? AND cast_revision_id = ?
-          AND json_extract(selection_json, '$.kind') = 'all' ORDER BY rowid DESC LIMIT 1`)
-          .get(row.book_id, row.cast_revision_id) as { requested_by: string } | undefined;
-        const admin = request && findUserById(this.#db, request.requested_by);
-        if (admin?.role === 'admin' && !admin.disabled) audioJobs.ensureAutomatic(admin, row.book_id, { recover: true });
       } catch {
         console.warn('[private-bookshelf] existing cast audio could not be reconciled');
       }

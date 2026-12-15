@@ -57,12 +57,12 @@ function feed() {
 }
 
 async function setup(
-  respond: () => Response,
+  respond: (url: URL) => Response,
   options: { catalog?: Voice[]; contentVersion?: string; chapterText?: string; readingPlan?: boolean } = {},
 ) {
   const context = new FakeContext();
   vi.mocked(getRunningPcmContext).mockResolvedValue(context as unknown as AudioContext);
-  const requests = vi.fn((_url: URL, _init: RequestInit | undefined) => respond());
+  const requests = vi.fn((url: URL, _init: RequestInit | undefined) => respond(url));
   const plans = vi.fn<(input: Record<string, unknown>) => void>();
   const api = new PrivateBookshelfApi({
     host: { baseUrl: 'https://books.example.org' },
@@ -91,11 +91,19 @@ async function setup(
     },
   });
   const onAudioStarted = vi.fn();
+  const buffered = {
+    currentTime: 0, playbackRate: 1, src: '', paused: false,
+    onplaying: null as (() => void) | null,
+    onended: null as (() => void) | null,
+    play: vi.fn(async () => { buffered.onplaying?.(); }),
+    pause: vi.fn(),
+  };
   const client = new PrivateBookshelfTTSClient(api, {
     bookId: 'test-book', contentVersion: options.contentVersion ?? 'v1:test', onAudioStarted,
+    createAudio: () => buffered as unknown as HTMLAudioElement,
   });
   expect(await client.init()).toBe(true);
-  return { client, context, onAudioStarted, requests, plans };
+  return { client, context, onAudioStarted, requests, plans, buffered };
 }
 
 describe('PrivateBookshelf native PCM', () => {
@@ -128,7 +136,8 @@ describe('PrivateBookshelf native PCM', () => {
 
   it('decodes a sample split across reads and starts before upstream EOF', async () => {
     const { body, controller } = feed();
-    const { client, context, onAudioStarted, requests } = await setup(() => new Response(body, { headers }));
+    const { client, context, onAudioStarted, requests, buffered } = await setup((url) =>
+      url.pathname.endsWith('/stream') ? new Response(body, { headers }) : new Response(Uint8Array.of(1)));
     await client.setRate(1.25);
     const settled = vi.fn();
     const result = client.speakWithLookahead('<speak>甲</speak>', new AbortController().signal, '<speak>乙</speak>')
@@ -143,6 +152,8 @@ describe('PrivateBookshelf native PCM', () => {
     context.currentTime = 0.05;
     await waitFor(() => expect(onAudioStarted).toHaveBeenCalledOnce());
     expect(settled).not.toHaveBeenCalled();
+    expect(buffered.play).not.toHaveBeenCalled();
+    expect(requests).toHaveBeenCalledTimes(2);
     controller.enqueue(Uint8Array.of(0x7f));
     controller.close();
     await waitFor(() => expect(context.sources).toHaveLength(2));
@@ -152,7 +163,12 @@ describe('PrivateBookshelf native PCM', () => {
     await result;
     expect(settled).toHaveBeenCalledWith({ done: false, value: { code: 'end' } });
     expect(body.locked).toBe(false);
-    expect(requests).toHaveBeenCalledOnce();
+    expect(requests.mock.calls[1]?.[0].pathname).toBe('/api/tts/speak');
+    const next = client.speak('乙', new AbortController().signal).next();
+    await waitFor(() => expect(buffered.play).toHaveBeenCalledOnce());
+    expect(requests).toHaveBeenCalledTimes(2);
+    buffered.onended?.();
+    expect((await next).value).toEqual({ code: 'end' });
     const [url, request] = requests.mock.calls[0]!;
     expect(url.pathname).toBe('/api/tts/stream');
     expect(request?.method).toBe('POST');
@@ -221,15 +237,14 @@ describe('PrivateBookshelf native PCM', () => {
     const sentence = `${'𠀀'.repeat(121)}。`;
     const text = previous + sentence;
     const doc = new DOMParser().parseFromString(`<p>${text}</p><p>下一段。</p>`, 'text/html');
-    const partial = feed();
     const retry = feed();
     const responses = [
       new Response(Uint8Array.of(0, 0), { headers }),
-      new Response(Uint8Array.of(0, 0), { headers }),
-      new Response(partial.body, { headers }),
+      new Response(Uint8Array.of(1)),
+      new Response(null, { status: 503 }),
       new Response(retry.body, { headers }),
     ];
-    const { client, context, requests } = await setup(() => responses.shift()!, { chapterText: `${text}\n下一段。` });
+    const { client, context, requests, buffered } = await setup(() => responses.shift()!, { chapterText: `${text}\n下一段。` });
     const view = {
       tts: null,
       book: { sections: [{ id: 'OPS/chapter-7.xhtml', createDocument: async () => doc }] },
@@ -244,11 +259,8 @@ describe('PrivateBookshelf native PCM', () => {
       await tts.start();
       await waitFor(() => expect(context.sources).toHaveLength(1));
       context.sources[0]!.onended?.();
-      await waitFor(() => expect(context.sources).toHaveLength(2));
-      context.sources[1]!.onended?.();
-      partial.controller.enqueue(Uint8Array.of(0, 0));
-      await waitFor(() => expect(context.sources).toHaveLength(3));
-      partial.controller.error(new Error('stream interrupted'));
+      await waitFor(() => expect(buffered.play).toHaveBeenCalledOnce());
+      buffered.onended?.();
       await waitFor(() => expect(tts.state).toBe('stop-paused'));
       expect(tts.getSpokenSentence()?.text).toBe(sentence);
       expect(tts.terminated).toBe(false);
@@ -259,8 +271,8 @@ describe('PrivateBookshelf native PCM', () => {
       const expected = { book_id: 'test-book', content_version: 'v1:test', voice_id: voice.id, rate: 1, chapter_ordinal: 7, source: 'text' };
       expect(requests.mock.calls.map(([url, init]) => [url.pathname, JSON.parse(String(init?.body))])).toEqual([
         ['/api/tts/stream', { ...expected, start: 0, end: previous.length }],
-        ['/api/tts/stream', { ...expected, start: previous.length, end: previous.length + 240 }],
-        ['/api/tts/stream', { ...expected, start: previous.length + 240, end: text.length }],
+        ['/api/tts/speak', { ...expected, start: previous.length, end: previous.length + 240 }],
+        ['/api/tts/speak', { ...expected, start: previous.length + 240, end: text.length }],
         ['/api/tts/stream', { ...expected, start: previous.length, end: previous.length + 240 }],
       ]);
     } finally {
@@ -292,17 +304,21 @@ describe('PrivateBookshelf native PCM', () => {
     await result;
   });
 
-  it('splits native requests at 240 code points and serializes them', async () => {
-    const { client, context, requests } = await setup(() => new Response(Uint8Array.of(0, 0), { headers }));
+  it('prefetches one buffered chunk while the first 240 code points stream', async () => {
+    const { client, context, requests, buffered } = await setup((url) => url.pathname.endsWith('/stream')
+      ? new Response(Uint8Array.of(0, 0), { headers }) : new Response(Uint8Array.of(1)));
     const result = client.speak('𠀀'.repeat(241), new AbortController().signal).next();
     await waitFor(() => expect(context.sources).toHaveLength(1));
     expect(requests).toHaveBeenCalledOnce();
+    context.currentTime = 0.05;
+    await waitFor(() => expect(requests).toHaveBeenCalledTimes(2));
+    expect(buffered.play).not.toHaveBeenCalled();
     context.sources[0]!.onended?.();
-    await waitFor(() => expect(context.sources).toHaveLength(2));
-    context.sources[1]!.onended?.();
+    await waitFor(() => expect(buffered.play).toHaveBeenCalledOnce());
+    buffered.onended?.();
     expect((await result).value).toEqual({ code: 'end' });
     expect(requests.mock.calls.map(([url, init]) => [url.pathname, Array.from(JSON.parse(String(init?.body)).text).length]))
-      .toEqual([['/api/tts/stream', 240], ['/api/tts/stream', 1]]);
+      .toEqual([['/api/tts/stream', 240], ['/api/tts/speak', 1]]);
   });
 
   it.each(['missing-context', 'missing-version', 'qwen', 'group', 'no-advertisement'] as const)(

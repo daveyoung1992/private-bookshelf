@@ -214,7 +214,8 @@ test('Step 3b: own TTS client plays audio and the controller bridge is opt-in on
   assert.ok(!/EdgeTTSClient|WebSpeechClient|speechSynthesis/.test(client));
   const bridge = read('apps/readest-app/src/services/privateBookshelf/registerTTSClient.ts');
   assert.match(bridge, /let factory: .*\| null = null/);
-  assert.match(bridge, /if \(!factory\) return null/);
+  assert.match(bridge, /if \(!factory \|\| options\.signal\?\.aborted\) return null/);
+  assert.match(bridge, /await resolvePrivateBookshelfBookId\(bookHash\)[\s\S]*?if \(factory !== currentFactory \|\| options\.signal\?\.aborted\) return null;/);
   assert.match(bridge, /No credential or endpoint is accepted|no credential or endpoint is accepted/);
   const controller = read('apps/readest-app/src/services/tts/TTSController.ts');
   assert.match(controller, /createPrivateBookshelfTTSClient\(/);

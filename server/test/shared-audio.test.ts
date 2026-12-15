@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import fs, { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -13,6 +14,7 @@ import { chapterId, segmentId } from '../src/tts/audio-identity.ts';
 import { CastAudio } from '../src/tts/cast-audio.ts';
 import { DEFAULT_FORMAT } from '../src/tts/formats.ts';
 import { SharedAudio, SHARED_AUDIO_RATE, type SharedAudioKey, type SharedAudioOptions } from '../src/tts/shared-audio.ts';
+import { buildSineWav } from '../src/tts/wav.ts';
 
 const revision = { content_version: 1, cast_revision_id: 'published-cast' };
 
@@ -22,6 +24,12 @@ function key(bookId: string, ordinal = 1, start = 0): SharedAudioKey {
 
 function audio(text = 'wav!') {
   return { audio: Buffer.from(text), contentType: 'audio/x-wav' };
+}
+
+function pcm(sample = 1) {
+  const bytes = buildSineWav({ sampleRate: 24_000, durationMs: 0.1, frequencyHz: 440 });
+  bytes.writeInt16LE(sample, 44);
+  return { ...audio(), audio: bytes };
 }
 
 function setup(t: TestContext, options: SharedAudioOptions = {}) {
@@ -89,7 +97,7 @@ test('versioned leases fence writes, retain exact playback keys and commit rende
   db.prepare("INSERT INTO tts_plan_work (work_key, book_id, attempt_id, state) VALUES (?, ?, 'right', 'awaiting_commit')")
     .run(segmentId(next), legacy.book_id);
   db.exec("INSERT INTO managed_tts_attempts (id) VALUES ('right')");
-  const input = { ...audio(), ...voice, renderDigest: 'render', modelKey: 'model', appliedDigest: 'applied', unresolvedCount: 2 };
+  const input = { ...pcm(), ...voice, renderDigest: 'render', modelKey: 'model', appliedDigest: 'applied', unresolvedCount: 2 };
   assert.equal(store.put(next, { ...input, attemptId: 'stale' }, nextLease), null);
   assert.equal(store.lookup(next), null);
   assert.ok(store.put(next, { ...input, attemptId: 'right' }, nextLease));
@@ -122,7 +130,7 @@ test('copyPart preserves the actual rendering and pins only for unchanged audio,
   const sameCast = addManifest(db, base, 'same-cast', 'staging');
   const outOfScope = addManifest(db, { ...base, chapter_ordinal: 2 }, 'other-chapter', 'staging');
   const lease = store.reserve(previous)!;
-  assert.ok(store.put(previous, { ...audio(), ...voice, characterId: 'role', renderDigest: 'original-render' }, lease));
+  assert.ok(store.put(previous, { ...pcm(), ...voice, characterId: 'role', renderDigest: 'original-render' }, lease));
   lease.release();
   assert.equal(store.copyPart(previous, outOfScope), false);
   const writer = store.reserve(changedCast)!;
@@ -146,7 +154,7 @@ test('copyPart preserves the actual rendering and pins only for unchanged audio,
   assert.equal(store.lookup(sameCast), null);
   assert.equal(db.prepare("SELECT state FROM tts_manifest_entries WHERE manifest_id = 'same-cast'").get()?.state, 'missing');
   assert.ok(store.lookup(changedCast));
-  assert.equal(store.usage().objects, 1);
+  assert.equal(store.usage().objects, 2);
 });
 
 test('only the finished manifest is eligible for reclamation after its rollback protection expires', (t) => {
@@ -155,13 +163,13 @@ test('only the finished manifest is eligible for reclamation after its rollback 
   const base = key('finished-manifest');
   const old = addManifest(db, base, 'old', 'active');
   const current = addManifest(db, base, 'current', 'staging');
-  const write = (segment: SharedAudioKey, text: string) => {
+  const write = (segment: SharedAudioKey, sample: number) => {
     const lease = store.reserve(segment)!;
-    assert.ok(store.put(segment, { ...audio(text), ...voice }, lease));
+    assert.ok(store.put(segment, { ...pcm(sample), ...voice }, lease));
     lease.release();
   };
-  write(old, 'a'.repeat(48));
-  write(current, 'b'.repeat(48));
+  write(old, 1);
+  write(current, 2);
   const protection = time.now + 100;
   db.prepare("UPDATE tts_audio_manifests SET state = 'retained', protect_until = ? WHERE id = 'old'").run(protection);
   db.exec("UPDATE tts_audio_manifests SET state = 'active' WHERE id = 'current'");
@@ -181,7 +189,7 @@ test('only the finished manifest is eligible for reclamation after its rollback 
   assert.equal(db.prepare("SELECT retained_ready_json FROM tts_audio_manifests WHERE id = 'old'").get()?.retained_ready_json, '[]');
 });
 
-test('foreground synthesis needs a versioned write lease and forwards the exact work key and reading', async (t) => {
+test('foreground synthesis uses a live work key and can deliver audio without disk space', async (t) => {
   const { db, store, time } = setup(t, { capacityBytes: 800_000 });
   manifestTables(db);
   const anchor = addManifest(db, key('foreground'), 'current', 'active');
@@ -189,23 +197,24 @@ test('foreground synthesis needs a versioned write lease and forwards the exact 
   const request = { bookId: anchor.book_id, userId: 'reader', voiceId: 'voice', text: '重庆。', rate: 1, format: DEFAULT_FORMAT,
     reading, signal: new AbortController().signal, beforeAttempt: () => {} };
   let sends = 0;
-  const castAudio = new CastAudio(store, { canReplacePinnedVoice: () => false, speak: async (routing) => {
+  const castAudio = new CastAudio(store, { canReplacePinnedVoice: () => false, canStore: () => true, speak: async (routing) => {
     routing.beforeAttempt?.();
-    assert.equal(routing.workKey, segmentId(anchor));
+    assert.equal(routing.workKey, `live:${segmentId(anchor)}`);
     assert.deepEqual(routing.reading, reading);
     sends += 1;
-    return { ...audio(), provider: 'fish', actualVoiceId: 'voice', accountId: 'account', storageAllowed: true };
+    return { ...pcm(), provider: 'fish', actualVoiceId: 'voice', accountId: 'account', storageAllowed: true };
   } });
-  await assert.rejects(castAudio.generateShared(anchor, 'role', request, () => {}), { code: 'storage_full' });
-  assert.equal(sends, 0);
+  time.free = 0;
+  assert.deepEqual((await castAudio.generateShared(anchor, 'role', request, () => {})).audio.audio, pcm().audio);
+  assert.equal(store.lookup(anchor), null);
   time.free = 800_000;
   const result = await castAudio.generateShared(anchor, 'role', request, () => {});
   assert.equal(result.cacheHit, false);
-  assert.equal(sends, 1);
+  assert.equal(sends, 2);
   assert.ok(store.lookup(anchor));
   await assert.rejects(castAudio.generateShared(anchor, 'role', { ...request, keepVoice: true, preferredVoiceId: 'other' }, () => {}),
     { code: 'voice_pin_mismatch' });
-  assert.equal(sends, 1);
+  assert.equal(sends, 2);
 });
 
 test('simultaneous reader requests are merged only within the same physical manifest', async () => {
@@ -785,6 +794,7 @@ test('replacement capacity counts deduplicated files, reservations and crash orp
   assert.ok(store.put(first, { ...audio('orig'), ...oldVoice }));
   assert.ok(store.put(shared, audio('same')));
   writeFileSync(join(objects, 'f'.repeat(64)), 'junk');
+  assert.equal(store.usage().orphan_bytes, 4);
   assert.equal(store.beginReplacement('capacity', first, 'speaker', store.chapterVoice(first, 'speaker'), [first, second]), 'staging');
   assert.equal(store.reserveReplacement('capacity', first, 1), null);
   const firstWrite = store.reserveReplacement('capacity', first)!;
@@ -906,6 +916,101 @@ test('replacement migrates old indexes and validates the old pin, staged files a
   assert.ok(reopened.lookupReplacement('migrate', first));
   reopened.discardReplacement('migrate');
   assert.equal(reopened.lookupReplacement('migrate', first), null);
+});
+
+test('independent live and background writers commit one clip and update chapter inventory', (t) => {
+  const { db, store, objects } = setup(t);
+  manifestTables(db);
+  db.exec(`CREATE TABLE tts_plan_work (work_key TEXT PRIMARY KEY, book_id TEXT, manifest_id TEXT, attempt_id TEXT,
+    job_id TEXT, state TEXT, committed_hash TEXT, updated_at INTEGER);
+    CREATE TABLE managed_tts_attempts (id TEXT PRIMARY KEY, committed_hash TEXT);`);
+  const base = key('simultaneous');
+  const anchor = addManifest(db, base, 'current', 'active');
+  const heading = { ...anchor, source: 'heading' as const };
+  db.exec(`INSERT INTO tts_manifest_entries (manifest_id, position, source, start, end, part_digest, state)
+    VALUES ('current', 1, 'heading', 0, 3, 'heading-digest', 'missing')`);
+  const lease = store.reserve(anchor, 100)!;
+  const work = db.prepare("INSERT INTO tts_plan_work (work_key, book_id, attempt_id, state) VALUES (?, ?, ?, 'awaiting_commit')");
+  work.run(segmentId(anchor), base.book_id, 'background');
+  work.run(`live:${segmentId(anchor)}`, base.book_id, 'live');
+  work.run(`live:${segmentId(heading)}`, base.book_id, 'revoked');
+  db.exec("INSERT INTO managed_tts_attempts (id) VALUES ('background'), ('live'), ('revoked')");
+  assert.throws(() => store.putImmediate(heading, { ...pcm(), attemptId: 'revoked', beforeCommit: () => {
+    throw new Error('storage revoked');
+  } }), /storage revoked/u);
+  store.failCommit(heading, 'revoked', undefined, true);
+  assert.equal(store.lookup(heading), null);
+  assert.ok(store.putImmediate(anchor, { ...pcm(1), ...voice, attemptId: 'live' }));
+  assert.equal(store.chapterUsage(base).status, 'partial');
+  assert.ok(store.isWriting(anchor));
+  assert.ok(store.put(anchor, { ...pcm(2), ...voice, attemptId: 'background' }, lease));
+  lease.release();
+  assert.equal(readdirSync(objects).length, 1);
+  const winner = store.get(anchor)!;
+  assert.deepEqual(winner.audio, pcm(1).audio);
+  winner.release();
+  const attempts = db.prepare('SELECT id, committed_hash FROM managed_tts_attempts ORDER BY id').all();
+  assert.ok(attempts[0]?.committed_hash);
+  assert.equal(attempts[0]?.committed_hash, attempts[1]?.committed_hash);
+  assert.equal(attempts[2]?.committed_hash, null);
+  assert.equal(store.putImmediate(anchor, { ...pcm(2), ...voice, actualVoiceId: 'different' }), null);
+  assert.ok(store.putImmediate(heading, pcm(3)));
+  assert.equal(store.chapterUsage(base).status, 'complete');
+  assert.deepEqual(store.getCompleteOrdinals(base), [1]);
+});
+
+test('cleanup resumes exactly at low water and retains partial cleanup demand across reopen', (t) => {
+  const { db, dbPath, store, options } = setup(t, { capacityBytes: 100 });
+  const cold = key('cold');
+  const active = key('hot');
+  assert.ok(store.put(cold, audio('a'.repeat(10))));
+  assert.ok(store.put(active, audio('b'.repeat(75))));
+  assert.equal(store.allowsBackgroundWrite(false), false);
+  db.exec(`CREATE TABLE audio_inventory_protected (book_id TEXT, content_version INTEGER, cast_revision_id TEXT, ordinal INTEGER);
+    INSERT INTO audio_inventory_protected VALUES ('hot', 1, 'published-cast', 1);`);
+  store.markComplete(active, [active]);
+  const partial = store.cleanup();
+  assert.equal(partial.usage.used_bytes, 75);
+  assert.equal(partial.remaining_target_bytes, 5);
+  assert.equal(partial.usage.needs_cleanup, true);
+  const restarted = new SharedAudio(db, dbPath, options);
+  assert.equal(restarted.allowsBackgroundWrite(false), false);
+  assert.equal(restarted.cleanup().remaining_target_bytes, 5);
+  assert.deepEqual(restarted.getCompleteOrdinals(active), [1]);
+  db.exec('DELETE FROM audio_inventory_protected');
+  assert.equal(restarted.cleanup().usage.needs_cleanup, false);
+  assert.deepEqual(restarted.getCompleteOrdinals(active), []);
+  assert.ok(restarted.put(cold, audio('c'.repeat(15))));
+  assert.ok(restarted.put(active, audio('d'.repeat(70))));
+  const protection = restarted.pin(active);
+  assert.equal(restarted.allowsBackgroundWrite(false), false);
+  assert.equal(restarted.cleanup().usage.used_bytes, 70);
+  assert.equal(restarted.allowsBackgroundWrite(true), true);
+  protection.release();
+});
+
+test('hot inventory, reservation and publish paths use incremental disk accounting', (t) => {
+  const { db, store, time, objects } = setup(t, { capacityBytes: 100 });
+  const ready = key('retained');
+  assert.ok(store.put(ready, audio('a'.repeat(30))));
+  writeFileSync(join(objects, 'f'.repeat(64)), 'orphan');
+  assert.equal(store.usage().orphan_bytes, 6);
+  const readdir = t.mock.method(fs, 'readdirSync', () => assert.fail('scanned the audio directory'));
+  syncBuiltinESMExports();
+  try {
+    assert.equal(store.inventoryBudget(), 79);
+    time.free = 40;
+    const lease = store.reserve(key('next'), 10)!;
+    assert.ok(lease);
+    assert.equal(store.inventoryBudget(), 40);
+    assert.ok(store.lookup(ready));
+    assert.ok(store.put(key('next'), audio('b'.repeat(10)), lease));
+    assert.equal(db.prepare('SELECT bytes FROM shared_audio_space').get()?.bytes, 46);
+    lease.release();
+  } finally {
+    readdir.mock.restore();
+    syncBuiltinESMExports();
+  }
 });
 
 test('space reservations respect derived watermarks and unavailable storage leaves playback usage separate', (t) => {

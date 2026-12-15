@@ -207,13 +207,49 @@ try {
   await button('确认启用').click();
   await admin.getByRole('status').filter({ hasText: /^分角色朗读已启用。/ }).waitFor();
   await admin.screenshot({ path: '/tmp/pbs-book-cast.png', fullPage: true });
-  await go('音频预生成');
-  await admin.getByText(/第 1 章换声重做 · 0 \/ 2 段/).waitFor();
-  assert.ok(!calls.some(({ text }) => text.includes('石板路')));
-  await admin.screenshot({ path: '/tmp/pbs-audio-replacement.png', fullPage: true });
+  await go('音频库存');
+  const inventory = admin.getByRole('region', { name: '按书库存' });
+  const stock = inventory.getByRole('row', { name: /站台寻人/ });
+  await stock.getByRole('cell', { name: /^目标 1 章/ }).waitFor().catch(async (error) => {
+    console.error('[book-cast] inventory:', await inventory.innerText().catch(() => 'unavailable'));
+    throw error;
+  });
   letChapterTwoFinish.resolve();
   letBackupFinish.resolve();
-  await admin.getByRole('row', { name: /站台寻人.*生成完成/ }).waitFor();
+  await stock.getByRole('cell', { name: /^1 章/ }).waitFor();
+  assert.ok(!calls.some(({ text }) => text.includes('石板路')), 'publication only stocks the first chapter');
+  assert.equal(await button('创建预生成任务').count(), 0);
+
+  for (const [label, action, paused] of [['暂停补货', 'pause', true], ['恢复补货', 'resume', false]]) {
+    const toggled = admin.waitForResponse((response) =>
+      new URL(response.url()).pathname.startsWith('/api/admin/tts/inventory/') &&
+      response.url().endsWith(`/${action}`) && response.request().method() === 'POST');
+    await stock.getByRole('button', { name: label, exact: true }).click();
+    const result = await toggled;
+    assert.equal(result.ok(), true);
+    const { inventory: items } = await result.json();
+    const bookId = decodeURIComponent(new URL(result.url()).pathname.split('/').at(-2));
+    assert.equal(items.find((item) => item.book_id === bookId)?.paused, paused);
+  }
+  await stock.getByRole('button', { name: '暂停补货', exact: true }).waitFor();
+
+  // Explicitly stock the second chapter for the later handover and cache-reuse checks.
+  await admin.getByRole('combobox', { name: '选择补齐书籍', exact: true }).selectOption({ label: title });
+  await admin.getByLabel('起始章', { exact: true }).fill('2');
+  await admin.getByLabel('结束章', { exact: true }).fill('2');
+  const filled = admin.waitForResponse((response) => response.url().endsWith('/api/admin/tts/audio-jobs') &&
+    response.request().method() === 'POST');
+  await button('创建定向补齐任务').click();
+  const fillResponse = await filled;
+  assert.equal(fillResponse.status(), 202);
+  assert.deepEqual(fillResponse.request().postDataJSON().selection, { kind: 'range', start: 2, end: 2 });
+  const { job: fillJob } = await fillResponse.json();
+  const history = admin.getByRole('region', { name: '定向任务与历史' });
+  const fillRow = history.getByRole('row').filter({ has: admin.locator(`a[href$="/${encodeURIComponent(fillJob.id)}"]`) });
+  await fillRow.getByText('生成完成', { exact: true }).waitFor();
+  await fillRow.getByRole('link', { name: '查看任务' }).click();
+  await admin.getByRole('region', { name: '当前音频任务' }).getByText('生成完成', { exact: true }).waitFor();
+  await link('返回库存与任务').click();
   assert.deepEqual(calls.filter(({ path }) => path === '/backup/api/synthesis').map(({ text }) => text),
     ['请把信交给我。', '别弄丢了。']);
   const generationCalls = calls.length;

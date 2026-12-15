@@ -81,7 +81,7 @@ test('Azure stops the source on cancellation and enforces the same 90-second dea
     return timeout.signal;
   });
   const abort = new AbortController();
-  const fetch = t.mock.method(globalThis, 'fetch', async () => new Response(body.stream));
+  const fetch = t.mock.method(globalThis, 'fetch', async () => new Response(body.stream, { headers: { 'content-type': 'audio/raw' } }));
   const { stream } = await synthesizeStreamForAccount(connection, request, abort.signal);
   const reader = stream.getReader();
   const pending = reader.read();
@@ -95,7 +95,7 @@ test('Azure propagates caller abort and consumer cancellation to the response bo
   const first = upstream();
   const second = upstream();
   const bodies = [first, second];
-  t.mock.method(globalThis, 'fetch', async () => new Response(bodies.shift()!.stream));
+  t.mock.method(globalThis, 'fetch', async () => new Response(bodies.shift()!.stream, { headers: { 'content-type': 'audio/raw' } }));
   const abort = new AbortController();
   const { stream } = await synthesizeStreamForAccount(connection, request, abort.signal);
   const pending = stream.getReader().read();
@@ -118,7 +118,7 @@ test('Azure rejects empty, incomplete, oversized and interrupted PCM', async (t)
   ] as const) {
     await t.test(example.name, async (sub) => {
       const body = upstream();
-      sub.mock.method(globalThis, 'fetch', async () => new Response(body.stream));
+      sub.mock.method(globalThis, 'fetch', async () => new Response(body.stream, { headers: { 'content-type': 'audio/raw' } }));
       const { stream } = await synthesizeStreamForAccount(connection, request);
       for (const chunk of example.chunks) body.controller.enqueue(chunk);
       if (example.failure === 'unavailable') body.controller.error(new Error('private upstream detail'));

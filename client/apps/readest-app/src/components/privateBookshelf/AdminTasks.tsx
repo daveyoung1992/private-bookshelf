@@ -3,13 +3,13 @@ import type {
   AdminTask, AdminTaskCategory, AdminTaskPage, AdminTaskQuery, AdminTaskStatus,
 } from '@/services/privateBookshelf/adminTasks';
 import { aiReason, AiTime, useAiRead } from './AdminAiState';
-import { AudioProgress, AudioVersionLabel, audioJobsHref, readingPlanHref } from './AdminAudioUi';
+import { AudioProgress, AudioVersionLabel, audioFailureLabels, audioJobsHref, readingPlanHref } from './AdminAudioUi';
 import { bookHref } from './AdminBooks';
 import { AdminEmpty, AdminStatus, AdminTable, AdminTitle } from './AdminUi';
 
 const PAGE_SIZE = 30;
 const categories = {
-  import: '导入', cleanup: '正文清理', ai: '人物分析', audio: '音频预生成', reclaim: '文件回收',
+  import: '导入', cleanup: '正文清理', ai: '人物分析', audio: '音频任务', reclaim: '文件回收',
 } satisfies Record<AdminTaskCategory, string>;
 const statuses = {
   queued: '排队中', running: '进行中', awaiting_confirmation: '待确认', paused: '已暂停', waiting: '等待资源',
@@ -18,17 +18,18 @@ const statuses = {
 const operations = {
   previewing: '正在试跑预览', publishing: '正在保存正文', invalid_preview: '预览未通过',
   awaiting_confirmation: '预览已就绪', imported: '确认入库', revision: '发布正文修订', restore: '恢复历史正文',
-  analysis: '人物分析', reading_analysis: '朗读补分析', audio: '音频预生成',
+  analysis: '人物分析', reading_analysis: '朗读补分析', audio: '音频任务',
   reading_reclaim: '阅读文件回收', audio_reclaim: '共享音频回收',
 } satisfies Record<Task['operation'], string>;
 type Task = AdminTask;
 const audioReasons: Readonly<Record<string, string>> = {
-  capacity: '等待合成并发位。', no_candidate: '没有可用的共享预生成音色。', storage_full: '共享音频空间不足。',
+  ...audioFailureLabels,
+  capacity: '等待合成并发位。', no_candidate: '没有可用的可保存共享音频的音色。', storage_full: '共享音频空间不足。',
   storage_disabled: '共享音频存储未启用。', storage_incomplete: '部分共享音频缺失。',
   chapter_analysis_pending: '等待章节分析。', chapter_cast_pending: '等待章节配音。',
   cast_changed: '绑定的配音版本已变化。', cast_superseded: '任务已由新版配音替换。',
   content_changed: '绑定的正文版本已变化。', analysis_changed: '绑定的人物分析已变化。',
-  voice_unavailable: '配音音色当前不可用。', voice_storage_disabled: '供应商未启用共享音频保存。',
+  voice_storage_disabled: '供应商未启用共享音频保存。',
   attempt_interrupted: '上次生成中断。',
 };
 
@@ -45,7 +46,7 @@ function TaskLink({ task }: { task: Task }) {
   }
   if (category === 'audio') {
     const href = bookId ? `${audioJobsHref(bookId)}${jobId ? `/${encodeURIComponent(jobId)}` : ''}` : '#audio-jobs';
-    return <a href={href}>查看预生成任务</a>;
+    return <a href={href}>{jobId ? '查看音频任务' : '查看音频库存'}</a>;
   }
   if (operation === 'audio_reclaim') return <a href='#storage'>查看音频存储与回收</a>;
   if (operation === 'reading_reclaim' || (!bookId && task.status === 'ready')) return <a href='#audit'>查看操作记录</a>;
@@ -64,7 +65,10 @@ function TaskResult({ task }: { task: AdminTask }) {
     已处理 {result.removed} 个无引用对象 · 保留 {result.referenced} 个有引用对象
     {result.retrying > 0 && <><br />{result.retrying} 个对象将重试</>}
   </>;
-  if (task.progress && task.progress.total > 0) return <AudioProgress {...task.progress} label='章已完成' />;
+  if (task.progress && task.progress.total > 0) {
+    return task.category === 'audio' ? <>已完成 {task.progress.completed} 章</>
+      : <AudioProgress {...task.progress} label='章已完成' />;
+  }
   return null;
 }
 

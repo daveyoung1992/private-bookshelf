@@ -1,11 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
-import { withImmediateTransaction } from '../db.ts';
 import type { UsageRow } from '../types.ts';
 import { TtsProviderError } from './provider.ts';
 import {
-  finishTtsAttempt, insertTtsAttempt, quotaTime, recoverExpiredTtsAttempts, TTS_ATTEMPT_STATUSES,
-  type AttemptStatus, type TtsUsageAttempt,
+  finishTtsAttempt, insertTtsAttempt, quotaTime, TTS_ATTEMPT_BUDGETS, TTS_ATTEMPT_SOURCES, TTS_ATTEMPT_STATUSES,
+  type AttemptStatus, type TtsAttemptBudget, type TtsAttemptSource, type TtsUsageAttempt,
 } from './tts-quota.ts';
 
 /** Local usage accounting, adapted from TTS core `usage.ts` / `reports.py` (ISC). */
@@ -88,7 +87,7 @@ type AttemptRow = Omit<TtsUsageAttempt, 'started_at' | 'finished_at' | 'estimate
 
 const attemptSource = 'managed_tts_attempts a';
 const attemptProjection = `SELECT a.rowid, a.id, a.account_id, a.voice_id, a.group_id, a.book_id, a.provider,
-    a.requested_chars, a.work_key, a.request_bytes, a.estimates_json, a.render_digest,
+    a.source, a.budget, a.requested_chars, a.work_key, a.request_bytes, a.estimates_json, a.render_digest,
     a.status, a.error, a.dispatched_at AS started_at, a.finished_at FROM ${attemptSource}`;
 
 export class TtsUsageError extends Error {
@@ -150,7 +149,7 @@ export function listTtsAttemptUsage(db: DatabaseSync, params = new URLSearchPara
   const cursor = usageCursor(params.get('cursor'));
   const predicates = ['a.dispatched_at IS NOT NULL'];
   const values: (string | number)[] = [];
-  for (const name of ['account_id', 'provider', 'book_id', 'group_id', 'status'] as const) {
+  for (const name of ['account_id', 'provider', 'book_id', 'group_id', 'status', 'source', 'budget'] as const) {
     let value = params.get(name);
     if (name === 'provider' || name === 'book_id' || name === 'group_id') {
       const missing = params.get(`${name}_missing`);
@@ -162,6 +161,8 @@ export function listTtsAttemptUsage(db: DatabaseSync, params = new URLSearchPara
     if (value === null) continue;
     if (value.length > 128 || /[\u0000-\u001f\u007f]/u.test(value) ||
         (name === 'status' && !TTS_ATTEMPT_STATUSES.some((status) => status === value)) ||
+        (name === 'source' && !TTS_ATTEMPT_SOURCES.some((source) => source === value)) ||
+        (name === 'budget' && !TTS_ATTEMPT_BUDGETS.some((budget) => budget === value)) ||
         (name === 'account_id' && !value)) invalidQuery();
     predicates.push(value === '' ? `a.${name} IS NULL` : `a.${name} = ?`);
     if (value !== '') values.push(value);
@@ -204,21 +205,19 @@ export function listTtsAttemptUsage(db: DatabaseSync, params = new URLSearchPara
       next_cursor: more && last ? Buffer.from(JSON.stringify([last.started_at, last.rowid])).toString('base64url') : null,
     };
   };
-  // The router already recovered expired leases for its account snapshots in the same transaction.
-  if (db.isTransaction) return read();
-  return withImmediateTransaction(db, () => {
-    recoverExpiredTtsAttempts(db, now);
-    return read();
-  });
+  // Usage queries are strictly read-only. Expired reservations are maintained by dispatch/maintenance jobs.
+  return read();
 }
 
 /** Legacy routing uses the same ledger after HTTP input and provider preflight have passed. */
 export async function trackUnmanagedTtsAttempt<T>(db: DatabaseSync, attempt: {
   provider: string; voiceId: string; bookId: string | null; userId: string; chars: number; signal?: AbortSignal;
+  source?: TtsAttemptSource; budget?: TtsAttemptBudget;
 }, run: () => Promise<T>): Promise<T> {
   attempt.signal?.throwIfAborted();
   const id = randomUUID();
-  insertTtsAttempt(db, { ...attempt, id, accountId: `legacy:${attempt.provider}`, groupId: null }, Date.now(), true);
+  insertTtsAttempt(db, { ...attempt, id, accountId: `legacy:${attempt.provider}`, groupId: null,
+    source: attempt.source ?? 'immediate', budget: attempt.budget ?? 'personal' }, Date.now(), true);
   let result: T;
   try {
     result = await run();

@@ -2,7 +2,7 @@ import { useCallback, useState } from 'react';
 import { ApiError, type AdminBook, type PrivateBookshelfApi } from '@/services/privateBookshelf';
 import { AiTime, useAiMutation, useAiRead } from './AdminAiState';
 import { AdminAudioForm } from './AdminAudioForm';
-import { AudioBookRef, AudioFeedback, audioJobsHref, AudioProgress } from './AdminAudioUi';
+import { AudioBookRef, AudioFeedback, audioFailureLabels, audioJobsHref } from './AdminAudioUi';
 import { bookHref } from './AdminBooks';
 import { AdminEmpty, AdminStatus, AdminTable, AdminTitle, ConfirmAction } from './AdminUi';
 
@@ -22,6 +22,7 @@ const actions = {
 } satisfies Record<Action, { label: string; notice: string }>;
 
 const reasons: Readonly<Record<string, string>> = {
+  ...audioFailureLabels,
   capacity: '等待可用的合成并发位。',
   quota: '供应商额度不足。',
   rate_limit: '供应商限制了请求频率。',
@@ -35,7 +36,7 @@ const reasons: Readonly<Record<string, string>> = {
   cast_superseded: '此任务已被新版配音替换。',
   cast_not_published: '书籍配音尚未确认发布。',
   analysis_not_published: '书籍暂时没有可用于配音的人物分析。',
-  chapter_analysis_pending: '有新章节完成分析后，任务会继续预生成。',
+  chapter_analysis_pending: '等待所需章节完成分析。',
   book_not_found: '书籍已下架或不可用。',
   chapter_not_found: '绑定的章节已不可用。',
   voice_pin_mismatch: '本章已固定的音色与合成结果不一致。',
@@ -45,8 +46,7 @@ const reasons: Readonly<Record<string, string>> = {
   regeneration_overlap: '同一章节已有待处理的重生成任务。',
   regeneration_unverified_range: '现有片段与当前正文归属无法核对。原录音仍可播放。',
   regeneration_ranges_changed: '章节片段在重生成期间发生变化。原录音仍可播放，可重试。',
-  voice_unavailable: '当前配音音色不可用。',
-  no_candidate: '当前没有可用于共享预生成的音色候选。',
+  no_candidate: '当前没有可用于保存共享音频的音色。',
   voice_not_found: '绑定的音色已不可用。',
   attempt_interrupted: '上次生成中断。',
   timeout: '供应商响应超时。',
@@ -54,7 +54,9 @@ const reasons: Readonly<Record<string, string>> = {
   auth: '供应商鉴权失败。',
   admin_required: '发起任务的管理员账号已不可用。',
   invalid_output: '供应商返回了无效音频。',
-  invalid_selection: '预生成范围超出当前章节目录，请刷新版本。',
+  invalid_selection: '所选范围超出当前章节目录，请刷新版本。',
+  inventory_obsolete: '本次补货需求已失效。',
+  chapter_cast_pending: '等待章节配音。',
   invalid_audio_job_action: '任务状态已变化，请核对最新操作。',
 };
 
@@ -81,22 +83,78 @@ function JobState({ job }: { job: Job }) {
     {reason && <><br /><small>{Object.hasOwn(reasons, reason) ? reasons[reason] : '任务暂时无法继续。'}</small></>}
     {retries != null && <><br /><small>自动重试 {retries}{maxRetries != null ? ` / ${maxRetries}` : ''} 次</small></>}
     {retries == null && maxRetries != null && <><br /><small>最多自动重试 {maxRetries} 次</small></>}
+    {job.dispatch_count != null && <><br /><small>实际派发 {job.dispatch_count} 次</small></>}
+    {job.max_dispatches_per_segment != null && <><br /><small>每段最多派发 {job.max_dispatches_per_segment} 次</small></>}
     {job.retry_at && <><br /><small>预计重试 <AiTime value={job.retry_at} /></small></>}
   </div>;
 }
 
 function JobProgress({ progress }: { progress: Job['progress'] }) {
   return <div>
-    <AudioProgress completed={progress.chapters_completed} total={progress.chapters_total} label='章已完成' />
-    {progress.current_chapter_ordinal !== null && <div><small>首个未完成章节为第 {progress.current_chapter_ordinal} 章</small></div>}
+    <span>已完成 {progress.chapters_completed} 章</span>
     {progress.segments_total > 0 && <div><small>{progress.segments_completed} / {progress.segments_total} 个已规划片段完成</small></div>}
   </div>;
+}
+
+const pollInventory = () => true;
+const inventoryReasons: Readonly<Record<string, string>> = {
+  ...reasons,
+  capacity: '等待可用的补货资源。',
+  failed: '部分章节未能补齐，可在下方按范围重试。',
+};
+
+function Inventory({ api, bookId, bookNames }: {
+  api: PrivateBookshelfApi; bookId: string; bookNames: Map<string, string>;
+}) {
+  const load = useCallback(() => api.adminAudioInventory(), [api]);
+  const { data, loading, error, refresh } = useAiRead(load, '暂时无法读取音频库存。', pollInventory);
+  const mutation = useAiMutation();
+  const visible = data?.filter((item) => !bookId || item.book_id === bookId);
+  const disabled = loading || mutation.busy;
+
+  return <section className='pbs-admin-panel pbs-admin-stack' aria-label='按书库存' aria-busy={loading}>
+    <div className='pbs-admin-toolbar'>
+      <h2>按书库存</h2>
+      <button type='button' className='pbs-admin-button' disabled={disabled} onClick={() => void refresh()}>刷新库存</button>
+    </div>
+    <AudioFeedback loading={loading} error={mutation.error || error} notice={mutation.notice} />
+    {visible && (visible.length ? <AdminTable headings={['书籍', '最近实播位置', '连续可播', '目标 / 已分配', '优先级', '下一候选章', '补货状态', '操作']}>
+      {visible.map((item) => {
+        const action = item.paused ? 'resume' : 'pause';
+        const jobState = item.reason && Object.hasOwn(statuses, item.reason)
+          ? statuses[item.reason as keyof typeof statuses] : null;
+        const reason = item.reason && item.reason !== 'paused' && !jobState
+          ? (Object.hasOwn(inventoryReasons, item.reason) ? inventoryReasons[item.reason] : '请查看最近的补货任务。') : null;
+        return <tr key={item.book_id}>
+          <td><a href={bookHref(item.book_id, 'audio')}>{bookNames.get(item.book_id) ?? item.book_id}</a></td>
+          <td>{item.positions.length ? item.positions.map((ordinal) => `第 ${ordinal} 章`).join('、') : '暂无实播位置'}</td>
+          <td>{item.continuous_ready} 章{item.playable_ms != null && <><br /><small>
+            {(item.playable_ms / 1000).toLocaleString('zh-CN', { maximumFractionDigits: 1 })} 秒
+          </small></>}</td>
+          <td>目标 {item.target} 章<br /><small>已分配 {item.allocated} 章</small></td>
+          <td>{item.priority}</td>
+          <td>{item.next_ordinal == null ? '—' : `第 ${item.next_ordinal} 章`}</td>
+          <td><AdminStatus active={!item.paused && (!item.reason || item.reason === 'running')}>
+            {item.paused ? '已暂停' : jobState ?? (item.reason ? '等待处理' : item.next_ordinal != null ? '待补货' : '库存充足')}
+          </AdminStatus>{reason && <><br /><small>{reason}</small></>}</td>
+          <td><button type='button' className='pbs-admin-button' disabled={disabled || !!error}
+            onClick={() => void mutation.run(async () => {
+              try { await api.adminAudioInventoryAction(item.book_id, action); }
+              finally { await refresh(); }
+            }, item.paused ? '自动补货已恢复。' : '自动补货已暂停。')}>
+            {item.paused ? '恢复补货' : '暂停补货'}
+          </button></td>
+        </tr>;
+      })}
+    </AdminTable> : <AdminEmpty>暂无符合条件的库存记录。</AdminEmpty>)}
+  </section>;
 }
 
 function JobControls({ job, disabled, act }: { job: Job; disabled: boolean; act: (action: Action) => Promise<boolean> }) {
   if (jobStatus(job) === 'superseded') return null;
   return <div className='pbs-admin-actions'>
-    {job.actions.map((action) => action === 'cancel'
+    {job.actions.filter((action) => job.selection.kind === 'range' || job.regeneration || action === 'pause' || action === 'cancel')
+      .map((action) => action === 'cancel'
       ? <ConfirmAction key={action} label={actions.cancel.label} confirm='确认取消任务' disabled={disabled} onConfirm={() => act('cancel')}>
         取消后停止调度新片段。已写入的共享音频可继续使用。
       </ConfirmAction>
@@ -110,7 +168,7 @@ export function AdminAudioJobs({ api, books, initialBookId, jobId }: {
   api: PrivateBookshelfApi; books: AdminBook[]; initialBookId?: string; jobId?: string;
 }) {
   const load = useCallback(async () => jobId ? [await api.adminAudioJob(jobId)] : api.adminAudioJobs(), [api, jobId]);
-  const { data, error, loading, refresh } = useAiRead(load, '暂时无法读取音频预生成任务。', pollJobs);
+  const { data, error, loading, refresh } = useAiRead(load, '暂时无法读取音频任务。', pollJobs);
   const mutation = useAiMutation();
   const [actionError, setActionError] = useState('');
   const [bookFilter, setBookFilter] = useState(initialBookId ?? '');
@@ -141,7 +199,7 @@ export function AdminAudioJobs({ api, books, initialBookId, jobId }: {
     return <>
       <AdminTitle title='音频任务详情' description={job?.id}
         actions={<>
-          <a className='pbs-admin-button' href={job ? audioJobsHref(job.book_id) : '#audio-jobs'}>返回任务队列</a>
+          <a className='pbs-admin-button' href={job ? audioJobsHref(job.book_id) : '#audio-jobs'}>返回库存与任务</a>
           <button type='button' className='pbs-admin-button' disabled={loading || mutation.busy}
             onClick={() => void refresh()}>刷新任务</button>
         </>} />
@@ -162,7 +220,7 @@ export function AdminAudioJobs({ api, books, initialBookId, jobId }: {
   }
 
   return <>
-    <AdminTitle title='音频预生成任务' description='配音表发布后，已分析且符合条件的章节会自动进入预生成队列。' actions={<>
+    <AdminTitle title='音频库存' actions={<>
       {linkedBook && <>
         <a className='pbs-admin-button' href={bookHref(linkedBook, 'cast')}>本书角色配音</a>
         <a className='pbs-admin-button' href={bookHref(linkedBook, 'audio')}>本书章节音频</a>
@@ -171,12 +229,24 @@ export function AdminAudioJobs({ api, books, initialBookId, jobId }: {
     </>} />
     <AudioFeedback error={actionError || mutation.error || error} notice={mutation.notice} />
     <section className='pbs-admin-panel pbs-admin-stack'>
-      <h2>任务队列</h2>
       <div className='pbs-admin-toolbar'>
-        <select aria-label='按书籍筛选任务' value={filteredBook} onChange={(event) => setBookFilter(event.target.value)}>
+        <select aria-label='按书籍筛选库存和任务' value={filteredBook} onChange={(event) => setBookFilter(event.target.value)}>
           <option value=''>全部书籍</option>
           {books.map(({ id, title }) => <option key={id} value={id}>{title}</option>)}
         </select>
+      </div>
+    </section>
+    <Inventory api={api} bookId={filteredBook} bookNames={bookNames} />
+    <AdminAudioForm api={api} books={books} initialBookId={linkedBook} busy={disabled} start={(bookId, scope) => {
+      void operate(async () => {
+        await api.adminStartAudioJob(bookId, scope);
+        setBookFilter(bookId);
+        setStatusFilter('');
+      }, '已创建定向补齐任务。');
+    }} />
+    <section className='pbs-admin-panel pbs-admin-stack' aria-label='定向任务与历史'>
+      <h2>定向任务与历史</h2>
+      <div className='pbs-admin-toolbar'>
         <select aria-label='任务状态' value={statusFilter} onChange={(event) => setStatusFilter(event.target.value)}>
           <option value=''>全部状态</option>
           {Object.entries(statuses).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
@@ -198,14 +268,7 @@ export function AdminAudioJobs({ api, books, initialBookId, jobId }: {
               () => api.adminAudioJobAction(job.id, action), actions[action].notice,
             )} /></td>
         </tr>)}
-      </AdminTable> : <AdminEmpty>{data?.length ? '没有符合条件的任务。' : '暂无音频预生成任务。可在书籍的「角色配音」页发布配音表。'}</AdminEmpty>)}
+      </AdminTable> : <AdminEmpty>{data?.length ? '没有符合条件的任务。' : '暂无音频任务。'}</AdminEmpty>)}
     </section>
-    <AdminAudioForm api={api} books={books} initialBookId={linkedBook} busy={disabled} start={(bookId, scope) => {
-      void operate(async () => {
-        await api.adminStartAudioJob(bookId, scope);
-        setBookFilter(bookId);
-        setStatusFilter('');
-      }, '已创建音频预生成任务。');
-    }} />
   </>;
 }

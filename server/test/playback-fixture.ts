@@ -58,8 +58,9 @@ export async function playbackFixture(t: Pick<TestContext, 'after'>, options: {
   origin?: string;
   browser?: boolean;
   longChapter?: boolean;
+  inventory?: boolean;
 } = {}) {
-  const clips = new Map([...completeChapters.flat(), ...(options.browser ? [] : [partialHeading])]
+  const clips = new Map([...completeChapters.flat(), ...(options.browser ? [] : [partialHeading]), ...(options.inventory ? [partialText] : [])]
     .map((text, index) => [text, buildSineWav({ sampleRate,
       durationMs: options.longChapter && index < 3 ? 11_000 : options.browser ? 4_000 + index * 500 : 60 + index * 20,
       frequencyHz: 250 + index * 100,
@@ -137,24 +138,28 @@ export async function playbackFixture(t: Pick<TestContext, 'after'>, options: {
 
   const characters = options.browser ? app.bookCast.getAdmin(book.id).characters : [];
   if (options.browser) assert.deepEqual(characters.map(({ name }) => name), [characterName]);
-  const cast = app.bookCast.saveDraft(book.id, {
+  const draft = {
     content_version: contentVersion, analysis_revision_id: revision.id, narration_voice_id: 'narrator', fallback: 'sentence',
     assignments: characters.map(({ id }) => ({ character_id: id, voice_id: 'character' })),
-  }, { publish: true });
+  };
+  const cast = options.inventory
+    ? await json<{ cast_revision_id: string }>(await send(`/api/admin/tts/books/${book.id}/cast`, admin, { ...draft, publish: true }, 'PUT'))
+    : app.bookCast.saveDraft(book.id, draft, { publish: true });
   assert.ok(cast.cast_revision_id);
   const jobsPath = '/api/admin/tts/audio-jobs';
-  const { job: generation } = await json<{ job: Job }>(await send(jobsPath, admin, {
+  const generation = options.inventory ? undefined : (await json<{ job: Job }>(await send(jobsPath, admin, {
     book_id: book.id, selection: { kind: 'range', start: 1, end: completeChapters.length },
-  }), 202);
-  const generated = await waitForJob(async () => (await json<{ job: Job }>(
-    await app.request(`${jobsPath}/${generation.id}`, auth(admin)))).job);
-  assert.equal(generated.progress?.chapters_completed, completeChapters.length);
+  }), 202)).job;
+  const generated = await waitForJob(async () => generation ? (await json<{ job: Job }>(
+    await app.request(`${jobsPath}/${generation.id}`, auth(admin)))).job :
+    (await json<{ jobs: Job[] }>(await app.request(jobsPath, auth(admin)))).jobs[0] ?? { id: '', status: 'waiting' });
+  assert.equal(generated.progress?.chapters_completed, options.inventory ? 1 : completeChapters.length);
 
   if (options.browser) {
     for (const text of clips.keys()) {
       assert.equal(speakers.get(text), dialogue.includes(text) ? 'fixture-character' : 'fixture', text);
     }
-  } else {
+  } else if (!options.inventory) {
     // Give chapter 3 a valid stored heading and leave its body missing.
     const partialScope = { playback_id: randomUUID(), content_version: contentVersion, chapter_ordinal: 3,
       source: 'heading', start: 0, end: partialHeading.length };
@@ -167,7 +172,7 @@ export async function playbackFixture(t: Pick<TestContext, 'after'>, options: {
     }), 200);
     assert.deepEqual(Buffer.from(await partialAudio.arrayBuffer()), clips.get(partialHeading));
   }
-  assert.deepEqual([...calls].sort(), [...clips.keys()].sort());
+  assert.deepEqual([...calls].sort(), options.inventory ? [...completeChapters[0]!].sort() : [...clips.keys()].sort());
 
   const createBody = () => ({
     request_id: randomUUID(), playback_id: randomUUID(), chapter_ordinal: 1, content_version: contentVersion,

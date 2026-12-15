@@ -304,9 +304,13 @@ export type BookCastRangeInput = SpeechRange & BookCastRevisionFields & {
 export type BookCastPlanInput = BookCastRangeInput & {
   plan_protocol?: 1; playback_id?: string; listening_process_id?: string;
 };
-export type BookCastActivity = BookCastRevisionFields & {
+export type BookCastPlaybackBinding = BookCastRevisionFields & {
   content_version: number; cast_revision_id: string; chapter_ordinal: number; playback_id: string;
+};
+export type BookCastActivity = BookCastPlaybackBinding & {
   state: 'playing' | 'paused' | 'completed' | 'ended';
+  sequence?: number; rate?: number; remaining_ms?: number; played_ms?: number; cache_hit?: boolean;
+  clip?: { source: 'heading' | 'text'; start: number; end: number };
 };
 export type BookCastPlan = {
   book_id: string; chapter_ordinal: number; source: 'heading' | 'text'; fallback: 'sentence' | 'hold';
@@ -333,7 +337,12 @@ export type BookAudioPage = {
   total_chapters: number; chapters: BookAudioChapter[]; page: number; per_page: number;
   filtered_total: number; content_version: number; cast_revision_id: string | null;
 };
-export type AudioJobScope = { mode: 'first'; first: number } | { mode: 'range'; start: number; end: number } | { mode: 'all' };
+export type AudioJobScope = { start: number; end: number };
+export type AudioInventoryItem = {
+  book_id: string; priority: number; positions: number[];
+  continuous_ready: number; target: number; allocated: number; playable_ms: number | null;
+  next_ordinal: number | null; paused: boolean; reason: string | null;
+};
 export type AudioJobAction = 'pause' | 'resume' | 'cancel' | 'retry';
 export type AudioJob = {
   id: string; book_id: string; content_version: number; cast_revision_id: string; analysis_revision_id: string;
@@ -344,6 +353,8 @@ export type AudioJob = {
   actions: AudioJobAction[];
   retry_count?: number;
   max_retries?: number;
+  dispatch_count?: number;
+  max_dispatches_per_segment?: number;
   regeneration?: { character_id?: string | null };
   replacement?: { chapter_ordinal: number; completed_segments: number; total_segments: number };
   progress: { chapters_total: number; chapters_planned: number; chapters_completed: number;
@@ -362,7 +373,7 @@ export type AudioStorageUsage = {
 export type AudioStorage = {
   usage: AudioStorageUsage; target_bytes: number; reclaimable_bytes: number;
   candidates: (AudioChapterVersion & { reason: 'cold_book' | 'completed_chapter'; bytes: number; reclaimable_bytes: number })[];
-  protected: (AudioChapterVersion & { reason: 'pinned' | 'read_lease' | 'write_reservation' | 'active_window' | 'playback_incomplete' })[];
+  protected: (AudioChapterVersion & { reason: 'pinned' | 'read_lease' | 'write_reservation' | 'active_window' | 'playback_incomplete' | 'inventory' | 'staging' | 'rollback' })[];
 };
 export type AudioCleanupResult = {
   reclaimed_bytes: number; remaining_target_bytes: number; reclaimed: AudioChapterVersion[]; usage: AudioStorageUsage;
@@ -410,6 +421,8 @@ export type TtsAccountQuota = {
   official?: ProviderUsageSnapshot;
 };
 export type TtsUsageAttempt = {
+  source?: 'immediate' | 'background' | 'preview' | null;
+  budget?: 'personal' | 'public' | 'admin' | null;
   id: string; account_id: string; voice_id: string; group_id: string | null; book_id: string | null; provider: string | null;
   requested_chars: number; status: 'pending' | 'succeeded' | 'rejected' | 'uncertain'; error: string | null;
   started_at: string; finished_at: string | null;

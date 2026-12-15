@@ -1,0 +1,652 @@
+import type { DatabaseSync } from 'node:sqlite';
+import { canRead } from '../acl.ts';
+import { findUserById, getAdminBook } from '../db.ts';
+import type { Book } from '../types.ts';
+import { audioTableExists, chapterId } from './audio-identity.ts';
+import { atomic } from './reading-plan-store.ts';
+import type { SharedAudio, SharedAudioChapterUsage } from './shared-audio.ts';
+
+const MINUTE = 60_000;
+const HALF_LIFE = 24 * 60 * MINUTE;
+const PLAY_GRACE = 6 * MINUTE;
+const PAUSE_GRACE = 5 * MINUTE;
+const WARNING_INTERVAL = 5 * MINUTE;
+const CHECK_INTERVAL = 15_000;
+const MAX_WINDOW = 6;
+// Standard 24 kHz mono PCM16, with a conservative estimate for unseen text.
+const BYTES_PER_MS = 48;
+const MS_PER_WORD = 300;
+const DEFAULT_CHAPTER_MS = 3 * MINUTE;
+
+type Revision = { book_id: string; content_version: number; cast_revision_id: string };
+type Target = Revision & { requested_by: string; chapter_end: number };
+type Claim = Revision & { requested_by: string; ordinal: number };
+type Activity = Revision & {
+  user_id: string;
+  session_id: string;
+  ordinal: number;
+  sequence: number;
+  state: 'playing' | 'paused' | 'completed' | 'stopped';
+  rate: number;
+  remaining_ms?: number;
+  played_ms: number;
+};
+type Demand = Target & {
+  priority: number; turn_seq: number; played: number; warnings: number; heat_at: number;
+  paused: number; registered_hidden: number; allocated_json: string; desired_json: string; evaluate_at: number;
+  runnable: number | null;
+};
+type Position = Omit<Activity, keyof Revision | 'remaining_ms'> & {
+  remaining_ms: number | null; seen_at: number; moved_at: number; active_until: number;
+  since_warning: number; checked_at: number | null; warned: number; warned_risk: number;
+  move_seq: number; served_seq: number; superseded: number;
+};
+type Chapter = { ordinal: number; words: number };
+type Job = Revision & { ordinal: number; status: string; error: string | null; retry_at: number | null; owner: string | null; automatic: number | null };
+type InventoryRow = {
+  book_id: string; priority: number; positions: number[]; continuous_ready: number;
+  target: number; allocated: number; playable_ms: number | null; next_ordinal: number | null;
+  paused: boolean; reason: string | null;
+};
+type Footprint = { bytes: number; objects?: Map<string, number> };
+type Supply = Footprint & {
+  complete: boolean; empty: boolean; segments: number; expected: number | null; duration: number | null; manifest: string | null;
+};
+type Window = {
+  kind: 'active' | 'dormant' | 'first'; position?: Position; chapters: Chapter[];
+  continuous: number; playable: number | null; risk: boolean;
+};
+type Plan = {
+  book: Demand; heat: number; windows: Window[]; current: Set<number>; jobs: Job[];
+  failed: Set<number>; allocated: Set<number>; desired: Set<number>; evaluateAt: number; blocked?: Job;
+  candidate: number | null;
+  supply: (ordinal: number) => Supply;
+};
+
+const validNumber = (value: number, minimum = 0) => Number.isFinite(value) && value >= minimum;
+const validInteger = (value: number, minimum = 0) => Number.isSafeInteger(value) && value >= minimum;
+const sameVersion = (a: Revision, b: Revision) => a.content_version === b.content_version && a.cast_revision_id === b.cast_revision_id;
+const heatAt = (book: Demand, now: number) => {
+  const factor = 2 ** (-Math.max(0, now - book.heat_at) / HALF_LIFE);
+  return { played: book.played * factor, warnings: book.warnings * factor };
+};
+const heatOf = ({ played, warnings }: { played: number; warnings: number }) => played / (30 * MINUTE) + warnings / 2;
+const isActive = (p: Position, now: number) => p.active_until > now && p.state !== 'stopped';
+const retentionRank = { active: 0, dormant: 1, first: 2 };
+
+/** Demand and allocation only. The queue creates and owns execution leases. */
+export class AudioInventory {
+  readonly #db: DatabaseSync;
+  readonly #store: SharedAudio;
+  readonly #now: () => number;
+  #idle?: { until: number; budget: number; dataVersion: number; jobs: string };
+  readonly #checkedWindows = new Map<string, { fingerprint: string; until: number; ordinals: Set<number> }>();
+
+  constructor(db: DatabaseSync, store: SharedAudio, now = Date.now) {
+    this.#db = db;
+    this.#store = store;
+    this.#now = now;
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS audio_inventory_clock (id INTEGER PRIMARY KEY CHECK (id = 1), sequence INTEGER NOT NULL);
+      INSERT OR IGNORE INTO audio_inventory_clock VALUES (1, 0);
+      CREATE TABLE IF NOT EXISTS audio_inventory_books (
+        book_id TEXT PRIMARY KEY, content_version INTEGER NOT NULL, cast_revision_id TEXT NOT NULL,
+        requested_by TEXT NOT NULL, chapter_end INTEGER NOT NULL, priority INTEGER NOT NULL DEFAULT 0,
+        turn_seq INTEGER NOT NULL, played REAL NOT NULL DEFAULT 0, warnings REAL NOT NULL DEFAULT 0,
+        heat_at INTEGER NOT NULL, paused INTEGER NOT NULL DEFAULT 0, registered_hidden INTEGER NOT NULL DEFAULT 0,
+        allocated_json TEXT NOT NULL DEFAULT '[]', desired_json TEXT NOT NULL DEFAULT '[]', evaluate_at INTEGER NOT NULL DEFAULT 0,
+        runnable INTEGER
+      );
+      CREATE TABLE IF NOT EXISTS audio_inventory_positions (
+        book_id TEXT NOT NULL REFERENCES audio_inventory_books(book_id) ON DELETE CASCADE,
+        user_id TEXT NOT NULL, session_id TEXT NOT NULL, ordinal INTEGER NOT NULL, sequence INTEGER NOT NULL,
+        state TEXT NOT NULL, rate REAL NOT NULL, remaining_ms REAL, played_ms REAL NOT NULL,
+        seen_at INTEGER NOT NULL, moved_at INTEGER NOT NULL, active_until INTEGER NOT NULL,
+        since_warning REAL NOT NULL, checked_at INTEGER, warned INTEGER NOT NULL, warned_risk INTEGER NOT NULL,
+        move_seq INTEGER NOT NULL, served_seq INTEGER NOT NULL, superseded INTEGER NOT NULL,
+        PRIMARY KEY (book_id,user_id,session_id)
+      );
+      CREATE INDEX IF NOT EXISTS audio_inventory_live_positions ON audio_inventory_positions(book_id,move_seq DESC) WHERE superseded=0;
+      CREATE TABLE IF NOT EXISTS audio_inventory_failures (
+        book_id TEXT NOT NULL REFERENCES audio_inventory_books(book_id) ON DELETE CASCADE,
+        ordinal INTEGER NOT NULL, manifest TEXT, PRIMARY KEY (book_id,ordinal)
+      );
+      CREATE TABLE IF NOT EXISTS audio_inventory_protected (
+        book_id TEXT NOT NULL, content_version INTEGER NOT NULL, cast_revision_id TEXT NOT NULL,
+        ordinal INTEGER NOT NULL, PRIMARY KEY (book_id,content_version,cast_revision_id,ordinal)
+      );
+      CREATE TRIGGER IF NOT EXISTS audio_inventory_remove_book_state AFTER DELETE ON audio_inventory_books BEGIN
+        DELETE FROM audio_inventory_positions WHERE book_id=OLD.book_id;
+        DELETE FROM audio_inventory_failures WHERE book_id=OLD.book_id;
+        DELETE FROM audio_inventory_protected WHERE book_id=OLD.book_id;
+      END;
+    `);
+    if (audioTableExists(db, 'books')) db.exec(`
+      CREATE TRIGGER IF NOT EXISTS audio_inventory_deleted_book AFTER DELETE ON books BEGIN
+        DELETE FROM audio_inventory_books WHERE book_id=OLD.id;
+      END;
+      CREATE TRIGGER IF NOT EXISTS audio_inventory_updated_book AFTER UPDATE OF enabled,content_version ON books BEGIN
+        DELETE FROM audio_inventory_books WHERE book_id=NEW.id AND
+          (content_version<>NEW.content_version OR (OLD.enabled=1 AND NEW.enabled=0));
+        UPDATE audio_inventory_books SET registered_hidden=0 WHERE book_id=NEW.id AND NEW.enabled=1 AND registered_hidden=1;
+      END;
+    `);
+    if (audioTableExists(db, 'users')) db.exec(`
+      CREATE TRIGGER IF NOT EXISTS audio_inventory_deleted_user AFTER DELETE ON users BEGIN
+        DELETE FROM audio_inventory_books WHERE requested_by=OLD.id;
+        DELETE FROM audio_inventory_positions WHERE user_id=OLD.id;
+        UPDATE audio_inventory_books SET evaluate_at=0;
+      END;
+    `);
+  }
+
+  register(target: Target): void {
+    if (!target.book_id || !target.cast_revision_id || !target.requested_by ||
+        !validInteger(target.content_version, 1) || !validInteger(target.chapter_end, 1)) return;
+    atomic(this.#db, () => {
+      const previous = this.#book(target.book_id);
+      if (previous && sameVersion(previous, target)) {
+        if (previous.requested_by !== target.requested_by || previous.chapter_end !== target.chapter_end) {
+          this.#db.prepare('UPDATE audio_inventory_books SET requested_by=?,chapter_end=?,evaluate_at=0 WHERE book_id=?')
+            .run(target.requested_by, target.chapter_end, target.book_id);
+          this.#idle = undefined;
+        }
+        return;
+      }
+      if (previous) this.#deleteBook(target.book_id);
+      // An administrator can explicitly seed an unlisted book before making it available to readers.
+      const hidden = audioTableExists(this.#db, 'books') && this.#db.prepare('SELECT enabled FROM books WHERE id=?')
+        .get(target.book_id)?.enabled === 0;
+      this.#db.prepare(`INSERT INTO audio_inventory_books
+        (book_id,content_version,cast_revision_id,requested_by,chapter_end,turn_seq,heat_at,paused,registered_hidden)
+        VALUES(?,?,?,?,?,?,?,?,?)`).run(target.book_id, target.content_version, target.cast_revision_id, target.requested_by,
+          target.chapter_end, this.#sequence(), this.#now(), previous?.paused ?? 0, Number(hidden));
+      this.#idle = undefined;
+    });
+  }
+
+  activity(input: Activity): void {
+    if (!input.user_id || !input.session_id || !validInteger(input.ordinal, 1) || !validInteger(input.sequence) ||
+        !validNumber(input.rate, 0.25) || input.rate > 5 || !validNumber(input.played_ms) ||
+        (input.remaining_ms !== undefined && !validNumber(input.remaining_ms))) return;
+    atomic(this.#db, () => {
+      const db = this.#db;
+      const book = this.#book(input.book_id);
+      if (!book || !sameVersion(book, input) || input.ordinal > book.chapter_end || !this.#current(book)) return;
+      if (audioTableExists(db, 'chapters') && !db.prepare('SELECT 1 FROM chapters WHERE book_id=? AND ordinal=?')
+        .get(input.book_id, input.ordinal)) return;
+      const catalogBook = audioTableExists(db, 'books') ? getAdminBook(db, book.book_id) : undefined;
+      if (catalogBook && !this.#canRead(catalogBook, input.user_id)) return;
+      const key = [input.book_id, input.user_id, input.session_id] as const;
+      const previous = db.prepare('SELECT * FROM audio_inventory_positions WHERE book_id=? AND user_id=? AND session_id=?')
+        .get(...key) as Position | undefined;
+      if (previous && (previous.superseded || input.sequence <= previous.sequence)) return;
+      if (!previous && input.state !== 'playing') return;
+      const now = this.#now();
+      const played = previous?.state === 'playing' && previous.active_until > now
+        ? Math.min(input.played_ms, Math.max(0, now - previous.seen_at)) : 0;
+      const entered = input.state === 'playing' && (!previous || previous.state !== 'playing' || previous.ordinal !== input.ordinal ||
+        (previous.active_until <= now && input.played_ms > 0));
+      const seek = input.state === 'playing' && input.played_ms === 0 && previous?.ordinal === input.ordinal &&
+        previous.remaining_ms != null && input.remaining_ms !== undefined && Math.abs(previous.remaining_ms - input.remaining_ms) >= 1_000;
+      const moved = entered || seek || played > 0;
+      const newWindow = !previous || previous.active_until <= now || previous.ordinal !== input.ordinal || seek;
+      const ordinal = moved || input.state === 'playing' ? input.ordinal : previous?.ordinal ?? input.ordinal;
+      const priorRemaining = ordinal === previous?.ordinal && previous.remaining_ms != null
+        ? Math.max(0, previous.remaining_ms - played * previous.rate) : null;
+      const session = {
+        ...input, ordinal, remaining_ms: moved || priorRemaining === null ? input.remaining_ms ?? priorRemaining : priorRemaining,
+        played_ms: (previous?.played_ms ?? 0) + played, since_warning: (previous?.since_warning ?? 0) + played,
+        moved_at: moved ? now : previous?.moved_at ?? now, seen_at: now,
+        move_seq: moved ? this.#sequence() : previous?.move_seq ?? 0, served_seq: previous?.served_seq ?? 0,
+        active_until: input.state === 'stopped' || (input.state === 'completed' && ordinal === book.chapter_end) ? now
+          : input.state === 'playing' ? moved ? now + PLAY_GRACE : previous?.active_until ?? now
+          : previous?.active_until && previous.active_until > now && previous.state !== input.state ? now + PAUSE_GRACE
+          : previous?.active_until ?? now,
+        checked_at: previous?.checked_at ?? null, warned: previous?.warned ?? 0, warned_risk: previous?.warned_risk ?? 0,
+        superseded: 0,
+      } satisfies Position;
+      if (!previous) db.prepare(`UPDATE audio_inventory_positions SET superseded=1
+        WHERE book_id=? AND user_id=? AND superseded=0`).run(input.book_id, input.user_id);
+      const heat = heatAt(book, now);
+      const oldLevel = this.#heatTarget(heatOf(heat));
+      heat.played += played;
+      const check = input.state === 'playing' && (entered || seek || (played > 0 && now - (session.checked_at ?? -Infinity) >= CHECK_INTERVAL));
+      let warning = false;
+      if (check) {
+        const supply = this.#supplies(book);
+        const window = this.#window(book, session, 'active', heatOf(heat), supply, this.#leadTime(book));
+        const current = supply(ordinal);
+        const low = ordinal < book.chapter_end && (current.empty || window.continuous < window.chapters.length || window.risk);
+        warning = low && (newWindow || !session.warned || session.since_warning >= WARNING_INTERVAL ||
+          (window.risk && !session.warned_risk));
+        session.checked_at = now;
+        if (newWindow || !low) {
+          session.warned = 0;
+          session.warned_risk = 0;
+        }
+        if (warning) {
+          session.warned = 1;
+          session.warned_risk ||= Number(window.risk);
+          session.since_warning = 0;
+          heat.warnings += 1;
+        }
+      }
+      const newRound = !!book.priority && (entered || seek) && !db.prepare(`SELECT 1 FROM audio_inventory_positions
+        WHERE book_id=? AND superseded=0 AND active_until>? LIMIT 1`).get(input.book_id, now);
+      this.#savePosition(input.book_id, session);
+      if (played || warning || newRound) db.prepare(`UPDATE audio_inventory_books SET played=?,warnings=?,heat_at=?,
+        priority=?,turn_seq=? WHERE book_id=?`).run(heat.played, heat.warnings, now,
+        (newRound ? 0 : book.priority) + Number(warning), (warning || newRound) ? this.#sequence() : book.turn_seq, input.book_id);
+      if (entered || seek || warning || oldLevel !== this.#heatTarget(heatOf(heat)) ||
+          input.state !== previous?.state || input.rate !== previous?.rate) {
+        if (isActive(session, now)) db.prepare('INSERT OR IGNORE INTO audio_inventory_protected VALUES(?,?,?,?)')
+          .run(book.book_id, book.content_version, book.cast_revision_id, ordinal);
+        this.#invalidate(book.book_id);
+      }
+    });
+  }
+
+  next(): Claim | null {
+    return atomic(this.#db, () => {
+      const now = this.#now();
+      const budget = this.#store.inventoryBudget();
+      const dataVersion = Number(this.#db.prepare('PRAGMA data_version').get()?.data_version);
+      const jobs = this.#jobs();
+      const jobState = JSON.stringify(jobs);
+      if (this.#idle && this.#idle.until > now && this.#idle.budget === budget && this.#idle.dataVersion === dataVersion &&
+          this.#idle.jobs === jobState) return null;
+      const plans = this.#plans(now, budget, jobs, true);
+      const candidates = plans.flatMap(({ book, blocked, candidate }) =>
+        book.paused || blocked || candidate === null ? [] : [{ book, ordinal: candidate }]);
+      candidates.sort((a, b) => b.book.priority - a.book.priority || a.book.turn_seq - b.book.turn_seq ||
+        a.book.book_id.localeCompare(b.book.book_id));
+      const candidate = candidates[0];
+      if (!candidate) {
+        this.#idle = { budget, dataVersion, jobs: jobState,
+          until: plans.reduce((time, p) => Math.min(time, p.evaluateAt), now + CHECK_INTERVAL) };
+        return null;
+      }
+      this.#idle = undefined;
+      const { book_id, content_version, cast_revision_id, requested_by } = candidate.book;
+      return { book_id, content_version, cast_revision_id, requested_by, ordinal: candidate.ordinal };
+    });
+  }
+
+  wanted(bookId: string, ordinal: number): boolean {
+    return atomic(this.#db, () => {
+      const now = this.#now();
+      const book = this.#book(bookId);
+      if (!book || book.paused || !this.#current(book) || this.#db.prepare('SELECT 1 FROM audio_inventory_failures WHERE book_id=? AND ordinal=?')
+        .get(bookId, ordinal)) return false;
+      // Temporary capacity loss does not obsolete a queued or waiting job. Only a fresh claim needs an allocation.
+      const { valid, invalid } = this.#positions(book);
+      if (book.evaluate_at > now && invalid.length === 0) return (JSON.parse(book.desired_json) as number[]).includes(ordinal);
+      const fingerprint = JSON.stringify([book.content_version, book.cast_revision_id, book.chapter_end, book.priority,
+        valid.map(p => [p.user_id, p.session_id, p.ordinal, p.rate, p.state, isActive(p, now)])]);
+      const cached = this.#checkedWindows.get(bookId);
+      if (cached && cached.until > now && cached.fingerprint === fingerprint) return cached.ordinals.has(ordinal);
+      // Several segment boundaries can pass before the scheduler refreshes a changed book.
+      const windows = this.#windows(book, valid, now, this.#supplies(book));
+      const ordinals = new Set(windows.flatMap(window => window.chapters.map(ch => ch.ordinal)));
+      if (this.#checkedWindows.size >= 16) this.#checkedWindows.clear();
+      this.#checkedWindows.set(bookId, { fingerprint, until: now + CHECK_INTERVAL, ordinals });
+      return ordinals.has(ordinal);
+    });
+  }
+
+  finish(bookId: string, ordinal: number, outcome: 'ready' | 'failed' | 'obsolete'): void {
+    atomic(this.#db, () => {
+      const book = this.#book(bookId);
+      if (!book || !this.#current(book) || !validInteger(ordinal, 1) || ordinal > book.chapter_end) return;
+      const db = this.#db;
+      const supply = this.#supplies(book);
+      if (outcome === 'failed') db.prepare(`INSERT INTO audio_inventory_failures VALUES(?,?,?)
+        ON CONFLICT(book_id,ordinal) DO UPDATE SET manifest=excluded.manifest`).run(bookId, ordinal, supply(ordinal).manifest);
+      if (outcome === 'ready') db.prepare('DELETE FROM audio_inventory_failures WHERE book_id=? AND ordinal=?').run(bookId, ordinal);
+      this.#invalidate(bookId);
+      const sequence = this.#sequence();
+      db.prepare('UPDATE audio_inventory_books SET turn_seq=? WHERE book_id=?').run(sequence, bookId);
+      for (const { position, chapters } of this.#windows(book, this.#positions(book).valid, this.#now(), supply)) {
+        if (position && chapters.some(chapter => chapter.ordinal === ordinal)) db.prepare(`UPDATE audio_inventory_positions
+          SET served_seq=? WHERE book_id=? AND user_id=? AND session_id=?`).run(sequence, bookId, position.user_id, position.session_id);
+      }
+    });
+  }
+
+  setPaused(bookId: string, paused: boolean): void {
+    atomic(this.#db, () => {
+      const book = this.#book(bookId);
+      if (!book || Boolean(book.paused) === paused) return;
+      this.#db.prepare('UPDATE audio_inventory_books SET paused=?,turn_seq=? WHERE book_id=?')
+        .run(Number(paused), this.#sequence(), bookId);
+      this.#invalidate(bookId);
+    });
+  }
+
+  list(): InventoryRow[] {
+    // Storage can repair stale metadata while checking chapter availability. Keep the listing read-only even then.
+    this.#db.exec('SAVEPOINT list_audio_inventory');
+    try {
+      return this.#plans(this.#now(), this.#store.inventoryBudget(), this.#jobs(), false).map(plan => {
+        const { book, windows, blocked, candidate } = plan;
+        const playable = windows.flatMap(window => window.playable ?? []);
+        const missing = [...plan.desired].filter(n => !plan.supply(n).complete);
+        const reason = book.paused ? 'paused' : blocked ? blocked.error ?? blocked.status
+          : candidate !== null || !missing.length ? null : missing.some(n => !plan.failed.has(n)) ? 'capacity' : 'failed';
+        return {
+          book_id: book.book_id, priority: book.priority,
+          positions: [...new Set(windows.flatMap(window => window.position?.ordinal ?? []))].sort((a, b) => a - b),
+          continuous_ready: Math.min(...windows.map(window => window.continuous)),
+          target: plan.desired.size, allocated: plan.allocated.size,
+          playable_ms: playable.length ? Math.min(...playable) : null,
+          next_ordinal: book.paused || blocked ? null : candidate, paused: Boolean(book.paused), reason,
+        };
+      });
+    } finally {
+      this.#db.exec('ROLLBACK TO list_audio_inventory; RELEASE list_audio_inventory');
+    }
+  }
+
+  #invalidate(bookId: string) {
+    this.#db.prepare('UPDATE audio_inventory_books SET evaluate_at=0 WHERE book_id=? AND evaluate_at<>0').run(bookId);
+    this.#checkedWindows.delete(bookId);
+    this.#idle = undefined;
+  }
+
+  #book(bookId: string): Demand | undefined {
+    return this.#db.prepare('SELECT * FROM audio_inventory_books WHERE book_id=?').get(bookId) as Demand | undefined;
+  }
+
+  #sequence(): number {
+    return Number(this.#db.prepare('UPDATE audio_inventory_clock SET sequence=sequence+1 WHERE id=1 RETURNING sequence').get()?.sequence);
+  }
+
+  #deleteBook(bookId: string) {
+    this.#db.prepare('DELETE FROM audio_inventory_books WHERE book_id=?').run(bookId);
+    this.#checkedWindows.delete(bookId);
+  }
+
+  #current(book: Demand) {
+    const db = this.#db;
+    if (audioTableExists(db, 'books') && !db.prepare('SELECT 1 FROM books WHERE id=? AND content_version=? AND (enabled=1 OR ?=1)')
+      .get(book.book_id, book.content_version, book.registered_hidden)) return false;
+    if (audioTableExists(db, 'book_cast_revisions') && !db.prepare(`SELECT 1 FROM book_cast_revisions
+      WHERE book_id=? AND id=? AND content_version=? AND state='published'`).get(book.book_id, book.cast_revision_id, book.content_version)) return false;
+    if (audioTableExists(db, 'users') && !db.prepare("SELECT 1 FROM users WHERE id=? AND disabled=0 AND role='admin'")
+      .get(book.requested_by)) return false;
+    return true;
+  }
+
+  #canRead(book: Book, userId: string) {
+    if (!audioTableExists(this.#db, 'users')) return true;
+    const user = findUserById(this.#db, userId);
+    return !!user && !user.disabled && canRead(user, book);
+  }
+
+  #positions(book: Demand) {
+    const rows = this.#db.prepare(`SELECT * FROM audio_inventory_positions
+      WHERE book_id=? AND superseded=0 ORDER BY move_seq DESC`).all(book.book_id) as unknown as Position[];
+    const catalogBook = rows.length && audioTableExists(this.#db, 'books') ? getAdminBook(this.#db, book.book_id) : null;
+    const valid: Position[] = [];
+    const invalid: Position[] = [];
+    for (const row of rows) {
+      const accepted = row.ordinal <= book.chapter_end && (!catalogBook || this.#canRead(catalogBook, row.user_id));
+      (accepted ? valid : invalid).push(row);
+    }
+    return { valid, invalid };
+  }
+
+  #savePosition(bookId: string, p: Position) {
+    this.#db.prepare(`INSERT INTO audio_inventory_positions VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+      ON CONFLICT(book_id,user_id,session_id) DO UPDATE SET ordinal=excluded.ordinal,sequence=excluded.sequence,
+      state=excluded.state,rate=excluded.rate,remaining_ms=excluded.remaining_ms,played_ms=excluded.played_ms,
+      seen_at=excluded.seen_at,moved_at=excluded.moved_at,active_until=excluded.active_until,since_warning=excluded.since_warning,
+      checked_at=excluded.checked_at,warned=excluded.warned,warned_risk=excluded.warned_risk,move_seq=excluded.move_seq`)
+      .run(bookId, p.user_id, p.session_id, p.ordinal, p.sequence, p.state, p.rate, p.remaining_ms, p.played_ms,
+        p.seen_at, p.moved_at, p.active_until, p.since_warning, p.checked_at, p.warned, p.warned_risk, p.move_seq, p.served_seq, p.superseded);
+  }
+
+  #chapters(book: Demand, after: number, limit: number): Chapter[] {
+    if (audioTableExists(this.#db, 'chapters')) return this.#db.prepare(`SELECT ordinal, word_count AS words FROM chapters
+      WHERE book_id=? AND ordinal>? AND ordinal<=? ORDER BY ordinal LIMIT ?`)
+      .all(book.book_id, after, book.chapter_end, limit) as unknown as Chapter[];
+    return Array.from({ length: Math.min(limit, book.chapter_end - after) }, (_, index) => ({ ordinal: after + index + 1, words: 0 }));
+  }
+
+  #supplies(book: Demand) {
+    const cache = new Map<number, Supply>();
+    return (ordinal: number): Supply => {
+      const cached = cache.get(ordinal);
+      if (cached) return cached;
+      const usage = this.#store.chapterUsage({ book_id: book.book_id, content_version: book.content_version,
+        cast_revision_id: book.cast_revision_id, chapter_ordinal: ordinal });
+      const supply = {
+        complete: usage.status === 'complete', empty: usage.status === 'empty' || usage.status === 'reclaimed',
+        segments: usage.segments, expected: usage.expected_segments, manifest: usage.manifest_id ?? null, ...this.#footprint(usage),
+      };
+      cache.set(ordinal, supply);
+      return supply;
+    };
+  }
+
+  #footprint(usage: SharedAudioChapterUsage): Footprint & { duration: number | null } {
+    const db = this.#db;
+    const base = { bytes: usage.bytes, duration: null };
+    if (!usage.segments || !audioTableExists(db, 'shared_audio_media_metadata')) return base;
+    // Trust metadata only for the exact set whose availability chapterUsage verified.
+    const rows = db.prepare(`SELECT s.hash,s.bytes,m.data_length FROM shared_audio_segments s
+      LEFT JOIN shared_audio_media_metadata m ON s.hash=m.hash AND m.status='ready' WHERE s.chapter_id=?`)
+      .all(chapterId(usage));
+    const objects = new Map(rows.map(row => [String(row.hash), Number(row.bytes)]));
+    if (rows.length !== usage.segments || [...objects.values()].reduce((sum, bytes) => sum + bytes, 0) !== usage.bytes) return base;
+    const duration = usage.status === 'complete' && rows.every(row => typeof row.data_length === 'number')
+      ? rows.reduce((sum, row) => sum + Number(row.data_length), 0) / BYTES_PER_MS : null;
+    return { bytes: usage.bytes, objects, duration };
+  }
+
+  #heatTarget(heat: number) {
+    return Math.min(MAX_WINDOW, 1 + Math.floor(Math.log2(1 + heat)));
+  }
+
+  #leadTime(book: Demand): number | null {
+    if (!audioTableExists(this.#db, 'audio_jobs')) return null;
+    const samples = this.#db.prepare(`SELECT created_at,finished_at FROM audio_jobs WHERE book_id=? AND automatic=1
+      AND chapter_start=chapter_end AND status='ready' AND finished_at IS NOT NULL AND wait_count=0
+      ORDER BY finished_at DESC LIMIT 20`).all(book.book_id)
+      .map(row => Date.parse(String(row.finished_at)) - Date.parse(String(row.created_at)))
+      .filter(ms => Number.isFinite(ms) && ms >= 0).map(ms => Math.min(ms, 30 * MINUTE)).sort((a, b) => a - b);
+    // The queue timestamps provide end-to-end refill samples, including queue time.
+    return samples.length >= 3 ? samples[Math.ceil(samples.length * 0.9) - 1]! + 30_000 : null;
+  }
+
+  #window(book: Demand, position: Position | undefined, kind: Window['kind'], heat: number,
+    supply: Plan['supply'], lead: number | null): Window {
+    const future = this.#chapters(book, position?.ordinal ?? 0, kind === 'active' ? MAX_WINDOW : 1);
+    if (position?.state === 'completed' && position.ordinal === book.chapter_end) return { kind, position, chapters: [], continuous: 0, playable: 0, risk: false };
+    let continuous = 0;
+    for (const chapter of future) {
+      if (!supply(chapter.ordinal).complete) break;
+      continuous++;
+    }
+    let playable: number | null = null;
+    let target = kind === 'active' ? this.#heatTarget(heat) : 1;
+    if (position && kind === 'active') {
+      const current = supply(position.ordinal);
+      const remaining = position.remaining_ms === null ? null : Math.min(position.remaining_ms, current.duration ?? Infinity);
+      let verified = current.complete ? remaining : current.empty ? 0 : null;
+      if (current.complete && verified !== null) {
+        for (const chapter of future.slice(0, continuous)) {
+          const duration = supply(chapter.ordinal).duration;
+          if (duration === null) break;
+          verified += duration;
+        }
+      }
+      playable = verified === null ? null : verified / position.rate;
+      if (lead !== null && remaining !== null) {
+        let estimate = remaining;
+        let count = 0;
+        for (const chapter of future) {
+          if (estimate / position.rate >= lead) break;
+          estimate += supply(chapter.ordinal).duration ?? (chapter.words ? chapter.words * MS_PER_WORD : DEFAULT_CHAPTER_MS);
+          count++;
+        }
+        target = Math.max(target, count);
+      }
+    }
+    return { kind, position, chapters: future.slice(0, target), continuous, playable,
+      risk: lead !== null && playable !== null && playable <= lead && continuous < future.length };
+  }
+
+  #jobs(): Job[] {
+    if (!audioTableExists(this.#db, 'audio_jobs')) return [];
+    return this.#db.prepare(`SELECT book_id,content_version,cast_revision_id,chapter_start AS ordinal,status,error,retry_at,owner,automatic
+      FROM audio_jobs WHERE owner IS NOT NULL OR status='running' OR (automatic=1 AND chapter_start=chapter_end AND status IN ('queued','waiting'))
+      ORDER BY rowid`)
+      .all() as unknown as Job[];
+  }
+
+  #windows(book: Demand, positions: Position[], now: number, supply: Plan['supply']): Window[] {
+    const active = positions.filter(position => isActive(position, now));
+    if (!active.length) return [this.#window(book, positions[0], positions.length ? 'dormant' : 'first', 0, supply, null)];
+    const heat = heatOf(heatAt(book, now));
+    const lead = this.#leadTime(book);
+    return active.map(position => this.#window(book, position, 'active', heat, supply, lead));
+  }
+
+  #plans(now: number, budget: number, jobRows: Job[], commit: boolean): Plan[] {
+    const db = this.#db;
+    const jobs = Map.groupBy(jobRows, job => job.book_id);
+    const plans: Plan[] = [];
+    for (const book of db.prepare('SELECT * FROM audio_inventory_books ORDER BY book_id').all() as unknown as Demand[]) {
+      if (!this.#current(book)) {
+        if (commit) this.#deleteBook(book.book_id);
+        continue;
+      }
+      const { valid, invalid } = this.#positions(book);
+      if (commit && invalid.length) {
+        const retire = db.prepare(`UPDATE audio_inventory_positions SET superseded=1
+          WHERE book_id=? AND user_id=? AND session_id=?`);
+        for (const row of invalid) retire.run(book.book_id, row.user_id, row.session_id);
+      }
+      const active = valid.filter(position => isActive(position, now));
+      const supply = this.#supplies(book);
+      const heat = heatOf(heatAt(book, now));
+      const windows = this.#windows(book, valid, now, supply);
+      const desired = new Set(windows.flatMap(window => window.chapters.map(chapter => chapter.ordinal)));
+      const complete = [...desired].every(ordinal => supply(ordinal).complete);
+      if ((!active.length || complete) && book.priority) {
+        book.priority = 0;
+        if (commit) {
+          book.turn_seq = this.#sequence();
+          db.prepare('UPDATE audio_inventory_books SET priority=0,turn_seq=? WHERE book_id=?').run(book.turn_seq, book.book_id);
+        }
+      }
+      const failed = new Set<number>();
+      for (const row of db.prepare('SELECT ordinal,manifest FROM audio_inventory_failures WHERE book_id=?').all(book.book_id)) {
+        const ordinal = Number(row.ordinal);
+        if (desired.has(ordinal) && (supply(ordinal).complete || supply(ordinal).manifest !== row.manifest)) {
+          if (commit) db.prepare('DELETE FROM audio_inventory_failures WHERE book_id=? AND ordinal=?').run(book.book_id, ordinal);
+        } else failed.add(ordinal);
+      }
+      plans.push({ book, heat, windows, supply, desired, failed, candidate: null, allocated: new Set(),
+        jobs: jobs.get(book.book_id) ?? [],
+        current: new Set(active.map(p => p.ordinal)),
+        evaluateAt: active.reduce((time, p) => Math.min(time, p.active_until), now + MINUTE) });
+    }
+    this.#allocate(plans, budget);
+    for (const plan of [...plans].sort((a, b) => a.book.turn_seq - b.book.turn_seq)) {
+      const waiting = plan.jobs.find(job => job.automatic && sameVersion(plan.book, job) && job.status === 'waiting' && (job.retry_at ?? Infinity) > now);
+      plan.blocked = plan.jobs.find(job => job.owner || job.status === 'running') ?? waiting;
+      if (waiting?.retry_at != null) plan.evaluateAt = Math.min(plan.evaluateAt, waiting.retry_at);
+      plan.candidate = this.#candidate(plan);
+      if (commit) this.#publishAllocation(plan);
+    }
+    return plans;
+  }
+
+  #allocate(plans: Plan[], budget: number) {
+    const chargedObjects = new Set<string>();
+    const chargedChapters = new Set<string>();
+    const key = (plan: Plan, ordinal: number) => JSON.stringify([plan.book.book_id, ordinal]);
+    const cost = (supply: Supply) => supply.objects
+      ? [...supply.objects].reduce((bytes, [hash, size]) => bytes + (chargedObjects.has(hash) ? 0 : size), 0) : supply.bytes;
+    const charge = (plan: Plan, ordinal: number, bytes: number, supply: Supply) => {
+      budget -= bytes;
+      chargedChapters.add(key(plan, ordinal));
+      for (const hash of supply.objects?.keys() ?? []) chargedObjects.add(hash);
+    };
+    for (const plan of plans) {
+      const protection = new Set([...plan.current, ...this.#running(plan).map(job => job.ordinal)]);
+      for (const ordinal of protection) {
+        const supply = plan.supply(ordinal);
+        charge(plan, ordinal, cost(supply), supply);
+      }
+      const previous = JSON.parse(plan.book.allocated_json) as number[];
+      for (const job of this.#running(plan)) {
+        if (previous.includes(job.ordinal) && plan.desired.has(job.ordinal) && !plan.failed.has(job.ordinal)) plan.allocated.add(job.ordinal);
+      }
+    }
+    for (let layer = 0; layer < MAX_WINDOW; layer++) {
+      const requests = plans.flatMap(plan => plan.windows.flatMap(window => {
+        const chapter = window.chapters[layer];
+        if (!chapter || plan.allocated.has(chapter.ordinal) || plan.failed.has(chapter.ordinal)) return [];
+        if (layer > 0 && window.chapters.slice(0, layer).some(prior =>
+          !plan.allocated.has(prior.ordinal) && !plan.failed.has(prior.ordinal))) return [];
+        const supply = plan.supply(chapter.ordinal);
+        if (plan.book.paused && !supply.complete) return [];
+        const average = supply.expected && supply.segments ? supply.bytes * supply.expected / supply.segments : null;
+        const estimate = supply.complete ? 0 : Math.max(1, Math.ceil((average ??
+          (chapter.words ? chapter.words * MS_PER_WORD : DEFAULT_CHAPTER_MS) * BYTES_PER_MS) - supply.bytes));
+        return [{ plan, window, chapter, supply, estimate }];
+      }));
+      requests.sort((a, b) => retentionRank[a.window.kind] - retentionRank[b.window.kind] || b.plan.heat - a.plan.heat ||
+        (b.window.position?.moved_at ?? 0) - (a.window.position?.moved_at ?? 0) || a.estimate - b.estimate ||
+        a.plan.book.book_id.localeCompare(b.plan.book.book_id) || a.chapter.ordinal - b.chapter.ordinal);
+      for (const { plan, chapter, supply, estimate } of requests) {
+        if (plan.allocated.has(chapter.ordinal)) continue;
+        const bytes = (chargedChapters.has(key(plan, chapter.ordinal)) ? 0 : cost(supply)) + estimate;
+        if (bytes > Math.max(0, budget)) continue;
+        charge(plan, chapter.ordinal, bytes, supply);
+        plan.allocated.add(chapter.ordinal);
+      }
+    }
+  }
+
+  #publishAllocation(plan: Plan) {
+    const db = this.#db;
+    const { book, allocated, current } = plan;
+    const allocation = JSON.stringify([...allocated].sort((a, b) => a - b));
+    const desired = JSON.stringify([...plan.desired].sort((a, b) => a - b));
+    const runnable = Number(!book.paused && !plan.blocked && plan.candidate !== null);
+    if (runnable && book.runnable === 0) book.turn_seq = this.#sequence();
+    if (runnable !== book.runnable || allocation !== book.allocated_json || desired !== book.desired_json ||
+        book.evaluate_at <= this.#now() || plan.evaluateAt < book.evaluate_at) {
+      db.prepare('UPDATE audio_inventory_books SET allocated_json=?,desired_json=?,evaluate_at=?,runnable=?,turn_seq=? WHERE book_id=?')
+        .run(allocation, desired, plan.evaluateAt, runnable, book.turn_seq, book.book_id);
+    }
+    const protectedOrdinals = new Set([...current, ...allocated, ...this.#running(plan).map(job => job.ordinal)]);
+    const revision = [book.book_id, book.content_version, book.cast_revision_id] as const;
+    const existing = db.prepare(`SELECT ordinal FROM audio_inventory_protected
+      WHERE book_id=? AND content_version=? AND cast_revision_id=?`).all(...revision);
+    const remove = db.prepare('DELETE FROM audio_inventory_protected WHERE book_id=? AND content_version=? AND cast_revision_id=? AND ordinal=?');
+    for (const row of existing) if (!protectedOrdinals.delete(Number(row.ordinal))) remove.run(...revision, row.ordinal!);
+    const insert = db.prepare('INSERT INTO audio_inventory_protected VALUES(?,?,?,?)');
+    for (const ordinal of protectedOrdinals) insert.run(...revision, ordinal);
+  }
+
+  #running(plan: Plan): Job[] {
+    return plan.jobs.filter(job => job.automatic && sameVersion(plan.book, job) && job.status === 'running');
+  }
+
+  #candidate(plan: Plan): number | null {
+    const choices = plan.windows.flatMap(window => {
+      const distance = window.chapters.findIndex(chapter => plan.allocated.has(chapter.ordinal) && !plan.supply(chapter.ordinal).complete);
+      return distance < 0 ? [] : [{ window, distance, ordinal: window.chapters[distance]!.ordinal }];
+    });
+    choices.sort((a, b) => Number(b.window.continuous === 0) - Number(a.window.continuous === 0) || a.distance - b.distance ||
+      (a.window.position?.served_seq ?? 0) - (b.window.position?.served_seq ?? 0) ||
+      (a.window.position?.move_seq ?? 0) - (b.window.position?.move_seq ?? 0) || a.ordinal - b.ordinal);
+    return choices[0]?.ordinal ?? null;
+  }
+}

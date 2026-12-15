@@ -2,14 +2,24 @@ import type { DatabaseSync } from 'node:sqlite';
 import { withImmediateTransaction } from '../db.ts';
 import { recoverExpiredTtsAttempts } from './tts-quota.ts';
 
-export class ManagedTtsRoutingError extends Error {
-  readonly code: 'voice_not_found' | 'unsupported_format' | 'no_candidate' | 'voice_storage_disabled' |
-    'capacity' | 'speech_too_long' | 'pronunciation_unsupported';
+export type ManagedTtsRoutingErrorCode = 'voice_not_found' | 'unsupported_format' | 'no_candidate' |
+  'voice_storage_disabled' | 'capacity' | 'speech_too_long' | 'pronunciation_unsupported' |
+  'quota' | 'rate_limit' | 'dispatch_limit';
 
-  constructor(code: ManagedTtsRoutingError['code']) {
+export class ManagedTtsRoutingError extends Error {
+  readonly code: ManagedTtsRoutingErrorCode;
+  readonly retryAt?: string;
+
+  constructor(code: ManagedTtsRoutingErrorCode, retryAt?: string) {
     super(code);
     this.code = code;
+    if (retryAt !== undefined) this.retryAt = retryAt;
   }
+}
+
+/** Foreground in-flight identity, separate from the background work key for the same segment. */
+export function liveWorkKey(segmentKey: string): string {
+  return `live:${segmentKey}`;
 }
 
 type WorkTarget = { workKey: string; bookId: string; jobId?: string };

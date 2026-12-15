@@ -46,7 +46,7 @@ test('shows bounded automatic retry state in audio job details without manual en
   const adminAudioJob = vi.fn(async () => ({
     id: 'audio-1', book_id: book.id, chapter_start: 1, chapter_end: 1, content_version: 3,
     status: 'failed', error: 'attempt_interrupted', actions: ['retry', 'cancel'],
-    retry_count: 2, max_retries: 5,
+    selection: { kind: 'range', start: 1, end: 1 }, retry_count: 2, max_retries: 5,
     progress: { chapters_completed: 0, chapters_total: 1, current_chapter_ordinal: 1, segments_total: 3, segments_completed: 1 },
   }));
   const api = { adminAudioJob } as unknown as PrivateBookshelfApi;

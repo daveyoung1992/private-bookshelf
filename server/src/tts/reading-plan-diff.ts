@@ -40,6 +40,7 @@ type Compare = {
   previous: string | null;
   planId: string;
   before: string;
+  beforeParts?: Record<string, string>;
   reuse: number[];
   estimates: Record<string, UnitEstimate>;
   unknown: number;
@@ -129,6 +130,24 @@ export class ReadingPlanDiffs {
       this.store.readySnapshot(m).map((p) => [p.source, p.start, p.end, p.hash, !!this.store.objectHash(m, p)]),
     );
   }
+  private objectParts(m: Manifest): Record<string, string> {
+    const rows = this.db.prepare(`SELECT s.source, s.start, s.end, s.hash, s.actual_voice_id, s.provider, s.role_key,
+        s.account_id, s.inherited, s.voice_independent, e.part_digest, e.character_id, e.render_digest, e.model_key,
+        e.applied_digest, e.unresolved_count
+      FROM shared_audio_segments s JOIN tts_manifest_entries e ON e.manifest_id = ? AND e.source = s.source
+        AND e.start = s.start AND e.end = s.end AND e.state = 'ready' AND e.object_hash = s.hash
+      WHERE s.chapter_id = ?`).all(m.id, m.storage_chapter_id);
+    return Object.fromEntries(rows.flatMap(({ source, start, end, ...dependencies }) => {
+      const range = { source: source as ReadingPart['source'], start: Number(start), end: Number(end) };
+      return this.store.audio.lookup(this.store.key(m, range)) ? [[keyOf(range), digest(dependencies)]] : [];
+    }));
+  }
+  private compatibleAdditions(before: Record<string, string>, current: Record<string, string>, allowed: Set<string>) {
+    if (Object.entries(before).some(([key, value]) => current[key] !== value)) throw stale();
+    const additions = Object.keys(current).filter((key) => before[key] === undefined);
+    if (additions.some((key) => !allowed.has(key))) throw stale();
+    return new Set(additions);
+  }
   private constraints(bookId: string, cast: string | null, characterId?: string | null) {
     const published = cast ? this.cast.getAdmin(bookId).published : null;
     if (cast && (!published || published.id !== cast)) throw stale();
@@ -197,6 +216,7 @@ export class ReadingPlanDiffs {
       generation: initial?.generation ?? 0,
       previous: previous?.id ?? null,
       before: this.objectSummary(previous),
+      ...(previous?.plan_id === target.id && physical(previous).manifest_id && { beforeParts: this.objectParts(previous) }),
       reuse: [],
       missing: [],
       replace: [],
@@ -365,9 +385,15 @@ export class ReadingPlanDiffs {
       if (reviewed.input_digest !== plan.input_digest) throw stale();
     }
     const previous = base.cast_revision_id ? this.store.active(plan, base.cast_revision_id) : undefined;
-    if ((previous?.id ?? null) !== op.previous || (checkObjects && op.before !== this.objectSummary(previous)))
-      throw stale();
-    return { base, previous, plan };
+    if ((previous?.id ?? null) !== op.previous) throw stale();
+    let additions: Set<string> | undefined;
+    if (checkObjects) {
+      if (previous?.plan_id === plan.id && op.beforeParts) {
+        additions = this.compatibleAdditions(op.beforeParts, this.objectParts(previous),
+          new Set(op.skip.map((position) => keyOf(plan.parts[position]!))));
+      } else if (op.before !== this.objectSummary(previous)) throw stale();
+    }
+    return { base, previous, plan, additions };
   }
   apply(admin: User, bookId: string, diffId: string, jobs: AudioJobs) {
     return atomic(this.db, () => {
@@ -379,7 +405,7 @@ export class ReadingPlanDiffs {
       const operations = JSON.parse(row.operations_json) as Compare[];
       const validated = operations.map((op) => this.validate(row, op, true));
       for (const [i, op] of operations.entries()) {
-        const { base, plan, previous } = validated[i];
+        const { base, plan, previous, additions } = validated[i];
         if (!base.cast_revision_id) {
           this.store.drafts.publish(bookId, op.ordinal, base.draft_id, base.dictionary_revision_id);
           this.store.advance(plan);
@@ -405,7 +431,7 @@ export class ReadingPlanDiffs {
         for (const position of op.skip) skip.run(1, m.id, position);
         for (const position of op.independent) skip.run(2, m.id, position);
         if (op.replace.length || op.missing.length) targets.push({ ordinal: op.ordinal, manifest_id: m.id });
-        else this.publish(row, op, m, plan, previous);
+        else this.publish(row, op, m, plan, previous, additions);
       }
       const job_id = targets.length ? jobs.queuePlanDiff(admin, bookId, diffId, targets).id : null;
       this.db
@@ -414,8 +440,16 @@ export class ReadingPlanDiffs {
       return { job_id };
     });
   }
-  private publish(row: DiffRow, op: Compare, m: Manifest, plan: Plan, previous?: Manifest) {
+  private publish(row: DiffRow, op: Compare, m: Manifest, plan: Plan, previous?: Manifest, additions?: Set<string>) {
     const skip = new Set(op.skip);
+    for (const position of op.skip) {
+      const part = plan.parts[position]!;
+      if (previous && additions?.has(keyOf(part))) {
+        const to = this.store.key(m, part);
+        if (this.store.audio.lookup(to) || !this.store.audio.copyPart(this.store.key(previous, part), to, false)) throw stale();
+        skip.delete(position);
+      }
+    }
     const keys = plan.parts.filter((p) => !skip.has(p.position)).map((p) => this.store.key(m, p));
     if (
       !keys.every((k) => this.store.audio.lookup(k)) ||
@@ -434,11 +468,11 @@ export class ReadingPlanDiffs {
       throw stale();
     const op = (JSON.parse(row.operations_json) as Compare[]).find((o) => o.ordinal === chapter.chapter_ordinal);
     if (!op || op.planId !== chapter.plan_revision_id) throw stale();
-    const { plan, previous } = this.validate(row, op, publish);
+    const { plan, previous, additions } = this.validate(row, op, publish);
     if (publish) {
       const m = this.store.manifest(chapter.manifest_id);
       if (m.state !== 'staging' || m.plan_id !== plan.id || m.parent_id !== op.previous) throw stale();
-      this.publish(row, op, m, plan, previous);
+      this.publish(row, op, m, plan, previous, additions);
       if (
         !this.db
           .prepare('SELECT 1 FROM audio_job_chapters WHERE job_id=? AND completed=0 AND ordinal<>?')
@@ -461,6 +495,9 @@ export class ReadingPlanDiffs {
     const plan = this.store.load(prev.plan_id);
     if (prev.state !== 'active') throw stale();
     const next = this.store.createManifest(plan, prev.cast_revision_id, 'staging', prev.id);
+    // While staging, save the predecessor dependencies in the snapshot field. Activation clears it.
+    this.db.prepare('UPDATE tts_audio_manifests SET retained_ready_json = ? WHERE id = ?')
+      .run(JSON.stringify(this.objectParts(prev)), next.id);
     const selected = new Set(input.anchors.map(keyOf));
     for (const part of plan.parts) {
       if (selected.has(keyOf(part))) continue;
@@ -481,16 +518,20 @@ export class ReadingPlanDiffs {
     )
       return false;
     const selected = new Set(input.anchors.map(keyOf));
-    for (const p of this.store.load(next.plan_id).parts) {
-      const clip = this.store.audio.lookup(this.store.key(next, p));
-      if (selected.has(keyOf(p))) {
+    const parts = this.store.load(next.plan_id).parts;
+    if (!next.retained_ready_json) return false;
+    const current = this.objectParts(prev);
+    this.compatibleAdditions(JSON.parse(next.retained_ready_json), current,
+      new Set(parts.map(keyOf).filter((key) => !selected.has(key))));
+    for (const p of parts) {
+      const key = keyOf(p);
+      const to = this.store.key(next, p);
+      const clip = this.store.audio.lookup(to);
+      if (selected.has(key)) {
         if (!clip || clip.actual_voice_id !== input.actualVoiceId) return false;
-      } else if (
-        !clip &&
-        this.store.audio.lookup(this.store.key(prev, p)) &&
-        !this.store.audio.copyPart(this.store.key(prev, p), this.store.key(next, p), false)
-      )
+      } else if (!clip && current[key] && !this.store.audio.copyPart(this.store.key(prev, p), to, false)) {
         return false;
+      }
     }
     this.store.activate(next, prev);
     return true;

@@ -627,7 +627,7 @@ export function AdminBookCast({
       setSuggested(undefined);
       setRecent(rememberCastRecents(castRecentVoices(next)));
       setConfirm(undefined);
-      setNotice('分角色朗读已启用。符合条件的章节会进入预生成队列。');
+      setNotice('分角色朗读已启用。');
     } catch (failure) {
       const reconciled = await reconcileAfterConflict(failure);
       setConfirmError(reconciled ?? castError(failure, '发布配音未完成，请重试。'));
@@ -918,7 +918,7 @@ export function AdminBookCast({
                       {data.draft
                         ? dirty
                           ? '请先保存各行改动和换声设置。'
-                          : '启用后，读者可选择分角色；符合条件的章节会进入预生成队列。'
+                          : '启用后，读者可选择分角色。'
                         : '可先逐行保存旁白和角色配音。保存旁白后即可保存角色。'}
                     </p>
                   </div>
@@ -1067,7 +1067,7 @@ export function AdminBookCast({
                     className='pbs-admin-button'
                     href={`#audio-jobs/${encodeURIComponent(book.id)}`}
                   >
-                    音频预生成
+                    音频库存
                   </a>
                 </div>
               </details>
@@ -1086,7 +1086,7 @@ export function AdminBookCast({
             <CastDialog
               open={confirm === 'publish'}
               title={publishLabel}
-              description='读者可在播放器选择分角色，符合条件的章节会进入预生成队列。'
+              description='读者可在播放器选择分角色。'
               onClose={() => {
                 if (!publishing) {
                   setConfirm(undefined);

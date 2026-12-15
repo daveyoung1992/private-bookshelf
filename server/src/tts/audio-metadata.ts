@@ -2,7 +2,7 @@ import type { BigIntStats } from 'node:fs';
 import type { DatabaseSync } from 'node:sqlite';
 import { indexWav } from './virtual-wav.ts';
 
-export const AUDIO_VALIDATION_VERSION = 1;
+export const AUDIO_VALIDATION_VERSION = 2;
 
 export type AudioMetadata = {
   status: 'ready' | 'unsupported' | 'corrupt';
@@ -54,8 +54,11 @@ export function audioFileIdentity(stat: BigIntStats): string {
 }
 
 export function inspectAudio(bytes: Buffer): AudioMetadata {
-  // Shared audio can contain other containers and legacy payloads.
-  if (bytes.toString('latin1', 0, 4) !== 'RIFF') return { status: 'unsupported' };
+  // Previous deployments stored other containers which can still serve individual clips.
+  if (bytes.toString('latin1', 0, 4) !== 'RIFF') {
+    const prefix = bytes.toString('utf8', 0, 64).trimStart();
+    return { status: bytes.length === 0 || /^[<{\[]/u.test(prefix) ? 'corrupt' : 'unsupported' };
+  }
   if (bytes.length >= 12 && bytes.toString('latin1', 8, 12) !== 'WAVE') return { status: 'unsupported' };
   try {
     const { offset, length } = indexWav(bytes);

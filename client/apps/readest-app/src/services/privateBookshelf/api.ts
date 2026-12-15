@@ -17,7 +17,7 @@ import type {
   AnalysisResult, Book, Capabilities, CastBinding, Chapter, ChapterRef,
   AccessPreview, AccessSettings, AdminBook, AdminUser, BookCategory, BookDeletionInput, BookGroup, BookVersions, CleanupProfile, CleanupProfileInput,
   AiAccount, AiAccountConfig, AiAccountConfigInput, AiBookPolicy, AiCatalogAccount, AiJob, AiJobAction, AiJobDetail, AiModel, AiProbe, AiRevision, AiSelection,
-  AudioCleanupResult, AudioJob, AudioJobAction, AudioJobScope, AudioStorage, AuditFilters, AuditPage,
+  AudioCleanupResult, AudioInventoryItem, AudioJob, AudioJobAction, AudioJobScope, AudioStorage, AuditFilters, AuditPage,
   BookAudioPage, BookCastActivity, BookCastAdmin, BookCastAvailability, BookCastBindingInput, BookCastDraftInput, BookCastPlan, BookCastPlanInput, BookCastRangeInput, BookCastRegeneration,
   EpubImportPreview, ImportedBook, ProviderUsageConfig, ProviderUsageConfigInput, ProviderUsageSnapshot,
   PublicUser, ReaderStatePatch, ReaderStateSnapshot, SpeakOptions, SpeechPlan, SpeechPlanInput, TxtCleanupRule, TxtImportPreview, TxtPreviewSettings, Voice,
@@ -337,10 +337,10 @@ export class PrivateBookshelfApi {
   }
 
   /** Returns audio bytes + content type. Never returns provider internals. */
-  speak(options: SpeakOptions): Promise<{ audio: ArrayBuffer; contentType: string; provider?: string }> {
+  speak(options: SpeakOptions, onDispatch?: () => void): Promise<{ audio: ArrayBuffer; contentType: string; provider?: string }> {
     const body = speechBody(options);
     if (options.segmentId) body['segment_id'] = options.segmentId;
-    return this.synthesize('/api/tts/speak', body, options.signal);
+    return this.synthesize('/api/tts/speak', body, options.signal, onDispatch);
   }
 
   planSpeech(bookId: string, input: SpeechPlanInput, signal: AbortSignal): Promise<SpeechPlan> {
@@ -363,13 +363,14 @@ export class PrivateBookshelfApi {
     return response.body;
   }
 
-  private async synthesisResponse(path: string, body: Record<string, unknown>, signal?: AbortSignal) {
+  private async synthesisResponse(path: string, body: Record<string, unknown>, signal?: AbortSignal, onDispatch?: () => void) {
     let session = this.getSession();
     if (session?.accessExpiresAt && session.accessExpiresAt - Date.now() < 5000) {
       session = await this.refresh(session);
     }
     if (!session) throw new ApiError(401, 'authentication required');
     signal?.throwIfAborted();
+    onDispatch?.();
     const response = await this.fetchImpl(apiUrl(this.host, path), {
       method: 'POST',
       headers: {
@@ -384,15 +385,17 @@ export class PrivateBookshelfApi {
     return response;
   }
 
-  private async synthesize(path: string, body: Record<string, unknown>, signal?: AbortSignal) {
-    const response = await this.synthesisResponse(path, body, signal);
+  private async synthesize(path: string, body: Record<string, unknown>, signal?: AbortSignal, onDispatch?: () => void) {
+    const response = await this.synthesisResponse(path, body, signal, onDispatch);
     const provider = response.headers.get('x-tts-provider');
     const localRate = response.headers.get('x-pbs-audio-rate') === 'client';
+    const audioSource = response.headers.get('x-pbs-audio-source');
     return {
       audio: await response.arrayBuffer(),
       contentType: response.headers.get('content-type') ?? 'application/octet-stream',
       ...(provider ? { provider } : {}),
       ...(localRate ? { localRate } : {}),
+      ...(audioSource === 'shared' || audioSource === 'live' ? { cacheHit: audioSource === 'shared' } : {}),
     };
   }
 
@@ -737,7 +740,7 @@ export class PrivateBookshelfApi {
 
   async postPlaybackActivity(sid: string, input: {
     sequence: number; state: 'playing' | 'paused' | 'completed' | 'ended';
-    position_sample: number; played_ms: number; intervals: number[][];
+    position_sample: number; played_ms: number; intervals: number[][]; rate: number;
   }, signal?: AbortSignal): Promise<void> {
     await this.request(`/api/playback-sessions/${encodeURIComponent(sid)}/activity`, {
       method: 'POST', body: JSON.stringify(input), signal, cache: 'no-store', redirect: 'error',
@@ -770,13 +773,13 @@ export class PrivateBookshelfApi {
 
   speakBookCast(bookId: string, input: BookCastRangeInput & {
     cast_revision_id: string; playback_id: string; sentence_start: number; rate: number;
-  }, signal: AbortSignal) {
+  }, signal: AbortSignal, onDispatch?: () => void) {
     const { content_version, chapter_ordinal, source, start, end, cast_revision_id, playback_id,
       sentence_start, rate, plan_revision_id, manifest_id } = input;
     return this.synthesize(`/api/books/${encodeURIComponent(bookId)}/book-cast/speak`, {
       content_version, chapter_ordinal, source, start, end, cast_revision_id, playback_id, sentence_start, rate,
       plan_revision_id, manifest_id,
-    }, signal);
+    }, signal, onDispatch);
   }
 
   readingPlanAdmin<T>(bookId: string, tail: string, init: RequestInit = {}, query?: Record<string, string>): Promise<T> {
@@ -864,9 +867,18 @@ export class PrivateBookshelfApi {
     return (await this.request<{ job: AudioJob }>(`/api/admin/tts/audio-jobs/${encodeURIComponent(id)}`, { cache: 'no-store' })).job;
   }
 
+  async adminAudioInventory(): Promise<AudioInventoryItem[]> {
+    return (await this.request<{ inventory: AudioInventoryItem[] }>('/api/admin/tts/inventory', { cache: 'no-store' })).inventory;
+  }
+
+  async adminAudioInventoryAction(bookId: string, action: 'pause' | 'resume'): Promise<AudioInventoryItem[]> {
+    return (await this.request<{ inventory: AudioInventoryItem[] }>(`/api/admin/tts/inventory/${encodeURIComponent(bookId)}/${action}`, {
+      method: 'POST', redirect: 'error',
+    })).inventory;
+  }
+
   async adminStartAudioJob(bookId: string, scope: AudioJobScope): Promise<AudioJob> {
-    const selection = scope.mode === 'first' ? { kind: 'first', count: scope.first }
-      : scope.mode === 'range' ? { kind: 'range', start: scope.start, end: scope.end } : { kind: 'all' };
+    const selection = { kind: 'range', start: scope.start, end: scope.end };
     return (await this.request<{ job: AudioJob }>('/api/admin/tts/audio-jobs', {
       method: 'POST', body: JSON.stringify({ book_id: bookId, selection }),
     })).job;

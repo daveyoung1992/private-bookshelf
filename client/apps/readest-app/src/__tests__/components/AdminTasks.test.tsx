@@ -47,7 +47,7 @@ test('routes supplemental reading analysis and audio work to their own admin ent
   render(<AdminTasks load={load} />);
   expect((await screen.findByRole('link', { name: '查看朗读补分析' })).getAttribute('href'))
     .toBe('#books/book%2F1/audio/reading-plan/r%2F1');
-  expect(screen.getByRole('link', { name: '查看预生成任务' }).getAttribute('href')).toBe('#audio-jobs/book%2F1');
+  expect(screen.getByRole('link', { name: '查看音频库存' }).getAttribute('href')).toBe('#audio-jobs/book%2F1');
   expect(screen.getByText('上次生成中断。')).toBeTruthy();
   expect(screen.queryByRole('link', { name: /处理对账|处理重发/ })).toBeNull();
   expect(screen.queryByRole('link', { name: '查看分析任务' })).toBeNull();

@@ -15,6 +15,7 @@ export class ChapterAudioPlayer {
   private readonly mark: (part: VirtualPart) => void;
   private readonly state: (playing: boolean) => void;
   private active = false;
+  private started = false;
   private lastPart = -1;
   private previous?: number;
   private playedMs = 0;
@@ -95,8 +96,6 @@ export class ChapterAudioPlayer {
       this.playedMs += (now - this.previous) / 24 / this.rate;
     }
     this.previous = now;
-    if (!this.player.ended && this.desired && this.canAdvance() &&
-        this.media.duration - now / HZ <= 60 * this.rate) this.media.prepareNext?.();
     const part = this.partAt(now);
     if (part.index !== this.lastPart && !this.player.ended) {
       this.lastPart = part.index;
@@ -104,10 +103,17 @@ export class ChapterAudioPlayer {
     }
   }
 
+  private prepareNext() {
+    if (this.active && this.desired && !this.seeking && !this.player.seeking && !this.player.paused &&
+        !this.player.ended && this.canAdvance() && this.media.duration - this.sample() / HZ <= 60 * this.rate) {
+      this.media.prepareNext?.();
+    }
+  }
+
   private async report(state: Activity) {
     const intervals = this.intervals.splice(0, 256);
     try {
-      await this.session.activity(state, this.sample(), Math.round(this.playedMs), intervals);
+      await this.session.activity(state, this.sample(), Math.round(this.playedMs), intervals, this.rate, this.media.sid);
     } catch (error) {
       this.intervals.unshift(...intervals);
       throw error;
@@ -118,11 +124,14 @@ export class ChapterAudioPlayer {
     this.observe();
     this.player.playbackRate = rate;
     this.rate = rate;
+    if (this.media.duration - this.sample() / HZ > 60 * rate) this.media.cancelPreparation?.();
+    else this.prepareNext();
   }
 
   seek(seconds: number) {
     if (!Number.isFinite(seconds) || this.disposed) return false;
     this.observe();
+    this.media.cancelPreparation?.();
     this.previous = undefined;
     this.seeking = true;
     const target = Math.round(Math.max(0, Math.min(seconds, this.media.duration)) * HZ);
@@ -149,6 +158,7 @@ export class ChapterAudioPlayer {
   pause() {
     this.desired = false;
     this.reconnect?.abort();
+    this.media.cancelPreparation?.();
     this.player.pause();
   }
 
@@ -172,6 +182,7 @@ export class ChapterAudioPlayer {
         this.playedMs = 0;
         this.intervals = [];
         this.previous = undefined;
+        this.started = false;
         this.pausedAt = undefined;
       } catch (error) {
         if (!request.signal.aborted) this.fail?.(error);
@@ -206,27 +217,48 @@ export class ChapterAudioPlayer {
           try { handler(); } catch (e) { reject(e); }
         }, { signal: events.signal });
         signal.throwIfAborted();
-        signal.addEventListener('abort', () => reject(signal.reason), { once: true, signal: events.signal });
         const notify = (state: Activity) => { void this.report(state).catch(reject); };
+        signal.addEventListener('abort', () => {
+          this.desired = false;
+          this.observe();
+          if (this.started && !player.ended) notify('ended');
+          reject(signal.reason);
+        }, { once: true, signal: events.signal });
         listen('playing', () => {
-          if (!this.desired || signal.aborted) { player.pause(); return; }
-          this.active = true;
+          if (!this.desired || signal.aborted || player.paused) { player.pause(); return; }
+          if (this.active) return;
+          this.active = this.started = true;
           this.pausedAt = undefined;
           this.state(true);
           this.observe();
           notify('playing');
+          this.prepareNext();
         });
-        listen('timeupdate', () => this.observe());
+        listen('timeupdate', () => {
+          this.observe();
+          this.prepareNext();
+        });
+        listen('waiting', () => {
+          this.observe();
+          this.previous = undefined;
+          this.active = false;
+        });
         listen('seeking', () => { this.seeking = true; this.previous = undefined; });
-        listen('seeked', () => { this.seeking = false; this.observe(); });
+        listen('seeked', () => {
+          this.seeking = false;
+          this.observe();
+          if (this.started && !signal.aborted) notify(player.paused || !this.desired ? 'paused' : 'playing');
+          this.prepareNext();
+        });
         listen('pause', () => {
           if (player.ended || !player.paused || player.error || this.switching) return;
           this.observe();
           this.previous = undefined;
           this.active = this.desired = false;
+          this.media.cancelPreparation?.();
           this.pausedAt = Date.now();
           this.state(false);
-          notify('paused');
+          if (this.started) notify('paused');
         });
         // Some WebKit versions bypass the worker for native media despite a successful fetch probe.
         // Keep the same element and recover exactly once via the authenticated complete WAV.
@@ -255,7 +287,9 @@ export class ChapterAudioPlayer {
           resolve();
         });
         heartbeat = setInterval(() => {
-          if (this.active && !player.paused) { this.observe(); notify('playing'); }
+          if (!this.active || player.paused || this.seeking || player.seeking || signal.aborted) return;
+          this.observe();
+          if (this.intervals.length > 0) notify('playing');
         }, 30_000);
         void player.play().catch(error => {
           if (this.desired && !this.active && !signal.aborted) {
@@ -266,7 +300,7 @@ export class ChapterAudioPlayer {
         });
       });
       signal.throwIfAborted();
-      await this.report('completed'); // The server alone determines whether all required audio was heard.
+      if (this.started) await this.report('completed'); // Server validates the reported coverage.
     } finally {
       this.disposed = true;
       this.fallbackRequest.abort();

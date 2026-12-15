@@ -4,6 +4,7 @@ import { open } from 'node:fs/promises';
 import { pipeline } from 'node:stream/promises';
 import { readableBook, listVisibleBooks } from "./acl.ts";
 import type { PlaybackSessions } from './tts/playback-sessions.ts';
+import type { AudioInventory } from './tts/audio-inventory.ts';
 import { bearerToken, Sessions } from "./auth.ts";
 import type { Config } from "./config.ts";
 import {
@@ -103,6 +104,7 @@ type Ctx = {
   sharedAudio: SharedAudio;
   castAudio: CastAudio | null;
   audioJobs: AudioJobs;
+  inventory: AudioInventory;
   url: URL;
   user: User | null;
   body: unknown;
@@ -317,6 +319,10 @@ export function createHandler(ctxBase: Omit<Ctx, "req" | "res" | "url" | "user" 
         const status = code === 'speech_too_long' || code === 'pronunciation_unsupported' ? 422
           : code === 'voice_not_found' || code === 'unsupported_format' ? 400
           : code === 'rate_limit' || code === 'quota' ? 429 : 503;
+        if (error.retryAt) {
+          const remaining = Date.parse(error.retryAt) - Date.now();
+          if (Number.isFinite(remaining)) res.setHeader('Retry-After', Math.max(0, Math.ceil(remaining / 1000)));
+        }
         json(res, status, { error: 'speech unavailable', code });
       } else if (error instanceof BookCastError) {
         json(res, error.status, { error: error.code === 'content_changed' ? 'book content version changed' : error.code, code: error.code });
@@ -711,7 +717,7 @@ async function routeCastPreview(ctx: Ctx, method: string, bookId: string, admin:
     }
   };
   const result = await ttsRouter.speak({ voiceId: voice_id, bookId, userId: admin.id, text: content, rate: 1,
-    format: DEFAULT_FORMAT, signal: responseSignal(res), castAssigned: true, beforeAttempt });
+    format: DEFAULT_FORMAT, signal: responseSignal(res), castAssigned: true, preview: true, beforeAttempt });
   recordUsage(db, admin.id, result.provider, chars);
   recordAudit(db, { actor_id: admin.id, actor_username: admin.username, action: 'admin.tts.cast.preview',
     target: bookId, outcome: 'success', detail: `chars=${chars}` });
@@ -784,12 +790,31 @@ async function routeTtsAdmin(ctx: Ctx, method: string, path: string) {
     })) });
     return;
   }
+  if (section === 'inventory') {
+    res.setHeader('Cache-Control', 'no-store');
+    if (parts.length === 1 && method === 'GET') {
+      json(res, 200, { inventory: ctx.inventory.list() });
+      return;
+    }
+    if (parts.length === 3 && id && method === 'POST' && (action === 'pause' || action === 'resume')) {
+      if (!ctx.inventory.list().some(row => row.book_id === id)) throw new HttpError(404, 'inventory not found');
+      atomic(db, () => {
+        ctx.audioJobs.setInventoryPaused(id, action === 'pause');
+        audit(`inventory.${action}`, id);
+      });
+      json(res, 200, { inventory: ctx.inventory.list() });
+      return;
+    }
+    throw new HttpError(404, 'not found');
+  }
   if (section === 'audio-jobs' && !id && method === 'GET') {
     json(res, 200, { jobs: ctx.audioJobs.list({ book_id: ctx.url.searchParams.get('book_id') ?? undefined }) });
     return;
   }
   if (section === 'audio-jobs' && !id && method === 'POST') {
-    const job = ctx.audioJobs.create(admin, objectBody(ctx));
+    const body = objectBody(ctx);
+    if ((body.selection as { kind?: unknown } | undefined)?.kind !== 'range') throw new AudioJobError('invalid_selection', 400);
+    const job = ctx.audioJobs.create(admin, body);
     audit('audio_job.create', job.id);
     json(res, 202, { job });
     return;
@@ -875,7 +900,7 @@ async function routeTtsAdmin(ctx: Ctx, method: string, path: string) {
     else if (method === 'PUT') {
       const { publish, ...draft } = objectBody(ctx);
       if (publish !== undefined && typeof publish !== 'boolean') throw new BookCastError('invalid_cast', 400);
-      const result = ctx.bookCast.saveDraft(id, draft, { publish });
+      const result = ctx.bookCast.saveDraft(id, draft, { publish: publish === true });
       if (publish) enqueueConfirmedAudio(ctx, admin, id);
       audit(publish ? 'cast.publish' : 'cast.draft', id);
       json(res, 200, result);
@@ -925,7 +950,9 @@ async function routeTtsAdmin(ctx: Ctx, method: string, path: string) {
     const { voice_id } = objectBody(ctx);
     if (typeof voice_id !== 'string' || !voice_id || voice_id.length > 160) throw new HttpError(400, 'invalid voice_id');
     const result = await ttsRouter.speak({ voiceId: voice_id, bookId: null, userId: admin.id, text: TTS_PREVIEW,
-      rate: 1, format: DEFAULT_FORMAT, signal: responseSignal(res), admin: true });
+      rate: 1, format: DEFAULT_FORMAT, signal: responseSignal(res), admin: true, preview: true,
+      beforeAttempt: () => assertCurrentAdmin(ctx, admin) });
+    assertCurrentAdmin(ctx, admin);
     audit('voice.preview', voice_id);
     replyAudio(res, result);
     return;
@@ -1549,8 +1576,18 @@ async function routeBook(ctx: Ctx, method: string, bookId: string, tail: string)
     const token = { content_version, cast_revision_id };
     const process = ctx.playback.compat(ctx.req, bookId, user, playback_id, chapter_ordinal);
     atomic(db,()=>{
+      const sessionId = process?.id ?? playback_id.toLowerCase();
+      // A client-supplied playback ID alone must not create inventory demand.
+      const hasLease = activity.sequence !== undefined && db.prepare(`SELECT 1 FROM tts_plan_sessions
+        WHERE book_id=? AND user_id=? AND playback_id=? AND mode='cast' AND chapter_ordinal=?
+          AND content_version=? AND cast_revision_id=? AND expires>?`)
+        .get(bookId, user.id, playback_id.toLowerCase(), chapter_ordinal, content_version, cast_revision_id, Date.now());
+      const progress = !hasLease ? undefined : ctx.playback.progress.report({
+        book_id: bookId, user_id: user.id, session_id: sessionId, ordinal: chapter_ordinal, ...token,
+      }, playback_id.toLowerCase(), state, activity, true);
+      if (progress?.duplicate) return;
       if (state === 'completed') {
-        const finished = ctx.sharedAudio.finish(bookId, user.id, playback_id, chapter_ordinal, token);
+        const finished = progress?.covered && ctx.sharedAudio.finish(bookId, user.id, playback_id, chapter_ordinal, token);
         if (finished && process && typeof activity.manifest_id === 'string') {
           db.prepare('INSERT OR IGNORE INTO tts_plan_finished VALUES(?,?,?,?)').run(bookId, user.id, process.id, activity.manifest_id);
         }
@@ -1781,12 +1818,6 @@ async function routeBookCast(ctx: Ctx, bookId: string, user: User, speak: boolea
   const canUseVoice = (voice: string | null) => !retainVoice || previous?.voiceId === voice;
   const send = (audio: SynthesisResult, actualVoiceId: string | null, cacheHit: boolean) => {
     beforeAttempt();
-    atomic(db,()=>{
-      ctx.reading.activity(binding,claim,token.cast_revision_id,'playing');
-      bookCast.readerActivity(user, bookId, token, playback_id, range.chapter_ordinal, 'playing');
-      sharedAudio.touch(bookId, user.id, process?.id ?? playback_id, range.chapter_ordinal, token);
-    });
-    sharedAudio.recordPlayback(key, user.id, { cacheHit, durationMs: wavDuration(audio.audio) });
     if (actualVoiceId) castPlayback.put(affinity, roleKey, { voiceId: actualVoiceId, sentenceStart: sentence });
     res.setHeader('X-PBS-Audio-Rate', 'client');
     res.setHeader('X-PBS-Audio-Source', cacheHit ? 'shared' : 'live');
@@ -1815,7 +1846,6 @@ async function routeBookCast(ctx: Ctx, bookId: string, user: User, speak: boolea
   if (ctx.config.ttsMonthlyCharLimit > 0 && monthlyCharsUsed(db, user.id) + chars > ctx.config.ttsMonthlyCharLimit) {
     throw new HttpError(429, 'monthly TTS character budget exceeded');
   }
-  sharedAudio.touch(bookId, user.id, process?.id ?? playback_id, range.chapter_ordinal, token);
   const pinned = result.cacheable === false ? undefined : sharedAudio.chapterVoice(storageKey, roleKey)?.actual_voice_id;
   const request = {
     voiceId: part.voice_id, bookId, userId: user.id, text, rate: 1, format: DEFAULT_FORMAT, castAssigned: true,
@@ -1832,33 +1862,21 @@ async function routeBookCast(ctx: Ctx, bookId: string, user: User, speak: boolea
     .filter(({ account }) => ttsSettings.canSendBook(bookId, account.id)) ?? [];
   if (castAudio && !target.temporary && target.manifest?.state==='active' && storageKey.cast_revision_id === key.cast_revision_id && result.cacheable !== false && !cached &&
       (!retainVoice || pinned === previous?.voiceId) &&
-      (sharedAudio.isWriting(key) || (candidates.length > 0 && candidates.every(({ account }) => account.allowStorage)))) {
+      candidates.some(({ account }) => account.allowStorage)) {
     try {
       const { audio, cacheHit } = await castAudio.generateShared(key, role, request, onSynthesis);
-      if (canUseVoice(audio.actualVoiceId)) {
-        send(audio, audio.actualVoiceId, cacheHit);
-        return;
-      }
+      if (!canUseVoice(audio.actualVoiceId)) throw new AudioJobError('voice_pin_mismatch', 409);
+      send(audio, audio.actualVoiceId, cacheHit);
+      return;
     } catch (error) {
-      const noSpace = error instanceof AudioJobError && error.code==='storage_full' && !sharedAudio.pendingWork(key);
-      if (!noSpace && (!(error instanceof ManagedTtsRoutingError) || error.code !== 'no_candidate')) throw error;
+      // Only a pre-dispatch rejection may select a non-storing real-time candidate.
+      if (!(error instanceof ManagedTtsRoutingError) || error.code !== 'no_candidate' ||
+          !candidates.some(({ account }) => !account.allowStorage)) throw error;
     }
   }
   const audio = await ttsRouter.speak(request);
   onSynthesis(audio);
   send(audio, audio.actualVoiceId, false);
-}
-
-function wavDuration(audio: Buffer): number {
-  let bytesPerSecond = 0;
-  for (let offset = 12; offset + 8 <= audio.length;) {
-    const size = audio.readUInt32LE(offset + 4);
-    const type = audio.toString('ascii', offset, offset + 4);
-    if (type === 'fmt ' && size >= 16 && offset + 24 <= audio.length) bytesPerSecond = audio.readUInt32LE(offset + 16);
-    if (type === 'data' && bytesPerSecond > 0) return Math.round(Math.min(size, audio.length - offset - 8) * 1000 / bytesPerSecond);
-    offset += 8 + size + (size % 2);
-  }
-  return 0;
 }
 
 const SPEECH_ANCHOR_FIELDS = new Set([
@@ -1917,9 +1935,9 @@ async function routeSpeak(ctx: Ctx, streaming: boolean): Promise<void> {
 
   // Recheck the shared ACL and content version before every provider attempt and audio delivery.
   const checkBook = () => {
-    if (bookId === null) return;
     const current = ctx.sessions.authenticate(bearerToken(req.headers.authorization));
     if (current?.id !== user.id) throw new HttpError(401, 'authentication required');
+    if (bookId === null) return;
     const book = readableBook(db, current, bookId);
     if (!book) {
       recordAudit(db, {
@@ -1954,7 +1972,7 @@ async function routeSpeak(ctx: Ctx, streaming: boolean): Promise<void> {
   };
   const selected = binding && anchor ? ctx.reading.resolve(binding,anchor,{plan_revision_id:body.plan_revision_id}).part : undefined;
   const reading = selected ? {start:selected.start,marks:selected.pronunciations}:undefined;
-  const request = { voiceId, bookId, userId: user.id, text, reading, rate, format, signal, beforeAttempt: checkBook };
+  const request = { voiceId, bookId, userId: user.id, text, reading, rate, format, signal, preview: bookId === null, beforeAttempt: checkBook };
   if (streaming && ttsRouter) {
     await ttsRouter.speakStream(request, (audio) => relayPcm(res, audio, signal, checkBook));
     track('azure');

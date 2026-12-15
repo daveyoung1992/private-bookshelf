@@ -39,6 +39,30 @@ const DIRECT_TTS_CONNECTIONS = {
   speechify: { endpoint: SPEECHIFY_TTS_ENDPOINT, model: "simba-3.5" },
 } as const;
 
+/** Known provider-model billing capability. Unknown models are never treated as free. */
+export type TtsModelBilling = 'free' | 'paid' | 'unknown';
+
+export function ttsModelBilling(provider: TtsConnection["provider"] | string, model?: string): TtsModelBilling {
+  switch (provider) {
+    case "mock":
+    case "qwen": return "free";
+    case "fish": {
+      const resolved = model ?? DIRECT_TTS_CONNECTIONS.fish.model;
+      if (resolved === "s3-pro-free") return "free";
+      if (resolved === "s3-pro") return "paid";
+      return "unknown";
+    }
+    case "speechify":
+      return model === "simba-3.5" || model === "simba-3.2" ? "paid" : "unknown";
+    case "azure": return "unknown";
+    default: return "unknown";
+  }
+}
+
+export function isFreeTtsModel(provider: TtsConnection["provider"] | string, model?: string): boolean {
+  return ttsModelBilling(provider, model) === "free";
+}
+
 export type TtsVoiceVisibility = typeof VISIBILITIES[number];
 export type TtsRouting = typeof ROUTING_MODES[number];
 export type TtsGroupMember = { voice_id: string; weight: number };
@@ -376,6 +400,9 @@ function parseAccount(
   }
   const billing = input.billing === undefined ? "auto" : choice(input.billing, BILLING_MODES, `${path}.billing`, fail);
   const connection = parseConnection(input, provider, local, path, fail, credential.key, credential.field);
+  if (free && ttsModelBilling(provider, "model" in connection ? connection.model : undefined) === "paid") {
+    fail(`${path}.free cannot be enabled for a paid model`);
+  }
   // Scope quota holds to the configured destination and credential reference.
   const connectionKey = createHash("sha256")
     .update(JSON.stringify([provider, local, connectionTarget(connection), credential.reference])).digest("hex");
@@ -697,6 +724,7 @@ export class ManagedTtsSettings implements ManagedRoutingSettings<TtsRouterAccou
     const entry = this.#voices.get(id);
     if (!entry) return null;
     const visibility = this.#visibility(entry);
+    const connection = entry.parent.connection;
     return {
       ...entry.voice,
       formats: [...entry.voice.formats],
@@ -704,7 +732,7 @@ export class ManagedTtsSettings implements ManagedRoutingSettings<TtsRouterAccou
       visibility: ROUTER_VISIBILITY[visibility],
       pronunciation: entry.pronunciation && { ...entry.pronunciation },
       enabled: visibility !== "off" && this.#accountEnabled(entry.parent.account.id),
-      free: entry.parent.account.free,
+      free: isFreeTtsModel(entry.parent.account.provider, "model" in connection ? connection.model : undefined),
     };
   }
 
@@ -949,6 +977,9 @@ export class ManagedTtsSettings implements ManagedRoutingSettings<TtsRouterAccou
     const { account, connection } = entry.parent;
     const visibility = this.#visibility(entry);
     if (visibility === "off" || (!inGroup && visibility !== "public") || !this.#accountEnabled(account.id)) return null;
+    if (account.free && ttsModelBilling(account.provider, "model" in connection ? connection.model : undefined) === "paid") {
+      return null;
+    }
     return {
       account: { ...account }, connection: { ...connection }, weight,
       voice: { ...entry.voice, formats: [...entry.voice.formats] }, maxTextCodepoints: maxTextCodepoints(account.provider),

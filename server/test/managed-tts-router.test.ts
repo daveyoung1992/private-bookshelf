@@ -6,11 +6,11 @@ import { DatabaseSync } from 'node:sqlite';
 import { test, type TestContext } from 'node:test';
 import { DEFAULT_FORMAT, TTS_STREAM_CONTENT_TYPE, TTS_STREAM_FORMAT } from '../src/tts/formats.ts';
 import {
-  ManagedTtsRouter, ManagedTtsRoutingError, type ManagedRoutingAccount, type ManagedRoutingGroup,
+  ManagedTtsRouter, ManagedTtsRoutingError, SINGLE_SLOT_IMMEDIATE_GRACE_MS, type ManagedRoutingAccount, type ManagedRoutingGroup,
   type ManagedRoutingVoice, type ManagedRouterOptions, type ManagedSpeakRequest,
 } from '../src/tts/managed-router.ts';
 import { TtsProviderError, type SynthesisResult } from '../src/tts/provider.ts';
-import { insertTtsAttempt, TTS_RESERVATION_MS, type TtsQuotaFile } from '../src/tts/tts-quota.ts';
+import { insertTtsAttempt, recoverExpiredTtsReservations, TTS_RESERVATION_MS, type TtsQuotaFile } from '../src/tts/tts-quota.ts';
 import { listTtsAttemptUsage, trackUnmanagedTtsAttempt, TtsUsageError } from '../src/tts/usage.ts';
 import { assertTtsPlanWorkDispatchable, commitTtsPlanWork, failTtsPlanWorkCommit,
   getTtsPlanWork, recoverTtsPlanWork, reserveTtsPlanWork } from '../src/tts/plan-work.ts';
@@ -128,7 +128,7 @@ test('native stream reserves concurrency until the consumer drains and finishes 
   });
   await atFirstChunk.waiting;
   assert.equal(router.listUsage().attempts[0].status, 'pending');
-  await assert.rejects(router.speakStream(streamRequest, async () => {}), errorCode('no_candidate'));
+  await assert.rejects(router.speakStream(streamRequest, async () => {}), errorCode('capacity'));
   assert.equal(calls, 1);
   source.close();
   await atEof.waiting;
@@ -410,8 +410,8 @@ test('busy accounts blocked by quota or cooldown do not trigger a foreground wai
     await assert.rejects(router.speak({ ...request, voiceId: 'voice-b', text: '冷却' }), providerCode('rate_limit'));
     b.maxConcurrency = 1;
     snapshot(a, tempDirectory(t), { as_of: stamp(START), balance: { currency: 'USD', remaining: 0 } });
-    await assert.rejects(router.speak({ ...request, castAssigned: true }), errorCode('no_candidate'));
-    await assert.rejects(router.speak({ ...request, background: true, requireStorage: true }), errorCode('no_candidate'));
+    await assert.rejects(router.speak({ ...request, castAssigned: true }), errorCode('rate_limit'));
+    await assert.rejects(router.speak({ ...request, background: true, requireStorage: true }), errorCode('rate_limit'));
     assert.deepEqual(f.calls, ['voice-a', 'voice-b', 'voice-b']);
     assert.deepEqual(router.listUsage().attempts.map(({ status }) => status), ['rejected', 'pending', 'pending']);
   } finally {
@@ -500,7 +500,8 @@ test('a storage-enabled candidate remains eligible for a retry after quota or co
   const job = { ...request, castAssigned: true, background: true, requireStorage: true };
   const provider = deferred();
   const router = f.makeRouter(async () => { await provider.waiting; return audio; });
-  await assert.rejects(router.speak(job), errorCode('no_candidate'));
+  await assert.rejects(router.speak(job), (error) => errorCode('quota')(error) &&
+    (error as { retryAt?: string }).retryAt === stamp(START + 1000));
   clock.now += 1000;
   const active = router.speak(job);
   try {
@@ -664,9 +665,9 @@ test('SQLite reservations share concurrency and 5-hour, weekly and monthly chara
   const router = f.makeRouter(async () => { await provider.waiting; return audio; });
   const otherRouter = f.makeRouter(undefined, otherDb);
   const active = router.speak(request);
-  await assert.rejects(otherRouter.speak(request), errorCode('no_candidate'));
+  await assert.rejects(otherRouter.speak(request), errorCode('quota'));
   account.maxConcurrency = 2;
-  await assert.rejects(otherRouter.speak(request), errorCode('no_candidate'));
+  await assert.rejects(otherRouter.speak(request), errorCode('quota'));
   const pending = otherRouter.listUsage().accounts[0].windows;
   assert.equal(pending[0].reserved_chars, 3);
   assert.equal(pending[1].reserved_chars, 3);
@@ -676,7 +677,7 @@ test('SQLite reservations share concurrency and 5-hour, weekly and monthly chara
   provider.resolve();
   await active;
   assert.equal(router.listUsage().accounts[0].windows[0].local_chars, 3);
-  await assert.rejects(otherRouter.speak(request), errorCode('no_candidate'));
+  await assert.rejects(otherRouter.speak(request), errorCode('quota'));
   f.clock.now += 2000;
   snapshot(account, dir, { ...window, as_of: stamp(START + 1000) });
   assert.equal(otherRouter.listUsage().accounts[0].windows[0].local_chars, 0);
@@ -697,6 +698,10 @@ test('a newer snapshot still includes outstanding reservations, and expired rese
   });
   assert.equal(router.listUsage().accounts[0].windows[0].reserved_chars, 3);
   f.clock.now += TTS_RESERVATION_MS;
+  const beforeMaintenance = router.listUsage();
+  assert.equal(beforeMaintenance.accounts[0].windows[0].reserved_chars, 3);
+  assert.equal(beforeMaintenance.attempts[0].status, 'pending', 'usage queries are read-only');
+  recoverExpiredTtsReservations(f.db, f.clock.now);
   const usage = router.listUsage();
   assert.equal(usage.accounts[0].windows[0].reserved_chars, 0);
   assert.equal(usage.accounts[0].windows[0].local_chars, 3);
@@ -809,8 +814,8 @@ test('legacy attempt migration retains timestamps and explicitly leaves attribut
   const usage = f.makeRouter().listUsage(new URLSearchParams('book_id_missing=1&provider_missing=1'));
   assert.deepEqual(usage.attempts, [{
     id: 'legacy', account_id: 'a', voice_id: 'voice-a', group_id: null, book_id: null, provider: null,
-    requested_chars: 5, status: 'succeeded', error: null, started_at: stamp(START - 2), finished_at: stamp(START),
-    work_key: null, request_bytes: null, estimates: null, render_digest: null,
+    source: null, budget: null, requested_chars: 5, status: 'succeeded', error: null, started_at: stamp(START - 2),
+    finished_at: stamp(START), work_key: null, request_bytes: null, estimates: null, render_digest: null,
   }]);
   assert.equal(router.listUsage(new URLSearchParams('book_id=book')).summary.requests, 1);
 });
@@ -873,7 +878,7 @@ test('candidate size and same-unit quota are evaluated per voice even on the sam
   assert.deepEqual(f.calls, ['voice-b']);
   assert.equal(router.listUsage().accounts[0].windows[0].usage_unknown, true);
   assert.ok(router.listUsage().accounts[0].windows[2].reserved_usage! > 0);
-  await assert.rejects(router.speak(request), errorCode('no_candidate'));
+  await assert.rejects(router.speak(request), errorCode('quota'));
   provider.resolve();
   const result = await active;
   const [attempt] = router.listUsage().attempts;
@@ -1024,4 +1029,281 @@ test('rotate follows order, weight interleaves configured shares, and fast uses 
   f.group.routing = 'fast';
   await router.speak(request);
   assert.deepEqual(f.calls, ['voice-b']);
+});
+
+test('R1 dispatch budget persists by background job and work key, never resets on failed publication, and resets after a valid commit', async (t) => {
+  const f = fixture(t, ['a']);
+  f.accounts.get('a')!.allowStorage = true;
+  let success = true;
+  const router = f.makeRouter(async () => {
+    if (!success) throw new TtsProviderError('invalid_input');
+    return audio;
+  });
+  const job = { ...request, voiceId: 'voice-a', background: true, requireStorage: true, jobId: 'job-1', workKey: 'segment-1' };
+  const first = await router.speak(job);
+  assert.equal(first.attemptId !== undefined, true);
+  // Provider success alone is not a valid shared inventory commit.
+  assert.equal(failTtsPlanWorkCommit(f.db, { workKey: job.workKey, attemptId: first.attemptId! }, f.clock.now), true);
+  success = false;
+  for (let index = 1; index < 11; index++) {
+    await assert.rejects(router.speak(job), providerCode('invalid_input'));
+  }
+  assert.equal(f.calls.length, 11, 'one uncommitted success plus ten failed dispatches');
+  await assert.rejects(router.speak(job), errorCode('dispatch_limit'));
+  assert.equal(f.calls.length, 11, 'budget exhaustion makes no provider call');
+  // A fresh router instance cannot reset the durable budget.
+  await assert.rejects(f.makeRouter(async () => audio).speak(job), errorCode('dispatch_limit'));
+  assert.equal(f.calls.length, 11);
+  // Interactive requests have no durable 11-dispatch budget: repetitive manual replays must not be
+  // permanently blocked by one live work key, including when nothing is stored.
+  success = true;
+  for (let index = 0; index < 12; index++) {
+    assert.equal((await router.speak({ ...request, voiceId: 'voice-a' })).accountId, 'a');
+  }
+  const live = await router.speak({ ...request, voiceId: 'voice-a', requireStorage: true, workKey: 'live:segment-1' });
+  assert.equal(live.accountId, 'a');
+  assert.equal(f.calls.length, 24);
+  // A valid commit resets the same target budget so later refill can dispatch again.
+  f.clock.now += SINGLE_SLOT_IMMEDIATE_GRACE_MS + 1;
+  const resetJob = { ...request, voiceId: 'voice-a', background: true, requireStorage: true, jobId: 'job-2', workKey: 'segment-2' };
+  for (let index = 0; index < 2; index++) {
+    const result = await router.speak(resetJob);
+    assert.equal(commitTtsPlanWork(f.db, { workKey: resetJob.workKey, attemptId: result.attemptId!, committedHash: `hash-${index}` }), true);
+  }
+  assert.equal(f.calls.length, 26);
+});
+
+test('R2 returns the known recovery time and blocking reason without dispatching during quota or rate waits', async (t) => {
+  const f = fixture(t, ['a']);
+  const dir = tempDirectory(t);
+  const account = f.accounts.get('a')!;
+  snapshot(account, dir, {
+    as_of: stamp(START - 1000), windows: [{ period: '5h', unit: 'characters', used: 0, limit: 100, reset_at: stamp(START + HOUR) }],
+  });
+  const router = f.makeRouter(async () => { throw new TtsProviderError('quota'); });
+  await assert.rejects(router.speak({ ...request, voiceId: 'voice-a' }), (error) => {
+    assert.ok(error instanceof TtsProviderError && error.code === 'quota');
+    assert.equal(error.retryAt, stamp(START + HOUR));
+    return true;
+  });
+  const dispatches = f.calls.length;
+  assert.equal(dispatches, 1);
+  await assert.rejects(router.speak({ ...request, voiceId: 'voice-a' }), (error) => {
+    assert.ok(error instanceof ManagedTtsRoutingError && error.code === 'quota');
+    assert.equal((error as { retryAt?: string }).retryAt, stamp(START + HOUR));
+    return true;
+  });
+  assert.equal(f.calls.length, dispatches, 'waiting on an existing quota hold does not dispatch');
+  assert.equal(router.listUsage().accounts[0].holds[0].retry_at, stamp(START + HOUR));
+
+  const g = fixture(t, ['a']);
+  const exhausted = tempDirectory(t);
+  snapshot(g.accounts.get('a')!, exhausted, {
+    as_of: stamp(START - 1000), windows: [{ period: '5h', unit: 'characters', used: 10, limit: 10, reset_at: stamp(START + HOUR) }],
+  });
+  const blocked = g.makeRouter();
+  await assert.rejects(blocked.speak({ ...request, voiceId: 'voice-a' }), (error) => {
+    assert.ok(error instanceof ManagedTtsRoutingError && error.code === 'quota');
+    assert.equal((error as { retryAt?: string }).retryAt, stamp(START + HOUR));
+    return true;
+  });
+  assert.equal(g.calls.length, 0, 'a known exhausted snapshot blocks before dispatch');
+});
+
+test('R2 reports rate-limit recovery and the earliest candidate wake time', async (t) => {
+  const f = fixture(t, ['a', 'b']);
+  const dir = tempDirectory(t);
+  snapshot(f.accounts.get('a')!, dir, {
+    as_of: stamp(START - 1000), windows: [{ period: '5h', unit: 'characters', used: 10, limit: 10, reset_at: stamp(START + HOUR) }],
+  });
+  snapshot(f.accounts.get('b')!, dir, {
+    as_of: stamp(START - 1000), windows: [{ period: '5h', unit: 'characters', used: 0, limit: 100 }],
+  });
+  const router = f.makeRouter(async (account) => {
+    if (account.id === 'b') throw new TtsProviderError('rate_limit', { retryAt: stamp(START + 5000) });
+    return audio;
+  });
+  await assert.rejects(router.speak(request), (error) => {
+    assert.ok(error instanceof TtsProviderError && error.code === 'rate_limit');
+    assert.equal(error.retryAt, stamp(START + 5000));
+    return true;
+  });
+  const calls = f.calls.length;
+  await assert.rejects(router.speak(request), (error) => {
+    assert.ok(error instanceof ManagedTtsRoutingError && error.code === 'rate_limit');
+    assert.equal((error as { retryAt?: string }).retryAt, stamp(START + 5000));
+    return true;
+  });
+  assert.equal(f.calls.length, calls);
+});
+
+test('U1 usage queries are strictly read-only for reservations, plan work and quota holds', async (t) => {
+  const f = fixture(t, ['a']);
+  f.accounts.get('a')!.allowStorage = true;
+  const provider = deferred();
+  const router = f.makeRouter(async () => { await provider.waiting; return audio; });
+  const job = { ...request, voiceId: 'voice-a', background: true, requireStorage: true, jobId: 'job', workKey: 'pending-work' };
+  const active = router.speak(job);
+  try {
+    assert.equal(getTtsPlanWork(f.db, job.workKey)?.state, 'dispatched');
+    f.clock.now += TTS_RESERVATION_MS;
+    const usage = router.listUsage();
+    assert.equal(usage.attempts[0].status, 'pending', 'reading usage must not expire the reservation');
+    assert.equal(getTtsPlanWork(f.db, job.workKey)?.state, 'dispatched');
+    assert.equal(listTtsAttemptUsage(f.db).attempts[0].status, 'pending');
+    // Usage maintenance expires the attempt reservation but leaves production work recovery to the scheduler.
+    recoverExpiredTtsReservations(f.db, f.clock.now);
+    assert.equal(router.listUsage().attempts[0].status, 'uncertain');
+    assert.equal(getTtsPlanWork(f.db, job.workKey)?.state, 'dispatched');
+    recoverTtsPlanWork(f.db, f.clock.now);
+    assert.equal(getTtsPlanWork(f.db, job.workKey)?.state, 'ready');
+  } finally {
+    provider.resolve();
+    await Promise.allSettled([active]);
+  }
+});
+
+test('U4 records source and budget attribution for immediate, background and preview calls with filters', async (t) => {
+  const f = fixture(t, ['a']);
+  f.accounts.get('a')!.allowStorage = true;
+  f.accounts.get('a')!.maxConcurrency = 2;
+  const router = f.makeRouter();
+  await router.speak({ ...request, voiceId: 'voice-a' });
+  await router.speak({ ...request, voiceId: 'voice-a', background: true, requireStorage: true, jobId: 'job-u4', workKey: 'u4-work' });
+  await router.speak({ ...request, voiceId: 'voice-a', preview: true });
+  const usage = router.listUsage();
+  assert.deepEqual(usage.attempts.map(({ source, budget }) => [source, budget]), [
+    ['preview', 'admin'], ['background', 'public'], ['immediate', 'personal'],
+  ]);
+  assert.deepEqual(router.listUsage(new URLSearchParams('source=preview')).attempts.map(({ source }) => source), ['preview']);
+  assert.deepEqual(router.listUsage(new URLSearchParams('budget=public')).attempts.map(({ budget }) => budget), ['public']);
+  assert.equal(router.listUsage(new URLSearchParams('source=immediate')).summary.requests, 1);
+  assert.equal(router.listUsage(new URLSearchParams('budget=admin')).summary.requests, 1);
+  for (const invalid of ['source=legacy', 'budget=free']) {
+    assert.throws(() => router.listUsage(new URLSearchParams(invalid)),
+      (error) => error instanceof TtsUsageError && error.status === 400);
+  }
+});
+
+test('canStore and in-flight storage revocation prevent publishing while retaining real usage', async (t) => {
+  const f = fixture(t, ['a']);
+  const account = f.accounts.get('a')!;
+  const router = f.makeRouter(async () => {
+    account.allowStorage = false;
+    return audio;
+  });
+  assert.equal(router.canStore('book', 'a'), false);
+  account.allowStorage = true;
+  assert.equal(router.canStore('book', 'a'), true);
+  assert.equal(router.canStore('missing', 'a'), false);
+  await assert.rejects(router.speak({ ...request, voiceId: 'voice-a', background: true, requireStorage: true,
+    jobId: 'job', workKey: 'revoked-during-call' }), errorCode('voice_storage_disabled'));
+  assert.equal(f.calls.length, 1);
+  const usage = router.listUsage();
+  assert.equal(usage.attempts[0].status, 'succeeded');
+  assert.equal(getTtsPlanWork(f.db, 'revoked-during-call')?.state, 'ready');
+
+  const g = fixture(t, ['a']);
+  g.accounts.get('a')!.allowStorage = true;
+  const live = g.makeRouter(async () => { g.accounts.get('a')!.allowStorage = false; return audio; });
+  const result = await live.speak({ ...request, voiceId: 'voice-a' });
+  assert.equal(result.storageAllowed, false);
+
+  const h = fixture(t, ['a']);
+  h.accounts.get('a')!.allowStorage = true;
+  const preflight = h.makeRouter();
+  await assert.rejects(preflight.speak({ ...request, voiceId: 'voice-a', background: true, requireStorage: true,
+    jobId: 'job', workKey: 'revoked-before-send', beforeAttempt() {
+      h.accounts.get('a')!.allowStorage = false;
+    } }), errorCode('voice_storage_disabled'));
+  assert.equal(h.calls.length, 0);
+  assert.deepEqual(preflight.listUsage().attempts, []);
+});
+
+test('R4 input errors isolate the target while voice errors do not cool the account or sibling voices', async (t) => {
+  const f = fixture(t, ['a']);
+  f.voices.set('voice-b', { ...f.voices.get('voice-a')!, id: 'voice-b' });
+  f.accounts.get('a')!.maxConcurrency = 2;
+  let failure: TtsProviderError = new TtsProviderError('invalid_input');
+  const router = f.makeRouter(async (_, input) => {
+    if (input.voice.id === 'voice-a') throw failure;
+    return audio;
+  });
+  await assert.rejects(router.speak({ ...request, voiceId: 'voice-a' }), providerCode('invalid_input'));
+  assert.deepEqual(router.listUsage().accounts[0].holds, []);
+  assert.equal((await router.speak({ ...request, voiceId: 'voice-b' })).actualVoiceId, 'voice-b');
+  assert.equal(f.calls.length, 2);
+
+  failure = new TtsProviderError('voice_unavailable');
+  await assert.rejects(router.speak({ ...request, voiceId: 'voice-a' }), providerCode('voice_unavailable'));
+  assert.deepEqual(router.listUsage().accounts[0].holds, [], 'voice failures must not hold the whole account');
+  assert.equal((await router.speak({ ...request, voiceId: 'voice-b' })).actualVoiceId, 'voice-b');
+  await assert.rejects(router.speak({ ...request, voiceId: 'voice-a' }), (error) => {
+    const code = (error as { code?: string }).code;
+    return code === 'no_candidate' || code === 'voice_unavailable';
+  });
+
+  const g = fixture(t, ['a', 'b']);
+  const network = g.makeRouter(async (account) => {
+    if (account.id === 'a') throw new TtsProviderError('unavailable', { uncertain: false, delivery: 'not_sent', scope: 'network' });
+    return audio;
+  });
+  const result = await network.speak(request);
+  assert.equal(result.accountId, 'b');
+  assert.deepEqual(g.calls, ['voice-a', 'voice-b']);
+  assert.deepEqual(network.listUsage().attempts.map(({ status }) => status), ['succeeded', 'rejected']);
+});
+
+test('background concurrency leaves capacity for immediate callers and single-slot accounts still run background when idle', async (t) => {
+  const f = fixture(t, ['a']);
+  const account = f.accounts.get('a')!;
+  account.allowStorage = true;
+  account.maxConcurrency = 2;
+  const provider = deferred();
+  const router = f.makeRouter(async (_, input) => {
+    if (input.text === '后台占用') await provider.waiting;
+    return audio;
+  });
+  const background = router.speak({ ...request, voiceId: 'voice-a', background: true, requireStorage: true,
+    jobId: 'bg', workKey: 'bg-work', text: '后台占用' });
+  try {
+    await assert.rejects(router.speak({ ...request, voiceId: 'voice-a', background: true, requireStorage: true,
+      jobId: 'bg2', workKey: 'bg-work-2' }), errorCode('capacity'));
+    const immediate = await router.speak({ ...request, voiceId: 'voice-a', text: '即时' });
+    assert.equal(immediate.accountId, 'a');
+  } finally {
+    provider.resolve();
+    await background;
+  }
+
+  const g = fixture(t, ['a']);
+  g.accounts.get('a')!.allowStorage = true;
+  g.accounts.get('a')!.maxConcurrency = 1;
+  const idle = g.makeRouter();
+  assert.equal((await idle.speak({ ...request, voiceId: 'voice-a', background: true, requireStorage: true,
+    jobId: 'idle-bg', workKey: 'idle-work' })).accountId, 'a');
+});
+
+test('single-slot accounts keep a bounded immediate grace window before background dispatch', async (t) => {
+  const f = fixture(t, ['a']);
+  const account = f.accounts.get('a')!;
+  account.allowStorage = true;
+  account.maxConcurrency = 1;
+  const router = f.makeRouter();
+  await router.speak({ ...request, voiceId: 'voice-a' });
+  assert.equal(f.calls.length, 1);
+  const background = { ...request, voiceId: 'voice-a', background: true, requireStorage: true,
+    jobId: 'grace-job', workKey: 'grace-work' };
+  await assert.rejects(router.speak(background), (error) => {
+    assert.ok(error instanceof ManagedTtsRoutingError && error.code === 'capacity');
+    assert.equal((error as { retryAt?: string }).retryAt, stamp(START + SINGLE_SLOT_IMMEDIATE_GRACE_MS));
+    return true;
+  });
+  assert.equal(f.calls.length, 1, 'background does not steal the slot during immediate grace');
+  await router.speak({ ...request, voiceId: 'voice-a' });
+  f.clock.now += SINGLE_SLOT_IMMEDIATE_GRACE_MS - 1;
+  await assert.rejects(router.speak(background), errorCode('capacity'));
+  f.clock.now += 1;
+  assert.equal((await router.speak(background)).accountId, 'a');
+  assert.equal(f.calls.length, 3);
 });

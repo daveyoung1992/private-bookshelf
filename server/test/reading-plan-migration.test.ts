@@ -8,7 +8,9 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
 import { createBook, createUser, parseUserInput } from '../src/admin.ts';
-import { chapterId } from '../src/tts/audio-identity.ts';
+import { chapterId, segmentId } from '../src/tts/audio-identity.ts';
+import { DEFAULT_FORMAT } from '../src/tts/formats.ts';
+import { SharedAudio } from '../src/tts/shared-audio.ts';
 import { listTtsAttemptUsage } from '../src/tts/usage.ts';
 import { buildSineWav } from '../src/tts/wav.ts';
 import { auth, jsonBody, startTestServer, type TestApp } from './helpers.ts';
@@ -54,6 +56,7 @@ test('an annotation migrates only its occurrence, reuses old audio, previews fre
     return audio;
   };
   const ttsCalls: Array<{ speaker: string; text: string }> = [];
+  let pauseActor: (() => Promise<void>) | undefined;
   const upstream = createServer(async (request, response) => {
     const chunks: Buffer[] = [];
     for await (const chunk of request) chunks.push(chunk as Buffer);
@@ -72,6 +75,7 @@ test('an annotation migrates only its occurrence, reuses old audio, previews fre
     }
     const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { speaker: string; text: string };
     ttsCalls.push({ speaker: body.speaker, text: body.text });
+    if (body.speaker === 'actor') await pauseActor?.();
     response.writeHead(200, { 'content-type': 'audio/wav' }).end(waveFor(body.speaker, body.text));
   });
   upstream.listen(0, '127.0.0.1');
@@ -87,7 +91,7 @@ test('an annotation migrates only its occurrence, reuses old audio, previews fre
     PBS_AI_ACCOUNTS: JSON.stringify([{ id: 'ai', label: 'Local AI', base_url: `${baseUrl}/v1`, local: true,
       models: [{ id: 'model', label: 'Local model', structured: true }] }]),
     PBS_TTS_ACCOUNTS: JSON.stringify([{ id: 'tts', label: 'Local TTS', base_url: baseUrl, local: true,
-      provider: 'qwen', allow_storage: true, voices: [
+      provider: 'qwen', allow_storage: true, max_parallel: 2, voices: [
         { id: 'narrator', label: 'Narrator', gender: 'neutral', language: 'zh-CN', provider_voice_id: 'narrator' },
         { id: 'actor', label: 'Actor', gender: 'neutral', language: 'zh-CN', provider_voice_id: 'actor' },
       ] }]),
@@ -307,6 +311,56 @@ test('an annotation migrates only its occurrence, reuses old audio, previews fre
   const restoredNarration = await hear(restoredPlan, restoredPlayback, restoredPlan.parts[0]);
   assert.deepEqual(restoredNarration.audio, waveFor('narrator', narration), 'rollback restores the old object');
   assert.equal(ttsCalls.length, callsBeforeRestored, 'rollback must not synthesize');
+
+  const store = new SharedAudio(app.db, app.config.dbPath, { minimumFreeBytes: 0, capacityBytes: 16_777_216 });
+  const regenerationPath = `/api/admin/tts/books/${book.id}/cast/regeneration`;
+  const regenerateWhile = async (fill: () => void) => {
+    const started = Promise.withResolvers<void>();
+    const finished = Promise.withResolvers<void>();
+    pauseActor = () => {
+      started.resolve();
+      return finished.promise;
+    };
+    let jobId: string;
+    try {
+      const queued = await json(await request(regenerationPath, admin, {
+        start: 1, end: 1, character_id: characterId, expected_cast_revision_id: cast.cast_revision_id, confirm: true,
+      }), 202);
+      jobId = queued.job_id;
+      await Promise.race([started.promise, delay(3_000, undefined, { ref: false }).then(() => assert.fail('actor request did not start'))]);
+      fill();
+    } finally {
+      pauseActor = undefined;
+      finished.resolve();
+    }
+    return waitUntil(async () => (await json(await request(`/api/admin/tts/audio-jobs/${jobId}`, admin))).job,
+      (value) => ['ready', 'failed', 'superseded'].includes(value.status));
+  };
+  const heading = restored.parts.find((part: { source: string }) => part.source === 'heading');
+  assert.ok(heading);
+  const current = { book_id: book.id, content_version: 1, chapter_ordinal: 1, cast_revision_id: cast.cast_revision_id!,
+    plan_revision_id: restored.plan_revision_id, manifest_id: restored.manifest_id, format: DEFAULT_FORMAT };
+  const headingKey = { ...current, source: 'heading' as const, start: heading.start, end: heading.end };
+  assert.equal(store.lookup(headingKey), null);
+  const titled = await regenerateWhile(() => {
+    assert.ok(store.putImmediate(headingKey, { audio: waveFor('narrator', '第一章'), contentType: 'audio/wav',
+      actualVoiceId: 'narrator', provider: 'qwen', roleKey: 'null' }));
+  });
+  assert.equal(titled.status, 'ready', JSON.stringify(titled));
+  const published = await planView();
+  assert.equal(published.plan_revision_id, restored.plan_revision_id);
+  assert.notEqual(published.manifest_id, restored.manifest_id);
+  assert.ok(store.lookup({ ...headingKey, manifest_id: published.manifest_id }));
+
+  const actor = castPlan.parts[1];
+  const actorKey = { ...current, manifest_id: published.manifest_id, source: 'text' as const, start: actor.start, end: actor.end };
+  const conflicting = await regenerateWhile(() => {
+    app.db.prepare('UPDATE shared_audio_segments SET actual_voice_id = ? WHERE id = ?')
+      .run('changed-by-another-writer', segmentId(actorKey));
+  });
+  assert.equal(conflicting.status, 'failed', JSON.stringify(conflicting));
+  assert.equal(conflicting.error, 'diff_stale');
+  assert.equal((await planView()).manifest_id, published.manifest_id);
 });
 
 test('legacy shared audio without a manifest is registered once and survives restarts', { timeout: 15_000 }, async (t) => {

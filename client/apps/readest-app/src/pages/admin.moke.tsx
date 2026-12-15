@@ -39,7 +39,7 @@ const navigation = [
   { route: 'speech', label: 'TTS 供应商', icon: '◖' },
   { route: 'voice-groups', label: '音色与分组', icon: '≋' },
   { route: 'tts-usage', label: 'TTS 用量', icon: '▥' },
-  { route: 'audio-jobs', label: '音频预生成', icon: '▷' },
+  { route: 'audio-jobs', label: '音频库存', icon: '▷' },
   { route: 'storage', label: '音频存储与回收', icon: '▣' },
   { route: 'audit', label: '操作记录', icon: '▤' },
 ] as const;

@@ -196,7 +196,7 @@ function ReviewForm({ api, detail, disabled, refresh, mutation }: ReviewProps & 
         <p><code>{confirmed.id}</code> · <AiTime value={confirmed.createdAt} /></p>
       </div>}
       {detail.revision && !currentConfirmed && <p className='pbs-admin-caption'>最近保存草稿 <AiTime value={detail.revision.createdAt} /></p>}
-      <p className='pbs-admin-caption'>此处可校对人物和发言归属。旁白、角色音色与音频预生成在本书的「角色配音」页确认。</p>
+      <p className='pbs-admin-caption'>此处可校对人物和发言归属。旁白和角色音色在本书的「角色配音」页确认。</p>
       {editsAllowed ? <div className='pbs-admin-actions'>
         <button type='submit' className='pbs-admin-button' disabled={busy || (!dirty && !!detail.revision)}>保存复核草稿</button>
         <button type='button' className='pbs-admin-button primary' disabled={busy || (currentConfirmed && !dirty)}

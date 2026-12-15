@@ -9,10 +9,13 @@ type CleanupResult = Awaited<ReturnType<PrivateBookshelfApi['adminAudioCleanup']
 
 const candidateReasons = {
   cold_book: '冷书 · 当前无活跃听者',
-  completed_chapter: '活跃听者均已听完并离开该章',
+  completed_chapter: '已离开当前收听窗口',
 } satisfies Record<Storage['candidates'][number]['reason'], string>;
 
 const protectionReasons = {
+  inventory: '当前收听和补货所需库存',
+  staging: '重录或换声暂存中',
+  rollback: '版本回滚保护期内',
   pinned: '当前保留期内',
   read_lease: '读取中 · 读取租约',
   write_reservation: '写入中 · 写入预留',
@@ -59,7 +62,7 @@ export function AdminAudioStorage({ api, books }: { api: PrivateBookshelfApi; bo
 
   return <>
     <AdminTitle title='音频存储与回收' description='查看空间水位、回收候选和受保护的章节音频。'
-      actions={<a className='pbs-admin-button' href='#audio-jobs'>查看音频任务</a>} />
+      actions={<a className='pbs-admin-button' href='#audio-jobs'>查看音频库存</a>} />
     <div className='pbs-admin-actions' style={{ marginBottom: 16 }}>
       <button type='button' className='pbs-admin-button' disabled={loading || mutation.busy} onClick={() => void refresh()}>刷新存储</button>
       {mutation.busy && <p role='status' className='pbs-admin-caption'>正在执行回收…</p>}

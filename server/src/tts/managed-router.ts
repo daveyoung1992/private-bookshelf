@@ -5,11 +5,17 @@ import { withImmediateTransaction } from '../db.ts';
 import type { ProviderVoice } from '../types.ts';
 import { TTS_STREAM_FORMAT } from './formats.ts';
 import { TtsProviderError, type SynthesisRequest, type SynthesisResult, type SynthesisStreamResult } from './provider.ts';
-import { quotaAllows, quotaTime, TtsQuota, TTS_RESERVATION_MS, type TtsBilling, type AccountQuotaSnapshot } from './tts-quota.ts';
+import {
+  quotaAllows, quotaTime, TtsQuota, TTS_RESERVATION_MS, MAX_DISPATCHES_PER_TARGET,
+  type AccountQuotaSnapshot, type TtsAttemptBudget, type TtsAttemptSource, type TtsBilling,
+} from './tts-quota.ts';
 import { listTtsAttemptUsage, type TtsAttemptUsage } from './usage.ts';
-import { checkTtsPlanWorkDispatchable, failTtsPlanWorkCommit, getTtsPlanWork,
-  ManagedTtsRoutingError, reserveTtsPlanWork } from './plan-work.ts';
+import {
+  checkTtsPlanWorkDispatchable, failTtsPlanWorkCommit, getTtsPlanWork, ManagedTtsRoutingError,
+  recoverTtsPlanWork, reserveTtsPlanWork,
+} from './plan-work.ts';
 import { prepareSpeech, type Prepared, type PronunciationCapability, type SpeechMeter, type SpeechReading } from './prepare-speech.ts';
+import { ttsModelBilling } from './managed-settings.ts';
 
 export { ManagedTtsRoutingError } from './plan-work.ts';
 
@@ -31,6 +37,8 @@ export type ManagedRoutingAccount = {
   speechMeters?: readonly SpeechMeter[];
   allowStorage?: boolean;
   backgroundReserveChars?: number;
+  /** Free-only account policy. Known paid models are rejected; candidate ordering uses actual model capability. */
+  free?: boolean;
 };
 
 export type ManagedRoutingVoice = ProviderVoice & {
@@ -72,23 +80,30 @@ export type ManagedSpeakRequest = Omit<SynthesisRequest, 'voice' | 'prepared'> &
   excludedVoiceId?: string;
   requireStorage?: boolean;
   background?: boolean;
+  /** Audition/preview calls pass preview:true so usage attributes them to admin preview rather than personal reading. */
+  preview?: boolean;
   /** Recheck ACL and the content version before each send. Shared callbacks run inside the dispatch transaction. */
   beforeAttempt?: () => void;
 };
 
-export type ManagedRouterOptions<Account extends ManagedRoutingAccount> = {
+export type ManagedRouterOptions<Account extends ManagedRoutingAccount = ManagedRoutingAccount> = {
   synthesize(account: Account, request: SynthesisRequest, signal?: AbortSignal): Promise<SynthesisResult>;
   synthesizeStream?(account: Account, request: SynthesisRequest, signal: AbortSignal): Promise<SynthesisStreamResult>;
   now?: () => number;
   officialQuota?: ConstructorParameters<typeof TtsQuota>[1];
+  /** Grace after an immediate dispatch before background may take a single-slot shared account. */
+  immediateGraceMs?: number;
 };
 
 export type ManagedSynthesisResult = SynthesisResult & {
   actualVoiceId: string; accountId: string; storageAllowed: boolean;
+  source?: TtsAttemptSource; budget?: TtsAttemptBudget;
   renderDigest?: string; appliedDigest?: string; unresolvedCount?: number; modelKey?: string; attemptId?: string;
 };
 
 export type ManagedTtsUsage = TtsAttemptUsage & { accounts: AccountQuotaSnapshot[] };
+
+export type ManagedRoutingErrorCode = ManagedTtsRoutingError['code'];
 
 type Candidate<Account extends ManagedRoutingAccount> = {
   account: Account;
@@ -106,14 +121,49 @@ type Selection<Account extends ManagedRoutingAccount> = Candidate<Account> & {
   attemptId: string;
   groupId: string | null;
   fallback: boolean;
+  source: TtsAttemptSource;
+  budget: TtsAttemptBudget;
+  budgetKey: string | null;
   turn?: Turn;
 };
 
 type Turn = { lastPosition: number; weights: Map<string, number> };
+type BlockCode = 'quota' | 'rate_limit' | 'capacity' | 'no_candidate' | 'auth' | 'unavailable';
+type Block = { code: BlockCode; retryAt: number | null };
+
 const MAX_ATTEMPTS = 3;
 const FOREGROUND_WAIT_MS = 8_000;
 const RATE_LIMIT_COOLDOWN_MS = 30_000;
 const FAILURE_COOLDOWN_MS = 15_000;
+/** Single-slot providers cannot isolate channels; yield briefly to a continuous immediate reader instead. */
+export const SINGLE_SLOT_IMMEDIATE_GRACE_MS = 10_000;
+
+function routingError(code: ManagedRoutingErrorCode, retryAt?: string): ManagedTtsRoutingError {
+  return new ManagedTtsRoutingError(code, retryAt);
+}
+
+function iso(time: number | null | undefined): string | undefined {
+  return time === null || time === undefined ? undefined : new Date(time).toISOString();
+}
+
+function requestSource(request: ManagedSpeakRequest): TtsAttemptSource {
+  if (request.preview) return 'preview';
+  if (request.background) return 'background';
+  return 'immediate';
+}
+
+function requestBudget(source: TtsAttemptSource): TtsAttemptBudget {
+  if (source === 'background') return 'public';
+  if (source === 'preview') return 'admin';
+  return 'personal';
+}
+
+function requestBudgetKey(request: ManagedSpeakRequest, source: TtsAttemptSource): string | null {
+  // Only scheduler-managed background targets carry a durable dispatch budget. Interactive requests
+  // have a per-call substitute cap (MAX_ATTEMPTS) and must stay replayable for all users/cases.
+  if (source !== 'background' || !request.workKey) return null;
+  return `background:${request.jobId ?? ''}:${request.workKey}`;
+}
 
 function holdKey(account: ManagedRoutingAccount): string {
   // Credentials can rotate at the same authorized destination. Old failures then stop blocking the account.
@@ -148,12 +198,77 @@ function quotaRetryAt(quota: AccountQuotaSnapshot, now: number): number | null {
   return resets.length ? Math.min(...resets) : null;
 }
 
-function retryAt(error: TtsProviderError, quota: AccountQuotaSnapshot, now: number): number | null {
-  if (error.code === 'auth') return null;
+function retryTime(error: TtsProviderError, quota: AccountQuotaSnapshot, now: number): number | null {
+  if (error.scope === 'input' || error.code === 'auth' || error.code === 'pronunciation_unsupported') return null;
   const explicit = quotaTime(error.retryAt);
-  if (explicit !== null && explicit > now) return explicit;
-  if (error.code === 'quota') return quotaRetryAt(quota, now);
-  return now + (error.code === 'rate_limit' ? RATE_LIMIT_COOLDOWN_MS : FAILURE_COOLDOWN_MS);
+  const explicitFuture = explicit !== null && explicit > now ? explicit : null;
+  if (error.code === 'quota') {
+    // A provider Retry-After and a known snapshot reset can describe different limits. Wait for the later one.
+    const reset = quotaRetryAt(quota, now);
+    const values = [explicitFuture, reset].filter((value): value is number => value !== null);
+    return values.length ? Math.max(...values) : null;
+  }
+  if (explicitFuture !== null) return explicitFuture;
+  if (error.code === 'rate_limit') return now + RATE_LIMIT_COOLDOWN_MS;
+  return now + FAILURE_COOLDOWN_MS;
+}
+
+function blockFromHold(holds: readonly { code: TtsProviderError['code'] | 'canceled'; retry_at: string | null }[], now: number): Block | null {
+  if (!holds.length) return null;
+  let code: BlockCode = 'no_candidate';
+  let latest = 0;
+  let unknown = false;
+  for (const hold of holds) {
+    if (hold.code === 'quota') code = 'quota';
+    else if (hold.code === 'rate_limit' && code !== 'quota') code = 'rate_limit';
+    else if (hold.code === 'auth' && code === 'no_candidate') code = 'auth';
+    else if (hold.code === 'unavailable' || hold.code === 'timeout' || hold.code === 'invalid_output') {
+      if (code === 'no_candidate') code = 'unavailable';
+    }
+    const time = quotaTime(hold.retry_at);
+    if (time === null || time <= now) unknown = true;
+    else latest = Math.max(latest, time);
+  }
+  return { code, retryAt: unknown ? null : latest || null };
+}
+
+function quotaBlock(quota: AccountQuotaSnapshot, prepared: Prepared, reserveChars: number, now: number): Block | null {
+  if (quota.holds.length) return blockFromHold(quota.holds, now);
+  let blocking = false;
+  let unknown = false;
+  let latest = 0;
+  for (const window of quota.windows) {
+    if (window.unit === 'percent') {
+      if (window.exhausted === true || (window.used_percent !== null && window.used_percent >= 100)) {
+        blocking = true;
+        const reset = quotaTime(window.reset_at);
+        if (reset !== null && reset > now) latest = Math.max(latest, reset);
+        else unknown = true;
+      }
+      continue;
+    }
+    const estimate = prepared.estimates.find(({ unit, currency }) => unit === window.unit && (currency ?? null) === (window.currency ?? null))?.amount;
+    const reserve = window.unit === 'characters' ? reserveChars : 0;
+    const available = window.effective_used === null || window.limit === null ? null : window.limit - window.effective_used;
+    const over = window.exhausted === true || (available !== null &&
+      (estimate === null || estimate === undefined ? reserve > available : estimate + reserve > available));
+    if (!over) continue;
+    blocking = true;
+    const reset = quotaTime(window.reset_at);
+    if (reset !== null && reset > now) latest = Math.max(latest, reset);
+    else unknown = true;
+  }
+  const balance = quota.balance;
+  if (balance && (balance.insufficient === true ||
+    (balance.effective_remaining !== null && (() => {
+      const estimate = prepared.estimates.find(({ unit, currency }) =>
+        unit === (balance.unit ?? 'currency') && (currency ?? null) === (balance.currency ?? null))?.amount;
+      return estimate !== null && estimate !== undefined && estimate > balance.effective_remaining!;
+    })()))) {
+    blocking = true;
+    unknown = true;
+  }
+  return blocking ? { code: 'quota', retryAt: unknown ? null : latest || null } : null;
 }
 
 export class ManagedTtsRouter<Account extends ManagedRoutingAccount = ManagedRoutingAccount> {
@@ -171,12 +286,20 @@ export class ManagedTtsRouter<Account extends ManagedRoutingAccount = ManagedRou
     this.#quota = new TtsQuota(db, options.officialQuota);
   }
 
+  /** Commit-time recheck for cast-audio: the actual account must still be enabled, storage-allowed and granted this book. */
+  canStore(bookId: string, accountId: string): boolean {
+    const account = this.#settings.listRoutingAccounts().find((candidate) => candidate.id === accountId);
+    return this.#storagePermitted(bookId, account);
+  }
+
   async speak(request: ManagedSpeakRequest): Promise<ManagedSynthesisResult> {
     if (request.bookId !== null && !request.beforeAttempt) throw new Error('book synthesis requires beforeAttempt');
     if (request.format === TTS_STREAM_FORMAT) throw new ManagedTtsRoutingError('unsupported_format');
     if (request.workKey !== undefined && (!request.workKey || !request.bookId)) throw new Error('shared TTS work requires a key and book');
     const attempted = new Set<string>();
     let lastError: TtsProviderError | null = null;
+    const source = requestSource(request);
+    const budget = requestBudget(source);
 
     while (attempted.size < MAX_ATTEMPTS) {
       request.signal?.throwIfAborted();
@@ -203,8 +326,9 @@ export class ManagedTtsRouter<Account extends ManagedRoutingAccount = ManagedRou
           request.signal.throwIfAborted();
         }
         const error = this.#recordProviderFailure(candidate, failure, signal.aborted);
+        if (error.scope === 'input' || error.code === 'pronunciation_unsupported') throw error;
         if (error.uncertain) throw error;
-        if (error.code === 'pronunciation_unsupported') throw error;
+        if (error.delivery === 'unknown') throw error;
         lastError = error;
         if (!candidate.fallback) break;
         continue;
@@ -217,18 +341,26 @@ export class ManagedTtsRouter<Account extends ManagedRoutingAccount = ManagedRou
           request.signal.throwIfAborted();
         }
         if (work?.state !== 'awaiting_commit' || work.attempt_id !== candidate.attemptId) {
-          throw new ManagedTtsRoutingError('capacity');
+          throw routingError('capacity');
         }
       }
       request.signal?.throwIfAborted();
+      const current = this.#settings.listRoutingAccounts().find((account) => account.id === candidate.account.id);
+      const storageAllowed = this.#storagePermitted(request.bookId, current);
+      if (this.#requiresStorage(request) && !storageAllowed) {
+        if (request.workKey) {
+          failTtsPlanWorkCommit(this.#db, { workKey: request.workKey, attemptId: candidate.attemptId }, this.#now());
+        }
+        throw routingError('voice_storage_disabled');
+      }
       const { renderDigest, appliedDigest, modelKey, unresolved } = candidate.prepared;
       return {
         ...result, actualVoiceId: candidate.voice.id, accountId: candidate.account.id,
-        storageAllowed: candidate.account.allowStorage === true, renderDigest, appliedDigest, modelKey,
+        storageAllowed, source, budget, renderDigest, appliedDigest, modelKey,
         unresolvedCount: unresolved.length, attemptId: candidate.attemptId,
       };
     }
-    throw lastError ?? new ManagedTtsRoutingError('no_candidate');
+    throw lastError ?? routingError('no_candidate');
   }
 
   /** The consumer must drain through EOF and await delivery before resolving. */
@@ -240,7 +372,7 @@ export class ManagedTtsRouter<Account extends ManagedRoutingAccount = ManagedRou
     if (request.bookId !== null && !request.beforeAttempt) throw new Error('book synthesis requires beforeAttempt');
     request.signal?.throwIfAborted();
     const candidate = this.#reserve(request, new Set(), { streaming: true });
-    if (!candidate) throw new ManagedTtsRoutingError('no_candidate');
+    if (!candidate) throw routingError('no_candidate');
     this.#preflight(request, candidate);
 
     const stop = new AbortController();
@@ -289,7 +421,8 @@ export class ManagedTtsRouter<Account extends ManagedRoutingAccount = ManagedRou
           }
         } catch (error) {
           if (signal.aborted || canceled) return;
-          upstreamFailure = error instanceof TtsProviderError ? error : new TtsProviderError('unavailable', { uncertain: true });
+          upstreamFailure = error instanceof TtsProviderError ? error
+            : new TtsProviderError('unavailable', { uncertain: true, delivery: 'unknown', scope: 'network' });
           controller.error(upstreamFailure);
         }
       },
@@ -328,16 +461,20 @@ export class ManagedTtsRouter<Account extends ManagedRoutingAccount = ManagedRou
   canReplacePinnedVoice(request: ManagedSpeakRequest, pinnedVoiceId: string, failure: unknown): boolean {
     if (!request.bookId || !request.castAssigned || !request.background || !request.requireStorage) return false;
     const knownRejection = failure instanceof TtsProviderError && !failure.uncertain &&
-      (failure.code === 'auth' || failure.code === 'quota' || failure.code === 'rate_limit' || failure.code === 'unavailable');
+      failure.delivery !== 'unknown' && failure.scope !== 'input' &&
+      (failure.code === 'auth' || failure.code === 'quota' || failure.code === 'rate_limit' ||
+        failure.code === 'voice_unavailable' || failure.code === 'model_unavailable');
     const storageRejection = failure instanceof ManagedTtsRoutingError && failure.code === 'voice_storage_disabled';
     const routingRejection = failure instanceof ManagedTtsRoutingError &&
-      (failure.code === 'no_candidate' || failure.code === 'unsupported_format');
+      (failure.code === 'no_candidate' || failure.code === 'unsupported_format' ||
+        failure.code === 'quota' || failure.code === 'rate_limit');
     if (!knownRejection && !routingRejection && !storageRejection) return false;
     return withImmediateTransaction(this.#db, () => {
       const group = this.#settings.getRoutingGroup(request.voiceId);
       if (!group?.enabled || group.routing === 'manual') return false;
       const now = this.#now();
-      this.#quota.recoverExpired(now);
+      if (request.workKey) recoverTtsPlanWork(this.#db, now);
+      else this.#quota.recoverExpired(now);
       if (request.workKey) {
         try {
           checkTtsPlanWorkDispatchable(this.#db, { workKey: request.workKey, bookId: request.bookId!, jobId: request.jobId });
@@ -352,6 +489,7 @@ export class ManagedTtsRouter<Account extends ManagedRoutingAccount = ManagedRou
         if (!voice?.enabled || voice.visibility === 'disabled' || !voice.formats.includes(request.format)) return;
         const account = accounts.get(voice.accountId);
         if (!account?.enabled || account.allowStorage !== true || !this.#settings.canSendBook(request.bookId!, account.id)) return;
+        if (account.free && ttsModelBilling(voice.provider, account.connection?.model) === 'paid') return;
         const prepared = this.#prepare(account, voice, request);
         if (prepared) return { account, prepared };
       };
@@ -372,33 +510,48 @@ export class ManagedTtsRouter<Account extends ManagedRoutingAccount = ManagedRou
         // A replacement for a storage-forbidden pin can wait in staging for its usable account.
         if (storageRejection) return true;
         const { account, prepared } = candidate;
-        return this.#availability(account, this.#snapshot(account, now), request, prepared) === 'available';
+        return this.#availability(account, this.#snapshot(account, now), request, prepared).state === 'available';
       });
     });
   }
 
+  /** Read-only: viewing usage never expires reservations, changes plan work or deletes holds. */
   listUsage(params?: URLSearchParams): ManagedTtsUsage {
     const now = this.#now();
-    return withImmediateTransaction(this.#db, () => {
-      this.#quota.recoverExpired(now);
-      const accounts = this.#settings.listRoutingAccounts()
-        .map((account) => this.#quota.snapshot(account, holdKey(account), now));
-      return { accounts, ...listTtsAttemptUsage(this.#db, params, now) };
-    });
+    const accounts = this.#settings.listRoutingAccounts()
+      .map((account) => this.#quota.snapshot(account, holdKey(account), now, { readOnly: true }));
+    return { accounts, ...listTtsAttemptUsage(this.#db, params, now) };
   }
 
   #now(): number {
     return this.#options.now?.() ?? Date.now();
   }
 
+  #requiresStorage(request: ManagedSpeakRequest): boolean {
+    return request.requireStorage === true || request.workKey !== undefined;
+  }
+
+  #storagePermitted(bookId: string | null, account: Account | undefined): boolean {
+    return !!account?.enabled && account.allowStorage === true &&
+      (bookId === null || this.#settings.canSendBook(bookId, account.id));
+  }
+
   #preflight(request: ManagedSpeakRequest, candidate: Selection<Account>): void {
     const dispatch = () => {
       request.beforeAttempt?.();
       request.signal?.throwIfAborted();
-      if (request.bookId !== null && !this.#settings.canSendBook(request.bookId, candidate.account.id)) {
-        throw new ManagedTtsRoutingError('no_candidate');
+      const current = this.#settings.listRoutingAccounts().find((account) => account.id === candidate.account.id);
+      if (!current?.enabled) throw routingError('no_candidate');
+      if (request.bookId !== null && !this.#settings.canSendBook(request.bookId, current.id)) {
+        throw routingError('no_candidate');
       }
-      if (!this.#quota.dispatch(candidate.attemptId, this.#now())) throw new ManagedTtsRoutingError('no_candidate');
+      if (this.#requiresStorage(request) && !this.#storagePermitted(request.bookId, current)) {
+        throw routingError('voice_storage_disabled');
+      }
+      if (candidate.budgetKey && this.#quota.dispatchesSinceSuccess(candidate.budgetKey) >= MAX_DISPATCHES_PER_TARGET) {
+        throw routingError('dispatch_limit');
+      }
+      if (!this.#quota.dispatch(candidate.attemptId, this.#now())) throw routingError('no_candidate');
     };
     try {
       if (request.workKey) withImmediateTransaction(this.#db, dispatch);
@@ -411,16 +564,32 @@ export class ManagedTtsRouter<Account extends ManagedRoutingAccount = ManagedRou
 
   #recordProviderFailure(candidate: Selection<Account>, failure: unknown, timedOut: boolean, bodyFailure = false): TtsProviderError {
     const error = failure instanceof TtsProviderError ? failure
-      : new TtsProviderError(timedOut ? 'timeout' : 'unavailable', { uncertain: true });
+      : new TtsProviderError(timedOut ? 'timeout' : 'unavailable', { uncertain: true, delivery: 'unknown', scope: 'network' });
     const uncertain = bodyFailure || timedOut || error.uncertain || error.code === 'timeout' || error.code === 'invalid_output';
     const now = this.#now();
+    let retryAtTime: number | null = null;
+    let scopedHold: { scope: 'voice' | 'model'; key: string } | null = null;
+    if (error.scope === 'voice') {
+      scopedHold = { scope: 'voice', key: `${candidate.connectionKey}:${candidate.voice.id}` };
+    } else if (error.scope === 'model') {
+      scopedHold = { scope: 'model', key: `${candidate.connectionKey}:${candidate.prepared.modelKey}` };
+    }
+    const accountHold = error.scope !== 'input' && error.code !== 'pronunciation_unsupported' && scopedHold === null;
+    if (accountHold || scopedHold) retryAtTime = retryTime(error, candidate.quota, now);
     withImmediateTransaction(this.#db, () => {
       this.#quota.finish(candidate.attemptId, uncertain ? 'uncertain' : 'rejected', error.code, now);
-      if (error.code !== 'pronunciation_unsupported') {
-        this.#quota.hold(candidate.account.id, candidate.connectionKey, error.code, now, retryAt(error, candidate.quota, now));
+      if (scopedHold) {
+        this.#quota.holdScoped(scopedHold.scope, scopedHold.key, error.code, now, retryAtTime);
+      } else if (accountHold) {
+        this.#quota.hold(candidate.account.id, candidate.connectionKey, error.code, now, retryAtTime);
       }
     });
-    return uncertain ? new TtsProviderError(error.code, { uncertain: true, retryAt: error.retryAt }) : error;
+    const retryAt = iso(retryAtTime) ?? (error.retryAt && quotaTime(error.retryAt) !== null && quotaTime(error.retryAt)! > now
+      ? error.retryAt : undefined);
+    return new TtsProviderError(error.code, {
+      uncertain, delivery: error.delivery, scope: error.scope, status: error.status,
+      retryAt, retryAfter: error.retryAfter,
+    });
   }
 
   async #waitForCapacity(request: ManagedSpeakRequest, attempted: ReadonlySet<string>, busyAccounts: Set<string>): Promise<Selection<Account> | null> {
@@ -428,7 +597,7 @@ export class ManagedTtsRouter<Account extends ManagedRoutingAccount = ManagedRou
     let delay = 25;
     while (busyAccounts.size) {
       const remaining = deadline - performance.now();
-      if (remaining <= 0) throw new ManagedTtsRoutingError('capacity');
+      if (remaining <= 0) throw routingError('capacity');
       for (const id of busyAccounts) {
         this.#pendingForeground.set(id, (this.#pendingForeground.get(id) ?? 0) + 1);
       }
@@ -445,7 +614,7 @@ export class ManagedTtsRouter<Account extends ManagedRoutingAccount = ManagedRou
         }
       }
       request.signal?.throwIfAborted();
-      if (performance.now() >= deadline) throw new ManagedTtsRoutingError('capacity');
+      if (performance.now() >= deadline) throw routingError('capacity');
       // Recheck eligibility and reserve synchronously between sleeps.
       busyAccounts.clear();
       const candidate = this.#reserve(request, attempted, { busyAccounts });
@@ -460,21 +629,27 @@ export class ManagedTtsRouter<Account extends ManagedRoutingAccount = ManagedRou
   ): Selection<Account> | null {
     const now = this.#now();
     const work = request.workKey ? { workKey: request.workKey, bookId: request.bookId!, jobId: request.jobId } : null;
-    if (work) this.#quota.recoverExpired(now);
+    const source = requestSource(request);
+    const budget = requestBudget(source);
+    const budgetKey = requestBudgetKey(request, source);
     return withImmediateTransaction(this.#db, () => {
-      this.#quota.recoverExpired(now);
+      if (work) recoverTtsPlanWork(this.#db, now);
+      else this.#quota.recoverExpired(now);
       if (work) checkTtsPlanWorkDispatchable(this.#db, work);
+      if (budgetKey && this.#quota.dispatchesSinceSuccess(budgetKey) >= MAX_DISPATCHES_PER_TARGET) {
+        throw routingError('dispatch_limit');
+      }
       const adminPreview = request.admin === true && request.bookId === null;
       const group = this.#settings.getRoutingGroup(request.voiceId) ?? null;
       const direct = group ? null : this.#settings.getRoutingVoice(request.voiceId);
       if (streaming && (!direct?.enabled || direct.visibility !== 'standalone' || direct.provider !== 'azure')) {
-        throw new ManagedTtsRoutingError('voice_not_found');
+        throw routingError('voice_not_found');
       }
       if (group ? !group.enabled || (!group.listed && !adminPreview && !(request.castAssigned && request.bookId !== null))
         : !direct?.enabled || (direct.visibility !== 'standalone' && !(adminPreview && direct.visibility === 'group_only'))) {
         // A target that disappears during fallback is not usable for further sends.
         if (attempted.size) return null;
-        throw new ManagedTtsRoutingError('voice_not_found');
+        throw routingError('voice_not_found');
       }
       let members = group?.members ?? [{ voiceId: request.voiceId, weight: 1 }];
       if (group?.routing === 'manual') members = members.filter(({ voiceId }) => voiceId === group.manualVoiceId);
@@ -485,6 +660,7 @@ export class ManagedTtsRouter<Account extends ManagedRoutingAccount = ManagedRou
       const accounts = new Map(this.#settings.listRoutingAccounts().map((account) => [account.id, account]));
       const snapshots = new Map<string, AccountSnapshot>();
       const candidates: Candidate<Account>[] = [];
+      const blocked: Block[] = [];
       let foundVoice = false;
       let foundFormat = false;
       let storageForbidden = false;
@@ -502,7 +678,8 @@ export class ManagedTtsRouter<Account extends ManagedRoutingAccount = ManagedRou
         if (!account?.enabled || (streaming && account.connection?.provider !== 'azure') ||
             attempted.has(account.id) ||
             (request.bookId !== null && !this.#settings.canSendBook(request.bookId, account.id))) continue;
-        if ((request.requireStorage || work) && account.allowStorage !== true) {
+        if (account.free && ttsModelBilling(voice.provider, account.connection?.model) === 'paid') continue;
+        if (this.#requiresStorage(request) && account.allowStorage !== true) {
           storageForbidden = true;
           continue;
         }
@@ -512,28 +689,57 @@ export class ManagedTtsRouter<Account extends ManagedRoutingAccount = ManagedRou
           continue;
         }
         fits = true;
+        const connectionKey = holdKey(account);
+        const scoped = [
+          ...this.#quota.scopedHolds('voice', `${connectionKey}:${voice.id}`, now),
+          ...this.#quota.scopedHolds('model', `${connectionKey}:${prepared.modelKey}`, now),
+        ];
+        if (scoped.length) {
+          const block = blockFromHold(scoped, now);
+          if (block) blocked.push(block);
+          continue;
+        }
         let snapshot = snapshots.get(account.id);
         if (!snapshot) {
           snapshot = this.#snapshot(account, now);
           snapshots.set(account.id, snapshot);
         }
         const eligibility = this.#availability(account, snapshot, request, prepared);
-        if (eligibility === 'capacity') {
+        if (eligibility.state === 'capacity') {
           busy = true;
+          blocked.push({ code: 'capacity', retryAt: null });
           busyAccounts?.add(account.id);
-        } else if (eligibility === 'available') {
+        } else if (eligibility.state === 'blocked') {
+          blocked.push(eligibility.block);
+        } else {
           candidates.push({ account, voice, position, weight: weight ?? 1, prepared, ...snapshot });
         }
       }
       if (!foundFormat && foundVoice && attempted.size === 0) {
-        throw new ManagedTtsRoutingError('unsupported_format');
+        throw routingError('unsupported_format');
       }
       if (!candidates.length) {
-        if (!attempted.size && tooLong && !fits) throw new ManagedTtsRoutingError('speech_too_long');
-        if (!attempted.size && (request.requireStorage || work)) {
-          if (storageForbidden && !fits) throw new ManagedTtsRoutingError('voice_storage_disabled');
-          if (request.background && busy) throw new ManagedTtsRoutingError('capacity');
+        if (!attempted.size && tooLong && !fits) throw routingError('speech_too_long');
+        if (!attempted.size && this.#requiresStorage(request)) {
+          if (storageForbidden && !fits) throw routingError('voice_storage_disabled');
         }
+        if (!attempted.size && blocked.length) {
+          if (busy && busyAccounts?.size) return null;
+          if (busy && request.background) throw routingError('capacity');
+          if (busy && !attempted.size) {
+            const resource = blocked.filter((block) => block.code === 'quota' || block.code === 'rate_limit');
+            if (!resource.length) throw routingError('capacity');
+          }
+          const known = blocked.filter((block) => block.retryAt !== null)
+            .sort((a, b) => a.retryAt! - b.retryAt!);
+          const pick = known[0] ?? blocked.find((block) => block.code === 'quota') ??
+            blocked.find((block) => block.code === 'rate_limit') ?? blocked[0]!;
+          if (pick.code === 'quota' || pick.code === 'rate_limit' || pick.code === 'capacity') {
+            throw routingError(pick.code, iso(pick.retryAt));
+          }
+          if (pick.retryAt !== null) throw routingError('no_candidate', iso(pick.retryAt));
+        }
+        if (!attempted.size && request.background && busy) throw routingError('capacity');
         return null;
       }
       const preferred = candidates.find(({ voice }) => voice.id === request.preferredVoiceId);
@@ -544,9 +750,14 @@ export class ManagedTtsRouter<Account extends ManagedRoutingAccount = ManagedRou
         groupId: group?.id ?? null, bookId: request.bookId, userId: request.userId, chars: candidate.prepared.originalChars,
         provider: candidate.prepared.provider, workKey: work?.workKey, requestBytes: candidate.prepared.requestBytes,
         estimates: candidate.prepared.estimates, renderDigest: candidate.prepared.renderDigest,
+        source, budget, jobId: request.jobId, budgetKey: budgetKey ?? undefined,
       }, now);
       if (work) reserveTtsPlanWork(this.#db, work, attemptId, now);
-      return { ...candidate, attemptId, groupId: group?.id ?? null, fallback: !!group && group.routing !== 'manual' && !(request.keepVoice && request.preferredVoiceId), turn };
+      return {
+        ...candidate, attemptId, groupId: group?.id ?? null,
+        fallback: !!group && group.routing !== 'manual' && !(request.keepVoice && request.preferredVoiceId),
+        source, budget, budgetKey, turn,
+      };
     });
   }
 
@@ -561,13 +772,27 @@ export class ManagedTtsRouter<Account extends ManagedRoutingAccount = ManagedRou
     return { connectionKey, quota: this.#quota.snapshot(account, connectionKey, now) };
   }
 
-  #availability(account: Account, snapshot: AccountSnapshot, request: ManagedSpeakRequest, prepared: Prepared): 'available' | 'capacity' | null {
-    const reserve = request.background ? account.backgroundReserveChars : 0;
-    if (!quotaAllows(snapshot.quota, prepared.estimates, reserve)) return null;
+  #availability(account: Account, snapshot: AccountSnapshot, request: ManagedSpeakRequest, prepared: Prepared):
+    { state: 'available' } | { state: 'capacity' } | { state: 'blocked'; block: Block } {
+    const reserve = request.background ? account.backgroundReserveChars ?? 0 : 0;
+    if (!quotaAllows(snapshot.quota, prepared.estimates, reserve)) {
+      const block = quotaBlock(snapshot.quota, prepared, reserve, this.#now());
+      return { state: 'blocked', block: block ?? { code: 'quota', retryAt: null } };
+    }
     const concurrent = request.background ? Math.max(1, account.maxConcurrency - 1) : account.maxConcurrency;
     if ((request.background && this.#pendingForeground.has(account.id)) ||
-        this.#quota.inFlight(account.id) >= concurrent) return 'capacity';
-    return 'available';
+        this.#quota.inFlight(account.id) >= concurrent) {
+      return { state: 'capacity' };
+    }
+    if (request.background && account.maxConcurrency <= 1) {
+      const now = this.#now();
+      const lastImmediate = this.#quota.lastDispatchedAt(account.id, 'immediate');
+      const grace = this.#options.immediateGraceMs ?? SINGLE_SLOT_IMMEDIATE_GRACE_MS;
+      if (lastImmediate !== null && now - lastImmediate < grace) {
+        return { state: 'blocked', block: { code: 'capacity', retryAt: lastImmediate + grace } };
+      }
+    }
+    return { state: 'available' };
   }
 
   #choose(candidates: Candidate<Account>[], group: ManagedRoutingGroup | null, now: number): { candidate: Candidate<Account>; turn?: Turn } {

@@ -223,7 +223,9 @@ test('chapter failover publishes a complete replacement for one role while other
     assert.equal(response.headers.get('x-pbs-audio-source'), 'shared');
     return Buffer.from(await response.arrayBuffer());
   };
-  const { jobs: queued } = await object(await app.request(`/api/admin/tts/audio-jobs?book_id=${book.id}`, auth(admin)));
+  const { jobs: queued } = await waitUntil(
+    async () => object(await app.request(`/api/admin/tts/audio-jobs?book_id=${book.id}`, auth(admin))),
+    data => data.jobs.length > 0);
   assert.equal(queued.length, 1, 'confirming the cast schedules generation');
   const generationId = queued[0].id;
   await lastStaged.promise;

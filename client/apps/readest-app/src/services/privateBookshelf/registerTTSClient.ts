@@ -30,6 +30,7 @@ export type PrivateBookshelfTTSBook = {
   bookId?: string;
   /** Content version from the response that supplied the book file. */
   contentVersion?: string;
+  signal?: AbortSignal;
 };
 
 export type PrivateBookshelfTTSFactory = (
@@ -113,12 +114,12 @@ function readerHashFromBookKey(bookKey: string | undefined): string | undefined 
 export async function createPrivateBookshelfTTSClient(
   options: PrivateBookshelfTTSBook = {},
 ): Promise<TTSClient | null> {
-  if (!factory) return null;
+  if (!factory || options.signal?.aborted) return null;
   const currentFactory = factory;
   const bookHash = options.bookHash ?? readerHashFromBookKey(options.bookKey);
   const bookId = normalizeBookId(options.bookId)
     ?? (await resolvePrivateBookshelfBookId(bookHash));
-  if (factory !== currentFactory) return null;
+  if (factory !== currentFactory || options.signal?.aborted) return null;
   const resolved: PrivateBookshelfTTSBook = { ...options };
   if (bookHash) resolved.bookHash = bookHash;
   if (bookId) resolved.bookId = bookId;
@@ -166,6 +167,6 @@ export function useDefaultPrivateBookshelfTTSClient(
     const client = new PrivateBookshelfTTSClient(api, {
       bookId: options.bookId, contentVersion: options.contentVersion,
     });
-    return (await client.init()) ? client : null;
+    return (await client.init(options.signal)) ? client : null;
   });
 }

@@ -4,7 +4,7 @@ import { RulesAnalyzer } from "./analysis/analyzer.ts";
 import { AnalysisWorker } from "./analysis/worker.ts";
 import { Sessions } from "./auth.ts";
 import { loadConfig } from "./config.ts";
-import { createDatabase } from "./db.ts";
+import { createDatabase, findUserById, withImmediateTransaction } from "./db.ts";
 import { PlaybackSessions } from './tts/playback-sessions.ts';
 import { createHandler } from "./http.ts";
 import { TxtImports } from "./txt-imports.ts";
@@ -26,6 +26,8 @@ import { providerForAccount, synthesizeStreamForAccount } from './tts/provider.t
 import { BookCast } from './tts/book-cast.ts';
 import { CastPlayback } from './tts/cast-playback.ts';
 import { AudioJobs, AudioJobError } from './tts/audio-jobs.ts';
+import { AudioInventory } from './tts/audio-inventory.ts';
+import { InventoryEvents } from './tts/inventory-events.ts';
 import { CastAudio, sharedAudioOptions } from './tts/cast-audio.ts';
 import { CastAudioLineage } from './tts/cast-audio-lineage.ts';
 import { SharedAudio } from './tts/shared-audio.ts';
@@ -83,7 +85,9 @@ export function createApp(env: NodeJS.ProcessEnv = process.env, analyzer?: Analy
   const diffs = new ReadingPlanDiffs(plans,bookCast,ttsSettings);
   const castPlayback = new CastPlayback();
   const castAudio = new CastAudio(sharedAudio, ttsRouter);
+  const inventory = new AudioInventory(db, sharedAudio);
   const audioJobs = new AudioJobs(db, bookCast, {
+    inventory,
     storageEnabled: () => ttsSettings.managed && ttsSettings.listRoutingAccounts().some((account) => account.enabled && account.allowStorage),
     render: (request) => castAudio.renderJob(request),
     regeneration: sharedAudio,
@@ -96,8 +100,6 @@ export function createApp(env: NodeJS.ProcessEnv = process.env, analyzer?: Analy
       plans.discardStage(target.manifest_id);
     },
     lookupSharedAudio: (anchor) => sharedAudio.lookup(anchor),
-    getCompletedChapters: (publication) => sharedAudio.getCompleteOrdinals(publication),
-    getCachedChapterOrdinals: (publication) => sharedAudio.getCachedOrdinals(publication),
     onChapterComplete: (chapter, anchors) => sharedAudio.markComplete(chapter, anchors),
     getPublishedChapterVoice: (chapter, _format, role) => sharedAudio.chapterVoice(chapter, JSON.stringify(role))?.actual_voice_id ?? null,
     onReplacementStart: ({ id, chapter, role, previousVoiceId, anchors }) => {
@@ -119,9 +121,10 @@ export function createApp(env: NodeJS.ProcessEnv = process.env, analyzer?: Analy
     onReplacementDiscard: (id) => sharedAudio.discardReplacement(id),
     autoStart: false,
   });
-  const playback = new PlaybackSessions(env, sessions, plans, bookCast);
+  const events = new InventoryEvents(db, event => inventory.activity(event));
+  const playback = new PlaybackSessions(env, sessions, plans, bookCast, events);
   const server = createServer(createHandler({
-    playback,
+    playback, inventory,
     db, config, sessions, worker, imports, epubImports, aiSettings, aiJobs, ttsSettings, bookCast, castPlayback,
     sharedAudio, audioJobs, castSuggestions, providerUsage, cleanupProfiles, readingFileGc, readerState, plans, reading, diffs,
     get ttsRouter() { return ttsSettings.managed ? ttsRouter : null; },
@@ -134,7 +137,11 @@ export function createApp(env: NodeJS.ProcessEnv = process.env, analyzer?: Analy
     aiJobs.startScheduler();
     providerUsage.start();
     readingFileGc.start();
-    if (ttsSettings.managed) lineage.recover(audioJobs);
+    if (ttsSettings.managed) {
+      lineage.recover();
+      migratePublishedInventory(db, audioJobs, playback);
+    }
+    events.drain();
     audioJobs.startScheduler();
     audioCleanup = setInterval(() => {
       try {
@@ -150,6 +157,7 @@ export function createApp(env: NodeJS.ProcessEnv = process.env, analyzer?: Analy
   server.once('close', () => {
     clearInterval(audioCleanup);
     readingFileGc.close();
+    events.close();
     audioJobs.close();
     aiJobs.close();
     castSuggestions.close();
@@ -157,6 +165,40 @@ export function createApp(env: NodeJS.ProcessEnv = process.env, analyzer?: Analy
     void Promise.all([imports.close(), epubImports.close()]);
   });
   return { server, db, config, bookCast };
+}
+
+// Only migrate actual whole-book requests. The old production cursor is not a listening position.
+function migratePublishedInventory(db: DatabaseSync, jobs: AudioJobs, playback: PlaybackSessions) {
+  const publications = db.prepare(`SELECT j.book_id,j.requested_by,j.cast_revision_id,j.content_version
+    FROM book_cast_revisions r JOIN audio_jobs j ON j.rowid=(
+      SELECT max(a.rowid) FROM audio_jobs a WHERE a.book_id=r.book_id AND a.cast_revision_id=r.id
+        AND a.content_version=r.content_version AND a.regeneration_json IS NULL AND a.diff_id IS NULL
+        AND json_extract(a.selection_json,'$.kind')='all')
+    WHERE r.state='published' AND NOT EXISTS (SELECT 1 FROM audio_inventory_books i WHERE i.book_id=r.book_id
+      AND i.cast_revision_id=r.id AND i.content_version=r.content_version)`).all();
+  for (const row of publications) {
+    const admin = findUserById(db, String(row.requested_by));
+    if (!admin || admin.disabled || admin.role !== 'admin') continue;
+    try {
+      withImmediateTransaction(db, () => {
+        const book = String(row.book_id);
+        jobs.ensureAutomatic(admin, book);
+        const active = db.prepare(`SELECT p.id,p.user_id,c.chapter_ordinal,c.sid,c.sequence,c.state FROM media_processes p
+          JOIN media_chapters c ON c.process_id=p.id AND p.current_key='media:'||c.sid
+          WHERE p.book_id=? AND p.closed=0 AND c.content_version=? AND c.cast_revision_id=?
+            AND c.expires>? AND c.state='playing' AND c.played_ms>0 ORDER BY p.touched`)
+          .all(book, row.content_version, row.cast_revision_id, Date.now());
+        for (const session of active) {
+          playback.progress.report({ book_id: book, user_id: String(session.user_id), session_id: String(session.id),
+            ordinal: Number(session.chapter_ordinal), content_version: Number(row.content_version),
+            cast_revision_id: String(row.cast_revision_id) }, `media:${session.sid}`, 'playing',
+          { sequence: session.sequence, played_ms: 0 });
+        }
+      });
+    } catch {
+      console.warn('[private-bookshelf] could not register a prior publication for audio inventory');
+    }
+  }
 }
 
 export { loadConfig };

@@ -131,7 +131,7 @@ export function AdminBookAudio({
     return <>
       <div className='pbs-admin-actions'>
         <a className='pbs-admin-button' href={bookHref(book.id, 'audio')}>返回章节音频</a>
-        <a className='pbs-admin-button' href={audioJobsHref(book.id)}>查看预生成任务</a>
+        <a className='pbs-admin-button' href={audioJobsHref(book.id)}>查看音频库存</a>
       </div>
       <AdminReadingPlan api={api} bookId={book.id} cast={cast.data} initialJobId={jobId} onAudioChange={refresh} />
     </>;
@@ -173,7 +173,7 @@ export function AdminBookAudio({
             重新生成
           </button>
           <a className='pbs-admin-button' href={audioJobsHref(book.id)}>
-            查看预生成任务
+            查看音频库存
           </a>
         </div>
       </div>

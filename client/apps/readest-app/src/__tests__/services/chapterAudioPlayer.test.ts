@@ -145,26 +145,26 @@ describe('ChapterAudioPlayer', () => {
     audio.emit('playing');
     expect(state).toHaveBeenLastCalledWith(true);
     expect(mark).toHaveBeenCalledWith(media.parts[0]);
-    expect(activity).toHaveBeenLastCalledWith('playing', 0, 0, []);
+    expect(activity).toHaveBeenLastCalledWith('playing', 0, 0, [], 1, media.sid);
 
     audio.setPosition(1);
     audio.emit('timeupdate');
     player.pause();
     audio.emit('pause');
     expect(state).toHaveBeenLastCalledWith(false);
-    expect(activity).toHaveBeenLastCalledWith('paused', sec(1), 1000, [[0, sec(1)]]);
+    expect(activity).toHaveBeenLastCalledWith('paused', sec(1), 1000, [[0, sec(1)]], 1, media.sid);
 
     expect(await player.resume()).toBe(true);
     expect(audio.play).toHaveBeenCalledTimes(2);
     audio.emit('playing');
     expect(state).toHaveBeenLastCalledWith(true);
-    expect(activity).toHaveBeenLastCalledWith('playing', sec(1), 1000, []);
+    expect(activity).toHaveBeenLastCalledWith('playing', sec(1), 1000, [], 1, media.sid);
 
     audio.setPosition(2);
     audio.emit('timeupdate');
     player.pause();
     audio.emit('pause');
-    expect(activity).toHaveBeenLastCalledWith('paused', sec(2), 2000, [[sec(1), sec(2)]]);
+    expect(activity).toHaveBeenLastCalledWith('paused', sec(2), 2000, [[sec(1), sec(2)]], 1, media.sid);
     expect(createObjectURL).toHaveBeenCalledOnce();
     expect(createAudio).toHaveBeenCalledOnce();
     expect(audio.element.getAttribute('src')).toBe('blob:chapter-audio');
@@ -177,7 +177,7 @@ describe('ChapterAudioPlayer', () => {
     audio.emit('ended');
     await expect(running).resolves.toBeUndefined();
     expect(activity).toHaveBeenLastCalledWith(
-      'completed', sec(4), 4000, [[sec(2), sec(4)]],
+      'completed', sec(4), 4000, [[sec(2), sec(4)]], 1, media.sid,
     );
     expect(revokeObjectURL).toHaveBeenCalledExactlyOnceWith('blob:chapter-audio');
   });
@@ -218,7 +218,7 @@ describe('ChapterAudioPlayer', () => {
     audio.emit('timeupdate');
     player.pause();
     audio.emit('pause');
-    expect(activity).toHaveBeenLastCalledWith('paused', sec(3), 2000, [[0, sec(3)]]);
+    expect(activity).toHaveBeenLastCalledWith('paused', sec(3), 2000, [[0, sec(3)]], 2, 'sid-1');
     expect(createAudio).toHaveBeenCalledOnce();
     expect(audio.element.getAttribute('src')).toBe('blob:chapter-audio');
 
@@ -247,19 +247,46 @@ describe('ChapterAudioPlayer', () => {
     audio.emit('seeking');
     audio.emit('seeked');
     expect(mark).toHaveBeenLastCalledWith(parts[2]);
+    expect(activity).toHaveBeenLastCalledWith('playing', sec(2.5), 500, [[0, sec(0.5)]], 1, 'sid-1');
 
     audio.setPosition(3);
     audio.emit('timeupdate');
     player.pause();
     audio.emit('pause');
     expect(activity).toHaveBeenLastCalledWith(
-      'paused', sec(3), 1000, [[0, sec(0.5)], [sec(2.5), sec(3)]],
+      'paused', sec(3), 1000, [[sec(2.5), sec(3)]], 1, 'sid-1',
     );
 
     audio.setPosition(4);
     audio.setEnded(true);
     audio.emit('ended');
     await expect(running).resolves.toBeUndefined();
+  });
+
+  it('reports only advancing heartbeats and commits a paused seek without playing', async () => {
+    vi.useFakeTimers();
+    const { player, audio, activity } = setupPlayer({ rate: 2 });
+    const stop = new AbortController();
+    const running = player.run(stop.signal).catch(() => undefined);
+    try {
+      audio.emit('playing');
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(activity).toHaveBeenCalledOnce();
+      audio.setPosition(1);
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(activity).toHaveBeenLastCalledWith('playing', sec(1), 500, [[0, sec(1)]], 2, 'sid-1');
+      player.pause();
+      audio.emit('pause');
+      expect(player.seek(3)).toBe(true);
+      audio.emit('seeked');
+      expect(activity).toHaveBeenLastCalledWith('paused', sec(3), 500, [], 2, 'sid-1');
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(activity).toHaveBeenCalledTimes(4);
+    } finally {
+      stop.abort();
+      await running;
+      vi.useRealTimers();
+    }
   });
 
   it('steps by sentence across grouped parts without counting skipped audio', async () => {
@@ -288,11 +315,12 @@ describe('ChapterAudioPlayer', () => {
     audio.emit('seeked');
     expect(player.step(-1)).toBe(false);
     expect(audio.element.currentTime).toBe(0);
+    expect(activity).toHaveBeenLastCalledWith('playing', 0, 600, [[sec(2), sec(2.2)]], 1, 'sid-1');
 
     player.pause();
     audio.emit('pause');
     expect(activity).toHaveBeenLastCalledWith(
-      'paused', 0, 600, [[0, sec(0.4)], [sec(2), sec(2.2)]],
+      'paused', 0, 600, [], 1, 'sid-1',
     );
 
     audio.setPosition(4);
@@ -317,7 +345,7 @@ describe('ChapterAudioPlayer', () => {
 
     await expect(running).resolves.toBeUndefined();
     expect(activity).toHaveBeenLastCalledWith(
-      'completed', sec(2), 2000, [[0, sec(2)]],
+      'completed', sec(2), 2000, [[0, sec(2)]], 1, 'sid-1',
     );
     expect(mark).toHaveBeenCalledTimes(2);
     expect(audio.pause).toHaveBeenCalled();
@@ -370,7 +398,7 @@ describe('ChapterAudioPlayer', () => {
 
     await expect(running).rejects.toThrow('activity refused');
     expect(activity).toHaveBeenCalledOnce();
-    expect(activity).toHaveBeenCalledWith('playing', 0, 0, []);
+    expect(activity).toHaveBeenCalledWith('playing', 0, 0, [], 1, 'sid-1');
     expect(audio.pause).toHaveBeenCalled();
     expect(audio.load).toHaveBeenCalledOnce();
     expect(audio.element.hasAttribute('src')).toBe(false);
@@ -421,7 +449,7 @@ describe('ChapterAudioPlayer', () => {
     expect(audio.play).toHaveBeenCalledTimes(3);
     audio.emit('playing');
     expect(state).toHaveBeenLastCalledWith(true);
-    expect(activity).toHaveBeenLastCalledWith('playing', 0, 0, []);
+    expect(activity).toHaveBeenLastCalledWith('playing', 0, 0, [], 1, 'sid-1');
 
     audio.setPosition(2);
     audio.setEnded(true);

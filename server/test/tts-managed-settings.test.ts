@@ -547,3 +547,54 @@ test("existing book grant tables and rows survive settings startup and are ignor
   assert.equal(settings.checkBookAccess("book-a", azure.id), false);
   assert.deepEqual(grants(), original);
 });
+
+test('V1 model billing capability drives free candidates and rejects conflicting free-only paid accounts', async () => {
+  using db = new DatabaseSync(':memory:');
+  setupBooks(db);
+  const fishVoice = (id: string) => ({ ...mockVoice, id, label: id, provider_voice_id: id });
+  const catalog = [
+    { id: 'free-model', label: 'Free Fish', provider: 'fish', local: false, model: 's3-pro-free', api_key_env: 'TTS_FIXTURE_KEY',
+      voices: [fishVoice('fish-free')] },
+    { id: 'paid-model', label: 'Paid Fish', provider: 'fish', local: false, model: 's3-pro', api_key_env: 'TTS_FIXTURE_KEY',
+      voices: [fishVoice('fish-paid')] },
+  ];
+  const store = new ProviderConfigStore(db, ':memory:');
+  const settings = new ManagedTtsSettings(db, env(catalog), store);
+  assert.equal(settings.getRoutingVoice('fish-free')?.free, true, 'known free model is preferred even when the account free flag is omitted');
+  assert.equal(settings.getRoutingVoice('fish-paid')?.free, false);
+  for (const [conflictCatalog, pattern] of [
+    [[{ ...catalog[1], free: true }], /\.free cannot be enabled for a paid model/],
+    [[{ ...catalog[0], free: true, model: 's3-pro' }], /\.free cannot be enabled for a paid model/],
+  ] as const) {
+    assert.throws(() => new ManagedTtsSettings(db, env(conflictCatalog)), (error: Error) => {
+      assert.match(error.message, pattern);
+      assert.doesNotMatch(error.message, /s3-pro|example-tts-fixture/);
+      return true;
+    });
+  }
+  // Switching a free-only account to a paid model requires explicitly relinquishing free-only mode.
+  assert.throws(() => settings.saveAccountConfig('free-model', { free: true, model: 's3-pro' }), status(400));
+  assert.equal(settings.saveAccountConfig('free-model', { free: false, model: 's3-pro' }).model, 's3-pro');
+  assert.equal(settings.getRoutingVoice('fish-free')?.free, false);
+
+  using routerDb = new DatabaseSync(':memory:');
+  setupBooks(routerDb);
+  const routerSettings = new ManagedTtsSettings(routerDb, env(catalog), new ProviderConfigStore(routerDb, ':memory:'));
+  const group = routerSettings.createGroup({ label: 'Free first', language: 'zh-CN', gender: 'neutral', routing: 'free',
+    members: [{ voice_id: 'fish-paid' }, { voice_id: 'fish-free' }] });
+  const calls: string[] = [];
+  const router = new ManagedTtsRouter(routerDb, routerSettings, {
+    async synthesize(_account, request) {
+      calls.push(request.voice.id);
+      return { audio: Buffer.from('audio'), contentType: 'audio/x-wav', provider: 'fish' };
+    },
+  });
+  await router.speak({ voiceId: group.id, bookId: 'book-a', userId: 'reader', text: '测试', rate: 1,
+    format: DEFAULT_FORMAT, castAssigned: true, beforeAttempt() {} });
+  assert.deepEqual(calls, ['fish-free']);
+  // The group's 'free' strategy is free-first: an explicitly configured paid-only member remains usable.
+  routerSettings.updateGroup(group.id, { members: [{ voice_id: 'fish-paid' }] });
+  await router.speak({ voiceId: group.id, bookId: 'book-a', userId: 'reader', text: '测试', rate: 1,
+    format: DEFAULT_FORMAT, castAssigned: true, beforeAttempt() {} });
+  assert.deepEqual(calls, ['fish-free', 'fish-paid']);
+});

@@ -10,6 +10,8 @@ import { indexChapter, mergeIntervals, publicPart, type MediaPart } from './chap
 import { serveChapterAudio } from './chapter-audio-reader.ts';
 import { atomic, digest, PlanConflict, type Manifest, type ReadingPlanStore } from './reading-plan-store.ts';
 import { virtualWav } from './virtual-wav.ts';
+import type { InventoryEvents } from './inventory-events.ts';
+import { ListeningProgress } from './listening-progress.ts';
 
 const ACTIVE = 360_000;
 const PAUSED = 300_000;
@@ -60,8 +62,11 @@ export class PlaybackSessions {
   private readonly nextAudioMaxBytes: number;
   readonly enabled: boolean;
 
-  constructor(env: NodeJS.ProcessEnv, sessions: Sessions, plans: ReadingPlanStore, cast: BookCast) {
+  readonly progress: ListeningProgress;
+
+  constructor(env: NodeJS.ProcessEnv, sessions: Sessions, plans: ReadingPlanStore, cast: BookCast, events: Pick<InventoryEvents, 'publish'>) {
     this.db = plans.db;
+    this.progress = new ListeningProgress(this.db, events);
     this.sessions = sessions;
     this.plans = plans;
     this.cast = cast;
@@ -135,6 +140,7 @@ export class PlaybackSessions {
   }
 
   private close(p: Process) {
+    this.progress.stop(...params(p));
     this.release(p, p.current_key);
     this.db.prepare('DELETE FROM shared_audio_sessions WHERE book_id=? AND user_id=? AND playback_id=?').run(...params(p));
     this.db.prepare('DELETE FROM media_coverage WHERE process_id=?').run(p.id);
@@ -146,6 +152,7 @@ export class PlaybackSessions {
     atomic(this.db, () => {
       this.db.prepare("UPDATE media_chapters SET parts='[]',heard='[]' WHERE expires<=? AND parts!='[]'").run(now);
       this.db.prepare('DELETE FROM media_processes WHERE touched<?').run(now - RETAIN);
+      this.progress.prune(now - RETAIN);
       this.sessions.prune(now);
     });
   }
@@ -327,10 +334,14 @@ export class PlaybackSessions {
       ON CONFLICT(book_id,user_id,day,cache_hit) DO UPDATE SET plays=plays+excluded.plays,duration_ms=duration_ms+excluded.duration_ms`)
       .run(r.book_id, r.user_id, new Date().toISOString().slice(0,10), hits, played_ms-r.played_ms);
     this.db.prepare('UPDATE media_chapters SET sequence=?,played_ms=?,heard=? WHERE sid=?').run(sequence, played_ms, JSON.stringify(heard), r.sid);
+    const complete = state === 'completed' && position_sample === size && parts.every(p => p.source !== 'text' ||
+      all.some(([a,b]) => a <= p.start_sample && b >= p.end_sample));
+    this.progress.report({ book_id: r.book_id, user_id: r.user_id, session_id: r.process_id, ordinal: r.chapter_ordinal,
+      content_version: r.content_version, cast_revision_id: r.cast_revision_id }, keyOf(r.sid),
+      state === 'completed' && !complete ? 'ended' : state, { sequence, rate: body.rate,
+        remaining_ms: Math.ceil((size - position_sample) / 24), played_ms: played_ms - r.played_ms });
     if (state === 'playing' || state === 'paused') this.renew(r, state, size);
     else {
-      const complete = state === 'completed' && position_sample === size && parts.every(p => p.source !== 'text' ||
-        all.some(([a,b]) => a <= p.start_sample && b >= p.end_sample));
       if (complete) this.db.prepare('INSERT OR IGNORE INTO tts_plan_finished VALUES(?,?,?,?)').run(r.book_id,r.user_id,r.process_id,r.manifest_id);
       this.release(r, keyOf(r.sid));
       return { ok: true, completed: complete };
