@@ -756,8 +756,10 @@ export class PrivateBookshelfTTSClient implements TTSClient {
         if (!sentence) throw new Error(mismatch);
         const { start, end, source } = sentence.bounds;
         if (!AUDIBLE_TEXT.test(sentence.text.slice(start, end))) continue;
+        // The live range was checked against the server text above. SSML punctuation
+        // transformations affect speculative clip prefetch only, not the recorded chapter.
         if (this.virtualEnabled && this.attemptedChapter !== ordinal && !this.castActivity &&
-            onVirtualMark && onVirtualEnded && contentVersion && range && allowLookahead !== false) {
+            onVirtualMark && onVirtualEnded && contentVersion && range) {
           this.attemptedChapter = ordinal;
           const status = await this.api.bookCast(bookId, signal);
           signal.throwIfAborted();
@@ -1140,7 +1142,7 @@ export class PrivateBookshelfTTSClient implements TTSClient {
       }
       signal.addEventListener('abort', onAbort, { once: true });
       try {
-        audio = this.createAudio(url);
+        audio = this.usesBookCast() ? this.createChapterAudio(url) : this.createAudio(url);
         audio.playbackRate = playbackRate;
         audio.onpause = () => {
           if (!audio || !audio.paused || audio.ended || settled || paused || signal.aborted) return;

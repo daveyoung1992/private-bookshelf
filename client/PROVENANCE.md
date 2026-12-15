@@ -392,5 +392,5 @@ hygiene / `docker compose config` 通过。
 - 系统媒体卡片由 `ttsMediaBridge.ts` 统一发布，移除旧的 `utils/ttsMetadata.ts` 映射和阅读器固定图标。更新 `TTSController.ts`、朗读标记类型和 `useTTSControl.ts`，让当前录音提供章节与正文。私有宿主通过书籍权限接口读取封面，在浏览器内生成独立缩略图，不把书库地址和凭据交给系统播放器。
 
 - 私有协议新增章节会话、带鉴权的 WAV 范围读取、时间轴、播放覆盖和代次关闭。`services/privateBookshelf/` 的适配器在明确启用时按已发布录音清单播放，未满足条件继续逐段朗读。
-- 上游 `services/tts/TTSController.ts` 与 `ttsMediaBridge.ts` 接入私有章节时钟、章末切换、倍速、暂停和控制中心定位，释放连续模式中竞争的静音元素。系统位置接口暂停时也使用非零速率。
+- 上游 `services/tts/TTSController.ts` 与 `ttsMediaBridge.ts` 接入私有章节时钟、章末切换、倍速、暂停和控制中心定位，私有阅读器只用一次短音频解锁播放，随后将同一元素交给配音播放，移除重新启动静音循环的逻辑。系统位置接口暂停时也使用非零速率。
 - `app/reader/hooks/useTTSControl.ts`、`app/reader/components/tts/usePlaybackInfo.ts` 和 `TTSScrubber.tsx` 复用原界面，处理精确时钟更新、跟随正文、取消拖动和跨设备冲突。显式注册边界及三个 vendor 版本不变。阅读器增加同源渐进播放，`public/reader-audio-sw.js` 只转发页面登记的 WAV，权限由书架 API 逐次检查。临时媒体地址和凭据仅在当前会话使用，不引入离线缓存或第三方播放库。

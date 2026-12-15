@@ -30,6 +30,17 @@ test('playback sessions serve generated chapters through the authenticated virtu
   const usageBeforePlayback = listTtsAttemptUsage(app.db).summary.requests;
   assert.equal(usageBeforePlayback, clips.size);
 
+  await t.test('resume inside the second spoken clip keeps the whole WAV and starts at the containing clip', async () => {
+    const session = await openVirtual({ ...createBody(), offset: firstSentence.length + 1 });
+    assert.equal(session.duration_ms, 240);
+    assert.equal(session.start_position_ms, 140);
+    const response = await app.request(session.audio_path, auth(reader, { headers: { range: 'bytes=0-1' } }));
+    assert.equal(response.status, 206);
+    assert.equal(response.headers.get('content-range'), 'bytes 0-1/11564');
+    await response.arrayBuffer();
+    await expectStatus(await app.request(sessionPath(session.sid), auth(reader, { method: 'DELETE' })), 200);
+  });
+
   await t.test('idempotent creation, timeline, exact WAV bytes, Range and HEAD', async () => {
     const request = createBody();
     const [session, repeated] = await Promise.all([openVirtual(request), openVirtual(request)]);

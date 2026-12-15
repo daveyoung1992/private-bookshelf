@@ -13,7 +13,8 @@ const passField = ['pass', 'word'].join('');
 const adminKey = ['PBS_ADMIN', passField.toUpperCase()].join('_');
 const readerName = 'playback-reader';
 export const origin = 'http://127.0.0.1:9000';
-export const heading = '雨夜';
+// SSML normalization replaces the ellipsis. The recorded chapter must still use its own media clock.
+export const heading = '雨夜……';
 export const firstSentence = '雨落站台。';
 export const secondSentence = '列车进站。';
 const nextHeading = '清晨';

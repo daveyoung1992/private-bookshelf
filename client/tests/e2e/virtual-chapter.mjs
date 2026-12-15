@@ -16,6 +16,7 @@ function observeMedia() {
   const blobs = new Map();
   const media = [];
   let position;
+  let loopedSilence = false;
   const createObjectURL = URL.createObjectURL;
   URL.createObjectURL = function (value) {
     const url = createObjectURL.call(this, value);
@@ -30,6 +31,7 @@ function observeMedia() {
   const play = HTMLMediaElement.prototype.play;
   HTMLMediaElement.prototype.play = function () {
     const src = this.src;
+    if (this.loop && src.startsWith('data:audio/')) loopedSilence = true;
     if (src.startsWith('blob:') && !media.some((item) => item.element === this && item.src === src)) {
       const item = { element: this, src, blob: blobs.get(src), events: [] };
       media.push(item);
@@ -43,7 +45,7 @@ function observeMedia() {
     }
     return play.call(this);
   };
-  window.virtualChapter = { media, get position() { return position; } };
+  window.virtualChapter = { media, get position() { return position; }, get loopedSilence() { return loopedSilence; } };
 }
 
 function expectedTimeline(chapter, clips) {
@@ -127,6 +129,8 @@ test('Reader plays two pre-generated cast chapters as real virtual WAVs', { time
     assert.equal(firstResponse.status(), 200);
     const firstSession = await firstResponse.json();
     assert.equal(firstSession.mode, 'virtual', firstSession.reason);
+    assert.equal(firstSession.chapter_ordinal, 1, 'an ellipsis at the first mark must not force the whole chapter into clip mode');
+    assert.equal(await page.evaluate(() => window.virtualChapter.loopedSilence), false, 'no looping silence in Now Playing');
     assert.equal(firstSession.start_position_ms, 0, 'start at the chapter heading');
 
     if (longChapter) {

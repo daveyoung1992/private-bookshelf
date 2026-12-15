@@ -200,7 +200,9 @@ export async function indexChapter(store: ReadingPlanStore, manifest: Manifest, 
   if (audible.test(chapter.text.slice(through.text)) ||
       ((legacy || through.heading) && audible.test(chapter.title.slice(through.heading)))) return null;
   const match = ranges.findIndex(p => p.source === source && p.end > offset);
-  if (match < 0 || (ranges[match]!.start < offset && audible.test(original.slice(ranges[match]!.start, offset)))) return null;
+  // A page or sentence anchor may be inside an existing recording. Replay that clip
+  // from its known sample boundary rather than skipping words or synthesizing a suffix.
+  if (match < 0) return null;
 
   const indexed: IndexedPart[] = [];
   for (const part of ranges) {

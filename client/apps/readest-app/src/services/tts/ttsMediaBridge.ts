@@ -42,7 +42,7 @@ export interface TTSMediaBridgeMeta {
 let unblockerAudio: HTMLAudioElement | null = null;
 
 // This enables WebAudio to play even when the mute toggle switch is ON.
-export const unblockAudio = (): void => {
+export const unblockAudio = (loop = true): void => {
   // iOS Tauri: never create the element. TTS audio plays NATIVELY there
   // (NativeAudioPlayer -> app-process AVPlayer; AVSpeechSynthesizer for
   // system voices), so the app's own .playback session provides Now Playing
@@ -52,11 +52,14 @@ export const unblockAudio = (): void => {
   // now-playing client — a bare "localhost" card with dead buttons that
   // fights the native session.
   if (getOSPlatform() === 'ios' && isTauriAppPlatform()) return;
-  if (unblockerAudio) return;
+  if (unblockerAudio) {
+    unblockerAudio.loop = loop;
+    return;
+  }
   unblockerAudio = document.createElement('audio');
   unblockerAudio.setAttribute('x-webkit-airplay', 'deny');
   unblockerAudio.preload = 'auto';
-  unblockerAudio.loop = true;
+  unblockerAudio.loop = loop;
   unblockerAudio.src = SILENCE_DATA;
   // jsdom's play() returns undefined; browsers return a promise that rejects
   // under autoplay policy outside a user gesture. The keep-alive is

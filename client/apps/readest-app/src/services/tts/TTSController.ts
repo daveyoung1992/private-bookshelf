@@ -51,7 +51,7 @@ import {
   hasPrivateBookshelfTTSClient,
 } from '@/services/privateBookshelf/registerTTSClient';
 import { BOOK_CAST_VOICE } from '@/services/privateBookshelf/PrivateBookshelfTTSClient';
-import { releaseUnblockAudio, takeUnlockedAudio, unblockAudio } from './ttsMediaBridge';
+import { takeUnlockedAudio } from './ttsMediaBridge';
 import { eventDispatcher } from '@/utils/event';
 import {
   PrivateBookshelfTTSUnavailableError,
@@ -214,7 +214,6 @@ export class TTSController extends EventTarget {
   #privateResume?: Promise<void>;
   #virtualRange?: Range;
   #hiddenFollow?: AbortController;
-  #releasedUnblockAudio = false;
   // View attachment: false while the session runs headless (book closed).
   // The epoch invalidates in-flight attachView calls when a detach (or a
   // newer attach) supersedes them.
@@ -1131,10 +1130,6 @@ export class TTSController extends EventTarget {
     client.onVirtualState = (playing) => {
       const signal = this.#currentSpeakAbortController?.signal;
       if (client !== this.ttsClient || !signal || signal.aborted) return;
-      if (this.#getVirtualPlaybackInfo()) {
-        releaseUnblockAudio();
-        this.#releasedUnblockAudio = true;
-      }
       this.state = playing ? 'playing' : 'paused';
       this.#syncAudioKeepAlive();
       this.#dispatchPlaybackInfoChange();
@@ -1619,10 +1614,6 @@ export class TTSController extends EventTarget {
         const anchoredMarks = [...namedMarks.keys()].map((mark) => ({ mark, chapter, range: ranges.get(mark) }));
         const onMark = (mark: string) => {
           if (signal.aborted) return;
-          if (this.#releasedUnblockAudio && !this.#getVirtualPlaybackInfo()) {
-            this.#releasedUnblockAudio = false;
-            unblockAudio();
-          }
           this.dispatchSpeakMark(namedMarks.get(mark));
         };
         let virtualEnded = false;

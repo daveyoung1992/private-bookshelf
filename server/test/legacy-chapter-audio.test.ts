@@ -98,7 +98,8 @@ test('registered legacy audio follows the completed chapter order of a running j
   ]);
   assert.equal(result.start, 504);
   assert.equal((await f.open('heading'))?.start, 0);
-  assert.equal(await f.open('text', 1), null);
+  assert.equal((await f.open('text', 1))?.start, 240, 'a position within a clip resumes at its first sample');
+  assert.equal((await f.open('text', speakerStart + 1))?.start, 504, 'resume never advances past the containing clip');
   await assert.rejects(f.open('text', speakerStart + 2), { code: 'invalid_anchor' });
   await assert.rejects(f.open('text', 0, () => { throw new Error('authorization revoked'); }), /authorization revoked/);
   assert.deepEqual(f.store.load(f.manifest.plan_id), before);
