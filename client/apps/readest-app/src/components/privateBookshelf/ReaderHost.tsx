@@ -111,8 +111,10 @@ export default function ReaderHost() {
       },
     });
 
+    // Final telemetry can outlive the view, while its authorization still belongs to this login.
+    const qualityApi = new PrivateBookshelfApi({ host, session: () => hasSession() ? session : null });
     registerPrivateBookshelfBookIdResolver((bookHash) => privateReaderBooks.get(bookHash)?.bookId);
-    registerPrivateBookshelfTTSClient(async ({ bookHash, bookId, bookKey, signal: startup }) => {
+    registerPrivateBookshelfTTSClient(async ({ bookHash, bookId, bookKey, signal: startup, qualityIntent }) => {
       if (startup?.aborted || signal.aborted || !hasSession() || !entry || bookHash !== entry.book.hash || bookId !== entry.bookId) {
         return null;
       }
@@ -120,6 +122,8 @@ export default function ReaderHost() {
       const client = new PrivateBookshelfTTSClient(api, {
         bookId,
         contentVersion: snapshot.contentVersion ?? undefined,
+        qualityIntent,
+        reportQuality: (id, batch, keepalive) => qualityApi.reportPlaybackQuality(id, batch, keepalive),
         sessionSignal: signal,
         onContentVersionConflict: reportContentVersionConflict,
         enableBookCast: true,

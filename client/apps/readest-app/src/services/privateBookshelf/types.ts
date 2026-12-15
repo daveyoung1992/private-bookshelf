@@ -340,8 +340,11 @@ export type BookAudioPage = {
 export type AudioJobScope = { start: number; end: number };
 export type AudioInventoryItem = {
   book_id: string; priority: number; positions: number[];
-  continuous_ready: number; target: number; allocated: number; playable_ms: number | null;
+  focus_ordinal: number | null;
+  continuous_ready: number; continuous_end: number | null;
+  target: number; allocated: number; playable_ms: number | null;
   next_ordinal: number | null; paused: boolean; reason: string | null;
+  chapter_titles: Record<string, string>;
 };
 export type AudioJobAction = 'pause' | 'resume' | 'cancel' | 'retry';
 export type AudioJob = {
@@ -451,6 +454,7 @@ export type Capabilities = {
     tts_provider: string;
     anchor_speech?: boolean;
     reading_plan_v1?: boolean;
+    playback_quality_v1?: boolean;
     virtual_chapter_v1?: boolean;
   };
 };

@@ -9,6 +9,7 @@
  */
 
 import { apiUrl, type HostConfig } from './config';
+import type { QualityBatch, QualityQuery, QualityReport, QualitySection } from './qualityTypes';
 import { openProgressiveAudio } from './progressiveAudio';
 import { loadSession, type Session } from './session';
 import { isRetryableStatus, isSafeToRetry, withRetry } from './retry';
@@ -43,6 +44,7 @@ export type ApiClientOptions = {
 export class ApiError extends Error {
   readonly status: number;
   readonly code?: string;
+  deliveryId?: string;
   constructor(status: number, message: string, code?: string) {
     super(message);
     this.status = status;
@@ -88,6 +90,7 @@ export type PlaybackSessionCreateInput = {
   plan_revision_id?: string; manifest_id?: string;
 };
 export type PlaybackSessionCreateResponse = {
+  delivery_id?: string;
   mode: string; reason?: string; sid?: string; process_generation?: string; duration_ms?: number; start_position_ms?: number;
   media_revision?: string;
   playback_id?: string; book_id?: string; chapter_ordinal?: number; content_version?: number; cast_revision_id?: string;
@@ -290,6 +293,26 @@ export class PrivateBookshelfApi {
   }
 
   /** Public; also the AGPL §13 source entry the settings UI must display. */
+  /** Telemetry must never refresh a login, retry a POST, or expose a bearer in a URL. */
+  async reportPlaybackQuality(bookId: string, batch: QualityBatch, keepalive = false): Promise<void> {
+    const session = this.getSession();
+    if (!session) return;
+    const body = JSON.stringify(batch);
+    if (new TextEncoder().encode(body).byteLength > 16 * 1024) throw new Error('quality batch too large');
+    const response = await this.fetchImpl(apiUrl(this.host, `/api/books/${encodeURIComponent(bookId)}/playback-quality/batches`), {
+      method: 'POST', redirect: 'error', cache: 'no-store', keepalive, signal: AbortSignal.timeout(5000),
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${session.accessToken}` }, body,
+    });
+    if (!response.ok) throw new ApiError(response.status, 'quality report unavailable');
+  }
+
+  adminPlaybackQuality(section: QualitySection, query: QualityQuery = {}, id?: string): Promise<QualityReport> {
+    const params = Object.fromEntries(Object.entries(query).filter(([, value]) => value !== undefined && value !== '')
+      .map(([key, value]) => [key, String(value)]));
+    const suffix = id ? '/' + encodeURIComponent(id) : '';
+    return this.request(`/api/admin/playback-quality/${section}${suffix}`, { cache: 'no-store' }, true, false, params);
+  }
+
   capabilities(): Promise<Capabilities> {
     return this.request<Capabilities>('/api/capabilities', {}, false);
   }
@@ -352,7 +375,7 @@ export class PrivateBookshelfApi {
     });
   }
 
-  async streamSpeech(options: SpeakOptions): Promise<ReadableStream<Uint8Array>> {
+  async streamSpeech(options: SpeakOptions): Promise<ReadableStream<Uint8Array> & { deliveryId?: string }> {
     const response = await this.synthesisResponse(PCM_STREAM_PATH, speechBody(options), options.signal);
     const contentType = response.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase();
     if (!response.body || contentType !== 'application/octet-stream' ||
@@ -360,6 +383,8 @@ export class PrivateBookshelfApi {
       void response.body?.cancel().catch(() => undefined);
       throw new Error('invalid PCM stream response');
     }
+    const deliveryId = response.headers.get('x-pbs-delivery-id');
+    if (deliveryId && Object.isExtensible(response.body)) Object.assign(response.body, { deliveryId });
     return response.body;
   }
 
@@ -381,7 +406,11 @@ export class PrivateBookshelfApi {
       signal,
       redirect: 'error',
     });
-    if (!response.ok) throw await apiError(response, 'synthesis failed', path);
+    if (!response.ok) {
+      const error = await apiError(response, 'synthesis failed', path);
+      error.deliveryId = response.headers.get('x-pbs-delivery-id') ?? undefined;
+      throw error;
+    }
     return response;
   }
 
@@ -390,7 +419,9 @@ export class PrivateBookshelfApi {
     const provider = response.headers.get('x-tts-provider');
     const localRate = response.headers.get('x-pbs-audio-rate') === 'client';
     const audioSource = response.headers.get('x-pbs-audio-source');
+    const deliveryId = response.headers.get('x-pbs-delivery-id');
     return {
+      ...(deliveryId ? { deliveryId } : {}),
       audio: await response.arrayBuffer(),
       contentType: response.headers.get('content-type') ?? 'application/octet-stream',
       ...(provider ? { provider } : {}),

@@ -46,12 +46,12 @@ function open(dbPath: string, autoStartAnalysis = true) {
   return { db, analyses, settings, cast, admin, close() { analyses.close(); db.close(); } };
 }
 
-async function fixture(t: TestContext, dbPath = ':memory:') {
+async function fixture(t: TestContext, dbPath = ':memory:', extraChapters: Array<{ title: string; text: string }> = []) {
   const f = open(dbPath);
   t.after(f.close);
   const book = createBook(f.db, { title: 'Audio jobs', language: 'en', ageMin: 0,
     chapters: [{ title: 'Chapter one', text: mainText }, { title: 'Chapter two', text: 'Another chapter.' },
-      { title: 'Chapter three', text: 'Last chapter.' }] });
+      { title: 'Chapter three', text: 'Last chapter.' }, ...extraChapters] });
   const chapters = listChapters(f.db, book.id);
   const analysis = f.analyses.start(book.id, f.admin.id);
   await until(() => f.analyses.get(analysis.id)?.status === 'ready');
@@ -1295,6 +1295,154 @@ test('ordinary v2 jobs fill the active manifest through the real plan and shared
     && anchor.plan_revision_id === manifest.plan_id && workKey === segmentId(anchor) && store.lookup(anchor)));
   assert.equal(f.db.prepare('SELECT count(*) AS count FROM tts_manifest_entries WHERE manifest_id = ? AND state = ?')
     .get(manifest.id, 'ready')?.count, canonical.length);
+});
+
+test('real inventory queue fills a bounded window after playback starts, then follows progress and chapter jumps', async (t) => {
+  const longText = Array.from({ length: 35 }, (_, i) =>
+    `In scene ${i + 1}, the lantern illuminated the stairway and the travelers kept walking.`).join('\n');
+  const f = await fixture(t, ':memory:', [
+    { title: 'Jump here', text: longText }, { title: 'Next whole chapter', text: 'A short new chapter.' },
+    { title: 'Jump again', text: longText },
+  ]);
+  const { db, book, cast, admin, token } = f;
+  const store = new SharedAudio(db, ':memory:', { capacityBytes: 64_000_000, minimumFreeBytes: 0,
+    diskSpace: () => ({ capacityBytes: 100_000_000, freeBytes: 100_000_000 }) });
+  const plans = new ReadingPlanStore(db, store, f.analyses);
+  cast.attachReadingPlans(plans);
+  const canonical = (ordinal: number) => {
+    const chapter = f.chapters.find(chapter => chapter.ordinal === ordinal)!;
+    const parts = canonicalChapterBoundaries(cast, admin, book.id, token, chapter);
+    const manifest = plans.active(plans.base(book.id, ordinal), token.cast_revision_id)!;
+    return parts.map(part => ({ ...token, ...part, book_id: book.id, chapter_ordinal: ordinal,
+      manifest_id: manifest.id, plan_revision_id: manifest.plan_id, format: DEFAULT_FORMAT }));
+  };
+  const first = canonical(4);
+  const second = canonical(6);
+  assert.ok(first.length > 25);
+  const inventory = new AudioInventory(db, store);
+  const key = (ordinal: number) => ({ ...token, book_id: book.id, chapter_ordinal: ordinal });
+  let sequence = 0;
+  const report = (ordinal: number, clip: AudioJobAnchor, state: 'playing' | 'paused' | 'stopped' = 'playing') => {
+    const { source, start, end } = clip;
+    inventory.activity({ ...token, book_id: book.id, session_id: 'reader', user_id: admin.id, ordinal,
+      state, sequence: ++sequence, played_ms: 0, rate: 1, clip: { source, start, end } });
+  };
+  const dispatches: AudioJobRenderRequest[] = [];
+  const completion = Promise.withResolvers<void>();
+  t.after(() => completion.resolve());
+  let inFlight = false;
+  let holdAfterJump: AudioJobRenderRequest | undefined;
+  let holdBeforeStop: AudioJobRenderRequest | undefined;
+  const audio = new CastAudio(store, { canReplacePinnedVoice: () => false, canStore: () => true, speak: async (request) => {
+    request.beforeAttempt?.();
+    if (request.workKey === segmentId(first[9]!)) {
+      inFlight = true;
+      await completion.promise;
+    }
+    return { audio: wav, provider: 'mock', contentType: 'audio/wav', actualVoiceId: request.preferredVoiceId ?? request.voiceId,
+      accountId: 'mock', storageAllowed: true };
+  } });
+  const published: number[] = [];
+  const jobs = queue(t, f, { inventory, lookupSharedAudio: anchor => store.lookup(anchor),
+    onChapterComplete: (chapter, anchors) => {
+      published.push(chapter.chapter_ordinal);
+      return store.markComplete(chapter, anchors);
+    },
+    render: async request => {
+      const { anchor, workKey, signal } = request;
+      dispatches.push(request);
+      if (workKey === segmentId(first[8]!)) throw new AudioJobError('voice_unavailable');
+      if (workKey === segmentId(first[17]!)) throw new AudioJobWait('quota', new Date(Date.now() + 60_000).toISOString());
+      if (anchor.chapter_ordinal === 6) {
+        if (workKey === segmentId(second[4]!)) holdAfterJump = request;
+        else if (workKey === segmentId(second[9]!)) holdBeforeStop = request;
+        if (holdAfterJump === request || holdBeforeStop === request) {
+          request.beforeAttempt();
+          await delay(5_000, undefined, { signal });
+        }
+      }
+      return audio.renderJob(request);
+    } });
+  jobs.ensureAutomatic(admin, book.id);
+  assert.equal(store.chapterUsage(key(4)).status, 'empty');
+  report(4, first[6]!);
+  const inventoryBudget = store.inventoryBudget.bind(store);
+  const words = Number(db.prepare('SELECT word_count FROM chapters WHERE book_id=? AND ordinal=5').get(book.id)?.word_count);
+  store.inventoryBudget = () => words * 300 * 48;
+  assert.equal(inventory.next()?.ordinal, 5, 'the next whole chapter keeps its storage allocation');
+  store.inventoryBudget = inventoryBudget;
+  assert.equal(inventory.next()?.clip?.position, 8);
+  jobs.startScheduler();
+  await until(() => inFlight);
+  report(4, first[8]!);
+  completion.resolve();
+  await until(() => store.chapterUsage(key(5)).status === 'complete');
+  assert.ok(store.lookup(first[9]!));
+  assert.equal(store.chapterUsage(key(4)).status, 'partial');
+  assert.equal(inventory.list()[0]?.continuous_end, 5);
+  assert.equal(inventory.list()[0]?.priority, 0, 'completing both targets clears the shortage round');
+  assert.deepEqual(published, [5]);
+  const firstWindow = dispatches.filter(request => request.anchor.chapter_ordinal === 4)
+    .map(request => first.findIndex(anchor => segmentId(anchor) === request.workKey));
+  assert.equal(firstWindow[0], 8);
+  assert.equal(firstWindow[1], 9);
+  assert.ok(firstWindow.every(position => position >= 8 && position < 15), JSON.stringify(firstWindow));
+  assert.equal(new Set(firstWindow).size, firstWindow.length);
+  assert.ok(jobs.list().filter(job => job.chapter_start === 4).every(job => job.progress.chapters_completed === 0));
+
+  report(4, first[15]!);
+  await until(() => jobs.list().some(job => job.chapter_start === 4 && job.status === 'waiting' && job.error === 'quota'));
+  const waiting = jobs.list().find(job => job.chapter_start === 4 && job.status === 'waiting')!;
+  assert.ok(inventory.list()[0]!.priority > 0, 'the near gap keeps priority when the next chapter is stocked');
+  report(6, second[2]!);
+  await until(() => holdAfterJump !== undefined);
+  assert.equal(jobs.get(waiting.id)?.status, 'superseded');
+  const lastChapter = inventory.list()[0]!;
+  assert.equal(lastChapter.focus_ordinal, 6);
+  assert.ok(lastChapter.priority > 0, 'the near gap is still urgent in the last chapter');
+  report(6, second[2]!, 'paused');
+  await until(() => holdAfterJump!.signal.aborted);
+  assert.equal(jobs.get(holdAfterJump!.jobId)?.status, 'superseded');
+  report(6, second[7]!);
+  await until(() => holdBeforeStop !== undefined);
+  report(6, second[7]!, 'stopped');
+  await until(() => holdBeforeStop!.signal.aborted);
+  assert.equal(jobs.get(holdBeforeStop!.jobId)?.status, 'superseded');
+  assert.equal(store.lookup(second[9]!), null);
+  assert.equal(inventory.next(), null);
+});
+
+test('a newly playing empty chapter takes the lease from whole-chapter work that remains wanted', async (t) => {
+  const text = 'The travelers crossed the courtyard, climbed the stairs, and left through the gate.\n';
+  const f = await fixture(t, ':memory:', [{ title: 'Destination', text: text.repeat(12) }]);
+  const { db, book, cast, token, admin } = f;
+  const reader = findUserByUsername(db, 'teen')!;
+  const store = replacementStore(f);
+  cast.attachReadingPlans(new ReadingPlanStore(db, store, f.analyses));
+  const parts = canonicalChapterBoundaries(cast, admin, book.id, token, f.chapters[3]!);
+  assert.ok(parts.length > 4);
+  const inventory = new AudioInventory(db, store);
+  let whole: AudioJobRenderRequest | undefined;
+  let near: AudioJobRenderRequest | undefined;
+  const jobs = queue(t, f, { inventory, render: async request => {
+    if (request.anchor.chapter_ordinal === 3) whole = request;
+    if (request.anchor.chapter_ordinal === 4) near = request;
+    await delay(5_000, undefined, { signal: request.signal });
+    throw new AudioJobWait('capacity');
+  } });
+  jobs.ensureAutomatic(admin, book.id);
+  const activity = { ...token, book_id: book.id, session_id: 'reader', state: 'playing' as const, rate: 1,
+    sequence: 1, played_ms: 0 };
+  inventory.activity({ ...activity, ordinal: 2, user_id: reader.id });
+  jobs.startScheduler();
+  await until(() => whole !== undefined);
+  inventory.activity({ ...activity, ordinal: 4, user_id: admin.id, clip: parts[2]! });
+  assert.ok(inventory.wanted(book.id, 3));
+  await until(() => near !== undefined);
+  assert.ok(whole!.signal.aborted);
+  assert.equal(jobs.get(whole!.jobId)?.status, 'queued');
+  assert.deepEqual({ source: near!.anchor.source, start: near!.anchor.start, end: near!.anchor.end },
+    { source: parts[4]!.source, start: parts[4]!.start, end: parts[4]!.end });
 });
 
 test('v2 diff freezes sparse chapter targets and skips unselected positions across retry', async (t) => {

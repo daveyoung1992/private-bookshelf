@@ -59,8 +59,10 @@ export async function playbackFixture(t: Pick<TestContext, 'after'>, options: {
   browser?: boolean;
   longChapter?: boolean;
   inventory?: boolean;
+  failSpeech?: (text: string) => number | undefined;
+  missingSentences?: string[];
 } = {}) {
-  const clips = new Map([...completeChapters.flat(), ...(options.browser ? [] : [partialHeading]), ...(options.inventory ? [partialText] : [])]
+  const clips = new Map([...completeChapters.flat(), ...(options.browser ? [] : [partialHeading]), ...(options.inventory ? options.missingSentences ?? [partialText] : [])]
     .map((text, index) => [text, buildSineWav({ sampleRate,
       durationMs: options.longChapter && index < 3 ? 11_000 : options.browser ? 4_000 + index * 500 : 60 + index * 20,
       frequencyHz: 250 + index * 100,
@@ -87,6 +89,8 @@ export async function playbackFixture(t: Pick<TestContext, 'after'>, options: {
     const { text, speaker } = body as { text: string; speaker: string };
     calls.push(text);
     speakers.set(text, speaker);
+    const failure = options.failSpeech?.(text);
+    if (failure) { response.writeHead(failure).end(); return; }
     const clip = clips.get(text);
     if (clip) response.writeHead(200, { 'content-type': 'audio/wav' }).end(clip);
     else response.writeHead(422).end();
@@ -108,7 +112,7 @@ export async function playbackFixture(t: Pick<TestContext, 'after'>, options: {
     PBS_AUDIO_MIN_FREE_BYTES: '0',
     PBS_AI_ACCOUNTS: JSON.stringify([{ id: 'ai', label: 'Test', base_url: `${base}/v1`, local: true,
       models: [{ id: 'model', label: 'Test', structured: true }] }]),
-    PBS_TTS_ACCOUNTS: JSON.stringify([{ id: 'tts', label: 'Test', base_url: base, local: true, provider: 'qwen', allow_storage: true,
+    PBS_TTS_ACCOUNTS: JSON.stringify([{ id: 'tts', label: 'Test', base_url: base, local: true, provider: 'qwen', allow_storage: true, max_parallel: options.missingSentences ? 2 : 1,
       voices: [
         { id: 'narrator', label: 'Narrator', gender: 'neutral', language: 'zh-CN', provider_voice_id: 'fixture' },
         ...(options.browser ? [{ id: 'character', label: characterName, gender: 'neutral', language: 'zh-CN',
@@ -125,7 +129,7 @@ export async function playbackFixture(t: Pick<TestContext, 'after'>, options: {
     app.request(path, auth(token, jsonBody(body, { method })));
   const book = createBook(app.db, { title: 'Playback session fixture', author: '测试作者', language: 'zh-CN', chapters: [
     ...completeChapters.map(([title, ...sentences]) => ({ title, text: sentences.join('') })),
-    ...(options.browser ? [] : [{ title: partialHeading, text: partialText }]),
+    ...(options.browser ? [] : [{ title: partialHeading, text: options.missingSentences?.join('') ?? partialText }]),
   ] });
   const bookPath = `/api/books/${book.id}`;
   const contentVersion = book.contentVersion ?? 1;
@@ -186,5 +190,5 @@ export async function playbackFixture(t: Pick<TestContext, 'after'>, options: {
     return session;
   };
   return { app, admin, reader, other, owner, loginReaderAgain: () => app.login(readerName, passphrase),
-    readerName, passphrase, calls, clips, book, bookPath, send, createBody, open, openVirtual };
+    readerName, passphrase, adminPassphrase, calls, clips, book, bookPath, send, createBody, open, openVirtual };
 }

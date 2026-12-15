@@ -92,13 +92,25 @@ test('publishes the Private Bookshelf own-protocol contract', () => {
   assert.doesNotMatch(JSON.stringify(ownContract), /reconcile|redispatch/i);
 });
 
+test('publishes isolated playback quality endpoints and opaque delivery correlation', () => {
+  const quality = ownContract.playbackQuality;
+  assert.equal(quality.capability, 'capabilities.playback_quality_v1');
+  assert.ok(quality.batch.includes('POST /api/books/{id}/playback-quality/batches'));
+  assert.match(quality.reports, /GET \/api\/admin\/playback-quality/);
+  assert.match(quality.delivery, /X-PBS-Delivery-Id/);
+  assert.ok(quality.fields.includes('observed_ms') && quality.fields.includes('batch_seq'));
+});
+
 test('publishes inventory controls, targeted generation, and playback activity fields', () => {
   assert.match(ownContract.bookCast.inventory.read, /GET \/api\/admin\/tts\/inventory/);
   assert.match(ownContract.bookCast.inventory.control, /\/inventory\/\{bookId\}\/pause or \/resume/);
   assert.deepEqual(Object.keys(ownContract.bookCast.inventory.item), [
-    'book_id', 'priority', 'positions', 'continuous_ready', 'target', 'allocated',
-    'playable_ms', 'next_ordinal', 'paused', 'reason',
+    'book_id', 'priority', 'positions', 'focus_ordinal', 'continuous_ready', 'continuous_end',
+    'target', 'allocated', 'playable_ms', 'next_ordinal', 'paused', 'reason', 'chapter_titles',
   ]);
+  assert.match(ownContract.bookCast.inventory.item.focus_ordinal, /most recent actual playback/);
+  assert.match(ownContract.bookCast.inventory.item.continuous_end, /ahead of focus_ordinal.*first-chapter/);
+  assert.match(ownContract.bookCast.inventory.item.chapter_titles, /catalog ordinals as strings.*original chapter titles/);
   assert.match(ownContract.bookCast.generation, /kind: range, start, end/);
   assert.match(ownContract.bookCast.activity, /Optional fields are sequence, rate, remaining_ms, played_ms, cache_hit and clip/);
   assert.deepEqual(ownContract.bookCast.generationErrors, [

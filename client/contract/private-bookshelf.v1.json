@@ -9,6 +9,16 @@
     "chapterReader": "/readest/read.html",
     "upstreamReader": "/readest/reader.html"
   },
+  "playbackQuality": {
+    "capability": "capabilities.playback_quality_v1",
+    "batch": "POST /api/books/{id}/playback-quality/batches. Bearer, current reader ACL and numeric content_version required. 202 accepted, idempotent by user, book, quality_session_id, generation and batch_seq. Up to 16 KiB and 32 events. No automatic retry.",
+    "fields": ["quality_session_id", "generation", "batch_seq", "content_version", "chapter_ordinal", "mode", "state", "rate", "source", "played_ms", "observed_ms", "offset_ms", "hits", "misses", "dropped", "events"],
+    "optional": ["local_buffer_ms", "min_buffer_ms", "position_ms"],
+    "event": "event_id UUID, kind, offset_ms, duration_ms. Optional reason, delivery_id, recovered, local_buffer_ms, request_ms, decode_ms, planned_ms. Counters are deltas. Never include speech text, credentials or URLs.",
+    "delivery": "X-PBS-Delivery-Id on speech responses, delivery_id in virtual chapter creation. Opaque correlation only, not a media credential.",
+    "reports": "GET /api/admin/playback-quality/{overview|live|sessions|incidents}. Optional /{id} on sessions or incidents. Admin only. UTC YYYY-MM-DD inclusive from/to, opaque next_cursor. No mutations.",
+    "isolation": "Lossy optional diagnostics. No changes to listening position, inventory priority, synthesis, access, or personal budgets."
+  },
   "hostConfig": {
     "field": "base_url",
     "protocols": ["http", "https"],
@@ -168,13 +178,16 @@
         "book_id": "string",
         "priority": "number",
         "positions": "number[]",
+        "focus_ordinal": "number|null (most recent actual playback catalog ordinal)",
         "continuous_ready": "number",
+        "continuous_end": "number|null (end of the contiguous playable range ahead of focus_ordinal; also covers initial first-chapter stock)",
         "target": "number",
         "allocated": "number",
         "playable_ms": "number|null",
         "next_ordinal": "number|null",
         "paused": "boolean",
-        "reason": "string|null"
+        "reason": "string|null",
+        "chapter_titles": "Record<string, string>; keys are catalog ordinals as strings, values are original chapter titles"
       }
     },
     "generation": "GET /api/admin/tts/audio-jobs lists jobs and history. POST accepts book_id and selection {kind: range, start, end} for targeted fill only. GET /api/admin/tts/audio-jobs/{id} returns details and POST /api/admin/tts/audio-jobs/{id}/action applies an available task action. Job responses may include retry, dispatch or replacement progress.",

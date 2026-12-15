@@ -5,6 +5,8 @@ import { AnalysisWorker } from "./analysis/worker.ts";
 import { Sessions } from "./auth.ts";
 import { loadConfig } from "./config.ts";
 import { createDatabase, findUserById, withImmediateTransaction } from "./db.ts";
+import { PlaybackQuality } from './tts/playback-quality.ts';
+import { QualityDeliveries } from './tts/quality-deliveries.ts';
 import { PlaybackSessions } from './tts/playback-sessions.ts';
 import { createHandler } from "./http.ts";
 import { TxtImports } from "./txt-imports.ts";
@@ -123,8 +125,22 @@ export function createApp(env: NodeJS.ProcessEnv = process.env, analyzer?: Analy
   });
   const events = new InventoryEvents(db, event => inventory.activity(event));
   const playback = new PlaybackSessions(env, sessions, plans, bookCast, events);
+  let quality: PlaybackQuality | undefined;
+  let deliveries: QualityDeliveries | undefined;
+  if (env.PBS_PLAYBACK_QUALITY_ENABLED !== 'false') {
+    try {
+      deliveries = new QualityDeliveries(db);
+      quality = new PlaybackQuality(db);
+      quality.start();
+    } catch {
+      quality?.close();
+      deliveries?.close();
+      quality = deliveries = undefined;
+      console.warn('[private-bookshelf] playback quality reporting unavailable');
+    }
+  }
   const server = createServer(createHandler({
-    playback, inventory,
+    playback, inventory, quality, deliveries,
     db, config, sessions, worker, imports, epubImports, aiSettings, aiJobs, ttsSettings, bookCast, castPlayback,
     sharedAudio, audioJobs, castSuggestions, providerUsage, cleanupProfiles, readingFileGc, readerState, plans, reading, diffs,
     get ttsRouter() { return ttsSettings.managed ? ttsRouter : null; },
@@ -145,6 +161,7 @@ export function createApp(env: NodeJS.ProcessEnv = process.env, analyzer?: Analy
     audioJobs.startScheduler();
     audioCleanup = setInterval(() => {
       try {
+        deliveries?.prune();
         playback.prune();
         db.prepare('DELETE FROM tts_plan_sessions WHERE expires<=?').run(Date.now());
         if (!ttsSettings.managed) return;
@@ -158,6 +175,8 @@ export function createApp(env: NodeJS.ProcessEnv = process.env, analyzer?: Analy
     clearInterval(audioCleanup);
     readingFileGc.close();
     events.close();
+    quality?.close();
+    deliveries?.close();
     audioJobs.close();
     aiJobs.close();
     castSuggestions.close();

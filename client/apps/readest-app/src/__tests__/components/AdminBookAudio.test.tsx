@@ -47,7 +47,7 @@ const pageOne: BookAudioPage = {
     },
     {
       chapter_ordinal: 2,
-      title: '未寄出的信',
+      title: '第341章 远航日',
       status: 'partial',
       segments: 3,
       expected_segments: 8,
@@ -130,7 +130,10 @@ test('loads per-book chapters from the server, filters, paginates, and reveals f
   const { methods, api } = setupApi();
   render(<AdminBookAudio api={api} book={book} />);
 
-  expect(await screen.findByText('第 1 章 · 起雾的码头')).toBeTruthy();
+  expect(await screen.findByText('目录第 1 项')).toBeTruthy();
+  expect(screen.getByText('起雾的码头')).toBeTruthy();
+  expect(screen.getByText('目录第 2 项')).toBeTruthy();
+  expect(screen.getByText('第341章 远航日')).toBeTruthy();
   expect(methods.adminBookAudio).toHaveBeenCalledWith(
     book.id,
     expect.objectContaining({
@@ -156,7 +159,8 @@ test('loads per-book chapters from the server, filters, paginates, and reveals f
       }),
     ),
   );
-  expect(await screen.findByText('第 4 章 · 逆风航行')).toBeTruthy();
+  expect(await screen.findByText('目录第 4 项')).toBeTruthy();
+  expect(screen.getByText('逆风航行')).toBeTruthy();
   expect(screen.getByRole('cell', { name: '已回收' })).toBeTruthy();
 
   fireEvent.change(screen.getByRole('combobox', { name: '可播状态' }), {
@@ -179,7 +183,7 @@ test('loads per-book chapters from the server, filters, paginates, and reveals f
 test('opens the shared dialog from the header, fills all chapters, sends a character boundary, and goes to the new job', async () => {
   const { methods, api } = setupApi();
   render(<AdminBookAudio api={api} book={book} />);
-  await screen.findByText('第 1 章 · 起雾的码头');
+  await screen.findByText('目录第 1 项');
 
   fireEvent.click(screen.getByRole('button', { name: '重新生成' }));
   const dialog = await screen.findByTestId('admin-cast-regeneration-dialog');
@@ -210,9 +214,9 @@ test('opens the shared dialog from the header, fills all chapters, sends a chara
 test('opens a per-chapter entry with that chapter prefilled and keeps all subjects selectable', async () => {
   const { api } = setupApi();
   render(<AdminBookAudio api={api} book={book} />);
-  await screen.findByText('第 1 章 · 起雾的码头');
+  await screen.findByText('目录第 1 项');
 
-  fireEvent.click(screen.getByRole('button', { name: '重新生成第 2 章' }));
+  fireEvent.click(screen.getByRole('button', { name: '重新生成目录第 2 项' }));
   const dialog = await screen.findByTestId('admin-cast-regeneration-dialog');
   const form = within(dialog);
   expect((form.getByLabelText('起始章') as HTMLInputElement).value).toBe('2');
@@ -275,7 +279,7 @@ test('auto-opens narration as null and does not open when openRegeneration is ex
   render(
     <AdminBookAudio api={api} book={book} regenerateCharacter='hero' openRegeneration={false} />,
   );
-  await screen.findByText('第 1 章 · 起雾的码头');
+  await screen.findByText('目录第 1 项');
   expect(screen.queryByTestId('admin-cast-regeneration-dialog')).toBeNull();
 });
 
@@ -288,7 +292,7 @@ test('shows a conflict, refreshes the latest cast revision, and retries against 
     })
     .mockResolvedValueOnce({ job_id: 'job/9' });
   render(<AdminBookAudio api={api} book={book} />);
-  await screen.findByText('第 1 章 · 起雾的码头');
+  await screen.findByText('目录第 1 项');
 
   fireEvent.click(screen.getByRole('button', { name: '重新生成' }));
   const dialog = await screen.findByTestId('admin-cast-regeneration-dialog');
@@ -326,7 +330,7 @@ test('keeps the dialog and inputs open after a failed queue request so the admin
     .mockRejectedValueOnce(new Error('network'))
     .mockResolvedValueOnce({ job_id: 'job/9' });
   render(<AdminBookAudio api={api} book={book} />);
-  await screen.findByText('第 1 章 · 起雾的码头');
+  await screen.findByText('目录第 1 项');
 
   fireEvent.click(screen.getByRole('button', { name: '重新生成' }));
   const dialog = await screen.findByTestId('admin-cast-regeneration-dialog');
@@ -359,12 +363,12 @@ test('disables regeneration until a cast revision is published', async () => {
   methods.adminBookAudio.mockResolvedValue({ ...pageOne, cast_revision_id: null });
   render(<AdminBookAudio api={api} book={book} />);
 
-  await screen.findByText('第 1 章 · 起雾的码头');
+  await screen.findByText('目录第 1 项');
   expect((screen.getByRole('button', { name: '重新生成' }) as HTMLButtonElement).disabled).toBe(
     true,
   );
   expect(
-    (screen.getByRole('button', { name: '重新生成第 1 章' }) as HTMLButtonElement).disabled,
+    (screen.getByRole('button', { name: '重新生成目录第 1 项' }) as HTMLButtonElement).disabled,
   ).toBe(true);
   expect(screen.getByText(/尚未发布可用的角色配音/)).toBeTruthy();
   expect(screen.getByRole('link', { name: '角色配音页' }).getAttribute('href')).toBe(

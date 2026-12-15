@@ -1,3 +1,5 @@
+import { audioOutputTime } from './playbackQuality';
+
 /** A decoded clip owns its source nodes, while the Reader owns the shared context. */
 export class BufferedWebAudioClip {
   private source?: AudioBufferSourceNode;
@@ -37,6 +39,14 @@ export class BufferedWebAudioClip {
   position(): number {
     const elapsed = this.source ? (this.context.currentTime - this.startedAt) * this.rate : 0;
     return Math.min(this.buffer.duration, this.offset + elapsed);
+  }
+
+  qualityReading() {
+    const clock = audioOutputTime(this.context);
+    const elapsed = this.source ? Math.max(0, clock - this.startedAt) * this.rate : 0;
+    const position = Math.min(this.buffer.duration, this.offset + elapsed);
+    return { position, rate: this.rate, bufferMs: (this.buffer.duration - position) * 1000 / this.rate,
+      interrupted: this.context.state !== 'running' };
   }
 
   setRate(rate: number): void {

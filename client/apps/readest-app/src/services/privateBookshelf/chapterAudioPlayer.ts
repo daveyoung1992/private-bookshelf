@@ -1,7 +1,12 @@
 import type { PlaybackSession } from './playbackSession';
 import type { VirtualPart } from './types';
+import { mediaReading, type PlaybackQuality, type QualityMedia } from './playbackQuality';
 
 const HZ = 24_000;
+
+function playerTimeAtBufferEnd(player: HTMLAudioElement, bufferMs: number) {
+  return player.currentTime + bufferMs * player.playbackRate / 1000;
+}
 type ChapterMedia = NonNullable<Awaited<ReturnType<PlaybackSession['open']>>>;
 type Activity = Parameters<PlaybackSession['activity']>[0];
 
@@ -28,6 +33,8 @@ export class ChapterAudioPlayer {
   private url: string;
   private readonly fallbackRequest = new AbortController();
   private switching = false;
+  private restoringPosition?: number;
+  private qualityMedia?: QualityMedia;
 
   private sourceUrl(media: ChapterMedia) {
     return media.audio instanceof Blob ? URL.createObjectURL(media.audio) : media.audio.url;
@@ -41,7 +48,7 @@ export class ChapterAudioPlayer {
 
   constructor(session: PlaybackSession, media: ChapterMedia, createAudio: (url: string) => HTMLAudioElement,
     rate: number, mark: (part: VirtualPart) => void, state: (playing: boolean) => void,
-    canAdvance: () => boolean = () => true) {
+    canAdvance: () => boolean = () => true, private readonly quality?: PlaybackQuality) {
     this.canAdvance = canAdvance;
     this.session = session;
     this.media = media;
@@ -58,7 +65,10 @@ export class ChapterAudioPlayer {
     try {
       this.player = createAudio(this.url);
       this.player.playbackRate = rate;
-      if (start > 0) this.player.currentTime = start;
+      if (start > 0) {
+        this.restoringPosition = Math.round(start * HZ);
+        this.player.currentTime = start;
+      }
     } catch (error) {
       this.releaseSource();
       throw error;
@@ -121,9 +131,11 @@ export class ChapterAudioPlayer {
   }
 
   setRate(rate: number) {
+    this.qualityMedia?.sample();
     this.observe();
     this.player.playbackRate = rate;
     this.rate = rate;
+    this.qualityMedia?.clock(() => this.readQuality());
     if (this.media.duration - this.sample() / HZ > 60 * rate) this.media.cancelPreparation?.();
     else this.prepareNext();
   }
@@ -133,7 +145,10 @@ export class ChapterAudioPlayer {
     this.observe();
     this.media.cancelPreparation?.();
     this.previous = undefined;
+    this.restoringPosition = undefined;
     this.seeking = true;
+    this.qualityMedia?.sample();
+    this.qualityMedia?.seek();
     const target = Math.round(Math.max(0, Math.min(seconds, this.media.duration)) * HZ);
     try {
       this.player.currentTime = target / HZ;
@@ -156,6 +171,7 @@ export class ChapterAudioPlayer {
   }
 
   pause() {
+    this.quality?.pause();
     this.desired = false;
     this.reconnect?.abort();
     this.media.cancelPreparation?.();
@@ -164,6 +180,7 @@ export class ChapterAudioPlayer {
 
   async resume() {
     if (this.disposed) return false;
+    this.quality?.resume();
     this.desired = true;
     if (this.pausedAt && Date.now() - this.pausedAt >= 240_000 && this.media.reopen) {
       // Reacquire a bounded, authorized resource before resuming an expired paused lease.
@@ -173,17 +190,21 @@ export class ChapterAudioPlayer {
         const next = await this.media.reopen(this.partAt(position), request.signal);
         if (this.disposed || request.signal.aborted || !this.desired) return false;
         if (!next || JSON.stringify(next.parts) !== JSON.stringify(this.media.parts)) throw new Error('章节已变化，请重新开始朗读。');
+        this.qualityMedia?.rebuild();
         this.releaseSource();
         this.media = next;
+        this.qualityMedia?.details({ deliveryId: next.deliveryId });
         this.url = this.sourceUrl(next);
         this.player.src = this.url;
         this.player.playbackRate = this.rate;
+        this.restoringPosition = position;
         this.player.currentTime = position / HZ;
         this.playedMs = 0;
         this.intervals = [];
         this.previous = undefined;
         this.started = false;
         this.pausedAt = undefined;
+        this.qualityMedia?.clock(() => this.readQuality());
       } catch (error) {
         if (!request.signal.aborted) this.fail?.(error);
         return false;
@@ -195,13 +216,27 @@ export class ChapterAudioPlayer {
       await this.player.play();
       return !this.disposed && this.desired && !this.player.paused;
     } catch {
-      if (!this.disposed) this.state(false);
+      if (!this.disposed) {
+        this.quality?.pause();
+        this.state(false);
+      }
       return false;
     }
   }
 
+  private readQuality() {
+    const reading = mediaReading(this.player);
+    const { bufferMs } = reading;
+    const reachesEnd = bufferMs !== undefined && playerTimeAtBufferEnd(this.player, bufferMs) >= this.media.duration - 0.02;
+    return { ...reading, blocked: reading.blocked || this.switching,
+      bufferMs: reachesEnd ? bufferMs + (this.media.nextBufferedSeconds?.() ?? 0) * 1000 / this.rate : bufferMs };
+  }
+
   async run(signal: AbortSignal) {
     const { player } = this;
+    this.qualityMedia = this.quality?.media({ mode: 'chapter', source: 'shared', countInventory: true,
+      deliveryId: this.media.deliveryId, requestMs: this.media.requestMs, prefetched: this.media.prefetched });
+    this.qualityMedia?.clock(() => this.readQuality());
     let heartbeat: ReturnType<typeof setInterval> | undefined;
     const events = new AbortController();
     const session = typeof navigator !== 'undefined'
@@ -226,6 +261,7 @@ export class ChapterAudioPlayer {
         }, { once: true, signal: events.signal });
         listen('playing', () => {
           if (!this.desired || signal.aborted || player.paused) { player.pause(); return; }
+          this.qualityMedia?.playing();
           if (this.active) return;
           this.active = this.started = true;
           this.pausedAt = undefined;
@@ -235,23 +271,33 @@ export class ChapterAudioPlayer {
           this.prepareNext();
         });
         listen('timeupdate', () => {
+          this.qualityMedia?.sample();
           this.observe();
           this.prepareNext();
         });
         listen('waiting', () => {
+          this.qualityMedia?.waiting();
           this.observe();
           this.previous = undefined;
           this.active = false;
         });
-        listen('seeking', () => { this.seeking = true; this.previous = undefined; });
+        listen('stalled', () => this.qualityMedia?.sample());
+        listen('seeking', () => {
+          if (!this.seeking && this.restoringPosition !== this.sample()) this.qualityMedia?.seek();
+          this.seeking = true;
+          this.previous = undefined;
+        });
         listen('seeked', () => {
+          this.restoringPosition = undefined;
           this.seeking = false;
+          this.qualityMedia?.clock(() => this.readQuality());
           this.observe();
           if (this.started && !signal.aborted) notify(player.paused || !this.desired ? 'paused' : 'playing');
           this.prepareNext();
         });
         listen('pause', () => {
           if (player.ended || !player.paused || player.error || this.switching) return;
+          this.quality?.pause();
           this.observe();
           this.previous = undefined;
           this.active = this.desired = false;
@@ -266,9 +312,11 @@ export class ChapterAudioPlayer {
           if (this.switching || this.disposed || signal.aborted) return;
           const source = this.media.audio;
           if (source instanceof Blob) throw new Error('章节音频播放失败。');
+          this.qualityMedia?.rebuild('decode');
           this.switching = true;
           const position = this.previous ?? Math.max(this.sample(), Math.round(this.media.start * HZ));
           this.active = false;
+          this.previous = undefined;
           source.release();
           const audio = await source.fallback(AbortSignal.any([signal, this.fallbackRequest.signal]));
           if (this.disposed || signal.aborted) return;
@@ -276,24 +324,34 @@ export class ChapterAudioPlayer {
           this.url = this.sourceUrl(this.media);
           player.src = this.url;
           player.playbackRate = this.rate;
+          this.restoringPosition = position;
           player.currentTime = position / HZ;
           this.switching = false;
+          this.qualityMedia?.details({ deliveryId: (audio as Blob & { delivery_id?: string }).delivery_id ?? this.media.deliveryId });
+          this.qualityMedia?.clock(() => this.readQuality());
           if (this.desired) await this.resume();
         };
         listen('error', () => { void recover().catch(reject); });
         listen('ended', () => {
           if (!player.ended) return;
+          this.qualityMedia?.finish(true);
           this.observe();
           resolve();
         });
         heartbeat = setInterval(() => {
           if (!this.active || player.paused || this.seeking || player.seeking || signal.aborted) return;
+          this.qualityMedia?.sample();
           this.observe();
           if (this.intervals.length > 0) notify('playing');
         }, 30_000);
         void player.play().catch(error => {
           if (this.desired && !this.active && !signal.aborted) {
-            if (error?.name === 'NotAllowedError') { this.desired = false; this.state(false); }
+            if (error?.name === 'NotAllowedError') {
+              this.qualityMedia?.rebuild('system');
+              this.quality?.pause();
+              this.desired = false;
+              this.state(false);
+            }
             else if (!(this.media.audio instanceof Blob)) void recover().catch(reject);
             else reject(error);
           }
@@ -302,6 +360,8 @@ export class ChapterAudioPlayer {
       signal.throwIfAborted();
       if (this.started) await this.report('completed'); // Server validates the reported coverage.
     } finally {
+      if (signal.aborted) this.qualityMedia?.finish(false);
+      else this.qualityMedia?.freeze();
       this.disposed = true;
       this.fallbackRequest.abort();
       this.reconnect?.abort();

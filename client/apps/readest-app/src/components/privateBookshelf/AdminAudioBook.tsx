@@ -239,16 +239,15 @@ export function AdminBookAudio({
       )}
       {data &&
         (data.chapters.length > 0 ? (
-          <AdminTable headings={['章节', '可播状态', '操作']}>
+          <AdminTable headings={['目录项 / 原书标题', '可播状态', '操作']}>
             {data.chapters.map((chapter) => (
               <tr
                 key={`${data.content_version}:${data.cast_revision_id}:${chapter.chapter_ordinal}`}
                 data-testid={`admin-book-audio-chapter-${chapter.chapter_ordinal}`}
               >
                 <td>
-                  <strong>
-                    第 {chapter.chapter_ordinal} 章 · {chapter.title}
-                  </strong>
+                  <strong>目录第 {chapter.chapter_ordinal} 项</strong>
+                  <div>{chapter.title}</div>
                   <ChapterDetails
                     chapter={chapter}
                     contentVersion={data.content_version}
@@ -270,8 +269,8 @@ export function AdminBookAudio({
                   <button
                     type='button'
                     className='pbs-admin-button'
-                    title={`重新生成第 ${chapter.chapter_ordinal} 章`}
-                    aria-label={`重新生成第 ${chapter.chapter_ordinal} 章`}
+                    title={`重新生成目录第 ${chapter.chapter_ordinal} 项`}
+                    aria-label={`重新生成目录第 ${chapter.chapter_ordinal} 项`}
                     disabled={!canRegenerate || loading}
                     onClick={() => setDialog({ chapter: chapter.chapter_ordinal })}
                   >

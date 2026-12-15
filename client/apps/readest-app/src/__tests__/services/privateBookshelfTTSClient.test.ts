@@ -21,6 +21,7 @@ import { TTSController } from '@/services/tts/TTSController';
 import type { TTSClient } from '@/services/tts/TTSClient';
 import { ApiError, PrivateBookshelfApi } from '@/services/privateBookshelf/api';
 import { getRunningPcmContext } from '@/services/privateBookshelf/pcmStream';
+import type { QualityBatch } from '@/services/privateBookshelf/qualityTypes';
 import type { BookCastPlan, BookCastPlanInput, SpeechPlanInput, Voice } from '@/services/privateBookshelf/types';
 
 vi.mock('@/services/privateBookshelf/pcmStream', async (importOriginal) => ({
@@ -200,6 +201,49 @@ describe('PrivateBookshelfTTSClient', () => {
     api as unknown as PrivateBookshelfApi,
     { bookId, createAudio },
   );
+
+  it('ignores unconsumed warm-up audio and attaches failed delivery IDs to interruptions', async () => {
+    const reportPlaybackQuality = vi.fn<(book: string, batch: QualityBatch) => Promise<void>>(async () => {});
+    api.capabilities.mockResolvedValue({ capabilities: { playback_quality_v1: true } });
+    const client = new PrivateBookshelfTTSClient({ ...api, reportPlaybackQuality } as unknown as PrivateBookshelfApi, {
+      bookId: 'book-1', contentVersion: 'v1:hash', createAudio,
+    });
+    await client.init();
+    const signal = new AbortController().signal;
+    await client.speak('预取。', signal, true).next();
+    expect(reportPlaybackQuality).not.toHaveBeenCalled();
+    client.beginQuality(2);
+    const error = new ApiError(503, 'synthesis failed', 'capacity');
+    error.deliveryId = crypto.randomUUID();
+    api.speak.mockRejectedValueOnce(error);
+    const result = await client.speak('实际消费。', signal).next();
+    expect(result.value).toMatchObject({ code: 'error' });
+    expect(api.speak).toHaveBeenCalledTimes(2);
+    expect(createAudio).not.toHaveBeenCalled();
+    expect(reportPlaybackQuality).toHaveBeenCalledOnce();
+    const batch = reportPlaybackQuality.mock.calls[0]?.[1];
+    expect(batch).toMatchObject({ state: 'error', chapter_ordinal: 2, played_ms: 0, hits: 0, misses: 0 });
+    expect(batch?.events).toEqual([
+      expect.objectContaining({ kind: 'start' }),
+      expect.objectContaining({ kind: 'interruption', reason: 'capacity', delivery_id: error.deliveryId }),
+    ]);
+    await client.shutdown();
+  });
+
+  it('keeps telemetry dormant when the capability is absent', async () => {
+    const reportPlaybackQuality = vi.fn();
+    const client = new PrivateBookshelfTTSClient({ ...api, reportPlaybackQuality } as unknown as PrivateBookshelfApi, {
+      bookId: 'book-1', contentVersion: 'v1:hash', createAudio, qualityIntent: { chapter: 1, at: performance.now() },
+    });
+    await client.init();
+    client.beginQuality(1);
+    const result = client.speak('正常播放。', new AbortController().signal).next();
+    await vi.waitFor(() => expect(fakeAudio.play).toHaveBeenCalledOnce());
+    fakeAudio.finish();
+    await expect(result).resolves.toMatchObject({ value: { code: 'end' } });
+    await client.shutdown();
+    expect(reportPlaybackQuality).not.toHaveBeenCalled();
+  });
 
   it('initializes from the server voice catalog and picks a zh voice', async () => {
     const client = makeClient();
@@ -502,7 +546,7 @@ describe('PrivateBookshelfTTSClient', () => {
     await client.stop(true, true);
 
     const error = (await client.speakWithLookahead('下一句。', signal, '第三句。').next()).value;
-    expect(error).toEqual({ code: 'error', message: '所选音色暂时无法朗读，请稍后重试或选择其他音色。' });
+    expect(error).toEqual({ code: 'error', message: '朗读额度已用完。请等待额度恢复，或联系管理员。' });
     expect(onStatus).toHaveBeenLastCalledWith(error.message);
     expect(api.speak).toHaveBeenCalledTimes(2);
     expect(fakeAudio.play).toHaveBeenCalledOnce();
@@ -815,6 +859,82 @@ describe('PrivateBookshelfTTSClient', () => {
     return { client, castApi, publication, onCastStatus, onContentVersionConflict, onAudioStarted, castMark, read, finish };
   }
 
+  it.each([
+    [new ApiError(503, 'Fish unavailable', 'unavailable'), '服务暂时异常'],
+    [new ApiError(503, 'synthesis failed'), '服务暂时异常'],
+    [new ApiError(503, 'synthesis failed', 'no_candidate'), '服务暂时异常'],
+    [new ApiError(503, 'synthesis failed', 'capacity'), '服务正忙'],
+    [new ApiError(429, 'synthesis failed', 'rate_limit'), '限流'],
+    [new ApiError(429, 'synthesis failed', 'quota'), '额度已用完'],
+    [new ApiError(401, 'synthesis failed'), '返回书架重新登录'],
+    [new ApiError(403, 'synthesis failed'), '没有朗读权限'],
+    [new ApiError(503, 'synthesis failed', 'auth'), '服务授权异常'],
+    [new ApiError(503, 'synthesis failed', 'invalid_input'), '重新定位到正文'],
+    [new ApiError(422, 'synthesis failed', 'speech_too_long'), '朗读限制'],
+    [new ApiError(409, 'synthesis failed', 'voice_unavailable'), '选择其他音色'],
+    [new TypeError('Failed to fetch'), '检查网络'],
+  ])('gives actionable cast feedback for %s without resending synthesis', async (error, hint) => {
+    const { client, castApi, onCastStatus, read } = await makeCastClient();
+    castApi.speakBookCast.mockRejectedValueOnce(error);
+    try {
+      const result = (await read(1)).value;
+      expect(result).toEqual({ code: 'error', message: expect.stringContaining(hint) });
+      expect(onCastStatus).toHaveBeenLastCalledWith(result?.message);
+      expect(castApi.speakBookCast).toHaveBeenCalledOnce();
+      expect(castApi.updateBookCastActivity.mock.calls.map(([, report]) => report.state)).toEqual(['ended']);
+    } finally {
+      await client.shutdown();
+    }
+  });
+
+  it.each(['start', 'stop', 'error'] as const)('shows preparation only for the consumed clip and clears it on %s', async (outcome) => {
+    const { client, castApi, castMark, onCastStatus } = await makeCastClient();
+    const nextAudio = Promise.withResolvers<{ audio: ArrayBuffer; contentType: string }>();
+    const signal = new AbortController().signal;
+    castApi.speakBookCast.mockImplementationOnce(async () => ({ audio: wavBytes(), contentType: 'audio/x-wav' }))
+      .mockImplementationOnce(async (_book, _input, _signal, onDispatch) => {
+        onDispatch?.();
+        return nextAudio.promise;
+      });
+    vi.useFakeTimers();
+    try {
+      const first = client.speakBookCast([castMark(1)], signal, vi.fn(), castMark(1, 1)).next();
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(castApi.speakBookCast).toHaveBeenCalledTimes(2);
+      expect(onCastStatus.mock.calls.every(([message]) => message === '')).toBe(true);
+      fakeAudio.finish();
+      expect((await first).value?.code).toBe('end');
+
+      fakeAudio.play.mockResolvedValueOnce(undefined);
+      const second = client.speakBookCast([castMark(1, 1)], signal, vi.fn()).next();
+      await vi.advanceTimersByTimeAsync(1_999);
+      expect(onCastStatus).toHaveBeenLastCalledWith('');
+      await vi.advanceTimersByTimeAsync(1);
+      expect(onCastStatus).toHaveBeenLastCalledWith(expect.stringContaining('正在准备朗读音频'));
+      if (outcome === 'start') {
+        nextAudio.resolve({ audio: wavBytes(), contentType: 'audio/x-wav' });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(onCastStatus).toHaveBeenLastCalledWith(expect.stringContaining('正在准备朗读音频'));
+        fakeAudio.startPlaying();
+        expect(onCastStatus).toHaveBeenLastCalledWith('');
+        fakeAudio.finish();
+      } else if (outcome === 'stop') {
+        await client.stop();
+        nextAudio.resolve({ audio: wavBytes(), contentType: 'audio/x-wav' });
+        expect(onCastStatus).toHaveBeenLastCalledWith('');
+      } else {
+        nextAudio.reject(new ApiError(503, 'synthesis failed', 'unavailable'));
+      }
+      expect((await second).value?.code).toBe(outcome === 'error' ? 'error' : 'end');
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(onCastStatus).toHaveBeenLastCalledWith(outcome === 'error' ? expect.stringContaining('服务暂时异常') : '');
+      expect(castApi.speakBookCast).toHaveBeenCalledTimes(2);
+    } finally {
+      await client.shutdown();
+      vi.useRealTimers();
+    }
+  });
+
   it('prefetches one cast clip on playing and counts it only when it starts', async () => {
     const { client, castApi, castMark, onAudioStarted } = await makeCastClient();
     const firstPlay = Promise.withResolvers<void>();
@@ -995,6 +1115,32 @@ describe('PrivateBookshelfTTSClient', () => {
         expect(request).not.toHaveProperty('plan_protocol');
       }
     } finally {
+      await client.shutdown();
+    }
+  });
+
+  it('reports each clip that started, in order, when stop races with queued activity', async () => {
+    const { client, castApi, castMark } = await makeCastClient();
+    const firstReport = Promise.withResolvers<void>();
+    castApi.updateBookCastActivity.mockReturnValueOnce(firstReport.promise);
+    try {
+      const pending = client.speakBookCast([castMark(1), castMark(1, 1)], new AbortController().signal, vi.fn()).next();
+      await vi.waitFor(() => expect(castApi.updateBookCastActivity).toHaveBeenCalledOnce());
+      fakeAudio.finish();
+      await vi.waitFor(() => expect(fakeAudio.play).toHaveBeenCalledTimes(2));
+      await client.stop();
+      await pending;
+      expect(castApi.updateBookCastActivity.mock.lastCall?.[2].aborted).toBe(false);
+      firstReport.resolve();
+      await vi.waitFor(() => expect(castApi.updateBookCastActivity).toHaveBeenCalledTimes(3));
+      expect(castApi.updateBookCastActivity.mock.calls.map(([, { state, sequence, clip }]) => ({ state, sequence, clip })))
+        .toEqual([
+          { state: 'playing', sequence: 1, clip: { source: 'text', start: 0, end: 2 } },
+          { state: 'playing', sequence: 2, clip: { source: 'text', start: 2, end: 4 } },
+          { state: 'ended', sequence: 3, clip: undefined },
+        ]);
+    } finally {
+      firstReport.resolve();
       await client.shutdown();
     }
   });

@@ -870,6 +870,7 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
     // icon). Without this, both invocations race past the `await`s below and
     // end up creating two TTSController instances that speak simultaneously.
     if (startingTTSRef.current || isAdoptingTTSRef.current) return;
+    const qualityStartedAt = performance.now();
     const startup = startingTTSRef.current = new AbortController();
 
     try {
@@ -976,7 +977,7 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
         // own narration or a synthesized voice.
         ttsController.useNarration = viewSettings.ttsUseNarration ?? true;
         const isCurrentStart = () => !startup.signal.aborted && ttsControllerRef.current === ttsController;
-        await ttsController.init();
+        await ttsController.init({ at: qualityStartedAt, chapter: Math.max(1, ttsFromIndex + 1) });
         if (!isCurrentStart()) return;
         await ttsController.initViewTTS(ttsFromIndex);
         if (!isCurrentStart()) return;
@@ -1021,6 +1022,7 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
           ttsController.setTargetLang(getTTSTargetLang() || '');
         } else {
           // Nothing to speak: roll back the optimistic playing state.
+          ttsController.finishPrivatePlaybackQuality('canceled');
           setIsPlaying(false);
         }
         setSupportsPlaybackInfo(ttsController.supportsPlaybackInfo());
@@ -1028,6 +1030,7 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
         setTTSEnabled(bookKey, true);
       } catch (error) {
         if (startup.signal.aborted) return;
+        ttsControllerRef.current?.finishPrivatePlaybackQuality('error', error);
         setShowIndicator(false);
         setIsPlaying(false);
         eventDispatcher.dispatch('toast', {

@@ -50,7 +50,7 @@ import {
   getPrivateBookshelfTTSClient,
   hasPrivateBookshelfTTSClient,
 } from '@/services/privateBookshelf/registerTTSClient';
-import { BOOK_CAST_VOICE } from '@/services/privateBookshelf/PrivateBookshelfTTSClient';
+import { BOOK_CAST_VOICE, type PlaybackQualityIntent } from '@/services/privateBookshelf/PrivateBookshelfTTSClient';
 import { takeUnlockedAudio } from './ttsMediaBridge';
 import { eventDispatcher } from '@/utils/event';
 import {
@@ -302,6 +302,7 @@ export class TTSController extends EventTarget {
 
   #terminate(reason: 'ended' | 'error') {
     if (this.#terminated) return;
+    this.finishPrivatePlaybackQuality(reason === 'ended' ? 'completed' : 'error');
     this.#terminated = true;
     stopAudioKeepAlive();
     queueMicrotask(() => {
@@ -460,7 +461,17 @@ export class TTSController extends EventTarget {
     return new PrivateBookshelfTTSUnavailableError(reason, { cause });
   }
 
-  async init() {
+  finishPrivatePlaybackQuality(reason: 'completed' | 'error' | 'canceled', error?: unknown) {
+    getPrivateBookshelfTTSClient(this.ttsClient)?.finishQuality(reason, error);
+  }
+
+  #qualityChapter(index = this.#ttsSectionIndex) {
+    const id = this.view.book?.sections?.[index]?.id;
+    const ordinal = typeof id === 'string' ? /(?:^|\/)chapter-(\d+)\.xhtml$/.exec(id) : null;
+    return ordinal ? Number(ordinal[1]) : Math.max(1, index + 1);
+  }
+
+  async init(qualityIntent?: PlaybackQualityIntent) {
     // Private Bookshelf fork: an explicitly registered own-protocol client
     // takes precedence. Nothing is registered by default, so the upstream
     // engine chain below remains byte-for-byte unchanged unless opted in.
@@ -475,7 +486,7 @@ export class TTSController extends EventTarget {
       ownClient = await createPrivateBookshelfTTSClient({
         bookHash,
         bookKey: this.bookKey,
-        ...(privateMode && { signal: startup.signal }),
+        ...(privateMode && { signal: startup.signal, qualityIntent }),
       });
     } catch (error) {
       if (!privateMode || startup.signal.aborted) throw error;
@@ -1205,6 +1216,7 @@ export class TTSController extends EventTarget {
     if (capabilities.scheduledGaps) return;
     const ms = this.#paragraphGapSec * 1000;
     if (ms <= 0 || signal.aborted) return;
+    getPrivateBookshelfTTSClient(this.ttsClient)?.planQualityGap(ms);
     await new Promise<void>((resolve) => {
       const onAbort = () => {
         clearTimeout(timer);
@@ -1359,6 +1371,7 @@ export class TTSController extends EventTarget {
       return false;
     }
 
+    if (!canCommit || canCommit()) getPrivateBookshelfTTSClient(this.ttsClient)?.setQualityChapter(this.#qualityChapter(nextIndex));
     return await this.#initTTSForSection(nextIndex, canCommit, virtual);
   }
 
@@ -1407,6 +1420,7 @@ export class TTSController extends EventTarget {
     if (stillAdvancing && !stillAdvancing()) return;
     if (hasNext) {
       // The previous chunk finished, but its cast activity heartbeat is still running.
+      getPrivateBookshelfTTSClient(this.ttsClient)?.pauseQuality();
       await getPrivateBookshelfCastClient(this.ttsClient)?.pause();
       if (stillAdvancing && !stillAdvancing()) return;
       this.state = 'forward-paused';
@@ -1558,6 +1572,7 @@ export class TTSController extends EventTarget {
         const rangeClient = cast ?? anchoredSingle;
         const source = own ? this.#getTts() : null;
         const sectionIndex = this.#ttsSectionIndex;
+        own?.setQualityChapter(this.#qualityChapter(sectionIndex));
         const ranges = new Map<string, Range>();
         const sectionId = rangeClient ? this.view.book.sections[sectionIndex]?.id : undefined;
         const chapterMatch = typeof sectionId === 'string' ? /(?:^|\/)chapter-(\d+)\.xhtml$/.exec(sectionId) : null;
@@ -1767,6 +1782,7 @@ export class TTSController extends EventTarget {
         if (signal.aborted) {
           resolve();
         } else {
+          this.finishPrivatePlaybackQuality('error', e);
           reject(e);
         }
       } finally {
@@ -1781,6 +1797,7 @@ export class TTSController extends EventTarget {
   }
 
   async speak(ssml: string | Promise<string>, oneTime = false, oneTimeCallback?: () => void) {
+    getPrivateBookshelfTTSClient(this.ttsClient)?.beginQuality(this.#qualityChapter());
     const epoch = this.#privateStopEpoch;
     await this.initViewTTS();
     if (epoch !== this.#privateStopEpoch) return;
@@ -1788,8 +1805,9 @@ export class TTSController extends EventTarget {
     const speakingEpoch = this.#privateStopEpoch;
     speaking
       .then(() => {
-        if (oneTime && oneTimeCallback && speakingEpoch === this.#privateStopEpoch) {
-          oneTimeCallback();
+        if (oneTime && speakingEpoch === this.#privateStopEpoch) {
+          this.finishPrivatePlaybackQuality('completed');
+          oneTimeCallback?.();
         }
       })
       .catch((e) => this.error(e));
@@ -1816,6 +1834,7 @@ export class TTSController extends EventTarget {
         return;
       }
     }
+    getPrivateBookshelfTTSClient(this.ttsClient)?.beginQuality(this.#qualityChapter());
     const epoch = this.#privateStopEpoch;
     await this.initViewTTS();
     if (epoch !== this.#privateStopEpoch) return;
@@ -1892,14 +1911,15 @@ export class TTSController extends EventTarget {
     return this.#stop(handover);
   }
 
-  async #stop(handover: boolean, retainLookahead = false) {
+  async #stop(handover: boolean, retainLookahead = false, retainQuality = false) {
     if (!handover) this.#privateInit?.abort();
     const stopEpoch = this.#privateBookshelfMode ? ++this.#privateStopEpoch : this.#privateStopEpoch;
     const own = this.#privateBookshelfMode ? getPrivateBookshelfTTSClient(this.ttsClient) : null;
+    if (!handover && !retainQuality) own?.finishQuality('canceled');
     this.#currentSpeakAbortController?.abort();
     if (!handover) this.#hiddenFollow?.abort();
     this.#virtualRange = undefined;
-    await (own ? own.stop(handover, retainLookahead) : this.ttsClient.stop(handover)).catch(
+    await (own ? own.stop(handover, retainLookahead, retainQuality) : this.ttsClient.stop(handover)).catch(
       (e) => this.error(e),
     );
     if (stopEpoch !== this.#privateStopEpoch) return;
@@ -1933,13 +1953,14 @@ export class TTSController extends EventTarget {
   // goto previous mark/paragraph
   async backward(byMark = false) {
     if (this.#stepVirtualSentence(-1)) return;
+    getPrivateBookshelfTTSClient(this.ttsClient)?.seekQuality();
     const virtual = !!this.#getVirtualPlaybackInfo();
     const epoch = this.#privateStopEpoch;
     await this.initViewTTS();
     if (epoch !== this.#privateStopEpoch) return;
     const isPlaying = this.state === 'playing';
     // Cast navigation keeps the playback binding while paused, too.
-    const stopping = this.stop(isPlaying || !!getPrivateBookshelfCastClient(this.ttsClient));
+    const stopping = this.#stop(isPlaying || !!getPrivateBookshelfCastClient(this.ttsClient), false, true);
     const seekEpoch = this.#privateStopEpoch;
     await stopping;
     if (seekEpoch !== this.#privateStopEpoch) return;
@@ -1964,6 +1985,7 @@ export class TTSController extends EventTarget {
   // request, and on the lock screen there is no obvious way to recover.
   async forward(byMark = false, isAutoAdvance = false) {
     if (!isAutoAdvance && this.#stepVirtualSentence(1)) return;
+    if (!isAutoAdvance) getPrivateBookshelfTTSClient(this.ttsClient)?.seekQuality();
     const virtual = !!this.#getVirtualPlaybackInfo();
     const epoch = this.#privateStopEpoch;
     await this.initViewTTS();
@@ -1971,7 +1993,7 @@ export class TTSController extends EventTarget {
     const isPlaying = this.state === 'playing';
     // While playing, this is a handover to the utterance about to be spoken
     // below. Cast navigation also keeps its playback binding while paused.
-    const stopping = this.stop(isPlaying || !!getPrivateBookshelfCastClient(this.ttsClient));
+    const stopping = this.#stop(isPlaying || !!getPrivateBookshelfCastClient(this.ttsClient), false, !isAutoAdvance);
     const seekEpoch = this.#privateStopEpoch;
     await stopping;
     if (seekEpoch !== this.#privateStopEpoch) return;

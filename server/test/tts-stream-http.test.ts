@@ -157,10 +157,14 @@ test('stream rejects malformed anchors and synthesizes the selected UTF-16 headi
 
 test('revocation during a PCM stream interrupts the response without retrying synthesis', { timeout: 8000 }, async (t) => {
   const f = await fixture(t);
+  f.app.config.ttsMonthlyCharLimit = 8;
   const response = await f.speak(f.reader);
   assert.equal(response.status, 200);
   const audio = response.body!.getReader();
   assert.equal((await audio.read()).done, false);
+  const outstanding = () => f.app.db.prepare(`SELECT SUM(requested_chars) AS chars FROM managed_tts_attempts
+    WHERE personal_month IS NOT NULL AND status='pending' AND user_id=?`).get(f.user.id)?.chars;
+  assert.equal(outstanding(), 8);
   const changed = await f.app.request(`/api/admin/users/${f.user.id}`, auth(f.admin, jsonBody({
     access_scope: 'selected', allowed_book_ids: [],
   }, { method: 'PUT' })));
@@ -172,6 +176,8 @@ test('revocation during a PCM stream interrupts the response without retrying sy
   const [attempt] = usage.attempts;
   assert.equal(attempt.status, 'uncertain');
   assert.equal(attempt.error, 'canceled');
+  assert.equal(outstanding(), null);
+  assert.equal(f.app.db.prepare('SELECT COUNT(*) AS n FROM tts_usage WHERE user_id=?').get(f.user.id)?.n, 0);
   assert.equal('reconciliation' in attempt, false);
   assert.equal('redispatch_eligible' in attempt, false);
   assert.deepEqual(usage.summary.by_status.uncertain, { requests: 1, chars: 8 });

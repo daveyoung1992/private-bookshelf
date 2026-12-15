@@ -7,7 +7,9 @@ import { test, type TestContext } from 'node:test';
 import { createUser } from '../src/admin.ts';
 import { loadConfig } from '../src/config.ts';
 import { createDatabase } from '../src/db.ts';
-import { chapterId } from '../src/tts/audio-identity.ts';
+import { chapterId, segmentId } from '../src/tts/audio-identity.ts';
+import { DEFAULT_FORMAT } from '../src/tts/formats.ts';
+import { initReadingPlanSchema } from '../src/tts/reading-plan-schema.ts';
 import { AudioInventory } from '../src/tts/audio-inventory.ts';
 import { SharedAudio, type SharedAudioChapter, type SharedAudioChapterUsage } from '../src/tts/shared-audio.ts';
 import { buildSineWav } from '../src/tts/wav.ts';
@@ -346,6 +348,83 @@ test('a listing sees a missing physical object without committing storage repair
   assert.equal(db.prepare('SELECT hash FROM shared_audio_segments').get()?.hash, hash);
   assert.equal(inventory.next()?.ordinal, 1);
   assert.equal(db.prepare('SELECT hash FROM shared_audio_segments').get(), undefined);
+});
+
+test('continuous end follows the sparse catalog and uses the index past the physical verification window', t => {
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  db.exec('CREATE TABLE chapters(book_id TEXT,ordinal INTEGER,word_count INTEGER,PRIMARY KEY(book_id,ordinal))');
+  const store = new SharedAudio(db, ':memory:', { minimumFreeBytes: 0,
+    diskSpace: () => ({ capacityBytes: 100_000_000, freeBytes: 100_000_000 }) });
+  const target = { book_id: 'book', content_version: 1, cast_revision_id: 'cast', chapter_end: 696, requested_by: 'admin' };
+  const inventory = new AudioInventory(db, store);
+  inventory.register(target);
+  const audio = buildSineWav({ sampleRate: 24_000, durationMs: 50, frequencyHz: 440 });
+  const insertChapter = db.prepare('INSERT INTO chapters VALUES(?,?,300)');
+  for (let ordinal = 2; ordinal <= 26; ordinal += 2) {
+    insertChapter.run('book', ordinal);
+    const key = { ...target, chapter_ordinal: ordinal, source: 'text' as const, start: 0, end: 5 };
+    assert.ok(store.put(key, { audio, contentType: 'audio/wav' }));
+    assert.ok(store.markComplete(key, [key]));
+  }
+  // Seed a distant catalog of about 29,000 indexed clips that reuse the same verified WAV.
+  db.exec('PRAGMA foreign_keys=OFF');
+  initReadingPlanSchema(db);
+  const object = db.prepare('SELECT name,bytes FROM shared_audio_files').get()!;
+  const manifest = db.prepare(`INSERT INTO tts_audio_manifests
+    (id,book_id,content_version,content_hash,chapter_ordinal,plan_id,cast_revision_id,format,storage_chapter_id,state,created_at)
+    VALUES (?,'book',1,'content',?,?,'cast',?,?,'active',0)`);
+  const entry = db.prepare(`INSERT INTO tts_manifest_entries (manifest_id,position,source,start,end,part_digest,state,object_hash)
+    VALUES (?,?,'text',?,?,'part',?,?)`);
+  const indexedChapter = db.prepare('INSERT INTO shared_audio_chapters (id,book_id,content_version,cast_revision_id,chapter_ordinal) VALUES (?,\'book\',1,\'cast\',?)');
+  const segment = db.prepare(`INSERT INTO shared_audio_segments (id,chapter_id,source,start,end,rate,hash,bytes,content_type)
+    VALUES (?,?,'text',?,?,1,?,?,'audio/wav')`);
+  db.exec('BEGIN');
+  for (let ordinal = 28; ordinal <= target.chapter_end; ordinal += 2) {
+    insertChapter.run('book', ordinal);
+    const key = { ...target, chapter_ordinal: ordinal, plan_revision_id: `plan-${ordinal}`, manifest_id: `manifest-${ordinal}`, format: DEFAULT_FORMAT };
+    const id = chapterId(key);
+    manifest.run(key.manifest_id, ordinal, key.plan_revision_id, key.format, id);
+    indexedChapter.run(id, ordinal);
+    for (let position = 0; position < 86; position++) {
+      const range = { ...key, source: 'text' as const, start: position * 10, end: (position + 1) * 10 };
+      const missing = ordinal === 660 && position === 40;
+      entry.run(key.manifest_id, position, range.start, range.end, missing ? 'missing' : 'ready', missing ? null : object.name!);
+      if (!missing) segment.run(segmentId(range), id, range.start, range.end, object.name!, object.bytes!);
+    }
+  }
+  db.exec('COMMIT; PRAGMA foreign_keys=ON');
+  const verified: number[] = [];
+  const chapterUsage = store.chapterUsage.bind(store);
+  store.chapterUsage = chapter => { verified.push(chapter.chapter_ordinal); return chapterUsage(chapter); };
+  const initial = inventory.list()[0]!;
+  assert.equal(initial.focus_ordinal, null);
+  assert.equal(initial.continuous_end, 658);
+  assert.deepEqual(verified, [2, 4, 6, 8, 10, 12]);
+  inventory.activity({ ...target, user_id: 'reader', session_id: 'run', ordinal: 6, state: 'playing',
+    sequence: 1, rate: 1, played_ms: 0 });
+  const moved = inventory.list()[0]!;
+  assert.equal(moved.focus_ordinal, 6);
+  assert.equal(moved.continuous_end, 658);
+  db.prepare('UPDATE shared_audio_chapters SET expected=NULL WHERE chapter_ordinal=20').run();
+  inventory.activity({ ...target, user_id: 'reader', session_id: 'run', ordinal: 18, state: 'playing',
+    sequence: 2, rate: 1, played_ms: 0 });
+  const gap = inventory.list()[0]!;
+  assert.equal(gap.focus_ordinal, 18);
+  assert.equal(gap.continuous_end, null);
+});
+
+test('upgrading a positions table preserves focus and accepts clip-less activity', t => {
+  const f = fixture(t, { onDisk: true });
+  f.inventory.register(f.target('book'));
+  f.event('book', 2);
+  f.db.exec('ALTER TABLE audio_inventory_positions DROP COLUMN clip_json');
+  f.restart();
+  assert.equal(f.row('book').focus_ordinal, 2);
+  f.event('book', 10, { sequence: 2 });
+  assert.equal(f.row('book').focus_ordinal, 10);
+  assert.equal(f.inventory.next()?.ordinal, 11);
+  assert.equal(f.db.prepare('SELECT clip_json FROM audio_inventory_positions').get()?.clip_json, null);
 });
 
 test('revoked accounts, version replacement and book deletion discard stale demand and protection', t => {

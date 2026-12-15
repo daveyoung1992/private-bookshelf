@@ -1,6 +1,7 @@
 import { closeSync, constants, fstatSync, openSync, readSync } from 'node:fs';
 import type { DatabaseSync } from 'node:sqlite';
 import { withImmediateTransaction } from '../db.ts';
+import { recordUsage } from './personal-usage.ts';
 import type { TtsFailure } from './provider.ts';
 import { recoverTtsPlanWorkStates } from './plan-work.ts';
 import type { Estimate, SpeechUnit } from './prepare-speech.ts';
@@ -159,7 +160,11 @@ export function finishTtsAttempt(db: DatabaseSync, id: string, status: Exclude<A
   const finish = () => {
     const updated = db.prepare(`UPDATE managed_tts_attempts SET status = ?, error = ?, finished_at = ?, latency_ms = MAX(1, ? - started_at)
       WHERE id = ? AND dispatched_at IS NOT NULL AND (status = 'pending' OR (status = 'uncertain' AND ? = 'succeeded'))
-      RETURNING work_key`).get(status, error, now, now, id, status);
+      RETURNING work_key,personal_month,user_id,provider,requested_chars`).get(status, error, now, now, id, status);
+    if (updated?.personal_month && status === 'succeeded') {
+      recordUsage(db, String(updated.user_id), String(updated.provider), Number(updated.requested_chars),
+        new Date(String(updated.personal_month) + '-01T00:00:00Z'));
+    }
     if (!updated?.work_key) return;
     const state = status === 'succeeded' ? 'awaiting_commit' : 'ready';
     db.prepare(`UPDATE tts_plan_work SET state = ?, updated_at = ?, job_id = CASE WHEN ? = 'ready' THEN NULL ELSE job_id END
@@ -296,12 +301,12 @@ export function quotaAllows(snapshot: AccountQuotaSnapshot, estimates: readonly 
       fits(window.unit, window.effective_used === null || window.limit === null ? null : window.limit - window.effective_used, window.currency)));
 }
 
-function recovered(snapshot: AccountQuotaSnapshot): boolean {
+function recovered(snapshot: AccountQuotaSnapshot, billing = snapshot.billing): boolean {
   if (!quotaAllows(snapshot, [{ unit: 'characters', amount: 1 }])) return false;
   const windowAvailable = snapshot.windows.some((window) => window.exhausted === false);
   const balanceAvailable = snapshot.balance?.insufficient === false;
-  if (snapshot.billing === 'plan') return windowAvailable;
-  if (snapshot.billing === 'payg') return balanceAvailable;
+  if (billing === 'plan') return windowAvailable;
+  if (billing === 'payg') return balanceAvailable;
   return windowAvailable || balanceAvailable;
 }
 
@@ -344,10 +349,15 @@ export class TtsQuota {
         code TEXT NOT NULL,
         blocked_at INTEGER NOT NULL,
         retry_at INTEGER,
+        legacy_unscoped INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (account_id, connection_key, code)
       );
     `);
     const migrate = () => {
+      const holdColumns = db.prepare('PRAGMA table_info(managed_tts_holds)').all();
+      if (!holdColumns.some(({ name }) => name === 'legacy_unscoped')) {
+        db.exec('ALTER TABLE managed_tts_holds ADD COLUMN legacy_unscoped INTEGER NOT NULL DEFAULT 1');
+      }
       const columns = db.prepare('PRAGMA table_info(managed_tts_attempts)').all();
       if (!columns.some(({ name }) => name === 'book_id')) db.exec('ALTER TABLE managed_tts_attempts ADD COLUMN book_id TEXT');
       if (!columns.some(({ name }) => name === 'provider')) db.exec('ALTER TABLE managed_tts_attempts ADD COLUMN provider TEXT');
@@ -358,10 +368,12 @@ export class TtsQuota {
       }
       for (const [name, type] of [['work_key', 'TEXT'], ['request_bytes', 'INTEGER'], ['estimates_json', 'TEXT'],
         ['render_digest', 'TEXT'], ['committed_hash', 'TEXT'], ['source', 'TEXT'], ['budget', 'TEXT'],
-        ['job_id', 'TEXT'], ['budget_key', 'TEXT']]) {
+        ['job_id', 'TEXT'], ['budget_key', 'TEXT'], ['personal_month', 'TEXT'], ['upstream_status', 'INTEGER'], ['failure_scope', 'TEXT']]) {
         if (!columns.some((column) => column.name === name)) db.exec(`ALTER TABLE managed_tts_attempts ADD COLUMN ${name} ${type}`);
       }
       db.exec(`
+        CREATE INDEX IF NOT EXISTS tts_personal_reservations ON managed_tts_attempts(user_id,personal_month,lease_until)
+          WHERE status='pending';
         CREATE INDEX IF NOT EXISTS tts_attempts_work_idx ON managed_tts_attempts(work_key) WHERE work_key IS NOT NULL;
         CREATE INDEX IF NOT EXISTS tts_attempts_budget_idx ON managed_tts_attempts(budget_key) WHERE budget_key IS NOT NULL;
         CREATE INDEX IF NOT EXISTS tts_attempts_source_idx ON managed_tts_attempts(account_id, source, status);
@@ -482,12 +494,22 @@ export class TtsQuota {
   }
 
   hold(accountId: string, key: string, code: TtsFailure, now: number, retryAt: number | null): void {
-    this.#db.prepare(`INSERT INTO managed_tts_holds (account_id, connection_key, code, blocked_at, retry_at)
-      VALUES (?, ?, ?, ?, ?) ON CONFLICT(account_id, connection_key, code) DO UPDATE SET
+    this.#db.prepare(`INSERT INTO managed_tts_holds (account_id, connection_key, code, blocked_at, retry_at, legacy_unscoped)
+      VALUES (?, ?, ?, ?, ?, 0) ON CONFLICT(account_id, connection_key, code) DO UPDATE SET
+      legacy_unscoped = 0,
       retry_at = CASE WHEN managed_tts_holds.retry_at IS NULL OR excluded.retry_at IS NULL THEN NULL
         ELSE MAX(managed_tts_holds.retry_at, excluded.retry_at) END,
       blocked_at = MAX(managed_tts_holds.blocked_at, excluded.blocked_at)`)
       .run(accountId, key, code, now, retryAt);
+  }
+
+  /** Caller holds a write transaction so the old hold and its timestamps move together. */
+  bindLegacyQuotaHold(accountId: string, connectionKey: string, quotaHoldKey: string, now: number): void {
+    const legacy = this.#db.prepare(`DELETE FROM managed_tts_holds
+      WHERE account_id = ? AND connection_key = ? AND code = 'quota' AND legacy_unscoped = 1
+        AND (retry_at IS NULL OR retry_at > ?)
+      RETURNING blocked_at, retry_at`).get(accountId, connectionKey, now) as Pick<Hold, 'blocked_at' | 'retry_at'> | undefined;
+    if (legacy) this.hold(accountId, quotaHoldKey, 'quota', legacy.blocked_at, legacy.retry_at);
   }
 
   recentLatency(accountId: string, voiceId: string, now: number): number | null {
@@ -498,7 +520,8 @@ export class TtsQuota {
     return row.latency;
   }
 
-  snapshot(account: QuotaAccount, connectionKey: string, now: number, options: { readOnly?: boolean } = {}): AccountQuotaSnapshot {
+  snapshot(account: QuotaAccount, connectionKey: string, now: number,
+    options: { readOnly?: boolean; quotaHoldKey?: string | null; recoverPaidQuotaHold?: boolean } = {}): AccountQuotaSnapshot {
     const snapshot: AccountQuotaSnapshot = {
       account_id: account.id, billing: account.billing, status: 'unknown', as_of: null, windows: [], balance: null, holds: [],
     };
@@ -549,15 +572,19 @@ export class TtsQuota {
         snapshot.as_of = iso(asOf);
       }
     }
-    const holds = this.#db.prepare(`SELECT code, blocked_at, retry_at FROM managed_tts_holds
-      WHERE account_id = ? AND connection_key = ? AND (retry_at IS NULL OR retry_at > ?) ORDER BY code`)
-      .all(account.id, connectionKey, now) as Hold[];
+    const holds = this.#db.prepare(`SELECT connection_key, code, blocked_at, retry_at FROM managed_tts_holds
+      WHERE account_id = ? AND connection_key IN (?, ?) AND (retry_at IS NULL OR retry_at > ?) ORDER BY code`)
+      .all(account.id, connectionKey, options.quotaHoldKey ?? null, now) as (Hold & { connection_key: string })[];
     const hasRecovered = recovered(snapshot);
+    // Fish S3 Pro can recover through its paid wallet or a trusted quota window.
+    const paidQuotaRecovered = options.recoverPaidQuotaHold &&
+      (hasRecovered || (snapshot.billing === 'plan' && recovered(snapshot, 'payg')));
     for (const hold of holds) {
-      if (hold.code === 'quota' && asOf !== null && asOf > hold.blocked_at && hasRecovered) {
+      const scopeRecovered = hold.connection_key === connectionKey ? hasRecovered : paidQuotaRecovered;
+      if (scopeRecovered && hold.code === 'quota' && asOf !== null && asOf > hold.blocked_at) {
         if (!options.readOnly) {
           this.#db.prepare(`DELETE FROM managed_tts_holds WHERE account_id = ? AND connection_key = ?
-            AND code = 'quota' AND blocked_at = ?`).run(account.id, connectionKey, hold.blocked_at);
+            AND code = 'quota' AND blocked_at = ?`).run(account.id, hold.connection_key, hold.blocked_at);
         }
       } else {
         snapshot.holds.push({ code: hold.code, retry_at: iso(hold.retry_at) });

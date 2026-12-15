@@ -1,5 +1,6 @@
 import { WebAudioPlayer } from '../tts/WebAudioPlayer';
 import { waitForSpeech } from './speechLookahead';
+import { audioOutputTime, type QualityMedia } from './playbackQuality';
 
 const SAMPLE_RATE = 24_000;
 const SLICE_FRAMES = SAMPLE_RATE / 10;
@@ -65,8 +66,30 @@ export class PcmStreamPlayer {
   private started = false;
   private startTimer?: ReturnType<typeof setTimeout>;
   private wake?: () => void;
+  private outputSeconds = 0;
 
-  constructor(private readonly context: AudioContext, private readonly onStarted: () => void) {}
+  constructor(private readonly context: AudioContext, private readonly onStarted: () => void,
+    private readonly quality?: QualityMedia) {
+    quality?.clock(() => this.readQuality());
+  }
+
+  private sliceOutput(slice: Slice, clock: number) {
+    return Math.min((slice.buffer.length - slice.offset) / SAMPLE_RATE, Math.max(0, clock - slice.startTime));
+  }
+
+  private readQuality() {
+    const clock = audioOutputTime(this.context);
+    let position = this.outputSeconds;
+    let tail = clock;
+    for (const slice of this.slices) {
+      if (!slice.source) continue;
+      position += this.sliceOutput(slice, clock);
+      if (slice.startTime <= tail + 0.00001) {
+        tail = Math.max(tail, slice.startTime + (slice.buffer.length - slice.offset) / SAMPLE_RATE);
+      }
+    }
+    return { position, rate: 1, bufferMs: Math.max(0, tail - clock) * 1000 };
+  }
 
   pause(): void {
     if (this.paused) return;
@@ -77,6 +100,7 @@ export class PcmStreamPlayer {
     if (first && now > first.startTime) this.reportStarted();
     // Keep the shared clock running. Only this response's sources are paused.
     for (const slice of this.slices) {
+      if (this.quality) this.outputSeconds += this.sliceOutput(slice, now);
       slice.offset += Math.floor(Math.max(0, now - slice.startTime) * SAMPLE_RATE);
       this.stopSource(slice);
     }
@@ -114,6 +138,7 @@ export class PcmStreamPlayer {
       this.wake?.();
     };
     const onAbort = () => {
+      this.quality?.freeze();
       cancelReader();
       cleanup();
     };
@@ -161,6 +186,7 @@ export class PcmStreamPlayer {
       cancelReader();
       if (!eof) this.interruption.abort();
       reader?.releaseLock();
+      this.quality?.freeze();
       cleanup();
     }
   }
@@ -182,13 +208,20 @@ export class PcmStreamPlayer {
     source.buffer = slice.buffer;
     source.connect(this.context.destination);
     source.onended = () => {
+      if (slice.source !== source) return;
       source.disconnect();
       const index = this.slices.indexOf(slice);
-      if (index >= 0) this.slices.splice(index, 1);
+      if (index >= 0) {
+        this.slices.splice(index, 1);
+        if (this.quality) this.outputSeconds += this.sliceOutput(slice, this.context.currentTime);
+      }
+      this.quality?.sample();
+      if (!this.slices.length) this.quality?.waiting();
       this.reportStarted();
       this.wake?.();
     };
     source.start(slice.startTime, slice.offset / SAMPLE_RATE);
+    if (!previous) this.quality?.playing();
     if (!this.started && !previous) this.observeStart(slice);
   }
 

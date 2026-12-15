@@ -19,7 +19,7 @@ import type { TTSClient } from '../tts/TTSClient';
 import { PrivateBookshelfApi } from './api';
 import { loadHostConfig } from './config';
 import { loadSession, saveSession } from './session';
-import { PrivateBookshelfTTSClient } from './PrivateBookshelfTTSClient';
+import { PrivateBookshelfTTSClient, type PlaybackQualityIntent } from './PrivateBookshelfTTSClient';
 
 export type PrivateBookshelfTTSBook = {
   /** Stable Reader book hash (the part of bookKey before the view suffix). */
@@ -30,6 +30,7 @@ export type PrivateBookshelfTTSBook = {
   bookId?: string;
   /** Content version from the response that supplied the book file. */
   contentVersion?: string;
+  qualityIntent?: PlaybackQualityIntent;
   signal?: AbortSignal;
 };
 
@@ -165,7 +166,7 @@ export function useDefaultPrivateBookshelfTTSClient(
       },
     });
     const client = new PrivateBookshelfTTSClient(api, {
-      bookId: options.bookId, contentVersion: options.contentVersion,
+      bookId: options.bookId, contentVersion: options.contentVersion, qualityIntent: options.qualityIntent,
     });
     return (await client.init(options.signal)) ? client : null;
   });

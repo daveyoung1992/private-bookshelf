@@ -4,6 +4,7 @@ import { PrivateBookshelfTTSClient } from '@/services/privateBookshelf/PrivateBo
 import { registerPrivateBookshelfTTSClient, unregisterPrivateBookshelfTTSClient } from '@/services/privateBookshelf/registerTTSClient';
 import { TTSController } from '@/services/tts/TTSController';
 import { getRunningPcmContext } from '@/services/privateBookshelf/pcmStream';
+import type { QualityBatch } from '@/services/privateBookshelf/qualityTypes';
 import { PCM_STREAM_FORMAT, type Voice } from '@/services/privateBookshelf/types';
 import { ensureSharedAudioContext } from '@/services/tts/WebAudioPlayer';
 
@@ -58,7 +59,7 @@ function feed() {
 
 async function setup(
   respond: (url: URL) => Response,
-  options: { catalog?: Voice[]; contentVersion?: string; chapterText?: string; readingPlan?: boolean } = {},
+  options: { catalog?: Voice[]; contentVersion?: string; chapterText?: string; readingPlan?: boolean; quality?: boolean } = {},
 ) {
   const context = new FakeContext();
   vi.mocked(getRunningPcmContext).mockResolvedValue(context as unknown as AudioContext);
@@ -73,6 +74,7 @@ async function setup(
       if (url.pathname === '/api/capabilities') {
         return Response.json({ capabilities: {
           anchor_speech: options.chapterText !== undefined, reading_plan_v1: options.readingPlan,
+          playback_quality_v1: options.quality,
         } });
       }
       if (url.pathname === '/api/books/test-book/chapters/7') {
@@ -131,6 +133,43 @@ describe('PrivateBookshelf native PCM', () => {
       expect(context.resume).toHaveBeenCalledOnce();
     } finally {
       vi.unstubAllGlobals();
+    }
+  });
+
+  it('measures scheduled PCM output once and excludes underflow from played time', async () => {
+    const { body, controller } = feed();
+    const deliveryId = crypto.randomUUID();
+    const { client, context, requests } = await setup((url) => url.pathname.endsWith('/stream')
+      ? new Response(body, { headers: { ...headers, 'x-pbs-delivery-id': deliveryId } })
+      : new Response(null, { status: 202 }), { quality: true });
+    const clock = vi.spyOn(performance, 'now').mockReturnValue(0);
+    try {
+      client.beginQuality(1);
+      const result = client.speak('甲', new AbortController().signal).next();
+      controller.enqueue(new Uint8Array(4800));
+      await waitFor(() => expect(context.sources).toHaveLength(1));
+      expect(requests).toHaveBeenCalledTimes(1);
+      context.currentTime = 0.14;
+      clock.mockReturnValue(140);
+      context.sources[0]!.onended?.();
+      clock.mockReturnValue(940);
+      context.currentTime = 0.94;
+      controller.enqueue(new Uint8Array(4800));
+      controller.close();
+      await waitFor(() => expect(context.sources).toHaveLength(2));
+      context.currentTime = 1.08;
+      clock.mockReturnValue(1080);
+      context.sources[1]!.onended?.();
+      await expect(result).resolves.toMatchObject({ value: { code: 'end' } });
+      client.finishQuality('completed');
+      await waitFor(() => expect(requests).toHaveBeenCalledTimes(2));
+      const batch = JSON.parse(String(requests.mock.calls[1]?.[1]?.body)) as QualityBatch;
+      expect(batch).toMatchObject({ mode: 'pcm', played_ms: 200, observed_ms: 200, hits: 0, misses: 0 });
+      expect(batch.events).toContainEqual(expect.objectContaining({ kind: 'first_audio', duration_ms: 40, delivery_id: deliveryId }));
+      expect(batch.events).toContainEqual(expect.objectContaining({ kind: 'stall', duration_ms: 840, recovered: true }));
+    } finally {
+      await client.shutdown();
+      clock.mockRestore();
     }
   });
 
@@ -351,7 +390,7 @@ describe('PrivateBookshelf native PCM', () => {
     await waitFor(() => expect(context.sources).toHaveLength(1));
     context.state = 'suspended';
     context.dispatchEvent(new Event('statechange'));
-    expect((await result).value).toMatchObject({ code: 'error', message: 'PCM audio context interrupted' });
+    expect((await result).value).toMatchObject({ code: 'error', message: '音频播放已中断。请在播放器上再按播放。' });
     expect(context.sources[0]?.stop).toHaveBeenCalledOnce();
     expect(cancel).toHaveBeenCalledOnce();
     expect(requests).toHaveBeenCalledOnce();

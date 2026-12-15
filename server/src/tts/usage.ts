@@ -7,29 +7,9 @@ import {
   type AttemptStatus, type TtsAttemptBudget, type TtsAttemptSource, type TtsUsageAttempt,
 } from './tts-quota.ts';
 
-/** Local usage accounting, adapted from TTS core `usage.ts` / `reports.py` (ISC). */
-export function recordUsage(
-  db: DatabaseSync,
-  userId: string,
-  provider: string,
-  chars: number,
-  now = new Date(),
-): void {
-  const month = `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, "0")}`;
-  db.prepare(`INSERT INTO tts_usage (user_id, provider, month, chars, requests)
-    VALUES (?, ?, ?, ?, 1)
-    ON CONFLICT(user_id, provider, month) DO UPDATE SET
-      chars = chars + excluded.chars,
-      requests = requests + 1`)
-    .run(userId, provider, month, chars);
-}
-
-export function monthlyCharsUsed(db: DatabaseSync, userId: string, now = new Date()): number {
-  const month = `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, "0")}`;
-  const row = db.prepare("SELECT chars FROM tts_usage WHERE user_id = ? AND month = ?")
-    .get(userId, month) as { chars: number } | undefined;
-  return row?.chars ?? 0;
-}
+import { withImmediateTransaction } from '../db.ts';
+import { reservePersonalUsage } from './personal-usage.ts';
+export { monthlyCharsUsed, recordUsage } from './personal-usage.ts';
 
 export function usageReport(db: DatabaseSync): UsageRow[] {
   const rows = db.prepare(`SELECT u.username AS username, t.user_id AS user_id,
@@ -212,12 +192,18 @@ export function listTtsAttemptUsage(db: DatabaseSync, params = new URLSearchPara
 /** Legacy routing uses the same ledger after HTTP input and provider preflight have passed. */
 export async function trackUnmanagedTtsAttempt<T>(db: DatabaseSync, attempt: {
   provider: string; voiceId: string; bookId: string | null; userId: string; chars: number; signal?: AbortSignal;
-  source?: TtsAttemptSource; budget?: TtsAttemptBudget;
+  source?: TtsAttemptSource; budget?: TtsAttemptBudget; personalLimit?: number;
 }, run: () => Promise<T>): Promise<T> {
   attempt.signal?.throwIfAborted();
   const id = randomUUID();
-  insertTtsAttempt(db, { ...attempt, id, accountId: `legacy:${attempt.provider}`, groupId: null,
-    source: attempt.source ?? 'immediate', budget: attempt.budget ?? 'personal' }, Date.now(), true);
+  withImmediateTransaction(db, () => {
+    const now = Date.now();
+    insertTtsAttempt(db, { ...attempt, id, accountId: `legacy:${attempt.provider}`, groupId: null,
+      source: attempt.source ?? 'immediate', budget: attempt.budget ?? 'personal' }, now, true);
+    if (attempt.personalLimit !== undefined && !reservePersonalUsage(db, id, attempt.personalLimit, now)) {
+      throw new TtsUsageError('quota', 429);
+    }
+  });
   let result: T;
   try {
     result = await run();

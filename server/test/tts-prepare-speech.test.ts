@@ -22,6 +22,18 @@ function payload(prepared: NonNullable<ReturnType<typeof prepareSpeech>>): strin
   throw new Error('expected serialized request');
 }
 
+test('Qwen uses the voice language subtag, falling back to automatic language detection', () => {
+  const speech = (language: string) => prepareSpeech({ provider: 'qwen', voice: { ...voice, language } },
+    { ...input, text: 'Hello.', reading: undefined })!;
+  for (const [tag, expected] of [['zh-Hant-TW', 'Chinese'], ['EN-US', 'English'], ['pt-BR', 'Portuguese'],
+    ['ko', 'Korean'], ['ja-JP', 'Japanese'], ['und', 'Auto'], ['nl-NL', 'Auto']] as const) {
+    const prepared = speech(tag);
+    assert.equal(JSON.parse(payload(prepared)).language, expected);
+    assert.equal(prepared.requestBytes, Buffer.byteLength(payload(prepared)));
+  }
+  assert.notEqual(speech('zh-CN').renderDigest, speech('en-US').renderDigest);
+});
+
 test('Qwen applies only the verified occurrence replacement and keeps original accounting', () => {
   const target = { provider: 'qwen', voice, maxOriginalChars: 240, maxRenderedChars: 240 };
   const prepared = prepareSpeech(target, input)!;

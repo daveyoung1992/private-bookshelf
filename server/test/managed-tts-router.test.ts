@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -625,6 +626,180 @@ test('402, 429 and auth failures have distinct account holds', async (t) => {
   failures.delete('c');
   await router.speak({ ...request, voiceId: 'voice-c' });
   assert.deepEqual(holdFor('c'), []);
+});
+
+test('Fish 402 holds follow the dispatched tier across model switches and router restarts', async (t) => {
+  const f = fixture(t, ['a']);
+  const account = f.accounts.get('a')!;
+  account.connection = { provider: 'fish', model: 's3-pro' };
+  f.voices.get('voice-a')!.provider = 'fish';
+  const calls = deferred();
+  const rejectPaid = deferred();
+  const router = f.makeRouter(async () => {
+    calls.resolve();
+    await rejectPaid.waiting;
+    throw new TtsProviderError('quota', { status: 402 });
+  });
+  const paid = assert.rejects(router.speak(request), providerCode('quota'));
+  await calls.waiting;
+  account.connection.model = 's3-pro-free';
+  rejectPaid.resolve();
+  await paid;
+  assert.deepEqual(router.listUsage().accounts[0].holds, []);
+
+  const restarted = f.makeRouter();
+  await restarted.speak(request);
+  account.connection.model = 's3-pro';
+  await assert.rejects(restarted.speak(request), errorCode('quota'));
+
+  account.connection.model = 's3-pro-free';
+  const retryAt = stamp(START + 5000);
+  const free = f.makeRouter(async () => { throw new TtsProviderError('quota', { status: 402, retryAt }); });
+  await assert.rejects(free.speak(request), providerCode('quota'));
+  assert.deepEqual(restarted.listUsage().accounts[0].holds, [{ code: 'quota', retry_at: retryAt }]);
+  f.clock.now += 5000;
+  await restarted.speak(request);
+  account.connection.model = 's3-pro';
+  await assert.rejects(restarted.speak(request), errorCode('quota'));
+  assert.equal(f.calls.length, 4);
+});
+
+test('a fresh funded Fish wallet releases only the paid 402 hold on routing', async (t) => {
+  const f = fixture(t, ['a']);
+  const account = f.accounts.get('a')!;
+  account.connection = { provider: 'fish', model: 's3-pro-free' };
+  account.billing = 'payg';
+  f.voices.get('voice-a')!.provider = 'fish';
+  const failing = f.makeRouter(async () => { throw new TtsProviderError('quota', { status: 402 }); });
+  await assert.rejects(failing.speak(request), providerCode('quota'));
+  account.connection.model = 's3-pro';
+  await assert.rejects(failing.speak(request), providerCode('quota'));
+
+  const dir = tempDirectory(t);
+  const router = f.makeRouter();
+  f.clock.now += 1000;
+  snapshot(account, dir, { as_of: stamp(START), balance: { currency: 'USD', remaining: 20 } });
+  await assert.rejects(router.speak(request), errorCode('quota'));
+  snapshot(account, dir, { as_of: stamp(f.clock.now), balance: { currency: 'USD', remaining: 0 } });
+  await assert.rejects(router.speak(request), errorCode('quota'));
+  snapshot(account, dir, { as_of: stamp(f.clock.now), balance: { currency: 'USD', remaining: 20 } });
+  const countHolds = () => f.db.prepare('SELECT COUNT(*) AS count FROM managed_tts_holds').get()?.count;
+  assert.deepEqual(router.listUsage().accounts[0].holds, []);
+  assert.equal(countHolds(), 2);
+  await router.speak(request);
+  assert.equal(countHolds(), 1);
+  account.connection.model = 's3-pro-free';
+  await assert.rejects(router.speak(request), errorCode('quota'));
+  assert.equal(f.calls.length, 3);
+});
+
+test('a Fish free 402 leaves paid eligible and an account snapshot cannot release the free hold', async (t) => {
+  const f = fixture(t, ['a']);
+  const account = f.accounts.get('a')!;
+  account.connection = { provider: 'fish', model: 's3-pro-free' };
+  f.voices.get('voice-a')!.provider = 'fish';
+  const router = f.makeRouter(async () => { throw new TtsProviderError('quota', { status: 402 }); });
+  await assert.rejects(router.speak(request), providerCode('quota'));
+  account.connection.model = 's3-pro';
+  f.clock.now += 1000;
+  snapshot(account, tempDirectory(t), { as_of: stamp(f.clock.now), balance: { currency: 'USD', remaining: 20 } });
+  const restarted = f.makeRouter();
+  await restarted.speak(request);
+  account.connection.model = 's3-pro-free';
+  await assert.rejects(restarted.speak(request), errorCode('quota'));
+  assert.equal(f.calls.length, 2);
+});
+
+test('Fish remains blocked by shared auth and rate-limit holds after changing tiers', async (t) => {
+  const f = fixture(t, ['a']);
+  const account = f.accounts.get('a')!;
+  account.connection = { provider: 'fish', model: 's3-pro' };
+  f.voices.get('voice-a')!.provider = 'fish';
+  let failure = new TtsProviderError('rate_limit', { status: 429, retryAt: stamp(START + 5000) });
+  const router = f.makeRouter(async () => { throw failure; });
+  await assert.rejects(router.speak(request), providerCode('rate_limit'));
+  account.connection.model = 's3-pro-free';
+  await assert.rejects(router.speak(request), { code: 'rate_limit', retryAt: stamp(START + 5000) });
+  f.clock.now += 5000;
+  failure = new TtsProviderError('auth', { status: 401 });
+  await assert.rejects(router.speak(request), providerCode('auth'));
+  account.connection.model = 's3-pro';
+  assert.deepEqual(router.listUsage().accounts[0].holds, [{ code: 'auth', retry_at: null }]);
+  await assert.rejects(router.speak(request), errorCode('no_candidate'));
+  assert.equal(f.calls.length, 2);
+});
+
+test('old Fish quota holds stay active on the configured tier and survive switching away and back', async (t) => {
+  const f = fixture(t, ['a', 'b']);
+  f.db.exec(`CREATE TABLE managed_tts_holds (
+    account_id TEXT NOT NULL, connection_key TEXT NOT NULL, code TEXT NOT NULL,
+    blocked_at INTEGER NOT NULL, retry_at INTEGER, PRIMARY KEY (account_id, connection_key, code)
+  )`);
+  const retryAt = START + 5000;
+  const a = f.accounts.get('a')!;
+  const b = f.accounts.get('b')!;
+  a.connection = { provider: 'fish', model: 's3-pro' };
+  b.connection = { provider: 'fish', model: 's3-pro-free' };
+  for (const [account, until] of [[a, null], [b, retryAt]] as const) {
+    f.voices.get(`voice-${account.id}`)!.provider = 'fish';
+    const key = createHash('sha256').update(JSON.stringify([account.connectionKey, null])).digest('hex');
+    f.db.prepare('INSERT INTO managed_tts_holds VALUES (?, ?, ?, ?, ?)').run(account.id, key, 'quota', START - 1000, until);
+  }
+  const router = f.makeRouter();
+  const paid = { ...request, voiceId: 'voice-a' };
+  const free = { ...request, voiceId: 'voice-b' };
+  assert.deepEqual(router.listUsage().accounts.map(({ holds }) => holds), [
+    [{ code: 'quota', retry_at: null }], [{ code: 'quota', retry_at: stamp(retryAt) }],
+  ]);
+  await assert.rejects(router.speak(paid), errorCode('quota'));
+  await assert.rejects(router.speak(free), { code: 'quota', retryAt: stamp(retryAt) });
+  a.connection.model = 's3-pro-free';
+  b.connection.model = 's3-pro';
+  const restarted = f.makeRouter();
+  await restarted.speak(paid);
+  await restarted.speak(free);
+  a.connection.model = 's3-pro';
+  b.connection.model = 's3-pro-free';
+  await assert.rejects(restarted.speak(paid), errorCode('quota'));
+  await assert.rejects(restarted.speak(free), { code: 'quota', retryAt: stamp(retryAt) });
+  f.clock.now = retryAt;
+  await restarted.speak(free);
+  snapshot(a, tempDirectory(t), { as_of: stamp(f.clock.now), balance: { currency: 'USD', remaining: 20 } });
+  await restarted.speak(paid);
+  assert.equal(f.calls.length, 4);
+});
+
+test('buffered cast recovery checks authorization and uses a new inventory hit before resending', async t => {
+  const f = fixture(t, ['a']);
+  const router = f.makeRouter(async () => { throw new TtsProviderError('unavailable', { uncertain: true }); });
+  let checks = 0;
+  const item = await router.speak({ ...request, castAssigned: true, beforeAttempt() { checks++; },
+    recoverClip: () => ({ ...audio, actualVoiceId: 'voice-a', accountId: 'a', storageAllowed: true }) });
+  assert.ok(checks >= 2);
+  assert.equal(item.recoveredFromInventory, true);
+  assert.equal(f.calls.length, 1);
+  assert.equal(router.listUsage().attempts[0].status, 'uncertain');
+});
+
+test('cancel during recovery, an explicit long hold and revoked authorization prevent another cast send', async t => {
+  const f = fixture(t, ['a']);
+  const controller = new AbortController();
+  const router = f.makeRouter(async () => {
+    setImmediate(() => controller.abort());
+    throw new TtsProviderError('unavailable', { uncertain: true });
+  });
+  const live = { ...request, castAssigned: true, recoverClip: () => null };
+  await assert.rejects(router.speak({ ...live, signal: controller.signal }), { name: 'AbortError' });
+  assert.equal(f.calls.length, 1);
+  const g = fixture(t, ['a']);
+  const held = g.makeRouter(async () => { throw new TtsProviderError('unavailable', { uncertain: true, retryAt: stamp(START + 60_000) }); });
+  await assert.rejects(held.speak(live), providerCode('unavailable'));
+  assert.equal(g.calls.length, 1);
+  const h = fixture(t, ['a']);
+  let authorized = true;
+  const revoked = h.makeRouter(async () => { authorized = false; throw new TtsProviderError('timeout', { uncertain: true }); });
+  await assert.rejects(revoked.speak({ ...live, beforeAttempt() { if (!authorized) throw new Error('revoked'); } }), /revoked/);
+  assert.equal(h.calls.length, 1);
 });
 
 test('unknown upstream charge records the actual failure, reserves estimated local usage and never falls back', async (t) => {

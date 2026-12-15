@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createMediaRanges } from '@/services/privateBookshelf/castAnchor';
 import { ChapterAudioPlayer } from '@/services/privateBookshelf/chapterAudioPlayer';
 import type { PlaybackSession } from '@/services/privateBookshelf/playbackSession';
+import { PlaybackQuality } from '@/services/privateBookshelf/playbackQuality';
+import type { QualityBatch } from '@/services/privateBookshelf/qualityTypes';
 import type { Chapter, VirtualPart } from '@/services/privateBookshelf/types';
 
 const HZ = 24_000;
@@ -81,7 +83,7 @@ function makeAudio() {
   };
 }
 
-function setupPlayer(options: { parts?: VirtualPart[]; start?: number; rate?: number } = {}) {
+function setupPlayer(options: { parts?: VirtualPart[]; start?: number; rate?: number; quality?: PlaybackQuality } = {}) {
   const parts = options.parts ?? makeParts([
     { seconds: 1, sentence: 0 },
     { seconds: 1, sentence: 10 },
@@ -98,7 +100,7 @@ function setupPlayer(options: { parts?: VirtualPart[]; start?: number; rate?: nu
   const session = { activity } as unknown as PlaybackSession;
   const mark = vi.fn();
   const state = vi.fn();
-  const player = new ChapterAudioPlayer(session, media, createAudio, options.rate ?? 1, mark, state);
+  const player = new ChapterAudioPlayer(session, media, createAudio, options.rate ?? 1, mark, state, undefined, options.quality);
   return { player, media, audio, createAudio, activity, mark, state };
 }
 
@@ -129,6 +131,31 @@ afterEach(() => {
 });
 
 describe('ChapterAudioPlayer', () => {
+  it('batches a hidden chapter from timeupdate even when no interval runs', async () => {
+    const report = vi.fn<(batch: QualityBatch) => Promise<void>>().mockRejectedValue(new Error('offline'));
+    let now = 0;
+    const quality = new PlaybackQuality(1, report, () => now, () => true);
+    const { player, audio, activity } = setupPlayer({ parts: makeParts([{ seconds: 360, sentence: 0 }]), quality });
+    const signal = new AbortController();
+    quality.start(1, 'chapter', 1);
+    const run = player.run(signal.signal);
+    audio.emit('playing');
+    now = 30_000;
+    audio.setPosition(30);
+    audio.emit('timeupdate');
+    await vi.waitFor(() => expect(report).toHaveBeenCalledOnce());
+    expect(report.mock.calls[0]?.[0]).toMatchObject({ played_ms: 30_000, observed_ms: 30_000 });
+    now = 360_000;
+    audio.setPosition(360);
+    audio.setEnded(true);
+    audio.emit('ended');
+    await run;
+    expect(activity).toHaveBeenLastCalledWith('completed', sec(360), 360_000, [[0, sec(360)]], 1, 'sid-1');
+    quality.end('completed');
+    await vi.waitFor(() => expect(report).toHaveBeenCalledTimes(2));
+    expect(report.mock.calls.flatMap(([batch]) => batch.events).some(event => event.kind === 'stall')).toBe(false);
+  });
+
   it('keeps one object URL and audio element across pause and resume', async () => {
     const { player, media, audio, createAudio, activity, mark, state } = setupPlayer();
 

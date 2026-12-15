@@ -71,6 +71,7 @@ export class ListeningProgress {
         lease=excluded.lease,sequence=excluded.sequence,revision=revision+1,state=excluded.state,touched=excluded.touched
         RETURNING revision`).get(...args, ordinal, content_version, cast_revision_id, lease, sequence, state, now)!;
     let covered = false;
+    let heardClip: {source: 'text' | 'heading'; start: number; end: number} | undefined;
     if (segmented) {
       const manifest = typeof input.manifest_id === 'string' ? input.manifest_id : '';
       let starts = 0;
@@ -78,7 +79,13 @@ export class ListeningProgress {
         if (!clip || typeof clip !== 'object') throw invalid();
         const { source, start, end } = clip as Input;
         if ((source !== 'text' && source !== 'heading') || !nonnegative(start) || !nonnegative(end) || end <= start) throw invalid();
-        // Count only real, bound ranges. A clipped seek cannot mark an entire segment heard.
+        // Only use a position within the currently leased plan. A clipped seek cannot mark an entire segment heard.
+        if (this.db.prepare(`SELECT 1 FROM tts_manifest_entries e JOIN tts_audio_manifests m ON m.id=e.manifest_id
+          WHERE m.id=? AND m.book_id=? AND m.content_version=? AND m.cast_revision_id=? AND m.chapter_ordinal=?
+            AND m.state='active' AND e.source=? AND e.start<=? AND e.end>=?`)
+          .get(manifest, book_id, content_version, cast_revision_id, ordinal, source, start, end)) {
+          heardClip = { source, start, end };
+        }
         starts = Number(this.db.prepare(`INSERT OR IGNORE INTO listening_clips
           SELECT ?,?,?,manifest_id,source,start,end FROM tts_manifest_entries
           WHERE manifest_id=? AND source=? AND start=? AND end=?`).run(...args, manifest, source, start, end).changes);
@@ -98,7 +105,8 @@ export class ListeningProgress {
     this.db.exec('SAVEPOINT notify_inventory');
     try {
       this.events.publish({ ...target, sequence: Number(revision), state: state === 'ended' ? 'stopped' : state,
-        rate, remaining_ms: typeof remaining_ms === 'number' ? remaining_ms : undefined, played_ms: delta });
+        rate, remaining_ms: typeof remaining_ms === 'number' ? remaining_ms : undefined, played_ms: delta,
+        ...(heardClip && { clip: heardClip }) });
       this.db.exec('RELEASE notify_inventory');
     } catch {
       this.db.exec('ROLLBACK TO notify_inventory; RELEASE notify_inventory');

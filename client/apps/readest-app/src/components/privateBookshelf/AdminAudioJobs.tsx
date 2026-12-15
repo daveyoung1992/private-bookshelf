@@ -79,7 +79,7 @@ function JobState({ job }: { job: Job }) {
     <AdminStatus active={status === 'running' || status === 'ready'}>
       {waitingForAnalysis ? '等待章节分析' : statuses[status]}
     </AdminStatus>
-    {job.replacement && <><br /><small>第 {job.replacement.chapter_ordinal} 章换声重做 · {job.replacement.completed_segments} / {job.replacement.total_segments} 段</small></>}
+    {job.replacement && <><br /><small>目录第 {job.replacement.chapter_ordinal} 项换声重做 · {job.replacement.completed_segments} / {job.replacement.total_segments} 段</small></>}
     {reason && <><br /><small>{Object.hasOwn(reasons, reason) ? reasons[reason] : '任务暂时无法继续。'}</small></>}
     {retries != null && <><br /><small>自动重试 {retries}{maxRetries != null ? ` / ${maxRetries}` : ''} 次</small></>}
     {retries == null && maxRetries != null && <><br /><small>最多自动重试 {maxRetries} 次</small></>}
@@ -103,6 +103,11 @@ const inventoryReasons: Readonly<Record<string, string>> = {
   failed: '部分章节未能补齐，可在下方按范围重试。',
 };
 
+function inventoryChapter(ordinal: number, titles: Record<string, string> | undefined) {
+  const title = titles?.[String(ordinal)]?.trim();
+  return title ? `目录第 ${ordinal} 项 · ${title}` : `目录第 ${ordinal} 项`;
+}
+
 function Inventory({ api, bookId, bookNames }: {
   api: PrivateBookshelfApi; bookId: string; bookNames: Map<string, string>;
 }) {
@@ -118,22 +123,36 @@ function Inventory({ api, bookId, bookNames }: {
       <button type='button' className='pbs-admin-button' disabled={disabled} onClick={() => void refresh()}>刷新库存</button>
     </div>
     <AudioFeedback loading={loading} error={mutation.error || error} notice={mutation.notice} />
-    {visible && (visible.length ? <AdminTable headings={['书籍', '最近实播位置', '连续可播', '目标 / 已分配', '优先级', '下一候选章', '补货状态', '操作']}>
+    {visible && (visible.length ? <AdminTable headings={['书籍', '最近实播位置', '连续可播 / 截止', '目标 / 已分配', '优先级', '下一候选目录项', '补货状态', '操作']}>
       {visible.map((item) => {
         const action = item.paused ? 'resume' : 'pause';
+        const titles = item.chapter_titles;
+        const focus = item.focus_ordinal ?? null;
+        const positions = item.positions.length ? item.positions : focus == null ? [] : [focus];
         const jobState = item.reason && Object.hasOwn(statuses, item.reason)
           ? statuses[item.reason as keyof typeof statuses] : null;
         const reason = item.reason && item.reason !== 'paused' && !jobState
           ? (Object.hasOwn(inventoryReasons, item.reason) ? inventoryReasons[item.reason] : '请查看最近的补货任务。') : null;
         return <tr key={item.book_id}>
           <td><a href={bookHref(item.book_id, 'audio')}>{bookNames.get(item.book_id) ?? item.book_id}</a></td>
-          <td>{item.positions.length ? item.positions.map((ordinal) => `第 ${ordinal} 章`).join('、') : '暂无实播位置'}</td>
+          <td>{positions.length ? positions.map((ordinal) => <div key={ordinal}>
+            {inventoryChapter(ordinal, titles)}{ordinal === focus && <small>（最近实播）</small>}
+          </div>) : <>
+            尚无实播记录<br /><small>首次只准备目录第 1 项。开始播放后会显示收听位置。</small>
+          </>}</td>
           <td>{item.continuous_ready} 章{item.playable_ms != null && <><br /><small>
             {(item.playable_ms / 1000).toLocaleString('zh-CN', { maximumFractionDigits: 1 })} 秒
-          </small></>}</td>
+          </small></>}<br /><small>
+            {item.continuous_end == null
+              ? focus == null ? '首章尚未形成连续可播库存' : '最近实播位置前方暂无连续可播库存'
+              : focus == null
+                ? `首章库存连续至 ${inventoryChapter(item.continuous_end, titles)}`
+                : `从最近收听位置可连续播放至${inventoryChapter(item.continuous_end, titles)}`}
+          </small>
+          </td>
           <td>目标 {item.target} 章<br /><small>已分配 {item.allocated} 章</small></td>
           <td>{item.priority}</td>
-          <td>{item.next_ordinal == null ? '—' : `第 ${item.next_ordinal} 章`}</td>
+          <td>{item.next_ordinal == null ? '—' : inventoryChapter(item.next_ordinal, titles)}</td>
           <td><AdminStatus active={!item.paused && (!item.reason || item.reason === 'running')}>
             {item.paused ? '已暂停' : jobState ?? (item.reason ? '等待处理' : item.next_ordinal != null ? '待补货' : '库存充足')}
           </AdminStatus>{reason && <><br /><small>{reason}</small></>}</td>
@@ -146,7 +165,9 @@ function Inventory({ api, bookId, bookNames }: {
           </button></td>
         </tr>;
       })}
-    </AdminTable> : <AdminEmpty>暂无符合条件的库存记录。</AdminEmpty>)}
+    </AdminTable> : <AdminEmpty>{data?.length
+      ? '没有符合条件的库存记录。'
+      : '暂无音频库存记录。发布角色配音后会自动登记首章库存。首次实际播放后会显示最近实播位置、连续库存截止位置和下一候选章。'}</AdminEmpty>)}
   </section>;
 }
 
@@ -206,7 +227,9 @@ export function AdminAudioJobs({ api, books, initialBookId, jobId }: {
       <AudioFeedback error={actionError || mutation.error || error} notice={mutation.notice} loading={loading} />
       {job && <section className='pbs-admin-panel pbs-admin-stack' aria-label='当前音频任务'>
         <h2>{bookNames.get(job.book_id) ?? '书籍音频'}</h2>
-        <p>第 {job.chapter_start} 至 {job.chapter_end} 章 · 正文 v{job.content_version}
+        <p>{job.chapter_start === job.chapter_end
+          ? `目录第 ${job.chapter_start} 项`
+          : `目录第 ${job.chapter_start} 至 ${job.chapter_end} 项`} · 正文 v{job.content_version}
           {job.regeneration && ` · 重生成${job.regeneration.character_id === undefined ? '全部发声对象' :
             job.regeneration.character_id === null ? '旁白' : '所选角色'}`}</p>
         <JobState job={job} />
@@ -259,7 +282,9 @@ export function AdminAudioJobs({ api, books, initialBookId, jobId }: {
           <td><AudioBookRef version={job} title={bookNames.get(job.book_id)} />
             <br /><small title={job.analysis_revision_id}>分析 {job.analysis_revision_id.slice(0, 8)}</small></td>
           <td>{job.selection.kind === 'all' && <><span>全书</span><br /></>}
-            {job.chapter_start === job.chapter_end ? `第 ${job.chapter_start} 章` : `第 ${job.chapter_start}–${job.chapter_end} 章`}</td>
+            {job.chapter_start === job.chapter_end
+              ? `目录第 ${job.chapter_start} 项`
+              : `目录第 ${job.chapter_start}–${job.chapter_end} 项`}</td>
           <td><JobProgress progress={job.progress} /></td>
           <td><JobState job={job} /></td>
           <td><AiTime value={job.updated_at} /></td>

@@ -39,6 +39,10 @@ export type Prepared = {
 };
 
 const ADAPTER_VERSION = 1;
+const QWEN_LANGUAGES = new Map(Object.entries({
+  zh: 'Chinese', en: 'English', de: 'German', it: 'Italian', pt: 'Portuguese', es: 'Spanish',
+  ja: 'Japanese', ko: 'Korean', fr: 'French', ru: 'Russian',
+}));
 const FISH_MODELS = ['s3-pro', 's3-pro-free'];
 const graphemes = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
 const UNITS = ['characters', 'seconds', 'credits', 'requests', 'tokens'] as const;
@@ -126,7 +130,8 @@ function encodeSpeech(provider: string, model: string, voice: SpeechTarget['voic
       return { kind: 'json', body: JSON.stringify({ input: ssml, voice_id: voice.providerVoiceId, model, audio_format: 'wav' }) };
     }
     case 'qwen':
-      return { kind: 'json', body: JSON.stringify({ text, speaker: voice.providerVoiceId, language: 'Chinese' }) };
+      return { kind: 'json', body: JSON.stringify({ text, speaker: voice.providerVoiceId,
+        language: QWEN_LANGUAGES.get(voice.language.split('-')[0]!.toLowerCase()) ?? 'Auto' }) };
     default:
       return { kind: 'mock' };
   }

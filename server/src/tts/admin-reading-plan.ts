@@ -7,7 +7,6 @@ import type { ReadingPlanDiffs } from './reading-plan-diff.ts';
 import { atomic, digest, PlanConflict, sourceText } from './reading-plan-store.ts';
 import { DEFAULT_FORMAT } from './formats.ts';
 import type { ManagedTtsRouter } from './managed-router.ts';
-import { monthlyCharsUsed, recordUsage } from './usage.ts';
 
 const common = [
   'content_version',
@@ -248,9 +247,8 @@ export async function auditionReadingPlan(
   if (!voiceId || !cast.voice_options.some((v) => v.id === voiceId)) throw new PlanConflict('invalid_voice', 400);
   const text = sourceText(getChapter(db, bookId, ordinal)!, part.source).slice(part.start, part.end);
   const chars = [...text].length;
-  if (monthlyLimit > 0 && monthlyCharsUsed(db, admin.id) + chars > monthlyLimit) throw new PlanConflict('quota', 429);
   const audio = await router.speak({
-    preview: true, bookId,
+    preview: true, bookId, personalLimit: monthlyLimit,
     userId: admin.id,
     text,
     voiceId,
@@ -261,7 +259,6 @@ export async function auditionReadingPlan(
     signal,
     beforeAttempt,
   });
-  recordUsage(db, admin.id, audio.provider, chars);
   recordAudit(db, {
     actor_id: admin.id,
     actor_username: admin.username,

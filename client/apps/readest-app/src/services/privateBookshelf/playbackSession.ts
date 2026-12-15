@@ -11,6 +11,10 @@ const OPEN_SETTLE_TIMEOUT_MS = 8_000;
 type Revision = { plan_revision_id: string; manifest_id: string };
 type PlaybackResult = {
   audio: Blob | ProgressiveAudio; parts: VirtualPart[]; sid: string; duration: number; start: number;
+  deliveryId?: string;
+  prefetched?: boolean;
+  requestMs?: number;
+  nextBufferedSeconds?: () => number;
   prepareNext?: () => void;
   cancelPreparation?: () => void;
   reopen?: (part: VirtualPart, signal: AbortSignal) => Promise<PlaybackResult | null>;
@@ -123,6 +127,7 @@ export class PlaybackSession {
     signal: AbortSignal,
     requireRevision = false,
     revision?: Revision,
+    measureQuality = false,
   ): Promise<PlaybackResult | null> {
     const contentVersion = numericContentVersion(this.readerVersion);
     if (this.closed || !contentVersion || !Number.isSafeInteger(chapter) || chapter < 1 ||
@@ -145,6 +150,7 @@ export class PlaybackSession {
       let previousSid: string | undefined;
       let keepSid = false;
       this.createAttempted = true;
+      const requestedAt = measureQuality ? performance.now() : undefined;
       try {
         const created: PlaybackSessionCreateResponse = await this.api.createPlaybackSession(this.bookId, {
           playback_id: this.playbackId,
@@ -222,13 +228,21 @@ export class PlaybackSession {
         const activeSid = sid;
         return {
           reopen: plan_revision_id && manifest_id ? (part: VirtualPart, nextSignal: AbortSignal) =>
-            this.open(chapter, castRevision, part.source, part.start, nextSignal, requireRevision, { plan_revision_id, manifest_id }) : undefined,
+            this.open(chapter, castRevision, part.source, part.start, nextSignal, requireRevision, { plan_revision_id, manifest_id }, measureQuality) : undefined,
           prepareNext: created.media_revision ? () => this.prepareNext(activeSid, chapter, castRevision) : undefined,
           cancelPreparation: () => {
             // Pause and in-chapter seeking keep a completed download. Handover rechecks its revision.
             if (activeSid === this.currentSid && !this.prepared?.ready) this.discardPrepared();
           },
           audio, parts, sid, duration: created.duration_ms! / 1000, start: created.start_position_ms! / 1000,
+          deliveryId: created.delivery_id ?? (audio as { delivery_id?: string }).delivery_id,
+          prefetched: cached?.revision === created.media_revision && cached?.audio === audio,
+          requestMs: requestedAt === undefined ? undefined : performance.now() - requestedAt,
+          nextBufferedSeconds: measureQuality ? () => {
+            const next = this.prepared?.ready?.audio;
+            if (activeSid !== this.currentSid || !next || next.size <= 44 || next.size % 2 !== 0) return 0;
+            return (next.size - 44) / 48_000;
+          } : undefined,
         };
       } catch (error) {
         if (controller.signal.aborted || this.closed || epoch !== this.openEpoch || error instanceof VirtualAudioLimitError) return null;

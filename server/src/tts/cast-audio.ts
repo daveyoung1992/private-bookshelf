@@ -176,6 +176,16 @@ export class CastAudio {
         ...request, signal, requireStorage: true, workKey: liveWorkKey(segment),
         preferredVoiceId, keepVoice,
         beforeAttempt: () => { beforeAttemptSeen = true; authorize(); },
+        recoverClip: () => {
+          const current = this.#store.get(key);
+          if (!current) return null;
+          try {
+            if (!this.#canReuse(current.record, roleKey, keepVoice ? preferredVoiceId : undefined)) {
+              throw new AudioJobError('voice_pin_mismatch', 409);
+            }
+            return storedAudio(current);
+          } finally { current.release(); }
+        },
       };
       let selected: ManagedSynthesisResult | undefined;
       try {
@@ -186,6 +196,7 @@ export class CastAudio {
           finally { raced.release(); }
         }
         selected = await this.#router.speak(routing);
+        if (selected.recoveredFromInventory) return selected;
         generated = true;
         onSynthesis(selected);
         signal.throwIfAborted();

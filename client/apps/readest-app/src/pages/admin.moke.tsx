@@ -16,6 +16,8 @@ import { AdminAiBook, AdminAiJobs, AdminImportedAiStatus } from '@/components/pr
 import { AdminBookAudio } from '@/components/privateBookshelf/AdminAudioBook';
 import { AdminAudioJobs } from '@/components/privateBookshelf/AdminAudioJobs';
 import { AdminAudioStorage } from '@/components/privateBookshelf/AdminAudioStorage';
+import { AdminPlaybackQuality } from '@/components/privateBookshelf/AdminPlaybackQuality';
+import type { QualityQuery, QualitySection } from '@/services/privateBookshelf/qualityTypes';
 import { AdminCollections, GroupDetail, groupHref } from '@/components/privateBookshelf/AdminCollections';
 import { AdminCleanupProfiles } from '@/components/privateBookshelf/AdminCleanupProfiles';
 import { AdminMembers, BookAccess, MemberDetail, accessSettings, memberHref } from '@/components/privateBookshelf/AdminMembers';
@@ -40,6 +42,7 @@ const navigation = [
   { route: 'voice-groups', label: '音色与分组', icon: '≋' },
   { route: 'tts-usage', label: 'TTS 用量', icon: '▥' },
   { route: 'audio-jobs', label: '音频库存', icon: '▷' },
+  { route: 'playback-quality', label: '播放体验', icon: '∿' },
   { route: 'storage', label: '音频存储与回收', icon: '▣' },
   { route: 'audit', label: '操作记录', icon: '▤' },
 ] as const;
@@ -231,11 +234,13 @@ export default function AdminPage() {
     return () => { active = false; };
   }, [api]);
   const ready = !!data;
+  const pageRoute = /^playback-quality(?:\/|\?|$)/.test(route) ? route.split('?', 1)[0]! : route;
+  const qualitySearch = route.includes('?') ? route.slice(route.indexOf('?') + 1) : undefined;
   useEffect(() => {
     const heading = main.current?.querySelector<HTMLElement>(':scope h1');
     heading?.focus({ preventScroll: true });
     window.scrollTo(0, 0);
-  }, [route, ready]);
+  }, [pageRoute, ready]);
 
   const mutate: AdminMutation = async (work, success) => {
     if (mutating.current) return false;
@@ -259,7 +264,7 @@ export default function AdminPage() {
     }
   };
 
-  const [section, pathId, subpage, detailId] = route.split('/');
+  const [section, pathId, subpage, detailId] = pageRoute.split('/');
   const bookTab = subpage === 'versions' || subpage === 'characters' || subpage === 'cast' || subpage === 'audio'
     ? subpage : undefined;
   const regenerateSubject = bookTab === 'audio' && detailId === 'regenerate' ? decodeId(route.split('/')[4]) : '';
@@ -269,6 +274,8 @@ export default function AdminPage() {
   const crumb = navigation.find(({ route: item }) => item === current)?.label ?? '管理后台';
   const coverLoad = useCallback((id: string, signal: AbortSignal) => api!.adminBookCover(id, signal), [api]);
   const loadTasks = useCallback((query: AdminTaskQuery) => api!.adminTasks(query), [api]);
+  const loadPlaybackQuality = useCallback((section: QualitySection, query?: QualityQuery, id?: string) =>
+    api!.adminPlaybackQuality(section, query, id), [api]);
   let content: ReactNode;
   if (api && data) {
     const { books, categories, groups, users } = data;
@@ -291,6 +298,15 @@ export default function AdminPage() {
     if (section === 'audio-jobs') content = <AdminAudioJobs key={route} api={api} books={books}
       initialBookId={decodeId(pathId)} jobId={decodeId(subpage) || undefined} />;
     if (section === 'storage') content = <AdminAudioStorage api={api} books={books} />;
+    if (section === 'playback-quality' && !detailId) {
+      const qualitySection = pathId === 'live' || pathId === 'sessions' || pathId === 'incidents' ? pathId
+        : !pathId ? 'overview' : undefined;
+      const qualityId = decodeId(subpage);
+      if (qualitySection && (!subpage || (qualityId && (qualitySection === 'sessions' || qualitySection === 'incidents')))) {
+        content = <AdminPlaybackQuality section={qualitySection} id={qualityId || undefined}
+          search={qualitySearch} load={loadPlaybackQuality} books={books} users={users} />;
+      }
+    }
     if (section === 'books' && !pathId) content = <AdminBooks books={books} categories={categories} />;
     if (book) content = <BookDetail key={book.id} book={book} categories={categories} groups={groups} busy={busy} mutate={mutate}
       update={(id, fields) => api.adminUpdateBook(id, fields)}
