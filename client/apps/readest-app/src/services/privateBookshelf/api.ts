@@ -18,7 +18,7 @@ import { PCM_STREAM_FORMAT } from './types';
 import type {
   AnalysisResult, Book, Capabilities, CastBinding, Chapter, ChapterRef,
   AccessPreview, AccessSettings, AdminBook, AdminUser, BookCategory, BookDeletionInput, BookGroup, BookVersions, CleanupProfile, CleanupProfileInput,
-  AiAccount, AiAccountConfig, AiAccountConfigInput, AiBookPolicy, AiCatalogAccount, AiJob, AiJobAction, AiJobDetail, AiModel, AiProbe, AiRevision, AiSelection,
+  AiAccount, AiAccountConfig, AiAccountConfigInput, AiBookPolicy, AiCatalogAccount, AiJob, AiJobAction, AiJobDetail, AiModel, AiModelInput, AiProbe, AiRevision, AiSettings,
   AudioCleanupResult, AudioInventoryItem, AudioJob, AudioJobAction, AudioJobScope, AudioStorage, AuditFilters, AuditPage,
   BookAudioPage, BookCastActivity, BookCastAdmin, BookCastAvailability, BookCastBindingInput, BookCastDraftInput, BookCastPlan, BookCastPlanInput, BookCastRangeInput, BookCastRegeneration,
   EpubImportPreview, ImportedBook, ProviderUsageConfig, ProviderUsageConfigInput, ProviderUsageSnapshot,
@@ -671,14 +671,15 @@ export class PrivateBookshelfApi {
     })).accounts;
   }
 
-  async adminAiSettings(): Promise<AiSelection | null> {
-    return (await this.request<{ selection: AiSelection | null }>('/api/admin/ai/settings')).selection;
+  adminAiSettings(): Promise<AiSettings> {
+    return this.request<AiSettings>('/api/admin/ai/settings', { cache: 'no-store' });
   }
 
-  async adminSaveAiSettings(input: AiSelection | null): Promise<AiSelection | null> {
-    return (await this.request<{ selection: AiSelection | null }>('/api/admin/ai/settings', {
-      method: 'PUT', body: JSON.stringify(input),
-    })).selection;
+  adminSaveAiSettings({ models }: { models: AiModelInput[] }): Promise<AiSettings> {
+    return this.request<AiSettings>('/api/admin/ai/settings', {
+      method: 'PUT',
+      body: JSON.stringify({ models: models.map(({ account_id, model_id, enabled }) => ({ account_id, model_id, enabled })) }),
+    });
   }
 
   async adminBookAiPolicy(bookId: string): Promise<AiBookPolicy> {

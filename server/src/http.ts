@@ -18,6 +18,7 @@ import {
 } from "./analysis/analyzer.ts";
 import type { AnalysisWorker } from "./analysis/worker.ts";
 import { AiSettingsNotFoundError, type AiSettings } from './analysis/ai-settings.ts';
+import { analysisModelStatus } from './analysis/model-pool.ts';
 import { AiJobError, type AiJobs } from './analysis/ai-jobs.ts';
 import { AiProviderError, testAiConnection } from './analysis/ai-provider.ts';
 import type { CastSuggestions } from './analysis/cast-suggestions.ts';
@@ -535,6 +536,7 @@ async function routeAiAdmin(ctx: Ctx, method: string, path: string) {
   }
   if (section === 'accounts' && !id && parts.length === 1 && method === 'POST') {
     const config = aiSettings.createAccount(objectBody(ctx));
+    aiJobs.modelSelectionChanged();
     audit('account.create', config.id);
     json(res, 201, { config });
     return;
@@ -556,12 +558,14 @@ async function routeAiAdmin(ctx: Ctx, method: string, path: string) {
   }
   if (section === 'accounts' && id && action === 'models' && parts.length === 3 && method === 'POST') {
     const model = aiSettings.createModel(id, objectBody(ctx));
+    aiJobs.modelSelectionChanged();
     audit('model.create', id);
     json(res, 201, { model });
     return;
   }
   if (section === 'accounts' && id && action === 'models' && target && parts.length === 5 && parts[4] === 'config' && method === 'PUT') {
     const model = aiSettings.saveModelConfig(id, target, objectBody(ctx));
+    aiJobs.modelSelectionChanged();
     audit('model.config', id);
     json(res, 200, { model });
     return;
@@ -583,9 +587,9 @@ async function routeAiAdmin(ctx: Ctx, method: string, path: string) {
   if (section === 'accounts' && id && action === 'test' && parts.length === 3 && method === 'POST') {
     const account = aiSettings.getAccounts().find((item) => item.id === id);
     if (!account) throw new AiSettingsNotFoundError('AI account not found');
-    const selection = aiSettings.getDefault();
     if (!account.enabled) throw new HttpError(409, 'AI account disabled');
-    const connection = selection?.account_id === id ? aiSettings.resolveModel(id, selection.model_id) : null;
+    const selection = aiSettings.getModels().find((model) => model.account_id === id && model.enabled);
+    const connection = selection ? aiSettings.resolveModel(id, selection.model_id) : null;
     const connectionKey = aiSettings.accountConnectionKey(id);
     const signal = responseSignal(res);
     const started = Date.now();
@@ -611,13 +615,12 @@ async function routeAiAdmin(ctx: Ctx, method: string, path: string) {
     return;
   }
   if (section === 'settings' && !id && (method === 'GET' || method === 'PUT')) {
-    const previous = aiSettings.getDefault();
-    const selection = method === 'GET' ? previous : await aiSettings.selectCatalogDefault(ctx.body, responseSignal(res), verifyAdmin);
     if (method === 'PUT') {
-      if (previous?.account_id !== selection?.account_id || previous?.model_id !== selection?.model_id) aiJobs.modelSelectionChanged();
-      audit('settings.update', selection?.account_id);
+      const changed = await aiSettings.selectCatalogModels(ctx.body, responseSignal(res), verifyAdmin);
+      if (changed) aiJobs.modelSelectionChanged();
+      audit('settings.update', aiSettings.getDefault()?.account_id);
     }
-    json(res, 200, { selection });
+    json(res, 200, { selection: aiSettings.getDefault(), models: analysisModelStatus(aiSettings) });
     return;
   }
   if (section === 'books' && id && action === 'policy' && parts.length === 3 && (method === 'GET' || method === 'PUT')) {

@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { nextModel, type ModelEntry } from './model-pool.ts';
 import type { DatabaseSync } from 'node:sqlite';
 import { withImmediateTransaction } from '../db.ts';
 import { deferAiAccount, getChapterResponseTimeoutMs, readingInputs, type AiChunkCandidate, type AiConnection } from './ai-provider.ts';
@@ -10,7 +11,7 @@ import {
   type ReadingChunk, type ReadingInput,
 } from './reading-hints.ts';
 import {
-  activeJob, AiJobError, assertNoActiveJob, assertRequestModel, competingJob, defaultModel, leaseDuration,
+  activeJob, AiJobError, assertNoActiveJob, assertRequestModel, competingJob, requestModel, leaseDuration,
   maxRetries, modelPollInterval, requestFailure, sameModel, transitions,
 } from './ai-job-runtime.ts';
 
@@ -19,6 +20,7 @@ export { AiJobError } from './ai-job-runtime.ts';
 export type { AiConnection } from './ai-provider.ts';
 export type AiSelection = { accountId: string; modelId: string; configId: string };
 export interface AiJobSettings {
+  getModels?(): ModelEntry[];
   getDefault(): { account_id: string; model_id: string } | null;
   resolveModel(accountId: string, modelId: string): (AiConnection & {
     structured: boolean; connectionKey: string;
@@ -342,7 +344,7 @@ export class AiJobs {
       const { n } = this.db.prepare('SELECT count(*) AS n FROM chapters WHERE book_id = ?').get(bookId) as { n: number };
       if (!n) throw new AiJobError('no_chapters');
       const configured = this.settings.getDefault();
-      const selected = defaultModel(this.settings, configured)?.selection;
+      const selected = nextModel(this.settings)?.selection;
       if (!selected && !automatic) throw new AiJobError(configured ? 'model_unavailable' : 'not_configured');
       const id = randomUUID();
       const now = new Date().toISOString();
@@ -569,7 +571,7 @@ export class AiJobs {
       const now = new Date(time).toISOString();
       this.db.prepare(`UPDATE ai_analysis_jobs SET status = CASE WHEN status = 'running' THEN 'queued' ELSE status END,
         owner = NULL, lease_until = NULL, updated_at = ? WHERE lease_until <= ?`).run(now, time);
-      const selection = defaultModel(this.settings)?.selection;
+      const selection = nextModel(this.settings)?.selection;
       // A delay may belong to a different model than the last request. A NULL retry model scopes it to the account.
       const pending = this.db.prepare(`SELECT j.id, j.retry_at,
           CASE WHEN j.retry_account_id IS NOT NULL AND j.retry_model_id IS NULL THEN j.retry_account_id
@@ -669,7 +671,7 @@ export class AiJobs {
     withImmediateTransaction(this.db, () => {
       const row = this.row(id);
       if (row?.owner !== this.owner || row.status !== 'running') return;
-      const failure = requestFailure(error, attempt ?? selectionOf(row), this.settings.getDefault(),
+      const failure = requestFailure(error, attempt ?? selectionOf(row), this.settings,
         row.retry_count, this.options.retryBaseDelayMs ?? 1_000, !!attempt);
       this.setStatus(id, failure.status, failure.reason, failure.retryAt, this.owner, failure.retryCount, failure.retryTarget);
     });
@@ -716,10 +718,7 @@ export class AiJobs {
     let bound = selectionOf(job);
     const currentModel = () => {
       this.assertCurrent(job, signal);
-      const configured = this.settings.getDefault();
-      if (!configured) throw new AiJobError('not_configured');
-      const current = defaultModel(this.settings, configured);
-      if (!current) throw new AiJobError('model_unavailable');
+      const current = requestModel(this.settings);
       if (sameModel(bound, current.selection) && bound.configId !== current.selection.configId) {
         throw new AiJobError('config_changed');
       }

@@ -12,6 +12,7 @@ import {
 export class AiSettingsNotFoundError extends Error {}
 
 export type AiModelSelection = { account_id: string; model_id: string };
+export type AiAnalysisModel = AiModelSelection & { enabled: boolean };
 export type AiBookPolicy = { book_id: string; allowed_account_ids: string[] };
 export type AiAccountCatalogDto = {
   account_id: string;
@@ -87,6 +88,29 @@ function readSelection(body: unknown): AiModelSelection {
     throw new AdminInputError("account_id and model_id must be strings");
   }
   return { account_id, model_id };
+}
+
+function modelKey({ account_id, model_id }: AiModelSelection): string {
+  return JSON.stringify([account_id, model_id]);
+}
+
+function sameModels(a: AiAnalysisModel[], b: AiAnalysisModel[]): boolean {
+  return a.length === b.length && a.every(({ account_id, model_id, enabled }, i) =>
+    account_id === b[i].account_id && model_id === b[i].model_id && enabled === b[i].enabled);
+}
+
+function readModels(body: unknown): AiAnalysisModel[] {
+  const { models } = input(body, ["models"]);
+  if (!Array.isArray(models)) throw new AdminInputError("models must be an array");
+  const seen = new Set<string>();
+  return models.map((entry) => {
+    const { enabled, ...ids } = input(entry, ["account_id", "model_id", "enabled"]);
+    const selection = readSelection(ids);
+    const key = modelKey(selection);
+    if (seen.has(key)) throw new AdminInputError("duplicate analysis model within an account");
+    seen.add(key);
+    return { ...selection, enabled: readEnabled({ enabled }) };
+  });
 }
 
 type AccountState = {
@@ -261,11 +285,6 @@ export class AiSettings {
         enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
         PRIMARY KEY (account_id, model_id)
       );
-      CREATE TABLE IF NOT EXISTS ai_default_model (
-        singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
-        account_id TEXT NOT NULL,
-        model_id TEXT NOT NULL
-      );
       CREATE TABLE IF NOT EXISTS ai_catalog_models (
         account_id TEXT NOT NULL,
         model_id TEXT NOT NULL,
@@ -281,6 +300,20 @@ export class AiSettings {
         PRIMARY KEY (book_id, account_id)
       );
     `);
+    withImmediateTransaction(db, () => {
+      db.exec(`CREATE TABLE IF NOT EXISTS ai_analysis_models (
+        position INTEGER PRIMARY KEY,
+        account_id TEXT NOT NULL,
+        model_id TEXT NOT NULL,
+        enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
+        UNIQUE (account_id, model_id)
+      )`);
+      if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'ai_default_model'").get()) {
+        db.exec(`INSERT INTO ai_analysis_models (position, account_id, model_id, enabled)
+          SELECT 0, account_id, model_id, 1 FROM ai_default_model WHERE singleton = 1;
+          DROP TABLE ai_default_model;`);
+      }
+    });
   }
 
   getAccounts(): AiAccountDto[] {
@@ -390,64 +423,92 @@ export class AiSettings {
     return { ...model, enabled };
   }
 
+  getModels(): AiAnalysisModel[] {
+    const rows = this.#db.prepare("SELECT account_id, model_id, enabled FROM ai_analysis_models ORDER BY position")
+      .all() as Array<AiModelSelection & { enabled: number }>;
+    return rows.map((row) => ({ ...row, enabled: row.enabled === 1 }));
+  }
+
   /** The saved selection survives temporary unavailability. resolveModel checks current availability. */
   getDefault(): AiModelSelection | null {
-    const row = this.#db.prepare("SELECT account_id, model_id FROM ai_default_model WHERE singleton = 1")
-      .get() as AiModelSelection | undefined;
+    const row = this.#db.prepare(`SELECT account_id, model_id FROM ai_analysis_models
+      WHERE enabled = 1 ORDER BY position LIMIT 1`).get() as AiModelSelection | undefined;
     return row ? { ...row } : null;
   }
 
   setDefault(body: unknown): AiModelSelection | null {
-    if (body === null) {
-      this.#db.prepare("DELETE FROM ai_default_model WHERE singleton = 1").run();
-      return null;
-    }
-    const selection = readSelection(body);
-    const { account_id, model_id } = selection;
+    const selection = body === null ? null : readSelection(body);
     return withImmediateTransaction(this.#db, () => {
-      const model = this.#findAccount(account_id)?.models.get(model_id);
-      if (!model?.structured || !this.#modelEnabled(account_id, model_id)) {
-        throw new AdminInputError("default analysis model must be enabled and support structured output");
+      if (selection) {
+        const { account_id, model_id } = selection;
+        const model = this.#findAccount(account_id)?.models.get(model_id);
+        if (!model?.structured || !this.#modelEnabled(account_id, model_id)) {
+          throw new AdminInputError("default analysis model must be enabled and support structured output");
+        }
       }
-      return this.#saveDefault(selection);
+      this.#replaceModels(selection ? [{ ...selection, enabled: true }] : []);
+      return selection;
     });
   }
 
   async selectCatalogDefault(body: unknown, signal?: AbortSignal, beforeCommit?: () => void): Promise<AiModelSelection | null> {
-    signal?.throwIfAborted();
-    if (body === null) {
-      beforeCommit?.();
-      signal?.throwIfAborted();
-      return this.setDefault(null);
-    }
+    await this.selectCatalogModels(body, signal, beforeCommit);
+    return this.getDefault();
+  }
 
-    const selection = readSelection(body);
-    const { account_id, model_id } = selection;
-    const account = this.#findAccount(account_id);
-    if (!account) throw new AdminInputError("default analysis model must reference a configured AI account");
-    if (!this.#accountEnabled(account_id)) throw new AdminInputError("default analysis account must be enabled");
-    const connection = this.#catalogConnection(account);
-    const candidate = await this.#catalogModel(account, model_id, signal);
-    if (!candidate) throw new AdminInputError("default analysis model must be listed in the AI model catalog");
-    const { model, verified } = candidate;
-    if (model.structured === false) throw new AdminInputError("default analysis model must support structured output");
+  /** Verify outside SQLite, then atomically publish the catalog entries and ordered settings. */
+  async selectCatalogModels(body: unknown, signal?: AbortSignal, beforeCommit?: () => void): Promise<boolean> {
+    signal?.throwIfAborted();
+    const single = body !== null && !Object.hasOwn(record(body) ?? {}, "models");
+    const models = body === null ? [] : single ? [{ ...readSelection(body), enabled: true }] : readModels(body);
+    const previous = this.getModels();
+    const enabled = new Map(previous.map((entry) => [modelKey(entry), entry.enabled]));
+    // Keeping or disabling a listed model must work even if its account or catalog is gone.
+    // The single-item API still rechecks the current selection against the account.
+    const toCheck = models.filter((entry) => {
+      const prior = enabled.get(modelKey(entry));
+      return single || prior === undefined || (entry.enabled && !prior);
+    });
+    const groups = Map.groupBy(toCheck, (model) => model.account_id);
+    const checks = Array.from(groups, ([id, entries]) => {
+      const account = this.#findAccount(id);
+      if (!account) throw new AdminInputError("analysis model must reference a configured AI account");
+      if (!this.#accountEnabled(id)) throw new AdminInputError("analysis account must be enabled");
+      return { account, connection: this.#catalogConnection(account), entries };
+    });
+    const catalogs = await Promise.all(checks.map(async ({ account, connection, entries }) => {
+      const allowCurrent = single && enabled.get(modelKey(entries[0])) === true;
+      const candidates = await this.#catalogCandidates(account, entries, allowCurrent, signal);
+      return { id: account.id, connection, candidates };
+    }));
 
     return withImmediateTransaction(this.#db, () => {
       signal?.throwIfAborted();
       beforeCommit?.();
       signal?.throwIfAborted();
-      const current = this.#requireAccount(account_id);
-      if (this.#catalogConnection(current) !== connection) throw new AdminInputError("AI account connection changed");
-      if (!this.#accountEnabled(account_id) || (!verified && !this.#modelEnabled(account_id, model_id))) {
-        throw new AdminInputError("default analysis model must be enabled");
+      // A concurrent edit can turn a retained entry into an unverified addition or reactivation.
+      if (!sameModels(previous, this.getModels())) throw new AdminInputError("analysis model settings changed");
+      const save = this.#db.prepare(`INSERT INTO ai_catalog_models (account_id, model_id, label, structured, target_hash)
+        VALUES (?, ?, ?, ?, ?) ON CONFLICT (account_id, model_id) DO UPDATE SET
+        label = excluded.label, structured = excluded.structured, target_hash = excluded.target_hash
+        WHERE label IS NOT excluded.label OR structured IS NOT excluded.structured OR target_hash IS NOT excluded.target_hash`);
+      let catalogChanged = false;
+      for (const { id, connection, candidates } of catalogs) {
+        const current = this.#requireAccount(id);
+        if (this.#catalogConnection(current) !== connection) throw new AdminInputError("AI account connection changed");
+        if (!this.#accountEnabled(id)) throw new AdminInputError("analysis account must be enabled");
+        for (const { model, verified } of candidates) {
+          if (verified) {
+            const structured = model.structured === undefined ? null : Number(model.structured);
+            if (save.run(id, model.id, model.label, structured, current.targetHash).changes) catalogChanged = true;
+          } else if (!current.models.get(model.id)?.structured || !this.#modelEnabled(id, model.id)) {
+            throw new AdminInputError("analysis model must be enabled and support structured output");
+          }
+        }
       }
-      if (verified) {
-        this.#db.prepare(`INSERT INTO ai_catalog_models (account_id, model_id, label, structured, target_hash)
-          VALUES (?, ?, ?, ?, ?) ON CONFLICT (account_id, model_id) DO UPDATE SET
-          label = excluded.label, structured = excluded.structured, target_hash = excluded.target_hash`)
-          .run(account_id, model_id, model.label, model.structured === undefined ? null : Number(model.structured), current.targetHash);
-      }
-      return this.#saveDefault(selection);
+      if (sameModels(previous, models)) return catalogChanged;
+      this.#replaceModels(models);
+      return true;
     });
   }
 
@@ -518,11 +579,10 @@ export class AiSettings {
     });
   }
 
-  #saveDefault(selection: AiModelSelection): AiModelSelection {
-    this.#db.prepare(`INSERT INTO ai_default_model (singleton, account_id, model_id) VALUES (1, ?, ?)
-      ON CONFLICT (singleton) DO UPDATE SET account_id = excluded.account_id, model_id = excluded.model_id`)
-      .run(selection.account_id, selection.model_id);
-    return selection;
+  #replaceModels(models: AiAnalysisModel[]): void {
+    this.#db.exec("DELETE FROM ai_analysis_models");
+    const insert = this.#db.prepare("INSERT INTO ai_analysis_models (position, account_id, model_id, enabled) VALUES (?, ?, ?, ?)");
+    models.forEach(({ account_id, model_id, enabled }, i) => insert.run(i, account_id, model_id, Number(enabled)));
   }
 
   #catalogConnection(account: EffectiveAccount): string {
@@ -551,33 +611,35 @@ export class AiSettings {
     return models;
   }
 
-  async #catalogModel(account: EffectiveAccount, modelId: string, signal?: AbortSignal):
-    Promise<{ model: AiModelCatalogEntry; verified: boolean } | undefined> {
+  async #catalogCandidates(account: EffectiveAccount, entries: AiAnalysisModel[], allowCurrent: boolean, signal?: AbortSignal) {
     const cached = this.#catalogCache.get(account.id);
-    const models = cached && cached.expiresAt > Date.now() && cached.connection === this.#catalogConnection(account)
+    let catalog = cached && cached.expiresAt > Date.now() && cached.connection === this.#catalogConnection(account)
       ? cached.models : undefined;
-    const live = models?.get(modelId);
-    if (live) return { model: live, verified: true };
-
-    const saved = this.#savedCatalogModel(account, modelId);
-    const selected = this.getDefault();
-    if (selected?.account_id === account.id && selected.model_id === modelId) {
-      if (saved) return { model: saved, verified: true };
-      const legacy = account.models.get(modelId);
-      if (legacy?.structured && this.#modelEnabled(account.id, modelId)) return { model: legacy, verified: false };
+    const lookup = ({ model_id: id }: AiAnalysisModel) => {
+      const live = catalog?.get(id);
+      if (live) return { model: live, verified: true };
+      const saved = this.#savedCatalogModel(account, id);
+      if (allowCurrent) {
+        if (saved) return { model: saved, verified: true };
+        const legacy = account.models.get(id);
+        if (legacy?.structured && this.#modelEnabled(account.id, id)) return { model: legacy, verified: false };
+      }
+      if (!catalog && !saved) {
+        const deployment = this.#deploymentAccounts.get(account.id)?.models.get(id);
+        if (deployment && this.#modelEnabled(account.id, id)) return { model: deployment, verified: false };
+      }
+      if (!isAiCatalogModelId(id)) throw new AdminInputError("invalid AI model id");
+    };
+    let candidates = entries.map(lookup);
+    if (!catalog && candidates.includes(undefined)) {
+      catalog = await this.#fetchCatalog(account, signal);
+      candidates = entries.map(lookup);
     }
-    if (models) return undefined;
-    const deployment = this.#deploymentAccounts.get(account.id)?.models.get(modelId);
-    if (deployment && !saved && !this.#disabledModels(account.id).has(modelId)) return { model: deployment, verified: false };
-    if (!isAiCatalogModelId(modelId)) return undefined;
-    try {
-      const model = (await this.#fetchCatalog(account, signal)).get(modelId);
-      if (model) return { model, verified: true };
-    } catch (error) {
-      signal?.throwIfAborted();
-      if (saved && error instanceof AiModelCatalogError) return { model: saved, verified: true };
-      throw error;
-    }
+    return candidates.map((candidate) => {
+      if (!candidate) throw new AdminInputError("analysis model must be listed in the AI model catalog");
+      if (candidate.model.structured === false) throw new AdminInputError("analysis model must support structured output");
+      return candidate;
+    });
   }
 
   #savedCatalogModel(account: EffectiveAccount, id: string): AiModelCatalogEntry | undefined {
@@ -588,28 +650,27 @@ export class AiSettings {
 
   #accountCatalog(account: EffectiveAccount, available: AiModelCatalogEntry[], error: AiAccountCatalogDto["error"]): AiAccountCatalogDto {
     const enabled = this.#accountEnabled(account.id);
-    const selected = this.getDefault();
-    const currentId = selected?.account_id === account.id ? selected.model_id : undefined;
+    const selected = this.#db.prepare("SELECT model_id FROM ai_analysis_models WHERE account_id = ? ORDER BY position")
+      .all(account.id) as Array<{ model_id: string }>;
     const entries = new Map<string, AiAccountCatalogDto["models"][number]>(available.map((entry) => [entry.id, {
       ...entry, enabled: enabled && entry.structured !== false,
     }]));
-    const saved = this.#db.prepare(`SELECT model_id AS id, label, structured, target_hash FROM ai_catalog_models
-      WHERE account_id = ?`).all(account.id) as SavedCatalogModel[];
+    const rows = this.#db.prepare(`SELECT model_id AS id, label, structured, target_hash FROM ai_catalog_models
+      WHERE account_id = ? AND target_hash = ?`).all(account.id, account.targetHash) as SavedCatalogModel[];
+    const saved = new Map(rows.map((row) => [row.id, catalogEntry(row)]));
     if (error) {
       const disabled = this.#disabledModels(account.id);
       const deployment = this.#deploymentAccounts.get(account.id)?.models;
       for (const entry of deployment?.values() ?? []) {
         entries.set(entry.id, { ...entry, source: "deployment", enabled: enabled && entry.structured && !disabled.has(entry.id) });
       }
-      for (const row of saved) {
-        if (row.target_hash !== account.targetHash) continue;
-        const entry = catalogEntry(row);
-        entries.set(row.id, { ...entry, source: "saved", enabled: enabled && entry.structured !== false });
+      for (const entry of saved.values()) {
+        entries.set(entry.id, { ...entry, source: "saved", enabled: enabled && entry.structured !== false });
       }
     }
-    if (currentId !== undefined && !entries.has(currentId)) {
-      const row = saved.find(({ id }) => id === currentId);
-      const entry = row ? catalogEntry(row) : account.models.get(currentId) ?? { id: currentId, label: currentId };
+    for (const { model_id: currentId } of selected) {
+      if (entries.has(currentId)) continue;
+      const entry = saved.get(currentId) ?? account.models.get(currentId) ?? { id: currentId, label: currentId };
       entries.set(currentId, { ...entry, source: "saved", enabled: false });
     }
     return { account_id: account.id, label: account.label, enabled, error, models: [...entries.values()] };
@@ -637,13 +698,12 @@ export class AiSettings {
       if (replacesId) {
         // Keep the old ID and enablement for legacy model references.
         this.#setModelEnabled(accountId, model.id, true);
-        const moved = this.#db.prepare(`UPDATE ai_default_model SET model_id = ?
-          WHERE singleton = 1 AND account_id = ? AND model_id = ? AND NOT EXISTS (
-            SELECT 1 FROM ai_catalog_models c WHERE c.account_id = ai_default_model.account_id
-              AND c.model_id = ai_default_model.model_id
-          )`).run(model.id, accountId, previousId);
-        if (moved.changes && !model.structured) {
-          throw new AdminInputError("replacement for the default analysis model must support structured output");
+        const selected = this.#db.prepare("SELECT 1 FROM ai_analysis_models WHERE account_id = ? AND model_id = ?");
+        if (selected.get(accountId, previousId) && !this.#savedCatalogModel(account, previousId)) {
+          if (selected.get(accountId, model.id)) throw new AdminInputError("analysis model already selected");
+          if (!model.structured) throw new AdminInputError("replacement analysis model must support structured output");
+          this.#db.prepare("UPDATE ai_analysis_models SET model_id = ? WHERE account_id = ? AND model_id = ?")
+            .run(model.id, accountId, previousId);
         }
         return { ...model, enabled: true };
       }

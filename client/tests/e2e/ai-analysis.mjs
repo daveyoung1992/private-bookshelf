@@ -10,28 +10,28 @@ import { launchBrowser } from './_launch.mjs';
 
 const shelf = new URL('/readest/', process.env.PBS_READER_ORIGIN || 'http://127.0.0.1:3001');
 const directory = await mkdtemp(join(tmpdir(), 'pbs-ai-e2e-'));
-const requestKinds = [];
-let analysisCalls = 0;
+const requests = [];
+const models = [
+  { id: 'story-test', name: '小说分析模型' },
+  { id: 'story-backup', name: '备用分析模型' },
+];
 const upstream = createServer(async (request, response) => {
   if (request.url === '/v1/models') {
-    response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ data: [
-      { id: 'story-test', name: '小说分析模型' },
-    ] }));
+    response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ data: models }));
     return;
   }
   assert.equal(request.url, '/v1/chat/completions');
   const bytes = [];
   for await (const chunk of request) bytes.push(chunk);
   const payload = JSON.parse(Buffer.concat(bytes).toString('utf8'));
-  assert.equal(payload.model, 'story-test');
   let output;
   if (payload.messages.length === 1) {
-    requestKinds.push('probe');
+    requests.push(['probe', payload.model]);
     assert.doesNotMatch(JSON.stringify(payload), /小猫|蝴蝶/);
     output = { ok: true };
   } else {
-    requestKinds.push('chapter');
-    if (++analysisCalls === 1) {
+    requests.push(['chapter', payload.model]);
+    if (requests.filter(([kind]) => kind === 'chapter').length === 1) {
       response.writeHead(503).end();
       return;
     }
@@ -58,7 +58,7 @@ const { server, db } = createApp({
   PBS_DEMO_MODE: '1', PBS_SOURCE_URL: 'https://example.org/private-bookshelf',
   PBS_AI_ACCOUNTS: JSON.stringify([{ id: 'local-test', label: '本地测试供应商', local: true,
     base_url: `http://127.0.0.1:${upstream.address().port}/v1`,
-    models: [{ id: 'story-test', label: '小说分析模型', structured: true }] }]),
+    models: models.map(({ id, name }) => ({ id, label: name, structured: true })) }]),
 });
 server.listen(0, '127.0.0.1');
 await once(server, 'listening');
@@ -85,10 +85,13 @@ try {
   await link('后台管理（书籍 / 用户）').click();
   await link('AI 供应商').click();
   await link('人物分析设置').click();
-  await page.getByRole('combobox', { name: '具体模型', exact: true }).fill('小说分析模型');
-  await page.getByRole('option', { name: /本地测试供应商.*小说分析模型/ }).click();
-  await button('保存默认模型').click();
-  await page.getByText('默认分析模型已保存。', { exact: true }).waitFor();
+  for (const model of models) {
+    await page.getByRole('combobox', { name: '具体模型', exact: true }).fill(model.name);
+    await page.getByRole('option', { name: new RegExp(`本地测试供应商.*${model.name}`) }).click();
+    await button('添加模型').click();
+  }
+  await button('保存分析模型').click();
+  await page.getByText('分析模型已保存。', { exact: true }).waitFor();
   await link('AI 供应商').last().click();
   await link('管理供应商 本地测试供应商').click();
   await button('测试连接').click();
@@ -101,6 +104,10 @@ try {
   await link('查看人物分析结果').click();
   await page.getByText('小猫在院子里追蝴蝶', { exact: true }).waitFor();
   await page.getByText('分析完成', { exact: true }).first().waitFor();
+  assert.deepEqual(requests, [
+    ['probe', 'story-test'], ['chapter', 'story-test'], ['chapter', 'story-backup'],
+  ], 'the next chapter call after a 503 must use the second model');
+  await link('最近使用 local-test / story-backup').first().waitFor();
   const characters = page.getByRole('combobox', { name: /选择人物/ });
   await characters.selectOption({ label: '小猫' });
   await page.getByLabel('姓名', { exact: true }).fill('小猫咪');
@@ -118,10 +125,17 @@ try {
   await page.screenshot({ path: '/tmp/pbs-ai-analysis.png', fullPage: true });
   await link('AI 供应商').click();
   await page.getByText(/40 Token · 3 次/).waitFor();
-  assert.deepEqual(requestKinds, ['probe', 'chapter', 'chapter']);
+  await link('人物分析设置').click();
+  const modelRow = (id) => page.getByRole('row').filter({ has: page.getByText(`local-test / ${id}`, { exact: true }) });
+  await modelRow('story-test').getByText('20 Token · 2 次', { exact: true }).waitFor();
+  await modelRow('story-backup').getByText('20 Token · 1 次', { exact: true }).waitFor();
+  await modelRow('story-test').getByText('冷却中', { exact: true }).waitFor();
+  await modelRow('story-test').getByText('供应商当前不可用。', { exact: true }).waitFor();
+  await modelRow('story-backup').getByText('当前生效', { exact: true }).waitFor();
+  assert.equal(requests.length, 3, 'viewing results and usage must not dispatch another analysis');
   assert.deepEqual([...origins].sort(), [api, shelf.origin].sort());
   assert.deepEqual(errors, []);
-  console.log('[ai] PASS: fixed probe, model selection, automatic chapter retry, grounded evidence, saved and confirmed review');
+  console.log('[ai] PASS: first model 503, immediate fallback, task attribution, per-model usage, cooldown and confirmed review');
 } finally {
   await browser.close();
   await Promise.all([server, upstream].map((process) => new Promise((resolve) => process.close(resolve))));

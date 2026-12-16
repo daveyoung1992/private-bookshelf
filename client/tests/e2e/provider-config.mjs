@@ -94,8 +94,9 @@ try {
   };
   await page.getByTestId('admin-ai-settings-link').first().click();
   await choose('具体模型', 'story-model', /浏览器 AI.*小说原模型/);
-  await button('保存默认模型').click();
-  await page.getByText('默认分析模型已保存。', { exact: true }).waitFor();
+  await button('添加模型').click();
+  await button('保存分析模型').click();
+  await page.getByText('分析模型已保存。', { exact: true }).waitFor();
   const modelForm = page.locator('form').filter({ has: picker('具体模型') });
   const modelList = page.getByRole('listbox');
   await page.getByText('暂不可用供应商', { exact: false }).first().waitFor();
@@ -117,8 +118,20 @@ try {
   }
   await page.setViewportSize({ width: 1050, height: 850 });
   await choose('具体模型', 'second-story', /第二个账号.*第二供应商小说模型/);
-  await button('保存默认模型').click();
-  await page.getByText('默认分析模型已保存。', { exact: true }).waitFor();
+  await button('添加模型').click();
+  await button('上移 second-ai / group/second-story').click();
+  await button('停用 browser-ai / auto/story-model').click();
+  await choose('具体模型', 'story-fast', /小说替换组/);
+  await button('添加模型').click();
+  await button('移除 browser-ai / group/story-fast').click();
+  const expectedModels = [
+    { account_id: 'second-ai', model_id: 'group/second-story', enabled: true },
+    { account_id: 'browser-ai', model_id: 'auto/story-model', enabled: false },
+  ];
+  const saved = page.waitForResponse((response) => response.url() === `${api}/api/admin/ai/settings` && response.request().method() === 'PUT');
+  await button('保存分析模型').click();
+  assert.deepEqual((await saved).request().postDataJSON(), { models: expectedModels });
+  await page.getByText('分析模型已保存。', { exact: true }).waitFor();
   await nav('AI 供应商').click();
   await link('管理供应商 第二个账号').click();
   await button('测试连接').click();
@@ -142,10 +155,11 @@ try {
   assert.equal(calls.at(-1)?.authorized, `Bearer ${aiKey}`);
   await page.getByText(/用量费用.*2\.3/).waitFor();
   await page.getByTestId('admin-ai-settings-link').first().click();
-  await page.waitForFunction(() => document.querySelector('[data-testid="admin-ai-default-model-picker"] input')?.value.includes('第二供应商小说模型'));
-  assert.ok(await button('保存默认模型').isDisabled(), 'a saved selection needs no further edits');
+  await button('启用 browser-ai / auto/story-model').waitFor();
+  assert.ok(await button('上移 second-ai / group/second-story').isDisabled());
+  assert.ok(await button('保存分析模型').isDisabled(), 'a saved list needs no further edits');
 
-  console.log('[provider-config] AI account, model probe and default selection saved');
+  console.log('[provider-config] AI account, model probe and ordered model settings saved');
   await nav('TTS 供应商').click();
   await button('新增 TTS 账号').click();
   await field('账号 ID').fill('browser-tts');
@@ -196,9 +210,12 @@ try {
   await nav('AI 供应商').click();
   const defaultAfterRestart = page.waitForResponse((response) => response.url() === `${api}/api/admin/ai/settings` && response.ok());
   await link('人物分析设置').click();
-  assert.deepEqual((await (await defaultAfterRestart).json()).selection, { account_id: 'second-ai', model_id: 'group/second-story' });
-  await page.waitForFunction(() => document.querySelector('[data-testid="admin-ai-default-model-picker"] input')?.value.includes('第二供应商小说模型'));
-  console.log('[provider-config] PASS: searchable catalog, replace model, migrate default, probe and audition, rotate and persist without displaying secrets');
+  const settings = await (await defaultAfterRestart).json();
+  assert.deepEqual(settings.selection, { account_id: 'second-ai', model_id: 'group/second-story' });
+  assert.deepEqual(settings.models.map(({ account_id, model_id, enabled }) => ({ account_id, model_id, enabled })), expectedModels);
+  await button('启用 browser-ai / auto/story-model').waitFor();
+  await page.getByText('当前生效', { exact: true }).waitFor();
+  console.log('[provider-config] PASS: searchable catalog, ordered models across accounts, probe and audition, rotate and persist without displaying secrets');
 } finally {
   await browser.close();
   await closeServer(app.server);

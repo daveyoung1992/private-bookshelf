@@ -489,6 +489,9 @@ export type CastBinding = {
 };
 
 export type AiSelection = { account_id: string; model_id: string };
+export type AiModelInput = AiSelection & { enabled: boolean };
+export type AiModelState = AiModelInput & { cooldown_until: string | null; reason: string | null; active: boolean };
+export type AiSettings = { selection: AiSelection | null; models: AiModelState[] };
 export type AiCatalogAccount = {
   account_id: string;
   label: string;

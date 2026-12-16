@@ -127,8 +127,9 @@ try {
   await link('人物分析设置').click();
   await admin.getByRole('combobox', { name: '具体模型', exact: true }).fill('人物模型');
   await admin.getByRole('option', { name: /故事分析.*人物模型/ }).click();
-  await button('保存默认模型').click();
-  await admin.getByText('默认分析模型已保存。', { exact: true }).waitFor();
+  await button('添加模型').click();
+  await button('保存分析模型').click();
+  await admin.getByText('分析模型已保存。', { exact: true }).waitFor();
   await go('音色与分组');
   await link('新建音色组').click();
   await admin.getByLabel('组名', { exact: true }).fill('林舟音色组');

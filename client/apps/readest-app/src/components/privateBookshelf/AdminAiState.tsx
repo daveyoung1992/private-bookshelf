@@ -10,7 +10,7 @@ const reasons: Readonly<Record<string, string>> = {
   model_unavailable: '绑定的 AI 模型当前不可用。',
   configuration_changed: '绑定的部署端配置已变化。',
   config_changed: '绑定的部署端配置已变化。',
-  not_configured: '部署端配置缺失或尚未选择默认模型。',
+  not_configured: '尚未配置或启用分析模型。',
   quota_exceeded: '供应商额度已用完。',
   insufficient_quota: '供应商额度不足。',
   rate_limited: '供应商限制了请求频率。',
@@ -18,6 +18,10 @@ const reasons: Readonly<Record<string, string>> = {
   provider_unavailable: '供应商当前不可用。',
   provider_error: '供应商请求失败。',
   invalid_credentials: '供应商凭据校验失败。',
+  unauthorized: '供应商拒绝了访问请求。',
+  unsupported_model: '供应商不支持该模型。',
+  network_error: '供应商网络连接失败。',
+  invalid_request: '供应商未接受请求参数。',
   auth: '供应商凭据校验失败。',
   quota: '供应商额度不足。',
   rate_limit: '供应商限制了请求频率。',
@@ -97,7 +101,17 @@ export function useAiRead<T>(load: () => Promise<T>, fallback: string, poll?: (d
     };
   }, [poll, refresh]);
 
-  return { data, error, loading, refresh };
+  // A successful write supersedes any older status read still in flight.
+  function replace(value: T) {
+    ++sequence.current;
+    pending.current = false;
+    lastResult.current = value;
+    setData(value);
+    setError('');
+    setLoading(false);
+  }
+
+  return { data, error, loading, refresh, replace };
 }
 
 export function useAiMutation() {

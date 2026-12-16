@@ -1,5 +1,5 @@
 import { useCallback, useState, type ReactNode } from 'react';
-import type { AdminBook, AiJob as Job, AiJobAction as JobAction, AiJobDetail as JobDetail, PrivateBookshelfApi } from '@/services/privateBookshelf';
+import type { AdminBook, AiJob as Job, AiJobAction as JobAction, AiJobDetail as JobDetail, AiSettings, PrivateBookshelfApi } from '@/services/privateBookshelf';
 import { bookHref } from './AdminBooks';
 import { AdminEmpty, AdminStatus, AdminTable, AdminTitle, ConfirmAction, matchesSearch } from './AdminUi';
 import { AiFeedback, AiTime, aiReason, useAiMutation, useAiRead } from './AdminAiState';
@@ -33,7 +33,7 @@ function JobState({ job }: { job: Job }) {
     : job.error && aiReason(job.error, '任务未能继续，请核对当前配置。');
   return <div>
     <AdminStatus active={job.status === 'ready' || job.status === 'running'}>
-      {job.status === 'queued' && job.error === 'not_configured' ? '等待配置默认模型' : statuses[job.status]}
+      {job.status === 'queued' && job.error === 'not_configured' ? '等待配置分析模型' : statuses[job.status]}
     </AdminStatus>
     {reason && <><br /><small>{reason}</small></>}
     {!!job.retryCount && job.maxRetry !== undefined && <><br /><small>本段自动重试 {job.retryCount} / {job.maxRetry} 次</small></>}
@@ -41,6 +41,12 @@ function JobState({ job }: { job: Job }) {
       <><br /><small>当前响应等待上限 {job.chapterResponseTimeoutMs / 1000} 秒</small></>}
     {job.retryAt && <><br /><small>预计自动重试 <AiTime value={job.retryAt} /></small></>}
   </div>;
+}
+
+function JobModel({ job }: { job: Job }) {
+  return job.modelId ? <a href={`#ai-providers/${encodeURIComponent(job.accountId)}`}>
+    最近使用 {job.accountId} / {job.modelId}
+  </a> : <span>尚未调用模型</span>;
 }
 
 function JobProgress({ job }: { job: Job }) {
@@ -54,11 +60,11 @@ export function AdminImportedAiStatus({ api, bookId }: { api: PrivateBookshelfAp
   return <div className='pbs-admin-inset pbs-admin-stack'>
     <h3>导入后的人物分析</h3>
     <AiFeedback error={error} loading={loading} retry={error ? () => void refresh() : undefined} />
-    {job ? <div className='pbs-admin-actions'><JobState job={job} /><JobProgress job={job} /></div>
-      : data && <p className='pbs-admin-caption'>暂无本书的分析任务。可查看默认模型配置或手动发起。</p>}
+    {job ? <div className='pbs-admin-actions'><JobState job={job} /><JobProgress job={job} /><JobModel job={job} /></div>
+      : data && <p className='pbs-admin-caption'>暂无本书的分析任务。可查看分析模型配置或手动发起。</p>}
     <div className='pbs-admin-actions'>
       <a className='pbs-admin-button' href={bookHref(bookId, 'characters')}>查看人物分析任务</a>
-      {data && (!job || job.error === 'not_configured') && <a href='#analysis-settings'>默认模型设置</a>}
+      {data && (!job || job.error === 'not_configured' || job.error === 'model_unavailable') && <a href='#analysis-settings'>分析模型设置</a>}
     </div>
   </div>;
 }
@@ -91,7 +97,7 @@ function JobTable({ jobs, books, selectedId, controls }: {
       return <tr key={job.id}>
         <td>{book ? <a href={bookHref(book.id)}>{book.title}</a> : '书籍已不可用'}<br />
           <small>正文 v{job.contentVersion}{job.current ? '' : ' · 当前不可执行'}</small></td>
-        <td>{job.modelId ? <>{job.accountId}<br /><small>{job.modelId}</small></> : '尚未调用模型'}</td>
+        <td><JobModel job={job} /></td>
         <td><JobProgress job={job} /></td>
         <td><JobState job={job} /></td><td><AiTime value={job.updatedAt} /></td>
         <td><div className='pbs-admin-stack'>
@@ -134,7 +140,7 @@ function JobResult({ api, jobId, bookId }: { api: PrivateBookshelfApi; jobId: st
         <div className='pbs-admin-actions'>
           <JobState job={data.job} /><span>正文 v{data.job.contentVersion}</span>
           <JobProgress job={data.job} />
-          <span>{data.job.modelId ? `最近使用 ${data.job.accountId} / ${data.job.modelId}` : '尚未调用模型'}</span>
+          <JobModel job={data.job} />
         </div>
         {data.chapters.length > 0 && <details>
           <summary>已完成章节（{data.chapters.length}）</summary>
@@ -171,35 +177,32 @@ export function AdminAiJobs({ api, books, jobId }: { api: PrivateBookshelfApi; b
       </div>
       <AiFeedback error={error} loading={loading} />
       {visible && (visible.length ? <JobTable jobs={visible} books={books} />
-        : <AdminEmpty>{data?.length ? '没有符合条件的任务。' : '暂无人物分析任务。配置默认模型后，导入书籍会自动分析，也可在书籍详情手动发起。'}</AdminEmpty>)}
+        : <AdminEmpty>{data?.length ? '没有符合条件的任务。' : '暂无人物分析任务。启用分析模型后，导入书籍会自动分析，也可在书籍详情手动发起。'}</AdminEmpty>)}
     </section>}
   </>;
 }
 
+const pollCooling = (settings: AiSettings) => settings.models.some((model) => model.enabled && !!model.cooldown_until);
+
 function StartJob({ api, disabled, restart, start }: {
   api: PrivateBookshelfApi; disabled: boolean; restart: boolean; start: () => void;
 }) {
-  const load = useCallback(async () => {
-    const [accounts, settings] = await Promise.all([api.adminAiAccounts(), api.adminAiSettings()]);
-    return { accounts, settings };
-  }, [api]);
-  const { data, error, loading, refresh } = useAiRead(load, '暂时无法读取默认分析模型。');
-  const account = data?.accounts.find(({ id }) => id === data.settings?.account_id);
-  const model = account?.models.find(({ id }) => id === data?.settings?.model_id);
-  let blocked = '';
-  if (data) {
-    if (!data.accounts.some((entry) => entry.models.length)) blocked = '部署端配置缺失。请在服务端配置 AI 账号及模型。';
-    else if (!data.settings) blocked = '请先选择默认分析模型。';
-    else if (!account?.enabled || !model?.enabled || !model.structured) blocked = '默认分析模型不可用，请核对账号和模型设置。';
-  }
+  const load = useCallback(() => api.adminAiSettings(), [api]);
+  const { data, error, loading, refresh } = useAiRead(load, '暂时无法读取分析模型。', pollCooling);
+  const enabled = data?.models.filter((model) => model.enabled) ?? [];
+  const active = enabled.find((model) => model.active);
+  const recovery = enabled.flatMap((entry) => entry.cooldown_until ? [entry.cooldown_until] : []).sort()[0];
+  const blocked = enabled.length === 0 ? '请先添加并启用分析模型。'
+    : !active && !recovery ? '当前没有可用的分析模型，请检查模型设置。' : '';
   return <div className='pbs-admin-stack'>
     <AiFeedback error={error} loading={loading} retry={error ? () => void refresh() : undefined} />
-    {account && model && <p className='pbs-admin-caption'>新任务模型 {account.label} / {model.label}</p>}
-    {blocked && <p className='pbs-admin-caption'>{blocked}</p>}
+    {active && <p className='pbs-admin-caption'>已启用 {enabled.length} 个模型，当前生效 {active.account_id} / {active.model_id}。实际使用的模型以任务记录为准。</p>}
+    {!active && recovery && <p className='pbs-admin-caption'>模型冷却中，可提交任务排队。预计最早恢复时间 <AiTime value={recovery} /></p>}
+    {data && blocked && <p className='pbs-admin-caption'>{blocked}</p>}
     <div className='pbs-admin-actions'>
       <button type='button' className='pbs-admin-button primary' disabled={disabled || !data || loading || !!error || !!blocked}
         onClick={start}>{restart ? '重新发起分析' : '新建分析任务'}</button>
-      <a className='pbs-admin-button' href='#analysis-settings'>默认模型设置</a>
+      <a className='pbs-admin-button' href='#analysis-settings'>分析模型设置</a>
     </div>
   </div>;
 }
@@ -239,7 +242,7 @@ export function AdminAiBook({ api, book, jobId }: { api: PrivateBookshelfApi; bo
           if (job.id === selectedId) setResultRefresh((value) => value + 1);
           await refresh();
         }, actions[action].notice)} />
-      } /> : <AdminEmpty>本书暂无分析任务。配置默认模型后，导入书籍时会自动发起，也可在此手动发起。</AdminEmpty>)}
+      } /> : <AdminEmpty>本书暂无分析任务。启用分析模型后，导入书籍时会自动发起，也可在此手动发起。</AdminEmpty>)}
     </section>
     {selectedId && <JobResult key={`${selectedId}:${resultRefresh}`} api={api} bookId={book.id} jobId={selectedId} />}
   </>;

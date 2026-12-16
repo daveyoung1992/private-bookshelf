@@ -12,6 +12,7 @@ import { AiSettings, AiSettingsNotFoundError } from "../src/analysis/ai-settings
 import { loadConfig } from "../src/config.ts";
 import { createDatabase, listBooks } from "../src/db.ts";
 import { ProviderConfigStore } from "../src/provider-config-store.ts";
+import { auth, jsonBody, startTestServer } from "./helpers.ts";
 
 const localAccount = {
   id: "local",
@@ -171,6 +172,174 @@ test("toggle methods reject catalog edits and the default requires an enabled st
   assert.equal(settings.resolveModel("cloud", "plain")?.structured, false);
   assert.equal(settings.setDefault(null), null);
   assert.equal(settings.getDefault(), null);
+});
+
+test("the previous singleton migrates once, including when the list is later cleared", async () => {
+  using db = fixtureDb();
+  db.exec(`CREATE TABLE ai_default_model (singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    account_id TEXT NOT NULL, model_id TEXT NOT NULL);
+    INSERT INTO ai_default_model VALUES (1, 'cloud', 'team/structured')`);
+  const settings = new AiSettings(db, fixtureEnv());
+  assert.deepEqual(settings.getModels(), [{ ...cloudSelection, enabled: true }]);
+  assert.deepEqual(settings.getDefault(), cloudSelection);
+  await settings.selectCatalogModels({ models: [] });
+  assert.deepEqual(new AiSettings(db, fixtureEnv()).getModels(), []);
+  assert.equal(settings.getDefault(), null);
+});
+
+test("ordered models share account lookups and retain every configured catalog entry offline", async (t) => {
+  using db = fixtureDb();
+  const env = fixtureEnv();
+  const settings = new AiSettings(db, env);
+  const a = { account_id: "cloud", model_id: "shared", enabled: false };
+  const b = { account_id: "local", model_id: "shared", enabled: true };
+  const c = { account_id: "cloud", model_id: "other", enabled: true };
+  const models = [a, b, c];
+  let data = [{ id: "shared", name: "Shared" }, { id: "other", name: "Other" }];
+  const fetch = t.mock.method(globalThis, "fetch", async () => Response.json({ data }));
+  await settings.selectCatalogModels({ models });
+  assert.equal(fetch.mock.callCount(), 2);
+  const reopened = new AiSettings(db, env);
+  assert.deepEqual(reopened.getModels(), models);
+  assert.deepEqual(reopened.getDefault(), { account_id: "local", model_id: "shared" });
+  assert.equal(reopened.resolveModel("cloud", "other")?.structured, true);
+  await reopened.selectCatalogModels({ models: [a, c, b] });
+  assert.deepEqual(reopened.getDefault(), { account_id: "cloud", model_id: "other" });
+  assert.equal(fetch.mock.callCount(), 2);
+  data = [];
+  const catalog = await reopened.catalog();
+  assert.deepEqual(catalog[1].models, [
+    { id: "shared", label: "Shared", enabled: false, source: "saved" },
+    { id: "other", label: "Other", enabled: false, source: "saved" },
+  ]);
+  const disabled = [a, { ...c, enabled: false }];
+  await reopened.selectCatalogModels({ models: disabled });
+  assert.equal(reopened.getDefault(), null);
+  assert.deepEqual(reopened.getModels(), disabled);
+  await assert.rejects(reopened.selectCatalogModels({ models: [{ ...a, enabled: true }] }), /listed in/);
+  await assert.rejects(reopened.selectCatalogDefault({ account_id: "cloud", model_id: "shared" }), /listed in/);
+  assert.deepEqual(reopened.getModels(), disabled);
+  assert.equal(await reopened.selectCatalogDefault(null), null);
+  assert.deepEqual(reopened.getModels(), []);
+});
+
+test("retained entries need no directory or enabled account, additions and reactivation do", async (t) => {
+  using db = fixtureDb();
+  const env = fixtureEnv();
+  const initial = new AiSettings(db, env);
+  const a = { account_id: "cloud", model_id: "retired", enabled: true };
+  const b = { account_id: "cloud", model_id: "offline", enabled: true };
+  const healthy = { account_id: "local", model_id: "available", enabled: true };
+  const fetch = t.mock.method(globalThis, "fetch", async () => Response.json({ data: [{ id: a.model_id }, { id: b.model_id }] }));
+  await initial.selectCatalogModels({ models: [a, b] });
+  fetch.mock.mockImplementation(async (url: string) => url.startsWith(localAccount.base_url)
+    ? Response.json({ data: [{ id: healthy.model_id }] }) : new Response(null, { status: 503 }));
+  const settings = new AiSettings(db, env);
+  await settings.selectCatalogModels({ models: [b, a, healthy] });
+  assert.equal(fetch.mock.callCount(), 2);
+  const paused = { ...a, enabled: false };
+  const models = [paused, healthy, b];
+  settings.updateAccount("cloud", { enabled: false });
+  await settings.selectCatalogModels({ models });
+  assert.deepEqual(settings.getModels(), models);
+  await assert.rejects(settings.selectCatalogModels({ models: [a, healthy, b] }), /enabled/);
+  await assert.rejects(settings.selectCatalogDefault({ account_id: b.account_id, model_id: b.model_id }), /enabled/);
+  await assert.rejects(settings.selectCatalogModels({ models: [...models, { ...paused, model_id: "new" }] }), /enabled/);
+  assert.equal(fetch.mock.callCount(), 2);
+  settings.updateAccount("cloud", { enabled: true });
+  await assert.rejects(settings.selectCatalogModels({ models: [a, healthy, b] }), { code: "unavailable" });
+  assert.deepEqual(settings.getModels(), models);
+  await settings.selectCatalogModels({ models: [healthy, b] });
+  await assert.rejects(settings.selectCatalogModels({ models }), { code: "unavailable" });
+  assert.equal(fetch.mock.callCount(), 4);
+  const missingAccount = new AiSettings(db, fixtureEnv([localAccount]));
+  await missingAccount.selectCatalogModels({ models: [{ ...b, enabled: false }, healthy] });
+  await assert.rejects(missingAccount.selectCatalogModels({ models: [b, healthy] }), /configured AI account/);
+  assert.equal(fetch.mock.callCount(), 4);
+});
+
+test("an edit during catalog verification cannot silently re-enable a retained model", async (t) => {
+  using db = fixtureDb();
+  const settings = new AiSettings(db, fixtureEnv());
+  const retained = { ...cloudSelection, enabled: true };
+  settings.setDefault(cloudSelection);
+  const next = { account_id: "local", model_id: "remote", enabled: true };
+  const disabled = [{ ...retained, enabled: false }];
+  t.mock.method(globalThis, "fetch", async () => {
+    await settings.selectCatalogModels({ models: disabled });
+    return Response.json({ data: [{ id: next.model_id }] });
+  });
+  await assert.rejects(settings.selectCatalogModels({ models: [retained, next] }), /settings changed/);
+  assert.deepEqual(settings.getModels(), disabled);
+  assert.equal(settings.resolveModel("local", next.model_id), null);
+});
+
+test("invalid or interrupted multi-account saves leave both the catalog and order untouched", async (t) => {
+  using db = fixtureDb();
+  const env = fixtureEnv();
+  const settings = new AiSettings(db, env);
+  settings.setDefault(cloudSelection);
+  const local = { account_id: "local", model_id: "first", enabled: true };
+  const cloud = { account_id: "cloud", model_id: "second", enabled: false };
+  const body = { models: [local, cloud] };
+  t.mock.method(globalThis, "fetch", async () => Response.json({ data: [
+    { id: "first" }, { id: "second" }, { id: "plain", structured: false },
+  ] }));
+  for (const invalid of [
+    { models: null }, { ...body, ...cloudSelection }, { models: [null] }, { models: [cloudSelection] },
+    { models: [{ ...cloud, enabled: 0 }] }, { models: [{ ...cloud, active: true }] },
+    { models: [local, { ...local, enabled: false }] }, { models: [local, { ...cloud, account_id: "missing" }] },
+    { models: [local, { ...cloud, model_id: "missing" }] }, { models: [local, { ...cloud, model_id: "plain" }] },
+  ]) await assert.rejects(settings.selectCatalogModels(invalid), AdminInputError);
+  await assert.rejects(settings.selectCatalogModels(body, undefined, () => {
+    env.PBS_AI_TEST_KEY = "changed-credential";
+  }), /connection changed/);
+  await assert.rejects(settings.selectCatalogModels(body, undefined, () => {
+    settings.updateAccount("cloud", { enabled: false });
+  }), /enabled/);
+  const controller = new AbortController();
+  await assert.rejects(settings.selectCatalogModels(body, controller.signal, () => controller.abort()), { name: "AbortError" });
+  await assert.rejects(settings.selectCatalogModels({ models: [] }, undefined, () => { throw new Error("revoked"); }), /revoked/);
+  db.exec(`CREATE TRIGGER reject_second BEFORE INSERT ON ai_analysis_models WHEN NEW.position = 1
+    BEGIN SELECT RAISE(ABORT, 'write failed'); END`);
+  await assert.rejects(settings.selectCatalogModels(body), /write failed/);
+  assert.deepEqual(settings.getModels(), [{ ...cloudSelection, enabled: true }]);
+  assert.equal(settings.resolveModel("local", "first"), null);
+  assert.equal(settings.resolveModel("cloud", "second"), null);
+});
+
+test("settings HTTP returns model status and wakes jobs for changes beyond the first model", async (t) => {
+  const app = await startTestServer(fixtureEnv());
+  t.after(() => app.close());
+  const wake = t.mock.method(AiJobs.prototype, "modelSelectionChanged");
+  const admin = await app.login("admin", "test-admin-password");
+  const path = "/api/admin/ai/settings";
+  const get = () => app.request(path, auth(admin));
+  const put = (body: unknown, url = path) => app.request(url, auth(admin, jsonBody(body, { method: "PUT" })));
+  const local = { account_id: "local", model_id: "small:latest", enabled: true };
+  const cloud = { ...cloudSelection, enabled: true };
+  const status = { cooldown_until: null, reason: null, active: false };
+  assert.deepEqual(await (await get()).json(), { selection: null, models: [] });
+  assert.deepEqual(await (await put(cloudSelection)).json(), {
+    selection: cloudSelection, models: [{ ...cloud, ...status, active: true }],
+  });
+  const body = { models: [cloud, local] };
+  const response = { selection: cloudSelection, models: [{ ...cloud, ...status, active: true }, { ...local, ...status }] };
+  assert.deepEqual(await (await put(body)).json(), response);
+  assert.deepEqual(await (await get()).json(), response);
+  assert.equal(wake.mock.callCount(), 2);
+  assert.equal((await put(body)).status, 200);
+  assert.equal((await put({ models: [cloud, cloud] })).status, 400);
+  assert.equal(wake.mock.callCount(), 2);
+  assert.equal((await put({ models: [cloud, { ...local, enabled: false }] })).status, 200);
+  assert.equal((await put(body)).status, 200);
+  assert.equal((await put({ enabled: false }, "/api/admin/ai/accounts/cloud")).status, 200);
+  assert.equal(wake.mock.callCount(), 5);
+  assert.deepEqual(await (await get()).json(), { selection: cloudSelection, models: [
+    { ...cloud, ...status, reason: "model_unavailable" }, { ...local, ...status, active: true },
+  ] });
+  assert.deepEqual(await (await put({ models: [] })).json(), { selection: null, models: [] });
+  assert.equal(wake.mock.callCount(), 6);
 });
 
 test("external access requires a grant for this book and this destination", () => {
@@ -376,6 +545,21 @@ test("editing an ID adds an overlay model and moves only a compatible default", 
   assert.equal(reopened.saveModelConfig(accountId, previousId, { id: "auto/other", label: "Other", structured: false }).enabled, true);
   assert.equal(reopened.resolveModel(accountId, previousId), null);
   assert.equal(reopened.getDefault()?.model_id, nextId);
+});
+
+test("renaming a secondary legacy model preserves its position and switch and rejects a catalog collision", async (t) => {
+  using db = fixtureDb();
+  const settings = new AiSettings(db, fixtureEnv(), new ProviderConfigStore(db, ":memory:"));
+  const first = { account_id: "cloud", model_id: "remote", enabled: true };
+  const second = { ...cloudSelection, enabled: false };
+  settings.setDefault(cloudSelection);
+  t.mock.method(globalThis, "fetch", async () => Response.json({ data: [{ id: first.model_id }] }));
+  await settings.selectCatalogModels({ models: [first, second] });
+  const rename = (id: string) => settings.saveModelConfig("cloud", second.model_id, { id, label: "Updated", structured: true });
+  assert.throws(() => rename(first.model_id), AdminInputError);
+  assert.deepEqual(settings.getModels(), [first, second]);
+  rename("renamed");
+  assert.deepEqual(settings.getModels(), [first, { ...second, model_id: "renamed" }]);
 });
 
 test("a resumed job keeps its checkpoint and uses the newly selected directory model", async (t) => {

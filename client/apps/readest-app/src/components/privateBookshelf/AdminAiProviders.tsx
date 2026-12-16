@@ -1,11 +1,14 @@
+import { Button } from '@headlessui/react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
   AiAccount,
   AiAccountConfig,
   AiAccountConfigInput,
   AiCatalogAccount,
+  AiModelInput,
   AiProbe,
   AiSelection,
+  AiSettings,
   PrivateBookshelfApi,
 } from '@/services/privateBookshelf';
 import { AdminEmpty, AdminStatus, AdminTable, AdminTitle } from './AdminUi';
@@ -337,7 +340,8 @@ function ProbeSelectionHint({
   catalogError: string;
 }) {
   const load = useCallback(() => api.adminAiSettings(), [api]);
-  const { data: selection, loading, error } = useAiRead(load, '暂时无法读取人物分析设置。');
+  const { data, loading, error } = useAiRead(load, '暂时无法读取人物分析设置。');
+  const selection = data?.models.find((entry) => entry.account_id === account.id && entry.enabled);
   if (loading)
     return (
       <p role='status' className='pbs-admin-caption'>
@@ -350,10 +354,10 @@ function ProbeSelectionHint({
         连接测试会检查供应商目录；选定此供应商的模型后，再测试可验证其结构化响应。
       </p>
     );
-  if (selection?.account_id !== account.id) {
+  if (!selection) {
     return (
       <p className='pbs-admin-caption'>
-        连接测试会先检查供应商实时模型目录。将此供应商的模型保存为人物分析默认模型后再次测试，将验证所选模型的结构化响应。
+        连接测试会检查供应商实时模型目录。可在人物分析设置中添加并启用此账号的模型。
       </p>
     );
   }
@@ -371,8 +375,8 @@ function ProbeSelectionHint({
             : '';
   return (
     <p className='pbs-admin-caption'>
-      当前人物分析默认模型为 {model?.label ?? selection.model_id}（{selection.model_id}
-      ）；连接测试将验证其结构化响应。
+      此账号首个启用的分析模型为 {model?.label ?? selection.model_id}（{selection.model_id}）。
+      连接测试可检查模型的结构化响应。
       {unavailable && <> {unavailable}，仍可发起连接探测。</>}
     </p>
   );
@@ -654,21 +658,11 @@ export function AdminAiProviders({
   );
 }
 
-function selectionKey(selection: AiSelection | null) {
-  return selection ? JSON.stringify([selection.account_id, selection.model_id]) : '';
+function selectionKey({ account_id, model_id }: AiSelection) {
+  return JSON.stringify([account_id, model_id]);
 }
 
-function selectionFromKey(key: string): AiSelection | null {
-  try {
-    const value: unknown = JSON.parse(key);
-    if (Array.isArray(value) && typeof value[0] === 'string' && typeof value[1] === 'string') {
-      return { account_id: value[0], model_id: value[1] };
-    }
-  } catch {
-    // An empty or malformed draft must never be treated as a valid selection.
-  }
-  return null;
-}
+const pollSettings = (settings: AiSettings) => settings.models.some((entry) => entry.enabled);
 
 type CatalogChoice = {
   key: string;
@@ -699,23 +693,33 @@ function catalogChoiceStatus(
   return modelSourceLabel(model.source);
 }
 
-function DefaultModel({
-  catalogs,
-  current,
-  disabled,
-  catalogLoading,
-  catalogError,
-  save,
+function AnalysisModels({
+  catalogs, current, accounts, disabled, catalogLoading, catalogError, draft, edit, save,
 }: {
   catalogs?: AiCatalogAccount[];
-  current: AiSelection | null;
+  current: AiSettings;
+  accounts?: AiAccount[];
   disabled: boolean;
   catalogLoading: boolean;
   catalogError: string;
-  save: (selection: AiSelection) => void;
+  draft?: AiModelInput[];
+  edit: (models?: AiModelInput[]) => void;
+  save: (models: AiModelInput[]) => void;
 }) {
-  const [selected, setSelected] = useState(selectionKey(current));
-  const currentKey = selectionKey(current);
+  const [selected, setSelected] = useState('');
+  const models = draft ?? current.models.map(({ account_id, model_id, enabled }) => ({ account_id, model_id, enabled }));
+  const keys = new Set(models.map(selectionKey));
+  const statusByKey = new Map(current.models.map((entry) => [selectionKey(entry), entry]));
+  const changed = models.length !== current.models.length || models.some((entry, index) => {
+    const saved = current.models[index];
+    return !saved || selectionKey(saved) !== selectionKey(entry) || saved.enabled !== entry.enabled;
+  });
+  function move(index: number, offset: number) {
+    const next = [...models];
+    const [item] = next.splice(index, 1);
+    if (item) next.splice(index + offset, 0, item);
+    edit(next);
+  }
   const choices: CatalogChoice[] = (catalogs ?? []).flatMap((account) =>
     (account.models ?? []).map((model) => {
       const selection = { account_id: account.account_id, model_id: model.id };
@@ -742,45 +746,16 @@ function DefaultModel({
         selection.account_id,
         selection.model_id,
         modelSourceLabel(model.source),
-        key === currentKey ? '当前已保存' : '',
+        keys.has(key) ? '已添加' : '',
         account.error ? '实时目录读取失败' : '',
         selectable ? '' : status,
       ]
         .filter(Boolean)
         .join(' · '),
-      disabled: !selectable,
+      disabled: !selectable || keys.has(key),
     }),
   );
-  const selectedChoice = choices.find(({ key }) => key === selected);
-  if (selected && !selectedChoice) {
-    const unavailable = selectionFromKey(selected);
-    if (unavailable) {
-      const account = catalogs?.find(({ account_id }) => account_id === unavailable.account_id);
-      const model = account?.models.find(({ id }) => id === unavailable.model_id);
-      const status =
-        catalogError || catalogLoading
-          ? '目录当前不可用'
-          : account?.error
-            ? '目录读取失败'
-            : !account
-              ? '供应商目录未返回'
-              : !account.enabled
-                ? '供应商已停用'
-                : '目录未列出该模型';
-      options.unshift({
-        id: selected,
-        label: `${account?.label ?? unavailable.account_id} / ${model?.label ?? unavailable.model_id}`,
-        detail: `${unavailable.account_id} · ${unavailable.model_id} · ${selected === currentKey ? '当前已保存' : '当前选择'} · ${status}`,
-        disabled: true,
-      });
-    }
-  }
-  const canSave =
-    !disabled &&
-    !catalogLoading &&
-    !catalogError &&
-    !!selectedChoice?.selectable &&
-    selected !== currentKey;
+  const selectedChoice = choices.find(({ key, selectable }) => key === selected && selectable && !keys.has(key));
   const failedAccounts = (catalogs ?? []).filter(({ error }) => !!error).map(({ label }) => label);
 
   return (
@@ -788,19 +763,19 @@ function DefaultModel({
       {failedAccounts.length > 0 && (
         <p role='status' className='pbs-admin-caption'>
           供应商目录暂不可用：{failedAccounts.join('、')}
-          。其他可用目录仍可选择，当前已保存模型不会被覆盖。
+          。其他可用目录仍可选择，已保存的模型会保留在列表中。
         </p>
       )}
       <form
         className='pbs-admin-panel pbs-admin-stack'
-        data-testid='admin-ai-default-model-form'
         onSubmit={(event) => {
           event.preventDefault();
-          if (canSave && selectedChoice) save(selectedChoice.selection);
+          if (disabled || !selectedChoice) return;
+          edit([...models, { ...selectedChoice.selection, enabled: true }]);
+          setSelected('');
         }}
       >
-        <h2>默认分析模型</h2>
-        <div data-testid='admin-ai-default-model-picker'>
+        <div className='pbs-admin-stack'>
           <AdminAiModelPicker
             label='具体模型'
             placeholder='搜索供应商、模型名称或 ID'
@@ -809,38 +784,98 @@ function DefaultModel({
             disabled={disabled || catalogLoading || !!catalogError}
             onSelect={({ id }) => setSelected(id)}
           />
+          <Button type='submit' className='pbs-admin-button' disabled={disabled || !selectedChoice}>
+            添加模型
+          </Button>
         </div>
         {!catalogLoading && !catalogError && !choices.some(({ selectable }) => selectable) && (
           <AdminEmpty>
             {choices.length ? '供应商目录当前没有可选择模型。' : missingModels}
           </AdminEmpty>
         )}
-        <p className='pbs-admin-caption'>
-          切换后，已经发出的在途请求会完成；正在运行的分析任务从下一次请求起使用新选择，已保存的章节和分段会保留。
-        </p>
-        <button
-          type='submit'
-          data-testid='admin-ai-save-selection'
-          className='pbs-admin-button primary'
-          disabled={!canSave}
-        >
-          保存默认模型
-        </button>
       </form>
+      <h2>分析模型顺序</h2>
+      <p className='pbs-admin-caption'>
+        运行状态来自已保存的设置。保存后从下一次请求起生效，已发出的请求可继续完成，已分析的章节和分段会保留。
+      </p>
+      {models.length > 0 && (
+        <AdminTable headings={['顺序', '账号 / 模型', '启用设置', '运行状态', '本站本月用量', '操作']}>
+          {models.map((entry, index) => {
+            const key = selectionKey(entry);
+            const saved = statusByKey.get(key);
+            const account = accounts?.find(({ id }) => id === entry.account_id);
+            const catalog = catalogs?.find(({ account_id }) => account_id === entry.account_id);
+            const choice = choices.find((item) => item.key === key);
+            const usage = account?.usage.recorded?.find((row) => row.model_id === entry.model_id);
+            const name = `${entry.account_id} / ${entry.model_id}`;
+            return (
+              <tr key={key}>
+                <td>{index + 1}</td>
+                <td>
+                  <a href={aiAccountHref(entry.account_id)}>{catalog?.label ?? account?.label ?? entry.account_id}</a>
+                  {' / '}{choice?.model.label ?? entry.model_id}
+                  <br /><small>{name}</small>
+                  {!catalogLoading && !catalogError && !choice?.selectable && (
+                    <><br /><small>{choice?.status ?? '目录未列出该模型'}</small></>
+                  )}
+                </td>
+                <td>
+                  <Button type='button' className='pbs-admin-button' disabled={disabled}
+                    aria-label={`${entry.enabled ? '停用' : '启用'} ${name}`}
+                    onClick={() => edit(models.map((item, i) => i === index ? { ...item, enabled: !item.enabled } : item))}>
+                    {entry.enabled ? '停用' : '启用'}
+                  </Button>
+                </td>
+                <td>
+                  <AdminStatus active={!!saved?.active} warning={!!saved?.cooldown_until}>
+                    {!saved ? '待保存' : !saved.enabled ? '已停用' : saved.cooldown_until ? '冷却中'
+                      : saved.active ? '当前生效' : saved.reason ? '暂不可用' : '待命'}
+                  </AdminStatus>
+                  {saved?.cooldown_until && <><br /><small>冷却至 <AiTime value={saved.cooldown_until} /></small></>}
+                  {saved?.reason && <><br /><small>{aiReason(saved.reason, '模型暂不可用，请检查供应商状态。')}</small></>}
+                </td>
+                <td>{usage ? `${countFormat.format(usage.total_tokens)} Token · ${countFormat.format(usage.calls)} 次`
+                  : account ? '暂无用量记录' : '—'}</td>
+                <td><div className='pbs-admin-actions'>
+                  <Button type='button' className='pbs-admin-button' aria-label={`上移 ${name}`}
+                    disabled={disabled || index === 0} onClick={() => move(index, -1)}>上移</Button>
+                  <Button type='button' className='pbs-admin-button' aria-label={`下移 ${name}`}
+                    disabled={disabled || index === models.length - 1} onClick={() => move(index, 1)}>下移</Button>
+                  <Button type='button' className='pbs-admin-button' aria-label={`移除 ${name}`}
+                    disabled={disabled} onClick={() => edit(models.filter((_, i) => i !== index))}>移除</Button>
+                </div></td>
+              </tr>
+            );
+          })}
+        </AdminTable>
+      )}
+      {!models.some((entry) => entry.enabled) && (
+        <p className='pbs-admin-caption'>没有启用的模型，分析任务将等待配置。</p>
+      )}
+      <div className='pbs-admin-actions'>
+        <Button type='button' className='pbs-admin-button primary' disabled={disabled || !changed}
+          onClick={() => save(models)}>保存分析模型</Button>
+        <Button type='button' className='pbs-admin-button' disabled={disabled || !changed}
+          onClick={() => edit(undefined)}>撤销更改</Button>
+        {changed && <span className='pbs-admin-caption'>有未保存的更改</span>}
+      </div>
     </div>
   );
 }
 
 export function AdminAiSettings({ api }: { api: PrivateBookshelfApi }) {
   const load = useCallback(() => api.adminAiSettings(), [api]);
-  const { data: settings, loading, error, refresh } = useAiRead(load, '暂时无法读取人物分析设置。');
+  const { data: settings, loading, error, refresh, replace } = useAiRead(load, '暂时无法读取人物分析设置。', pollSettings);
+  const loadAccounts = useCallback(() => api.adminAiAccounts(), [api]);
+  const usage = useAiRead(loadAccounts, '暂时无法读取本站用量。');
+  const [draft, setDraft] = useState<AiModelInput[]>();
   const catalog = useAiCatalog(api);
   const mutation = useAiMutation();
   return (
     <>
       <AdminTitle
         title='人物分析设置'
-        description='从所有启用供应商的实时模型目录中搜索并选择默认模型。'
+        description='跨账号添加模型并调整顺序。服务端按顺序选择可用的已启用模型，跳过冷却中的模型。'
         actions={
           <>
             <a className='pbs-admin-button' href='#ai-providers'>
@@ -854,7 +889,7 @@ export function AdminAiSettings({ api }: { api: PrivateBookshelfApi }) {
       />
       <AiFeedback
         error={mutation.error || error}
-        notice={mutation.notice}
+        notice={draft ? '' : mutation.notice}
         loading={loading}
         busy={mutation.busy}
         retry={error ? () => void refresh() : undefined}
@@ -863,21 +898,26 @@ export function AdminAiSettings({ api }: { api: PrivateBookshelfApi }) {
         <div className='pbs-admin-actions'>
           <h2>实时模型目录</h2>
           <CatalogRefreshButton loading={catalog.loading} refresh={catalog.refresh} />
+          <Button type='button' className='pbs-admin-button' disabled={loading || usage.loading || mutation.busy}
+            onClick={() => void Promise.all([refresh(), usage.refresh()])}>刷新状态与用量</Button>
         </div>
         <CatalogFeedback loading={catalog.loading} error={catalog.error} />
-        {settings !== undefined && (
-          <DefaultModel
-            key={selectionKey(settings)}
+        <AiFeedback error={usage.error} />
+        {settings && (
+          <AnalysisModels
+            draft={draft}
+            edit={setDraft}
+            accounts={usage.data}
             catalogs={catalog.data}
             current={settings}
             disabled={mutation.busy || loading || !!error}
             catalogLoading={catalog.loading}
             catalogError={catalog.error}
-            save={(selection) =>
+            save={(models) =>
               void mutation.run(async () => {
-                await api.adminSaveAiSettings(selection);
-                await refresh();
-              }, '默认分析模型已保存。')
+                replace(await api.adminSaveAiSettings({ models }));
+                setDraft(undefined);
+              }, '分析模型已保存。')
             }
           />
         )}

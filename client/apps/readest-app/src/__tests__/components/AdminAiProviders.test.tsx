@@ -1,7 +1,13 @@
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { AdminAiProviders, AdminAiSettings } from '@/components/privateBookshelf/AdminAiProviders';
+import { AdminAiBook, AdminAiJobs } from '@/components/privateBookshelf/AdminAiJobs';
 import type {
+  AdminBook,
+  AiJob,
+  AiModelInput,
+  AiModelState,
+  AiSettings,
   AiAccount,
   AiCatalogAccount,
   AiProbe,
@@ -56,15 +62,22 @@ const probeResult: AiProbe = {
 type SetupOptions = {
   accounts?: AiAccount[];
   catalogs?: AiCatalogAccount[];
-  selection?: AiSelection | null;
+  models?: AiModelState[];
 };
+
+function state(selection: AiSelection, changes: Partial<AiModelState> = {}): AiModelState {
+  return { ...selection, enabled: true, active: true, cooldown_until: null, reason: null, ...changes };
+}
+
+function settings(models: AiModelState[]): AiSettings {
+  const first = models.find((entry) => entry.enabled);
+  return { models, selection: first ? { account_id: first.account_id, model_id: first.model_id } : null };
+}
 
 function setupApi(options: SetupOptions = {}) {
   const accountList = options.accounts ?? [account, secondAccount];
   const directory = options.catalogs ?? catalogs;
-  let selection: AiSelection | null = Object.hasOwn(options, 'selection')
-    ? (options.selection ?? null)
-    : savedSelection;
+  let current = settings(options.models ?? [state(savedSelection)]);
   const methods = {
     adminAiAccounts: vi.fn(async () => accountList),
     adminCreateAiAccount: vi.fn(async (input: { id: string }) => ({ ...account, id: input.id })),
@@ -79,10 +92,12 @@ function setupApi(options: SetupOptions = {}) {
     adminUpdateAiAccount: vi.fn(async () => account),
     adminTestAiAccount: vi.fn(async () => probeResult),
     adminAiCatalog: vi.fn(async (_signal?: AbortSignal) => directory),
-    adminAiSettings: vi.fn(async () => selection),
-    adminSaveAiSettings: vi.fn(async (value: AiSelection | null) => {
-      selection = value;
-      return selection;
+    adminAiSettings: vi.fn(async () => current),
+    adminAiJobs: vi.fn(async (): Promise<AiJob[]> => []),
+    adminSaveAiSettings: vi.fn(async ({ models }: { models: AiModelInput[] }) => {
+      const first = models.find((model) => model.enabled);
+      current = settings(models.map((model) => state(model, { enabled: model.enabled, active: model === first })));
+      return current;
     }),
   };
   return { methods, api: methods as unknown as PrivateBookshelfApi };
@@ -129,31 +144,27 @@ test('keeps other suppliers selectable when one catalog fails and protects a mis
         error: null,
       },
     ],
-    selection: { account_id: account.id, model_id: 'removed-model' },
+    models: [state({ account_id: account.id, model_id: 'removed-model' })],
   });
   render(<AdminAiSettings api={api} />);
 
   const picker = (await screen.findByRole('combobox', { name: '具体模型' })) as HTMLInputElement;
-  expect(picker.value).toBe('本地供应商 / removed-model');
+  expect(screen.getByText('provider / removed-model')).toBeTruthy();
   expect(screen.getByRole('status').textContent).toContain('其他可用目录仍可选择');
-  expect((screen.getByRole('button', { name: '保存默认模型' }) as HTMLButtonElement).disabled).toBe(
-    true,
-  );
+  expect((screen.getByRole('button', { name: '保存分析模型' }) as HTMLButtonElement).disabled).toBe(true);
 
   fireEvent.change(picker, { target: { value: 'remote-live' } });
   await screen.findByRole('option', { name: /remote-live/ });
   fireEvent.keyDown(picker, { key: 'ArrowDown' });
   fireEvent.keyDown(picker, { key: 'Enter' });
   expect(picker.value).toBe('云端供应商 / 远程可用模型');
-  fireEvent.click(screen.getByRole('button', { name: '保存默认模型' }));
-
-  await waitFor(() =>
-    expect(methods.adminSaveAiSettings).toHaveBeenCalledWith({
-      account_id: secondAccount.id,
-      model_id: 'remote-live',
-    }),
-  );
-  expect(await screen.findByText('默认分析模型已保存。')).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: '添加模型' }));
+  fireEvent.click(screen.getByRole('button', { name: '保存分析模型' }));
+  expect(await screen.findByText('分析模型已保存。')).toBeTruthy();
+  expect(methods.adminSaveAiSettings).toHaveBeenCalledWith({ models: [
+    { account_id: account.id, model_id: 'removed-model', enabled: true },
+    { account_id: secondAccount.id, model_id: 'remote-live', enabled: true },
+  ] });
 });
 
 test('keeps a failed aggregate retryable without replacing the saved selection', async () => {
@@ -163,15 +174,15 @@ test('keeps a failed aggregate retryable without replacing the saved selection',
 
   expect(await screen.findByRole('alert')).toBeTruthy();
   const picker = (await screen.findByRole('combobox', { name: '具体模型' })) as HTMLInputElement;
-  expect(picker.value).toBe('provider / live-model');
-  expect((screen.getByRole('button', { name: '保存默认模型' }) as HTMLButtonElement).disabled).toBe(
-    true,
-  );
+  expect(screen.getByText('provider / live-model')).toBeTruthy();
+  expect(picker.disabled).toBe(true);
+  expect((screen.getByRole('button', { name: '保存分析模型' }) as HTMLButtonElement).disabled).toBe(true);
 
   fireEvent.click(screen.getByTestId('admin-ai-catalog-refresh'));
   await waitFor(() => expect(methods.adminAiCatalog).toHaveBeenCalledTimes(2));
   await waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
-  expect(picker.value).toBe('本地供应商 / 实时模型');
+  expect(picker.disabled).toBe(false);
+  expect(screen.getByRole('link', { name: '本地供应商' })).toBeTruthy();
   expect(methods.adminSaveAiSettings).not.toHaveBeenCalled();
 });
 
@@ -186,7 +197,8 @@ test('probes an enabled provider even without a configured model or readable dir
         error: 'unavailable',
       },
     ],
-    selection: { account_id: account.id, model_id: 'selected-live-model' },
+    models: [state({ account_id: secondAccount.id, model_id: 'remote-live' }),
+      state({ account_id: account.id, model_id: 'selected-live-model' }, { active: false })],
   });
   render(<AdminAiProviders api={api} accountId={account.id} />);
 
@@ -213,7 +225,7 @@ test('searches and keyboard-selects a late item in a long live catalog', async (
       error: null,
     },
   ];
-  const { methods, api } = setupApi({ catalogs: longCatalog, selection: null });
+  const { methods, api } = setupApi({ catalogs: longCatalog, models: [] });
   render(<AdminAiSettings api={api} />);
 
   const picker = (await screen.findByRole('combobox', { name: '具体模型' })) as HTMLInputElement;
@@ -223,13 +235,85 @@ test('searches and keyboard-selects a late item in a long live catalog', async (
   expect(picker.getAttribute('aria-activedescendant')).toBe(lastOption.id);
   fireEvent.keyDown(picker, { key: 'Enter' });
   expect(picker.value).toBe('大型供应商 / 最后一个独有模型');
-  fireEvent.click(screen.getByRole('button', { name: '保存默认模型' }));
+  fireEvent.click(screen.getByRole('button', { name: '添加模型' }));
+  fireEvent.click(screen.getByRole('button', { name: '保存分析模型' }));
+  expect(await screen.findByText('分析模型已保存。')).toBeTruthy();
+  expect(methods.adminSaveAiSettings).toHaveBeenCalledWith({ models: [
+    { account_id: 'large-provider', model_id: 'provider-model-499', enabled: true },
+  ] });
+});
 
-  await waitFor(() =>
-    expect(methods.adminSaveAiSettings).toHaveBeenCalledWith({
-      account_id: 'large-provider',
-      model_id: 'provider-model-499',
-    }),
-  );
-  expect(await screen.findByText('默认分析模型已保存。')).toBeTruthy();
+const backup = { account_id: secondAccount.id, model_id: 'live-model' };
+const cooling = state(savedSelection, { active: false, reason: 'rate_limit', cooldown_until: '2030-01-01T12:30:00Z' });
+const button = (name: string) => screen.getByRole('button', { name }) as HTMLButtonElement;
+
+test('keeps same IDs on different accounts distinct, refreshes runtime without overwriting edits and retries a failed save', async () => {
+  const { api, methods } = setupApi({
+    models: [cooling, state(backup)],
+    accounts: [account, { ...secondAccount, usage: { ...secondAccount.usage, recorded: [
+      { ...backup, calls: 3, month: '2026-01', total_tokens: 42, input_tokens: 40, output_tokens: 2 },
+    ] } }],
+  });
+  render(<AdminAiSettings api={api} />);
+  const row = (id: string) => within(screen.getByText(`${id} / live-model`).closest('tr')!);
+  await screen.findByText('冷却中');
+  expect(row('provider').getByText('供应商限制了请求频率。')).toBeTruthy();
+  expect(row('provider').getByText(/冷却至/).querySelector('time')?.dateTime).toBe(cooling.cooldown_until);
+  expect(row('remote').getByText('当前生效')).toBeTruthy();
+  expect(row('remote').getByText('42 Token · 3 次')).toBeTruthy();
+  fireEvent.change(screen.getByRole('combobox'), { target: { value: 'live-model' } });
+  expect((await screen.findByRole('option', { name: /实时模型.*已添加/ })).getAttribute('aria-disabled')).toBe('true');
+  fireEvent.keyDown(screen.getByRole('combobox'), { key: 'Escape' });
+  fireEvent.click(button('下移 provider / live-model'));
+  expect(button('上移 remote / live-model').disabled).toBe(true);
+  fireEvent.click(button('停用 provider / live-model'));
+  methods.adminAiSettings.mockResolvedValueOnce(settings([state(savedSelection), state(backup, { active: false })]));
+  fireEvent.click(button('刷新状态与用量'));
+  await waitFor(() => expect(screen.queryByText('冷却中')).toBeNull());
+  expect(button('启用 provider / live-model')).toBeTruthy();
+  expect(button('上移 remote / live-model').disabled).toBe(true);
+  methods.adminSaveAiSettings.mockRejectedValueOnce(new Error('failed write'));
+  fireEvent.click(button('保存分析模型'));
+  await screen.findByRole('alert');
+  fireEvent.click(button('保存分析模型'));
+  await screen.findByText('分析模型已保存。');
+  expect(methods.adminSaveAiSettings).toHaveBeenLastCalledWith({ models: [
+    { ...backup, enabled: true }, { ...savedSelection, enabled: false },
+  ] });
+  expect(button('保存分析模型').disabled).toBe(true);
+  fireEvent.click(button('启用 provider / live-model'));
+  fireEvent.click(button('上移 provider / live-model'));
+  fireEvent.click(button('撤销更改'));
+  expect(button('启用 provider / live-model')).toBeTruthy();
+  fireEvent.click(button('移除 provider / live-model'));
+  fireEvent.click(button('移除 remote / live-model'));
+  fireEvent.click(button('保存分析模型'));
+  await screen.findByText('分析模型已保存。');
+  expect(methods.adminSaveAiSettings).toHaveBeenLastCalledWith({ models: [] });
+});
+
+test('allows queueing during cooldown and blocks a list with every model disabled', async () => {
+  const book = { id: 'book' } as AdminBook;
+  const { api } = setupApi({ models: [cooling] });
+  const view = render(<AdminAiBook api={api} book={book} jobId='' />);
+  await screen.findByText(/可提交任务排队/);
+  expect(button('新建分析任务').disabled).toBe(false);
+  view.unmount();
+  const disabled = setupApi({ models: [state(savedSelection, { enabled: false, active: false })] });
+  render(<AdminAiBook api={disabled.api} book={book} jobId='' />);
+  await screen.findByText('请先添加并启用分析模型。');
+  expect(button('新建分析任务').disabled).toBe(true);
+});
+
+test('starts with a backup when the first enabled model is cooling and reports the actual job account', async () => {
+  const { api, methods } = setupApi({ models: [cooling, state(backup)] });
+  const book = { id: 'book', title: '示例' } as AdminBook;
+  const view = render(<AdminAiBook api={api} book={book} jobId='' />);
+  await screen.findByText(/当前生效 remote \/ live-model/);
+  expect(button('新建分析任务').disabled).toBe(false);
+  expect(methods.adminAiAccounts).not.toHaveBeenCalled();
+  view.unmount();
+  methods.adminAiJobs.mockResolvedValueOnce([{ id: 'job', bookId: 'book', accountId: 'remote', modelId: 'live-model', status: 'ready' } as AiJob]);
+  render(<AdminAiJobs api={api} books={[book]} jobId='' />);
+  expect((await screen.findByRole('link', { name: '最近使用 remote / live-model' })).getAttribute('href')).toBe('#ai-providers/remote');
 });

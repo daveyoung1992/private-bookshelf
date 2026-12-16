@@ -1,6 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { AiRequestDeferred, deferAiAccount, type AiConnection } from './ai-provider.ts';
 import type { AiJobSettings, AiSelection, AiJobStatus, AiJobAction } from './ai-jobs.ts';
+import { coolModel, nextModel, type RequestModel } from './model-pool.ts';
 import type { BookVersion } from './reading-hints.ts';
 
 export const maxRetries = 10;
@@ -20,16 +21,19 @@ export class AiJobError extends Error {
 
 export class AiJobModelChanged extends Error {}
 
-export type RequestModel = { model: AiConnection; selection: AiSelection };
-export function defaultModel(settings: AiJobSettings, selected = settings.getDefault()): RequestModel | null {
-  if (!selected) return null;
-  const { account_id: accountId, model_id: modelId } = selected;
-  const connection = settings.resolveModel(accountId, modelId);
-  if (!connection?.structured) return null;
-  return {
-    selection: { accountId, modelId, configId: connection.connectionKey },
-    model: { baseUrl: connection.baseUrl, apiKey: connection.apiKey, modelId: connection.modelId, accountId },
-  };
+export function requestModel(settings: AiJobSettings): RequestModel {
+  const current = nextModel(settings);
+  if (!current) throw new AiJobError(settings.getDefault() ? 'model_unavailable' : 'not_configured');
+  if (current.cooldown) throw new ModelsCooling(current);
+  return current;
+}
+
+class ModelsCooling extends Error {
+  readonly candidate: RequestModel;
+  constructor(candidate: RequestModel) {
+    super('model_unavailable');
+    this.candidate = candidate;
+  }
 }
 
 export function sameModel(left: AiSelection, right: AiSelection): boolean {
@@ -83,8 +87,19 @@ const transientReasons = new Set([...quotaReasons, 'timeout', 'provider_unavaila
 type RetryTarget = { accountId: string; modelId?: string };
 type Failure = { status: AiJobStatus; reason?: string; retryAt?: string; retryCount?: number; retryTarget?: RetryTarget };
 
-export function requestFailure(error: unknown, target: AiSelection, current: ReturnType<AiJobSettings['getDefault']>,
+function waitForModel({ cooldown, selection }: RequestModel): Failure {
+  const { until, reason, accountWide } = cooldown!;
+  return { status: quotaReasons.has(reason) ? 'waiting_quota' : 'queued', reason,
+    retryAt: new Date(until).toISOString(),
+    retryTarget: { accountId: selection.accountId, modelId: accountWide ? undefined : selection.modelId } };
+}
+
+const accountErrors = new Set([...quotaReasons, 'auth', 'invalid_credentials', 'unauthorized']);
+const modelErrors = new Set([...transientReasons, ...accountErrors, 'unsupported_model', 'invalid_request', 'invalid_response']);
+
+export function requestFailure(error: unknown, target: AiSelection, settings: AiJobSettings,
   retryCount: number, base: number, attempted: boolean): Failure {
+  if (error instanceof ModelsCooling) return waitForModel(error.candidate);
   if (error instanceof AiJobModelChanged) return { status: 'queued' };
   if (error instanceof AiRequestDeferred) {
     return { status: 'queued', retryAt: new Date(error.retryAt).toISOString(), retryTarget: { accountId: target.accountId } };
@@ -94,16 +109,28 @@ export function requestFailure(error: unknown, target: AiSelection, current: Ret
   if (error instanceof AiJobError && (reason === 'not_configured' || reason === 'model_unavailable')) {
     return { status: 'queued', reason };
   }
-  const switched = attempted && (target.accountId !== current?.account_id || target.modelId !== current?.model_id);
-  if ((!transientReasons.has(reason) && (error instanceof AiJobError || !switched)) || retryCount >= maxRetries) {
-    return { status: 'failed', reason };
-  }
+  if (!attempted || !modelErrors.has(reason)) return { status: 'failed', reason };
   const raw = (error as { retryAt?: unknown } | null)?.retryAt;
   const time = typeof raw === 'string' ? Date.parse(raw) : typeof raw === 'number' ? raw : NaN;
   const delay = Math.min(base * 2 ** retryCount, 5 * 60_000);
   const due = Math.max(Date.now() + delay, Number.isFinite(time) && time <= 8.64e15 ? time : 0);
   const quota = quotaReasons.has(reason);
+  const accountWide = accountErrors.has(reason) || (Number.isFinite(time) && ['timeout', 'unavailable'].includes(reason));
   if (quota) deferAiAccount(target.accountId, due);
+  if (settings.getModels) coolModel(settings, target, { until: due, reason, accountWide });
+  // Switching does not reset the segment budget, even when a previous cooldown has expired.
+  if (retryCount >= maxRetries) return { status: 'failed', reason };
+  const next = nextModel(settings);
+  if (next && !next.cooldown && !sameModel(target, next.selection) && (!quota || target.accountId !== next.selection.accountId)) {
+    // Give a healthy fallback time to run. Never extend a shared account deadline:
+    // the scheduler may restore that deadline from a persisted quota wait after restart.
+    if (!accountWide && settings.getModels) {
+      coolModel(settings, target, { until: Date.now() + 30_000, reason, accountWide });
+    }
+    return { status: 'queued', reason, retryCount: retryCount + 1 };
+  }
+  if (next?.cooldown) return { ...waitForModel(next), retryCount: retryCount + 1 };
+  if (!transientReasons.has(reason)) return { status: 'failed', reason };
   return { status: quota ? 'waiting_quota' : 'queued', reason, retryAt: new Date(due).toISOString(),
     retryCount: retryCount + 1, retryTarget: { accountId: target.accountId, modelId: quota ? undefined : target.modelId } };
 }

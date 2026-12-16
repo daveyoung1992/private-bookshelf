@@ -1,11 +1,12 @@
 import { randomUUID } from 'node:crypto';
+import { nextModel } from './model-pool.ts';
 import type { DatabaseSync } from 'node:sqlite';
 import { withImmediateTransaction } from '../db.ts';
 import type { AiJobAction, AiJobOptions, AiJobSettings, AiJobStatus, AiSelection, AiUsage } from './ai-jobs.ts';
 import { analyzeReadingChunk, deferAiAccount, readingInputs } from './ai-provider.ts';
 import { recordAnalysisUsage } from './ai-usage.ts';
 import {
-  activeJob, activeStatuses, AiJobError, assertNoActiveJob, assertRequestModel, competingJob, defaultModel, leaseDuration,
+  activeJob, activeStatuses, AiJobError, assertNoActiveJob, assertRequestModel, competingJob, requestModel, leaseDuration,
   modelPollInterval, requestFailure, sameModel, transitions,
 } from './ai-job-runtime.ts';
 import {
@@ -79,7 +80,7 @@ export class ReadingJobs {
         .get(bookId) as { n: number; last: number | null };
       if (!n || end > last!) throw new AiJobError('invalid_range', 400);
       const selected = this.#settings.getDefault();
-      const model = defaultModel(this.#settings, selected);
+      const model = nextModel(this.#settings);
       if (!model) throw new AiJobError(selected ? 'model_unavailable' : 'not_configured');
       const total = this.#db.prepare('SELECT count(*) AS n FROM chapters WHERE book_id = ? AND ordinal BETWEEN ? AND ?')
         .get(bookId, start, end)!.n as number;
@@ -190,7 +191,7 @@ export class ReadingJobs {
       const now = new Date(time).toISOString();
       this.#db.prepare(`UPDATE tts_reading_jobs SET status = CASE WHEN status = 'running' THEN 'queued' ELSE status END,
         owner = NULL, lease_until = NULL, updated_at = ? WHERE lease_until <= ?`).run(now, time);
-      const selection = defaultModel(this.#settings)?.selection;
+      const selection = nextModel(this.#settings)?.selection;
       const row = this.#db.prepare(`SELECT j.* FROM tts_reading_jobs j WHERE j.owner IS NULL
         AND j.status IN ('queued', 'waiting_quota') AND NOT ${competingJob('ai_analysis_jobs', 'j')}
         AND NOT EXISTS (SELECT 1 FROM tts_reading_jobs other WHERE other.id <> j.id AND other.book_id = j.book_id
@@ -277,7 +278,7 @@ export class ReadingJobs {
         const selection = this.#settings.getDefault();
         const target = attempt ?? { accountId: current.account_id ?? selection?.account_id ?? '',
           modelId: current.model_id ?? selection?.model_id ?? '', configId: current.config_id ?? '' };
-        const failure = requestFailure(error, target, selection, current.retry_count, this.#options.retryBaseDelayMs ?? 1_000, !!attempt);
+        const failure = requestFailure(error, target, this.#settings, current.retry_count, this.#options.retryBaseDelayMs ?? 1_000, !!attempt);
         this.#setStatus(row.id, failure.status, failure.reason, failure.retryAt, failure.retryCount, failure.retryTarget, this.#owner);
       });
     } catch { /* Release or lease expiry makes the checkpoint recoverable. */ }
@@ -338,9 +339,7 @@ export class ReadingJobs {
       if (ready.has(input.digest) || readReadingCheckpoint(this.#db, 'supplement', row.id, chapter.id, input)) continue;
       const currentModel = () => {
         this.#guardChapter(row, chapter, signal);
-        const selected = this.#settings.getDefault();
-        const model = defaultModel(this.#settings, selected);
-        if (!model) throw new AiJobError(selected ? 'model_unavailable' : 'not_configured');
+        const model = requestModel(this.#settings);
         const bound = this.#row(row.id)!;
         if (bound.account_id === model.selection.accountId && bound.model_id === model.selection.modelId
             && bound.config_id !== model.selection.configId) throw new AiJobError('config_changed');

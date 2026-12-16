@@ -159,11 +159,16 @@
     "accounts": "GET /api/admin/ai/accounts, PUT /api/admin/ai/accounts/{id}, PUT /api/admin/ai/accounts/{id}/models/{model}, POST /api/admin/ai/accounts/{id}/test",
     "configuration": "POST /api/admin/ai/accounts, GET|PUT /api/admin/ai/accounts/{id}/config, POST /api/admin/ai/accounts/{id}/models and PUT /api/admin/ai/accounts/{id}/models/{model}/config. API credentials are accepted on writes and omitted from all responses.",
     "catalog": "GET /api/admin/ai/catalog aggregates model catalogs from configured suppliers and reports per-account errors. The provider configuration UI manages accounts.",
-    "selection": "GET|PUT /api/admin/ai/settings. The global selection is read before each analysis request. Requests already sent may finish. Stored chapter and segment results are preserved and each call is attributed to the model actually used.",
+    "selection": "GET|PUT /api/admin/ai/settings. Both return {selection, models}. selection is the first enabled {account_id, model_id} or null. The server chooses a model for each request. Requests already sent may finish. Stored chapter and segment results are preserved.",
+    "settings": {
+      "put": { "models": [{ "account_id": "string", "model_id": "string", "enabled": "boolean" }] },
+      "response": { "selection": "{account_id:string, model_id:string} | null", "models": [{ "account_id": "string", "model_id": "string", "enabled": "boolean", "cooldown_until": "string | null", "reason": "string | null", "active": "boolean" }] },
+      "order": "PUT replaces the ordered list of unique account and model pairs. Only the server supplies active status, cooldown and reason."
+    },
     "bookPolicy": "GET|PUT /api/admin/ai/books/{id}/policy",
     "jobs": "GET|POST /api/admin/ai/jobs, GET /api/admin/ai/jobs/{id}, POST /api/admin/ai/jobs/{id}/action, PUT /api/admin/ai/jobs/{id}/result",
-    "privacy": "admin-only; servers use the configured default AI model and keep provider credentials server-side. A configured and enabled AI model can analyze a book without a second grant.",
-    "jobsAndResults": "pinned to the content publication, account, and model; only grounded chapter evidence is retained; reviewed revisions are independent of the existing reader assignment workflow"
+    "privacy": "Admin access only. The server keeps provider credentials private. A configured and enabled AI model can analyze a book without a second grant.",
+    "jobsAndResults": "Jobs are pinned to the content publication. accountId and modelId report the last model used. Each call contributes to usage.recorded for the actual account_id and model_id. Only grounded chapter evidence is retained. Reviewed revisions are independent of the existing reader assignment workflow."
   },
   "chapterPlayback": {
     "capability": "virtual_chapter_v1 (pre-generated cast chapters)",
