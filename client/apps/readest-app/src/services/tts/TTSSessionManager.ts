@@ -343,7 +343,7 @@ export class TTSSessionManager extends EventTarget {
       // now-playing bar. Terminal stops arrive via tts-session-ended.
       let mapped: 'playing' | 'paused' | null = null;
       if (state === 'playing') mapped = 'playing';
-      else if (state.includes('paused')) mapped = 'paused';
+      else if (state === 'waiting' || state.includes('paused')) mapped = 'paused';
       if (!mapped || mapped === this.#lastRelayedState) return;
       this.#lastRelayedState = mapped;
       // Before the relay: the reading tracker stands down on this same event,

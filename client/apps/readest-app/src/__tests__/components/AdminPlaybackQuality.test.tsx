@@ -138,6 +138,28 @@ test('filters incidents by evidence category and non-recovery and renders author
   await waitFor(() => expect(load).toHaveBeenLastCalledWith('incidents', { limit: 25, cursor: 'detail-next' }, incident.event_id));
 });
 
+test('links to diagnostics from the session timeline and offers an incident filter', async () => {
+  const { event_id, session_id, book_id, book_title, username, chapter_ordinal, at, mode, source, offset_ms } = incident;
+  const diagnostic: QualityIncident = {
+    event_id, session_id, book_id, book_title, username, chapter_ordinal, at, mode, source, offset_ms,
+    kind: 'prefetch_failure', duration_ms: 0, confidence: 'observed',
+  };
+  const load = vi.fn<Load>(async (section, _query, id) => ({ ...metadata,
+    session: section === 'sessions' ? session : undefined,
+    events: section === 'sessions' ? [diagnostic, { ...diagnostic, event_id: 'visibility', kind: 'background' }] : undefined,
+    incident: section === 'incidents' && id ? diagnostic : undefined,
+    incidents: section === 'incidents' && !id ? [diagnostic] : undefined,
+  }));
+  mount('#playback-quality/sessions/session%2Fone', load);
+  expect(await screen.findByRole('cell', { name: '进入后台' })).toBeTruthy();
+  expect(screen.getAllByRole('link', { name: '查看诊断详情' })).toHaveLength(1);
+  navigate('查看诊断详情');
+  expect(await screen.findByText(/客户端检测到预取失败/)).toBeTruthy();
+  expect(screen.queryByRole('heading', { name: '请求阶段耗时' })).toBeNull();
+  navigate('返回卡顿分析');
+  expect(await screen.findByRole('option', { name: '音频预取失败' })).toHaveProperty('value', 'prefetch_failure');
+});
+
 test('polls live only while visible, marks stale reports, and retains recent buffer snapshots', async () => {
   vi.useFakeTimers();
   vi.setSystemTime(new Date('2026-12-04T01:05:00Z'));

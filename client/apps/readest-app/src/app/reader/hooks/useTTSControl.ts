@@ -73,6 +73,7 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
   const [ttsLang, setTtsLang] = useState<string>('en');
   const [isPlaying, setIsPlaying] = useState(false);
   const [isPaused, setIsPaused] = useState(false);
+  const [isWaiting, setIsWaiting] = useState(false);
   const [showIndicator, setShowIndicator] = useState(false);
   const [showBackToCurrentTTSLocation, setShowBackToCurrentTTSLocation] = useState(false);
 
@@ -176,17 +177,19 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
     }
     const ttsController = ttsControllerRef.current;
     if (!ttsController) return;
-    if (ttsController.state === 'playing') {
+    if (ttsController.state === 'playing' || ttsController.state === 'waiting') {
       setIsPlaying(false);
       setIsPaused(true);
       emitPlaybackState('paused');
       await ttsController.pause();
     } else {
-      if (!hasPrivateBookshelfTTSClient()) {
-        setIsPlaying(true);
-        setIsPaused(false);
-        emitPlaybackState('playing');
+      if (hasPrivateBookshelfTTSClient()) {
+        await ttsController.start();
+        return;
       }
+      setIsPlaying(true);
+      setIsPaused(false);
+      emitPlaybackState('playing');
       if (ttsController.state === 'paused') {
         await ttsController.resume();
       } else {
@@ -259,6 +262,7 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
       setTtsController(null);
       setIsPlaying(false);
       setIsPaused(false);
+      setIsWaiting(false);
       setShowIndicator(false);
       setShowBackToCurrentTTSLocation(false);
       setTTSEnabled(bookKey, false);
@@ -314,10 +318,12 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
         setShowIndicator(true);
         setTtsClientsInitialized(true);
         setTTSEnabled(bookKey, true);
+        const waiting = controller.state === 'waiting';
         const paused = controller.state.includes('paused');
-        setIsPlaying(!paused);
+        setIsPlaying(!paused && !waiting);
         setIsPaused(paused);
-        emitPlaybackState(paused ? 'paused' : 'playing');
+        setIsWaiting(waiting);
+        emitPlaybackState(paused || waiting ? 'paused' : 'playing');
         if (ttsSessionManager.getStopAtChapterEnd()) {
           setTimeoutOption(TTS_STOP_AT_CHAPTER_END);
           setTimeoutTimestamp(0);
@@ -332,6 +338,10 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
             ...mediaBook(bookKey, bookData.book),
             metadataMode: getViewSettings(bookKey)?.ttsMediaMetadata ?? 'sentence',
             getSectionLabel: () => getProgress(bookKey)?.sectionLabel,
+            privateWebPlayback: hasPrivateBookshelfTTSClient(),
+            stopPlayback: hasPrivateBookshelfTTSClient()
+              ? () => ttsSessionManager.stopController(getBookHashFromKey(bookKey), controller, 'user')
+              : undefined,
           });
         }
         await controller.attachView(view, {
@@ -615,7 +625,13 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
     // ignored; terminal stops arrive via explicit stop paths.
     const handleStateChange = (e: Event) => {
       const { state } = (e as CustomEvent<{ state: string }>).detail;
-      if (state === 'playing') {
+      setIsWaiting(state === 'waiting');
+      if (state === 'waiting') {
+        setIsPlaying(false);
+        setIsPaused(false);
+        playbackStateRef.current = 'paused';
+        stopPageFollow();
+      } else if (state === 'playing') {
         setIsPlaying(true);
         setIsPaused(false);
         playbackStateRef.current = 'playing';
@@ -840,6 +856,7 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
       setTtsController(null);
       setIsPlaying(false);
       setIsPaused(false);
+      setIsWaiting(false);
       emitPlaybackState('stopped');
       onRequestHidePanel?.();
       setShowIndicator(false);
@@ -921,13 +938,7 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
       }
 
       try {
-        // Gesture-path audio unlocks, BEFORE any network/plugin await: WebKit
-        // rejects AudioContext.resume() outside the user-gesture window, and
-        // speak() itself only runs after preprocessing and preload fetches.
-        // The private player takes this element for actual media. A looping unlock clip
-        // competes with the chapter clock in WebKit's Now Playing session.
-        unblockAudio(!hasPrivateBookshelfTTSClient());
-        void ensureSharedAudioContext();
+        const privateWebPlayback = hasPrivateBookshelfTTSClient();
         // No use_background_audio here: on iOS the native-tts media session
         // claims the audio session itself on activation (non-mixable
         // .playback/.spokenAudio). The old call set .mixWithOthers, which
@@ -958,7 +969,15 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
           ...mediaBook(bookKey, bookData.book),
           metadataMode: viewSettings.ttsMediaMetadata ?? 'sentence',
           getSectionLabel: () => getProgress(bookKey)?.sectionLabel,
+          privateWebPlayback,
+          stopPlayback: privateWebPlayback
+            ? () => ttsSessionManager.stopController(getBookHashFromKey(bookKey), ttsController, 'user')
+            : undefined,
         });
+        // Unlock in the original gesture, after replacing any prior session.
+        // The private player can reuse this element for actual media.
+        unblockAudio(!privateWebPlayback);
+        void ensureSharedAudioContext();
         // Reflect a standing "End of Chapter" preference (or an already-armed
         // numeric timer) on the button immediately, rather than waiting for
         // the next stop/reattach cycle to notice it.
@@ -1005,8 +1024,10 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
                 : view.tts?.start();
         if (ssml) {
           const lang = parseSSMLLang(ssml, primaryLang) || 'en';
-          setIsPlaying(true);
-          emitPlaybackState('playing');
+          if (!privateWebPlayback) {
+            setIsPlaying(true);
+            emitPlaybackState('playing');
+          }
           setTtsLang(lang);
 
           ttsController.setLang(lang);
@@ -1112,17 +1133,19 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
     const ttsController = ttsControllerRef.current;
     if (!ttsController) return;
 
-    if (isPlaying) {
+    if (ttsController.state === 'playing' || ttsController.state === 'waiting') {
       setIsPlaying(false);
       setIsPaused(true);
       emitPlaybackState('paused');
       await ttsController.pause();
     } else if (isPaused) {
-      if (!hasPrivateBookshelfTTSClient()) {
-        setIsPlaying(true);
-        setIsPaused(false);
-        emitPlaybackState('playing');
+      if (hasPrivateBookshelfTTSClient()) {
+        await ttsController.start();
+        return;
       }
+      setIsPlaying(true);
+      setIsPaused(false);
+      emitPlaybackState('playing');
       // start for forward/backward/setvoice-paused
       // set rate don't pause the tts
       if (ttsController.state === 'paused') {
@@ -1131,7 +1154,7 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
         await ttsController.start();
       }
     }
-  }, [bookKey, handleStop, isPlaying, isPaused]);
+  }, [bookKey, handleStop, isPaused]);
 
   const handleBackward = useCallback(async (byMark = false) => {
     const ttsController = ttsControllerRef.current;
@@ -1206,6 +1229,10 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
       applyRateScaledGaps(rate);
       const ttsController = ttsControllerRef.current;
       if (!ttsController) return;
+      if (hasPrivateBookshelfTTSClient()) {
+        await ttsController.setRate(rate);
+        return;
+      }
       // Native MO / Edge AVPlayer can change rate without tearing down the
       // session. stop→start on continuous narration was racing the rate
       // invoke and often left playback at the old speed.
@@ -1240,8 +1267,8 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
         await privateClient.setVoice(voice);
         return;
       }
-      const wasPlaying = controller.state === 'playing';
-      if (wasPlaying) await controller.stop();
+      const wasPlaying = controller.state === 'playing' || controller.state === 'waiting';
+      if (wasPlaying && !privateClient) await controller.stop();
       if (!isCurrent(controller)) return;
       await controller.setVoice(voice, lang);
       if (wasPlaying && isCurrent(controller)) await controller.start();
@@ -1309,6 +1336,7 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
   return {
     isPlaying,
     isPaused,
+    isWaiting: isWaiting && ttsController !== null,
     ttsLang,
     ttsClientsInited,
     isTTSActive: ttsController !== null,

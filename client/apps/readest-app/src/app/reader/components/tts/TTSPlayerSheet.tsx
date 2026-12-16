@@ -8,8 +8,6 @@ import {
   MdKeyboardArrowRight,
   MdKeyboardDoubleArrowLeft,
   MdKeyboardDoubleArrowRight,
-  MdOutlinePause,
-  MdPlayArrow,
   MdOutlineFileDownload,
   MdChevronRight,
 } from 'react-icons/md';
@@ -35,6 +33,7 @@ import { getLocale } from '@/utils/misc';
 import { formatPlaybackTime } from '@/utils/time';
 import Dialog from '@/components/Dialog';
 import { TTSPlaybackInfo } from './usePlaybackInfo';
+import TTSPlayPauseButton from './TTSPlayPauseButton';
 import { useCountdownLabel } from './useCountdownLabel';
 import TTSScrubber from './TTSScrubber';
 import SpeedRuler, { formatRate } from './SpeedRuler';
@@ -71,6 +70,7 @@ type TTSPlayerSheetProps = {
   isOpen: boolean;
   ttsLang: string;
   isPlaying: boolean;
+  isWaiting?: boolean;
   hasTimeline: boolean;
   timeoutOption: number;
   timeoutTimestamp: number;
@@ -272,6 +272,7 @@ const TTSPlayerSheet = ({
   isOpen,
   ttsLang,
   isPlaying,
+  isWaiting,
   hasTimeline,
   timeoutOption,
   timeoutTimestamp,
@@ -569,14 +570,13 @@ const TTSPlayerSheet = ({
             >
               <MdKeyboardArrowLeft size={iconSize28} />
             </button>
-            <button
-              type='button'
+            <TTSPlayPauseButton
               className='btn btn-primary btn-circle mx-2 h-14 min-h-14 w-14'
-              aria-label={isPlaying ? _('Pause') : _('Play')}
-              onClick={onTogglePlay}
-            >
-              {isPlaying ? <MdOutlinePause size={iconSize32} /> : <MdPlayArrow size={iconSize32} />}
-            </button>
+              isPlaying={isPlaying}
+              isWaiting={isWaiting}
+              onTogglePlay={onTogglePlay}
+              iconSize={iconSize32}
+            />
             <button
               type='button'
               className='rounded-full p-2'

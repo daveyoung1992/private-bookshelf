@@ -383,8 +383,8 @@ hygiene / `docker compose config` 通过。
 - `HeaderBar`、页脚、侧栏、设置、选区工具、字体和全局样式按私有模式
   限制依赖外部服务或独立宿主的入口。Reader 页面配置资源策略，取书、
   进度及音频走用户配置的自有 API。
-- `TTSController` 根据显式注册选择私有模式。分角色模式读取 Foliate 朗读标记的原文 Range，发送经整章核对的正文坐标。`vendor/foliate-js/tts.js` 增加只读 `getRangeForMark()` 和 `peekNextBlock()`，分别复制定位范围和预览同章下一段，保留当前游标。私有模式下 `useTTSControl` 选择当前音色时保留现有会话，并向 `TTSPlayerSheet` 提供可按名称、语言和供应商搜索的托管目录。私有宿主映射完整服务端书 ID，
-  串行使用 `PrivateBookshelfTTSClient`。引擎不可用时结束本次播放；未注册
+- `TTSController` 根据显式注册选择私有模式。分角色模式读取 Foliate 朗读标记的原文 Range，发送经整章核对的正文坐标。`vendor/foliate-js/tts.js` 增加只读 `getRangeForMark()`、`peekNextBlock()` 和 `peekNextBlocks()`，用于复制定位范围、预览同章下一段或依次读取同章后续段落，保留当前游标。私有模式下 `useTTSControl` 选择当前音色时保留现有会话，并向 `TTSPlayerSheet` 提供可按名称、语言和供应商搜索的托管目录。私有宿主映射完整服务端书 ID，
+  `TTSClient.ts` 的可选能力允许 `TTSController.ts` 将同章相邻标记交给 `PrivateBookshelfTTSClient` 连续调度。实际播出时才推进原文游标。引擎不可用时结束本次播放；未注册
   的宿主保持原引擎选择。相关更改在本仓，vendor 锁定版本沿用前述记录。
 
 ## P5 私有书架连续听书
@@ -392,8 +392,8 @@ hygiene / `docker compose config` 通过。
 - 系统媒体卡片由 `ttsMediaBridge.ts` 统一发布，移除旧的 `utils/ttsMetadata.ts` 映射和阅读器固定图标。更新 `TTSController.ts`、朗读标记类型和 `useTTSControl.ts`，让当前录音提供章节与正文。私有宿主通过书籍权限接口读取封面，在浏览器内生成独立缩略图，不把书库地址和凭据交给系统播放器。
 
 - 私有协议新增章节会话、带鉴权的 WAV 范围读取、时间轴、播放覆盖和代次关闭。`services/privateBookshelf/` 的适配器在明确启用时按已发布录音清单播放，未满足条件继续逐段朗读。
-- 私有阅读器在 `TTSPlayerSheet.tsx` 依据实际章节时间轴显示整章或逐段播放，失效登录要求回书架登录。
+- 私有阅读器在 `TTSPlayerSheet.tsx` 依据实际章节时间轴显示整章或逐段播放，失效登录要求回书架登录。`TTSControl.tsx`、`TTSMiniPlayer.tsx` 和 `TTSPlayerSheet.tsx` 通过 `TTSPlayPauseButton.tsx` 共用等待态指示及暂停操作。`TTSSessionManager.ts` 将等待音频与实际播放分开，控制器和系统媒体桥使用连续队列的输出时钟。
 - `useTTSControl.ts` 与 `TTSController.ts` 在异步初始化、切换和停止时检查启动代次。私有播放适配层以实际开始播放、媒体时钟和倍速上报活动，预取不推进库存位置。
 - 播放体验监测通过 `app/reader/hooks/useTTSControl.ts` 和 `services/tts/TTSController.ts` 将起播意图时间、定位与停止信号传给私有朗读客户端。时钟采样与批量上报留在私有适配层，依赖本站能力开关。
-- 上游 `services/tts/TTSController.ts` 与 `ttsMediaBridge.ts` 接入私有章节时钟、章末切换、倍速、暂停和控制中心定位，私有阅读器只用一次短音频解锁播放，随后将同一元素交给配音播放，移除重新启动静音循环的逻辑。系统位置接口暂停时也使用非零速率。
+- 上游 `services/tts/TTSController.ts` 与 `ttsMediaBridge.ts` 接入私有章节时钟、章末切换、倍速、暂停和控制中心定位，私有阅读器通过用户手势解锁媒体元素和 Web Audio，浏览器支持时声明 `playback` 音频会话，处理中断和恢复后的状态同步。`services/playback/playbackSource.ts` 提供可选的恢复中状态，供系统控件区分用户再次暂停和重复播放。系统位置接口暂停时也使用非零速率。
 - `app/reader/hooks/useTTSControl.ts`、`app/reader/components/tts/usePlaybackInfo.ts` 和 `TTSScrubber.tsx` 复用原界面，处理精确时钟更新、跟随正文、取消拖动和跨设备冲突。显式注册边界及三个 vendor 版本不变。阅读器增加同源渐进播放，`public/reader-audio-sw.js` 只转发页面登记的 WAV，权限由书架 API 逐次检查。临时媒体地址和凭据仅在当前会话使用，不引入离线缓存或第三方播放库。

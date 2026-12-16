@@ -2,28 +2,36 @@ import { WebAudioPlayer } from '../tts/WebAudioPlayer';
 import { waitForSpeech } from './speechLookahead';
 import { audioOutputTime, type QualityMedia } from './playbackQuality';
 
-const SAMPLE_RATE = 24_000;
+export const SAMPLE_RATE = 24_000;
 const SLICE_FRAMES = SAMPLE_RATE / 10;
 const MAX_SCHEDULED_SLICES = 8;
 const START_LEAD_SECONDS = 0.04;
 
 let sharedPlayer: WebAudioPlayer | undefined;
+let sharedPcmContext: AudioContext | undefined;
+
+export function getAlreadyRunningPcmContext(): AudioContext | undefined {
+  return sharedPcmContext?.state === 'running' ? sharedPcmContext : undefined;
+}
 
 /** Reader's play gesture already warms this context via ensureSharedAudioContext. */
-export async function getRunningPcmContext(): Promise<AudioContext | undefined> {
+export async function getRunningPcmContext(timeoutMs = 150): Promise<AudioContext | undefined> {
   if (typeof AudioContext === 'undefined' || typeof ReadableStream === 'undefined' ||
     typeof navigator === 'undefined' || !navigator.userActivation?.hasBeenActive) return undefined;
   try {
     sharedPlayer ??= new WebAudioPlayer();
     // A browser that blocks autoplay can leave resume() pending indefinitely.
-    const context = await waitForSpeech(sharedPlayer.ensureContext(), AbortSignal.timeout(150));
-    return context.state === 'running' ? context as AudioContext : undefined;
+    const ready = sharedPlayer.ensureContext().then(context => {
+      sharedPcmContext = context as AudioContext;
+    });
+    await waitForSpeech(ready, AbortSignal.timeout(timeoutMs));
+    return getAlreadyRunningPcmContext();
   } catch {
     return undefined;
   }
 }
 
-class PcmDecoder {
+export class PcmDecoder {
   private lowByte?: number;
 
   *decode(bytes: Uint8Array): Generator<Float32Array<ArrayBuffer>> {

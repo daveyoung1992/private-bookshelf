@@ -373,16 +373,20 @@ export class TTS {
             this.#ranges = new Map(entries)
             return [ssml, range]
         })
-        this.#previewNext = after => {
-            const { value: range } = getBlocks(doc, nodeFilter, after).next()
-            if (!range) return
-            const { entries, ssml } = fragmentWithMarks(range)
-            return { ssml: this.#speak(ssml), ranges: new Map(entries) }
+        const tts = this
+        this.#previewNext = function* (after) {
+            for (const range of getBlocks(doc, nodeFilter, after)) {
+                const { entries, ssml } = fragmentWithMarks(range)
+                yield { ssml: tts.#speak(ssml), ranges: new Map(entries) }
+            }
         }
     }
-    peekNextBlock() {
+    *peekNextBlocks() {
         const current = this.#list.currentValue()
-        if (current) return this.#previewNext(current)
+        if (current) yield* this.#previewNext(current)
+    }
+    peekNextBlock() {
+        for (const block of this.peekNextBlocks()) return block
     }
     #getMarkElement(doc, mark) {
         if (!mark) return null

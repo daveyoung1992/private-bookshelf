@@ -1,7 +1,8 @@
 import { Fragment, useEffect, useState } from 'react';
 import { Disclosure, DisclosureButton, DisclosurePanel } from '@headlessui/react';
-import type {
-  QualityEvent, QualityIncident, QualityReport, QualitySession, QualitySource, QualityStats,
+import {
+  playbackDiagnosticIncidentKinds, type QualityEvent, type QualityIncident,
+  type QualityReport, type QualitySession, type QualitySource, type QualityStats,
 } from '@/services/privateBookshelf/qualityTypes';
 import { audioJobsHref } from './AdminAudioUi';
 import { ttsAccountHref } from './AdminTtsUi';
@@ -16,6 +17,9 @@ export const qualityEvents = {
   start: '开始起播', first_audio: '首声', resume: '恢复播放', pause: '暂停', seek: '主动跳转',
   handover: '片段交接', chapter_change: '跨章', stall: '段内卡顿', interruption: '异常中断', end: '结束',
   gap: '监测缺口', buffer_low: '缓冲低点',
+  web_audio_fallback: 'Web Audio 初始化降级', background: '进入后台', foreground: '回到前台',
+  system_interruption: '系统音频中断', clock_stall: '播放时钟停滞', media_state_desync: '媒体状态失步',
+  prefetch_failure: '音频预取失败', inventory_recovery: '音频库存恢复',
 } satisfies Record<QualityEvent['kind'], string>;
 export const qualityReasons: Readonly<Record<string, string>> = {
   network: '传输或接收', decode: '解码', provider: '供应商', capacity: '等待合成并发', empty: '库存缺货',
@@ -27,6 +31,14 @@ const states = {
   starting: '等待首声', playing: '正在播放', waiting: '等待音频', paused: '已暂停', ended: '已结束', error: '异常中断', lost: '失联',
 } satisfies Record<QualitySession['state'], string>;
 const confidence = { observed: '直接观测', inferred: '推测', unknown: '未知' };
+const diagnosticIncidents = new Set<QualityEvent['kind']>(playbackDiagnosticIncidentKinds);
+const diagnosticDescriptions: Partial<Record<QualityEvent['kind'], string>> = {
+  web_audio_fallback: 'Web Audio 初始化失败，播放器切换到备用播放路径。',
+  system_interruption: '客户端检测到系统音频中断。',
+  clock_stall: '客户端检测到播放时钟停止推进。可结合会话时间线查看停滞前后的播放状态。',
+  media_state_desync: '客户端检测到媒体状态与播放器预期不一致。',
+  prefetch_failure: '客户端检测到预取失败。请结合会话时间线核对后续音频是否就绪。',
+};
 
 function reasonLabel(reason: string | null | undefined) {
   return reason && Object.hasOwn(qualityReasons, reason) ? qualityReasons[reason] : '未知';
@@ -246,9 +258,9 @@ export function QualitySessionDetail({ session, events, incidentHref }: {
           <td>{qualityEvents[event.kind] ?? '未知节点'}</td><td>第 {event.chapter_ordinal} 项</td>
           <td>{milliseconds(event.duration_ms)}</td><td>{seconds(event.local_buffer_ms)}</td>
           <td>{event.reason && reasonLabel(event.reason)}{event.recovered != null && <> · {recovery(event.recovered)}</>}
-            {(event.kind === 'interruption' || (event.kind === 'first_audio' && event.duration_ms >= (event.source === 'shared' ? 2000 : 6000)) ||
+            {(diagnosticIncidents.has(event.kind) || event.kind === 'interruption' || (event.kind === 'first_audio' && event.duration_ms >= (event.source === 'shared' ? 2000 : 6000)) ||
               (event.duration_ms >= 500 && ['handover', 'chapter_change', 'stall'].includes(event.kind))) && <><br />
-              <a href={incidentHref(event)}>查看卡顿详情</a></>}</td>
+              <a href={incidentHref(event)}>{diagnosticIncidents.has(event.kind) ? '查看诊断详情' : '查看卡顿详情'}</a></>}</td>
         </tr>)}
       </AdminTable> : <AdminEmpty>暂无时间线节点，历史明细到期后仅保留会话摘要。</AdminEmpty>}
     </section>
@@ -292,6 +304,7 @@ export function QualityIncidentDetail({ incident, sessionHref, bookAvailable }: 
   bookAvailable: (id: string) => boolean;
 }) {
   if (!incident) return <section className='pbs-admin-panel'><AdminEmpty>暂无卡顿明细，历史明细可能已到期。</AdminEmpty></section>;
+  const diagnostic = diagnosticDescriptions[incident.kind];
   const attempts = incident.attempt_ids ?? [];
   const stages = [
     { label: '客户端请求', durationMs: incident.request_ms },
@@ -304,9 +317,12 @@ export function QualityIncidentDetail({ incident, sessionHref, bookAvailable }: 
     <section className='pbs-admin-panel pbs-admin-stack'>
       <h2>{qualityEvents[incident.kind] ?? '未知阶段'} · {incident.book_title}</h2>
       <p>{incident.username} · 第 {incident.chapter_ordinal} 项 · {qualityModes[incident.mode] ?? '未知模式'} · {sourceLabel(incident.source)}</p>
-      <p>发生于 <QualityTime value={incident.at} /> · 会话偏移 {seconds(incident.offset_ms)} · 持续 {milliseconds(incident.duration_ms)}</p>
-      <p>本地缓冲 {seconds(incident.local_buffer_ms)} · 计划停顿 {milliseconds(incident.planned_ms)}</p>
-      <p>原因 {reasonLabel(incident.reason)} · 证据 {confidence[incident.confidence]} · 恢复情况 {recovery(incident.recovered)}</p>
+      <p>发生于 <QualityTime value={incident.at} /> · 会话偏移 {seconds(incident.offset_ms)}
+        {!diagnostic && <> · 持续 {milliseconds(incident.duration_ms)}</>}</p>
+      {diagnostic ? <><p>{diagnostic}</p><p>证据 {confidence[incident.confidence]}</p></> : <>
+        <p>本地缓冲 {seconds(incident.local_buffer_ms)} · 计划停顿 {milliseconds(incident.planned_ms)}</p>
+        <p>原因 {reasonLabel(incident.reason)} · 证据 {confidence[incident.confidence]} · 恢复情况 {recovery(incident.recovered)}</p>
+      </>}
       <nav className='pbs-admin-actions' aria-label='相关管理记录'>
         <a href={sessionHref(incident.session_id)}>查看会话</a>
         {bookAvailable(incident.book_id) && <a href={audioJobsHref(incident.book_id)}>查看音频库存</a>}
@@ -315,7 +331,7 @@ export function QualityIncidentDetail({ incident, sessionHref, bookAvailable }: 
         {incident.account_id && <a href={ttsAccountHref(incident.account_id)}>查看供应商详情</a>}
       </nav>
     </section>
-    <section className='pbs-admin-panel pbs-admin-stack'>
+    {!diagnostic && <><section className='pbs-admin-panel pbs-admin-stack'>
       <h2>请求阶段耗时</h2>
       <p>{explainWait(incident)}</p>
       <QualityTimings stages={stages} />
@@ -326,6 +342,6 @@ export function QualityIncidentDetail({ incident, sessionHref, bookAvailable }: 
       {attempts.length ? <AdminTable headings={['合成尝试 ID']}>
         {attempts.map((id) => <tr key={id}><td><code>{id}</code></td></tr>)}
       </AdminTable> : <AdminEmpty>暂无关联的合成尝试。</AdminEmpty>}
-    </section>
+    </section></>}
   </>;
 }

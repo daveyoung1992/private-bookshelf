@@ -27,8 +27,18 @@ const UUID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/iu;
 const MODES = ['chapter', 'cast', 'single', 'pcm', 'web_audio'] as const;
 const STATES = ['starting', 'playing', 'waiting', 'paused', 'ended', 'error'] as const;
 const SOURCES = ['shared', 'live', 'unknown'] as const;
+export const PLAYBACK_DIAGNOSTIC_INCIDENT_KINDS = [
+  'web_audio_fallback', 'system_interruption', 'clock_stall', 'media_state_desync', 'prefetch_failure',
+] as const;
+const DIAGNOSTIC_KINDS = [
+  ...PLAYBACK_DIAGNOSTIC_INCIDENT_KINDS, 'background', 'foreground', 'inventory_recovery',
+] as const;
+export function isPlaybackDiagnostic(kind: unknown) {
+  return oneOf(DIAGNOSTIC_KINDS, kind);
+}
+
 const KINDS = ['start', 'first_audio', 'resume', 'pause', 'seek', 'handover', 'chapter_change', 'stall',
-  'interruption', 'end', 'gap', 'buffer_low'] as const;
+  'interruption', 'end', 'gap', 'buffer_low', ...DIAGNOSTIC_KINDS] as const;
 const REASONS = ['network', 'decode', 'provider', 'capacity', 'empty', 'system', 'auth', 'unknown', 'user',
   'completed', 'canceled', 'ready', 'timeout', 'quota', 'slow_start'] as const;
 
@@ -157,6 +167,8 @@ function normalizeEvent(value: unknown, batchOffset: number, seen: Set<string>):
   if (!int(value.offset_ms, batchOffset)) invalid();
   if (!int(value.duration_ms, MAX_OFFSET_MS)) invalid();
   if (value.offset_ms + value.duration_ms > batchOffset + 1) invalid();
+  if (isPlaybackDiagnostic(value.kind) &&
+      (Object.keys(value).length !== EVENT_REQUIRED.length || value.duration_ms !== 0)) invalid();
   let reason: Reason | null = null;
   if (present(value, 'reason')) {
     if (!oneOf(REASONS, value.reason)) invalid();
@@ -353,7 +365,7 @@ function defaultDaily(day: string, mode: string, source: string, now: number): D
 }
 
 function eventConfidence(event: QualityEvent): 'observed' | 'inferred' | 'unknown' {
-  if (event.delivery_id) return 'observed';
+  if (isPlaybackDiagnostic(event.kind) || event.delivery_id) return 'observed';
   if (event.local_buffer_ms !== null || event.request_ms !== null || event.decode_ms !== null ||
       event.planned_ms !== null) return 'inferred';
   return 'unknown';

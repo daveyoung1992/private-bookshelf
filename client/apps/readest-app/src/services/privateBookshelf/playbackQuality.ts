@@ -1,4 +1,20 @@
-import type { QualityBatch, QualityEvent, QualityMode, QualitySource, QualityState } from './qualityTypes';
+import {
+  playbackDiagnosticKinds, type PlaybackDiagnosticKind, type QualityBatch, type QualityEvent,
+  type QualityMode, type QualitySource, type QualityState,
+} from './qualityTypes';
+
+export type { PlaybackDiagnosticKind } from './qualityTypes';
+type DiagnosticEmitter = (kind: PlaybackDiagnosticKind) => void;
+let activeDiagnosticEmitter: DiagnosticEmitter | undefined;
+
+export function emitPlaybackDiagnostic(kind: PlaybackDiagnosticKind): void {
+  activeDiagnosticEmitter?.(kind);
+}
+
+/** Capture before starting asynchronous work so late results stay scoped to its session. */
+export function capturePlaybackDiagnosticEmitter(): DiagnosticEmitter | undefined {
+  return activeDiagnosticEmitter;
+}
 
 const SAMPLE_MS = 350;
 const BATCH_MS = 30_000;
@@ -92,6 +108,7 @@ export function playbackQualityError(error: unknown): Reason {
 /** Observes media, with its own bounded queue and no dependency on business activity writes. */
 export class PlaybackQuality {
   private id = '';
+  private diagnosticEmitter?: DiagnosticEmitter;
   private generation = 1;
   private seq = 0;
   private startedAt = 0;
@@ -144,6 +161,11 @@ export class PlaybackQuality {
     this.sampledAt = this.now();
     this.hiddenAt = this.hidden() ? this.sampledAt : undefined;
     this.event('start', at);
+    const emit: DiagnosticEmitter = kind => {
+      if (activeDiagnosticEmitter === emit && playbackDiagnosticKinds.includes(kind)) this.event(kind, this.now());
+    };
+    activeDiagnosticEmitter = this.diagnosticEmitter = emit;
+    if (this.hiddenAt !== undefined) this.event('background', this.hiddenAt);
     this.arm();
     if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       window.addEventListener('pagehide', this.pagehide);
@@ -173,16 +195,15 @@ export class PlaybackQuality {
   }
 
   private readonly visibility = () => {
-    if (this.hidden()) {
-      this.sample();
-      this.hiddenAt = this.now();
-      this.flush();
-      this.disarm();
-    } else {
-      this.sample();
-      this.hiddenAt = undefined;
-      this.arm();
-    }
+    const hidden = this.hidden();
+    if (!this.id || hidden === (this.hiddenAt !== undefined)) return;
+    this.sample();
+    const at = this.now();
+    this.hiddenAt = hidden ? at : undefined;
+    this.event(hidden ? 'background' : 'foreground', at);
+    if (hidden || this.state === 'paused') this.flush();
+    if (hidden) this.disarm();
+    else this.arm();
   };
 
   private readonly pagehide = () => { this.sample(); this.flush(true); };
@@ -332,6 +353,8 @@ export class PlaybackQuality {
     this.state = failed ? 'error' : 'ended';
     this.event(failed ? 'interruption' : 'end', at, 0, { reason, delivery_id: deliveryId });
     this.flush();
+    if (activeDiagnosticEmitter === this.diagnosticEmitter) activeDiagnosticEmitter = undefined;
+    this.diagnosticEmitter = undefined;
     this.id = '';
     this.played = this.observed = 0;
     this.unit = this.lastEnd = this.intent = this.pausedAt = undefined;

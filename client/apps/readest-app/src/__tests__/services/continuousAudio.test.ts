@@ -1,0 +1,132 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { ContinuousAudio } from '@/services/privateBookshelf/continuousAudio';
+
+class Source {
+  buffer?: AudioBuffer;
+  playbackRate = { value: 1 };
+  onended: (() => void) | null = null;
+  connect = vi.fn();
+  disconnect = vi.fn();
+  start = vi.fn<(when: number, offset: number) => void>();
+  stop = vi.fn();
+}
+
+class Context extends EventTarget {
+  currentTime = 0;
+  state: AudioContextState = 'running';
+  destination = {};
+  sources: Source[] = [];
+  resume = vi.fn(async () => { this.state = 'running'; });
+  createBufferSource() {
+    const source = new Source();
+    this.sources.push(source);
+    return source;
+  }
+  moveTo(time: number) {
+    const elapsed = time - this.currentTime;
+    this.currentTime = time;
+    return vi.advanceTimersByTimeAsync(Math.round(elapsed * 1000));
+  }
+}
+
+const buffer = (duration: number) => ({ duration }) as AudioBuffer;
+const events = () => ({ playing: vi.fn(), advance: vi.fn(), sample: vi.fn(), ended: vi.fn() });
+
+function setup(rate = 1) {
+  const context = new Context();
+  const abort = new AbortController();
+  const interrupted = vi.fn();
+  const state = vi.fn();
+  const player = new ContinuousAudio(context as unknown as AudioContext, abort.signal, rate, interrupted, state);
+  return { context, abort, player, interrupted, state };
+}
+
+describe('ContinuousAudio', () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  it('starts adjacent sources on the audio clock and reports each mark when its audio starts', async () => {
+    const { context, player, state } = setup(2);
+    const first = events();
+    const second = events();
+    const third = events();
+    player.appendBuffer(buffer(4), true, 0, first);
+    player.appendBuffer(buffer(2), false, 0, second);
+    player.appendBuffer(buffer(1), true, 0.3, third);
+    expect(context.sources.map(source => source.start.mock.calls[0]?.[0])).toEqual([0.04, 2.04, 4.34]);
+    expect(first.playing).not.toHaveBeenCalled();
+    await context.moveTo(0.04);
+    expect(first.playing).toHaveBeenCalledOnce();
+    expect(first.playing.mock.calls[0]?.[0]()).toEqual({ position: 0, rate: 2, bufferMs: 4500 });
+    expect(second.playing).not.toHaveBeenCalled();
+    await context.moveTo(2.04);
+    expect(first.advance).toHaveBeenCalledWith(2000);
+    expect(first.ended).toHaveBeenCalledExactlyOnceWith(true);
+    expect(second.playing).toHaveBeenCalledOnce();
+    await context.moveTo(4.04);
+    expect(second.ended).toHaveBeenCalledExactlyOnceWith(true);
+    expect(third.playing).not.toHaveBeenCalled();
+    await context.moveTo(4.34);
+    expect(third.playing).toHaveBeenCalledOnce();
+    const drained = player.drain();
+    await context.moveTo(4.84);
+    await drained;
+    expect(third.ended).toHaveBeenCalledExactlyOnceWith(true);
+    player.dispose();
+    expect(state).not.toHaveBeenCalledWith('paused');
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('wakes the producer as soon as the remaining playable time falls below the target', async () => {
+    const { context, player, abort } = setup();
+    for (let index = 0; index < 4; index++) {
+      await player.waitForCapacity();
+      player.appendBuffer(buffer(5), false, 0, events());
+    }
+    const refill = vi.fn();
+    const ready = player.waitForCapacity().then(refill);
+    await context.moveTo(2.039);
+    expect(refill).not.toHaveBeenCalled();
+    await context.moveTo(2.05);
+    await ready;
+    expect(refill).toHaveBeenCalledOnce();
+    expect(context.sources[0]?.onended).toBeTypeOf('function');
+    abort.abort();
+    for (const source of context.sources) {
+      expect(source.stop).toHaveBeenCalledOnce();
+      expect(source.disconnect).toHaveBeenCalledOnce();
+    }
+    await expect(player.waitForCapacity()).rejects.toMatchObject({ name: 'AbortError' });
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('keeps the audible offset and future gap through an interruption and rate change', async () => {
+    const { context, player, interrupted, abort } = setup();
+    const first = events();
+    const second = events();
+    player.appendBuffer(buffer(4), true, 0, first);
+    player.appendBuffer(buffer(2), true, 0.3, second);
+    await context.moveTo(1.04);
+    expect(first.playing).toHaveBeenCalledOnce();
+    context.state = 'interrupted';
+    context.dispatchEvent(new Event('statechange'));
+    expect(interrupted).toHaveBeenCalledOnce();
+    const paused = vi.fn();
+    const waiting = player.waitForCapacity().catch(paused);
+    await vi.advanceTimersByTimeAsync(20000);
+    expect(paused).not.toHaveBeenCalled();
+    player.setRate(2);
+    expect(await player.resume()).toBe(true);
+    await waiting;
+    expect(context.resume).toHaveBeenCalledOnce();
+    expect(context.sources[2]?.start).toHaveBeenCalledWith(1.08, 1);
+    expect(context.sources[3]?.start.mock.calls[0]?.[0]).toBeCloseTo(2.88);
+    expect(context.sources[2]?.playbackRate.value).toBe(2);
+    await context.moveTo(1.09);
+    expect(first.playing.mock.calls.map(([, , firstStart]) => firstStart)).toEqual([true, false]);
+    abort.abort();
+    expect(first.ended).toHaveBeenCalledExactlyOnceWith(false);
+    expect(second.playing).not.toHaveBeenCalled();
+    expect(second.ended).not.toHaveBeenCalled();
+  });
+});

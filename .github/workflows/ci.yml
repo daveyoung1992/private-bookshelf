@@ -123,6 +123,8 @@ jobs:
           node tests/e2e/tts-managed.mjs
           node tests/e2e/book-cast.mjs
           node tests/e2e/playback-prefetch.mjs
+          node tests/e2e/continuous-listening.mjs
+          PBS_TEST_IPHONE=1 node tests/e2e/continuous-listening.mjs
           node tests/e2e/mobile-listening.mjs
           node --experimental-transform-types tests/e2e/playback-quality.mjs
           node --experimental-transform-types tests/e2e/virtual-chapter.mjs

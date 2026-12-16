@@ -50,8 +50,9 @@ import {
   getPrivateBookshelfTTSClient,
   hasPrivateBookshelfTTSClient,
 } from '@/services/privateBookshelf/registerTTSClient';
-import { BOOK_CAST_VOICE, type PlaybackQualityIntent } from '@/services/privateBookshelf/PrivateBookshelfTTSClient';
+import { BOOK_CAST_VOICE, type CastMark, type PlaybackQualityIntent } from '@/services/privateBookshelf/PrivateBookshelfTTSClient';
 import { takeUnlockedAudio } from './ttsMediaBridge';
+import { emitPlaybackDiagnostic } from '@/services/privateBookshelf/playbackQuality';
 import { eventDispatcher } from '@/utils/event';
 import {
   PrivateBookshelfTTSUnavailableError,
@@ -73,7 +74,11 @@ type VirtualPlaybackInfo = {
   sessionId: string;
   playbackRate?: number;
 };
+type ContinuousPlaybackState = 'playing' | 'waiting' | 'paused';
+type ContinuousPlaybackInfo = Omit<VirtualPlaybackInfo, 'sessionId' | 'playbackRate'> & { playbackRate: number };
 type VirtualPlaybackClient = TTSClient & {
+  getContinuousPlaybackInfo?: () => ContinuousPlaybackInfo | null;
+  onContinuousState?: (state: ContinuousPlaybackState) => void;
   getVirtualPlaybackInfo?: () => VirtualPlaybackInfo | null;
   seekVirtualTime?: (seconds: number) => boolean;
   stepVirtualSentence?: (direction: -1 | 1) => boolean;
@@ -95,6 +100,7 @@ const TTS_NATIVE_SPEAK_MAX_CONSECUTIVE_ERRORS = 5;
 
 type TTSState =
   | 'stopped'
+  | 'waiting'
   | 'playing'
   | 'paused'
   | 'stop-paused'
@@ -121,8 +127,22 @@ export interface TTSViewBindings {
 
 type PrivateLookahead = { source: ViewTTS; raw: string } & (
   | { ssml: string; rangeMark?: never }
-  | { ssml?: never; rangeMark: { chapter: number; mark: string; range: Range } }
+  | { ssml?: never; rangeMark: CastMark }
 );
+
+type PreviewBlock = { ssml?: string; ranges: Map<string, Range> };
+const MAX_CONTINUOUS_MARKS = 24;
+
+function normalizeSSML(ssml: string) {
+  return ssml
+    .replace(/<emphasis[^>]*>([^<]+)<\/emphasis>/g, '$1')
+    .replace(/[–—]/g, ',')
+    .replace('<break/>', ' ')
+    .replace(/\.{3,}/g, '   ')
+    .replace(/……/g, '  ')
+    .replace(/\*/g, ' ')
+    .replace(/·/g, ' ');
+}
 
 // The cast endpoint renders the anchored server text, not transformed SSML.
 // Don't speculate on a mark altered by filters or proofreading rules.
@@ -213,6 +233,11 @@ export class TTSController extends EventTarget {
   #privatePauseEpoch = 0;
   #privatePauseRequested = false;
   #privateResume?: Promise<void>;
+  #continuousState?: ContinuousPlaybackState;
+  #privateVoiceChange?: Promise<void>;
+  #privateCompletedBlock = false;
+  #privateCompletedChapter?: number;
+  #privateStartRange?: Range;
   #virtualRange?: Range;
   #hiddenFollow?: AbortController;
   // View attachment: false while the session runs headless (book closed).
@@ -351,6 +376,7 @@ export class TTSController extends EventTarget {
   detachView(): void {
     this.#attached = false;
     this.#attachEpoch++;
+    this.#hiddenFollow?.abort();
     // The unmounted hook's closures read wiped stores; running them headless
     // crashes the speak loop (e.g. proofread preprocessing on a cleared
     // viewSettings). Severed here, rebound by attachView.
@@ -367,6 +393,21 @@ export class TTSController extends EventTarget {
     const epoch = ++this.#attachEpoch;
     const oldTts = this.#getTts();
     const sectionIndex = Math.max(this.#ttsSectionIndex, 0);
+
+    // An in-flight private batch holds ranges from this exact document. Keep
+    // its text source across view adoption and map highlights through CFIs.
+    if (this.#privateBookshelfMode && oldTts) {
+      this.view = view;
+      this.bookKey = bindings.bookKey;
+      this.preprocessCallback = bindings.preprocessCallback;
+      this.onSectionChange = bindings.onSectionChange;
+      this.#attached = true;
+      this.#tts = oldTts;
+      view.tts = oldTts;
+      this.reapplyCurrentHighlight();
+      this.redispatchPosition();
+      return;
+    }
 
     // Prep (no controller state mutated): resolve the section document from
     // the new view, preferring its rendered primary content.
@@ -423,11 +464,7 @@ export class TTSController extends EventTarget {
         const cfi = view.getCFI(sectionIndex, lastRange);
         const anchored = view.resolveCFI(cfi).anchor(doc);
         if (anchored) {
-          const ssml = newTts.from(anchored);
-          if (ssml && getPrivateBookshelfTTSClient(this.ttsClient)?.usesSpeechAnchor()) {
-            const mark = parseSSMLMarks(ssml).marks[0];
-            if (mark) newTts.setMark(mark.name);
-          }
+          newTts.from(anchored);
         }
       } catch (err) {
         console.warn('[TTS] attachView re-seed failed', err);
@@ -846,20 +883,10 @@ export class TTSController extends EventTarget {
     const currentSection = this.#getPrimaryContent();
     this.#hiddenFollow?.abort();
     this.#hiddenFollow = undefined;
-    if (currentSection?.index !== sectionIndex) {
-      if (virtual && typeof document !== 'undefined' && document.hidden && canCommit) {
-        // A hidden paginator may be waiting on animation frames indefinitely. Build the chapter
-        // document below and let the normal highlight/follow path catch up when visible again.
-        const follow = () => {
-          if (document.hidden) return;
-          document.removeEventListener('visibilitychange', follow);
-          if (this.#ttsSectionIndex === sectionIndex && !this.#terminated) {
-            this.onSectionChange?.(sectionIndex, true).then(() => this.reapplyCurrentHighlight()).catch(() => {});
-          }
-        };
-        this.#hiddenFollow = new AbortController();
-        document.addEventListener('visibilitychange', follow, { signal: this.#hiddenFollow.signal });
-      } else if (virtual) await this.onSectionChange?.(sectionIndex, true);
+    const needsFollow = currentSection?.index !== sectionIndex;
+    const followAfterCommit = virtual && this.#privateBookshelfMode;
+    if (needsFollow && !followAfterCommit) {
+      if (virtual) await this.onSectionChange?.(sectionIndex, true);
       else await this.onSectionChange?.(sectionIndex);
     }
 
@@ -889,6 +916,7 @@ export class TTSController extends EventTarget {
     if (existing && existing.doc === doc) {
       this.#tts = existing;
       this.view.tts = existing;
+      if (needsFollow && followAfterCommit) this.#followPrivateSection(sectionIndex);
       return true;
     }
 
@@ -929,9 +957,25 @@ export class TTSController extends EventTarget {
       granularity,
     );
     this.view.tts = this.#tts;
+    if (needsFollow && followAfterCommit) this.#followPrivateSection(sectionIndex);
     console.log(`[TTS] Initialized TTS for section ${sectionIndex}`);
 
     return true;
+  }
+
+  #followPrivateSection(sectionIndex: number) {
+    if (!this.#attached || !this.onSectionChange) return;
+    const follow = this.#hiddenFollow = new AbortController();
+    const { signal } = follow;
+    const navigate = () => {
+      if (document.hidden || signal.aborted) return;
+      document.removeEventListener('visibilitychange', navigate);
+      void this.onSectionChange?.(sectionIndex, true).then(() => {
+        if (!signal.aborted && this.#ttsSectionIndex === sectionIndex) this.reapplyCurrentHighlight();
+      }).catch(() => undefined);
+    };
+    if (document.hidden) document.addEventListener('visibilitychange', navigate, { signal });
+    else navigate();
   }
 
   // Rebuild the current section's mark source after switching between the
@@ -1158,14 +1202,54 @@ export class TTSController extends EventTarget {
       : null;
   }
 
+  getContinuousPlaybackInfo(): ContinuousPlaybackInfo | null {
+    if (!this.#privateBookshelfMode || this.#getVirtualPlaybackInfo()) return null;
+    return (this.ttsClient as VirtualPlaybackClient).getContinuousPlaybackInfo?.() ?? null;
+  }
+
+  refreshAfterForeground(): void {
+    if (this.terminated || this.state === 'stopped') return;
+    this.reapplyCurrentHighlight();
+    this.redispatchPosition();
+  }
+
   #bindPrivatePlaybackClient(client: VirtualPlaybackClient) {
     this.ttsClient = client;
     eventDispatcher.on('private-reading-progress-conflict', this.#handleProgressConflict);
+    const getContinuousPlaybackInfo = client.getContinuousPlaybackInfo?.bind(client);
+    if (getContinuousPlaybackInfo) {
+      client.onContinuousState = (state) => {
+        const signal = this.#currentSpeakAbortController?.signal;
+        if (client !== this.ttsClient || !signal || signal.aborted || this.#getVirtualPlaybackInfo()) return;
+        // Queue disposal can report paused while its clock has already disappeared.
+        // Keep playback intent through that handoff so a drained batch can advance.
+        if (state === 'paused' && !this.#privatePauseRequested && !getContinuousPlaybackInfo()) {
+          this.#continuousState = 'waiting';
+          this.state = 'waiting';
+          this.#dispatchPlaybackInfoChange();
+          return;
+        }
+        this.#continuousState = state;
+        if (this.#privatePauseRequested && state !== 'paused') {
+          if (state === 'playing') {
+            queueMicrotask(() => {
+              if (!signal.aborted && this.#privatePauseRequested && this.#continuousState === 'playing') {
+                void client.pause().catch((error) => this.error(error));
+              }
+            });
+          }
+          return;
+        }
+        if (state === 'paused' && this.state === 'playing') emitPlaybackDiagnostic('media_state_desync');
+        this.state = state;
+        this.#dispatchPlaybackInfoChange();
+      };
+    }
     if (!client.getVirtualPlaybackInfo) return;
     client.takeUnlockedAudio = takeUnlockedAudio;
     client.onVirtualState = (playing) => {
       const signal = this.#currentSpeakAbortController?.signal;
-      if (client !== this.ttsClient || !signal || signal.aborted) return;
+      if (client !== this.ttsClient || !signal || signal.aborted || (playing && this.#privatePauseRequested)) return;
       this.state = playing ? 'playing' : 'paused';
       this.#syncAudioKeepAlive();
       this.#dispatchPlaybackInfoChange();
@@ -1489,14 +1573,7 @@ export class TTSController extends EventTarget {
 
   async #preprocessSSML(ssml?: string) {
     if (!ssml) return;
-    ssml = ssml
-      .replace(/<emphasis[^>]*>([^<]+)<\/emphasis>/g, '$1')
-      .replace(/[–—]/g, ',')
-      .replace('<break/>', ' ')
-      .replace(/\.{3,}/g, '   ')
-      .replace(/……/g, '  ')
-      .replace(/\*/g, ' ')
-      .replace(/·/g, ' ');
+    ssml = normalizeSSML(ssml);
 
     if (this.ttsTargetLang) {
       ssml = filterSSMLWithLang(ssml, this.ttsTargetLang);
@@ -1513,10 +1590,12 @@ export class TTSController extends EventTarget {
     source: ViewTTS | null,
     chapter?: number,
     requireUnchangedBody = false,
+    preview?: () => PreviewBlock | undefined,
+    allowNormalized = false,
   ): Promise<PrivateLookahead | undefined> {
     if (!source || !('peekNextBlock' in source)) return;
     try {
-      const next = source.peekNextBlock();
+      const next = preview ? preview() : source.peekNextBlock();
       if (!next?.ssml) return;
       const ssml = await this.#preprocessSSML(next.ssml);
       if (!ssml) return;
@@ -1526,7 +1605,8 @@ export class TTSController extends EventTarget {
       if (chapter === undefined) return { source, raw: next.ssml, ssml };
       const range: Range | undefined = next.ranges.get(first.name);
       if (!range || !/[\p{L}\p{N}\p{S}]/u.test(range.toString())) return;
-      if (requireUnchangedBody) {
+      if (allowNormalized && ssml !== normalizeSSML(next.ssml)) return;
+      if (requireUnchangedBody && !allowNormalized) {
         const rawMarkBody = getSSMLMarkBodies(next.ssml).get(first.name);
         if (rawMarkBody === undefined || rawMarkBody !== getSSMLMarkBodies(ssml).get(first.name)) return;
       }
@@ -1537,6 +1617,46 @@ export class TTSController extends EventTarget {
     }
   }
 
+  async #appendContinuousMarks(
+    marks: CastMark[],
+    previews: Iterator<PreviewBlock>,
+    canPreview: () => boolean,
+    append: (id: string, mark: TTSMark, block: number) => void,
+  ): Promise<{ blocks: number; next?: PreviewBlock }> {
+    let blocks = 0;
+    const chapter = marks[0]!.chapter;
+    const gapBeforeSec = this.#paragraphGapSec;
+    while (canPreview()) {
+      const next = previews.next().value as PreviewBlock | undefined;
+      if (!next?.ssml || marks.length >= MAX_CONTINUOUS_MARKS) return { blocks, next };
+      let processed: string | undefined;
+      try {
+        processed = await this.#preprocessSSML(next.ssml);
+      } catch {
+        return { blocks, next };
+      }
+      if (!canPreview()) return { blocks };
+      // The anchor still uses the original range after built-in punctuation
+      // normalization. Filtered or proofread text needs the normal block path.
+      if (!processed || processed !== normalizeSSML(next.ssml)) return { blocks, next };
+      const parsed = [...new Map(parseSSMLMarks(processed).marks.map((mark) => [mark.name, mark])).values()];
+      const ranges = parsed.map(({ name }) => next.ranges.get(name));
+      if (!parsed.length || marks.length + parsed.length > MAX_CONTINUOUS_MARKS ||
+          ranges.some((range) => !range || !/[\p{L}\p{N}\p{S}]/u.test(range.toString()))) {
+        return { blocks, next };
+      }
+      blocks++;
+      for (const [i, mark] of parsed.entries()) {
+        // Foliate mark names start over in each block. Keep the original
+        // mark for highlighting and give the engine a batch-unique ID.
+        const id = `${blocks}:${mark.name}`;
+        append(id, mark, blocks);
+        marks.push({ chapter, mark: id, range: ranges[i], ...(i === 0 && gapBeforeSec > 0 && { gapBeforeSec }) });
+      }
+    }
+    return { blocks };
+  }
+
   async #speak(
     ssml: string | undefined | Promise<string>,
     oneTime = false,
@@ -1544,10 +1664,11 @@ export class TTSController extends EventTarget {
   ) {
     // A handover, not a stop: recorded narration and the cast binding may
     // stay live. Only natural progress into the previewed block retains audio.
+    const pauseEpoch = this.#privatePauseEpoch;
     const stopping = this.#stop(true, !!retainedLookahead);
     const stopEpoch = this.#privateStopEpoch;
     await stopping;
-    if (stopEpoch !== this.#privateStopEpoch) return;
+    if (stopEpoch !== this.#privateStopEpoch || pauseEpoch !== this.#privatePauseEpoch) return;
     this.#terminated = false;
     const abortController = new AbortController();
     this.#currentSpeakAbortController = abortController;
@@ -1556,8 +1677,11 @@ export class TTSController extends EventTarget {
     this.#currentSpeakPromise = new Promise(async (resolve, reject) => {
       try {
         console.log('[TTS] speak');
+        this.#privateCompletedBlock = false;
         this.#privatePauseRequested = false;
-        this.state = 'playing';
+        const reportsContinuousState = this.#privateBookshelfMode && !oneTime &&
+          !!(this.ttsClient as VirtualPlaybackClient).getContinuousPlaybackInfo;
+        this.state = reportsContinuousState ? 'waiting' : 'playing';
         this.#syncAudioKeepAlive();
 
         signal.addEventListener('abort', () => {
@@ -1591,7 +1715,7 @@ export class TTSController extends EventTarget {
         if (!ssml && !selectionWithoutRange) {
           this.#nossmlCnt++;
           // FIXME: in case we are at the end of the book, need a better way to handle this
-          if (this.#nossmlCnt < 10 && this.state === 'playing' && !oneTime) {
+          if (this.#nossmlCnt < 10 && this.#hasPlaybackIntent() && !oneTime) {
             resolve();
             if (this.stopAtChapterEnd) {
               // This branch means the section has nothing (more) to say, so
@@ -1622,11 +1746,15 @@ export class TTSController extends EventTarget {
             resolve();
             return await this.forward(false, true);
           } else if (!rangeClient) {
+            if (!this.#privatePauseRequested) this.state = 'playing';
             this.dispatchSpeakMark(marks[0]);
           }
           await this.preloadSSML(ssml, signal);
         }
-        const rawBodies = cast && rawSsml ? getSSMLMarkBodies(rawSsml) : undefined;
+        const continuousMarks = !!(rangeClient as TTSClient | null)?.supportsContinuousMarks;
+        const rawBodies = cast && rawSsml
+          ? getSSMLMarkBodies(continuousMarks ? normalizeSSML(rawSsml) : rawSsml)
+          : undefined;
         const castBodies = cast ? getSSMLMarkBodies(ssml) : undefined;
         const isUnchangedCastMark = (mark: string) => {
           const raw = rawBodies?.get(mark);
@@ -1637,43 +1765,70 @@ export class TTSController extends EventTarget {
           if (marks[0]?.name !== mark || (cast && !isUnchangedCastMark(mark))) own?.cancelLookahead();
         }
         const sameSource = () => source === this.#getTts() && sectionIndex === this.#ttsSectionIndex;
+        const canPreview = () => !signal.aborted && sameSource() && !this.#privatePauseRequested;
+        const namedMarks = new Map(rangeClient ? marks.map((mark) => [mark.name, mark]) : []);
+        const anchoredMarks: CastMark[] = [...namedMarks.keys()].map((mark) => ({
+          mark, chapter, range: ranges.get(mark), ...(cast && { allowLookahead: isUnchangedCastMark(mark) }),
+        }));
+        const markBlocks = new Map<string, number>();
+        const batch = continuousMarks &&
+          !oneTime && chapterMatch && rawSsml && normalizeSSML(rawSsml) === ssml && anchoredMarks.length &&
+          anchoredMarks.every(({ range }) => range && /[\p{L}\p{N}\p{S}]/u.test(range.toString())) &&
+          source && 'peekNextBlocks' in source && canPreview()
+          ? await this.#appendContinuousMarks(anchoredMarks, source.peekNextBlocks(), canPreview, (id, mark, block) => {
+              namedMarks.set(id, mark);
+              markBlocks.set(id, block);
+            })
+          : undefined;
+        const preview = batch ? () => batch.next : undefined;
         let lookahead: PrivateLookahead | undefined;
-        if (own && !anchoredSingle && !oneTime && (!cast || chapterMatch) && sameSource()) {
-          const prepared = await this.#preparePrivateLookahead(source, cast ? chapter : undefined, !!cast);
-          if (sameSource()) lookahead = prepared;
+        if (own && !anchoredSingle && !oneTime && (!cast || chapterMatch) && canPreview()) {
+          const prepared = await this.#preparePrivateLookahead(source, cast ? chapter : undefined, !!cast, preview, continuousMarks);
+          if (canPreview()) lookahead = prepared;
         }
         if (signal.aborted) return;
         const prepareAnchorLookahead = async () => {
-          if (oneTime || !chapterMatch || !sameSource()) return;
-          const prepared = await this.#preparePrivateLookahead(source, chapter);
-          if (signal.aborted || !sameSource()) return;
+          if (oneTime || !chapterMatch || !canPreview()) return;
+          const prepared = await this.#preparePrivateLookahead(source, chapter, false, preview, continuousMarks);
+          if (!canPreview()) return;
           lookahead = prepared;
           return prepared?.rangeMark;
         };
 
         // Only the native client may auto-skip a terminal synthesis error.
         const canSkipOnError = this.ttsClient === this.ttsNativeClient;
-        const namedMarks = new Map(rangeClient ? marks.map((mark) => [mark.name, mark]) : []);
-        const anchoredMarks = [...namedMarks.keys()].map((mark) => ({ mark, chapter, range: ranges.get(mark) }));
-        const onMark = (mark: string) => {
-          if (signal.aborted) return;
-          this.dispatchSpeakMark(namedMarks.get(mark));
+        let liveBlock = 0;
+        let lastMarkId: string | undefined;
+        const onMark = (id: string) => {
+          const mark = namedMarks.get(id);
+          if (!mark || signal.aborted || !sameSource() || id === lastMarkId) return;
+          const block = markBlocks.get(id) ?? 0;
+          if (block < liveBlock) return;
+          const paragraphStart = block > liveBlock || mark.name === '0';
+          while (liveBlock < block) {
+            if (!source?.next()) throw new Error('Private playback block changed');
+            liveBlock++;
+          }
+          lastMarkId = id;
+          if (this.state === 'waiting' && !this.#continuousState && !this.#privatePauseRequested) {
+            this.state = 'playing';
+          }
+          this.dispatchSpeakMark(mark, paragraphStart);
         };
         let virtualEnded = false;
         let endPauseEpoch = this.#privatePauseEpoch;
         const iter = cast
           ? cast.speakBookCast(
-              anchoredMarks.map((mark) => ({
-                ...mark, allowLookahead: isUnchangedCastMark(mark.mark),
-              })),
-              signal, onMark, lookahead?.rangeMark,
+              anchoredMarks, signal, onMark, lookahead?.rangeMark,
               (range, mark) => {
                 if (!signal.aborted && sectionIndex === this.#ttsSectionIndex) {
                   this.#dispatchVirtualMark(range, mark);
                 }
               },
               () => {
+                if (signal.aborted) return;
                 virtualEnded = true;
+                this.#privateCompletedChapter = sectionIndex;
                 endPauseEpoch = this.#privatePauseEpoch;
               },
               () => !oneTime && !this.stopAtChapterEnd && !this.#privatePauseRequested &&
@@ -1686,14 +1841,17 @@ export class TTSController extends EventTarget {
               : await this.ttsClient.speak(ssml, signal);
         let lastCode;
         let lastMessage;
-        for await (const { code, message } of iter) {
+        let failedMark: string | undefined;
+        for await (const { code, message, mark } of iter) {
           if (signal.aborted) {
             resolve();
             return;
           }
           lastCode = code;
           lastMessage = message;
+          if (code === 'error') failedMark = mark;
         }
+        if (signal.aborted) return;
 
         if (lastCode === 'end' && virtualEnded && !oneTime) {
           resolve();
@@ -1702,24 +1860,26 @@ export class TTSController extends EventTarget {
           this.#consecutiveSpeakErrors = 0;
           if (this.stopAtChapterEnd || this.#privatePauseRequested) {
             await this.#stopAtChapterBoundary(stillAdvancing);
+            if (stillAdvancing()) this.#privateCompletedChapter = undefined;
           } else {
-            const hasNext = await this.#initTTSForNextSection(stillAdvancing);
-            if (!stillAdvancing()) return;
-            if (hasNext) {
-              void this.#speak(this.#getTts()?.start());
-            } else {
-              this.#terminate('ended');
-              await this.stop();
-            }
+            await this.#continuePrivateChapter(sectionIndex, stillAdvancing);
           }
-        } else if (lastCode === 'end' && this.state === 'playing' && !oneTime) {
-          this.#consecutiveSpeakErrors = 0;
+        } else if (lastCode === 'end' && !oneTime && (this.state === 'playing' || own)) {
           resolve();
+          if (batch && liveBlock < batch.blocks) {
+            // The engine finished without confirming the tail. Re-entering the
+            // old block here could issue paid requests for the same marks.
+            this.#terminate('error');
+            await this.stop();
+            return;
+          }
+          this.#consecutiveSpeakErrors = 0;
+          if (own) this.#privateCompletedBlock = true;
+          if (!this.#hasPlaybackIntent()) return;
           await this.#delayParagraphGap(signal);
-          if (signal.aborted) return;
+          if (signal.aborted || !this.#hasPlaybackIntent()) return;
           if (
             lookahead &&
-            this.state === 'playing' &&
             this.#ttsSectionIndex === sectionIndex &&
             this.#getTts() === lookahead.source
           ) {
@@ -1758,15 +1918,13 @@ export class TTSController extends EventTarget {
             await this.stop();
           }
         } else if (lastCode === 'error' && anchoredSingle && lastMessage !== 'book content version changed') {
-          // Foliate keeps the failed mark, so the next Play rebuilds that sentence from its start.
+          // Keep failure positioning separate from confirmed listening progress.
+          // A new, explicit Play can restart the failed anchor from its start.
+          if (failedMark) this.#privateStartRange = anchoredMarks.find(({ mark }) => mark === failedMark)?.range;
           this.state = oneTime ? 'stopped' : 'stop-paused';
           this.#syncAudioKeepAlive();
         } else if (
-          lastCode === 'error' &&
-          !canSkipOnError &&
-          !signal.aborted &&
-          this.state === 'playing' &&
-          !oneTime
+          lastCode === 'error' && !canSkipOnError && (own || this.state === 'playing') && !oneTime
         ) {
           // A buffered client (Edge/Web) reported a synthesis error that
           // survived its retries: offline with this sentence uncached, or a
@@ -1817,18 +1975,60 @@ export class TTSController extends EventTarget {
     }
   }
 
+  #hasPlaybackIntent(): boolean {
+    return this.state === 'playing' || this.state === 'waiting';
+  }
+
   play() {
-    if (this.state !== 'playing') {
+    if (!this.#hasPlaybackIntent()) {
       this.start();
     } else {
       this.pause();
     }
   }
 
+  async #continuePrivateChapter(completed: number, canCommit: () => boolean) {
+    const hasNext = this.#ttsSectionIndex > completed || await this.#initTTSForNextSection(canCommit);
+    if (!canCommit()) return;
+    this.#privateCompletedChapter = undefined;
+    if (hasNext) {
+      void this.#speak(this.#getTts()?.start());
+    } else {
+      this.#terminate('ended');
+      await this.stop();
+    }
+  }
+
   async start() {
     // Media Session Play goes through start(), including when we have paused audio.
     if (this.#privateBookshelfMode) {
-      if (this.#privateInit || this.state === 'playing' || this.#privateResume) return;
+      if (this.#privateVoiceChange) {
+        const epoch = this.#privateStopEpoch;
+        await this.#privateVoiceChange;
+        if (epoch !== this.#privateStopEpoch) return;
+      }
+      if (this.#privateInit || this.state === 'playing' || this.#privateResume || this.#terminated) return;
+      if (this.state === 'waiting') {
+        if (this.#continuousState) await this.resume();
+        return;
+      }
+      if (this.#privateCompletedChapter !== undefined) {
+        const stopEpoch = this.#privateStopEpoch;
+        const pauseEpoch = this.#privatePauseEpoch;
+        this.#privatePauseRequested = false;
+        this.state = 'waiting';
+        await this.#continuePrivateChapter(this.#privateCompletedChapter, () =>
+          stopEpoch === this.#privateStopEpoch && pauseEpoch === this.#privatePauseEpoch,
+        );
+        return;
+      }
+      if (this.#privateCompletedBlock) {
+        this.#privateCompletedBlock = false;
+        this.#privatePauseRequested = false;
+        this.state = 'waiting';
+        await this.forward(false, true);
+        return;
+      }
       if (this.state === 'paused') {
         await this.resume();
         return;
@@ -1836,19 +2036,26 @@ export class TTSController extends EventTarget {
     }
     getPrivateBookshelfTTSClient(this.ttsClient)?.beginQuality(this.#qualityChapter());
     const epoch = this.#privateStopEpoch;
+    const pauseEpoch = this.#privatePauseEpoch;
     await this.initViewTTS();
-    if (epoch !== this.#privateStopEpoch) return;
+    if (epoch !== this.#privateStopEpoch || pauseEpoch !== this.#privatePauseEpoch) return;
     // Always resume from the current list position instead of calling tts.start().
     // tts.start() resets the TTS list to position 0 (section beginning), which is
     // wrong when state transiently becomes 'stopped' during forward()/backward()
     // — a fast play tap in that window would otherwise jump back to section start.
     // tts.resume() falls back to tts.next() on a fresh TTS, so it's safe at init.
-    const ssml = this.#getTts()?.resume();
+    const source = this.#getTts();
+    const startRange = this.#privateStartRange;
+    const ssml = startRange ? source?.from(startRange) : source?.resume();
     if (!this.#privateBookshelfMode && this.state.includes('paused')) {
       this.resume();
     }
     this.#speak(ssml);
     this.preloadNextSSML();
+  }
+
+  isResumingPlayback(): boolean {
+    return !!this.#privateResume;
   }
 
   async pause() {
@@ -1859,8 +2066,11 @@ export class TTSController extends EventTarget {
     this.state = 'paused';
     this.#syncAudioKeepAlive();
     const epoch = this.#privateStopEpoch;
+    const request = this.#privatePauseEpoch;
     const client = this.ttsClient;
-    if (!(await client.pause().catch((e) => this.error(e))) && epoch === this.#privateStopEpoch && client === this.ttsClient) {
+    if (!(await client.pause().catch((e) => this.error(e))) && epoch === this.#privateStopEpoch &&
+        request === this.#privatePauseEpoch && client === this.ttsClient && this.state === 'paused' &&
+        (!this.#privateBookshelfMode || this.#privatePauseRequested)) {
       // Keep the binding and any matching dispatched lookahead when pausing between clips.
       const own = getPrivateBookshelfTTSClient(client);
       const stopping = this.#stop(!!own, !!own);
@@ -1877,7 +2087,7 @@ export class TTSController extends EventTarget {
       return;
     }
     if (this.#privateResume) return this.#privateResume;
-    if (this.state !== 'paused') return;
+    if (this.state !== 'paused' && this.state !== 'waiting') return;
     const stopEpoch = this.#privateStopEpoch;
     const pauseEpoch = this.#privatePauseEpoch;
     this.#privatePauseRequested = false;
@@ -1885,13 +2095,14 @@ export class TTSController extends EventTarget {
     const resume = client.resume().then((playing) => {
       if (
         !playing || client !== this.ttsClient || stopEpoch !== this.#privateStopEpoch ||
-        pauseEpoch !== this.#privatePauseEpoch || this.#getVirtualPlaybackInfo()
+        pauseEpoch !== this.#privatePauseEpoch || this.#getVirtualPlaybackInfo() || this.#continuousState
       ) return;
       this.state = 'playing';
       this.#syncAudioKeepAlive();
-    }).catch((error) => {
+    }).catch(() => {
       if (stopEpoch === this.#privateStopEpoch && pauseEpoch === this.#privatePauseEpoch) {
-        console.warn('Private playback resume failed:', error);
+        this.state = 'paused';
+        this.#dispatchPlaybackInfoChange();
       }
     });
     this.#privateResume = resume;
@@ -1904,7 +2115,7 @@ export class TTSController extends EventTarget {
 
   #handleProgressConflict = async (event: CustomEvent<{ bookHash: string }>) => {
     if (this.bookKey?.split('-')[0] !== event.detail.bookHash) return;
-    if (this.state === 'playing' || this.#privateResume) await this.pause();
+    if (this.#hasPlaybackIntent() || this.#privateResume) await this.pause();
   };
 
   stop(handover = false) {
@@ -1913,10 +2124,17 @@ export class TTSController extends EventTarget {
 
   async #stop(handover: boolean, retainLookahead = false, retainQuality = false) {
     if (!handover) this.#privateInit?.abort();
+    if (!retainLookahead) {
+      this.#privateCompletedBlock = false;
+      this.#privateCompletedChapter = undefined;
+      this.#privateStartRange = undefined;
+    }
+    this.#privateResume = undefined;
     const stopEpoch = this.#privateBookshelfMode ? ++this.#privateStopEpoch : this.#privateStopEpoch;
     const own = this.#privateBookshelfMode ? getPrivateBookshelfTTSClient(this.ttsClient) : null;
     if (!handover && !retainQuality) own?.finishQuality('canceled');
     this.#currentSpeakAbortController?.abort();
+    this.#continuousState = undefined;
     if (!handover) this.#hiddenFollow?.abort();
     this.#virtualRange = undefined;
     await (own ? own.stop(handover, retainLookahead, retainQuality) : this.ttsClient.stop(handover)).catch(
@@ -1952,13 +2170,14 @@ export class TTSController extends EventTarget {
 
   // goto previous mark/paragraph
   async backward(byMark = false) {
+    this.#privateCompletedBlock = false;
     if (this.#stepVirtualSentence(-1)) return;
     getPrivateBookshelfTTSClient(this.ttsClient)?.seekQuality();
     const virtual = !!this.#getVirtualPlaybackInfo();
     const epoch = this.#privateStopEpoch;
     await this.initViewTTS();
     if (epoch !== this.#privateStopEpoch) return;
-    const isPlaying = this.state === 'playing';
+    const isPlaying = this.#hasPlaybackIntent();
     // Cast navigation keeps the playback binding while paused, too.
     const stopping = this.#stop(isPlaying || !!getPrivateBookshelfCastClient(this.ttsClient), false, true);
     const seekEpoch = this.#privateStopEpoch;
@@ -1984,13 +2203,14 @@ export class TTSController extends EventTarget {
   // skip ahead and getting playback stopped instead is the opposite of the
   // request, and on the lock screen there is no obvious way to recover.
   async forward(byMark = false, isAutoAdvance = false) {
+    this.#privateCompletedBlock = false;
     if (!isAutoAdvance && this.#stepVirtualSentence(1)) return;
     if (!isAutoAdvance) getPrivateBookshelfTTSClient(this.ttsClient)?.seekQuality();
     const virtual = !!this.#getVirtualPlaybackInfo();
     const epoch = this.#privateStopEpoch;
     await this.initViewTTS();
     if (epoch !== this.#privateStopEpoch) return;
-    const isPlaying = this.state === 'playing';
+    const isPlaying = this.#hasPlaybackIntent();
     // While playing, this is a handover to the utterance about to be spoken
     // below. Cast navigation also keeps its playback binding while paused.
     const stopping = this.#stop(isPlaying || !!getPrivateBookshelfCastClient(this.ttsClient), false, !isAutoAdvance);
@@ -2007,7 +2227,10 @@ export class TTSController extends EventTarget {
         return await this.#stopAtChapterBoundary();
       }
       const stillSeeking = this.#privateBookshelfMode ? () => seekEpoch === this.#privateStopEpoch : undefined;
-      await this.#handleNavigationWithoutSSML(() => this.#initTTSForNextSection(stillSeeking, virtual), isPlaying);
+      await this.#handleNavigationWithoutSSML(
+        () => this.#initTTSForNextSection(stillSeeking, virtual || (this.#privateBookshelfMode && isAutoAdvance)),
+        isPlaying,
+      );
     } else {
       await this.#handleNavigationWithSSML(ssml, isPlaying);
     }
@@ -2034,11 +2257,13 @@ export class TTSController extends EventTarget {
   async setRate(rate: number) {
     // Live rate changes (Edge/MO native AVPlayer) must not flip the state
     // machine to paused — audio keeps rolling and the UI would desync.
-    if (this.state !== 'playing' && !this.#getVirtualPlaybackInfo()) this.state = 'setrate-paused';
+    if (!this.#hasPlaybackIntent() && !this.#getVirtualPlaybackInfo() && !this.#continuousState) {
+      this.state = 'setrate-paused';
+    }
     this.ttsRate = rate;
     this.#sectionTimeline?.setRate(rate);
     await this.ttsClient.setRate(this.ttsRate);
-    if (this.#getVirtualPlaybackInfo()) this.#dispatchPlaybackInfoChange();
+    if (this.#getVirtualPlaybackInfo() || this.#continuousState) this.#dispatchPlaybackInfoChange();
   }
 
   async getVoices(lang: string) {
@@ -2081,15 +2306,31 @@ export class TTSController extends EventTarget {
     // engine are ignored instead of switching engines.
     if (this.#privateBookshelfMode || hasPrivateBookshelfTTSClient()) {
       const available = this.ttsPrivateBookshelfVoices.some((voice) => voice.id === voiceId);
-      if (
-        getPrivateBookshelfCastClient(this.ttsClient) &&
-        (!available || voiceId === this.ttsClient.getVoiceId())
-      ) return;
-      this.state = 'setvoice-paused';
-      if (available) {
-        await this.ttsClient.setRate(this.ttsRate);
-        await this.ttsClient.setVoice(voiceId);
-        this.#sectionTimeline?.setVoice(this.ttsClient.getVoiceId());
+      const client = this.ttsClient;
+      if (!available || voiceId === client.getVoiceId()) return;
+      const range = this.#getCurrentPlaybackRange()?.cloneRange();
+      const virtualRange = this.#virtualRange;
+      // Invalidate the controller's batch and natural continuation before
+      // the engine tears down the old voice. Its late end must not skip ahead.
+      const stopping = this.#stop(false, false, true);
+      const epoch = this.#privateStopEpoch;
+      const isCurrent = () => epoch === this.#privateStopEpoch && client === this.ttsClient;
+      const changing = (async () => {
+        await stopping;
+        if (!isCurrent()) return;
+        this.#privateStartRange = range;
+        this.#virtualRange = virtualRange;
+        this.state = 'setvoice-paused';
+        await client.setRate(this.ttsRate);
+        if (!isCurrent()) return;
+        await client.setVoice(voiceId);
+        if (isCurrent()) this.#sectionTimeline?.setVoice(client.getVoiceId());
+      })();
+      this.#privateVoiceChange = changing;
+      try {
+        await changing;
+      } finally {
+        if (this.#privateVoiceChange === changing) this.#privateVoiceChange = undefined;
       }
       return;
     }
@@ -2224,11 +2465,15 @@ export class TTSController extends EventTarget {
     this.dispatchEvent(new CustomEvent<TTSMediaMark>('tts-speak-mark', { detail: mark }));
   }
 
-  dispatchSpeakMark(mark?: TTSMark): { sectionIndex: number; sentenceIndex: number } | null {
+  dispatchSpeakMark(mark?: TTSMark, paragraphStart = mark?.name === '0'): { sectionIndex: number; sentenceIndex: number } | null {
     let located: { sectionIndex: number; sentenceIndex: number } | null = null;
     this.#resetSpeakWords();
     if (mark?.text) this.dispatchEvent(new CustomEvent<TTSMediaMark>('tts-speak-mark', {
-      detail: { text: mark.text, paragraphStart: mark.name === '0' },
+      detail: {
+        text: mark.text,
+        paragraphStart,
+        ...(this.#privateBookshelfMode && { sectionLabel: this.#ttsDoc?.title?.trim() || undefined }),
+      },
     }));
     if (mark && mark.name !== '-1') {
       try {
@@ -2474,7 +2719,9 @@ export class TTSController extends EventTarget {
     stopAudioKeepAlive();
     if (this.#privateBookshelfMode) {
       eventDispatcher.off('private-reading-progress-conflict', this.#handleProgressConflict);
-      (this.ttsClient as VirtualPlaybackClient).onVirtualState = undefined;
+      const client = this.ttsClient as VirtualPlaybackClient;
+      client.onVirtualState = undefined;
+      client.onContinuousState = undefined;
     }
     await this.stop();
     this.#clearAllHighlights();

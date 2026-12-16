@@ -1,6 +1,9 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { ApiError, type AdminBook, type AdminUser } from '@/services/privateBookshelf';
-import type { QualityMode, QualityQuery, QualityReport, QualitySection, QualitySource } from '@/services/privateBookshelf/qualityTypes';
+import {
+  playbackDiagnosticIncidentKinds, type QualityMode, type QualityQuery, type QualityReport,
+  type QualitySection, type QualitySource,
+} from '@/services/privateBookshelf/qualityTypes';
 import { aiError } from './AdminAiState';
 import { AdminTitle } from './AdminUi';
 import { QualityTime } from './AdminPlaybackQualityCharts';
@@ -11,7 +14,9 @@ import {
 
 const sections = { overview: '体验总览', live: '实时播放', sessions: '收听记录', incidents: '卡顿分析' };
 const sessionReasons = ['user', 'completed', 'error', 'lost', 'incomplete', 'canceled', 'unknown'] as const;
-const incidentKinds = ['start', 'first_audio', 'handover', 'chapter_change', 'stall', 'interruption'] as const;
+const incidentKinds = [
+  'start', 'first_audio', 'handover', 'chapter_change', 'stall', 'interruption', ...playbackDiagnosticIncidentKinds,
+] as const;
 const periods = [[1, '今天'], [7, '近 7 天'], [30, '近 30 天']] as const;
 const PAGE_SIZE = 25;
 const LIVE_INTERVAL_MS = 10_000;

@@ -7,10 +7,6 @@ import {
   MdKeyboardArrowRight,
   MdKeyboardDoubleArrowLeft,
   MdKeyboardDoubleArrowRight,
-  MdOutlinePause,
-  MdPauseCircleFilled,
-  MdPlayArrow,
-  MdPlayCircleFilled,
   MdSkipNext,
   MdSkipPrevious,
 } from 'react-icons/md';
@@ -25,6 +21,7 @@ import { formatCompactTime, formatPlaybackTime } from '@/utils/time';
 import { isForcedMobileLayout } from '../../utils/mobileLayout';
 import { TTSPlaybackInfo, usePlaybackInfo } from './usePlaybackInfo';
 import { useCountdownLabel } from './useCountdownLabel';
+import TTSPlayPauseButton from './TTSPlayPauseButton';
 import { formatRate } from './SpeedRuler';
 import { getTTSMiniPlayerBottomOffset } from '../../utils/ttsMiniPlayerPosition';
 
@@ -60,6 +57,7 @@ const SpeedSettingsIcon = ({ size, label }: { size: number; label: string }) => 
 type TTSMiniPlayerProps = {
   bookKey: string;
   isPlaying: boolean;
+  isWaiting?: boolean;
   isEink: boolean;
   visible: boolean;
   hasTimeline: boolean;
@@ -87,6 +85,7 @@ type TTSMiniPlayerProps = {
 const TTSMiniPlayer = ({
   bookKey,
   isPlaying,
+  isWaiting,
   isEink,
   visible,
   hasTimeline,
@@ -267,18 +266,14 @@ const TTSMiniPlayer = ({
               >
                 <MdSkipPrevious size={iconSize28} />
               </button>
-              <button
-                type='button'
+              <TTSPlayPauseButton
                 className='shrink-0 rounded-full p-0.5'
-                aria-label={isPlaying ? _('Pause') : _('Play')}
-                onClick={onTogglePlay}
-              >
-                {isPlaying ? (
-                  <MdPauseCircleFilled size={iconSize40} />
-                ) : (
-                  <MdPlayCircleFilled size={iconSize40} />
-                )}
-              </button>
+                isPlaying={isPlaying}
+                isWaiting={isWaiting}
+                onTogglePlay={onTogglePlay}
+                iconSize={iconSize40}
+                filled
+              />
               <button
                 type='button'
                 className='shrink-0 rounded-full p-1'
@@ -340,15 +335,13 @@ const TTSMiniPlayer = ({
             >
               <MdKeyboardArrowLeft size={iconSize26} />
             </button>
-            <button
-              type='button'
+            <TTSPlayPauseButton
               className='shrink-0 rounded-full p-1'
-              aria-label={isPlaying ? _('Pause') : _('Play')}
-              onClick={onTogglePlay}
-            >
-              {/* Same canvas size for both glyphs, or the row shifts on toggle. */}
-              {isPlaying ? <MdOutlinePause size={iconSize26} /> : <MdPlayArrow size={iconSize26} />}
-            </button>
+              isPlaying={isPlaying}
+              isWaiting={isWaiting}
+              onTogglePlay={onTogglePlay}
+              iconSize={iconSize26}
+            />
             <button
               type='button'
               className='shrink-0 rounded-full p-1'

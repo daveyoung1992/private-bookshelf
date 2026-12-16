@@ -51,6 +51,9 @@ async function openReader(width, height, fastClips = 0) {
     page.on('console', (message) => console.log('[chrome]', message.type(), message.text()));
   }
   await page.addInitScript((fastClips) => {
+    // Cover the fallback on browsers without Web Audio. The continuous path
+    // has its own clock and media-session checks in continuous-listening.mjs.
+    Object.defineProperty(window, 'AudioContext', { value: undefined });
     const actions = new Map();
     const setActionHandler = navigator.mediaSession.setActionHandler;
     navigator.mediaSession.setActionHandler = function (action, handler) {
@@ -59,12 +62,15 @@ async function openReader(width, height, fastClips = 0) {
       else actions.delete(action);
     };
     const audio = [];
+    const sources = new Set();
     const ended = new Set();
     const play = HTMLMediaElement.prototype.play;
     HTMLMediaElement.prototype.play = function () {
-      if (this.src.startsWith('blob:') && !audio.includes(this)) {
+      if (this.src.startsWith('blob:') && !sources.has(this.src)) {
+        const source = this.src;
+        sources.add(source);
         audio.push(this);
-        this.addEventListener('ended', () => ended.add(this), { once: true });
+        this.addEventListener('ended', () => ended.add(source), { once: true });
         // Keep the long chapter fast while still letting each real WAV end naturally.
         if (audio.length <= fastClips) this.playbackRate = 8;
       }
@@ -124,6 +130,8 @@ try {
   }, checkpoint, { timeout: 90_000 });
   const audioAtCheckpoint = await playingCheckpoint.jsonValue();
   assert.equal(audioAtCheckpoint, longChapter.length + 4);
+  assert.equal(await page.evaluate(() => new Set(window.listening.audio).size), 1,
+    'the unlocked audio element should survive sentence and chapter handoffs');
   assert.equal(await page.evaluate(() => window.listening.ended.size), audioAtCheckpoint - 1);
   await sendMediaAction(page, 'pause');
   await page.waitForFunction(() => navigator.mediaSession.playbackState === 'paused' && window.listening.audio.at(-1).paused);

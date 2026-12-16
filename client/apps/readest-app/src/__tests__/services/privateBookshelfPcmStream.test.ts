@@ -21,6 +21,7 @@ const headers = { 'content-type': 'application/octet-stream', 'x-pbs-audio-forma
 const waitFor = (assertion: () => void) => vi.waitFor(assertion, { interval: 5 });
 
 class FakeSource {
+  playbackRate = { value: 1 };
   onended: (() => void) | null = null;
   connect = vi.fn();
   disconnect = vi.fn();
@@ -43,7 +44,7 @@ class FakeContext extends EventTarget {
 
   createBuffer(channels: number, length: number, sampleRate: number) {
     expect([channels, sampleRate]).toEqual([1, 24000]);
-    return { length, copyToChannel: (samples: Float32Array) => this.buffers.push(samples) };
+    return { length, duration: length / sampleRate, copyToChannel: (samples: Float32Array) => this.buffers.push(samples) };
   }
 }
 
@@ -131,6 +132,28 @@ describe('PrivateBookshelf native PCM', () => {
       expect(await pcm.getRunningPcmContext()).toBe(context);
       expect(AudioContext).toHaveBeenCalledOnce();
       expect(context.resume).toHaveBeenCalledOnce();
+
+      context.state = 'suspended';
+      const unlocked = Promise.withResolvers<void>();
+      context.resume.mockImplementationOnce(async () => {
+        await unlocked.promise;
+        context.state = 'running';
+      });
+      const ready = pcm.getRunningPcmContext(1200);
+      await new Promise(resolve => setTimeout(resolve, 200));
+      expect(pcm.getAlreadyRunningPcmContext()).toBeUndefined();
+      unlocked.resolve();
+      expect(await ready).toBe(context);
+
+      context.state = 'suspended';
+      const lateUnlock = Promise.withResolvers<void>();
+      context.resume.mockImplementationOnce(async () => {
+        await lateUnlock.promise;
+        context.state = 'running';
+      });
+      expect(await pcm.getRunningPcmContext(10)).toBeUndefined();
+      lateUnlock.resolve();
+      await waitFor(() => expect(pcm.getAlreadyRunningPcmContext()).toBe(context));
     } finally {
       vi.unstubAllGlobals();
     }
@@ -243,9 +266,66 @@ describe('PrivateBookshelf native PCM', () => {
     context.currentTime = 0.05;
     await waitFor(() => expect(onMark).toHaveBeenCalledWith('pcm'));
     expect(onMark.mock.invocationCallOrder[0]).toBeLessThan(onAudioStarted.mock.invocationCallOrder[0]!);
-    context.sources[0]!.onended?.();
     expect((await pending).value?.code).toBe('end');
     await client.shutdown();
+  });
+
+  it('starts planned PCM before EOF and joins the prefetched next mark on the same clock', async () => {
+    const { body, controller } = feed();
+    const { client, context, requests, buffered } = await setup(url => url.pathname.endsWith('/stream')
+      ? new Response(body, { headers }) : new Response(Uint8Array.of(1)), { chapterText: '甲。乙。', readingPlan: true });
+    Object.assign(context, { decodeAudioData: async () => ({ duration: 1 }) });
+    const doc = new DOMParser().parseFromString('<p>甲。乙。</p>', 'text/html');
+    const text = doc.querySelector('p')!.firstChild!;
+    const marks = [0, 2].map(start => {
+      const range = doc.createRange();
+      range.setStart(text, start);
+      range.setEnd(text, start + 2);
+      return { chapter: 7, range, mark: `s${start}` };
+    });
+    const onMark = vi.fn();
+    const result = client.speakAnchored(marks, new AbortController().signal, onMark).next();
+    controller.enqueue(new Uint8Array(4800));
+    await waitFor(() => expect(context.sources[0]?.start).toHaveBeenCalledWith(0.04, 0));
+    await waitFor(() => expect(requests).toHaveBeenCalledTimes(2));
+    expect(body.locked).toBe(true);
+    expect(onMark).not.toHaveBeenCalled();
+    context.currentTime = 0.05;
+    await waitFor(() => expect(onMark).toHaveBeenCalledExactlyOnceWith('s0'));
+    controller.close();
+    await waitFor(() => expect(context.sources[1]?.start).toHaveBeenCalledWith(0.14, 0));
+    expect(requests.mock.calls.map(([url]) => url.pathname)).toEqual(['/api/tts/stream', '/api/tts/speak']);
+    expect(buffered.play).not.toHaveBeenCalled();
+    expect(onMark).toHaveBeenCalledOnce();
+    context.currentTime = 0.14;
+    context.sources[0]!.onended?.();
+    expect(onMark.mock.calls).toEqual([['s0'], ['s2']]);
+    context.currentTime = 1.141;
+    context.sources[1]!.onended?.();
+    expect((await result).value?.code).toBe('end');
+    await client.shutdown();
+  });
+
+  it('cancels a planned PCM reader and all queued sources when playback stops', async () => {
+    const { body, controller, cancel } = feed();
+    const { client, context, requests } = await setup(() => new Response(body, { headers }), {
+      chapterText: '甲。', readingPlan: true,
+    });
+    const doc = new DOMParser().parseFromString('<p>甲。</p>', 'text/html');
+    const range = doc.createRange();
+    range.selectNodeContents(doc.querySelector('p')!);
+    const onMark = vi.fn();
+    const result = client.speakAnchored([{ chapter: 7, range, mark: 's0' }], new AbortController().signal, onMark).next();
+    controller.enqueue(new Uint8Array(9600));
+    await waitFor(() => expect(context.sources).toHaveLength(2));
+    await client.stop();
+    expect(await result).toEqual({ done: true, value: undefined });
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(body.locked).toBe(false);
+    expect(requests).toHaveBeenCalledOnce();
+    expect(requests.mock.calls[0]?.[1]?.signal?.aborted).toBe(true);
+    expect(context.sources.every(source => source.stop.mock.calls.length === 1)).toBe(true);
+    expect(onMark).not.toHaveBeenCalled();
   });
 
   it.each(['stop', 'voice', 'chapter'] as const)('cancels an open reader and scheduled sources on %s', async (action) => {

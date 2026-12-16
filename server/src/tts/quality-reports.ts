@@ -1,5 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import {
+  isPlaybackDiagnostic,
+  PLAYBACK_DIAGNOSTIC_INCIDENT_KINDS,
   PLAYBACK_QUALITY_FIRST_AUDIO_BOUNDS_MS,
   PLAYBACK_QUALITY_HANDOFF_BOUNDS_MS,
   QualityError,
@@ -14,7 +16,7 @@ const TERMINAL_STATES = ['ended', 'completed', 'stopped', 'closed', 'error', 'fa
 /** Normal first audio and short handovers stay in the timeline, not the incident list. */
 const INCIDENT_PREDICATE = `(
   (LOWER(COALESCE(e.kind,'')) IN ('stall','handover','chapter_change') AND COALESCE(e.duration_ms,0) >= 500)
-  OR LOWER(COALESCE(e.kind,'')) = 'interruption'
+  OR LOWER(COALESCE(e.kind,'')) IN ('interruption',${PLAYBACK_DIAGNOSTIC_INCIDENT_KINDS.map(kind => `'${kind}'`).join(',')})
   OR (
     LOWER(COALESCE(e.kind,'')) = 'first_audio'
     AND COALESCE(e.duration_ms,0) >= CASE
@@ -697,7 +699,8 @@ function mapIncidentRow(row: Row): QualityIncident {
     mode: (text(row.mode, 'unknown').toLowerCase() || 'unknown') as QualityMode,
     source: mapSource(row.source),
     confidence:
-      row.confidence === 'observed' && deliveryMatched ? 'observed' : row.confidence === 'inferred' ? 'inferred' : 'unknown',
+      row.confidence === 'observed' && (deliveryMatched || isPlaybackDiagnostic(row.kind))
+        ? 'observed' : row.confidence === 'inferred' ? 'inferred' : 'unknown',
   };
   if (row.reason !== null && row.reason !== undefined) incident.reason = text(row.reason);
   if (row.delivery_id !== null && row.delivery_id !== undefined) {

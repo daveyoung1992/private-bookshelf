@@ -2,6 +2,18 @@
 
 **状态**　首版实施说明。后台入口为 [播放体验](https://read.example.org/readest/admin.html#playback-quality)。已接入实际播放采样、后台分析和四个页面。长期版本对比、调参建议及 iPhone 锁屏实测仍待后续验证。现有能力见[连续播放](continuous-audio-playback-plan.md)、[音频库存](tts-audio-inventory.md)和[合成审查清单](tts-synthesis-review.md)。
 
+## 移动端中断排查
+
+在「播放体验」的收听记录中打开对应会话，按顺序核对后台切换、媒体时钟、音频交接及库存恢复。事件只记录类型和时间等诊断元数据，不上传通知内容、书籍正文或错误原文。
+
+| 事件 | 如何解读 |
+|---|---|
+| `background`、`foreground` | 页面变为不可见或重新可见。切换到其他标签页也可能触发，不能凭此判定用户锁屏。 |
+| `web_audio_fallback` | Web Audio 初始化未就绪，已改用其他输出路径。 |
+| `system_interruption` | 浏览器报告音频会话中断。无法据此认定具体通知或应用是原因。 |
+| `clock_stall`、`media_state_desync` | 检查输出时钟是否停滞，以及浏览器媒体会话与播放器是否一致。网页无法读取 iOS 锁屏的实际显示。 |
+| `prefetch_failure`、`inventory_recovery` | 分角色片段暂不可用时开始查询库存，读取到对应音频后记录恢复。两者之间可能仍在播放已缓冲内容。 |
+
 ## 1. 要回答的问题
 
 1. 读者按下播放，多久开始出声？连续收听一小时通常中断几次、共等多久？

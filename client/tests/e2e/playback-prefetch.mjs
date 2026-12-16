@@ -1,4 +1,4 @@
-// Exercise the same-chapter one-segment buffer through the normal Reader controls.
+// Keep exercising the media-element fallback when Web Audio is unavailable.
 import assert from 'node:assert/strict';
 import { readAnchoredSpeech } from './_speech-anchor.mjs';
 import { once } from 'node:events';
@@ -71,6 +71,7 @@ try {
     if (request.url() === `${api}/api/tts/speak`) speechRequests.push(request.postDataJSON());
   });
   await reader.addInitScript(() => {
+    Object.defineProperty(window, 'AudioContext', { value: undefined });
     const observed = new Set();
     const audioState = { started: 0, ended: 0, get playing() {
       return [...observed].filter((audio) => audio.src.startsWith('blob:') && !audio.paused && !audio.ended).length;
@@ -81,7 +82,11 @@ try {
       if (this.src.startsWith('blob:') && !observed.has(this)) {
         observed.add(this);
         this.addEventListener('playing', () => { audioState.started++; });
-        this.addEventListener('ended', () => { audioState.ended++; });
+        // Simulate a missing first ended event. The reader must notice the media
+        // clock reached the end and use the prefetched clip without a new request.
+        this.addEventListener('ended', (event) => {
+          if (++audioState.ended === 1) event.stopImmediatePropagation();
+        }, { capture: true });
       }
       return original.call(this);
     };

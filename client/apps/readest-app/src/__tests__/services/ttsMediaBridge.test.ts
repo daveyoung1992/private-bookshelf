@@ -1,8 +1,10 @@
 import { expect, it, vi } from 'vitest';
 import { TTSMediaBridge } from '@/services/tts/ttsMediaBridge';
 import type { PlaybackSource } from '@/services/playback/playbackSource';
+import { emitPlaybackDiagnostic } from '@/services/privateBookshelf/playbackQuality';
 
 vi.mock('@/services/tts/carPlaySession', () => ({ notifyCarPlayState: vi.fn() }));
+vi.mock('@/services/privateBookshelf/playbackQuality', () => ({ emitPlaybackDiagnostic: vi.fn() }));
 
 it('pushes the first virtual clock, uses a positive paused rate and clears it on fallback', async () => {
   const handlers = new Map<string, MediaSessionActionHandler | null>();
@@ -53,6 +55,46 @@ it('pushes the first virtual clock, uses a positive paused rate and clears it on
   }
   expect(mediaSession.playbackState).toBe('none');
   expect(handlers.get('play')).toBeNull();
+});
+
+it('freezes the measured continuous clock on Pause and keeps it separate from virtual seeking', async () => {
+  const handlers = new Map<string, MediaSessionActionHandler | null>();
+  const session = {
+    playbackState: 'none',
+    setPositionState: vi.fn(),
+    setActionHandler: (action: string, handler: MediaSessionActionHandler | null) => handlers.set(action, handler),
+  };
+  const bridge = new TTSMediaBridge(() => session as unknown as MediaSession);
+  let clock = { duration: 17.5, position: 8, playbackRate: 1.2, measuredFraction: 1 };
+  const controller = Object.assign(new EventTarget(), {
+    state: 'waiting',
+    getPlaybackInfo: () => null,
+    getContinuousPlaybackInfo: () => clock,
+    supportsPlaybackInfo: () => false,
+    ensureTimeline: vi.fn(),
+    seekToTime: vi.fn(),
+    pause: vi.fn(async () => {
+      clock = { ...clock, position: 8.75 };
+      controller.state = 'paused';
+      controller.dispatchEvent(new Event('tts-state-change'));
+    }),
+  });
+  await bridge.bind(controller as unknown as PlaybackSource, {
+    bookKey: 'book-view', title: 'Book', author: 'Author', loadArtwork: async () => '', metadataMode: 'chapter',
+    privateWebPlayback: true,
+  });
+  try {
+    expect(session.playbackState).toBe('paused');
+    expect(session.setPositionState).toHaveBeenLastCalledWith({ duration: 17.5, position: 8, playbackRate: 1.2 });
+    handlers.get('pause')?.({ action: 'pause' });
+    expect(controller.pause).toHaveBeenCalledOnce();
+    expect(session.setPositionState).toHaveBeenLastCalledWith({ duration: 17.5, position: 8.75, playbackRate: 1.2 });
+    handlers.get('seekto')?.({ action: 'seekto', seekTime: 12 });
+    expect(controller.ensureTimeline).not.toHaveBeenCalled();
+    expect(controller.seekToTime).not.toHaveBeenCalled();
+  } finally {
+    bridge.unbind();
+  }
 });
 
 it('keeps text across clock changes, applies the chosen frequency and rejects late artwork', async () => {
@@ -108,4 +150,72 @@ it('keeps text across clock changes, applies the chosen frequency and rejects la
     vi.unstubAllGlobals();
   }
   expect(session.metadata).toBeNull();
+});
+
+it('keeps private web playback paused after interruption until a directional Play command', async () => {
+  const handlers = new Map<string, MediaSessionActionHandler | null>();
+  const session = {
+    playbackState: 'none',
+    setPositionState: vi.fn(),
+    setActionHandler: (action: string, handler: MediaSessionActionHandler | null) => {
+      if (action === 'seekforward') throw new Error('unsupported');
+      handlers.set(action, handler);
+    },
+  };
+  const audioSession = Object.assign(new EventTarget(), { type: 'auto', state: 'active' });
+  const bridge = new TTSMediaBridge(() => session as unknown as MediaSession);
+  const controller = Object.assign(new EventTarget(), {
+    state: 'playing',
+    refreshAfterForeground: vi.fn(),
+    pause: vi.fn(async () => {
+      controller.state = 'paused';
+      controller.dispatchEvent(new Event('tts-state-change'));
+    }),
+    start: vi.fn(async () => {
+      controller.state = 'playing';
+      controller.dispatchEvent(new Event('tts-state-change'));
+    }),
+    forward: vi.fn().mockResolvedValue(undefined),
+    getPlaybackInfo: () => null,
+    ensureTimeline: vi.fn().mockResolvedValue(null),
+  });
+  const stopPlayback = vi.fn(async () => bridge.unbind());
+  Object.defineProperty(navigator, 'audioSession', { configurable: true, value: audioSession });
+  try {
+    await bridge.bind(controller as unknown as PlaybackSource, {
+      bookKey: 'book-view', title: 'Book', author: 'Author', loadArtwork: async () => '', metadataMode: 'chapter',
+      privateWebPlayback: true, stopPlayback,
+    });
+    expect(audioSession.type).toBe('playback');
+    audioSession.state = 'interrupted';
+    audioSession.dispatchEvent(new Event('statechange'));
+    expect(controller.pause).toHaveBeenCalledOnce();
+    expect(emitPlaybackDiagnostic).toHaveBeenCalledExactlyOnceWith('system_interruption');
+    expect(session.playbackState).toBe('paused');
+    audioSession.state = 'active';
+    audioSession.dispatchEvent(new Event('statechange'));
+    window.dispatchEvent(new Event('pageshow'));
+    await Promise.resolve();
+    expect(controller.refreshAfterForeground).toHaveBeenCalledOnce();
+    handlers.get('pause')?.({ action: 'pause' });
+    handlers.get('nexttrack')?.({ action: 'nexttrack' });
+    expect(controller.pause).toHaveBeenCalledOnce();
+    expect(controller.forward).toHaveBeenCalledOnce();
+    expect(controller.start).not.toHaveBeenCalled();
+    expect(emitPlaybackDiagnostic).toHaveBeenCalledTimes(1);
+    expect(session.playbackState).toBe('paused');
+    handlers.get('play')?.({ action: 'play' });
+    expect(controller.start).toHaveBeenCalledOnce();
+    expect(session.playbackState).toBe('playing');
+    handlers.get('stop')?.({ action: 'stop' });
+    expect(stopPlayback).toHaveBeenCalledOnce();
+    expect(audioSession.type).toBe('auto');
+    expect(session.playbackState).toBe('none');
+    audioSession.state = 'interrupted';
+    audioSession.dispatchEvent(new Event('statechange'));
+    expect(controller.pause).toHaveBeenCalledOnce();
+  } finally {
+    bridge.unbind();
+    Reflect.deleteProperty(navigator, 'audioSession');
+  }
 });

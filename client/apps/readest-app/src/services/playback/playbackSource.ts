@@ -23,6 +23,7 @@
 export type PlaybackState =
   | 'stopped'
   | 'playing'
+  | 'waiting'
   | 'paused'
   | 'stop-paused'
   | 'backward-paused'
@@ -52,6 +53,7 @@ export interface PlaybackSource extends EventTarget {
   readonly isViewAttached: boolean;
   stopAtChapterEnd: boolean;
   start(): Promise<void>;
+  isResumingPlayback?(): boolean;
   pause(): Promise<void>;
   forward(byMark?: boolean): Promise<void>;
   backward(byMark?: boolean): Promise<void>;
@@ -60,6 +62,8 @@ export interface PlaybackSource extends EventTarget {
   ensureTimeline(): Promise<unknown>;
   supportsPlaybackInfo(): boolean;
   getPlaybackInfo(): PlaybackInfo | null;
+  getContinuousPlaybackInfo?(): (PlaybackInfo & { playbackRate: number }) | null;
+  refreshAfterForeground?(): void;
   detachView(): void;
   shutdown(): Promise<void>;
 }

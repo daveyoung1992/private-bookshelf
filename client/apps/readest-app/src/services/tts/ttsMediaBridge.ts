@@ -12,6 +12,7 @@
 // media keys), and must survive hook unmount for a detached session.
 
 import { getMediaSession, IOSCompositeMediaSession, TauriMediaSession } from '@/libs/mediaSession';
+import { emitPlaybackDiagnostic } from '@/services/privateBookshelf/playbackQuality';
 import { isTauriAppPlatform } from '@/services/environment';
 import { getOSPlatform } from '@/utils/misc';
 import { notifyCarPlayState } from './carPlaySession';
@@ -30,6 +31,8 @@ export interface TTSMediaBridgeMeta {
   // MediaSessionState.ownsAudioFocus. Defaults to true: TTS (WebAudio or the
   // platform engine) and native narration render outside the WebView.
   ownsAudioFocus?: boolean;
+  privateWebPlayback?: boolean;
+  stopPlayback?: () => Promise<void>;
   // Live section label while the reader is mounted; returns undefined when
   // the supplying hook is dead (headless) — the bridge then keeps the last
   // known label rather than freezing on a stale store read.
@@ -99,6 +102,10 @@ export const releaseUnblockAudio = (): void => {
 // ---------------------------------------------------------------------------
 
 type BridgeMediaSession = TauriMediaSession | MediaSession;
+type WebAudioSession = EventTarget & {
+  type: string;
+  readonly state: string;
+};
 type ClockInfo = PlaybackInfo & { sessionId?: string; playbackRate?: number };
 
 export class TTSMediaBridge {
@@ -115,6 +122,7 @@ export class TTSMediaBridge {
   #onInfoChange: (() => void) | null = null;
   #binding: object | null = null;
   #starting = false;
+  #endSystemListeners?: () => void;
   // A nexttrack/previoustrack from the car (or lock screen) makes the
   // controller stop() then advance a paragraph — a ~1s round trip. While it
   // is in flight the controller churns (stop -> transient paused, timeline
@@ -145,14 +153,17 @@ export class TTSMediaBridge {
     this.#controller = controller;
     this.#meta = meta;
     this.#mediaSession = this.#resolveMediaSession();
+    const binding = {};
+    this.#binding = binding;
+    if (meta.privateWebPlayback && !(this.#mediaSession instanceof TauriMediaSession)) {
+      this.#bindWebAudioSession(controller, binding);
+    }
     if (!this.#mediaSession) return;
     // bind() awaits below (cover fetch, setActive), during which a concurrent
     // unbind() (e.g. a stop during startup) nulls #mediaSession. Use the
     // captured session for the awaited calls so they can't deref null, then
     // bail before wiring handlers onto a torn-down session (READEST-1A).
     const mediaSession = this.#mediaSession;
-    const binding = {};
-    this.#binding = binding;
     this.#lastSectionLabel = meta.getSectionLabel?.();
     this.#onInfoChange = () => {
       void this.#updatePlaybackState();
@@ -217,7 +228,49 @@ export class TTSMediaBridge {
     await this.#publishMetadata();
   }
 
+  #bindWebAudioSession(controller: PlaybackSource, binding: object) {
+    const audioSession = (navigator as Navigator & { audioSession?: WebAudioSession }).audioSession;
+    const previousType = audioSession?.type;
+    try {
+      if (audioSession) audioSession.type = 'playback';
+    } catch {
+      // Audio Session is optional on the web.
+    }
+    const interrupt = () => {
+      if (this.#binding !== binding || audioSession?.state !== 'interrupted') return;
+      if (controller.state === 'playing' || controller.state === 'waiting' ||
+          this.#starting || controller.isResumingPlayback?.()) {
+        emitPlaybackDiagnostic('system_interruption');
+        this.#endSkip();
+        void controller.pause().catch(() => undefined);
+      }
+    };
+    const refresh = () => {
+      // Give the audio engine's visibility listeners a chance to reconcile its clock and marks.
+      queueMicrotask(() => {
+        if (this.#binding !== binding || document.hidden) return;
+        controller.refreshAfterForeground?.();
+        this.#onInfoChange?.();
+      });
+    };
+    audioSession?.addEventListener('statechange', interrupt);
+    document.addEventListener('visibilitychange', refresh);
+    window.addEventListener('pageshow', refresh);
+    this.#endSystemListeners = () => {
+      document.removeEventListener('visibilitychange', refresh);
+      window.removeEventListener('pageshow', refresh);
+      audioSession?.removeEventListener('statechange', interrupt);
+      try {
+        if (audioSession?.type === 'playback' && previousType) audioSession.type = previousType;
+      } catch {
+        // Best-effort restoration of the page's former audio type.
+      }
+    };
+  }
+
   unbind(): void {
+    this.#endSystemListeners?.();
+    this.#endSystemListeners = undefined;
     if (this.#controller) {
       if (this.#onSpeakMark) {
         this.#controller.removeEventListener('tts-speak-mark', this.#onSpeakMark);
@@ -279,12 +332,12 @@ export class TTSMediaBridge {
     if (!mediaSession) return;
     const binding = this.#binding;
     const controller = () => this.#binding === binding ? this.#controller : null;
-    const run = (promise: Promise<void>) => void promise.catch((error) => {
-      console.warn('Media Session command failed:', error);
+    const run = (promise: Promise<void>) => void promise.catch(() => {
+      console.warn('Media Session command failed');
     });
     const play = () => {
       const ctrl = controller();
-      if (!ctrl?.state.includes('paused') || this.#starting) return;
+      if (!ctrl || this.#starting || (ctrl.state !== 'waiting' && !ctrl.state.includes('paused'))) return;
       this.#starting = true;
       run(ctrl.start().finally(() => {
         if (this.#binding === binding) this.#starting = false;
@@ -293,7 +346,9 @@ export class TTSMediaBridge {
     let pausing = false;
     const pause = () => {
       const ctrl = controller();
-      if (!ctrl || pausing || (ctrl.state !== 'playing' && !this.#starting)) return;
+      if (!ctrl || pausing || (ctrl.state !== 'playing' && ctrl.state !== 'waiting' &&
+          !this.#starting && !ctrl.isResumingPlayback?.())) return;
+      this.#endSkip();
       pausing = true;
       run(ctrl.pause().finally(() => { pausing = false; }));
     };
@@ -305,7 +360,7 @@ export class TTSMediaBridge {
     const togglePlay = () => {
       const ctrl = controller();
       if (!ctrl) return;
-      if (ctrl.state === 'playing') {
+      if (ctrl.state === 'playing' || ctrl.state === 'waiting') {
         pause();
       } else if (ctrl.state.includes('paused')) {
         play();
@@ -324,8 +379,6 @@ export class TTSMediaBridge {
       // togglePlayPauseCommand (lock-screen center button, headset click).
       mediaSession.setActionHandler('toggle', togglePlay);
     }
-    // 'stop' keeps its long-standing pause mapping; the hard stop lives in
-    // the in-app surfaces (panel, now-playing bar).
     const relativeSeek = (direction: -1 | 1, offset?: number) => {
       const ctrl = controller();
       if (!ctrl) return;
@@ -336,26 +389,45 @@ export class TTSMediaBridge {
         run(direction === 1 ? ctrl.forward(true) : ctrl.backward(true));
       }
     };
-    mediaSession.setActionHandler('stop', pause);
+    const stop = () => {
+      if (!controller()) return;
+      const stopPlayback = this.#meta?.stopPlayback;
+      if (stopPlayback) run(stopPlayback());
+      else pause();
+    };
+    try {
+      mediaSession.setActionHandler('stop', stop);
+    } catch {
+      // WebKit can omit individual media actions.
+    }
+    const track = (direction: -1 | 1) => {
+      const ctrl = controller();
+      if (!ctrl) return;
+      if (!this.#meta?.privateWebPlayback && ctrl.state === 'playing' && !this.#getClockInfo()?.sessionId) {
+        this.#beginSkip();
+      }
+      run(direction === 1 ? ctrl.forward() : ctrl.backward());
+    };
     if (mediaSession instanceof TauriMediaSession) {
       mediaSession.setActionHandler('seekforward', () => relativeSeek(1));
       mediaSession.setActionHandler('seekbackward', () => relativeSeek(-1));
+      mediaSession.setActionHandler('nexttrack', () => track(1));
+      mediaSession.setActionHandler('previoustrack', () => track(-1));
     } else {
-      mediaSession.setActionHandler('seekforward', (details) => relativeSeek(1, details.seekOffset));
-      mediaSession.setActionHandler('seekbackward', (details) => relativeSeek(-1, details.seekOffset));
+      const actions: [MediaSessionAction, MediaSessionActionHandler][] = [
+        ['seekforward', (details) => relativeSeek(1, details.seekOffset)],
+        ['seekbackward', (details) => relativeSeek(-1, details.seekOffset)],
+        ['nexttrack', () => track(1)],
+        ['previoustrack', () => track(-1)],
+      ];
+      for (const [action, handler] of actions) {
+        try {
+          mediaSession.setActionHandler(action, handler);
+        } catch {
+          // A missing action must not disable the other media controls.
+        }
+      }
     }
-    mediaSession.setActionHandler('nexttrack', () => {
-      const ctrl = controller();
-      if (!ctrl) return;
-      if (!this.#getClockInfo()?.sessionId) this.#beginSkip();
-      run(ctrl.forward());
-    });
-    mediaSession.setActionHandler('previoustrack', () => {
-      const ctrl = controller();
-      if (!ctrl) return;
-      if (!this.#getClockInfo()?.sessionId) this.#beginSkip();
-      run(ctrl.backward());
-    });
     if (mediaSession instanceof TauriMediaSession) {
       mediaSession.setActionHandler('seekto', ((positionMs: number) => {
         seek(positionMs / 1000);
@@ -396,7 +468,7 @@ export class TTSMediaBridge {
   }
 
   #getClockInfo(): ClockInfo | null {
-    return this.#controller?.getPlaybackInfo() ?? null;
+    return this.#controller?.getPlaybackInfo() ?? this.#controller?.getContinuousPlaybackInfo?.() ?? null;
   }
 
   #getWebSession(session: BridgeMediaSession): MediaSession | null {
@@ -417,7 +489,7 @@ export class TTSMediaBridge {
     const ctrl = this.#controller;
     const binding = this.#binding;
     if (!mediaSession || !ctrl || this.#skipping) return;
-    if (!this.#getClockInfo()?.sessionId) await ctrl.ensureTimeline();
+    if (!this.#meta?.privateWebPlayback && !this.#getClockInfo()?.sessionId) await ctrl.ensureTimeline();
     if (this.#binding !== binding || this.#skipping) return;
     const webSession = this.#getWebSession(mediaSession);
     const info = this.#getClockInfo();

@@ -277,6 +277,12 @@ try {
   await reader.getByRole('link', { name: title, exact: true }).click();
   await reader.waitForFunction(() => document.querySelector('foliate-view')?.lastLocation?.cfi);
   await reader.mouse.move(450, 732);
+  const isLastDialogue = (response) => {
+    if (!response.url().endsWith('/book-cast/speak') || response.status() !== 200) return false;
+    const { source, start, end, chapter_ordinal } = response.request().postDataJSON();
+    return chapter_ordinal === 1 && source === 'text' && chapterText.slice(start, end) === '请跟我来。';
+  };
+  const heardBoth = reader.waitForResponse(isLastDialogue, { timeout: 25_000 });
   await readButton('Speak').click();
   await readButton('Open Read Aloud player').click();
   await reader.getByRole('dialog', { name: 'Read Aloud' }).getByRole('button', { name: 'Pause', exact: true }).click();
@@ -287,12 +293,6 @@ try {
     if (response.url().includes('/book-cast')) castResponses.push([new URL(response.url()).pathname.split('/').at(-1), response.status()]);
   });
   await reader.screenshot({ path: '/tmp/pbs-book-cast-reader.png', fullPage: true });
-  const isLastDialogue = (response) => {
-    if (!response.url().endsWith('/book-cast/speak') || response.status() !== 200) return false;
-    const { source, start, end, chapter_ordinal } = response.request().postDataJSON();
-    return chapter_ordinal === 1 && source === 'text' && chapterText.slice(start, end) === '请跟我来。';
-  };
-  const heardBoth = reader.waitForResponse(isLastDialogue);
   await readButton('分角色朗读（书籍配音）').click();
   const callsBeforeCast = calls.length;
   assert.equal(callsBeforeCast, generationCalls, 'initial playback should choose the published cast and use shared audio');
@@ -309,6 +309,8 @@ try {
   assert.deepEqual(calls.filter(({ text, path }) => text === '请把信交给我。' && !path.includes('/narrator/')).map(({ path }) => path),
     ['/lead/api/synthesis', '/backup/api/synthesis']);
   assert.ok(calls.some(({ path, text }) => path === '/support/api/synthesis' && text === '请跟我来。'));
+  // The last response can arrive several seconds before the dialogue is heard.
+  await reader.waitForFunction(() => navigator.mediaSession.metadata?.title?.includes('请跟我来'));
   await player.getByRole('button', { name: 'Pause', exact: true }).click();
   await readButton('Voice').click();
   await readButton('温和旁白').click();
@@ -332,6 +334,7 @@ try {
   await otherReader.waitForFunction(() => document.querySelector('foliate-view')?.lastLocation?.cfi);
   await otherReader.mouse.move(450, 732);
   const otherButton = (name) => otherReader.getByRole('button', { name, exact: true });
+  const replayed = otherReader.waitForResponse(isLastDialogue, { timeout: 35_000 });
   const otherInitialAudio = otherReader.waitForResponse((response) => response.url().endsWith('/book-cast/speak') &&
     response.status() === 200 && response.headers()['x-pbs-audio-source'] === 'shared');
   await otherButton('Speak').click();
@@ -343,9 +346,8 @@ try {
   await otherButton('分角色朗读（书籍配音）').click();
   const chapterAudio = (ordinal) => (response) => response.url().endsWith('/book-cast/speak') &&
     response.status() === 200 && response.request().postDataJSON().chapter_ordinal === ordinal;
-  const currentChapter = otherReader.waitForResponse(chapterAudio(1));
+  const previousCast = (await otherInitialAudio).request().postDataJSON().cast_revision_id;
   await otherPlayer.getByRole('button', { name: 'Play', exact: true }).click();
-  const previousCast = (await currentChapter).request().postDataJSON().cast_revision_id;
   await otherPlayer.getByRole('button', { name: 'Pause', exact: true }).click();
 
   await go('书库');
@@ -360,7 +362,6 @@ try {
 
   await otherButton('Voice').click();
   await otherButton('分角色朗读（书籍配音）').click();
-  const replayed = otherReader.waitForResponse(isLastDialogue);
   const nextChapter = otherReader.waitForResponse(chapterAudio(2));
   await otherPlayer.getByRole('button', { name: 'Play', exact: true }).click();
   const replay = await replayed;

@@ -21,6 +21,7 @@ import { TTSController } from '@/services/tts/TTSController';
 import type { TTSClient } from '@/services/tts/TTSClient';
 import { ApiError, PrivateBookshelfApi } from '@/services/privateBookshelf/api';
 import { getRunningPcmContext } from '@/services/privateBookshelf/pcmStream';
+import * as qualityDiagnostics from '@/services/privateBookshelf/playbackQuality';
 import type { QualityBatch } from '@/services/privateBookshelf/qualityTypes';
 import type { BookCastPlan, BookCastPlanInput, SpeechPlanInput, Voice } from '@/services/privateBookshelf/types';
 
@@ -34,18 +35,20 @@ const voices: Voice[] = [
   { id: 'zh-male-1', label: '男声', language: 'zh-CN', gender: 'male', provider: 'mock', formats: ['audio/x-wav'], enabled: true },
 ];
 
-function wavBytes(): ArrayBuffer {
-  const buffer = new ArrayBuffer(44);
+function wavBytes(seconds = 0): ArrayBuffer {
+  const length = seconds * 48_000;
+  const buffer = new ArrayBuffer(44 + length);
   const view = new DataView(buffer);
   const ascii = (offset: number, text: string) => {
     for (let i = 0; i < text.length; i++) view.setUint8(offset + i, text.charCodeAt(i));
   };
-  ascii(0, 'RIFF'); view.setUint32(4, 36, true);
+  ascii(0, 'RIFF'); view.setUint32(4, 36 + length, true);
   ascii(8, 'WAVE'); ascii(12, 'fmt '); view.setUint32(16, 16, true);
   view.setUint16(20, 1, true); view.setUint16(22, 1, true);
   view.setUint32(24, 24000, true); view.setUint32(28, 48000, true);
   view.setUint16(32, 2, true); view.setUint16(34, 16, true);
-  ascii(36, 'data'); view.setUint32(40, 0, true);
+  ascii(36, 'data'); view.setUint32(40, length, true);
+  if (length) new Uint8Array(buffer, 44).fill(4);
   return buffer;
 }
 
@@ -54,16 +57,24 @@ class FakeAudio {
   onended: (() => void) | null = null;
   onerror: (() => void) | null = null;
   onplaying: (() => void) | null = null;
+  onpause: (() => void) | null = null;
   src = '';
   currentTime = 0;
   paused = false;
+  ended = false;
   play = vi.fn(async () => { this.startPlaying(); });
   startPlaying() {
     this.paused = false;
+    this.ended = false;
     this.onplaying?.();
   }
   pause = vi.fn(() => { this.paused = true; });
-  finish() { this.onended?.(); }
+  removeAttribute(name: string) { if (name === 'src') this.src = ''; }
+  load() { this.currentTime = 0; this.ended = false; }
+  finish(notify = true) {
+    this.ended = true;
+    if (notify) this.onended?.();
+  }
   fail() { this.onerror?.(); }
 }
 
@@ -82,6 +93,8 @@ function mockBufferedContext() {
     currentTime: 0,
     state: 'running',
     destination: {},
+    addEventListener: vi.fn(),
+    removeEventListener: vi.fn(),
     decodeAudioData: vi.fn<(bytes: ArrayBuffer) => Promise<{ duration: number }>>().mockResolvedValue({ duration: 4 }),
     createBufferSource: () => {
       const source = new FakeBufferSource();
@@ -190,8 +203,9 @@ describe('PrivateBookshelfTTSClient', () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     vi.restoreAllMocks();
-    vi.mocked(getRunningPcmContext).mockReset();
+    vi.mocked(getRunningPcmContext).mockReset().mockResolvedValue(undefined);
     unregisterPrivateBookshelfTTSClient();
     unregisterPrivateBookshelfBookIdResolver();
     localStorage.clear();
@@ -727,19 +741,21 @@ describe('PrivateBookshelfTTSClient', () => {
     expect(requests.every((request) => request.voiceId === 'group/story')).toBe(true);
   });
 
-  async function makePlannedSingle() {
+  async function makePlannedSingle(text = '甲。乙。丙。', title = '') {
     const planSpeech = vi.fn(async (_bookId: string, request: SpeechPlanInput) => ({
       content_version: request.content_version, chapter_ordinal: request.chapter_ordinal, source: request.source,
       plan_revision_id: request.plan_revision_id ?? `plan-${request.chapter_ordinal}`,
       parts: [{ start: request.start, end: request.end }], next_offset: null as number | null,
     }));
     api.capabilities.mockResolvedValue({ capabilities: { anchor_speech: true, reading_plan_v1: true } });
-    const chapter = vi.fn(async (_bookId: string, ordinal: number) => ({ ordinal, title: '', text: '甲。乙。丙。' }));
+    const chapter = vi.fn(async (_bookId: string, ordinal: number) => ({ ordinal, title, text }));
+    const onCastStatus = vi.fn();
     const client = new PrivateBookshelfTTSClient({ ...api, planSpeech, chapter } as unknown as PrivateBookshelfApi, {
-      bookId: 'book-1', contentVersion: 'v1:hash', createAudio,
+      bookId: 'book-1', contentVersion: 'v1:hash', createAudio, onCastStatus,
     });
     expect(await client.init()).toBe(true);
-    const doc = new DOMParser().parseFromString('<p>甲。乙。丙。</p>', 'text/html');
+    const doc = new DOMParser().parseFromString('<p></p>', 'text/html');
+    doc.querySelector('p')!.textContent = text;
     function mark(start: number, end: number, ordinal = 1) {
       const range = doc.createRange();
       const text = doc.querySelector('p')!.firstChild!;
@@ -747,7 +763,7 @@ describe('PrivateBookshelfTTSClient', () => {
       range.setEnd(text, end);
       return { chapter: ordinal, mark: `s${start}`, range };
     }
-    return { client, planSpeech, mark };
+    return { client, planSpeech, mark, onCastStatus };
   }
 
   it('plays only planned ranges and reuses one buffered clip across a natural handover', async () => {
@@ -785,6 +801,205 @@ describe('PrivateBookshelfTTSClient', () => {
     fakeAudio.finish();
     expect((await nextChapter).value?.code).toBe('end');
     await client.shutdown();
+  });
+
+  it('buffers several planned marks by playable seconds and cancels an in-flight refill on stop', async () => {
+    vi.useFakeTimers();
+    const { context, sources } = mockBufferedContext();
+    const { client, mark } = await makePlannedSingle('甲。乙。丙。丁。戊。己。');
+    const onMark = vi.fn();
+    const onAbort = vi.fn();
+    for (let i = 0; i < 5; i++) api.speak.mockResolvedValueOnce({ audio: wavBytes(), contentType: 'audio/wav' });
+    api.speak.mockImplementationOnce((request) => {
+      request.signal.addEventListener('abort', onAbort, { once: true });
+      return new Promise(() => undefined);
+    });
+    const marks = [0, 2, 4, 6, 8, 10].map(start => mark(start, start + 2));
+    marks[1] = { ...marks[1]!, gapBeforeSec: 0.3 } as typeof marks[number];
+    const pending = client.speakAnchored(marks, new AbortController().signal, onMark).next();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(getRunningPcmContext).toHaveBeenCalledWith(1200);
+    expect(api.speak).toHaveBeenCalledTimes(5);
+    expect(sources.map(source => source.start.mock.calls[0]?.[0])).toEqual([0.04, 4.34, 8.34, 12.34, 16.34]);
+    expect(onMark).not.toHaveBeenCalled();
+    expect(createAudio).not.toHaveBeenCalled();
+    context.currentTime = 0.04;
+    await vi.advanceTimersByTimeAsync(40);
+    expect(onMark).toHaveBeenCalledExactlyOnceWith('s0');
+    context.currentTime = 2.05;
+    await vi.advanceTimersByTimeAsync(2010);
+    expect(api.speak).toHaveBeenCalledTimes(6);
+    expect(onMark).toHaveBeenCalledOnce();
+    await client.stop();
+    await pending;
+    expect(onAbort).toHaveBeenCalledOnce();
+    expect(sources.every(source => source.stop.mock.calls.length === 1)).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('drains ready speech and reports a failed prefetched mark without highlighting or retrying it', async () => {
+    vi.useFakeTimers();
+    const { context, sources } = mockBufferedContext();
+    const { client, mark } = await makePlannedSingle();
+    const onMark = vi.fn();
+    api.speak.mockResolvedValueOnce({ audio: wavBytes(), contentType: 'audio/wav' })
+      .mockRejectedValueOnce(new ApiError(429, 'quota', 'quota'));
+    const settled = vi.fn();
+    const result = client.speakAnchored([mark(0, 2), mark(2, 4), mark(4, 6)],
+      new AbortController().signal, onMark).next().then(settled);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(api.speak).toHaveBeenCalledTimes(2);
+    expect(settled).not.toHaveBeenCalled();
+    expect(onMark).not.toHaveBeenCalled();
+    context.currentTime = 4.05;
+    sources[0]?.onended?.();
+    await result;
+    expect(onMark).toHaveBeenCalledExactlyOnceWith('s0');
+    expect(settled).toHaveBeenCalledWith(expect.objectContaining({ value: expect.objectContaining({ code: 'error', mark: 's2' }) }));
+    expect(api.speak).toHaveBeenCalledTimes(2);
+  });
+
+  it('honors the paragraph gap and pause on the media-element fallback', async () => {
+    vi.useFakeTimers();
+    const diagnostic = vi.spyOn(qualityDiagnostics, 'emitPlaybackDiagnostic');
+    const { client, mark } = await makePlannedSingle();
+    const onMark = vi.fn();
+    const result = client.speakAnchored([mark(0, 2), { ...mark(2, 4), gapBeforeSec: 0.3 }],
+      new AbortController().signal, onMark).next();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(api.speak).toHaveBeenCalledTimes(2);
+    fakeAudio.finish();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(await client.pause()).toBe(true);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(onMark).toHaveBeenCalledExactlyOnceWith('s0');
+    expect(await client.resume()).toBe(true);
+    await vi.advanceTimersByTimeAsync(201);
+    expect(onMark.mock.calls).toEqual([['s0'], ['s2']]);
+    fakeAudio.finish();
+    expect((await result).value?.code).toBe('end');
+    expect(diagnostic).toHaveBeenCalledExactlyOnceWith('web_audio_fallback');
+  });
+
+  it('uses the paid response in the media element when a continuous clip cannot decode', async () => {
+    vi.useFakeTimers();
+    const { context, sources } = mockBufferedContext();
+    context.decodeAudioData.mockRejectedValueOnce(new DOMException('unsupported format', 'EncodingError'));
+    const { client, mark } = await makePlannedSingle();
+    const onMark = vi.fn();
+    const pending = client.speakAnchored([mark(0, 2), { ...mark(2, 4), gapBeforeSec: 0.3 }],
+      new AbortController().signal, onMark).next();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(api.speak).toHaveBeenCalledOnce();
+    expect(fakeAudio.play).toHaveBeenCalledOnce();
+    expect(onMark).toHaveBeenCalledExactlyOnceWith('s0');
+    fakeAudio.finish();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(api.speak).toHaveBeenCalledTimes(2);
+    expect(sources[0]?.start).toHaveBeenCalledWith(0.3, 0);
+    expect(onMark).toHaveBeenCalledOnce();
+    context.currentTime = 4.31;
+    sources[0]?.onended?.();
+    expect((await pending).value?.code).toBe('end');
+    expect(onMark.mock.calls).toEqual([['s0'], ['s2']]);
+  });
+
+  it('reuses the unlocked element and recovers a third clip whose play promise never settles', async () => {
+    vi.useFakeTimers();
+    const { context, sources } = mockBufferedContext();
+    vi.mocked(getRunningPcmContext).mockResolvedValueOnce(undefined).mockResolvedValueOnce(context as unknown as AudioContext)
+      .mockResolvedValueOnce(undefined);
+    const { client, mark } = await makePlannedSingle('甲。乙。丙。丁。');
+    const unlocked = new FakeAudio();
+    const blocked = Promise.withResolvers<void>();
+    unlocked.play.mockImplementationOnce(async () => unlocked.startPlaying())
+      .mockImplementationOnce(async () => unlocked.startPlaying())
+      .mockReturnValueOnce(blocked.promise);
+    client.takeUnlockedAudio = vi.fn(() => unlocked as unknown as HTMLAudioElement);
+    const onMark = vi.fn();
+    const signal = new AbortController().signal;
+    const pending = client.speakAnchored([mark(0, 2), mark(2, 4), mark(4, 6)], signal, onMark, async () => mark(6, 8)).next();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(api.speak).toHaveBeenCalledTimes(2);
+    unlocked.finish();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(api.speak).toHaveBeenCalledTimes(3);
+    unlocked.finish();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(unlocked.play).toHaveBeenCalledTimes(3);
+    expect(onMark.mock.calls).toEqual([['s0'], ['s2']]);
+    expect(api.speak).toHaveBeenCalledTimes(3);
+
+    await vi.advanceTimersByTimeAsync(8_000);
+    expect(context.decodeAudioData).toHaveBeenCalledOnce();
+    expect(sources[0]?.start).toHaveBeenCalledWith(0, 0);
+    expect(onMark.mock.calls).toEqual([['s0'], ['s2'], ['s4']]);
+    expect(api.speak).toHaveBeenCalledTimes(4);
+    blocked.reject(new DOMException('previous source released', 'AbortError'));
+    sources[0]?.onended?.();
+    expect((await pending).value?.code).toBe('end');
+
+    await client.stop(true, true);
+    const next = client.speakAnchored([mark(6, 8)], signal, onMark).next();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(unlocked.play).toHaveBeenCalledTimes(4);
+    expect(client.takeUnlockedAudio).toHaveBeenCalledOnce();
+    expect(createAudio).not.toHaveBeenCalled();
+    expect(api.speak.mock.calls.map(([request]) => request.anchor.start)).toEqual([0, 2, 4, 6]);
+    unlocked.finish();
+    expect((await next).value?.code).toBe('end');
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('uses media progress to start prefetch and the ended flag to advance when events are missing', async () => {
+    vi.useFakeTimers();
+    const { client, mark } = await makePlannedSingle();
+    const onMark = vi.fn();
+    fakeAudio.play.mockResolvedValueOnce(undefined);
+    const pending = client.speakAnchored([mark(0, 2), mark(2, 4)], new AbortController().signal, onMark).next();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(api.speak).toHaveBeenCalledOnce();
+    expect(onMark).not.toHaveBeenCalled();
+    fakeAudio.currentTime = 0.5;
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(onMark.mock.calls).toEqual([['s0']]);
+    expect(api.speak).toHaveBeenCalledTimes(2);
+    fakeAudio.finish(false);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(onMark.mock.calls).toEqual([['s0'], ['s2']]);
+    expect(api.speak).toHaveBeenCalledTimes(2);
+    fakeAudio.onended?.(); // A queued event from the previous source must not finish this clip.
+    expect(fakeAudio.onended).toBeTypeOf('function');
+    fakeAudio.finish();
+    expect((await pending).value?.code).toBe('end');
+    expect(getRunningPcmContext).toHaveBeenCalledOnce();
+  });
+
+  it('recovers a stalled single clip from its last position and reports a second stall without resending speech', async () => {
+    vi.useFakeTimers();
+    const { context, sources } = mockBufferedContext();
+    vi.mocked(getRunningPcmContext).mockResolvedValueOnce(undefined);
+    const { client, mark, onCastStatus } = await makePlannedSingle();
+    const onMark = vi.fn();
+    const pending = client.speakAnchored([mark(0, 2)], new AbortController().signal, onMark).next();
+    await vi.advanceTimersByTimeAsync(0);
+    fakeAudio.currentTime = 1.25;
+    await vi.advanceTimersByTimeAsync(7_000);
+    expect(context.decodeAudioData).not.toHaveBeenCalled();
+    expect(await client.pause()).toBe(true);
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(context.decodeAudioData).not.toHaveBeenCalled();
+    expect(await client.resume()).toBe(true);
+    await vi.advanceTimersByTimeAsync(8_000);
+    expect(sources[0]?.start).toHaveBeenCalledWith(0, 1.25);
+    expect(onMark).toHaveBeenCalledExactlyOnceWith('s0');
+    await vi.advanceTimersByTimeAsync(8_000);
+    expect((await pending).value).toMatchObject({ code: 'error', message: expect.stringContaining('音频播放停滞') });
+    expect(onCastStatus).toHaveBeenLastCalledWith(expect.stringContaining('再按播放'));
+    expect(api.speak).toHaveBeenCalledOnce();
+    expect(context.decodeAudioData).toHaveBeenCalledOnce();
+    expect(sources[0]?.stop).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it.each(['plan', 'speak'])('renews a single plan after %s expiry without resending paid speech', async (step) => {
@@ -933,6 +1148,94 @@ describe('PrivateBookshelfTTSClient', () => {
       await client.shutdown();
       vi.useRealTimers();
     }
+  });
+
+  it.each(['cast', 'single'] as const)('joins an iPhone %s title to its prefetched body and leaves natural handover unpaused', async (mode) => {
+    vi.useFakeTimers();
+    vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('Mozilla/5.0 (iPhone)');
+    const diagnostic = vi.spyOn(qualityDiagnostics, 'emitPlaybackDiagnostic');
+    const cast = mode === 'cast' ? await makeCastClient(true) : undefined;
+    const single = cast ? undefined : await makePlannedSingle('甲。乙。', '标题');
+    const client = cast?.client ?? single!.client;
+    const response = { audio: wavBytes(2), contentType: 'audio/wav' };
+    if (cast) {
+      cast.castApi.chapter.mockResolvedValueOnce({ ordinal: 1, title: '标题', text: '甲。乙。' });
+      cast.castApi.speakBookCast.mockResolvedValue(response);
+    } else {
+      api.speak.mockResolvedValue(response);
+    }
+    const audio = document.createElement('audio');
+    const play = vi.spyOn(audio, 'play').mockResolvedValue(undefined);
+    vi.spyOn(audio, 'pause').mockImplementation(() => undefined);
+    vi.spyOn(audio, 'load').mockImplementation(() => undefined);
+    vi.spyOn(audio, 'currentSrc', 'get').mockImplementation(() => audio.src);
+    vi.spyOn(audio, 'readyState', 'get').mockReturnValue(4);
+    vi.spyOn(audio, 'paused', 'get').mockReturnValue(false);
+    client.takeUnlockedAudio = vi.fn(() => audio);
+    client.onContinuousState = vi.fn();
+    const body = cast?.castMark(1) ?? single!.mark(0, 2);
+    const doc = body.range.startContainer.ownerDocument!;
+    const heading = doc.createElement('h1');
+    heading.textContent = '标题';
+    doc.body.prepend(heading);
+    const range = doc.createRange();
+    range.selectNodeContents(heading.firstChild!);
+    const onMark = vi.fn();
+    const marks = [{ chapter: 1, mark: 'heading', range }, { ...body, allowLookahead: false }];
+    const signal = new AbortController().signal;
+    const result = (cast ? client.speakBookCast(marks, signal, onMark) : client.speakAnchored(marks, signal, onMark)).next();
+    await vi.advanceTimersByTimeAsync(0);
+    const sources = cast ? cast.castApi.speakBookCast.mock.calls.map(([, request]) => request.source)
+      : api.speak.mock.calls.map(([request]) => request.anchor.source);
+    expect(sources).toEqual(['heading', 'text']);
+    expect(play).toHaveBeenCalledOnce();
+    expect(client.takeUnlockedAudio).toHaveBeenCalledOnce();
+    expect(getRunningPcmContext).not.toHaveBeenCalled();
+    expect(onMark).not.toHaveBeenCalled();
+    audio.currentTime = 0.1;
+    audio.dispatchEvent(new Event('timeupdate'));
+    expect(onMark.mock.calls).toEqual([['heading']]);
+    expect(client.getContinuousPlaybackInfo()).toMatchObject({ position: 0.1, duration: 4 });
+    audio.currentTime = 4;
+    audio.dispatchEvent(new Event('timeupdate'));
+    expect((await result).value?.code).toBe('end');
+    expect(onMark.mock.calls).toEqual([['heading'], ['s0']]);
+    expect(client.onContinuousState).not.toHaveBeenCalledWith('paused');
+    expect(diagnostic).not.toHaveBeenCalledWith('web_audio_fallback');
+    expect(client.getContinuousPlaybackInfo()).toBeNull();
+    await client.shutdown();
+  });
+
+  it('splices shared cast audio and live synthesis and records activity only as it plays', async () => {
+    vi.useFakeTimers();
+    const { context, sources } = mockBufferedContext();
+    context.decodeAudioData.mockResolvedValue({ duration: 1 });
+    const { client, castApi, castMark, onAudioStarted } = await makeCastClient(true);
+    castApi.speakBookCast.mockResolvedValueOnce({ audio: wavBytes(), contentType: 'audio/wav', cacheHit: true })
+      .mockResolvedValueOnce({ audio: wavBytes(), contentType: 'audio/wav', cacheHit: false });
+    const onMark = vi.fn();
+    const result = client.speakBookCast([castMark(1), castMark(1, 1)], new AbortController().signal, onMark).next();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(castApi.speakBookCast).toHaveBeenCalledTimes(2);
+    expect(sources[1]?.start).toHaveBeenCalledWith(1.04, 0);
+    expect(castApi.updateBookCastActivity).not.toHaveBeenCalled();
+    context.currentTime = 0.04;
+    await vi.advanceTimersByTimeAsync(40);
+    expect(onMark).toHaveBeenCalledExactlyOnceWith('s0');
+    expect(onAudioStarted).toHaveBeenCalledOnce();
+    context.currentTime = 1.04;
+    sources[0]?.onended?.();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(onMark.mock.calls).toEqual([['s0'], ['s1']]);
+    context.currentTime = 2.04;
+    sources[1]?.onended?.();
+    expect((await result).value?.code).toBe('end');
+    await vi.advanceTimersByTimeAsync(0);
+    const reports = castApi.updateBookCastActivity.mock.calls.map(([, payload]) => payload);
+    expect(reports.filter(({ clip }) => clip).map(({ cache_hit }) => cache_hit)).toEqual([true, false]);
+    expect(reports.filter(({ cache_hit }) => cache_hit).reduce((ms, report) => ms + report.played_ms, 0)).toBe(1000);
+    expect(reports.at(-1)).toMatchObject({ state: 'completed', played_ms: 1000, cache_hit: false });
+    expect(createAudio).not.toHaveBeenCalled();
   });
 
   it('prefetches one cast clip on playing and counts it only when it starts', async () => {

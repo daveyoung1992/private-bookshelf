@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { audioOutputTime, mediaBufferMs, PlaybackQuality } from '@/services/privateBookshelf/playbackQuality';
+import {
+  audioOutputTime, capturePlaybackDiagnosticEmitter, emitPlaybackDiagnostic, mediaBufferMs, PlaybackQuality,
+} from '@/services/privateBookshelf/playbackQuality';
 import type { QualityBatch } from '@/services/privateBookshelf/qualityTypes';
 
 const deliveryId = '00000000-0000-4000-8000-000000000001';
@@ -82,6 +84,58 @@ describe('playback quality', () => {
     expect(f.batches().at(-1)).toMatchObject({ played_ms: 5000, observed_ms: 0 });
     expect(f.events()).toContainEqual(expect.objectContaining({ kind: 'gap', duration_ms: 55_000 }));
     expect(f.events().some(event => event.kind === 'stall')).toBe(false);
+  });
+
+  it('scopes diagnostic callbacks to the captured session and emits metadata only', async () => {
+    const a = fixture();
+    const b = fixture();
+    expect(capturePlaybackDiagnosticEmitter()).toBeUndefined();
+    a.quality.start(1, 'single', 1);
+    const emitA = capturePlaybackDiagnosticEmitter()!;
+    a.time(50);
+    emitPlaybackDiagnostic('web_audio_fallback');
+    b.quality.start(2, 'chapter', 1);
+    emitA('prefetch_failure');
+    a.quality.end('canceled');
+    b.time(100);
+    emitPlaybackDiagnostic('media_state_desync');
+    emitPlaybackDiagnostic('prefetch_failure');
+    capturePlaybackDiagnosticEmitter()?.('inventory_recovery');
+    b.quality.end('canceled');
+    emitPlaybackDiagnostic('prefetch_failure');
+    await settle();
+    expect(a.events().map(event => event.kind)).toEqual(['start', 'web_audio_fallback', 'end']);
+    const diagnostics = b.events().slice(1, -1);
+    expect(diagnostics.map(event => event.kind)).toEqual(['media_state_desync', 'prefetch_failure', 'inventory_recovery']);
+    for (const event of diagnostics) {
+      expect(Object.keys(event).sort()).toEqual(['duration_ms', 'event_id', 'kind', 'offset_ms']);
+      expect(event).toMatchObject({ offset_ms: 100, duration_ms: 0 });
+    }
+    expect(capturePlaybackDiagnosticEmitter()).toBeUndefined();
+  });
+
+  it('de-duplicates visibility changes and reports transitions while paused', async () => {
+    const f = fixture();
+    f.hide();
+    f.quality.start(1, 'web_audio', 1);
+    f.hide();
+    f.time(100);
+    f.show();
+    f.show();
+    f.quality.pause();
+    f.time(200);
+    f.hide();
+    f.hide();
+    f.time(300);
+    f.show();
+    f.show();
+    await settle();
+    expect(f.events().filter(event => event.kind === 'background' || event.kind === 'foreground')
+      .map(event => [event.kind, event.offset_ms])).toEqual([
+        ['background', 0], ['foreground', 100], ['background', 200], ['foreground', 300],
+      ]);
+    f.quality.end('completed');
+    await settle();
   });
 
   it('excludes pause and seek time, splits rates once and rejects the old media generation', async () => {

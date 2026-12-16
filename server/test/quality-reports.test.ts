@@ -720,6 +720,14 @@ test('incidents keep meaningful anomalies while session timeline keeps every nod
     ['first-live-short', 'first_audio', 5999, 'live', false],
     ['first-live-long', 'first_audio', 6000, 'live', true],
     ['first-unknown-long', 'first_audio', 6000, 'unknown', true],
+    ['diag-fallback', 'web_audio_fallback', 0, 'unknown', true],
+    ['diag-interruption', 'system_interruption', 0, 'unknown', true],
+    ['diag-clock', 'clock_stall', 0, 'unknown', true],
+    ['diag-desync', 'media_state_desync', 0, 'unknown', true],
+    ['diag-prefetch', 'prefetch_failure', 0, 'unknown', true],
+    ['diag-background', 'background', 0, 'unknown', false],
+    ['diag-foreground', 'foreground', 0, 'unknown', false],
+    ['diag-inventory', 'inventory_recovery', 0, 'unknown', false],
   ];
   cases.forEach(([eventId, kind, duration, source], index) => {
     insertEvent(db, {
@@ -729,6 +737,7 @@ test('incidents keep meaningful anomalies while session timeline keeps every nod
       duration_ms: duration,
       source,
       at: T1 + 1000 + index,
+      confidence: eventId.startsWith('diag-') ? 'observed' : 'unknown',
     });
   });
 
@@ -737,6 +746,12 @@ test('incidents keep meaningful anomalies while session timeline keeps every nod
     (incidents.incidents as Row[]).map((incident) => incident.event_id).sort(),
     cases.filter(([, , , , included]) => included).map(([eventId]) => eventId).sort(),
   );
+
+  const filtered = report(db, 'incidents', undefined, { kind: 'prefetch_failure' });
+  const [diagnostic] = filtered.incidents as Row[];
+  assert.equal(diagnostic?.event_id, 'diag-prefetch');
+  assert.equal(diagnostic?.confidence, 'observed');
+  assert.equal(diagnostic?.delivery_id, undefined);
 
   const timeline = report(db, 'sessions', 'timeline-session');
   assert.equal((timeline.events as Row[]).length, cases.length);

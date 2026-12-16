@@ -96,6 +96,26 @@ test('accepts only exact QualityBatch fields with strict UUID and range validati
   status(() => quality.accept(USER, BOOK, 3, { ...huge, padding: 'x'.repeat(17_000) }), 413);
 });
 
+test('stores diagnostics as observed metadata without adding stalls or interruptions', t => {
+  const { db, quality } = fixture(t);
+  const kinds = ['web_audio_fallback', 'background', 'foreground', 'system_interruption', 'clock_stall',
+    'media_state_desync', 'prefetch_failure', 'inventory_recovery'];
+  const events = kinds.map((kind, index) => event({ kind, offset_ms: index * 100 }));
+  quality.accept(USER, BOOK, 3, body(randomUUID(), { events }));
+  quality.drain();
+  const rows = db.prepare('SELECT kind, confidence FROM playback_quality_events ORDER BY offset_ms').all();
+  assert.deepEqual(rows.map(row => row.kind), kinds);
+  assert.ok(rows.every(row => row.confidence === 'observed'));
+  const stats = db.prepare('SELECT SUM(stalls) AS stalls, SUM(interruptions) AS interruptions FROM playback_quality_daily').get();
+  assert.equal(stats?.stalls, 0);
+  assert.equal(stats?.interruptions, 0);
+  for (const extra of [{ reason: 'system' }, { delivery_id: randomUUID() }, { duration_ms: 10 }, { message: 'raw error' }]) {
+    status(() => quality.accept(USER, BOOK, 3, body(randomUUID(), {
+      events: [event({ kind: 'system_interruption', ...extra })],
+    })), 400);
+  }
+});
+
 test('checks session ownership and content version before accepting a batch', t => {
   const { quality, db } = fixture(t);
   const id = randomUUID();

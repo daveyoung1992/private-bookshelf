@@ -1,9 +1,17 @@
 export type QualityMode = 'chapter' | 'cast' | 'single' | 'pcm' | 'web_audio';
 export type QualityState = 'starting' | 'playing' | 'waiting' | 'paused' | 'ended' | 'error';
 export type QualitySource = 'shared' | 'live' | 'unknown';
+export const playbackDiagnosticIncidentKinds = [
+  'web_audio_fallback', 'system_interruption', 'clock_stall', 'media_state_desync', 'prefetch_failure',
+] as const;
+export const playbackDiagnosticKinds = [
+  ...playbackDiagnosticIncidentKinds, 'inventory_recovery',
+] as const;
+export type PlaybackDiagnosticKind = typeof playbackDiagnosticKinds[number];
+
 export type QualityEvent = {
   event_id: string;
-  kind: 'start' | 'first_audio' | 'resume' | 'pause' | 'seek' | 'handover' | 'chapter_change' | 'stall' | 'interruption' | 'end' | 'gap' | 'buffer_low';
+  kind: 'start' | 'first_audio' | 'resume' | 'pause' | 'seek' | 'handover' | 'chapter_change' | 'stall' | 'interruption' | 'end' | 'gap' | 'buffer_low' | 'background' | 'foreground' | PlaybackDiagnosticKind;
   offset_ms: number;
   duration_ms: number;
   reason?: 'network' | 'decode' | 'provider' | 'capacity' | 'empty' | 'system' | 'auth' | 'unknown' | 'user' | 'completed' | 'canceled' | 'ready' | 'timeout' | 'quota' | 'slow_start';

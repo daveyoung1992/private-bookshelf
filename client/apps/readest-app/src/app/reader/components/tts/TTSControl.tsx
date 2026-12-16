@@ -105,6 +105,7 @@ const TTSControl: React.FC<TTSControlProps> = ({ bookKey, gridInsets }) => {
         <TTSMiniPlayer
           bookKey={bookKey}
           isPlaying={tts.isPlaying}
+          isWaiting={tts.isWaiting}
           isEink={isEink}
           visible={miniPlayerVisible}
           hasTimeline={hasTimeline}
@@ -125,6 +126,7 @@ const TTSControl: React.FC<TTSControlProps> = ({ bookKey, gridInsets }) => {
           isOpen={showPlayerSheet}
           ttsLang={tts.ttsLang}
           isPlaying={tts.isPlaying}
+          isWaiting={tts.isWaiting}
           hasTimeline={hasTimeline}
           timeoutOption={tts.timeoutOption}
           timeoutTimestamp={tts.timeoutTimestamp}

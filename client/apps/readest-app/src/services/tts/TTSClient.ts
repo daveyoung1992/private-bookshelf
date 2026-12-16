@@ -38,6 +38,9 @@ export interface TTSCapabilities {
 export interface TTSClient {
   name: string;
   initialized: boolean;
+  // Private anchored speech accepts marks from consecutive blocks in one call.
+  // The engine reports their unique IDs when audible and applies gapBeforeSec.
+  supportsContinuousMarks?: boolean;
   init(): Promise<boolean>;
   shutdown(): Promise<void>;
   speak(ssml: string, signal: AbortSignal, preload?: boolean): AsyncIterable<TTSMessageEvent>;
