@@ -180,6 +180,7 @@
     "availability": "GET /api/books/{id}/book-cast",
     "plan": "POST /api/books/{id}/book-cast/plan validates the chapter and UTF-16 range. With playback_id it binds the authenticated reader's current chapter to a cast revision.",
     "synthesis": "POST /api/books/{id}/book-cast/speak resolves a single authorized range server-side. Reader requests cannot supply text or target voice IDs. No automatic client retry.",
+    "inventoryRecovery": "GET /api/books/{id}/book-cast/available-audio. Bearer and X-PBS-Cast-Range (encodeURIComponent of the JSON speak coordinates, including plan_revision_id and manifest_id). Revalidate permissions, playback and revision. 204 if absent, 200 with X-PBS-Audio-Source shared on hit. Never dispatch or charge synthesis.",
     "revision": "content, reviewed analysis and access are rechecked for cached audio and each provider attempt. A cast-only update keeps the active chapter on its leased revision. A new chapter or session uses the current cast.",
     "sharedAudio": "Cast segments use fixed synthesis rate with client-side playback speed. A cast-only update inherits stored ranges without synthesizing them. Newly discovered unassigned characters use narration. Cache hits do not synthesize.",
     "activity": "POST /api/books/{id}/book-cast/activity records playing, paused, completed and ended states for a chapter session. Optional fields are sequence, rate, remaining_ms, played_ms, cache_hit and clip. Clip contains source (heading or text) and UTF-16 [start,end) offsets.",

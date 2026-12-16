@@ -5,6 +5,7 @@ import { createServer } from 'node:http';
 import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
 import { createBook, createUser, parseUserInput } from '../src/admin.ts';
+import { ManagedTtsRouter, ManagedTtsRoutingError } from '../src/tts/managed-router.ts';
 import { listTtsAttemptUsage } from '../src/tts/usage.ts';
 import { buildSineWav } from '../src/tts/wav.ts';
 import { auth, jsonBody, startTestServer } from './helpers.ts';
@@ -229,14 +230,16 @@ test('cast plan_protocol:1 returns plan and manifest identities and rejects forg
   const base = `http://127.0.0.1:${(upstream.address() as { port: number }).port}`;
 
   const passphrase = 'local-reading-plan-cast';
+  const origin = 'http://127.0.0.1:3001';
   const app = await startTestServer({
     [adminKey]: passphrase,
+    PBS_CORS_ORIGINS: origin,
     PBS_AUDIO_MAX_BYTES: '16777216',
     PBS_AUDIO_MIN_FREE_BYTES: '0',
     PBS_AI_ACCOUNTS: JSON.stringify([{ id: 'ai', label: 'Local AI', base_url: `${base}/v1`, local: true,
       models: [{ id: 'model', label: 'Local model', structured: true }] }]),
     PBS_TTS_ACCOUNTS: JSON.stringify([{ id: 'tts', label: 'Local TTS', base_url: base, local: true,
-      provider: 'qwen', allow_storage: true,
+      provider: 'qwen', allow_storage: true, max_parallel: 2,
       voices: [{ id: 'narrator', label: 'Narrator', gender: 'neutral', language: 'zh-CN', provider_voice_id: 'fixture' }] }]),
   });
   t.after(() => app.close());
@@ -280,6 +283,10 @@ test('cast plan_protocol:1 returns plan and manifest identities and rejects forg
 
   const planPath = `/api/books/${book.id}/book-cast/plan`;
   const speakPath = `/api/books/${book.id}/book-cast/speak`;
+  const availablePath = `/api/books/${book.id}/book-cast/available-audio`;
+  const available = (input: Record<string, unknown>, token = reader) => app.request(availablePath, auth(token, {
+    headers: { origin, 'X-PBS-Cast-Range': encodeURIComponent(JSON.stringify(input)) },
+  }));
   const playback = randomUUID();
   const scope = {
     content_version: 1,
@@ -393,6 +400,8 @@ test('cast plan_protocol:1 returns plan and manifest identities and rejects forg
   assert.equal(second.plan_revision_id, first.plan_revision_id);
   assert.equal(second.manifest_id, first.manifest_id);
   const callsBeforeForgery = ttsCalls.length;
+  await errorCode(await available({ ...binding, playback_id: secondPlayback, start: 0, end: sentence.length,
+    manifest_id: randomUUID() }), 409, 'plan_changed');
   await errorCode(await speak({ ...binding, playback_id: secondPlayback, start: 0, end: sentence.length,
     plan_revision_id: randomUUID() }), 409, 'plan_changed');
   await errorCode(await speak({ ...binding, playback_id: randomUUID(), start: 0, end: sentence.length }), 409, 'plan_changed');
@@ -414,4 +423,62 @@ test('cast plan_protocol:1 returns plan and manifest identities and rejects forg
   assert.equal(legacySpeak.status, 200);
   await legacySpeak.arrayBuffer();
   assert.ok(ttsCalls.some(({ text }) => text === sentence), 'legacy cast speech must still reach synthesis');
+
+  const heading = { ...binding, source: 'heading', start: 0, end: '第一章'.length };
+  const preflight = await app.request(availablePath, {
+    method: 'OPTIONS', headers: { origin, 'Access-Control-Request-Method': 'GET',
+      'Access-Control-Request-Headers': 'authorization,x-pbs-cast-range' },
+  });
+  assert.equal(preflight.status, 204);
+  assert.match(preflight.headers.get('access-control-allow-headers') ?? '', /\bX-PBS-Cast-Range\b/i);
+  const pausedProvider = t.mock.method(ManagedTtsRouter.prototype, 'speak', async () => {
+    throw new ManagedTtsRoutingError('no_candidate', new Date(Date.now() + 4000).toISOString());
+  }, { times: 1 });
+  const unavailable = await app.request(speakPath, auth(reader, jsonBody(heading, { headers: { origin } })));
+  await errorCode(unavailable, 503, 'no_candidate');
+  assert.ok(Number(unavailable.headers.get('retry-after')) > 0);
+  assert.match(unavailable.headers.get('access-control-expose-headers') ?? '', /\bRetry-After\b/i);
+  assert.equal(pausedProvider.mock.callCount(), 1);
+
+  const dispatchState = () => ['audio_jobs', 'audio_job_inventory_intents', 'tts_plan_work', 'managed_tts_attempts']
+    .map((table) => app.db.prepare(`SELECT COUNT(*) AS count FROM ${table}`).get()?.count);
+  const beforeMiss = dispatchState();
+  const providerCallsBeforeMiss = ttsCalls.length;
+  const miss = await available(heading);
+  assert.equal(miss.status, 204);
+  assert.equal(await miss.text(), '');
+  assert.equal(miss.headers.get('cache-control'), 'no-store');
+  assert.equal(miss.headers.get('x-pbs-delivery-id'), null);
+  assert.equal(ttsCalls.length, providerCallsBeforeMiss);
+  assert.deepEqual(dispatchState(), beforeMiss);
+  await errorCode(await available({ ...heading, manifest_id: undefined }), 400, 'invalid_anchor');
+  await errorCode(await available({ ...heading, plan_revision_id: undefined }), 400, 'invalid_anchor');
+  await errorCode(await available({ ...heading, text: '不能发送正文' }), 400, 'invalid_anchor');
+  await errorCode(await available({ ...heading, content_version: 2 }), 409, 'content_changed');
+  await errorCode(await available({ ...heading, sentence_start: heading.end }), 400, 'invalid_anchor');
+  assert.equal((await available(heading, blocked)).status, 404);
+  assert.equal((await available(heading, other)).status, 409);
+  assert.equal((await app.request(availablePath)).status, 401);
+
+  const { job: generation } = await json(await post('/api/admin/tts/audio-jobs', admin, {
+    book_id: book.id, selection: { kind: 'range', start: 1, end: 1 },
+  }), 202);
+  const readGeneration = async () => json(await app.request(`/api/admin/tts/audio-jobs/${generation.id}`, auth(admin)));
+  try { await waitUntil(readGeneration, (data) => data.job.status === 'ready'); }
+  catch (error) { throw new Error(JSON.stringify(await readGeneration()), { cause: error }); }
+  const beforeHit = dispatchState();
+  const providerCallsBeforeHit = ttsCalls.length;
+  const recovered = await available(heading);
+  assert.equal(recovered.status, 200);
+  assert.match(recovered.headers.get('access-control-expose-headers') ?? '', /\bRetry-After\b/i);
+  assert.equal(recovered.headers.get('x-pbs-audio-source'), 'shared');
+  assert.deepEqual(Buffer.from(await recovered.arrayBuffer()), wave);
+  assert.equal(ttsCalls.length, providerCallsBeforeHit);
+  assert.deepEqual(dispatchState(), beforeHit);
+  const fromSpeak = await speak(heading);
+  assert.equal(fromSpeak.status, 200);
+  for (const name of ['content-type', 'content-length', 'cache-control', 'x-tts-provider', 'x-pbs-audio-rate', 'x-pbs-audio-source']) {
+    assert.equal(recovered.headers.get(name), fromSpeak.headers.get(name), name);
+  }
+  assert.deepEqual(Buffer.from(await fromSpeak.arrayBuffer()), wave);
 });

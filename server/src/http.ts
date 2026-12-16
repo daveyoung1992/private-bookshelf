@@ -130,13 +130,15 @@ function applyCors(req: IncomingMessage, res: ServerResponse, allowed: string[])
   const allowHeaders = uploadPath === '/api/admin/imports' || uploadPath === '/api/admin/epub-imports'
     ? "Authorization, Content-Type, X-Upload-Filename" : "Authorization, Content-Type";
   res.setHeader("Access-Control-Allow-Headers", allowHeaders);
-  res.setHeader("Access-Control-Expose-Headers", "X-PBS-Content-Version, X-TTS-Provider, X-PBS-Audio-Rate, X-PBS-Audio-Source, X-PBS-Audio-Format, X-PBS-Delivery-Id");
+  res.setHeader("Access-Control-Expose-Headers", "X-PBS-Content-Version, X-TTS-Provider, X-PBS-Audio-Rate, X-PBS-Audio-Source, X-PBS-Audio-Format, X-PBS-Delivery-Id, Retry-After");
   if (uploadPath?.startsWith('/api/playback-sessions/')) {
     res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, POST, DELETE, OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, Range');
     res.setHeader('Access-Control-Expose-Headers', 'Content-Range, Accept-Ranges, Content-Length, X-Playback-Revision');
   } else if (uploadPath?.includes('/listening-processes/')) {
     res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, If-Match');
+  } else if (uploadPath?.endsWith('/book-cast/available-audio')) {
+    res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-PBS-Cast-Range');
   }
   res.setHeader("Access-Control-Max-Age", "600");
 }
@@ -1651,7 +1653,11 @@ async function routeBook(ctx: Ctx, method: string, bookId: string, tail: string)
     return;
   }
   if (method === 'POST' && (tail === 'book-cast/plan' || tail === 'book-cast/speak')) {
-    await routeBookCast(ctx, bookId, user, tail === 'book-cast/speak');
+    await routeBookCast(ctx, bookId, user, tail === 'book-cast/speak' ? 'speak' : 'plan');
+    return;
+  }
+  if (method === 'GET' && tail === 'book-cast/available-audio') {
+    await routeBookCast(ctx, bookId, user, 'available-audio');
     return;
   }
 
@@ -1773,15 +1779,31 @@ function readCastRange(body: Record<string, unknown>, speak: boolean): BookCastR
     cast_revision_id: typeof cast_revision_id === 'string' ? cast_revision_id : undefined };
 }
 
-async function routeBookCast(ctx: Ctx, bookId: string, user: User, speak: boolean) {
+function readAvailableCastInput(ctx: Ctx): Record<string, unknown> {
+  const header = ctx.req.headers['x-pbs-cast-range'];
+  if (typeof header !== 'string' || ctx.url.search) throw new BookCastError('invalid_anchor', 400);
+  let input: unknown;
+  try { input = JSON.parse(decodeURIComponent(header)); }
+  catch { throw new BookCastError('invalid_anchor', 400); }
+  if (!input || typeof input !== 'object' || Array.isArray(input)) throw new BookCastError('invalid_anchor', 400);
+  const body = input as Record<string, unknown>;
+  if (typeof body.plan_revision_id !== 'string' || !body.plan_revision_id ||
+      typeof body.manifest_id !== 'string' || !body.manifest_id) {
+    throw new BookCastError('invalid_anchor', 400);
+  }
+  return body;
+}
+
+async function routeBookCast(ctx: Ctx, bookId: string, user: User, mode: 'plan' | 'speak' | 'available-audio') {
   const { req, res, db, ttsSettings, ttsRouter, bookCast, castPlayback, sharedAudio, castAudio } = ctx;
-  const body = objectBody(ctx);
-  const range = readCastRange(body, speak);
+  const availableOnly = mode === 'available-audio';
+  const body = availableOnly ? readAvailableCastInput(ctx) : objectBody(ctx);
+  const range = readCastRange(body, mode !== 'plan');
   const { playback_id,plan_revision_id,manifest_id } = body;
   const binding = {bookId,userId:user.id,playbackId:typeof playback_id==='string'?playback_id:'',ordinal:range.chapter_ordinal,mode:'cast' as const};
   const claim = {plan_revision_id,manifest_id};
   const requested = {...range,source:range.source!} as ReadingRange;
-  if (!speak) {
+  if (mode === 'plan') {
     if (playback_id !== undefined && !validPlaybackId(playback_id)) throw new BookCastError('invalid_anchor', 400);
     const modern = body.plan_protocol===1;
     if (modern && range.cast_revision_id!==undefined && plan_revision_id===undefined) throw new PlanConflict();
@@ -1858,8 +1880,12 @@ async function routeBookCast(ctx: Ctx, bookId: string, user: User, speak: boolea
     bookCast.assertReaderCurrent(current, bookId, token, playback_id, range.chapter_ordinal);
     if (plan_revision_id!==undefined) ctx.reading.check(binding,claim,token.cast_revision_id);
   };
-  const delivery = ctx.deliveries?.observe(res, { userId: user.id, bookId, ordinal: range.chapter_ordinal });
-  if (target.manifest && !target.temporary) delivery?.clip(target.manifest.id, result.source, range.start, range.end);
+  const observeDelivery = () => {
+    const delivery = ctx.deliveries?.observe(res, { userId: user.id, bookId, ordinal: range.chapter_ordinal });
+    if (target.manifest && !target.temporary) delivery?.clip(target.manifest.id, result.source, range.start, range.end);
+    return delivery;
+  };
+  const delivery = availableOnly ? undefined : observeDelivery();
   const affinity = JSON.stringify([user.id, bookId, result.cast_revision_id, playback_id, range.chapter_ordinal]);
   const role = part.voice_id === result.narration_voice_id ? null : part.character_id;
   const roleKey = JSON.stringify(role);
@@ -1873,12 +1899,18 @@ async function routeBookCast(ctx: Ctx, bookId: string, user: User, speak: boolea
     beforeAttempt();
     if (actualVoiceId) castPlayback.put(affinity, roleKey, { voiceId: actualVoiceId, sentenceStart: sentence });
     res.setHeader('X-PBS-Audio-Rate', 'client');
-    if (cacheHit) delivery?.shared();
+    if (cacheHit) (availableOnly ? observeDelivery() : delivery)?.shared();
     res.setHeader('X-PBS-Audio-Source', cacheHit ? 'shared' : 'live');
     replyAudio(res, audio);
   };
   const storageKey = sharedAudio.playbackChapter(key, user.id, process?.id ?? playback_id);
-  const cached = !result.cacheable || target.temporary ? null : sharedAudio.get(storageKey);
+  let cached: ReturnType<SharedAudio['get']> = null;
+  if (result.cacheable && !target.temporary) {
+    try { cached = sharedAudio.get(storageKey); }
+    catch (error) {
+      if (!availableOnly || !(error instanceof Error) || error.message !== 'audio_corrupt') throw error;
+    }
+  }
   if (cached) {
     const preserveCache = cached.record.inherited || cached.record.voice_independent;
     if (preserveCache || canUseVoice(cached.record.actual_voice_id)) {
@@ -1892,6 +1924,13 @@ async function routeBookCast(ctx: Ctx, bookId: string, user: User, speak: boolea
       return;
     }
     cached.release();
+  }
+
+  if (availableOnly) {
+    beforeAttempt();
+    res.writeHead(204, { 'cache-control': 'no-store' });
+    res.end();
+    return;
   }
 
   if (!ttsRouter) throw new HttpError(503, 'managed TTS is not configured');

@@ -11,6 +11,7 @@
 import { apiUrl, type HostConfig } from './config';
 import type { QualityBatch, QualityQuery, QualityReport, QualitySection } from './qualityTypes';
 import { openProgressiveAudio } from './progressiveAudio';
+import { capturePlaybackDiagnosticEmitter } from './playbackQuality';
 import { loadSession, type Session } from './session';
 import { isRetryableStatus, isSafeToRetry, withRetry } from './retry';
 import { PCM_STREAM_FORMAT } from './types';
@@ -45,11 +46,21 @@ export class ApiError extends Error {
   readonly status: number;
   readonly code?: string;
   deliveryId?: string;
+  retryAfterSeconds?: number;
   constructor(status: number, message: string, code?: string) {
     super(message);
     this.status = status;
     this.code = code;
   }
+}
+
+function abortableDelay(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    signal.throwIfAborted();
+    const onAbort = () => { clearTimeout(timer); reject(signal.reason); };
+    const timer = setTimeout(() => { signal.removeEventListener('abort', onAbort); resolve(); }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 const PCM_STREAM_PATH = '/api/tts/stream';
@@ -409,13 +420,18 @@ export class PrivateBookshelfApi {
     if (!response.ok) {
       const error = await apiError(response, 'synthesis failed', path);
       error.deliveryId = response.headers.get('x-pbs-delivery-id') ?? undefined;
+      const retryAfter = response.headers.get('retry-after');
+      if (retryAfter && /^\d+$/.test(retryAfter)) error.retryAfterSeconds = Number(retryAfter);
       throw error;
     }
     return response;
   }
 
   private async synthesize(path: string, body: Record<string, unknown>, signal?: AbortSignal, onDispatch?: () => void) {
-    const response = await this.synthesisResponse(path, body, signal, onDispatch);
+    return this.audioResult(await this.synthesisResponse(path, body, signal, onDispatch));
+  }
+
+  private async audioResult(response: Response) {
     const provider = response.headers.get('x-tts-provider');
     const localRate = response.headers.get('x-pbs-audio-rate') === 'client';
     const audioSource = response.headers.get('x-pbs-audio-source');
@@ -802,15 +818,66 @@ export class PrivateBookshelfApi {
     });
   }
 
-  speakBookCast(bookId: string, input: BookCastRangeInput & {
+  async speakBookCast(bookId: string, input: BookCastRangeInput & {
     cast_revision_id: string; playback_id: string; sentence_start: number; rate: number;
   }, signal: AbortSignal, onDispatch?: () => void) {
     const { content_version, chapter_ordinal, source, start, end, cast_revision_id, playback_id,
       sentence_start, rate, plan_revision_id, manifest_id } = input;
-    return this.synthesize(`/api/books/${encodeURIComponent(bookId)}/book-cast/speak`, {
-      content_version, chapter_ordinal, source, start, end, cast_revision_id, playback_id, sentence_start, rate,
-      plan_revision_id, manifest_id,
-    }, signal, onDispatch);
+    const path = `/api/books/${encodeURIComponent(bookId)}/book-cast`;
+    const body = { content_version, chapter_ordinal, source, start, end, cast_revision_id, playback_id,
+      sentence_start, rate, plan_revision_id, manifest_id };
+    const login = this.getSession();
+    const diagnostic = capturePlaybackDiagnosticEmitter();
+    try {
+      return await this.synthesize(`${path}/speak`, body, signal, onDispatch);
+    } catch (error) {
+      if (!login || !plan_revision_id || !manifest_id || !(error instanceof ApiError)) throw error;
+      const limited = error.status === 429 && error.code === 'rate_limit';
+      const unavailable = error.status === 503 &&
+        ['no_candidate', 'unavailable', 'capacity', 'provider_unavailable', 'timeout'].includes(error.code ?? '');
+      if (!limited && !unavailable) throw error;
+      // A background job may publish this exact clip while the provider cools down.
+      // No second synthesis POST, including when the first dispatch was uncertain.
+      signal.throwIfAborted();
+      diagnostic?.('prefetch_failure');
+      const deadline = Date.now() + 24_000;
+      const retryAt = Date.now() + Math.min(18, error.retryAfterSeconds ?? 0) * 1000;
+      const range = encodeURIComponent(JSON.stringify(body));
+      for (const backoff of [500, 1000, 2000, 3000, 3000, 3000, 3000, 3000, 3000, 2000]) {
+        signal.throwIfAborted();
+        const untilReady = retryAt - Date.now();
+        const delay = untilReady > 0 ? Math.min(backoff, untilReady + 150) : backoff;
+        if (Date.now() + delay >= deadline) break;
+        await abortableDelay(delay, signal);
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) break;
+        const current = this.getSession();
+        if (!current || (login.loginId ? current.loginId !== login.loginId : current.refreshToken !== login.refreshToken)) {
+          throw new ApiError(401, 'authentication required');
+        }
+        const readSignal = AbortSignal.any([signal, AbortSignal.timeout(Math.min(remaining, 5000))]);
+        try {
+          const result = await this.request(`${path}/available-audio`, {
+            method: 'GET', cache: 'no-store', redirect: 'error', signal: readSignal,
+            headers: { 'X-PBS-Cast-Range': range },
+          }, true, false, {}, async response => {
+            if (response.status === 204) return null;
+            if (response.status !== 200 || response.headers.get('x-pbs-audio-source') !== 'shared') throw error;
+            return this.audioResult(response);
+          });
+          signal.throwIfAborted();
+          if (result?.audio.byteLength) {
+            diagnostic?.('inventory_recovery');
+            return result;
+          }
+        } catch (readError) {
+          signal.throwIfAborted();
+          if (readError instanceof ApiError && [401, 403, 409].includes(readError.status)) throw readError;
+          if (!readSignal.aborted) break;
+        }
+      }
+      throw error;
+    }
   }
 
   readingPlanAdmin<T>(bookId: string, tail: string, init: RequestInit = {}, query?: Record<string, string>): Promise<T> {

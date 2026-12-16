@@ -111,6 +111,8 @@ test('publishes isolated playback quality endpoints and opaque delivery correlat
   assert.ok(quality.batch.includes('POST /api/books/{id}/playback-quality/batches'));
   assert.ok(quality.diagnostics.includes('media_state_desync'));
   assert.ok(quality.diagnostics.includes('inventory_recovery'));
+  assert.ok(ownContract.bookCast.inventoryRecovery.includes('GET /api/books/{id}/book-cast/available-audio'));
+  assert.ok(ownContract.bookCast.inventoryRecovery.includes('X-PBS-Cast-Range'));
   assert.match(quality.reports, /GET \/api\/admin\/playback-quality/);
   assert.match(quality.delivery, /X-PBS-Delivery-Id/);
   assert.ok(quality.fields.includes('observed_ms') && quality.fields.includes('batch_seq'));

@@ -57,6 +57,9 @@ async function waitForJob(read: () => Promise<Job>) {
 export async function playbackFixture(t: Pick<TestContext, 'after'>, options: {
   origin?: string;
   browser?: boolean;
+  headingOnly?: boolean;
+  coldStart?: boolean;
+  parallelRefill?: boolean;
   longChapter?: boolean;
   inventory?: boolean;
   failSpeech?: (text: string) => number | undefined;
@@ -112,7 +115,7 @@ export async function playbackFixture(t: Pick<TestContext, 'after'>, options: {
     PBS_AUDIO_MIN_FREE_BYTES: '0',
     PBS_AI_ACCOUNTS: JSON.stringify([{ id: 'ai', label: 'Test', base_url: `${base}/v1`, local: true,
       models: [{ id: 'model', label: 'Test', structured: true }] }]),
-    PBS_TTS_ACCOUNTS: JSON.stringify([{ id: 'tts', label: 'Test', base_url: base, local: true, provider: 'qwen', allow_storage: true, max_parallel: options.missingSentences ? 2 : 1,
+    PBS_TTS_ACCOUNTS: JSON.stringify([{ id: 'tts', label: 'Test', base_url: base, local: true, provider: 'qwen', allow_storage: true, max_parallel: options.missingSentences || options.parallelRefill ? 2 : 1,
       voices: [
         { id: 'narrator', label: 'Narrator', gender: 'neutral', language: 'zh-CN', provider_voice_id: 'fixture' },
         ...(options.browser ? [{ id: 'character', label: characterName, gender: 'neutral', language: 'zh-CN',
@@ -150,33 +153,42 @@ export async function playbackFixture(t: Pick<TestContext, 'after'>, options: {
     ? await json<{ cast_revision_id: string }>(await send(`/api/admin/tts/books/${book.id}/cast`, admin, { ...draft, publish: true }, 'PUT'))
     : app.bookCast.saveDraft(book.id, draft, { publish: true });
   assert.ok(cast.cast_revision_id);
-  const jobsPath = '/api/admin/tts/audio-jobs';
-  const generation = options.inventory ? undefined : (await json<{ job: Job }>(await send(jobsPath, admin, {
-    book_id: book.id, selection: { kind: 'range', start: 1, end: completeChapters.length },
-  }), 202)).job;
-  const generated = await waitForJob(async () => generation ? (await json<{ job: Job }>(
-    await app.request(`${jobsPath}/${generation.id}`, auth(admin)))).job :
-    (await json<{ jobs: Job[] }>(await app.request(jobsPath, auth(admin)))).jobs[0] ?? { id: '', status: 'waiting' });
-  assert.equal(generated.progress?.chapters_completed, options.inventory ? 1 : completeChapters.length);
-
-  if (options.browser) {
-    for (const text of clips.keys()) {
-      assert.equal(speakers.get(text), dialogue.includes(text) ? 'fixture-character' : 'fixture', text);
-    }
-  } else if (!options.inventory) {
-    // Give chapter 3 a valid stored heading and leave its body missing.
-    const partialScope = { playback_id: randomUUID(), content_version: contentVersion, chapter_ordinal: 3,
-      source: 'heading', start: 0, end: partialHeading.length };
-    const partialPlan = await json<{ plan_revision_id: string; manifest_id: string }>(await send(`${bookPath}/book-cast/plan`, reader, {
-      ...partialScope, plan_protocol: 1,
-    }));
-    const partialAudio = await expectStatus(await send(`${bookPath}/book-cast/speak`, reader, {
-      ...partialScope, cast_revision_id: cast.cast_revision_id, plan_revision_id: partialPlan.plan_revision_id,
-      manifest_id: partialPlan.manifest_id, sentence_start: 0, rate: 1,
+  async function prepareHeading(chapter: number, text: string) {
+    const scope = { playback_id: randomUUID(), content_version: contentVersion, chapter_ordinal: chapter,
+      source: 'heading', start: 0, end: text.length };
+    const plan = await json<{ plan_revision_id: string; manifest_id: string }>(await send(`${bookPath}/book-cast/plan`, reader,
+      { ...scope, plan_protocol: 1 }));
+    const audio = await expectStatus(await send(`${bookPath}/book-cast/speak`, reader, {
+      ...scope, cast_revision_id: cast.cast_revision_id, plan_revision_id: plan.plan_revision_id,
+      manifest_id: plan.manifest_id, sentence_start: 0, rate: 1,
     }), 200);
-    assert.deepEqual(Buffer.from(await partialAudio.arrayBuffer()), clips.get(partialHeading));
+    assert.deepEqual(Buffer.from(await audio.arrayBuffer()), clips.get(text));
   }
-  assert.deepEqual([...calls].sort(), options.inventory ? [...completeChapters[0]!].sort() : [...clips.keys()].sort());
+  if (options.coldStart) {
+    assert.equal(calls.length, 0);
+  } else if (options.headingOnly) {
+    // Leave both dialogue and narration missing for a mixed live/shared session.
+    await prepareHeading(1, heading);
+    assert.deepEqual(calls, [heading]);
+  } else {
+    const jobsPath = '/api/admin/tts/audio-jobs';
+    const generation = options.inventory ? undefined : (await json<{ job: Job }>(await send(jobsPath, admin, {
+      book_id: book.id, selection: { kind: 'range', start: 1, end: completeChapters.length },
+    }), 202)).job;
+    const generated = await waitForJob(async () => generation ? (await json<{ job: Job }>(
+      await app.request(`${jobsPath}/${generation.id}`, auth(admin)))).job :
+      (await json<{ jobs: Job[] }>(await app.request(jobsPath, auth(admin)))).jobs[0] ?? { id: '', status: 'waiting' });
+    assert.equal(generated.progress?.chapters_completed, options.inventory ? 1 : completeChapters.length);
+
+    if (options.browser) {
+      for (const text of clips.keys()) {
+        assert.equal(speakers.get(text), dialogue.includes(text) ? 'fixture-character' : 'fixture', text);
+      }
+    } else if (!options.inventory) {
+      await prepareHeading(3, partialHeading);
+    }
+    assert.deepEqual([...calls].sort(), options.inventory ? [...completeChapters[0]!].sort() : [...clips.keys()].sort());
+  }
 
   const createBody = () => ({
     request_id: randomUUID(), playback_id: randomUUID(), chapter_ordinal: 1, content_version: contentVersion,
@@ -190,5 +202,5 @@ export async function playbackFixture(t: Pick<TestContext, 'after'>, options: {
     return session;
   };
   return { app, admin, reader, other, owner, loginReaderAgain: () => app.login(readerName, passphrase),
-    readerName, passphrase, adminPassphrase, calls, clips, book, bookPath, send, createBody, open, openVirtual };
+    readerName, passphrase, adminPassphrase, calls, clips, speakers, book, bookPath, send, createBody, open, openVirtual };
 }
