@@ -143,7 +143,7 @@ try {
   await admin.getByRole('heading', { name: '林舟音色组', exact: true }).waitFor();
 
   await go('导入');
-  await admin.getByLabel('TXT 文件').setInputFiles({ name: `${title}.txt`, mimeType: 'text/plain', buffer: Buffer.from(novel) });
+  await admin.getByLabel('书籍文件').setInputFiles({ name: `${title}.txt`, mimeType: 'text/plain', buffer: Buffer.from(novel) });
   await button('上传并预览').click();
   await button('确认入库').click();
   await button('启用这本书').click();

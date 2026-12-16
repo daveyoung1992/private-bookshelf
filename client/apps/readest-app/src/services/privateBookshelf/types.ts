@@ -83,6 +83,7 @@ export type EpubImportPreview = {
   language: string;
   summary: string;
   warnings?: string[];
+  status?: 'ready' | 'invalid';
   duplicate_book_ids: string[];
   chapter_count: number;
   chapters: { ordinal: number; title: string; word_count: number }[];
@@ -146,7 +147,7 @@ export type Book = {
 
 export type AdminBook = Book & {
   enabled: boolean;
-  format?: 'TXT' | 'EPUB' | null;
+  format?: import('./bookImports').BookFormat | null;
   content_version?: number;
   content_hash?: string;
 };

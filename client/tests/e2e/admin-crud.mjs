@@ -78,7 +78,7 @@ try {
   await importedProfile.getByText('已停用', { exact: true }).waitFor();
 
   await go('导入');
-  await admin.getByLabel('TXT 文件').setInputFiles({
+  await admin.getByLabel('书籍文件').setInputFiles({
     name: '车站来信.txt', mimeType: 'text/plain',
     buffer: Buffer.from('第一章 站台\n好的。今天下雨。请带伞。\n第二章 雨夜\n把信收好。'),
   });
@@ -102,7 +102,7 @@ try {
   await cleaned.getByText('好的。今天下雨请带伞', { exact: true }).waitFor();
   await admin.getByLabel('导入书名').fill(bookTitle);
   await button('确认入库').click();
-  await admin.getByRole('heading', { name: '授权与启用' }).waitFor();
+  await admin.getByText(`《${bookTitle}》已入库`, { exact: true }).waitFor();
   await go('清理规则组');
   await originalProfile.getByRole('button', { name: '删除规则组', exact: true }).click();
   await originalProfile.getByRole('button', { name: '确认删除规则组', exact: true }).click();
@@ -111,7 +111,7 @@ try {
   await importedProfile.getByText('已启用', { exact: true }).waitFor();
 
   await go('导入');
-  await admin.getByLabel('TXT 文件').setInputFiles({
+  await admin.getByLabel('书籍文件').setInputFiles({
     name: '山路小记.txt', mimeType: 'text/plain', buffer: Buffer.from('第一章 山路\n好的。看见花。'),
   });
   await button('上传并预览').click();
@@ -127,7 +127,7 @@ try {
   await button('试跑并更新对照').click();
   await cleaned.getByText('好的。看见花', { exact: true }).waitFor();
   await button('确认入库').click();
-  await admin.getByRole('heading', { name: '授权与启用' }).waitFor();
+  await admin.getByText('《山路小记》已入库', { exact: true }).waitFor();
 
   await go('分类与分组');
   await button('新增分类').click();

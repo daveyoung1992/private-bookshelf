@@ -40,7 +40,28 @@ for f in docker-compose.vm.yml nginx.conf; do
   ssh "$VM_HOST" "if [ -f '${VM_DIR}/${f}' ]; then cp -a '${VM_DIR}/${f}' '${VM_DIR}/${f}.before-${STAMP}'; fi"
 done
 
+# Prepare pinned parser dependencies before replacing the running source or web UI.
+ssh "$VM_HOST" "mkdir -p '$VM_DIR/dependencies/manifests'"
+rsync -az "${REPO_ROOT}/server/"package{,-lock}.json "${VM_HOST}:${VM_DIR}/dependencies/manifests/"
+ssh "$VM_HOST" bash -s -- "$VM_DIR" <<'REMOTE'
+set -euo pipefail
+cd "$1"
+# Install for the VM architecture, without mounting credentials or runtime data.
+# Keep the running container's modules intact until a new install passes a smoke test.
+lock=$(sha256sum dependencies/manifests/package-lock.json | cut -d' ' -f1)
+modules="dependencies/$lock"
+if [[ ! -f "$modules/.ready" ]]; then
+  mkdir -p "$modules"
+  cp dependencies/manifests/package{,-lock}.json "$modules/"
+  docker run --rm -v "$PWD/$modules:/deps" -w /deps node:24-alpine \
+    sh -ec 'npm ci --ignore-scripts --omit=dev --no-audit --no-fund && node --input-type=module -e "import \"jsdom\"; import \"marked\"; import \"@napi-rs/canvas\"; import \"pdfjs-dist/legacy/build/pdf.mjs\";"'
+  touch "$modules/.ready"
+fi
+REMOTE
+
 rsync -az --exclude '.env' --exclude 'node_modules/' --exclude '*.before-*' "${REPO_ROOT}/server/" "${VM_HOST}:${VM_DIR}/server/"
+ssh "$VM_HOST" "mkdir -p '$VM_DIR/client/vendor/foliate-js' '$VM_DIR/server/node_modules'"
+rsync -az "${REPO_ROOT}/client/vendor/foliate-js/"{mobi.js,LICENSE} "${VM_HOST}:${VM_DIR}/client/vendor/foliate-js/"
 rsync -az "${REPO_ROOT}/client/out/" "${VM_HOST}:${VM_DIR}/out/"
 rsync -az "${REPO_ROOT}/client/scripts/serve-reader.mjs" "${VM_HOST}:${VM_DIR}/scripts/serve-reader.mjs"
 rsync -az "${HERE}/docker-compose.vm.yml" "${VM_HOST}:${VM_DIR}/docker-compose.vm.yml"
@@ -53,6 +74,9 @@ echo "[pbs] starting containers"
 ssh "$VM_HOST" bash -s -- "$VM_DIR" <<'REMOTE'
 set -euo pipefail
 cd "$1"
+lock=$(sha256sum server/package-lock.json | cut -d' ' -f1)
+test -f "dependencies/$lock/.ready"
+ln -sfn "$lock" dependencies/current
 compose=(docker compose -f docker-compose.vm.yml)
 "${compose[@]}" config -q
 "${compose[@]}" up -d --force-recreate

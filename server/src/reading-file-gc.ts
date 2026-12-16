@@ -8,6 +8,19 @@ const DEFAULT_COOLDOWN_MS = 60 * 60 * 1000;
 const INTERVAL_MS = 60 * 1000;
 const DEFAULT_BATCH_SIZE = 64;
 
+// Queue before the filesystem write. A failed publication (including a crash) then
+// needs no synchronous rollback and shares the deletion grace period and reference check.
+export function queuePendingReadingFile(db: DatabaseSync, hash: string): void {
+  db.prepare(`INSERT INTO reading_file_gc_queue(hash, collect_after) VALUES (?, ?)
+    ON CONFLICT(hash) DO UPDATE SET collect_after = MAX(collect_after, excluded.collect_after)`)
+    .run(hash, Date.now() + DEFAULT_COOLDOWN_MS);
+}
+
+export function retainPublishedFile(db: DatabaseSync, hash: string): void {
+  if (!db.isTransaction) throw new Error('file retention requires publication transaction');
+  db.prepare('DELETE FROM reading_file_gc_queue WHERE hash = ?').run(hash);
+}
+
 export type ReadingFileGcOptions = {
   now?: () => number;
   cooldownMs?: number;

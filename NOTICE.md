@@ -9,6 +9,19 @@
 
 ---
 
+### 服务端文档转换依赖
+
+通过 npm 安装，版本和传递依赖锁定于 `server/package-lock.json`。发行时随依赖保留各包许可文件。
+
+| 来源 | 版本 | 许可 | 版权 |
+| --- | --- | --- | --- |
+| [jsdom](https://github.com/jsdom/jsdom) | 31.3.0 | MIT | Elijah Insua and jsdom contributors |
+| [marked](https://github.com/markedjs/marked) | 18.4.2 | MIT | Christopher Jeffrey and Marked contributors |
+| [pdfjs-dist](https://github.com/mozilla/pdf.js) | 6.5.438 | Apache-2.0 | Mozilla Foundation and PDF.js contributors |
+| [@napi-rs/canvas](https://github.com/Brooooooklyn/canvas) | 1.2.1 | MIT | 2020 lynweklm@gmail.com and contributors |
+
+Kindle 转换复用下列已锁定的 foliate-js `mobi.js` 及其原始许可。
+
 ## 1. 客户端底座（已 vendored 到 `client/`）
 
 - **Readest / readest-reader**

@@ -143,7 +143,7 @@ async function apiError(response: Response, operation: string, path = ''): Promi
     if (response.status === 400 && body?.error === 'invalid speech anchor' && (path === '/api/tts/speak' || path === PCM_STREAM_PATH)) {
       return new ApiError(400, message, 'invalid_anchor');
     }
-    if (typeof body?.code === 'string' && ((epubUpload && /^EPUB_[A-Z_]{1,40}$/.test(body.code)) ||
+    if (typeof body?.code === 'string' && ((epubUpload && /^(?:EPUB|DOCUMENT)_[A-Z_]{1,40}$/.test(body.code)) ||
       (codeResponse && /^[a-z_]{1,40}$/.test(body.code)))) {
       return new ApiError(response.status, message, body.code);
     }
@@ -536,6 +536,7 @@ export class PrivateBookshelfApi {
 
   adminConfirmTxt(id: string, input: {
     revision: number; title?: string; author?: string; enabled?: boolean; start_ordinal?: number;
+    language?: string; summary?: string; age_min?: number | null; category_id?: string | null;
   }): Promise<{ book: ImportedBook }> {
     return this.request(`/api/admin/imports/${encodeURIComponent(id)}/confirm`, {
       method: 'POST', body: JSON.stringify(input),

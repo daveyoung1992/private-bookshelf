@@ -37,7 +37,7 @@ function readRule(value: unknown, index: number): TxtCleanupRule {
   }
   const { name, find, replacement, target, chapter_ordinal, enabled, regex, multiline, crossline } = value;
   if (chapter_ordinal !== null) {
-    throw new ProfileValidationError(`${label}必须作用于全书。指定章节请在 TXT 预览中设置。`);
+    throw new ProfileValidationError(`${label}必须作用于全书。指定章节请在本书的清理预览中设置。`);
   }
   if (!isText(name, 80) || !name.trim() || !isText(find, 300) || !find.length ||
     !isText(replacement, 1000) || unsupportedReplacement.test(replacement) ||
@@ -146,7 +146,7 @@ function CleanupProfileForm({ draft, disabled, save, close }: {
 
   return <form className='pbs-admin-panel pbs-admin-stack' data-testid='cleanup-profile-form' onSubmit={submit}>
     <h2 ref={heading} tabIndex={-1}>{draft.kind === 'edit' ? '编辑规则组' : draft.kind === 'import' ? '核对导入草稿' : '新建规则组'}</h2>
-    {draft.kind === 'import' && <p className='pbs-admin-caption'>请逐条核对导入的规则。首次保存为停用，核对后可在列表手动启用，再用实际 TXT 预览试跑。</p>}
+    {draft.kind === 'import' && <p className='pbs-admin-caption'>请逐条核对导入的规则。首次保存为停用，核对后可在列表手动启用，再用实际书籍试跑。</p>}
     {draft.kind === 'new' && <p className='pbs-admin-caption'>可从下方的「追加空行清理示例」开始。新规则组默认停用。</p>}
     <fieldset className='pbs-admin-stack' disabled={disabled}>
       <div className='pbs-admin-form-grid'>
@@ -234,9 +234,9 @@ export function AdminCleanupProfiles({ api }: { api: PrivateBookshelfApi }) {
   const blocked = busy || loading;
   const listLocked = blocked || loadFailed || !!draft;
   return <div data-testid='admin-cleanup-profiles'>
-    <AdminTitle title='清理规则组' description='管理可复用的 TXT 清理规则。在导入 TXT 或书库的「重新清理」中选书试跑，核对预览后再确认。'
+    <AdminTitle title='清理规则组' description='导入 TXT 时可以试跑规则组。已入库的书籍可在「正文版本」中重新清理，核对预览后再发布。'
       actions={<>
-        <a className='pbs-admin-button' href='#upload'>前往导入 TXT</a>
+        <a className='pbs-admin-button' href='#upload'>前往导入书籍</a>
         <button type='button' className='pbs-admin-button primary' disabled={listLocked} onClick={() => openDraft({ kind: 'new' })}>新建规则组</button>
         <button type='button' className='pbs-admin-button' disabled={listLocked} onClick={() => fileInput.current?.click()}>导入 JSON</button>
         <input ref={fileInput} type='file' hidden accept='.json,application/json' aria-label='导入规则组 JSON'
@@ -275,7 +275,7 @@ export function AdminCleanupProfiles({ api }: { api: PrivateBookshelfApi }) {
             <button type='button' className='pbs-admin-button' disabled={listLocked} onClick={() => void run(async () => {
               const { id, name, description, rules, revision, enabled } = profile;
               store(await api.adminUpdateCleanupProfile(id, checkedRequest({ name, description, rules, revision, enabled: !enabled })));
-            }, '暂时无法更新规则组状态，请重试。', profile.enabled ? '规则组已停用。' : '规则组已启用，可在 TXT 预览中选用。')}>
+            }, '暂时无法更新规则组状态，请重试。', profile.enabled ? '规则组已停用。' : '规则组已启用，可在清理预览中选用。')}>
               {profile.enabled ? '停用' : '启用'}
             </button>
             <button type='button' className='pbs-admin-button' disabled={blocked || loadFailed} onClick={() => {

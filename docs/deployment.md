@@ -4,8 +4,8 @@
 
 ## 1. 前置条件
 
-- Node.js ≥ 22.9（开发机实测 Node 24.22.3；使用原生 TS 类型剥离、`node:sqlite`、
-  `node:test`，服务端**零外部依赖**）。
+- Node.js 24（开发机实测 Node 24.22.3；使用原生 TS 类型剥离、`node:sqlite`、
+  `node:test`，服务端在 `server/` 执行 `npm ci --ignore-scripts` 安装文档解析依赖）。
 - 客户端构建：`corepack prepare pnpm@11.1.1 --activate`；Web 静态导出路径
   **不需要 Rust**（Rust 仅用于 Tauri 壳与 `check:rust`）。
 - 两个进程：后端 API（默认 `:8787`）与静态前端（默认 `:3001`）。
@@ -249,7 +249,7 @@ bash deploy/private-bookshelf/deploy.sh
 
 仓库提供**仅用于本地/自托管构建**的文件，不含任何凭据，也不执行部署：
 
-- `Dockerfile.server`：Node 24 alpine，零 npm 依赖，直接运行 `src/main.ts`；
+- `Dockerfile.server`：Node 24 alpine，根据锁文件安装依赖并运行 `src/main.ts`；
   数据卷 `/data` 存 SQLite。
 - `client/Dockerfile.static`：两阶段构建，第一阶段用 pnpm 11.1.1 生成
   静态导出，第二阶段用仓库自带的 `scripts/serve-reader.mjs` 提供服务

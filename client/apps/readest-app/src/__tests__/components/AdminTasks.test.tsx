@@ -11,6 +11,18 @@ const analysis: AdminTask = {
 
 afterEach(cleanup);
 
+test('labels document imports by book format without treating the epub task channel as the source format', async () => {
+  const task = { ...analysis, category: 'import', operation: 'imported', status: 'ready', format: 'epub' } as const;
+  const load = vi.fn(async (): Promise<AdminTaskPage> => ({
+    tasks: [task, { ...task, id: 'draft', operation: 'awaiting_confirmation', book_id: null },
+      { ...task, id: 'text', format: 'txt', book_id: null }], next_offset: null, reading_file_queue: null,
+  }));
+  render(<AdminTasks load={load} books={[{ id: 'book/1', format: 'DOCX' }]} />);
+  expect(await screen.findByText('导入 · DOCX')).toBeTruthy();
+  expect(screen.getByText('导入 · 电子书')).toBeTruthy();
+  expect(screen.getByText('导入 · TXT')).toBeTruthy();
+});
+
 test('loads the mounted task page, navigates to existing details, and queries filters and pagination', async () => {
   const load = vi.fn(async ({ category, status, offset }: AdminTaskQuery): Promise<AdminTaskPage> => ({
     tasks: offset === 0 && (!status || status === 'paused') ? [analysis] : [],

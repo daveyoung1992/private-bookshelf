@@ -16,6 +16,8 @@ services:
         required: false
     volumes:
       - ./server:/app/server:ro
+      - ./client/vendor/foliate-js:/app/client/vendor/foliate-js:ro
+      - ./dependencies/current/node_modules:/app/server/node_modules:ro
       - api-data:/data
     ports:
       - "127.0.0.1:8787:8787"

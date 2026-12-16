@@ -202,13 +202,21 @@ function expand(data: Buffer, entry: Entry): Buffer {
   return result;
 }
 
-/** Reads an uploaded EPUB after the caller enforces the 20 MiB compressed input limit. */
 export function readEpubZip(bytes: Uint8Array): Map<string, Buffer> {
+  return readArchive(bytes, true);
+}
+
+/** DOCX and CBZ share EPUB's bounds, path checks, CRC and local header validation. */
+export function readDocumentZip(bytes: Uint8Array): Map<string, Buffer> {
+  return readArchive(bytes, false);
+}
+
+function readArchive(bytes: Uint8Array, epub: boolean): Map<string, Buffer> {
   const archive = bufferView(bytes);
   const { entries, start } = readDirectory(archive);
   const mimetype = entries.find((entry) => entry.path === 'mimetype');
   const container = entries.find((entry) => entry.path === CONTAINER_PATH);
-  if (mimetype?.expanded !== MIMETYPE.length || !container?.expanded) {
+  if (epub && (mimetype?.expanded !== MIMETYPE.length || !container?.expanded)) {
     fail('is missing a valid EPUB mimetype or META-INF/container.xml');
   }
 
@@ -218,7 +226,7 @@ export function readEpubZip(bytes: Uint8Array): Map<string, Buffer> {
   for (const [index, entry] of entries.entries()) {
     const data = localData(archive, entry, entries[index + 1]?.offset ?? start);
     const content = expand(data, entry);
-    if (entry.path === 'mimetype' && !content.equals(MIMETYPE)) fail('has an incorrect EPUB mimetype');
+    if (epub && entry.path === 'mimetype' && !content.equals(MIMETYPE)) fail('has an incorrect EPUB mimetype');
     if (!entry.directory) files.set(entry.path, content);
   }
   return files;

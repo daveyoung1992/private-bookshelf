@@ -25,8 +25,7 @@ import { AdminEmpty, AdminTitle, type AdminMutation } from '@/components/private
 import { AdminTtsGroups, AdminTtsProviders } from '@/components/privateBookshelf/AdminTts';
 import { AdminTtsUsage } from '@/components/privateBookshelf/AdminTtsUsage';
 import { AdminLayout } from '@/components/privateBookshelf/AdminLayout';
-import { EpubImportForm } from '@/components/privateBookshelf/EpubImportForm';
-import { TxtImportForm } from '@/components/privateBookshelf/TxtImportForm';
+import { AdminBookImports } from '@/components/privateBookshelf/AdminBookImports';
 
 type AdminData = { books: AdminBook[]; categories: BookCategory[]; groups: BookGroup[]; users: AdminUser[] };
 type AdminError = { message: string; switchAccount?: boolean };
@@ -81,8 +80,9 @@ function AdminOverview({ data }: { data: AdminData }) {
 function ImportSection({ api, data, active, busy, refresh, mutate }: {
   api: PrivateBookshelfApi; data: AdminData; active: boolean; busy: boolean; refresh: () => Promise<boolean>; mutate: AdminMutation;
 }) {
-  const [format, setFormat] = useState<'txt' | 'epub'>('txt');
-  const [imported, setImported] = useState<ImportedBook | null>(null);
+  const [receipts, setReceipts] = useState<ImportedBook[]>([]);
+  const [selectedId, setSelectedId] = useState('');
+  const imported = receipts.find((item) => item.id === selectedId);
   const [grantUserId, setGrantUserId] = useState('');
   const resultHeading = useRef<HTMLHeadingElement>(null);
   const book = data.books.find((item) => item.id === imported?.id) ?? imported;
@@ -92,32 +92,28 @@ function ImportSection({ api, data, active, busy, refresh, mutate }: {
 
   useEffect(() => { if (imported) resultHeading.current?.focus(); }, [imported]);
 
-  async function onConfirmed(value: ImportedBook) {
-    setImported(value);
+  async function onConfirmed(books: ImportedBook[]) {
+    setReceipts((current) => [...books, ...current]);
+    setSelectedId(books[0]!.id);
     setGrantUserId('');
     await refresh();
   }
 
   return <>
-    <AdminTitle title='导入书籍' description='上传 TXT 或 EPUB，核对目录与正文，再确认入库。'
-      actions={<div className='pbs-admin-actions' role='group' aria-label='导入格式'>
-        <button type='button' className={`pbs-admin-button${format === 'txt' ? ' primary' : ''}`} aria-pressed={format === 'txt'}
-          onClick={() => setFormat('txt')}>TXT</button>
-        <button type='button' className={`pbs-admin-button${format === 'epub' ? ' primary' : ''}`} aria-pressed={format === 'epub'}
-          onClick={() => setFormat('epub')}>EPUB</button>
-        <a href='#manual' className='pbs-admin-button'>手动录入</a>
-      </div>} />
+    <AdminTitle title='导入书籍' description='逐本核对目录、正文和书籍资料，可单独确认，也可将审核过的书加入批量确认。'
+      actions={<a href='#manual' className='pbs-admin-button'>手动录入</a>} />
     <div className='pbs-admin-grid detail'>
-      <section className='pbs-admin-panel pbs-admin-stack' aria-labelledby='import-txt-heading' hidden={format !== 'txt'}>
-        <h2 id='import-txt-heading'>导入 TXT</h2>
-        <TxtImportForm api={api} disabled={busy} onConfirmed={onConfirmed} />
-      </section>
-      <section className='pbs-admin-panel pbs-admin-stack' aria-labelledby='import-epub-heading' hidden={format !== 'epub'}>
-        <h2 id='import-epub-heading'>导入 EPUB</h2>
-        <EpubImportForm api={api} categories={data.categories} disabled={busy} onConfirmed={onConfirmed} />
-      </section>
+      <AdminBookImports api={api} categories={data.categories} disabled={busy} onConfirmed={onConfirmed} />
       <section className='pbs-admin-panel pbs-admin-stack'>
         <h2 ref={resultHeading} tabIndex={-1}>授权与启用</h2>
+        {receipts.length > 1 && <label className='pbs-admin-field'>本次已入库书籍
+          <select value={selectedId} disabled={busy} onChange={(event) => {
+            setSelectedId(event.target.value);
+            setGrantUserId('');
+          }}>
+            {receipts.map((item) => <option key={item.id} value={item.id}>{item.title}</option>)}
+          </select>
+        </label>}
         {!book ? <p className='pbs-admin-caption'>确认入库后，可在此授予成员阅读权限并上架书籍。</p>
           : <>
             <div role='status' className='pbs-admin-actions'><strong>《{book.title}》已入库</strong><BookStatus enabled={book.enabled} /></div>
@@ -261,7 +257,7 @@ export default function AdminPage() {
     const user = section === 'users' && pathId ? users.find(({ id }) => id === decodeId(pathId)) : undefined;
     const group = section === 'collections' && pathId === 'groups' ? groups.find(({ id }) => id === decodeId(subpage)) : undefined;
     if (section === 'home') content = <AdminOverview data={data} />;
-    if (section === 'tasks' && !pathId) content = <AdminTasks load={loadTasks} loadBookTasks={loadTaskBooks} />;
+    if (section === 'tasks' && !pathId) content = <AdminTasks load={loadTasks} loadBookTasks={loadTaskBooks} books={data.books} />;
     if (section === 'ai-providers') content = <AdminAiProviders key={route} api={api} accountId={decodeId(pathId)} />;
     if (section === 'analysis-settings') content = <AdminAiSettings api={api} />;
     if (section === 'jobs') content = <AdminAiJobs key={route} api={api} books={books} jobId={decodeId(pathId)} />;

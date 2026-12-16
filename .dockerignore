@@ -29,6 +29,12 @@ covers/
 *.pdf
 *.mobi
 *.azw3
+*.azw
+*.cbz
+*.fb2
+*.docx
+*.xhtml
+*.markdown
 *.bin
 *.safetensors
 *.onnx

@@ -13,13 +13,15 @@ permissions:
 
 jobs:
   server:
-    name: Server tests (Node 24, zero deps)
+    name: Server tests (Node 24)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
+      - run: npm ci --ignore-scripts
+        working-directory: server
       - name: Run node:test suite
         working-directory: server
         run: node --test test/*.test.ts
@@ -81,6 +83,8 @@ jobs:
       - name: Install Playwright chromium
         working-directory: client
         run: corepack pnpm exec playwright install chromium
+      - run: npm ci --ignore-scripts
+        working-directory: server
       - name: Start local API and static server
         run: |
           cd server

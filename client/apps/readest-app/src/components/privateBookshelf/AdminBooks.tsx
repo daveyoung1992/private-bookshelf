@@ -9,7 +9,7 @@ import {
 
 export type BookFilters = { query: string; status: string; category: string; age: string; format: string };
 type BooksProps = {
-  books: (AdminBook & { format?: string | null })[];
+  books: AdminBook[];
   categories: BookCategory[];
   loadCover?: ShelfCoverLoader;
   initialFilters?: BookFilters;
@@ -113,7 +113,7 @@ export function AdminBooks({ books, categories, loadCover, initialFilters, onFil
               <span>管理</span><ChevronRight aria-hidden size={18} />
             </a></td>
           </tr>)}
-        </AdminTable> : <AdminEmpty>{books.length ? '没有符合条件的书籍。' : '书库暂无书籍。可导入 TXT、EPUB 或手动录入。'}</AdminEmpty>}
+        </AdminTable> : <AdminEmpty>{books.length ? '没有符合条件的书籍。' : '书库暂无书籍。可批量导入文件或手动录入。'}</AdminEmpty>}
       <p className='pbs-admin-caption' role='status'>显示 {visible.length} 本，共 {books.length} 本书</p>
     </section>
   </div>;

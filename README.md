@@ -41,11 +41,11 @@
 
 ## 快速开始（后端 PoC）
 
-要求：Node ≥ 20.9（推荐 Node 24，使用原生 TS 类型剥离 / `node:sqlite` / `node:test`）。
-无需 `npm install`、无需数据库服务。
+使用 Node 24 和内置 SQLite。文档解析依赖由 `server/package-lock.json` 锁定。
 
 ```bash
 cd server
+npm ci --ignore-scripts
 cp .env.example .env          # 可选；默认全部为安全的 PoC 值
 node --env-file-if-exists=.env src/main.ts
 # 默认监听 http://127.0.0.1:8787
@@ -69,6 +69,12 @@ cd server && node --test test/*.test.ts
 PoC 默认使用 `mock` TTS provider：返回**可解码的 WAV 正弦波**，用来验证协议、
 权限与响应净化，不代表真实语音质量。接入真实供应商时凭据只通过服务端环境变量
 提供，客户端响应中永不出现；生产凭据不要写进 `.env.example` 或任何提交物。
+
+## 图书导入
+
+管理员可在「导入书籍」选择多本书，检查元数据、目录和预览后确认入库。TXT 上限为 20 MiB，EPUB、MOBI、AZW、AZW3、PDF、CBZ、FB2、Markdown（.md / .markdown）、HTML（.html / .htm / .xhtml）和 DOCX 每本上限为 64 MiB。请使用无加密、无 DRM 的文件。
+
+服务器本地转换并保存原件，读者获取经校验的阅读 EPUB。PDF 和 CBZ 按页呈现图片，PDF 文字层可用于朗读，扫描件不做 OCR。转换不保证还原原书的交互、字体、复杂排版或文字顺序。超出资源限制的文件会在预览阶段被拒绝。
 
 ## 客户端（P2 Step 1）
 

@@ -12,7 +12,9 @@ import type { ImportTaskSnapshot } from './admin-tasks.ts';
 import { bookCoverType, setBookCover } from './book-covers.ts';
 import { getAdminBook, withImmediateTransaction, type BookContentIdentity } from './db.ts';
 import type { EpubImportResult, EpubImportWork, EpubPreviewContent } from './epub-import-worker.ts';
-import { discardImport, importFilename, ImportError, IMPORT_TTL_MS, MAX_IMPORT_BYTES, stageImport } from './import-staging.ts';
+import { queuePendingReadingFile, retainPublishedFile } from './reading-file-gc.ts';
+import { normalizeDocument } from './convert-document.ts';
+import { discardImport, documentExtension, importFilename, ImportError, IMPORT_TTL_MS, MAX_DOCUMENT_BYTES, stageImport } from './import-staging.ts';
 import { hasReadingFile, hasReadingFiles, readReadingFile, readingFilePath, saveReadingFile, verifyReadingFile } from './reading-files.ts';
 import { CleanupInputError, readCleanupRules, SAMPLE_LENGTH, textSample, type CleanupRule } from './txt-cleanup.ts';
 import type { CleanupTrial } from './txt-import-worker.ts';
@@ -59,6 +61,7 @@ type Task = {
   ownerId: string;
   directory: string;
   sourcePath: string;
+  normalized: { sourcePath: string; sourceHash: string };
   readerPath: string;
   filename: string;
   size: number;
@@ -239,10 +242,10 @@ export class EpubImports {
     let directory: string | undefined;
     try {
       directory = await mkdtemp(join(tmpdir(), 'pbs-epub-import-'));
-      const sourcePath = join(directory, 'source.epub');
+      const sourcePath = join(directory, 'original');
       await this.stageOriginal(sourcePath, source.original_hash, RESTORE_ARCHIVE_INVALID);
       const parsed = await previewInWorker({
-        sourcePath, sourceHash: source.original_hash, rules, traceOrdinal: 1,
+        ...await normalizeDocument(source.original_name, sourcePath, source.original_hash), rules, traceOrdinal: 1,
         historical: { path: readingFilePath(this.dbPath, target.epub_hash), hash: target.epub_hash },
       }).catch((error: unknown) => {
         if (!(error instanceof ImportError)) throw error;
@@ -400,7 +403,7 @@ export class EpubImports {
 
   private async stageOriginal(path: string, hash: string, errorCode?: string) {
     const bytes = await readReadingFile(this.dbPath, hash).catch(() => null);
-    if (!bytes?.length || bytes.length > MAX_IMPORT_BYTES || digest(bytes) !== hash) {
+    if (!bytes?.length || bytes.length > MAX_DOCUMENT_BYTES || digest(bytes) !== hash) {
       throw new ImportError(409, 'stored original EPUB is missing or damaged', errorCode);
     }
     await writeFile(path, bytes, { flag: 'wx', mode: 0o600 });
@@ -415,11 +418,12 @@ export class EpubImports {
     let directory: string | undefined;
     try {
       directory = await mkdtemp(join(tmpdir(), 'pbs-epub-import-'));
-      const sourcePath = join(directory, 'source.epub');
+      const sourcePath = join(directory, 'original');
       const readerPath = join(directory, 'reader.epub');
       const source = await stage(sourcePath);
+      const normalized = await normalizeDocument(filename, sourcePath, source.sha256);
       const { originals, ...parsed } = await previewInWorker({
-        sourcePath, sourceHash: source.sha256, readerPath, rules, traceOrdinal: 1, includeOriginals: true,
+        ...normalized, readerPath, rules, traceOrdinal: 1, includeOriginals: true,
       });
       if (!parsed.chapters.length) throw new ImportError(422, 'EPUB does not contain readable chapters');
       if (base) {
@@ -429,7 +433,7 @@ export class EpubImports {
         }
       }
       const task: Task = {
-        ...source, id: randomUUID(), ownerId: admin.id, directory, sourcePath, readerPath, filename, parsed,
+        ...source, id: randomUUID(), ownerId: admin.id, directory, sourcePath, normalized, readerPath, filename, parsed,
         originals: originals ?? parsed.chapters, revision: 1, updatedAt: new Date().toISOString(), traceOrdinal: 1, rules, base,
       };
       const preview = this.preview(task, 1);
@@ -468,7 +472,7 @@ export class EpubImports {
 
   private async tryCleanup(task: Task, rules: CleanupRule[], traceOrdinal: number, readerPath?: string) {
     try {
-      return await previewInWorker({ sourcePath: task.sourcePath, sourceHash: task.sha256, readerPath, rules, traceOrdinal });
+      return await previewInWorker({ ...task.normalized, readerPath, rules, traceOrdinal });
     } catch (error) {
       if (!(error instanceof ImportError)) throw error;
       return {
@@ -504,7 +508,7 @@ export class EpubImports {
     return {
       id: task.id, filename: task.filename, sha256: task.sha256, size_bytes: task.size,
       ...(task.base ? { book_id: task.base.bookId, base_version: task.base.source.content_version } : {}),
-      suggested_title: title || task.filename.slice(0, -5), suggested_author: author, language, summary, warnings,
+      suggested_title: title || task.filename.slice(0, task.filename.lastIndexOf('.')), suggested_author: author, language, summary, warnings,
       duplicate_book_ids, status: cleanup_error ? 'invalid' as const : 'ready' as const, revision: task.revision,
       trial_required: Boolean(task.base && task.revision === 1),
       cleanup_rules: task.rules, cleanup_stats: cleanup?.stats ?? [], cleanup_error, error: cleanup_error,
@@ -536,14 +540,14 @@ export class EpubImports {
   }
 
   private isEpubSource(bookId: string, source: VersionSource): boolean {
-    if (source.original_name) return /\.epub$/iu.test(source.original_name);
+    if (source.original_name) return Boolean(documentExtension(source.original_name));
     return Boolean(source.source_hash || this.db.prepare(`SELECT 1 FROM epub_import_receipts
       WHERE book_id = ? LIMIT 1`).get(bookId));
   }
 
   private hasVersionFiles(source: VersionSource): boolean {
-    return Boolean(source.original_name && /\.epub$/iu.test(source.original_name) && source.file_content_hash === source.content_hash
-      && hasReadingFile(this.dbPath, source.original_hash, MAX_IMPORT_BYTES) && hasReadingFile(this.dbPath, source.epub_hash));
+    return Boolean(source.original_name && documentExtension(source.original_name) && source.file_content_hash === source.content_hash
+      && hasReadingFile(this.dbPath, source.original_hash, MAX_DOCUMENT_BYTES) && hasReadingFile(this.dbPath, source.epub_hash));
   }
 
   private currentRules(source: VersionSource): CleanupRule[] {
@@ -584,13 +588,14 @@ export class EpubImports {
     }
     if (body.use_cover !== undefined && typeof body.use_cover !== 'boolean') throw new ImportError(400, 'invalid cover selection');
     const input = parseBookInput({
-      ...body, title: body.title ?? (parsed.title || task.filename.slice(0, -5)),
+      ...body, title: body.title ?? (parsed.title || task.filename.slice(0, task.filename.lastIndexOf('.'))),
       author: body.author ?? parsed.author, language: body.language ?? parsed.language,
       summary: body.summary ?? parsed.summary, enabled: false,
     }, false);
     if (!input.title) throw new ImportError(400, 'title is required');
     const original = await readFile(task.sourcePath);
     if (digest(original) !== task.sha256) throw new ImportError(409, 'staged EPUB hash changed');
+    queuePendingReadingFile(this.db, task.sha256);
     const [originalHash, epubHash] = await Promise.all([
       saveReadingFile(this.dbPath, original), this.saveReader(task),
     ]);
@@ -602,6 +607,8 @@ export class EpubImports {
         if (!hasReadingFiles(this.dbPath, originalHash, epubHash)) throw new ImportError(409, 'reading files changed; retry confirmation');
         this.db.prepare(`INSERT INTO reading_files (book_id, original_hash, epub_hash, original_name, content_hash)
           VALUES (?, ?, ?, ?, ?)`).run(created.id, originalHash, epubHash, task.filename, created.contentHash);
+        retainPublishedFile(this.db, originalHash);
+        retainPublishedFile(this.db, epubHash);
         if (parsed.cover && body.use_cover !== false) setBookCover(this.db, created.id, parsed.cover);
         this.writeRuleSet(id, 1, originalHash, task.rules, now);
         this.writeReceipt(task, id, created.title, created.enabled, 1);
@@ -618,6 +625,7 @@ export class EpubImports {
   private async saveReader(task: Task): Promise<string> {
     const reader = await readFile(task.readerPath).catch(() => null);
     if (!reader || digest(reader) !== task.parsed.readerHash) throw new ImportError(409, 'staged reading EPUB is missing or damaged');
+    queuePendingReadingFile(this.db, task.parsed.readerHash);
     return saveReadingFile(this.dbPath, reader);
   }
 
@@ -663,6 +671,7 @@ export class EpubImports {
       this.archiveVersion(bookId, source, previous.length);
       if (contentChanged) replaceBookChapters(this.db, bookId, chapters);
       this.db.prepare('UPDATE reading_files SET epub_hash = ?, content_hash = ? WHERE book_id = ?').run(epubHash, contentHash, bookId);
+      retainPublishedFile(this.db, epubHash);
       this.migrateProgress(bookId, previous, chapters);
       if (source.rules_json === null) this.writeRuleSet(bookId, source.content_version, source.original_hash, [], source.created_at);
       this.writeRuleSet(bookId, version, source.original_hash, rules, now, target?.version ?? null);

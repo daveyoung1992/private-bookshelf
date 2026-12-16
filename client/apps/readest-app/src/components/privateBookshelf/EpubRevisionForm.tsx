@@ -20,24 +20,24 @@ type Props = {
 type Operation = '读取选中章节' | '刷新草稿' | '试跑清理' | '加入规则组' | '发布新版正文' | '放弃草稿';
 
 const staleBookMessage = '当前正文版本已变化。请放弃草稿，再基于最新正文重新清理。';
-const expiredDraftMessage = 'EPUB 草稿已失效。请放弃草稿，再从原件重新清理。';
+const expiredDraftMessage = '清理草稿已失效。请放弃草稿，再从原件重新清理。';
 
 function cleanupError(message: string) {
   const rule = /\brule (\d+)\b/i.exec(message)?.[1];
   const chapter = /\bchapter (\d+)\b/i.exec(message)?.[1];
   const location = rule && chapter ? `第 ${chapter} 章的规则 ${rule}。` : '';
   if (/insert a line break into an XHTML text node/i.test(message)) {
-    return `${location}EPUB 的行结构由标记控制，请去掉替换内容中的换行后重新试跑。`;
+    return `${location}阅读文件的行结构由标记控制，请去掉替换内容中的换行后重新试跑。`;
   }
   if (/structure|boundar(?:y|ies)|XHTML text nodes|without changing nearby text|跨.*结构/i.test(message)) {
-    return `${location}不支持跨 EPUB 结构替换。请缩小查找范围，避开段落、链接或强调标记等边界，然后重新试跑。`;
+    return `${location}不支持跨段落或标记替换。请缩小查找范围，避开段落、链接或强调标记等边界，然后重新试跑。`;
   }
   if (rule && /regex/i.test(message)) return `规则 ${rule} 的正则表达式无效，请修改后重新试跑。`;
   if (rule && /missing chapter/i.test(message)) return `规则 ${rule} 指向的章节不存在，请调整作用范围。`;
   if (chapter && /empty|invalid title/i.test(message)) return `清理会使第 ${chapter} 章的正文为空或标题无效，请调整规则。`;
   if (/timed out/i.test(message)) return '清理试跑超时，请简化正则表达式或缩小作用范围。';
   if (/limit/i.test(message)) return '清理试跑超出处理限制，请缩小查找范围或减少替换内容。';
-  return '清理试跑失败。请检查查找与替换设置，在 EPUB 的同一文字范围内匹配后重新试跑。';
+  return '清理试跑失败。请检查查找与替换设置，在同一段文字内匹配后重新试跑。';
 }
 
 function operationError(failure: unknown, operation: Operation) {
@@ -53,7 +53,7 @@ function operationError(failure: unknown, operation: Operation) {
       case 409: return operation === '放弃草稿'
         ? '草稿正在处理，请稍后重试。'
         : '草稿正在处理或已更新，请刷新草稿后重试。';
-      case 422: return '当前 EPUB 无法应用这些规则，请检查规则是否跨越段落或内联标记，然后重新试跑。';
+      case 422: return '当前正文无法应用这些规则，请检查规则是否跨越段落或内联标记，然后重新试跑。';
       case 429: return '当前请求过多，请稍后重试。';
     }
   }
@@ -200,7 +200,7 @@ export function EpubRevisionForm({
 
   return <div className='pbs-admin-stack' data-testid='epub-revision-form'>
     <div className='pbs-admin-actions'>
-      <span>原始 EPUB <strong>{preview.filename}</strong></span>
+      <span>原始文件 <strong>{preview.filename}</strong></span>
       <button type='button' className='pbs-admin-button' data-testid='epub-revision-refresh' disabled={editingLocked}
         onClick={() => readChapter(sample.ordinal, '刷新草稿')}>刷新草稿</button>
       <button type='button' className='pbs-admin-button' data-testid='epub-revision-discard' disabled={busy}

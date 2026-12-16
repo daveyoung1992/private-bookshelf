@@ -121,12 +121,12 @@
     "errorResponse": { "error": "string" }
   },
   "epubImportApi": {
-    "upload": "application/octet-stream, .epub basename, 20 MiB; admin-owned preview, expires after one hour",
+    "upload": "application/octet-stream, .epub/.mobi/.azw/.azw3/.pdf/.cbz/.fb2/.md/.markdown/.html/.htm/.xhtml/.docx basename, 64 MiB; admin-owned preview, expires after one hour",
     "preview": "chapter order, excerpts, embedded cover, suggested metadata, duplicate originals and conversion warnings",
     "confirmBody": "{title?, author?, language?, summary?, age_min?, category_id?, use_cover?}",
-    "publication": "A new book starts unpublished. The original EPUB is retained separately from the reading EPUB. Cleanup revisions preserve the source, metadata and ACL. A matching preview revision publishes its chapters and reading file together and archives the prior reading file.",
+    "publication": "A new book starts unpublished. The uploaded original is retained separately from the reading EPUB. Cleanup revisions preserve the source, metadata and ACL. A matching preview revision publishes its chapters and reading file together and archives the prior reading file.",
     "cleanup": "Ordered cleanup rules may change safely addressable text and chapter titles. Replacements crossing XHTML structure are blocked. Output retains chapter order, navigation anchors and supported resources.",
-    "status": "201 created, 200 replayed, 422 invalid or unsupported EPUB with safe reason code"
+    "status": "201 created, 200 replayed, 422 invalid or unsupported document with safe reason code"
   },
   "bookVersionApi": {
     "history": "{can_revise, can_revise_epub, versions: [{version, content_hash, chapter_count, created_at, current, can_download, can_restore, restored_from?}]}",

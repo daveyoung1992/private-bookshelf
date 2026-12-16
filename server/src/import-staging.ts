@@ -8,6 +8,19 @@ import { pipeline } from 'node:stream/promises';
 export const MAX_IMPORT_BYTES = 20 * 1024 * 1024;
 export const IMPORT_TTL_MS = 60 * 60 * 1000;
 
+export const MAX_DOCUMENT_BYTES = 64 * 1024 * 1024;
+const documentExtensions = new Set(['epub', 'mobi', 'azw', 'azw3', 'pdf', 'cbz', 'fb2', 'md', 'markdown', 'html', 'htm', 'xhtml', 'docx']);
+
+export function documentExtension(filename: string): string | null {
+  const match = /^.+\.([a-z0-9]+)$/i.exec(filename);
+  const extension = match?.[1].toLowerCase();
+  return extension && documentExtensions.has(extension) ? extension : null;
+}
+
+function limit(format: ImportFormat) {
+  return format === 'TXT' ? MAX_IMPORT_BYTES : MAX_DOCUMENT_BYTES;
+}
+
 type ImportFormat = 'TXT' | 'EPUB';
 
 export class ImportError extends Error {
@@ -25,12 +38,13 @@ export function importFilename(req: IncomingMessage, url: URL, format: ImportFor
     throw new ImportError(415, 'expected application/octet-stream');
   }
   const filename = (url.searchParams.get('filename') ?? req.headers['x-upload-filename'] ?? '').toString().trim();
-  const extension = format.toLowerCase();
+  const extension = format === 'TXT' ? 'txt' : documentExtension(filename);
+  if (!extension) throw new ImportError(400, 'unsupported book filename');
   if (filename.length > 255 || filename.length <= extension.length + 1 ||
       !filename.toLowerCase().endsWith(`.${extension}`) || /[/\\\p{Cc}]/u.test(filename)) {
     throw new ImportError(400, `filename must be a .${extension} basename`);
   }
-  if (Number(req.headers['content-length']) > MAX_IMPORT_BYTES) throw tooLarge(format);
+  if (Number(req.headers['content-length']) > limit(format)) throw tooLarge(format);
   return filename;
 }
 
@@ -39,7 +53,7 @@ export async function stageImport(req: IncomingMessage, path: string, format: Im
   let size = 0;
   const counter = new Transform({ transform(chunk: Buffer, _encoding, callback) {
     size += chunk.length;
-    if (size > MAX_IMPORT_BYTES) {
+    if (size > limit(format)) {
       callback(tooLarge(format));
       return;
     }
@@ -57,5 +71,5 @@ export async function discardImport(directory: string): Promise<void> {
 }
 
 function tooLarge(format: ImportFormat): ImportError {
-  return new ImportError(413, `${format} upload exceeds 20 MiB`);
+  return new ImportError(413, `${format} upload exceeds ${limit(format) / 1024 ** 2} MiB`);
 }

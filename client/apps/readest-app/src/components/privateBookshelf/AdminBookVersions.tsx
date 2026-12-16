@@ -10,10 +10,10 @@ import { TxtImportForm } from './TxtImportForm';
 
 type RevisionDraft = { format: 'TXT'; preview: TxtImportPreview } | { format: 'EPUB'; preview: EpubImportPreview };
 
-function versionError(failure: unknown, starting: boolean, format = 'TXT') {
+function versionError(failure: unknown, starting: boolean) {
   if (failure instanceof ApiError) {
     if (failure.status === 401 || failure.status === 403) return '请重新使用管理员账号登录。';
-    if (starting && failure.status === 404) return `书籍或原始 ${format} 已不可用，请刷新正文版本。`;
+    if (starting && failure.status === 404) return '书籍或原始文件已不可用，请刷新正文版本。';
     if (starting && failure.status === 409) return '暂时无法从原件创建预览。原件可能已不可用，或正文版本已变化。请刷新版本后重试。';
     if (starting && failure.status === 429) return '当前预览任务过多，请稍后重试。';
   }
@@ -131,7 +131,7 @@ export function AdminBookVersions({ api, book, active, busy, refreshAdmin }: {
     } catch (failure) {
       if (controller.signal.aborted) return false;
       if (operation === 'revise') {
-        setStartError(versionError(failure, true, revisionFormat ?? 'TXT'));
+        setStartError(versionError(failure, true));
       } else {
         setActionError(versionActionError(failure, operation));
         const status = failure instanceof ApiError ? failure.status : undefined;
@@ -229,12 +229,10 @@ export function AdminBookVersions({ api, book, active, busy, refreshAdmin }: {
             </td>
           </tr>)}
         </AdminTable> : <AdminEmpty>暂无正文版本记录。</AdminEmpty>}
-        {!revisionFormat && <p className='pbs-admin-caption'>{book.format === 'EPUB'
-          ? '这本书没有可用于重新清理的 EPUB 原件。'
-          : '这本书没有可用的原始 TXT，无法重新清理。'}</p>}
+        {!revisionFormat && <p className='pbs-admin-caption'>这本书没有可用于重新清理的原始文件。</p>}
         {revisionFormat && !draft && <div className='pbs-admin-stack'>
           <p className='pbs-admin-caption'>{revisionFormat === 'EPUB'
-            ? '从保留的 EPUB 原件开始，沿用当前版本的清理规则。'
+            ? `从保留的${book.format ? ` ${book.format} ` : ''}原件开始，沿用当前版本的清理规则。`
             : '从保留的 TXT 原件开始，沿用当前版本的拆章设置和清理规则。'}</p>
           <div className='pbs-admin-actions'>
             <button type='button' className='pbs-admin-button primary' disabled={actionsDisabled}
@@ -258,7 +256,7 @@ export function AdminBookVersions({ api, book, active, busy, refreshAdmin }: {
         ? <EpubRevisionForm key={draft.preview.id} api={api} disabled={busy} initialPreview={draft.preview}
           bookId={book.id} currentVersion={currentVersion} onDiscarded={closeDraft} onConfirmed={revisionPublished}
           onConflict={refreshHistory} />
-        : <TxtImportForm key={draft.preview.id} api={api} disabled={busy} revision={{ initialPreview: draft.preview, onDiscard: async () => {
+        : <TxtImportForm key={draft.preview.id} api={api} disabled={busy} initialPreview={draft.preview} revision={{ onDiscard: async () => {
           await api.adminDiscardTxt(draft.preview.id).catch(() => undefined);
           closeDraft();
         } }} onConfirmed={async (receipt) => {

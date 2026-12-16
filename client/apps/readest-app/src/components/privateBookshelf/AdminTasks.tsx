@@ -1,4 +1,5 @@
 import { Button } from '@headlessui/react';
+import type { AdminBook } from '@/services/privateBookshelf';
 import { ListFilter, RefreshCw } from 'lucide-react';
 import { useCallback, useRef, useState } from 'react';
 import type {
@@ -90,7 +91,8 @@ function TaskState({ task }: { task: AdminTask }) {
   </>;
 }
 
-export function AdminTasks({ load, loadBookTasks }: {
+export function AdminTasks({ load, loadBookTasks, books = [] }: {
+  books?: Pick<AdminBook, 'id' | 'format'>[];
   load: (query: AdminTaskQuery) => Promise<AdminTaskPage>;
   loadBookTasks?: (query: AdminBookTaskQuery) => Promise<AdminBookTaskPage>;
 }) {
@@ -100,6 +102,7 @@ export function AdminTasks({ load, loadBookTasks }: {
   const [offset, setOffset] = useState(0);
   const loadPage = useCallback(() => load({ category, status, limit: PAGE_SIZE, offset }), [load, category, status, offset]);
   const { data, error, loading, refresh } = useAiRead(loadPage, '暂时无法读取任务，请刷新重试。', offset === 0 ? pollFirstPage : undefined);
+  const formats = new Map(books.map((book) => [book.id, book.format]));
   const queue = data?.reading_file_queue;
   const nextOffset = data?.next_offset ?? null;
 
@@ -143,7 +146,7 @@ export function AdminTasks({ load, loadBookTasks }: {
       </p>}
       {!loading && data && (data.tasks.length > 0 ? <AdminTable headings={['分类 / 任务', '书籍 / 正文版本', '状态', '进度与结果', '最近更新', '入口']}>
         {data.tasks.map((task) => <tr key={task.id}>
-          <td><strong>{categories[task.category]}{task.format && ` · ${task.format.toUpperCase()}`}</strong>
+          <td><strong>{categories[task.category]}{task.format && ` · ${task.format === 'txt' ? 'TXT' : formats.get(task.book_id ?? '') ?? '电子书'}`}</strong>
             {operations[task.operation] !== categories[task.category] && <><br /><small>{operations[task.operation]}</small></>}</td>
           <td>{task.book_title ?? (task.category === 'reclaim' ? '—' : task.status === 'ready' ? '书籍已不可用' : '待入库')}
             {task.content_version !== null && <><br /><small>{task.cast_revision_id

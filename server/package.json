@@ -6,11 +6,17 @@
   "license": "AGPL-3.0-only",
   "description": "Private Bookshelf server PoC — Auth / Books / Users+ACL / TTS",
   "engines": {
-    "node": ">=22.9.0"
+    "node": ">=24.0.0"
   },
   "scripts": {
     "dev": "node --env-file-if-exists=.env src/main.ts",
     "start": "node src/main.ts",
     "test": "node --test test/*.test.ts"
+  },
+  "dependencies": {
+    "@napi-rs/canvas": "1.2.1",
+    "jsdom": "31.3.0",
+    "marked": "18.4.2",
+    "pdfjs-dist": "6.5.438"
   }
 }

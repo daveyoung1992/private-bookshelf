@@ -49,9 +49,8 @@ try {
   await admin.getByRole('link', { name: '后台管理（书籍 / 用户）' }).click();
   const nav = admin.getByRole('navigation', { name: '后台导航' });
   await nav.getByRole('link', { name: '导入', exact: true }).click();
-  await admin.getByRole('group', { name: '导入格式' }).getByRole('button', { name: 'EPUB', exact: true }).click();
-  const form = admin.getByRole('region', { name: '导入 EPUB' });
-  const putFile = (buffer) => form.getByLabel('EPUB 文件').setInputFiles({
+  const form = admin.getByRole('region', { name: '批量导入' });
+  const putFile = (buffer) => form.getByLabel('书籍文件').setInputFiles({
     name: 'morning-station.epub', mimeType: 'application/epub+zip', buffer,
   });
   const upload = () => form.getByRole('button', { name: '上传并预览' }).click();
@@ -119,7 +118,7 @@ try {
   await visibleField('替换文本').last().fill('晨雾');
   await visibleField('跨行匹配').last().check();
   await adminButton('试跑并更新对照').click();
-  await admin.getByTestId('epub-revision-cleanup-error').filter({ hasText: /不支持跨 EPUB 结构替换/ }).waitFor();
+  await admin.getByTestId('epub-revision-cleanup-error').filter({ hasText: /不支持跨段落或标记替换/ }).waitFor();
   assert.ok(await adminButton('发布新正文').isDisabled());
   await visibleField('跨行匹配').last().uncheck();
   await visibleField('查找文本').last().fill('雾还没有散');
@@ -210,6 +209,34 @@ try {
   ]);
   assert.equal(restoredSpeech.status(), 200);
   assert.match(restoredSpeech.request().postDataJSON().content_version, /^v3:/u);
+  // One mixed selection, including a server rejection between two valid previews.
+  await nav.getByRole('link', { name: '导入', exact: true }).click();
+  await form.getByLabel('书籍文件').setInputFiles([
+    { name: '混合导入.TXT', mimeType: 'text/plain', buffer: Buffer.from('第一章 启程\n清晨，列车出发了。') },
+    { name: '无效文档.epub', mimeType: 'application/epub+zip', buffer: epubFixture({ fixedLayout: true }) },
+    { name: '混合导入.Markdown', mimeType: 'text/markdown', buffer: Buffer.from('# 归途\n\n傍晚，列车回到了站台。') },
+  ]);
+  await upload();
+  const item = (name) => form.getByRole('region', { name, exact: true });
+  const txt = item('混合导入.TXT');
+  const markdown = item('混合导入.Markdown');
+  await item('无效文档.epub').getByRole('alert').filter({ hasText: '固定版式' }).waitFor();
+  await markdown.getByRole('region', { name: '章节正文预览' }).getByText(/列车回到了站台/).waitFor();
+  await txt.getByLabel('导入书名').fill('混合导入 · 启程');
+  await markdown.getByLabel('导入书名').fill('混合导入 · 归途');
+  await markdown.getByLabel('导入作者').fill('林舟');
+  await txt.getByRole('button', { name: '加入批量确认' }).click();
+  await markdown.getByRole('button', { name: '加入批量确认' }).click();
+  const imported = () => db.prepare(`SELECT b.title, b.author, b.enabled, f.original_name FROM books b
+    JOIN reading_files f ON f.book_id = b.id WHERE b.title LIKE '混合导入 · %' ORDER BY b.title`).all();
+  assert.equal(imported().length, 0);
+  await form.getByRole('button', { name: '确认批量入库（2 本）' }).click();
+  await txt.getByRole('link', { name: '已入库 · 混合导入 · 启程' }).waitFor();
+  await markdown.getByRole('link', { name: '已入库 · 混合导入 · 归途' }).waitFor();
+  assert.deepEqual(imported().map((row) => [row.title, row.original_name, row.enabled]), [
+    ['混合导入 · 启程', '混合导入.TXT', 0], ['混合导入 · 归途', '混合导入.Markdown', 0],
+  ]);
+  assert.equal(imported()[1].author, '林舟');
   assert.deepEqual([...origins].sort(), [api, shelf.origin].sort());
   assert.deepEqual(errors.filter((message) => !message.startsWith('Transition was aborted')), []);
   console.log('[epub] PASS: EPUB cleanup and restore, preserved reading progress, original resources and anchored speech');

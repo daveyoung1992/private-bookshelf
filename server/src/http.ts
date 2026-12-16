@@ -59,6 +59,7 @@ import type { ReadingFileGc } from './reading-file-gc.ts';
 import { ReaderStateError, type ReaderState } from './reader-state.ts';
 import type { TxtImports } from "./txt-imports.ts";
 import { CleanupProfileError, type CleanupProfiles } from './cleanup-profiles.ts';
+import { documentExtension } from './import-staging.ts';
 import type { EpubImports } from './epub-imports.ts';
 import { ImportError } from './import-staging.ts';
 import { readerEpub } from "./reader-epub.ts";
@@ -1292,7 +1293,7 @@ async function route(ctx: Ctx): Promise<void> {
     requireAdmin(ctx);
     // Admin sees all books including disabled ones (management view only).
     const formats = new Map(ctx.db.prepare('SELECT book_id, original_name FROM reading_files').all().map((row) => [
-      String(row.book_id), String(row.original_name).match(/\.(txt|epub)$/i)?.[1].toUpperCase() ?? null,
+      String(row.book_id), /\.txt$/i.test(String(row.original_name)) ? 'TXT' : documentExtension(String(row.original_name))?.toUpperCase() ?? null,
     ]));
     json(res, 200, { books: listAdminBooks(ctx.db).map((book) => ({
       ...publicBook(book), enabled: book.enabled, format: formats.get(book.id) ?? null,

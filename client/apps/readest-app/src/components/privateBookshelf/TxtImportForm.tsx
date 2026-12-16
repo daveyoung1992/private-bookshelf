@@ -1,5 +1,6 @@
 import { useId, useRef, useState } from 'react';
 import { ConfirmAction } from './AdminUi';
+import { ImportMetadata, type ImportReview } from './ImportMetadata';
 import { CleanupProfilePicker } from './CleanupProfilePicker';
 import { TxtCleanupRules, type CleanupRuleRow } from './TxtCleanupRules';
 import {
@@ -57,24 +58,21 @@ function importError(error: unknown, operation: string, revising: boolean) {
 type Props = {
   api: PrivateBookshelfApi;
   disabled: boolean;
-  onConfirmed: (book: ImportedBook) => Promise<void>;
-  revision?: { initialPreview: TxtImportPreview; onDiscard: () => Promise<void> };
-};
+  initialPreview: TxtImportPreview;
+} & (
+  | { review: ImportReview; revision?: never; onConfirmed?: never }
+  | { review?: never; revision: { onDiscard: () => Promise<void> }; onConfirmed: (book: ImportedBook) => Promise<void> }
+);
 
-export function TxtImportForm({ api, disabled, onConfirmed, revision }: Props) {
-  const initial = revision?.initialPreview;
-  const initialRule = initial?.chapter_rule ?? 'auto';
-  const [file, setFile] = useState<File | null>(null);
-  const [preview, setPreview] = useState<TxtImportPreview | null>(initial ?? null);
-  const [encoding, setEncoding] = useState<TxtPreviewSettings['encoding']>(initial?.encoding ?? 'auto');
+export function TxtImportForm({ api, disabled, initialPreview: initial, review, onConfirmed, revision }: Props) {
+  const initialRule = initial.chapter_rule;
+  const [preview, setPreview] = useState(initial);
+  const [encoding, setEncoding] = useState<TxtPreviewSettings['encoding']>(initial.encoding);
   const [rule, setRule] = useState<'auto' | 'paragraphs' | 'none' | 'pattern'>(typeof initialRule === 'object' ? 'pattern' : initialRule);
   const [pattern, setPattern] = useState(typeof initialRule === 'object' ? initialRule.pattern : '');
-  const [title, setTitle] = useState('');
-  const [author, setAuthor] = useState('');
-  const [authorEdited, setAuthorEdited] = useState(false);
-  const [startOrdinal, setStartOrdinal] = useState(initial?.start_ordinal ?? 1);
+  const [startOrdinal, setStartOrdinal] = useState(initial.start_ordinal ?? 1);
   const [cleanupRows, setCleanupRows] = useState<CleanupRuleRow[]>(() =>
-    (initial?.cleanup_rules ?? []).map((rule, index) => ({ key: index + 1, rule })));
+    (initial.cleanup_rules ?? []).map((rule, index) => ({ key: index + 1, rule })));
   const [cleanupOpen, setCleanupOpen] = useState(Boolean(revision));
   const [trialRevision, setTrialRevision] = useState<number>();
   const [confirmationUncertain, setConfirmationUncertain] = useState(false);
@@ -84,18 +82,18 @@ export function TxtImportForm({ api, disabled, onConfirmed, revision }: Props) {
   const rangeId = useId();
 
   const settings: TxtPreviewSettings = { encoding, chapter_rule: rule === 'pattern' ? { pattern } : rule };
-  const settingsChanged = Boolean(preview && (encoding !== preview.encoding ||
-    JSON.stringify(settings.chapter_rule) !== JSON.stringify(preview.chapter_rule)));
+  const settingsChanged = encoding !== preview.encoding ||
+    JSON.stringify(settings.chapter_rule) !== JSON.stringify(preview.chapter_rule);
   const cleanupRules = cleanupRows.map(({ rule: cleanupRule }) => cleanupRule);
-  const appliedCleanup = preview?.cleanup_rules ?? [];
+  const appliedCleanup = preview.cleanup_rules ?? [];
   const cleanupChanged = !sameCleanupRules(cleanupRules, appliedCleanup);
   const chapterRules = cleanupRules.some((entry) => entry.chapter_ordinal !== null) ||
     appliedCleanup.some((entry) => entry.chapter_ordinal !== null);
-  const sample = preview?.sample;
-  const hasChapters = Boolean(preview?.chapters.length);
-  const previewReady = hasChapters && preview?.status === 'ready' && !settingsChanged && !cleanupChanged;
-  const trialReady = Boolean(preview && trialRevision === preview.revision);
-  const canRunCleanup = Boolean(revision || cleanupChanged || preview?.cleanup_error);
+  const sample = preview.sample;
+  const hasChapters = Boolean(preview.chapters.length);
+  const previewReady = hasChapters && preview.status === 'ready' && !settingsChanged && !cleanupChanged;
+  const trialReady = trialRevision === preview.revision;
+  const canRunCleanup = Boolean(revision || cleanupChanged || preview.cleanup_error);
   const busy = disabled || Boolean(pending);
   const editingLocked = busy || confirmationUncertain;
 
@@ -128,43 +126,8 @@ export function TxtImportForm({ api, disabled, onConfirmed, revision }: Props) {
     });
   }
 
-  function upload(input: HTMLFormElement) {
-    if (!file) return;
-    if (!/\.txt$/iu.test(file.name) || file.size === 0 || file.size > 20 * 1024 * 1024) {
-      setError({ message: '请选择非空的 .txt 文件，大小上限为 20 MiB。' });
-      return;
-    }
-    void run('上传并解析', async () => {
-      const result = await api.adminUploadTxt(file);
-      setPreview(result);
-      setEncoding(result.encoding);
-      setRule('auto');
-      setPattern('');
-      setTitle(result.filename.slice(0, -4));
-      setAuthor(result.suggested_author ?? '');
-      setAuthorEdited(false);
-      setStartOrdinal(1);
-      setCleanupRows([]);
-      setCleanupOpen(false);
-      setFile(null);
-      input.reset();
-    });
-  }
-
-  function confirmImport() {
-    if (!preview || !previewReady || !title.trim()) return;
-    void run('确认入库', async () => {
-      const { book } = await api.adminConfirmTxt(preview.id, {
-        revision: preview.revision, title: title.trim(), author: author.trim(), enabled: false,
-        start_ordinal: startOrdinal,
-      });
-      setPreview(null);
-      await onConfirmed(book);
-    });
-  }
-
   async function confirmRevision() {
-    if (!preview || !previewReady || !trialReady) return false;
+    if (!revision || !previewReady || !trialReady) return false;
     return run('确认发布', async () => {
       const { book } = await api.adminConfirmTxt(preview.id, {
         revision: preview.revision, start_ordinal: startOrdinal,
@@ -178,30 +141,18 @@ export function TxtImportForm({ api, disabled, onConfirmed, revision }: Props) {
 
   return (
     <div className='txt-import'>
-      {!revision && <h3>1. 上传 TXT</h3>}
-      {preview ? (
-        <div className='txt-filename'>
-          <span>{revision ? '原始 TXT' : '已上传'} <strong>{preview.filename}</strong></span>
-          {revision ? <button className='txt-secondary' type='button' disabled={busy}
+      <div className='txt-filename'>
+        {revision ? <>
+          <span>原始 TXT <strong>{preview.filename}</strong></span>
+          <button className='txt-secondary' type='button' disabled={busy}
             onClick={() => void run('退出编辑', revision.onDiscard)}>退出本次编辑</button>
-            : <button className='txt-secondary' type='button' disabled={busy}
-              onClick={() => { setPreview(null); setFile(null); }}>改选文件</button>}
-        </div>
-      ) : !revision && (
-        <form onSubmit={(event) => { event.preventDefault(); upload(event.currentTarget); }}>
-          <fieldset disabled={busy}>
-            <label>TXT 文件
-              <input type='file' accept='.txt,text/plain' onChange={(event) => setFile(event.target.files?.[0] ?? null)} />
-            </label>
-            <button type='submit' disabled={!file}>上传并预览</button>
-          </fieldset>
-        </form>
-      )}
+        </> : <button className='txt-secondary' type='button' disabled={busy} onClick={review.discard}>移除预览</button>}
+      </div>
       {pending && pending !== '确认发布' && <p role='status'>{pending}中…</p>}
       {error && !error.publishing && <p role='alert'>{error.message}</p>}
-      {preview && (
-        <>
-          <h3>{revision ? '1' : '2'}. 核对拆章与正文</h3>
+      <section aria-label='TXT 正文预览'>
+        <div>
+          <h3>1. 核对拆章与正文</h3>
           {!revision && !!preview.duplicate_book_ids.length && <p role='status'>书库中已有 {preview.duplicate_book_ids.length} 本书使用相同的原始 TXT。</p>}
           <form onSubmit={(event) => {
             event.preventDefault();
@@ -212,7 +163,6 @@ export function TxtImportForm({ api, disabled, onConfirmed, revision }: Props) {
               });
               setPreview(result);
               setCleanupRows((rows) => rows.filter(({ rule: entry }) => entry.chapter_ordinal === null));
-              if (!revision && !authorEdited) setAuthor(result.suggested_author ?? '');
               setStartOrdinal(revision ? result.start_ordinal ?? 1 : 1);
             });
           }}>
@@ -277,7 +227,7 @@ export function TxtImportForm({ api, disabled, onConfirmed, revision }: Props) {
                   if (revision && result.status === 'ready') setTrialRevision(result.revision);
                 });
               }}>
-                <h3>{revision ? '2. 试跑本书清理' : '3. 预览本书清理'}</h3>
+                <h3>2. 试跑本书清理</h3>
                 <fieldset disabled={editingLocked || settingsChanged}>
                   <button type='button' className='txt-secondary' aria-expanded={cleanupOpen}
                     onClick={() => setCleanupOpen((open) => !open)}>{cleanupOpen ? '收起规则' : '编辑和排序规则'}</button>
@@ -310,8 +260,8 @@ export function TxtImportForm({ api, disabled, onConfirmed, revision }: Props) {
                   </ol>
                 </>}
               </form>
-              <form className='txt-confirm' onSubmit={(event) => { event.preventDefault(); if (!revision) confirmImport(); }}>
-                <h3>{revision ? '3' : '4'}. 选择发布范围并确认</h3>
+              <div className='txt-confirm'>
+                <h3>3. 选择{revision ? '发布' : '入库'}范围</h3>
                 <fieldset disabled={editingLocked || !previewReady}>
                   <label>{revision ? '发布起始章节' : '入库起始章节'}
                     <select aria-label={revision ? '发布起始章节' : '入库起始章节'} aria-describedby={rangeId} value={startOrdinal}
@@ -320,16 +270,6 @@ export function TxtImportForm({ api, disabled, onConfirmed, revision }: Props) {
                     </select>
                   </label>
                   <p id={rangeId} role='status'>预览第 {startOrdinal} 章将成为{revision ? '新版' : '入库'}第 1 章，共{revision ? '发布' : '入库'} {preview.chapter_count - startOrdinal + 1} 章。{startOrdinal > 1 && `跳过前 ${startOrdinal - 1} 章。`}原始 TXT 完整保留。</p>
-                  {!revision && <>
-                    <label>导入书名<input value={title} required maxLength={300} onChange={(event) => setTitle(event.target.value)} /></label>
-                    <label>导入作者<input value={author} maxLength={300} onChange={(event) => {
-                      setAuthor(event.target.value);
-                      setAuthorEdited(true);
-                    }} /></label>
-                    {preview.suggested_author && !authorEdited && <p>已从文件头识别作者，可以编辑。</p>}
-                    <p>确认入库后，书籍处于待启用状态，可先授权再启用。</p>
-                    <button type='submit' disabled={!title.trim()}>确认入库</button>
-                  </>}
                 </fieldset>
                 {revision && <>
                   {previewReady && !trialReady && <p>请先试跑清理并核对正文，再发布新版本。</p>}
@@ -342,11 +282,12 @@ export function TxtImportForm({ api, disabled, onConfirmed, revision }: Props) {
                   {error?.publishing && <p role='alert'>{confirmationUncertain
                     ? '暂未确认发布结果。请用同一预览重试确认发布，或退出后查看版本记录。' : error.message}</p>}
                 </>}
-              </form>
+              </div>
             </>
           )}
-        </>
-      )}
+        </div>
+      </section>
+      {review && <ImportMetadata review={review} preview={preview} startOrdinal={startOrdinal} disabled={editingLocked || !previewReady} />}
       <style jsx>{`
         .txt-import { min-width: 0; overflow-wrap: anywhere; color: #202c26; }
         .txt-cleanup { margin-top: 20px; }
