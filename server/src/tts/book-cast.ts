@@ -280,7 +280,7 @@ export class BookCast {
 
   saveDraft(bookId: string, input: unknown, { publish = false }: { publish?: boolean } = {}): BookCastAdminDto {
     const draft = parseDraft(input);
-    return withImmediateTransaction(this.#db, () => {
+    return atomic(this.#db, () => {
       const identity = this.#identity(bookId);
       this.#checkContent(identity, draft.content_version);
       const analysis = this.#ai.getCastAnalysis(bookId);

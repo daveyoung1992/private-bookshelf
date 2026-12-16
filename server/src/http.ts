@@ -39,6 +39,7 @@ import type { ManagedSpeakRequest } from './tts/managed-router.ts';
 import { listTtsAttemptUsage, trackUnmanagedTtsAttempt, TtsUsageError, usageReport, usageSummary } from "./tts/usage.ts";
 import { AUDIT_ACTIONS, auditPage, auditReport, AuditQueryError, recordAudit } from "./audit.ts";
 import { routeAdminTasks } from './admin-tasks.ts';
+import { routeAdminBookTasks } from './admin-book-tasks.ts';
 import { ReadingPlanError, type ReadingRange } from './tts/reading-plan.ts';
 import { ReadingDraftError } from './tts/reading-drafts.ts';
 import { atomic, physical, PlanConflict, type ReadingPlanStore } from './tts/reading-plan-store.ts';
@@ -1097,6 +1098,10 @@ async function route(ctx: Ctx): Promise<void> {
     return;
   }
 
+  if (path === '/api/admin/tasks/books' && method === 'GET') {
+    routeAdminBookTasks(ctx, json);
+    return;
+  }
   if (path === '/api/admin/tasks' && method === 'GET') {
     routeAdminTasks(ctx, json);
     return;

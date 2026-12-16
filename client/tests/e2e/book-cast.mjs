@@ -42,6 +42,9 @@ const upstream = createServer(async (request, response) => {
     }
     if (material.passages.some(({ text }) => text.includes('石板路'))) await letChapterTwoFinish.promise;
     const passage = material.passages.find(({ text }) => text.includes('林舟说'));
+    // Model a book imported before automatic casting, keeping the full manual
+    // publication journey. New imports are covered by default-book-cast.test.ts.
+    if (passage) db.prepare('DELETE FROM default_book_cast_pending WHERE book_id IN (SELECT id FROM books WHERE title=?)').run(title);
     const result = passage ? {
       characters: [['林舟', '林舟说'], ['小秋', '小秋答']].map(([name, quote]) => ({ name, aliases: [], gender: 'unknown',
         evidence: [{ passage: passage.id, quote }],
@@ -149,8 +152,17 @@ try {
   await link(`管理《${title}》`).click();
   await link('人物分析结果').click();
   await admin.getByText('林舟说', { exact: true }).first().waitFor();
-  assert.equal(calls.length, 0, 'analysis cannot start synthesis before the cast is confirmed');
+  assert.equal(calls.length, 0, 'an existing manual book must wait for confirmation');
   await link('角色配音').click();
+  const castRow = admin.locator('.pbs-cast-row').first();
+  await castRow.waitFor();
+  // Exercise the compiled styled-jsx selectors on rows returned by renderRow().
+  assert.deepEqual(await castRow.evaluate((row) => {
+    const header = row.parentElement.querySelector('.pbs-cast-column-head');
+    return [...header.children].map((cell, index) =>
+      Math.round(cell.getBoundingClientRect().left - row.children[index].getBoundingClientRect().left));
+  }), [0, 0, 0]);
+  assert.equal(await castRow.locator('.pbs-cast-icon').first().evaluate((button) => button.offsetWidth), 40);
   await choose('旁白', '温和旁白');
   await save('旁白');
   await choose('林舟', '林舟音色组');
@@ -159,6 +171,8 @@ try {
   await save('小秋');
 
   await admin.setViewportSize({ width: 390, height: 844 });
+  assert.equal(await castRow.evaluate((row) => getComputedStyle(row).gridTemplateColumns.split(' ').length), 2);
+  assert.equal(await castRow.locator('.pbs-cast-icon').first().evaluate((button) => button.offsetWidth), 42);
   await button('小秋的音色').click();
   const search = admin.getByRole('combobox', { name: '搜索小秋的音色', exact: true });
   await search.fill('zh-CN');

@@ -62,6 +62,7 @@ export type AiChapterInput = {
 export type AiJobOptions = {
   autoStart?: boolean;
   analyzeChapter: (input: AiChapterInput) => Promise<AiChapterCandidate>;
+  onChapterAnalyzed?: (bookId: string) => void;
   /** Apply the live budget to the selected account/model before every request. */
   checkQuota?: (selection: AiSelection) => void;
   minStartIntervalMs?: number;
@@ -819,6 +820,7 @@ export class AiJobs {
           .run(job.id, chapter.id);
         this.db.prepare('UPDATE ai_analysis_jobs SET updated_at = ?, retry_count = 0 WHERE id = ?').run(new Date().toISOString(), job.id);
       });
+      this.options.onChapterAnalyzed?.(job.book_id);
     }
   }
 

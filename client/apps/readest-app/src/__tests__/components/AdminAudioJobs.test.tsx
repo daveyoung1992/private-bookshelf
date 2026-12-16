@@ -22,6 +22,9 @@ test('shows actual inventory with catalog ordinals, original titles, and the foc
   const fetchImpl = vi.fn<typeof fetch>(async (input, init) => {
     const { pathname } = new URL(String(input));
     if (pathname === '/api/admin/tts/audio-jobs') return Response.json({ jobs: [] });
+    if (pathname === '/api/admin/tasks/books') {
+      return Response.json({ books: [], next_offset: null, checked_at: '2026-06-01T00:00:00.000Z' });
+    }
     if (pathname === '/api/admin/tts/inventory' && !init?.method) {
       return Response.json({ inventory: [stock] });
     }
@@ -44,6 +47,7 @@ test('shows actual inventory with catalog ordinals, original titles, and the foc
   expect(cells.getByText('目录第 351 项 · 第344章 选择')).toBeTruthy();
   expect(cells.getByText('共享音频存储空间不足。')).toBeTruthy();
   expect(screen.queryByRole('progressbar')).toBeNull();
+  expect(screen.getByRole('region', { name: '按书统一任务' })).toBeTruthy();
 
   fireEvent.click(cells.getByRole('button', { name: '暂停补货' }));
   fireEvent.click(await cells.findByRole('button', { name: '恢复补货' }));

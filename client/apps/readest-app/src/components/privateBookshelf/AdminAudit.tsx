@@ -73,6 +73,7 @@ const actionLabels: Readonly<Record<string, string>> = {
   'admin.tts.cast.regenerate': '重新生成角色配音',
   'admin.tts.cast.draft': '保存配音草稿',
   'admin.tts.cast.publish': '发布角色配音',
+  'tts.cast.auto_publish': '自动发布默认配音',
   'admin.tts.audio_job.create': '创建音频任务',
   'admin.tts.inventory.pause': '暂停自动补货',
   'admin.tts.inventory.resume': '恢复自动补货',

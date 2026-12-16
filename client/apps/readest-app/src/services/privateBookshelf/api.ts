@@ -1010,6 +1010,12 @@ export class PrivateBookshelfApi {
     });
   }
 
+  adminTaskBooks({ book_id, limit, offset }: import('./adminTasks').AdminBookTaskQuery = {}): Promise<import('./adminTasks').AdminBookTaskPage> {
+    return this.request('/api/admin/tasks/books', { cache: 'no-store', redirect: 'error' }, true, false, {
+      book_id, limit: limit === undefined ? undefined : String(limit), offset: offset === undefined ? undefined : String(offset),
+    });
+  }
+
   adminTtsUsage(filters = new URLSearchParams()): Promise<TtsManagedUsage> {
     return this.request('/api/admin/tts/usage', { cache: 'no-store' }, true, false, Object.fromEntries(filters));
   }

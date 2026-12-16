@@ -64,7 +64,20 @@ test('real Reader clocks reach the admin reports and an isolated stall opens in 
   assert.equal(response.status, 202);
   const admin = await login('admin', f.adminPassphrase, 'zh-CN');
   await admin.getByRole('link', { name: '后台管理（书籍 / 用户）' }).click();
-  await admin.getByRole('navigation', { name: '后台导航' }).getByRole('link', { name: '播放体验' }).click();
+  const navigation = admin.getByRole('navigation', { name: '后台导航' });
+  for (const name of ['任务中心', '音频库存']) {
+    await navigation.getByRole('link', { name, exact: true }).click();
+    const board = admin.getByRole('region', { name: '按书统一任务' });
+    await board.getByRole('link', { name: f.book.title, exact: true }).waitFor();
+    const status = await board.innerText();
+    for (const field of ['分析', '配音', '后台合成', '补货', '即时合成', '实时播放', '正在播放']) {
+      assert.ok(status.includes(field), 'missing book status ' + field);
+    }
+    await admin.setViewportSize({ width: 390, height: 844 });
+    assert.equal(await admin.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+    await admin.setViewportSize({ width: 1150, height: 740 });
+  }
+  await navigation.getByRole('link', { name: '播放体验' }).click();
   const go = name => admin.getByRole('navigation', { name: '播放体验导航' }).getByRole('link', { name }).click();
   await admin.getByText('首声 P95', { exact: true }).first().waitFor();
   await go('实时播放');

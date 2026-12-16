@@ -168,7 +168,8 @@ export function AdminStyles() {
     .pbs-admin input::placeholder, .pbs-admin textarea::placeholder { color: var(--admin-muted); opacity: 1; }
     .pbs-admin input[type=checkbox] { accent-color: var(--admin-green); width: 16px; height: 16px; flex: 0 0 auto; }
     .pbs-admin textarea { min-height: 94px; resize: vertical; }
-    .pbs-admin-toolbar input, .pbs-admin-toolbar select { width: auto; }
+    .pbs-admin-toolbar { min-width: 0; }
+    .pbs-admin-toolbar input, .pbs-admin-toolbar select { width: auto; min-width: 0; max-width: 100%; }
     .pbs-admin-check { display: flex; gap: 8px; align-items: center; width: fit-content; padding-block: 4px; }
     .pbs-admin-options { display: grid; max-height: 250px; overflow: auto; padding-inline: 4px; }
     .pbs-admin-options .pbs-admin-check { min-height: 34px; }
@@ -210,6 +211,12 @@ export function AdminStyles() {
     .pbs-admin .pbs-admin-button.danger { color: var(--admin-red); }
     .pbs-admin button:disabled { opacity: .55; cursor: default; }
     .pbs-admin-table-scroll { max-width: 100%; overflow-x: auto; }
+    .pbs-task-board td { min-width: 116px; }
+    .pbs-task-board :is(th, td):first-child {
+      position: sticky; left: 0; z-index: 1; min-width: 118px; max-width: 180px;
+      overflow-wrap: anywhere; box-shadow: 1px 0 var(--admin-line);
+    }
+    .pbs-task-board td:first-child { background: var(--admin-paper); }
     .pbs-admin table { width: 100%; border-collapse: collapse; text-align: left; }
     .pbs-admin th, .pbs-admin td { padding: 11px 12px; border-bottom: 1px solid var(--admin-line); vertical-align: middle; }
     .pbs-admin th { background: #f4f6ef; color: var(--admin-muted); font-size: 12px; white-space: nowrap; }

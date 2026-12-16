@@ -9,7 +9,7 @@ import { AdminBooks, BookDetail, BookStatus, ManualBook, bookHref } from '@/comp
 import { AdminBookVersions } from '@/components/privateBookshelf/AdminBookVersions';
 import { AdminAudit } from '@/components/privateBookshelf/AdminAudit';
 import { AdminTasks } from '@/components/privateBookshelf/AdminTasks';
-import type { AdminTaskQuery } from '@/services/privateBookshelf/adminTasks';
+import type { AdminBookTaskQuery, AdminTaskQuery } from '@/services/privateBookshelf/adminTasks';
 import { AdminBookCast } from '@/components/privateBookshelf/AdminBookCast';
 import { AdminAiProviders, AdminAiSettings } from '@/components/privateBookshelf/AdminAiProviders';
 import { AdminAiBook, AdminAiJobs, AdminImportedAiStatus } from '@/components/privateBookshelf/AdminAiJobs';
@@ -274,6 +274,7 @@ export default function AdminPage() {
   const crumb = navigation.find(({ route: item }) => item === current)?.label ?? '管理后台';
   const coverLoad = useCallback((id: string, signal: AbortSignal) => api!.adminBookCover(id, signal), [api]);
   const loadTasks = useCallback((query: AdminTaskQuery) => api!.adminTasks(query), [api]);
+  const loadTaskBooks = useCallback((query: AdminBookTaskQuery) => api!.adminTaskBooks(query), [api]);
   const loadPlaybackQuality = useCallback((section: QualitySection, query?: QualityQuery, id?: string) =>
     api!.adminPlaybackQuality(section, query, id), [api]);
   let content: ReactNode;
@@ -283,7 +284,7 @@ export default function AdminPage() {
     const user = section === 'users' && pathId ? users.find(({ id }) => id === decodeId(pathId)) : undefined;
     const group = section === 'collections' && pathId === 'groups' ? groups.find(({ id }) => id === decodeId(subpage)) : undefined;
     if (section === 'home') content = <AdminOverview data={data} />;
-    if (section === 'tasks' && !pathId) content = <AdminTasks load={loadTasks} />;
+    if (section === 'tasks' && !pathId) content = <AdminTasks load={loadTasks} loadBookTasks={loadTaskBooks} />;
     if (section === 'ai-providers') content = <AdminAiProviders key={route} api={api} accountId={decodeId(pathId)} />;
     if (section === 'analysis-settings') content = <AdminAiSettings api={api} />;
     if (section === 'jobs') content = <AdminAiJobs key={route} api={api} books={books} jobId={decodeId(pathId)} />;

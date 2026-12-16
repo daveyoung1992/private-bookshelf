@@ -52,6 +52,8 @@ test('EPUB preview and publish share the imported chapter text, cover and ACL', 
   const [{ book }, { book: replay }] = await Promise.all(results.map((result) => result.json())) as { book: { id: string; enabled: boolean } }[];
   assert.deepEqual(book, replay);
   assert.equal(book.enabled, false);
+  assert.equal(app.db.prepare('SELECT content_version FROM default_book_cast_pending WHERE book_id=?').get(book.id)?.content_version, 1);
+  assert.equal(app.bookCast.getAdmin(book.id).published, undefined);
   const replacement = await app.request(`/api/admin/books/${book.id}`, auth(admin, jsonBody({
     chapters: [{ title: '替换', text: '不应覆盖已导入的章节。' }],
   }, { method: 'PUT' })));

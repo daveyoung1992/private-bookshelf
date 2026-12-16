@@ -9,6 +9,16 @@
     "chapterReader": "/readest/read.html",
     "upstreamReader": "/readest/reader.html"
   },
+  "taskBoard": {
+    "endpoint": "GET /api/admin/tasks/books",
+    "adminOnly": true,
+    "readOnly": true,
+    "stages": ["analysis", "cast", "synthesis", "replenishment", "immediate", "playback"],
+    "states": "analysis, synthesis, immediate and playback expose explicit running/waiting/paused/ready/failed/idle states plus progress counts. Cast exposes waiting, draft, ready and outdated. Replenishment exposes paused, running, waiting, failed, pending, satisfied and none.",
+    "stale": "A persisted running task whose worker lease is missing or expired is stale, never reported as live. A recent quality report or listening activity past its freshness window becomes stale (disconnected).",
+    "unreported": "When playback activity is fresh but no fresh playback quality session exists, playback.report is unreported instead of stale.",
+    "privacy": "Metadata only: book id/title/version, state, progress counts, chapter ordinals, timestamps and allowlisted reason codes. No book text, provider internals, credentials, raw job errors, user identifiers or work keys."
+  },
   "playbackQuality": {
     "capability": "capabilities.playback_quality_v1",
     "batch": "POST /api/books/{id}/playback-quality/batches. Bearer, current reader ACL and numeric content_version required. 202 accepted, idempotent by user, book, quality_session_id, generation and batch_seq. Up to 16 KiB and 32 events. No automatic retry.",
@@ -55,6 +65,7 @@
     "readProgress": "GET /api/me/books/{id}/progress",
     "usage": "GET /api/tts/usage",
     "tasks": "GET /api/admin/tasks. Admin-only paged metadata for imports, content revisions, analysis, audio jobs and reclamation. Filters are category, status, offset and limit.",
+    "taskBooks": "GET /api/admin/tasks/books. Admin-only read-only per-book unified real status with optional book_id, limit (1-100) and offset. Returns {books, next_offset, checked_at}.",
     "audit": "GET /api/admin/audit",
     "auditPagination": "Use paged=1 for {entries,next_cursor}; optional cursor, limit (1–100), category, outcome, query, from (inclusive UTC ISO date-time) and to (exclusive UTC ISO date-time). Each successful read is recorded and search includes only displayable metadata.",
     "adminBooks": "GET|POST /api/admin/books, PUT|DELETE /api/admin/books/{id}",

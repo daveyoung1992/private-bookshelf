@@ -92,6 +92,19 @@ test('publishes the Private Bookshelf own-protocol contract', () => {
   assert.doesNotMatch(JSON.stringify(ownContract), /reconcile|redispatch/i);
 });
 
+test('publishes the admin per-book task board contract', () => {
+  assert.match(ownContract.api.taskBooks, /GET \/api\/admin\/tasks\/books/);
+  assert.equal(ownContract.taskBoard.endpoint, 'GET /api/admin/tasks/books');
+  assert.equal(ownContract.taskBoard.adminOnly, true);
+  assert.equal(ownContract.taskBoard.readOnly, true);
+  assert.deepEqual(ownContract.taskBoard.stages, [
+    'analysis', 'cast', 'synthesis', 'replenishment', 'immediate', 'playback',
+  ]);
+  assert.match(ownContract.taskBoard.stale, /stale|disconnected/i);
+  assert.match(ownContract.taskBoard.unreported, /unreported/);
+  assert.match(ownContract.taskBoard.privacy, /No book text/);
+});
+
 test('publishes isolated playback quality endpoints and opaque delivery correlation', () => {
   const quality = ownContract.playbackQuality;
   assert.equal(quality.capability, 'capabilities.playback_quality_v1');

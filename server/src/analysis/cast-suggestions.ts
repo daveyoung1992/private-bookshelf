@@ -13,6 +13,20 @@ const RETRYABLE = new Set(['timeout', 'unavailable', 'rate_limit', 'quota']);
 type Reply = { suggested: BookCastDraftInput | null; pending: boolean; source: 'metadata' | 'ai' };
 type Entry = { state: 'waiting' | 'ready' | 'failed'; attempts: number; next_at: number; result: string | null };
 
+export function metadataCast({ analysis_revision_id, content_version, characters, published }: BookCastAdminDto,
+  voices: BookCastAdminDto['voice_options']): BookCastDraftInput | null {
+  if (!analysis_revision_id || !voices.length) return null;
+  const assigned = new Map(published?.assignments.map(({ character_id, voice_id }) => [character_id, voice_id]));
+  const narration = voices.find(({ id }) => id === published?.narration_voice_id) ?? voices[0]!;
+  return {
+    content_version, analysis_revision_id, narration_voice_id: narration.id, fallback: published?.fallback ?? 'sentence',
+    assignments: characters.map(role => ({ character_id: role.id,
+      voice_id: assigned.has(role.id) ? assigned.get(role.id) ?? null
+        : (role.gender === 'male' || role.gender === 'female'
+          ? voices.find(voice => voice.gender === role.gender)?.id ?? null : null) })),
+  };
+}
+
 export class CastSuggestions {
   #work?: { bookId: string; controller: AbortController };
   #cancel = new AbortController();
@@ -42,17 +56,9 @@ export class CastSuggestions {
   get(data: BookCastAdminDto, queue = false): Reply {
     const { analysis_revision_id, content_version } = data;
     const voices = data.voice_options.slice(0, 120);
-    if (!analysis_revision_id || !voices.length) return { suggested: null, pending: false, source: 'metadata' };
-    const prior = data.published?.assignments ?? [];
-    const assigned = new Map(prior.map(({ character_id, voice_id }) => [character_id, voice_id]));
-    const narration = voices.find(({ id }) => id === data.published?.narration_voice_id) ?? voices[0];
-    const fallback: BookCastDraftInput = {
-      content_version, analysis_revision_id, narration_voice_id: narration.id, fallback: data.published?.fallback ?? 'sentence',
-      assignments: data.characters.map((role) => ({ character_id: role.id,
-        voice_id: assigned.has(role.id) ? assigned.get(role.id) ?? null
-          : (role.gender === 'male' || role.gender === 'female'
-            ? voices.find((voice) => voice.gender === role.gender)?.id ?? null : null) })),
-    };
+    const fallback = metadataCast(data, voices);
+    if (!fallback) return { suggested: null, pending: false, source: 'metadata' };
+    const assigned = new Set(data.published?.assignments.map(({ character_id }) => character_id));
     const selection = this.#settings.getDefault();
     const model = selection && this.#settings.resolveModel(selection.account_id, selection.model_id);
     const unassigned = data.characters.filter(({ id }) => !assigned.has(id)).slice(0, MAX_ROLES);

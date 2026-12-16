@@ -124,7 +124,10 @@ export class EpubImports {
   private readonly restoring = new Set<string>();
   private preparing = 0;
 
-  constructor(db: DatabaseSync, dbPath: string) {
+  private readonly onNewBook?: (bookId: string, adminId: string) => void;
+
+  constructor(db: DatabaseSync, dbPath: string, onNewBook?: (bookId: string, adminId: string) => void) {
+    this.onNewBook = onNewBook;
     this.db = db;
     this.dbPath = dbPath;
     db.exec(`CREATE TABLE IF NOT EXISTS epub_import_receipts (
@@ -602,6 +605,7 @@ export class EpubImports {
         if (parsed.cover && body.use_cover !== false) setBookCover(this.db, created.id, parsed.cover);
         this.writeRuleSet(id, 1, originalHash, task.rules, now);
         this.writeReceipt(task, id, created.title, created.enabled, 1);
+        this.onNewBook?.(id, admin.id);
         recordAudit(this.db, {
           actor_id: admin.id, actor_username: admin.username, action: 'admin.epub.confirm',
           target: created.id, outcome: 'success', detail: `chapters=${chapters.length}`,

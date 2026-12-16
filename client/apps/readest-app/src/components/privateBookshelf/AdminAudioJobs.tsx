@@ -1,6 +1,8 @@
 import { useCallback, useState } from 'react';
 import { ApiError, type AdminBook, type PrivateBookshelfApi } from '@/services/privateBookshelf';
+import type { AdminBookTaskQuery } from '@/services/privateBookshelf/adminTasks';
 import { AiTime, useAiMutation, useAiRead } from './AdminAiState';
+import { AdminBookTaskBoard } from './AdminBookTaskBoard';
 import { AdminAudioForm } from './AdminAudioForm';
 import { AudioBookRef, AudioFeedback, audioFailureLabels, audioJobsHref } from './AdminAudioUi';
 import { bookHref } from './AdminBooks';
@@ -189,6 +191,7 @@ export function AdminAudioJobs({ api, books, initialBookId, jobId }: {
   api: PrivateBookshelfApi; books: AdminBook[]; initialBookId?: string; jobId?: string;
 }) {
   const load = useCallback(async () => jobId ? [await api.adminAudioJob(jobId)] : api.adminAudioJobs(), [api, jobId]);
+  const loadBookTasks = useCallback((query: AdminBookTaskQuery) => api.adminTaskBooks(query), [api]);
   const { data, error, loading, refresh } = useAiRead(load, '暂时无法读取音频任务。', pollJobs);
   const mutation = useAiMutation();
   const [actionError, setActionError] = useState('');
@@ -259,6 +262,8 @@ export function AdminAudioJobs({ api, books, initialBookId, jobId }: {
         </select>
       </div>
     </section>
+    {typeof api.adminTaskBooks === 'function' && <AdminBookTaskBoard key={filteredBook || 'all'}
+      load={loadBookTasks} bookId={filteredBook || undefined} />}
     <Inventory api={api} bookId={filteredBook} bookNames={bookNames} />
     <AdminAudioForm api={api} books={books} initialBookId={linkedBook} busy={disabled} start={(bookId, scope) => {
       void operate(async () => {

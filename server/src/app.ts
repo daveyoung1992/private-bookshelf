@@ -26,6 +26,7 @@ import { ManagedTtsSettings } from './tts/managed-settings.ts';
 import { ManagedTtsRouter } from './tts/managed-router.ts';
 import { providerForAccount, synthesizeStreamForAccount } from './tts/provider.ts';
 import { BookCast } from './tts/book-cast.ts';
+import { DefaultBookCast } from './tts/default-book-cast.ts';
 import { CastPlayback } from './tts/cast-playback.ts';
 import { AudioJobs, AudioJobError } from './tts/audio-jobs.ts';
 import { AudioInventory } from './tts/audio-inventory.ts';
@@ -52,16 +53,16 @@ export function createApp(env: NodeJS.ProcessEnv = process.env, analyzer?: Analy
   // Rule analyzer is the default baseline; an LLM/other Analyzer can be
   // injected here later. Its version participates in the per-book cache key.
   const worker = new AnalysisWorker(db, analyzer ?? new RulesAnalyzer(config.analyzerVersion));
-  const imports = new TxtImports(db, config.dbPath);
   const cleanupProfiles = new CleanupProfiles(db);
   const readingFileGc = new ReadingFileGc(db, config.dbPath);
   const readerState = new ReaderState(db);
-  const epubImports = new EpubImports(db, config.dbPath);
   const providerConfigs = new ProviderConfigStore(db, config.dbPath);
   const aiSettings = new AiSettings(db, env, providerConfigs);
   initAiUsage(db);
   const castSuggestions = new CastSuggestions(db, aiSettings);
-  const aiJobs = new AiJobs(db, aiSettings, { analyzeChapter, autoStart: false });
+  const aiJobs = new AiJobs(db, aiSettings, { analyzeChapter, autoStart: false,
+    onChapterAnalyzed: bookId => defaultCast.reconcile(bookId),
+  });
   const ttsSettings = new ManagedTtsSettings(db, env, providerConfigs);
   const providerUsage = new ProviderUsage(db, config.dbPath, aiSettings, ttsSettings);
   const ttsRouter = new ManagedTtsRouter(db, ttsSettings, {
@@ -123,6 +124,11 @@ export function createApp(env: NodeJS.ProcessEnv = process.env, analyzer?: Analy
     onReplacementDiscard: (id) => sharedAudio.discardReplacement(id),
     autoStart: false,
   });
+  const defaultCast = new DefaultBookCast(db, bookCast, ttsSettings, audioJobs, aiJobs);
+  DefaultBookCast.migrateInProgress(db);
+  const trackImport = (bookId: string, adminId: string) => defaultCast.trackImport(bookId, adminId);
+  const imports = new TxtImports(db, config.dbPath, trackImport);
+  const epubImports = new EpubImports(db, config.dbPath, trackImport);
   const events = new InventoryEvents(db, event => inventory.activity(event));
   const playback = new PlaybackSessions(env, sessions, plans, bookCast, events);
   let quality: PlaybackQuality | undefined;
@@ -157,6 +163,7 @@ export function createApp(env: NodeJS.ProcessEnv = process.env, analyzer?: Analy
       lineage.recover();
       migratePublishedInventory(db, audioJobs, playback);
     }
+    defaultCast.reconcile();
     events.drain();
     audioJobs.startScheduler();
     audioCleanup = setInterval(() => {
@@ -164,6 +171,7 @@ export function createApp(env: NodeJS.ProcessEnv = process.env, analyzer?: Analy
         deliveries?.prune();
         playback.prune();
         db.prepare('DELETE FROM tts_plan_sessions WHERE expires<=?').run(Date.now());
+        defaultCast.reconcile();
         if (!ttsSettings.managed) return;
         bookCast.pruneReaderLeases();
         const preview = sharedAudio.previewCleanup();

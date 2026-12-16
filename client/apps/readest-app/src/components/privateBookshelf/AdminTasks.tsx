@@ -1,8 +1,9 @@
 import { useCallback, useState } from 'react';
 import type {
-  AdminTask, AdminTaskCategory, AdminTaskPage, AdminTaskQuery, AdminTaskStatus,
+  AdminBookTaskPage, AdminBookTaskQuery, AdminTask, AdminTaskCategory, AdminTaskPage, AdminTaskQuery, AdminTaskStatus,
 } from '@/services/privateBookshelf/adminTasks';
 import { aiReason, AiTime, useAiRead } from './AdminAiState';
+import { AdminBookTaskBoard } from './AdminBookTaskBoard';
 import { AudioProgress, AudioVersionLabel, audioFailureLabels, audioJobsHref, readingPlanHref } from './AdminAudioUi';
 import { bookHref } from './AdminBooks';
 import { AdminEmpty, AdminStatus, AdminTable, AdminTitle } from './AdminUi';
@@ -86,7 +87,10 @@ function TaskState({ task }: { task: AdminTask }) {
   </>;
 }
 
-export function AdminTasks({ load }: { load: (query: AdminTaskQuery) => Promise<AdminTaskPage> }) {
+export function AdminTasks({ load, loadBookTasks }: {
+  load: (query: AdminTaskQuery) => Promise<AdminTaskPage>;
+  loadBookTasks?: (query: AdminBookTaskQuery) => Promise<AdminBookTaskPage>;
+}) {
   const [category, setCategory] = useState<AdminTaskCategory>();
   const [status, setStatus] = useState<AdminTaskStatus>();
   const [offset, setOffset] = useState(0);
@@ -98,6 +102,7 @@ export function AdminTasks({ load }: { load: (query: AdminTaskQuery) => Promise<
   return <>
     <AdminTitle title='任务中心' actions={<button type='button' className='pbs-admin-button' disabled={loading}
       onClick={() => void refresh()}>刷新任务</button>} />
+    {loadBookTasks && <AdminBookTaskBoard load={loadBookTasks} />}
     <section className='pbs-admin-panel pbs-admin-stack' aria-label='后台任务' aria-busy={loading}>
       <div className='pbs-admin-toolbar'>
         <select aria-label='任务分类' value={category ?? ''} onChange={(event) => {

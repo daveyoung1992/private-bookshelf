@@ -151,7 +151,7 @@ const safeReasons = new Set([
   'voice_unavailable', 'voice_not_found', 'attempt_interrupted', 'admin_required', 'render_failed',
 ]);
 
-function jobReason(error: string | null) {
+export function jobReason(error: string | null) {
   return error ? (safeReasons.has(error) ? error : 'task_error') : undefined;
 }
 

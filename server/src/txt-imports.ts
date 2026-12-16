@@ -222,7 +222,10 @@ export class TxtImports {
   private readonly db: DatabaseSync;
   private readonly dbPath: string;
 
-  constructor(db: DatabaseSync, dbPath: string) {
+  private readonly onNewBook?: (bookId: string, adminId: string) => void;
+
+  constructor(db: DatabaseSync, dbPath: string, onNewBook?: (bookId: string, adminId: string) => void) {
+    this.onNewBook = onNewBook;
     this.db = db;
     this.dbPath = dbPath;
     db.exec(`CREATE TABLE IF NOT EXISTS txt_import_receipts (
@@ -708,6 +711,7 @@ export class TxtImports {
         this.db.prepare(`INSERT INTO reading_files (book_id, original_hash, epub_hash, original_name, content_hash)
           VALUES (?, ?, ?, ?, ?)`).run(id, originalHash, epubHash, task.filename, created.contentHash);
         this.writeReceipt(task, id, created.title, created.enabled, start, 1);
+        this.onNewBook?.(id, admin.id);
         this.writeRuleSet(id, 1, task.revision, originalHash, task.settings, task.parsed.detected_encoding, start, now);
         recordAudit(this.db, {
           actor_id: admin.id, actor_username: admin.username, action: "admin.import.confirm",
