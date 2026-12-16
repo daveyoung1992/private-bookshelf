@@ -187,9 +187,12 @@ it('keeps private web playback paused after interruption until a directional Pla
       privateWebPlayback: true, stopPlayback,
     });
     expect(audioSession.type).toBe('playback');
+    controller.state = 'waiting';
+    controller.dispatchEvent(new Event('tts-state-change'));
+    expect(session.playbackState).toBe('playing');
     audioSession.state = 'interrupted';
     audioSession.dispatchEvent(new Event('statechange'));
-    expect(controller.pause).toHaveBeenCalledOnce();
+    expect(controller.pause).toHaveBeenCalledExactlyOnceWith('system');
     expect(emitPlaybackDiagnostic).toHaveBeenCalledExactlyOnceWith('system_interruption');
     expect(session.playbackState).toBe('paused');
     audioSession.state = 'active';

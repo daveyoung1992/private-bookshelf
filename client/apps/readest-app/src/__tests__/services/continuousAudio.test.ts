@@ -1,5 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ContinuousAudio } from '@/services/privateBookshelf/continuousAudio';
+import { emitPlaybackDiagnostic } from '@/services/privateBookshelf/playbackQuality';
+
+vi.mock('@/services/privateBookshelf/playbackQuality', { spy: true });
 
 class Source {
   buffer?: AudioBuffer;
@@ -42,7 +45,10 @@ function setup(rate = 1) {
 }
 
 describe('ContinuousAudio', () => {
-  beforeEach(() => vi.useFakeTimers());
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.mocked(emitPlaybackDiagnostic).mockClear();
+  });
   afterEach(() => vi.useRealTimers());
 
   it('starts adjacent sources on the audio clock and reports each mark when its audio starts', async () => {
@@ -98,6 +104,77 @@ describe('ContinuousAudio', () => {
     }
     await expect(player.waitForCapacity()).rejects.toMatchObject({ name: 'AbortError' });
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('reuses the decoded tail once and retains rate, gap and completion callbacks', async () => {
+    const { context, player, state } = setup(2);
+    const first = events();
+    const second = events();
+    const done = vi.fn();
+    player.appendBuffer(buffer(4), true, 0, first);
+    player.appendBuffer(buffer(2), false, 0.25, second);
+    player.afterPlayed(done);
+    const oldEnd = context.sources[0]!.onended;
+    context.currentTime = 0.54;
+    await vi.advanceTimersByTimeAsync(1_040);
+    expect(state).toHaveBeenLastCalledWith('waiting');
+    await vi.advanceTimersByTimeAsync(7_000);
+    expect(emitPlaybackDiagnostic).toHaveBeenCalledExactlyOnceWith('clock_stall');
+    expect(context.sources[0]?.stop).toHaveBeenCalledOnce();
+    expect(context.sources[2]?.buffer).toBe(context.sources[0]?.buffer);
+    expect(context.sources[2]?.start).toHaveBeenCalledWith(expect.closeTo(0.58), 1);
+    expect(context.sources[3]?.start.mock.calls[0]?.[0]).toBeCloseTo(2.33);
+    expect(player.info()?.position).toBe(1);
+    expect(first.ended).not.toHaveBeenCalled();
+    expect(second.playing).not.toHaveBeenCalled();
+    oldEnd?.();
+    context.currentTime = 4.34;
+    window.dispatchEvent(new Event('pageshow'));
+    await player.drain();
+    expect(first.playing.mock.calls.map(([, , initial]) => initial)).toEqual([true, false]);
+    expect(first.advance.mock.calls.map(([ms]) => ms)).toEqual([500, 1500]);
+    expect(first.ended).toHaveBeenCalledExactlyOnceWith(true);
+    expect(second.ended).toHaveBeenCalledExactlyOnceWith(true);
+    expect(done).toHaveBeenCalledOnce();
+    expect(state).not.toHaveBeenCalledWith('paused');
+    player.dispose();
+  });
+
+  it('bounds retries before first sound and reports the blocked mark without advancing it', async () => {
+    const { context, player } = setup();
+    const first = { ...events(), mark: 'first' };
+    player.appendBuffer(buffer(2), false, 0, first);
+    const drained = expect(player.drain()).rejects.toMatchObject({
+      code: 'audio_recovery_failed', engine: 'web_audio', mark: 'first', message: 'buffered audio stalled',
+    });
+    await vi.advanceTimersByTimeAsync(16_000);
+    await drained;
+    expect(context.sources).toHaveLength(2);
+    expect(emitPlaybackDiagnostic).toHaveBeenCalledExactlyOnceWith('clock_stall');
+    expect(first.playing).not.toHaveBeenCalled();
+    expect(first.ended).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('does not resume a stalled queue after a manual pause, visibility change or stale resume', async () => {
+    const { context, player, state, abort } = setup();
+    player.appendBuffer(buffer(2), false, 0, events());
+    await vi.advanceTimersByTimeAsync(7_999);
+    player.pause();
+    context.state = 'suspended';
+    const ready = Promise.withResolvers<void>();
+    context.resume.mockReturnValueOnce(ready.promise);
+    const resumed = player.resume();
+    player.pause();
+    context.state = 'running';
+    ready.resolve();
+    expect(await resumed).toBe(false);
+    document.dispatchEvent(new Event('visibilitychange'));
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(context.sources).toHaveLength(1);
+    expect(state).toHaveBeenLastCalledWith('paused');
+    expect(emitPlaybackDiagnostic).not.toHaveBeenCalled();
+    abort.abort();
   });
 
   it('keeps the audible offset and future gap through an interruption and rate change', async () => {

@@ -10,10 +10,10 @@ import {
   DisclosurePanel,
 } from '@headlessui/react';
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
-import { LuArrowRight, LuPlay, LuSquare, LuX } from 'react-icons/lu';
+import { LuArrowRight, LuLoaderCircle, LuPlay, LuSquare, LuX } from 'react-icons/lu';
 import type { PrivateBookshelfApi } from '@/services/privateBookshelf';
-import { playPreview, trackPreview } from '@/services/privateBookshelf/previewAudio';
 import { castError, type CastVoice } from './AdminCastSupport';
+import { usePreviewClip } from './AdminTtsUi';
 import { VoiceCatalog } from './VoiceCatalog';
 
 const previewTextLimit = 120;
@@ -70,16 +70,11 @@ export function CastDialog({
 function useCastPreview({ api, bookId, target }: PreviewProps) {
   const [sample, setSample] = useState<{ text: string; source: string }>();
   const [text, setText] = useState('');
-  const [pending, setPending] = useState('');
-  const [playing, setPlaying] = useState('');
-  const [clip, setClip] = useState<{ id: string; blob: Blob }>();
-  const [error, setError] = useState('');
-  const request = useRef<AbortController | null>(null);
-  const audio = useRef<HTMLAudioElement>(null);
+  const { active, loadingId, playingId, error, toggle, stop } = usePreviewClip();
   const hintId = useId();
   const count = [...text].length;
   const tooLong = count > previewTextLimit;
-  const { characterId, name } = target;
+  const { characterId } = target;
 
   useEffect(() => {
     const controller = new AbortController();
@@ -94,69 +89,18 @@ function useCastPreview({ api, bookId, target }: PreviewProps) {
       .catch(() => {
         if (!signal.aborted) setSample({ text: '', source: 'unavailable' });
       });
-    return () => {
-      controller.abort();
-      request.current?.abort();
-    };
+    return () => controller.abort();
   }, [api, bookId, characterId]);
 
-  useEffect(() => {
-    const player = audio.current;
-    if (!clip || !player || typeof URL.createObjectURL !== 'function') return;
-    const url = URL.createObjectURL(clip.blob);
-    player.src = url;
-    let active = true;
-    void playPreview(player).catch(() => {
-      if (active) setError('浏览器未能自动播放，请使用音频控件播放。');
+  function generate(id: string) {
+    if (!id || !sample || tooLong) return;
+    toggle(id, (signal) => api.adminPreviewBookCast(bookId, {
+      voice_id: id,
+      ...(characterId === null ? {} : { character_id: characterId }),
+      ...(text.trim() ? { text } : {}),
+    }, signal), {
+      requestError: (failure) => castError(failure, '试听未完成，请核对音色和供应商状态后重试。'),
     });
-    return () => {
-      active = false;
-      player.pause();
-      player.removeAttribute('src');
-      player.load();
-      URL.revokeObjectURL(url);
-    };
-  }, [clip]);
-
-  function stop() {
-    request.current?.abort();
-    request.current = null;
-    audio.current?.pause();
-    setPending('');
-    setPlaying('');
-    setClip(undefined);
-    setError('');
-  }
-
-  async function generate(id: string) {
-    stop();
-    if (!id || pending === id || playing === id || !sample || tooLong) return;
-    const controller = new AbortController();
-    const { signal } = controller;
-    request.current = controller;
-    setPending(id);
-    try {
-      const blob = await api.adminPreviewBookCast(
-        bookId,
-        {
-          voice_id: id,
-          ...(characterId === null ? {} : { character_id: characterId }),
-          ...(text.trim() ? { text } : {}),
-        },
-        signal,
-      );
-      if (signal.aborted) return;
-      if (!blob.size) throw new Error('empty preview');
-      setClip({ id, blob });
-    } catch (failure) {
-      if (!signal.aborted)
-        setError(castError(failure, '试听未完成，请核对音色和供应商状态后重试。'));
-    } finally {
-      if (!signal.aborted) {
-        request.current = null;
-        setPending('');
-      }
-    }
   }
 
   const source = !sample
@@ -194,38 +138,15 @@ function useCastPreview({ api, bookId, target }: PreviewProps) {
   );
   const status = (
     <>
-      {pending && <p role='status'>正在生成试听音频…</p>}
-      {error && (
-        <p role='alert' className='pbs-cast-dialog-error'>
-          {error}
-        </p>
-      )}
-      {clip && (
-        // biome-ignore lint/a11y/useMediaCaption: the editable sample provides the transcript.
-        <audio
-          key={clip.id}
-          ref={audio}
-          controls
-          aria-label={`${name}的试听音频`}
-          onPlay={(event) => {
-            trackPreview(event.currentTarget);
-            setPlaying(clip.id);
-            setError('');
-          }}
-          onPause={() => setPlaying('')}
-          onEnded={() => setPlaying('')}
-          onError={() => {
-            setPlaying('');
-            setError('浏览器无法播放此试听音频。');
-          }}
-        />
-      )}
+      {loadingId && <p role='status'>正在生成试听音频…</p>}
+      {playingId && <p role='status'>正在试听</p>}
+      {error && <p role='alert' className='pbs-cast-dialog-error'>{error}</p>}
     </>
   );
   const controls = (id: string, onStart?: () => void) =>
-    pending || playing ? (
-      <Button type='button' className='pbs-cast-button' onClick={stop}>
-        <LuSquare size={15} />
+    loadingId || playingId ? (
+      <Button type='button' className='pbs-cast-button' aria-busy={!!loadingId} onClick={stop}>
+        <LuSquare size={15} aria-hidden='true' />
         停止
       </Button>
     ) : (
@@ -235,14 +156,14 @@ function useCastPreview({ api, bookId, target }: PreviewProps) {
         disabled={!sample || tooLong || !id}
         onClick={() => {
           onStart?.();
-          void generate(id);
+          generate(id);
         }}
       >
-        <LuPlay size={15} />
-        {clip ? '重新试听' : '试听'}
+        <LuPlay size={15} aria-hidden='true' />
+        {active?.phase === 'ready' ? '播放试听' : '试听'}
       </Button>
     );
-  return { editor, controls, status, pending, playing, generate, stop, source, tooLong, clip };
+  return { editor, controls, status, loadingId, playingId, generate, stop, source, tooLong };
 }
 
 export function CastAuditionDialog(
@@ -261,11 +182,6 @@ export function CastAuditionDialog(
           <Button type='button' className='pbs-cast-button' onClick={onClose}>
             关闭
           </Button>
-          {preview.clip && !preview.playing && (
-            <Button type='button' className='pbs-cast-button' onClick={preview.stop}>
-              停止
-            </Button>
-          )}
           {preview.controls(target.voice.id)}
         </>
       }
@@ -287,6 +203,7 @@ type PickerProps = PreviewProps & {
   hint: string;
   error?: string;
   busy: boolean;
+  saving?: boolean;
   dirty: boolean;
   canSave: boolean;
   onChange: (value: string) => void;
@@ -307,6 +224,7 @@ export function CastVoicePicker(props: PickerProps) {
     hint,
     error,
     busy,
+    saving,
     dirty,
     canSave,
     onChange,
@@ -360,7 +278,7 @@ export function CastVoicePicker(props: PickerProps) {
   function audition(id: string) {
     if (busy) return;
     setCandidate(id);
-    if (comparing && !preview.tooLong) void preview.generate(id);
+    if (comparing && !preview.tooLong) preview.generate(id);
     else setEditing(true);
   }
 
@@ -424,8 +342,8 @@ export function CastVoicePicker(props: PickerProps) {
           if (!busy) onChange(id);
         }}
         onPreview={audition}
-        playingId={preview.playing}
-        loadingId={preview.pending}
+        playingId={preview.playingId}
+        loadingId={preview.loadingId}
       />
       <div className='pbs-cast-preview-tools'>
         <span>
@@ -497,10 +415,15 @@ export function CastVoicePicker(props: PickerProps) {
             type='button'
             className='pbs-cast-button primary'
             aria-label={mobile ? `保存${target.name}的配音` : undefined}
-            disabled={!dirty || !canSave}
-            onClick={onSave}
+            aria-busy={saving || undefined}
+            disabled={busy || !dirty || !canSave}
+            onClick={() => {
+              preview.stop();
+              onSave();
+            }}
           >
-            保存给{target.name}
+            {saving && <LuLoaderCircle className='pbs-cast-spin' size={17} aria-hidden='true' />}
+            {saving ? '正在保存…' : `保存给${target.name}`}
           </Button>
         )}
       </footer>
@@ -561,7 +484,6 @@ export function CastVoiceStyles() {
     .pbs-cast-dialog-hint, .pbs-cast-preview-tools span { font-size: 13px; margin: 0; color: var(--admin-muted,#53645d); }
     .pbs-cast-sample textarea { display: block; box-sizing: border-box; min-height: 64px; width: 100%; padding: 7px; font: inherit; font-size: 16px; border-radius: 8px; border: 1px solid var(--admin-line,#dce5e1); background: var(--admin-paper,#fff); color: inherit; }
     .pbs-cast-dialog-error { margin: 0; color: var(--admin-red,#923934); }
-    .pbs-cast-dialog-panel audio, .pbs-cast-editor audio { width: 100%; height: 36px; flex: none; }
     .pbs-cast-button { display: inline-flex; align-items: center; justify-content: center; gap: 5px; min-height: 44px; padding: 7px 10px; border: 0; border-radius: 10px; background: var(--admin-soft,#edf5f2); color: var(--admin-green,#106757); font: inherit; font-weight: 600; cursor: pointer; }
     .pbs-cast-button.primary { background: var(--admin-primary,#106757); color: white; }
     .pbs-cast-button.danger { color: var(--admin-red,#923934); }

@@ -3,6 +3,7 @@ import { afterEach, expect, test, vi } from 'vitest';
 import { AdminBookAudio } from '@/components/privateBookshelf/AdminAudioBook';
 import { ApiError, type AdminBook, type PrivateBookshelfApi } from '@/services/privateBookshelf';
 import type { ReadingPlanPage } from '@/services/privateBookshelf/readingPlanAdmin';
+import { bindNarration } from '@/services/privateBookshelf/previewAudio';
 
 const book = { id: 'book/1', title: '雾港来信' } as AdminBook;
 const base = {
@@ -179,30 +180,76 @@ test('keeps the apply request ID after a lost response and refreshes after a pla
   await waitFor(() => expect(rootCalls(readingPlanAdmin)).toHaveLength(2));
 });
 
-test('confirms auditions and rollback, posts only authorized references, and releases the preview audio URL', async () => {
+test('confirms paid auditions before inline playback and restores narration on completion', async () => {
   const { api, readingPlanAudition, writes } = fixture();
+  const pending = Promise.withResolvers<Blob>();
+  readingPlanAudition.mockImplementationOnce(() => pending.promise);
   vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
-  const create = vi.fn(() => 'blob:reading-plan-test');
   const revoke = vi.fn();
-  vi.stubGlobal('URL', Object.assign(class extends URL {}, { createObjectURL: create, revokeObjectURL: revoke }));
+  vi.stubGlobal('URL', Object.assign(class extends URL {}, {
+    createObjectURL: () => 'blob:reading-plan-test', revokeObjectURL: revoke,
+  }));
+  const play = vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue(undefined);
+  vi.spyOn(HTMLMediaElement.prototype, 'pause').mockImplementation(() => {});
+  let narrating = true;
+  const toggle = vi.fn(async () => { narrating = !narrating; });
+  const unbind = bindNarration({ playing: () => narrating, toggle });
+  try {
+    const { container } = mount(api);
+    fireEvent.click(await screen.findByRole('button', { name: /试听音色 · 当前配音/ }));
+    fireEvent.mouseDown(await screen.findByRole('option', { name: /逻辑音色/ }), { button: 0 });
+    await screen.findByRole('button', { name: '试听音色 · 逻辑音色' });
+    fireEvent.click(button('试听'));
+    expect(readingPlanAudition).not.toHaveBeenCalled();
+    fireEvent.click(button('确认付费试听'));
+    const stop = await screen.findByRole('button', { name: '停止试听' });
+    expect(stop.getAttribute('aria-busy')).toBe('true');
+    expect(readingPlanAudition).toHaveBeenCalledExactlyOnceWith(book.id, { ...base, draft_id: null,
+      chapter_ordinal: 1, position: 0, voice_id: 'logical-voice' }, expect.any(AbortSignal));
+    expect(narrating).toBe(true);
+    pending.resolve(new Blob(['audio'], { type: 'audio/wav' }));
+    await waitFor(() => expect(stop.getAttribute('aria-busy')).toBe('false'));
+    expect(container.querySelector('audio[controls]')).toBeNull();
+    const audio = play.mock.contexts[0] as HTMLAudioElement;
+    expect(audio.hasAttribute('playsinline')).toBe(true);
+    expect(narrating).toBe(false);
+    fireEvent.ended(audio);
+    await screen.findByRole('button', { name: '试听' });
+    await waitFor(() => expect(narrating).toBe(true));
+    expect(revoke).toHaveBeenCalledExactlyOnceWith('blob:reading-plan-test');
+
+    fireEvent.click(button('回滚计划'));
+    expect(writes('/rollback')).toEqual([]);
+    fireEvent.click(button('确认回滚计划'));
+    expect(await screen.findByText('已回滚本章朗读计划。')).toBeTruthy();
+    expect(writes('/rollback')[0]?.body).toEqual({ ...base, ...rollback, chapter_ordinal: 1,
+      expected_generation: 7, request_id: expect.stringMatching(uuid), confirm: true });
+  } finally {
+    unbind();
+  }
+});
+
+test('replays the same paid clip from the row when the browser requires another gesture', async () => {
+  const { api, readingPlanAudition } = fixture();
+  const revokeObjectURL = vi.fn();
+  vi.stubGlobal('URL', Object.assign(class extends URL {}, {
+    createObjectURL: () => 'blob:gesture-test', revokeObjectURL,
+  }));
+  const play = vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue(undefined);
+  play.mockRejectedValueOnce(new DOMException('A gesture is required', 'NotAllowedError'));
+  vi.spyOn(HTMLMediaElement.prototype, 'pause').mockImplementation(() => {});
   mount(api);
-  fireEvent.click(await screen.findByRole('button', { name: /试听音色 · 当前配音/ }));
-  fireEvent.mouseDown(await screen.findByRole('option', { name: /逻辑音色/ }), { button: 0 });
-  await screen.findByRole('button', { name: '试听音色 · 逻辑音色' });
-  fireEvent.click(button('试听'));
-  expect(readingPlanAudition).not.toHaveBeenCalled();
+  fireEvent.click(await screen.findByRole('button', { name: '试听' }));
   fireEvent.click(button('确认付费试听'));
-  expect(await screen.findByLabelText('朗读计划试听')).toBeTruthy();
-  expect(readingPlanAudition).toHaveBeenCalledExactlyOnceWith(book.id, { ...base, draft_id: null,
-    chapter_ordinal: 1, position: 0, voice_id: 'logical-voice' }, expect.any(AbortSignal));
-  await waitFor(() => expect(button('回滚计划')).toHaveProperty('disabled', false));
-  fireEvent.click(button('回滚计划'));
-  expect(writes('/rollback')).toEqual([]);
-  fireEvent.click(button('确认回滚计划'));
-  expect(await screen.findByText('已回滚本章朗读计划。')).toBeTruthy();
-  expect(writes('/rollback')[0]?.body).toEqual({ ...base, ...rollback, chapter_ordinal: 1,
-    expected_generation: 7, request_id: expect.stringMatching(uuid), confirm: true });
-  await waitFor(() => expect(revoke).toHaveBeenCalledWith('blob:reading-plan-test'));
+  fireEvent.click(await screen.findByRole('button', { name: '播放试听' }));
+  const stop = await screen.findByRole('button', { name: '停止试听' });
+  await waitFor(() => expect(stop.getAttribute('aria-busy')).toBe('false'));
+  expect(play).toHaveBeenCalledTimes(2);
+  expect(play.mock.contexts[0]).toBe(play.mock.contexts[1]);
+  expect(readingPlanAudition).toHaveBeenCalledTimes(1);
+  fireEvent.click(stop);
+  await screen.findByRole('button', { name: '试听' });
+  expect(revokeObjectURL).toHaveBeenCalledExactlyOnceWith('blob:gesture-test');
 });
 
 test('queues a supplement, uses the job action endpoint and opens an existing job via the audio route', async () => {

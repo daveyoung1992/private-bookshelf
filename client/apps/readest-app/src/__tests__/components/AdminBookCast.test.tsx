@@ -250,6 +250,48 @@ afterEach(() => {
 });
 
 describe('AdminBookCast row workflow', () => {
+  test('paginates roles after searching them and keeps narration on every page', async () => {
+    const extra = Array.from({ length: 32 }, (_, index) => ({
+      ...characters[1]!, id: `role-${index + 1}`, name: `船员${index + 1}`, aliases: [`编号${index + 1}`],
+    }));
+    const { api } = makeApi(cast({ characters: [...characters, ...extra] }));
+    const { container } = await renderCast(api);
+    const list = within(container);
+    expect(list.getByRole('group', { name: '旁白' })).toBeTruthy();
+    expect(list.queryByRole('group', { name: '船员32' })).toBeNull();
+    fireEvent.click(list.getByRole('button', { name: '下一页' }));
+    expect(await list.findByRole('group', { name: '船员32' })).toBeTruthy();
+    expect(list.queryByRole('group', { name: '林舟' })).toBeNull();
+    expect(list.getByRole('group', { name: '旁白' })).toBeTruthy();
+    const search = list.getByRole('searchbox', { name: '搜索角色' });
+    fireEvent.change(search, { target: { value: '编号32' } });
+    await waitFor(() => expect(list.queryByRole('button', { name: '下一页' })).toBeNull());
+    expect(list.getByRole('group', { name: '船员32' })).toBeTruthy();
+    fireEvent.change(search, { target: { value: '' } });
+    expect(await list.findByRole('group', { name: '林舟' })).toBeTruthy();
+  });
+
+  test('displays saving inside the picker, guards repeated clicks and keeps the selected voice on failure', async () => {
+    const pending = Promise.withResolvers<BookCastAdmin>();
+    const { api, adminSaveBookCastBinding } = makeApi(cast(), { onBinding: () => pending.promise });
+    const { container, row } = await renderCast(api);
+    await chooseVoice(container, '林舟', '长河', /长河/, '长河');
+    const picker = within(screen.getByRole('region', { name: '为林舟选择音色' }));
+    const save = picker.getByRole('button', { name: '保存给林舟' });
+    flushSync(() => {
+      fireEvent.click(save);
+      fireEvent.click(save);
+    });
+    const saving = picker.getByRole('button', { name: '正在保存…' });
+    expect(saving).toHaveProperty('disabled', true);
+    expect(saving.getAttribute('aria-busy')).toBe('true');
+    expect(adminSaveBookCastBinding).toHaveBeenCalledTimes(1);
+    pending.reject(new Error('network failure'));
+    expect((await picker.findByRole('alert')).textContent).toContain('保存配音未完成');
+    expect(picker.getByRole('button', { name: '保存给林舟' })).toHaveProperty('disabled', false);
+    expect(within(row).getByRole('button', { name: '林舟的音色' }).textContent).toContain('长河');
+  });
+
   test('keeps long alias lists out of the row and still searches every alias', async () => {
     const data = cast();
     const aliases = Array.from({ length: 55 }, (_, i) => '曾用名' + (i + 1));

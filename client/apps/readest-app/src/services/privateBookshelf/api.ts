@@ -47,6 +47,7 @@ export class ApiError extends Error {
   readonly code?: string;
   deliveryId?: string;
   retryAfterSeconds?: number;
+  retryAtMs?: number;
   constructor(status: number, message: string, code?: string) {
     super(message);
     this.status = status;
@@ -421,7 +422,11 @@ export class PrivateBookshelfApi {
       const error = await apiError(response, 'synthesis failed', path);
       error.deliveryId = response.headers.get('x-pbs-delivery-id') ?? undefined;
       const retryAfter = response.headers.get('retry-after');
-      if (retryAfter && /^\d+$/.test(retryAfter)) error.retryAfterSeconds = Number(retryAfter);
+      if (retryAfter && /^\d+$/.test(retryAfter) && Number.isSafeInteger(Number(retryAfter) * 1000)) {
+        error.retryAfterSeconds = Number(retryAfter);
+        // A failed prefetch may only surface after the preceding clips have drained.
+        error.retryAtMs = Date.now() + error.retryAfterSeconds * 1000;
+      }
       throw error;
     }
     return response;

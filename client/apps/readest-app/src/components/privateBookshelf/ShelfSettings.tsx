@@ -1,9 +1,9 @@
 import { Button, Disclosure, DisclosureButton, DisclosurePanel } from '@headlessui/react';
 import { AudioLines, ChevronRight, CircleUserRound, CodeXml, Headphones, LayoutGrid, LogOut, Server } from 'lucide-react';
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import type { Capabilities, PrivateBookshelfApi, PublicUser, Voice } from '@/services/privateBookshelf';
 import { expandNowPlaying } from '@/services/privateBookshelf/playbackNavigation';
-import { playPreview } from '@/services/privateBookshelf/previewAudio';
+import { usePreviewClip } from './AdminTtsUi';
 import { VoiceCatalog } from './VoiceCatalog';
 import { SourceLink } from './SourceLink';
 import s from './Shelf.module.css';
@@ -73,17 +73,13 @@ export function ShelfSettings({ api, user, capabilities, connectionError, hostFo
 function ShelfVoices({ api }: { api: PrivateBookshelfApi }) {
   const [voices, setVoices] = useState<Voice[]>([]);
   const [status, setStatus] = useState('');
-  const [previewError, setPreviewError] = useState('');
-
-  const [activeId, setActiveId] = useState('');
-  const preview = useRef<AbortController | null>(null);
+  const { error, loadingId, playingId, toggle, stop } = usePreviewClip();
 
   useEffect(() => {
     let active = true;
     setVoices([]);
     setStatus('正在读取音色…');
-    setActiveId('');
-    setPreviewError('');
+    stop();
     api.voices().then((result) => {
       if (!active) return;
       setVoices(result);
@@ -91,67 +87,25 @@ function ShelfVoices({ api }: { api: PrivateBookshelfApi }) {
     }).catch(() => {
       if (active) setStatus('无法读取音色目录，请重新打开设置重试。');
     });
-    return () => {
-      active = false;
-      preview.current?.abort();
-    };
-  }, [api]);
-
-  const onPreview = async (voice: Voice) => {
-    preview.current?.abort();
-    if (activeId === voice.id) {
-      setActiveId('');
-      return;
-    }
-    const controller = new AbortController();
-    preview.current = controller;
-    const { signal } = controller;
-    setPreviewError('');
-    setActiveId(voice.id);
-    const failed = () => {
-      if (signal.aborted) return;
-      setActiveId('');
-      setPreviewError('试听失败，请稍后重试。');
-    };
-    try {
-      const { audio, contentType } = await api.speak({
-        text: '这是私有书架的语音试听。', voiceId: voice.id, signal,
-      });
-      if (signal.aborted) return;
-      const url = URL.createObjectURL(new Blob([audio], { type: contentType }));
-      const player = new Audio(url);
-      const cleanup = () => {
-        signal.removeEventListener('abort', stop);
-        player.onpause = player.onended = player.onerror = null;
-        URL.revokeObjectURL(url);
-        if (!signal.aborted) setActiveId('');
-      };
-      const stop = () => { player.pause(); cleanup(); };
-      signal.addEventListener('abort', stop, { once: true });
-      player.onpause = player.onended = cleanup;
-      player.onerror = () => { cleanup(); failed(); };
-      try {
-        await playPreview(player);
-      } catch (error) {
-        cleanup();
-        throw error;
-      }
-    } catch {
-      failed();
-    }
-  };
+    return () => { active = false; };
+  }, [api, stop]);
 
   const audition = (id: string) => {
-    const voice = voices.find(item => item.id === id);
-    if (voice?.enabled) void onPreview(voice);
+    if (!voices.some((voice) => voice.id === id && voice.enabled)) return;
+    toggle(id, async (signal) => {
+      const { audio, contentType } = await api.speak({
+        text: '这是私有书架的语音试听。', voiceId: id, signal,
+      });
+      return new Blob([audio], { type: contentType });
+    });
   };
   return <>
     <small>仅试听，不更改正在朗读的音色。试听会消耗用量。</small>
     {status && <p role='status'>{status}</p>}
-    {previewError && <p className={s['error']} role='alert'>{previewError}</p>}
+    {error && <p className={s['error']} role='alert'>{error}</p>}
     {!status && <div className={s['voices']}>
       <VoiceCatalog mode='audition' voices={voices.filter(v => v.enabled)} autoFocus={false}
-        current='' value='' playingId={activeId} onSelect={audition} onPreview={audition} />
+        current='' value='' loadingId={loadingId} playingId={playingId} onSelect={audition} onPreview={audition} />
     </div>}
   </>;
 }

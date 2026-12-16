@@ -1,6 +1,7 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import type { TtsRouting, TtsVisibility, TtsVoiceGroupDraft, Voice } from '@/services/privateBookshelf';
 import { VoiceCatalog } from './VoiceCatalog';
+import { AdminTtsPreviewButton, type PreviewStatus } from './AdminTtsUi';
 import { AdminEmpty, AdminStatus, AdminTable } from './AdminUi';
 
 export const ttsRoutes = {
@@ -37,13 +38,13 @@ const newGroup: TtsVoiceGroupDraft = {
   label: '', language: '', gender: 'unknown', enabled: true, listed: true, routing: 'smart', manual_voice_id: null, members: [],
 };
 
-export function AdminTtsGroupEditor({ group, candidates, disabled, previewBusy, onPreviewVoice, onPreviewGroup, onSave, onDelete }: {
+export function AdminTtsGroupEditor({ group, candidates, disabled, preview, onPreviewVoice, onPreviewGroup, onSave, onDelete }: {
   group?: TtsVoiceGroupDraft;
   candidates: TtsCandidate[];
   disabled: boolean;
-  previewBusy: boolean;
+  preview?: PreviewStatus;
   onPreviewVoice: (voice: TtsCandidate) => void;
-  onPreviewGroup?: () => void;
+  onPreviewGroup?: { id: string; toggle: () => void };
   onSave: (draft: TtsVoiceGroupDraft) => void;
   onDelete?: () => void;
 }) {
@@ -52,6 +53,11 @@ export function AdminTtsGroupEditor({ group, candidates, disabled, previewBusy, 
   const [members, setMembers] = useState(() => initial.members.map((member) => ({ ...member, weight: String(member.weight) })));
   const [manual, setManual] = useState(initial.manual_voice_id ?? '');
   const [addKey, setAddKey] = useState('');
+  const [submitted, setSubmitted] = useState(false);
+  const saving = submitted && disabled;
+  useEffect(() => {
+    if (submitted && !disabled) setSubmitted(false);
+  }, [submitted, disabled]);
   const choices = new Map(candidates.map((voice) => [voice.voice_id, voice]));
   const memberIds = new Set(members.map(({ voice_id }) => voice_id));
   const unselected = candidates.filter((voice) => voice.visibility !== 'off' && !memberIds.has(voice.voice_id));
@@ -76,7 +82,8 @@ export function AdminTtsGroupEditor({ group, candidates, disabled, previewBusy, 
   return <>
     <form className='pbs-admin-stack' onSubmit={(event) => {
       event.preventDefault();
-      if (!canSave || disabled) return;
+      if (!canSave || disabled || submitted) return;
+      setSubmitted(true);
       onSave({
         label: draft.label.trim(),
         language: draft.language.trim(),
@@ -120,8 +127,9 @@ export function AdminTtsGroupEditor({ group, candidates, disabled, previewBusy, 
       <section className='pbs-admin-panel pbs-admin-stack'>
         <div className='pbs-admin-actions'>
           <h2>候选优先级与试听</h2>
-          {onPreviewGroup && <button type='button' className='pbs-admin-button' disabled={disabled || previewBusy}
-            onClick={onPreviewGroup}>试听已保存的组</button>}
+          {onPreviewGroup && <AdminTtsPreviewButton label={group?.label ?? '已保存的组'} idle='试听已保存的组'
+            phase={preview?.id === onPreviewGroup.id ? preview.phase : undefined}
+            disabled={disabled} onClick={onPreviewGroup.toggle} />}
         </div>
         <fieldset className='pbs-admin-stack' disabled={disabled}>
           {members.length ? <AdminTable headings={[
@@ -148,8 +156,8 @@ export function AdminTtsGroupEditor({ group, candidates, disabled, previewBusy, 
                     aria-label={`上移 ${label}`} onClick={() => move(index, -1)}>上移</button>
                   <button type='button' className='pbs-admin-button' disabled={index === members.length - 1}
                     aria-label={`下移 ${label}`} onClick={() => move(index, 1)}>下移</button>
-                  <button type='button' className='pbs-admin-button' disabled={!voice?.available || previewBusy}
-                    aria-label={`试听 ${label}`} onClick={() => { if (voice) onPreviewVoice(voice); }}>试听</button>
+                  <AdminTtsPreviewButton label={label} phase={preview?.id === key ? preview.phase : undefined}
+                    disabled={!voice?.available} onClick={() => { if (voice) onPreviewVoice(voice); }} />
                   <button type='button' className='pbs-admin-button danger' aria-label={`移除 ${label}`} onClick={() => {
                     setMembers((current) => current.filter((item) => item.voice_id !== key));
                     if (manual === key) setManual('');
@@ -164,7 +172,9 @@ export function AdminTtsGroupEditor({ group, candidates, disabled, previewBusy, 
               <VoiceCatalog mode='group' current='' value={addKey} searchLabel='添加候选音色' autoFocus={false}
                 voices={unselected.map(v => ({ id: v.voice_id, label: v.label, language: v.language,
                   provider: v.account, gender: v.gender, disabled: !v.available }))}
-                onSelect={setAddKey} previewBusy={previewBusy}
+                onSelect={setAddKey} previewBusy={disabled}
+                loadingId={preview?.phase === 'loading' ? preview.id : undefined}
+                playingId={preview?.phase === 'playing' ? preview.id : undefined}
                 onPreview={id => { const voice = choices.get(id); if (voice?.available) onPreviewVoice(voice); }} />
             </div>
             <button type='button' className='pbs-admin-button' disabled={!selected} onClick={() => {
@@ -181,7 +191,9 @@ export function AdminTtsGroupEditor({ group, candidates, disabled, previewBusy, 
           </label>}
         </fieldset>
       </section>
-      <button type='submit' className='pbs-admin-button primary' disabled={!canSave || disabled}>保存音色组</button>
+      <button type='submit' className='pbs-admin-button primary' aria-busy={saving || undefined} disabled={!canSave || disabled || submitted}>
+        {saving ? '正在保存…' : '保存音色组'}
+      </button>
     </form>
     {onDelete && <section className='pbs-admin-panel'>
       <button type='button' className='pbs-admin-button danger' disabled={disabled}

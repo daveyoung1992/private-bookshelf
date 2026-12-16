@@ -1,13 +1,13 @@
-import { useCallback, useState } from 'react';
+import { useCallback, useDeferredValue, useMemo, useState } from 'react';
 import type { PrivateBookshelfApi, TtsAccount, TtsVoiceGroup } from '@/services/privateBookshelf';
 import { useAiMutation, useAiRead } from './AdminAiState';
-import { AdminEmpty, AdminStatus, AdminTable, AdminTitle, matchesSearch } from './AdminUi';
+import { AdminEmpty, AdminStatus, AdminTable, AdminTitle, matchesSearch, useAdminPage } from './AdminUi';
 import { AdminConfigDisclosure } from './AdminProviderConfig';
 import { AdminProviderUsageConfig } from './AdminProviderUsage';
 import { AdminTtsAccountConfigEditor, AdminTtsAccountForm, AdminTtsAccountSettings, AdminTtsVoiceCatalog, ttsProviderLabel } from './AdminTtsAccountEditor';
 import { AdminTtsGroupEditor, ttsGenders, ttsRoutes, type TtsCandidate } from './AdminTtsGroupEditor';
 import { AdminTtsImpactDialog, type AdminTtsChange } from './AdminTtsImpact';
-import { AdminTtsFeedback, AdminTtsPreviewPlayer, AdminTtsTabs, ttsAccountHref, ttsBillingLabel, ttsGroupHref } from './AdminTtsUi';
+import { AdminTtsFeedback, AdminTtsPreviewButton, AdminTtsPreviewPlayer, AdminTtsTabs, ttsAccountHref, ttsBillingLabel, ttsGroupHref, type PreviewStatus } from './AdminTtsUi';
 
 export { ttsProviderLabel } from './AdminTtsAccountEditor';
 
@@ -57,7 +57,7 @@ export function AdminTtsProviders({ api, accountId }: { api: PrivateBookshelfApi
     <AdminTtsTabs current='speech' />
     <AdminTtsFeedback error={mutation.error || error} notice={mutation.notice} loading={loading} disabled={mutation.busy}
       retry={error ? () => void refresh() : undefined} />
-    {data && (account ? <AdminTtsPreviewPlayer>{(preview, previewBusy) => <>
+    {data && (account ? <AdminTtsPreviewPlayer>{(preview, activePreview) => <>
       <div className='pbs-admin-grid'>
         <AdminTtsAccountSettings key={`${account.enabled}:${account.max_parallel}`} enabled={account.enabled}
           concurrency={account.max_parallel} disabled={disabled}
@@ -73,17 +73,17 @@ export function AdminTtsProviders({ api, accountId }: { api: PrivateBookshelfApi
           <p className='pbs-admin-caption'>共享音频保存 {account.allow_storage ? '已启用' : '未启用'}</p>
           <a className='pbs-admin-button' href='#tts-usage'>查看供应商用量</a>
           {account.provider === 'azure' && <AdminProviderUsageConfig api={api} kind='tts' id={account.id}
-            disabled={disabled || previewBusy} />}
+            disabled={disabled} />}
         </section>
       </div>
       <section className='pbs-admin-panel' style={{ marginTop: 16 }}>
-        <AdminConfigDisclosure title='编辑 TTS 账号' disabled={disabled || previewBusy}>{(close) => <AdminTtsAccountConfigEditor
-          api={api} id={account.id} disabled={disabled || previewBusy} close={close}
+        <AdminConfigDisclosure title='编辑 TTS 账号' disabled={disabled}>{(close) => <AdminTtsAccountConfigEditor
+          api={api} id={account.id} disabled={disabled} close={close}
           save={(id, input) => apply(() => api.adminSaveTtsAccountConfig(id, input), 'TTS 账号配置已保存。')} />}
         </AdminConfigDisclosure>
       </section>
       <div style={{ marginTop: 16 }}>
-        <AdminTtsVoiceCatalog disabled={disabled} previewBusy={previewBusy} voices={account.voices.map((voice) => ({
+        <AdminTtsVoiceCatalog disabled={disabled} activePreview={activePreview} voices={account.voices.map((voice) => ({
           ...voice, available: account.enabled && voice.enabled, status: voiceStatus(voice, account),
           groups: data.groups.filter(({ members }) => members.some(({ voice_id }) => voice_id === voice.id)),
         }))} onSave={(id, visibility) => {
@@ -99,7 +99,7 @@ export function AdminTtsProviders({ api, accountId }: { api: PrivateBookshelfApi
         }}
           onCreateVoice={(input) => apply(() => api.adminCreateTtsVoice(account.id, input), '音色已创建。')}
           onEditVoice={(id, input) => apply(() => api.adminSaveTtsVoiceConfig(account.id, id, input), '音色已保存。')}
-          onPreview={(id, label) => preview(label, (signal) => api.adminTtsPreview(id, signal))} />
+          onPreview={(id, label) => preview(id, label, (signal) => api.adminTtsPreview(id, signal))} />
       </div>
     </>}</AdminTtsPreviewPlayer> : <section className='pbs-admin-panel pbs-admin-stack'>
       <h2>供应商账号</h2>
@@ -123,27 +123,33 @@ export function AdminTtsProviders({ api, accountId }: { api: PrivateBookshelfApi
   </>;
 }
 
-function UnifiedVoices({ accounts, groups, candidates, disabled, preview }: {
+function UnifiedVoices({ accounts, groups, candidates, disabled, activePreview, preview }: {
   accounts: TtsAccount[];
   groups: TtsVoiceGroup[];
   candidates: TtsCandidate[];
   disabled: boolean;
+  activePreview?: PreviewStatus;
   preview: (id: string, label: string) => void;
 }) {
   const [query, setQuery] = useState('');
   const [kind, setKind] = useState('');
   const [language, setLanguage] = useState('');
-  const rows = [
+  const rows = useMemo(() => [
     ...groups.filter(({ enabled, listed }) => enabled && listed).map((group) => {
       const available = groupCanRoute(group, candidates);
       return { ...group, kind: 'group', account: '', href: ttsGroupHref(group.id), available };
     }),
     ...accounts.filter(({ enabled }) => enabled).flatMap((account) => account.voices.filter(({ visibility }) => visibility === 'public')
       .map((voice) => ({ ...voice, kind: 'voice', account: account.label, href: ttsAccountHref(account.id), available: account.enabled && voice.enabled }))),
-  ];
-  const languages = [...new Set(rows.map((row) => row.language))].sort();
-  const visible = rows.filter((row) => (!kind || row.kind === kind) && (!language || row.language === language)
-    && matchesSearch(query, row.label, row.account, row.language, ttsGenders[row.gender]));
+  ], [accounts, groups, candidates]);
+  const languages = useMemo(() => [...new Set(rows.map((row) => row.language))].sort(), [rows]);
+  const filters = useMemo(() => ({ kind, language, query }), [kind, language, query]);
+  const deferred = useDeferredValue(filters);
+  const applied = rows.length > 30 ? deferred : filters;
+  const visible = useMemo(() => rows.filter((row) => (!applied.kind || row.kind === applied.kind)
+    && (!applied.language || row.language === applied.language)
+    && matchesSearch(applied.query, row.label, row.account, row.language, ttsGenders[row.gender])), [rows, applied]);
+  const { pageRows, pagination } = useAdminPage(visible, JSON.stringify(applied));
 
   return <section className='pbs-admin-panel pbs-admin-stack'>
     <h2>统一音色选择器</h2>
@@ -157,18 +163,19 @@ function UnifiedVoices({ accounts, groups, candidates, disabled, preview }: {
         <option value=''>全部语言</option>{languages.map((item) => <option key={item}>{item}</option>)}
       </select>}
     </div>}
-    {visible.length ? <AdminTable headings={['名称', '类型', '语言 / 性别', '目录状态', '操作']}>
-      {visible.map((row) => <tr key={row.id}>
+    {applied !== filters ? <p role='status'>正在筛选音色…</p> : visible.length ? <AdminTable headings={['名称', '类型', '语言 / 性别', '目录状态', '操作']}>
+      {pageRows.map((row) => <tr key={row.id}>
         <td><strong>{row.label}</strong>{row.account && <><br /><small>{row.account}</small></>}</td>
         <td>{row.kind === 'group' ? '音色组' : '独立音色'}</td><td>{row.language} · {ttsGenders[row.gender]}</td>
         <td><AdminStatus active={row.available}>{row.available ? '已启用' : '暂无可用候选'}</AdminStatus></td>
         <td><div className='pbs-admin-actions'>
-          <button type='button' className='pbs-admin-button' disabled={disabled || !row.available}
-            aria-label={`试听 ${row.label}`} onClick={() => preview(row.id, row.label)}>试听</button>
+          <AdminTtsPreviewButton label={row.label} phase={activePreview?.id === row.id ? activePreview.phase : undefined}
+            disabled={disabled || !row.available} onClick={() => preview(row.id, row.label)} />
           <a className='pbs-admin-button' href={row.href} aria-label={`查看 ${row.label}`}>{row.kind === 'group' ? '查看组' : '查看账号'}</a>
         </div></td>
       </tr>)}
     </AdminTable> : <AdminEmpty>{rows.length ? '没有符合条件的音色。' : '暂无公开的独立音色或音色组。'}</AdminEmpty>}
+    {applied === filters && pagination}
   </section>;
 }
 
@@ -198,12 +205,13 @@ export function AdminTtsGroups({ api, groupId, creating }: { api: PrivateBookshe
       retry={error ? () => void refresh() : undefined} />
     {data && (!data.managed || (!data.accounts.length && !data.groups.length) ? <section className='pbs-admin-panel'>
       <AdminTtsCatalogEmpty managed={data.managed} />
-    </section> : <AdminTtsPreviewPlayer>{(preview, previewBusy) => editing ? (
+    </section> : <AdminTtsPreviewPlayer>{(preview, activePreview) => editing ? (
       creating || group ? <AdminTtsGroupEditor key={JSON.stringify(group)} group={group} candidates={candidates}
-        disabled={disabled || previewBusy} previewBusy={previewBusy}
-        onPreviewVoice={(voice) => preview(voice.label, (signal) => api.adminTtsPreview(voice.voice_id, signal))}
-        onPreviewGroup={group && groupCanRoute(group, candidates)
-          ? () => preview(group.label, (signal) => api.adminTtsPreview(group.id, signal)) : undefined}
+        disabled={disabled} preview={activePreview}
+        onPreviewVoice={(voice) => preview(voice.voice_id, voice.label, (signal) => api.adminTtsPreview(voice.voice_id, signal))}
+        onPreviewGroup={group && groupCanRoute(group, candidates) ? {
+          id: group.id, toggle: () => preview(group.id, group.label, (signal) => api.adminTtsPreview(group.id, signal)),
+        } : undefined}
         onSave={(draft) => {
           if (!group) {
             void mutation.run(async () => {
@@ -236,8 +244,8 @@ export function AdminTtsGroups({ api, groupId, creating }: { api: PrivateBookshe
             return deleted;
           } }) : undefined} /> : <section className='pbs-admin-panel'><AdminEmpty>该音色组已不可用。</AdminEmpty></section>
     ) : <>
-      <UnifiedVoices accounts={data.accounts} groups={data.groups} candidates={candidates} disabled={disabled || previewBusy}
-        preview={(id, label) => preview(label, (signal) => api.adminTtsPreview(id, signal))} />
+      <UnifiedVoices accounts={data.accounts} groups={data.groups} candidates={candidates} disabled={disabled}
+        activePreview={activePreview} preview={(id, label) => preview(id, label, (signal) => api.adminTtsPreview(id, signal))} />
       <section className='pbs-admin-panel pbs-admin-stack'>
         <div className='pbs-admin-actions'><h2>音色组管理</h2>
           <a className='pbs-admin-button primary' href='#voice-groups/new'>新建音色组</a></div>

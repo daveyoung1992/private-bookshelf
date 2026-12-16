@@ -95,8 +95,10 @@ try {
   ]);
   assert.equal(create.status(), 201);
   const { group } = await create.json();
-  await button('试听已保存的组').click();
-  await admin.getByText('暖声组合的固定试听片段已就绪。', { exact: true }).waitFor();
+  const preview = admin.waitForResponse(response => response.url() === `${api}/api/admin/tts/preview` && response.request().method() === 'POST');
+  await button('试听 暖声组合').click();
+  assert.equal((await preview).status(), 200);
+  assert.equal(await admin.locator('audio[controls]').count(), 0);
   assert.deepEqual(upstreamPaths, ['/primary/api/synthesis', '/backup/api/synthesis']);
   await go('TTS 用量');
   await admin.getByText(/5 小时/).first().waitFor();

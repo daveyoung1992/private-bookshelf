@@ -92,7 +92,8 @@ export function playbackQualityError(error: unknown): Reason {
   if (status === 402 || code === 'quota') return 'quota';
   if (status === 429 || code === 'rate_limit' || code === 'capacity' || code === 'dispatch_limit') return 'capacity';
   if (code === 'provider_unavailable' || code === 'model_unavailable' || code === 'no_candidate' || code === 'invalid_output') return 'provider';
-  if (name === 'NotAllowedError' || message === 'PCM audio context interrupted') return 'system';
+  if (status === 502 || status === 504) return 'network';
+  if (name === 'NotAllowedError' || message === 'buffered audio stalled' || message === 'PCM audio context interrupted') return 'system';
   if (name === 'TimeoutError' || code === 'timeout') return 'timeout';
   if (message === 'PCM stream interrupted' && error instanceof Error && error.cause instanceof Error) {
     const causeReason = playbackQualityError(error.cause);

@@ -33,6 +33,7 @@ export class ChapterAudioPlayer {
   private url: string;
   private readonly fallbackRequest = new AbortController();
   private switching = false;
+  private recoverySeek?: number;
   private restoringPosition?: number;
   private qualityMedia?: QualityMedia;
 
@@ -81,6 +82,7 @@ export class ChapterAudioPlayer {
   }
 
   private sample() {
+    if (this.recoverySeek !== undefined) return this.recoverySeek;
     const end = this.media.parts.at(-1)!.end_sample;
     return Math.max(0, Math.min(end, Math.round(this.player.currentTime * HZ)));
   }
@@ -151,7 +153,8 @@ export class ChapterAudioPlayer {
     this.qualityMedia?.seek();
     const target = Math.round(Math.max(0, Math.min(seconds, this.media.duration)) * HZ);
     try {
-      this.player.currentTime = target / HZ;
+      if (this.switching || this.reconnect) this.recoverySeek = target;
+      else this.player.currentTime = target / HZ;
       return true;
     } catch {
       this.seeking = false;
@@ -182,6 +185,7 @@ export class ChapterAudioPlayer {
     if (this.disposed) return false;
     this.quality?.resume();
     this.desired = true;
+    if (this.switching) return true; // The in-flight fallback will honor desired and the latest seek.
     if (this.pausedAt && Date.now() - this.pausedAt >= 240_000 && this.media.reopen) {
       // Reacquire a bounded, authorized resource before resuming an expired paused lease.
       const request = this.reconnect = new AbortController();
@@ -197,8 +201,9 @@ export class ChapterAudioPlayer {
         this.url = this.sourceUrl(next);
         this.player.src = this.url;
         this.player.playbackRate = this.rate;
-        this.restoringPosition = position;
-        this.player.currentTime = position / HZ;
+        this.restoringPosition = this.recoverySeek ?? position;
+        this.player.currentTime = this.restoringPosition / HZ;
+        this.recoverySeek = undefined;
         this.playedMs = 0;
         this.intervals = [];
         this.previous = undefined;
@@ -209,7 +214,14 @@ export class ChapterAudioPlayer {
         if (!request.signal.aborted) this.fail?.(error);
         return false;
       } finally {
-        if (this.reconnect === request) this.reconnect = undefined;
+        if (this.reconnect === request) {
+          this.reconnect = undefined;
+          if (this.recoverySeek !== undefined && !this.disposed) {
+            const target = this.recoverySeek;
+            this.recoverySeek = undefined;
+            this.seek(target / HZ);
+          }
+        }
       }
     }
     try {
@@ -324,8 +336,9 @@ export class ChapterAudioPlayer {
           this.url = this.sourceUrl(this.media);
           player.src = this.url;
           player.playbackRate = this.rate;
-          this.restoringPosition = position;
-          player.currentTime = position / HZ;
+          this.restoringPosition = this.recoverySeek ?? position;
+          player.currentTime = this.restoringPosition / HZ;
+          this.recoverySeek = undefined;
           this.switching = false;
           this.qualityMedia?.details({ deliveryId: (audio as Blob & { delivery_id?: string }).delivery_id ?? this.media.deliveryId });
           this.qualityMedia?.clock(() => this.readQuality());

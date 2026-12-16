@@ -295,6 +295,18 @@ export class TTSController extends EventTarget {
     this.onSectionChange = onSectionChange;
   }
 
+  #playbackFailure?: { message: string; retryAt: number };
+
+  get playbackFailure() {
+    return this.#playbackFailure;
+  }
+
+  #setPlaybackFailure(message?: string, retryAt = 0) {
+    if (!message && !this.#playbackFailure) return;
+    this.#playbackFailure = message ? { message, retryAt } : undefined;
+    this.dispatchEvent(new Event('tts-playback-failure'));
+  }
+
   get state(): TTSState {
     return this.#state;
   }
@@ -305,6 +317,7 @@ export class TTSController extends EventTarget {
   // is deferred to a microtask so listeners never run re-entrantly inside
   // stop()/error().
   set state(value: TTSState) {
+    if (!value.includes('paused')) this.#setPlaybackFailure();
     if (this.#state === value) return;
     this.#state = value;
     queueMicrotask(() => {
@@ -1240,7 +1253,10 @@ export class TTSController extends EventTarget {
           }
           return;
         }
-        if (state === 'paused' && this.state === 'playing') emitPlaybackDiagnostic('media_state_desync');
+        if (state === 'paused' && !this.#privatePauseRequested) {
+          if (this.state === 'playing') emitPlaybackDiagnostic('media_state_desync');
+          this.#setPlaybackFailure('音频播放被中断。请点播放继续。');
+        }
         this.state = state;
         this.#dispatchPlaybackInfoChange();
       };
@@ -1250,6 +1266,9 @@ export class TTSController extends EventTarget {
     client.onVirtualState = (playing) => {
       const signal = this.#currentSpeakAbortController?.signal;
       if (client !== this.ttsClient || !signal || signal.aborted || (playing && this.#privatePauseRequested)) return;
+      if (!playing && !this.#privatePauseRequested) {
+        this.#setPlaybackFailure('音频播放被中断。请点播放继续。');
+      }
       this.state = playing ? 'playing' : 'paused';
       this.#syncAudioKeepAlive();
       this.#dispatchPlaybackInfoChange();
@@ -1816,12 +1835,14 @@ export class TTSController extends EventTarget {
           this.dispatchSpeakMark(mark, paragraphStart);
         };
         let virtualEnded = false;
+        let virtualRange: Range | undefined;
         let endPauseEpoch = this.#privatePauseEpoch;
         const iter = cast
           ? cast.speakBookCast(
               anchoredMarks, signal, onMark, lookahead?.rangeMark,
               (range, mark) => {
                 if (!signal.aborted && sectionIndex === this.#ttsSectionIndex) {
+                  virtualRange = range;
                   this.#dispatchVirtualMark(range, mark);
                 }
               },
@@ -1917,11 +1938,18 @@ export class TTSController extends EventTarget {
             this.#terminate('error');
             await this.stop();
           }
-        } else if (lastCode === 'error' && anchoredSingle && lastMessage !== 'book content version changed') {
+        } else if (lastCode === 'error' && rangeClient && lastMessage !== 'book content version changed') {
           // Keep failure positioning separate from confirmed listening progress.
           // A new, explicit Play can restart the failed anchor from its start.
-          if (failedMark) this.#privateStartRange = anchoredMarks.find(({ mark }) => mark === failedMark)?.range;
+          const restartMark = failedMark ?? lastMarkId;
+          this.#privateStartRange = virtualRange ?? anchoredMarks.find(({ mark }) => mark === restartMark)?.range
+            ?? anchoredMarks[0]?.range;
           this.state = oneTime ? 'stopped' : 'stop-paused';
+          if (!oneTime) {
+            // The persistent player now owns the error, including on other pages.
+            rangeClient.resetPlaybackStatus();
+            this.#setPlaybackFailure(lastMessage || '朗读失败。请点播放重试。', rangeClient.playbackRetryAt);
+          }
           this.#syncAudioKeepAlive();
         } else if (
           lastCode === 'error' && !canSkipOnError && (own || this.state === 'playing') && !oneTime
@@ -2002,6 +2030,7 @@ export class TTSController extends EventTarget {
   async start() {
     // Media Session Play goes through start(), including when we have paused audio.
     if (this.#privateBookshelfMode) {
+      if (this.#playbackFailure && this.#playbackFailure.retryAt > Date.now()) return;
       if (this.#privateVoiceChange) {
         const epoch = this.#privateStopEpoch;
         await this.#privateVoiceChange;
@@ -2058,10 +2087,11 @@ export class TTSController extends EventTarget {
     return !!this.#privateResume;
   }
 
-  async pause() {
+  async pause(reason?: 'system') {
     if (this.#privateBookshelfMode) {
       this.#privatePauseEpoch++;
       this.#privatePauseRequested = true;
+      if (reason === 'system') this.#setPlaybackFailure('系统中断了音频。请点播放继续。');
     }
     this.state = 'paused';
     this.#syncAudioKeepAlive();
@@ -2092,18 +2122,20 @@ export class TTSController extends EventTarget {
     const pauseEpoch = this.#privatePauseEpoch;
     this.#privatePauseRequested = false;
     const client = this.ttsClient;
-    const resume = client.resume().then((playing) => {
-      if (
-        !playing || client !== this.ttsClient || stopEpoch !== this.#privateStopEpoch ||
-        pauseEpoch !== this.#privatePauseEpoch || this.#getVirtualPlaybackInfo() || this.#continuousState
-      ) return;
+    const resume = client.resume().catch(() => false).then((playing) => {
+      if (client !== this.ttsClient || stopEpoch !== this.#privateStopEpoch || pauseEpoch !== this.#privatePauseEpoch) return;
+      if (!playing) {
+        if (this.state === 'paused' || this.state === 'waiting') {
+          this.state = 'paused';
+          this.#setPlaybackFailure('音频未能恢复。请点播放重试，或重新选择朗读位置。');
+          emitPlaybackDiagnostic('system_interruption');
+          this.#dispatchPlaybackInfoChange();
+        }
+        return;
+      }
+      if (this.#getVirtualPlaybackInfo() || this.#continuousState) return;
       this.state = 'playing';
       this.#syncAudioKeepAlive();
-    }).catch(() => {
-      if (stopEpoch === this.#privateStopEpoch && pauseEpoch === this.#privatePauseEpoch) {
-        this.state = 'paused';
-        this.#dispatchPlaybackInfoChange();
-      }
     });
     this.#privateResume = resume;
     try {

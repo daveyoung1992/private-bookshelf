@@ -1,3 +1,4 @@
+import type { NativeContinuousAudio } from './nativeContinuousAudio';
 import { audioOutputTime, emitPlaybackDiagnostic } from './playbackQuality';
 import { waitForSpeech } from './speechLookahead';
 
@@ -5,7 +6,16 @@ export const TARGET_SECONDS = 18;
 export const MAX_QUEUED_CLIPS = 24;
 export const CLOCK_UPDATE_MS = 250;
 const START_LEAD_SECONDS = 0.04;
-const CLOCK_STALL_MS = 8_000;
+export const CLOCK_STALL_MS = 8_000;
+export const PLAY_CONFIRMATION_MS = 750;
+
+export class AudioRecoveryError extends Error {
+  readonly code = 'audio_recovery_failed';
+  constructor(readonly engine: 'web_audio' | 'native', readonly mark?: string, cause?: unknown) {
+    super('buffered audio stalled', { cause });
+    this.name = 'AudioRecoveryError';
+  }
+}
 
 export type AudioReading = { position: number; rate: number; bufferMs: number };
 export type ContinuousState = 'playing' | 'waiting' | 'paused';
@@ -16,6 +26,7 @@ export type ContinuousPlaybackInfo = {
   measuredFraction: number;
 };
 export type ClipEvents = {
+  mark?: string;
   playing(read: () => AudioReading, decodeMs: number, firstStart: boolean): void;
   advance(playedMs: number): void;
   sample(): void;
@@ -37,20 +48,24 @@ export interface ContinuousPlayback {
   dispose(): void;
 }
 
-type Clip = {
+export type RetainedClip = {
+  audio?: ArrayBuffer;
   buffer: AudioBuffer;
   events: ClipEvents;
   decodeMs: number;
   localRate: boolean;
-  rate: number;
   offset: number;
+  gap: number;
+  heard: boolean;
+  afterPlayed?: () => void;
+};
+
+type Clip = RetainedClip & {
+  rate: number;
   measured: number;
   start: number;
-  gap: number;
   source?: AudioBufferSourceNode;
-  heard: boolean;
   playing: boolean;
-  afterPlayed?: () => void;
 };
 
 /** A queue for one run of adjacent clips on the Reader's unlocked audio context. */
@@ -67,12 +82,24 @@ export class ContinuousAudio implements ContinuousPlayback {
   private duration = 0;
   private playbackRate = 1;
   private lastClock?: { position: number; at: number };
+  private recovered = false;
+  private fallback?: NativeContinuousAudio;
 
   constructor(private readonly context: AudioContext, signal: AbortSignal, private rate: number,
-    private readonly onInterrupted: () => void, private readonly onState?: (state: ContinuousState) => void) {
+    private readonly onInterrupted: () => void, private readonly onState?: (state: ContinuousState) => void,
+    private readonly createFallback?: (signal: AbortSignal, rate: number) => NativeContinuousAudio) {
     this.signal = AbortSignal.any([signal, this.failed.signal]);
     this.signal.addEventListener('abort', this.dispose, { once: true });
     this.context.addEventListener('statechange', this.stateChanged);
+    document.addEventListener('visibilitychange', this.update);
+    window.addEventListener('pageshow', this.update);
+  }
+
+  private detachClock() {
+    clearTimeout(this.timer);
+    this.context.removeEventListener('statechange', this.stateChanged);
+    document.removeEventListener('visibilitychange', this.update);
+    window.removeEventListener('pageshow', this.update);
   }
 
   private readonly stateChanged = () => {
@@ -84,9 +111,10 @@ export class ContinuousAudio implements ContinuousPlayback {
     }
   };
 
-  get empty() { return this.clips.length === 0; }
+  get empty() { return this.fallback?.empty ?? this.clips.length === 0; }
 
   info(): ContinuousPlaybackInfo | null {
+    if (this.fallback) return this.fallback.info();
     if (this.disposed || !this.duration) return null;
     const clip = this.clips[0];
     const position = this.completedSeconds + (clip ? this.position(clip, audioOutputTime(this.context)) : 0);
@@ -98,7 +126,9 @@ export class ContinuousAudio implements ContinuousPlayback {
   }
 
   private position(clip: Clip, now: number) {
-    return clip.source ? Math.min(clip.buffer.duration, clip.offset + Math.max(0, now - clip.start) * clip.rate) : clip.offset;
+    if (!clip.source) return clip.offset;
+    const elapsed = Math.max(0, now - clip.start) * clip.rate;
+    return Math.max(clip.measured, Math.min(clip.buffer.duration, clip.offset + elapsed));
   }
 
   private seconds(now: number) {
@@ -117,6 +147,7 @@ export class ContinuousAudio implements ContinuousPlayback {
   }
 
   measure(): void {
+    if (this.fallback) return this.fallback.measure();
     const clip = this.clips[0];
     if (!clip?.heard) return;
     this.advance(clip, audioOutputTime(this.context));
@@ -132,7 +163,7 @@ export class ContinuousAudio implements ContinuousPlayback {
     source.buffer = clip.buffer;
     source.playbackRate.value = clip.rate;
     source.connect(this.context.destination);
-    source.onended = this.update;
+    source.onended = () => { if (clip.source === source) this.update(); };
     source.start(clip.start, clip.offset);
   }
 
@@ -152,19 +183,46 @@ export class ContinuousAudio implements ContinuousPlayback {
     this.waiters.clear();
   }
 
+  private recover(now: number) {
+    const mark = this.clips[0]?.events.mark;
+    if (this.recovered) return this.fail(new AudioRecoveryError('web_audio', mark));
+    this.recovered = true;
+    emitPlaybackDiagnostic('clock_stall');
+    // Stop every scheduled source before handing ownership to another clock.
+    // Never suspend the Reader's shared context or request speech here.
+    this.freeze(now);
+    if (this.disposed) return;
+    let native: NativeContinuousAudio | undefined;
+    try {
+      native = this.createFallback?.(this.signal, this.rate);
+      if (native?.adopt(this.clips, this.completedSeconds)) {
+        this.detachClock();
+        this.clips.length = 0;
+        this.fallback = native;
+        const { signal } = native;
+        signal.addEventListener('abort', () => this.fail(signal.reason), { once: true });
+        emitPlaybackDiagnostic('web_audio_fallback');
+        this.wake();
+        void native.resume();
+        return;
+      }
+      native?.dispose();
+      this.restart();
+    } catch (error) {
+      native?.dispose();
+      this.fail(new AudioRecoveryError('web_audio', mark, error));
+    }
+  }
+
   private readonly update = () => {
     clearTimeout(this.timer);
-    if (this.disposed || this.paused) return;
+    if (this.disposed || this.paused || this.fallback) return;
     try {
       const now = audioOutputTime(this.context);
       if (this.clips[0]?.source && this.context.state === 'running') {
         const at = performance.now();
-        if (!this.lastClock || now !== this.lastClock.position) this.lastClock = { position: now, at };
-        else if (at - this.lastClock.at >= CLOCK_STALL_MS) {
-          emitPlaybackDiagnostic('clock_stall');
-          this.fail(new Error('buffered audio stalled'));
-          return;
-        }
+        if (!this.lastClock || now > this.lastClock.position) this.lastClock = { position: now, at };
+        else if (at - this.lastClock.at >= CLOCK_STALL_MS) return this.recover(now);
       } else {
         this.lastClock = undefined;
       }
@@ -190,35 +248,41 @@ export class ContinuousAudio implements ContinuousPlayback {
       this.wake();
       const clip = this.clips[0];
       if (!clip) this.lastClock = undefined;
-      this.onState?.(clip?.playing ? 'playing' : 'waiting');
+      const moving = this.lastClock && performance.now() - this.lastClock.at < PLAY_CONFIRMATION_MS;
+      this.onState?.(clip?.playing && moving ? 'playing' : 'waiting');
       if (!clip?.source || this.disposed || this.paused) return;
       const boundary = clip.playing ? this.tail(clip) : clip.start;
       const refill = this.seconds(now) - TARGET_SECONDS;
       const delay = refill > 0 ? Math.min(boundary - now, refill) : boundary - now;
       // onended also drives the clock when background timers are throttled.
-      this.timer = setTimeout(this.update, Math.max(4, Math.min(Math.ceil(delay * 1000), this.onState ? CLOCK_UPDATE_MS : Infinity)));
+      this.timer = setTimeout(this.update, Math.max(4, Math.min(Math.ceil(delay * 1000), CLOCK_UPDATE_MS)));
     } catch (error) {
       this.fail(error);
     }
   };
 
   private async waitWhile(blocked: () => boolean) {
-    while (blocked()) {
+    while (!this.fallback && blocked()) {
       this.signal.throwIfAborted();
       await new Promise<void>(resolve => this.waiters.add(resolve));
     }
     this.signal.throwIfAborted();
   }
 
-  waitForCapacity() {
-    return this.waitWhile(() => this.paused || this.clips.length >= MAX_QUEUED_CLIPS ||
+  async waitForCapacity() {
+    await this.waitWhile(() => this.paused || this.clips.length >= MAX_QUEUED_CLIPS ||
       this.seconds(audioOutputTime(this.context)) >= TARGET_SECONDS);
+    return this.fallback?.waitForCapacity();
   }
 
-  drain() { return this.waitWhile(() => !this.empty); }
+  async drain() {
+    await this.waitWhile(() => !this.empty || this.paused);
+    return this.fallback?.drain();
+  }
 
   afterPlayed(callback: () => void) {
     this.signal.throwIfAborted();
+    if (this.fallback) return this.fallback.afterPlayed(callback);
     const last = this.clips.at(-1);
     if (last) last.afterPlayed = callback;
     else callback();
@@ -226,6 +290,8 @@ export class ContinuousAudio implements ContinuousPlayback {
 
   /** Returns false when the existing response needs the media-element decoder. */
   async append(audio: ArrayBuffer, localRate: boolean, gap: number, events: ClipEvents): Promise<boolean> {
+    const output = this.fallback;
+    if (output) return output.append(audio, localRate, gap, events);
     const started = performance.now();
     let buffer: AudioBuffer;
     try {
@@ -235,16 +301,19 @@ export class ContinuousAudio implements ContinuousPlayback {
       this.signal.throwIfAborted();
       return false;
     }
+    // Ownership may have changed while decodeAudioData was pending.
+    if (this.fallback) return this.fallback.append(audio, localRate, gap, events);
     if (!Number.isFinite(buffer.duration) || buffer.duration <= 0) return false;
-    this.appendBuffer(buffer, localRate, gap, events, performance.now() - started);
+    this.appendBuffer(buffer, localRate, gap, events, performance.now() - started, audio);
     return true;
   }
 
-  appendBuffer(buffer: AudioBuffer, localRate: boolean, gap: number, events: ClipEvents, decodeMs = 0): void {
+  appendBuffer(buffer: AudioBuffer, localRate: boolean, gap: number, events: ClipEvents, decodeMs = 0, audio?: ArrayBuffer): void {
     this.signal.throwIfAborted();
+    if (this.fallback) return this.fallback.appendBuffer(buffer, localRate, gap, events);
     const previous = this.clips.at(-1);
     const clip: Clip = {
-      buffer, events, decodeMs, localRate, rate: localRate ? this.rate : 1,
+      audio, buffer, events, decodeMs, localRate, rate: localRate ? this.rate : 1,
       offset: 0, measured: 0, start: 0, gap, heard: false, playing: false,
     };
     this.clips.push(clip);
@@ -260,20 +329,26 @@ export class ContinuousAudio implements ContinuousPlayback {
 
   pause(notify = true): void {
     this.pauseEpoch++;
+    if (this.fallback) return this.fallback.pause();
     if (this.paused || this.disposed) return;
+    // A pause at the watchdog deadline must win over automatic recovery.
+    this.lastClock = undefined;
     this.update();
     if (this.paused || this.disposed) return;
+    this.freeze(audioOutputTime(this.context));
+    if (notify) this.onState?.('paused');
+  }
+
+  private freeze(now: number) {
     this.paused = true;
     clearTimeout(this.timer);
     this.measure();
-    const now = audioOutputTime(this.context);
     for (const [index, clip] of this.clips.entries()) {
       if (index === 0) clip.gap = Math.min(clip.gap, Math.max(0, clip.start - now));
       clip.offset = this.position(clip, now);
       clip.playing = false;
       this.unschedule(clip, true);
     }
-    if (notify) this.onState?.('paused');
   }
 
   private restart() {
@@ -282,12 +357,13 @@ export class ContinuousAudio implements ContinuousPlayback {
     try {
       for (const [index, clip] of this.clips.entries()) this.schedule(clip, this.clips[index - 1]);
     } catch (error) {
-      this.fail(error);
+      this.fail(this.recovered ? new AudioRecoveryError('web_audio', this.clips[0]?.events.mark, error) : error);
     }
     this.update();
   }
 
   async resume(): Promise<boolean> {
+    if (this.fallback) return this.fallback.resume();
     if (this.signal.aborted || this.disposed) return false;
     const epoch = this.pauseEpoch;
     try {
@@ -303,6 +379,7 @@ export class ContinuousAudio implements ContinuousPlayback {
   }
 
   setRate(rate: number) {
+    if (this.fallback) return this.fallback.setRate(rate);
     this.rate = rate;
     if (!this.clips.some(clip => clip.localRate && clip.rate !== rate)) return;
     const wasPaused = this.paused;
@@ -316,10 +393,10 @@ export class ContinuousAudio implements ContinuousPlayback {
   readonly dispose = () => {
     if (this.disposed) return;
     this.disposed = true;
-    clearTimeout(this.timer);
+    this.detachClock();
     this.signal.removeEventListener('abort', this.dispose);
-    this.context.removeEventListener('statechange', this.stateChanged);
-    this.measure();
+    if (this.fallback) this.fallback.dispose();
+    else this.measure();
     for (const clip of this.clips.splice(0)) {
       this.unschedule(clip, true);
       if (clip.heard) clip.events.ended(false);

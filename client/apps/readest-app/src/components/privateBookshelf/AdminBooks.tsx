@@ -1,10 +1,10 @@
 import { Button, Disclosure, DisclosureButton, DisclosurePanel } from '@headlessui/react';
 import { ChevronRight, Plus, Search, SlidersHorizontal } from 'lucide-react';
-import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
+import { useDeferredValue, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
 import type { AdminBook, BookCategory, BookDeletionInput, BookGroup } from '@/services/privateBookshelf';
 import { ShelfBookCover, type ShelfCoverLoader } from './ShelfBookCover';
 import {
-  AdminEmpty, AdminStatus, AdminTable, AdminTitle, ConfirmAction, matchesSearch, type AdminMutation,
+  AdminEmpty, AdminStatus, AdminTable, AdminTitle, ConfirmAction, matchesSearch, useAdminPage, type AdminMutation,
 } from './AdminUi';
 
 export type BookFilters = { query: string; status: string; category: string; age: string; format: string };
@@ -45,13 +45,19 @@ export function AdminBooks({ books, categories, loadCover, initialFilters, onFil
   const filterCount = [category, age, format].filter(Boolean).length;
   const formats = Array.from(new Set(books.flatMap((book) => book.format ? [book.format] : []))).sort();
   const categoryNames = new Map(categories.map(({ id, name }) => [id, name]));
-  const matches = books.filter((book) => matchesSearch(query, book.title, book.author) &&
+  const deferred = useDeferredValue(filters);
+  const applied = books.length > 30 ? deferred : filters;
+  const matches = useMemo(() => {
+    const { query, category, age, format } = applied;
+    return books.filter((book) => matchesSearch(query, book.title, book.author) &&
     (!category || (category === 'uncategorized' ? !book.category_id : book.category_id === category)) &&
     (!age || (age === 'unknown' ? book.age_min === null : book.age_min !== null && book.age_min <= Number(age))) &&
     (!format || book.format === format));
+  }, [books, applied]);
 
   const listed = matches.filter((book) => book.enabled).length;
-  const visible = status ? matches.filter((book) => book.enabled === (status === 'listed')) : matches;
+  const visible = applied.status ? matches.filter((book) => book.enabled === (applied.status === 'listed')) : matches;
+  const { pageRows, pagination } = useAdminPage(visible, JSON.stringify(applied));
   const states = [
     { id: '', label: '全部', count: matches.length },
     { id: 'listed', label: '已上架', count: listed },
@@ -97,8 +103,8 @@ export function AdminBooks({ books, categories, loadCover, initialFilters, onFil
         {states.map(({ id, label, count }) => <Button key={id} aria-pressed={status === id}
           onClick={() => filter({ status: id })}>{label} {count}</Button>)}
       </div>
-      {visible.length ? <AdminTable headings={['书名 / 作者', '分类', '最低适龄', ...(formats.length ? ['格式'] : []), '状态', '操作']}>
-          {visible.map((book) => <tr key={book.id}>
+      {applied !== filters ? <p role='status'>正在筛选书籍…</p> : visible.length ? <AdminTable headings={['书名 / 作者', '分类', '最低适龄', ...(formats.length ? ['格式'] : []), '状态', '操作']}>
+          {pageRows.map((book) => <tr key={book.id}>
             <td><a className='pbs-admin-book-cell' href={bookHref(book.id)} aria-label={book.title}>
               <ShelfBookCover bookId={book.id} title={book.title} loadCover={book.has_cover ? loadCover : undefined} />
               <span><strong>{book.title}</strong><small>{book.author || '作者未填写'}
@@ -114,7 +120,7 @@ export function AdminBooks({ books, categories, loadCover, initialFilters, onFil
             </a></td>
           </tr>)}
         </AdminTable> : <AdminEmpty>{books.length ? '没有符合条件的书籍。' : '书库暂无书籍。可批量导入文件或手动录入。'}</AdminEmpty>}
-      <p className='pbs-admin-caption' role='status'>显示 {visible.length} 本，共 {books.length} 本书</p>
+      {applied === filters && (pagination || <p className='pbs-admin-caption' role='status'>显示 {visible.length} 本，共 {books.length} 本书</p>)}
     </section>
   </div>;
 }

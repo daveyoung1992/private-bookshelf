@@ -2,7 +2,13 @@ import type { AppProps } from 'next/app';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Dialog, DialogPanel, DialogTitle, Description } from '@headlessui/react';
 import { privateReaderBooks, privateReaderUrl, privateShelfUrl } from '@/services/privateBookshelf/readerHost';
-import { isCompanion, nowPlaying, useNowPlaying, PlaybackAway, requestNarration, saveCompanion } from '@/services/privateBookshelf/playbackNavigation';
+import {
+  focusReading, isCompanion, nowPlaying, PlaybackAway, requestNarration, returnToReading,
+  saveCompanion, useNowPlaying, type ReadingReturnOptions,
+} from '@/services/privateBookshelf/playbackNavigation';
+import { useReaderStore } from '@/store/readerStore';
+
+type ReadingReturn = ReadingReturnOptions & { bookId: string };
 
 // Preserve the same Reader component and book key across Next page transitions.
 // Only an explicitly chosen new narration may take over the playback slot.
@@ -14,6 +20,15 @@ export default function BookshelfShell({ Component, pageProps, router }: AppProp
   const otherBook = playing && routeBook && routeBook !== playing.bookId ? routeBook : null;
   const away = Boolean(playing && routeBook !== owner);
   const frame = useRef<HTMLIFrameElement>(null);
+  const returnRequest = useRef<ReadingReturn | null>(null);
+  const [readyReturn, setReadyReturn] = useState<ReadingReturn | null>(null);
+  const readerView = useReaderStore(({ viewStates }) => {
+    if (!readyReturn || !router.isReady || routeBook !== readyReturn.bookId || away) return null;
+    const activeView = Object.values(viewStates).find(({ key, isPrimary, inited }) =>
+      isPrimary && inited && privateReaderBooks.get(key.split('-')[0]!)?.bookId === readyReturn.bookId,
+    );
+    return activeView?.view ?? null;
+  });
   const [switchTo, setSwitchTo] = useState('');
   const [pending, setPending] = useState(false);
   const [failed, setFailed] = useState(false);
@@ -21,20 +36,26 @@ export default function BookshelfShell({ Component, pageProps, router }: AppProp
   if (reading) readerPage.current = Component;
   const Reader = readerPage.current;
 
-  const go = useCallback(async (url: URL) => {
+  const go = useCallback(async (url: URL, request?: ReadingReturn) => {
     const path = url.pathname.slice(privateShelfUrl.length);
     const route = path === 'admin.html' ? '/admin' : path === 'reader.html' ? '/reader' : '/';
     const suffix = url.search + url.hash;
     const companion = frame.current?.contentWindow;
     if (companion) {
-      await saveCompanion(companion);
-      if (frame.current?.contentWindow !== companion) return;
+      const saved = await saveCompanion(companion);
+      if (frame.current?.contentWindow !== companion || (request && !saved)) return false;
     }
-    void router.push(route + suffix, '/' + path + suffix);
+    if (request && (returnRequest.current !== request || nowPlaying()?.bookId !== request.bookId)) return false;
+    return router.push(route + suffix, '/' + path + suffix);
   }, [router]);
 
   useEffect(() => {
-    const cancelStart = () => {
+    const cancelStart = (destination: string) => {
+      const request = returnRequest.current;
+      if (request && destination !== privateReaderUrl(request.bookId)) {
+        returnRequest.current = null;
+        setReadyReturn(null);
+      }
       requestNarration(null);
       for (const entry of privateReaderBooks.values()) void entry.flush();
     };
@@ -72,15 +93,23 @@ export default function BookshelfShell({ Component, pageProps, router }: AppProp
       event.preventDefault();
       if (isCompanion()) window.parent.dispatchEvent(new Event('pbs:shelf'));
       else if (url.pathname === privateShelfUrl + 'reader.html' && nowPlaying()?.bookId === url.searchParams.get('book')) {
-        window.dispatchEvent(new CustomEvent('pbs:read', { detail: { toc: false } }));
+        returnToReading();
       } else void go(url);
     };
     const shelf = () => void go(new URL(privateShelfUrl, location.origin));
-    const read = (e: Event) => {
+    const read = async (event: Event) => {
       const active = nowPlaying();
       if (!active) return;
-      if (!reading || active.bookId !== routeBook) go(new URL(privateReaderUrl(active.bookId), location.origin));
-      window.dispatchEvent(new CustomEvent('pbs:focus-reading', { detail: (e as CustomEvent).detail }));
+      const request = {
+        bookId: active.bookId,
+        toc: (event as CustomEvent<ReadingReturnOptions>).detail?.toc === true,
+      };
+      returnRequest.current = request;
+      const arrived = active.bookId === routeBook ||
+        await go(new URL(privateReaderUrl(active.bookId), location.origin), request).catch(() => false);
+      if (returnRequest.current !== request) return;
+      if (arrived) setReadyReturn(request);
+      else returnRequest.current = null;
     };
     const ask = (event: Event) => {
       if (otherBook && frame.current?.contentWindow === (event as CustomEvent).detail) {
@@ -101,7 +130,20 @@ export default function BookshelfShell({ Component, pageProps, router }: AppProp
       window.removeEventListener('pbs:shelf', shelf);
       window.removeEventListener('pbs:request-switch', ask);
     };
-  }, [go, otherBook, reading, routeBook]);
+  }, [go, otherBook, routeBook, router]);
+
+  useEffect(() => {
+    if (!readyReturn || !readerView) return;
+    // The route has committed and the kept-alive Foliate view is visible again.
+    // Let the reader's layout settle before resolving the current audio CFI.
+    const animation = requestAnimationFrame(() => {
+      if (returnRequest.current !== readyReturn || nowPlaying()?.bookId !== readyReturn.bookId || !readerView.isConnected) return;
+      returnRequest.current = null;
+      setReadyReturn(null);
+      focusReading({ toc: readyReturn.toc });
+    });
+    return () => cancelAnimationFrame(animation);
+  }, [readyReturn, readerView]);
 
   useEffect(() => { setSwitchTo(''); }, [otherBook]);
   useEffect(() => {

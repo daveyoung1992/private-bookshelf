@@ -67,7 +67,15 @@ async function mount(overrides: Partial<Props> = {}) {
   return props;
 }
 
+async function findWind() {
+  fireEvent.change(screen.getByRole('combobox'), { target: { value: 'Wind' } });
+  return screen.findByRole('button', { name: '试听候选 · Wind' });
+}
+
 beforeEach(() => {
+  vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(390);
+  vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(360);
+  vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockReturnValue(72);
   vi.mocked(hasPrivateBookshelfTTSClient).mockReturnValue(true);
   vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
   vi.stubGlobal('IntersectionObserver', class { observe() {} unobserve() {} disconnect() {} });
@@ -89,7 +97,8 @@ it('browses all languages continuously, keeps focus on desktop search, and waits
   fireEvent.click(button('Voice'));
   expect(props.onGetVoices).toHaveBeenCalledExactlyOnceWith('');
   expect(document.activeElement).toBe(screen.getByRole('combobox'));
-  expect(screen.getAllByRole('option')).toHaveLength(35);
+  expect(screen.getAllByRole('option')[0]?.getAttribute('aria-setsize')).toBe('35');
+  await findWind();
   fireEvent.mouseDown(screen.getByText('Wind'), { button: 0 });
   expect(props.onSetVoice).not.toHaveBeenCalled();
   expect(screen.getByText('待选 · Wind')).toBeTruthy();
@@ -116,8 +125,9 @@ it('focuses the title on touch, keeps cast available and leaves failed or ignore
     expect(failed).toHaveBeenCalledTimes(i);
     expect(cast.getAttribute('aria-pressed')).toBe('true');
     await act(async () => fireEvent.click(button('应用音色')));
-    expect(screen.getByRole('alert').textContent).toContain('已保留原音色');
-    expect(screen.getByText('云0').closest('[role=option]')?.getAttribute('aria-selected')).toBe('true');
+    expect(screen.getByRole('alert').textContent).toContain('已保留本次选择');
+    expect(cast.getAttribute('aria-pressed')).toBe('true');
+    expect(screen.getByText('云0').closest('[role=option]')?.getAttribute('aria-selected')).toBe('false');
   }
   expect(failed).toHaveBeenCalledWith(BOOK_CAST_VOICE, 'zh', false);
   fireEvent.click(cast);
@@ -133,7 +143,7 @@ it('previews only on demand, releases audio on exit and never retries a failed s
   const revoke = vi.fn();
   vi.stubGlobal('URL', class extends URL { static override createObjectURL = () => 'blob:sample'; static override revokeObjectURL = revoke; });
   fireEvent.click(button('Voice'));
-  const sample = button('试听候选 · Wind');
+  const sample = await findWind();
   vi.mocked(PrivateBookshelfApi.prototype.speak).mockRejectedValueOnce(new Error());
   await act(async () => fireEvent.click(sample));
   expect(screen.getByRole('alert').textContent).toContain('试听失败');
@@ -144,6 +154,7 @@ it('previews only on demand, releases audio on exit and never retries a failed s
   });
   expect(play).toHaveBeenCalledTimes(1);
   expect(sample.getAttribute('aria-pressed')).toBe('true');
+  expect(document.querySelector('audio[controls]')).toBeNull();
   fireEvent.click(button('Go Back'));
   expect(pause).toHaveBeenCalled();
   expect(revoke).toHaveBeenCalledExactlyOnceWith('blob:sample');
@@ -164,7 +175,8 @@ it.each([true, false])('revokes automatic preview resume before applying, manual
     const props = await mount({ onGetVoiceId: () => current, onSetVoice: vi.fn((id: string) => { current = id; }) });
     fireEvent.click(button('Voice'));
     fireEvent.click(button('分角色朗读（书籍配音）'));
-    await act(async () => fireEvent.click(button('试听候选 · Wind')));
+    const sample = await findWind();
+    await act(async () => fireEvent.click(sample));
     expect(screen.getByText('待选 · 分角色朗读（书籍配音）')).toBeTruthy();
     expect(play).toHaveBeenCalledTimes(1);
     expect(active).toBe(false);
@@ -199,15 +211,33 @@ it('keeps controls available without inventing a timeline and separates close, o
   expect(document.activeElement).toBe(button('Sleep Timer'));
   const dispatch = vi.spyOn(eventDispatcher, 'dispatch');
   const read = vi.fn();
-  window.addEventListener('pbs:read', read, { once: true });
-  fireEvent.click(button('Close'));
-  expect(dispatch).not.toHaveBeenCalled();
-  expect(read).not.toHaveBeenCalled();
-  fireEvent.click(button('原文目录'));
-  expect(read.mock.calls[0]?.[0].detail.toc).toBe(true);
-  fireEvent.click(button('Stop'));
-  expect(dispatch).toHaveBeenCalledWith('tts-stop', { bookKey: 'book-view' });
-  expect(props.onClose).toHaveBeenCalledTimes(3);
+  window.addEventListener('pbs:read', read);
+  try {
+    fireEvent.click(button('Close'));
+    expect(read).not.toHaveBeenCalled();
+    const back = button('回到原文');
+    expect(screen.getByRole('heading', { name: '灯塔' }).parentElement?.contains(back)).toBe(true);
+    fireEvent.click(back);
+    fireEvent.click(button('原文目录'));
+    expect(read.mock.calls.map(([event]) => event.detail)).toEqual([{ toc: false }, { toc: true }]);
+    expect(props.onTogglePlay).not.toHaveBeenCalled();
+    expect(dispatch).not.toHaveBeenCalled();
+    fireEvent.click(button('Stop'));
+    expect(dispatch).toHaveBeenCalledWith('tts-stop', { bookKey: 'book-view' });
+    expect(props.onClose).toHaveBeenCalledTimes(4);
+  } finally {
+    window.removeEventListener('pbs:read', read);
+  }
+});
+
+it('shows a multiline playback failure in place of the paused status', async () => {
+  const failure = '朗读服务暂时不可用。\n请稍后重试。';
+  await mount({ isPlaying: false, playbackFailure: failure });
+  const alert = screen.getByRole('alert');
+  expect(alert.textContent).toBe(failure);
+  expect(alert.classList.contains('whitespace-pre-wrap')).toBe(true);
+  expect(screen.queryByText('朗读已暂停')).toBeNull();
+  expect(button('回到原文')).toBeTruthy();
 });
 
 it('loads the shelf cover through the reader entry once across subpage visits', async () => {

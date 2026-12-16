@@ -5,7 +5,8 @@ import { VoiceCatalog } from '@/components/privateBookshelf/VoiceCatalog';
 import { useTranslation } from '@/hooks/useTranslation';
 import { PrivateBookshelfApi } from '@/services/privateBookshelf/api';
 import { loadHostConfig } from '@/services/privateBookshelf/config';
-import { cancelPreview, playPreview } from '@/services/privateBookshelf/previewAudio';
+import { cancelPreview } from '@/services/privateBookshelf/previewAudio';
+import { usePreviewClip } from './AdminTtsUi';
 import { BOOK_CAST_VOICE } from '@/services/privateBookshelf/PrivateBookshelfTTSClient';
 import { loadSession, saveSession } from '@/services/privateBookshelf/session';
 import type { TTSVoicesGroup } from '@/services/tts';
@@ -53,12 +54,12 @@ export function ReaderVoicePicker({
   const [error, setError] = useState('');
   const [choice, setChoice] = useState(current);
   const [applying, setApplying] = useState(false);
+  const saving = useRef(false);
   const [borrowedPlayback, setBorrowedPlayback] = useState(false);
+  const borrowed = useRef(false);
   const narrationActive = useRef(false);
   narrationActive.current = isPlaying || !!isWaiting;
-  const [loadingId, setLoadingId] = useState('');
-  const [playingId, setPlayingId] = useState('');
-  const preview = useRef<AbortController | null>(null);
+  const preview = usePreviewClip();
   const catalog = useMemo(() => (groups ?? []).flatMap((group) => {
     const [provider] = group.id.split(':');
     return group.voices.map((voice) => ({
@@ -91,86 +92,55 @@ export function ReaderVoicePicker({
     };
   }, [autoFocus]);
 
-  useEffect(() => () => preview.current?.abort(), []);
-  const stopPreview = () => {
-    preview.current?.abort();
-    preview.current = null;
-    setLoadingId('');
-    setPlayingId('');
-    setBorrowedPlayback(false);
-  };
-  const audition = async (id: string) => {
-    if (applying || !voices.some((voice) => voice.id === id && !voice.disabled)) return;
-    stopPreview();
+  const audition = (id: string) => {
+    if (saving.current || !voices.some((voice) => voice.id === id && !voice.disabled)) return;
     setError('');
-    if (id === playingId || id === loadingId) return;
-    const controller = new AbortController();
-    preview.current = controller;
-    const { signal } = controller;
-    const finish = (failed: boolean) => {
-      if (signal.aborted) return;
-      stopPreview();
-      if (failed) setError('试听失败，请稍后重试。');
-    };
-    setLoadingId(id);
-    try {
+    preview.toggle(id, async (signal) => {
       if (!api) throw new Error('No session');
       const { audio, contentType } = await api.speak({
         text: '这是私有书架的语音试听。', voiceId: id, signal,
       });
-      if (signal.aborted) return;
-      const player = new Audio();
-      const url = URL.createObjectURL(new Blob([audio], { type: contentType }));
-      signal.addEventListener('abort', () => {
-        player.onended = player.onpause = player.onerror = null;
-        player.pause();
-        player.removeAttribute('src');
-        URL.revokeObjectURL(url);
-      }, { once: true });
-      player.onended = () => finish(false);
-      player.onerror = () => finish(true);
-      player.src = url;
-      // Synthesis may take seconds. Capture the intent just as the preview
-      // borrows the output, not when the request was issued.
-      setBorrowedPlayback(narrationActive.current);
-      await playPreview(player);
-      if (signal.aborted) return;
-      // playPreview may dispatch pause when play() rejects. Let the catch
-      // report that failure before treating pauses as normal completion.
-      player.onpause = () => finish(false);
-      setLoadingId('');
-      setPlayingId(id);
-    } catch {
-      finish(true);
-    }
+      return new Blob([audio], { type: contentType });
+    }, {
+      // Read narration intent when audio is ready to play.
+      onPlayback: (active) => {
+        borrowed.current = active && narrationActive.current;
+        setBorrowedPlayback(borrowed.current);
+      },
+    });
   };
 
   const toggleNarration = () => {
+    if (saving.current) return;
+    const wasBorrowed = borrowed.current;
     cancelPreview();
-    stopPreview();
+    preview.stop();
     // A manual pause while previewing only needs to revoke the automatic resume.
-    if (!borrowedPlayback || narrationActive.current) onTogglePlay();
+    if (!wasBorrowed || narrationActive.current) onTogglePlay();
   };
 
   const choose = (id: string) => {
-    if (applying) return;
+    if (saving.current) return;
     setError('');
     setChoice(id);
   };
 
   const confirm = async () => {
-    if (!chosen || chosen.disabled || applying) return;
-    // Revoke the preview's resume before pause can start the previous voice.
-    cancelPreview();
-    stopPreview();
+    if (!chosen || chosen.disabled || saving.current) return;
+    saving.current = true;
     setApplying(true);
+    const resume = borrowed.current;
+    // Hand resume intent to the voice change before releasing the preview.
+    cancelPreview();
+    preview.stop();
     setError('');
     try {
-      await onConfirm(chosen.id, chosen.language, borrowedPlayback);
+      await onConfirm(chosen.id, chosen.language, resume);
     } catch {
+      setError('音色切换失败，已保留本次选择，可重试。');
+    } finally {
+      saving.current = false;
       setApplying(false);
-      setChoice(current);
-      setError('音色切换失败，已保留原音色。');
     }
   };
 
@@ -193,13 +163,14 @@ export function ReaderVoicePicker({
           isPlaying={isPlaying || borrowedPlayback} isWaiting={isWaiting} iconSize={24}
           onTogglePlay={toggleNarration} />
       </div>
-      {error && <p role='alert' className='text-sm text-red-800'>{error}</p>}
+      {(error || preview.error) && <p role='alert' className='text-sm text-red-800'>{error || preview.error}</p>}
       {groups === null ? <p role='status'>{_('Loading…')}</p> : !catalog.length ? (
         <p role='status'>暂无可用音色。</p>
       ) : (
         <VoiceCatalog voices={voices} current={current} value={choice} recent={recent}
           onSelect={choose} onPreview={audition} autoFocus={autoFocus}
-          playingId={playingId} loadingId={loadingId} searchLabel='搜索音色、语言或供应商'>
+          previewBusy={applying} playingId={preview.playingId} loadingId={preview.loadingId}
+          searchLabel='搜索音色、语言或供应商'>
           {cast && (
             <button type='button' data-voice-id={cast.id} aria-label={cast.label}
               aria-pressed={choice === cast.id} disabled={cast.disabled || applying}
@@ -218,7 +189,8 @@ export function ReaderVoicePicker({
             {applying ? '正在切换音色…' : chosen ? `${choice === current ? '当前' : '待选'} · ${chosen.label}` : '请选择音色'}
           </span>
           <button type='button' className='btn min-h-11 rounded-xl border-0 bg-[#106552] px-5 text-white shadow-none'
-            disabled={!chosen || chosen.disabled || applying} onClick={confirm}>应用音色</button>
+            aria-busy={applying || undefined} disabled={!chosen || chosen.disabled || applying}
+            onClick={confirm}>{applying ? '正在应用…' : '应用音色'}</button>
         </div>
       )}
     </div>

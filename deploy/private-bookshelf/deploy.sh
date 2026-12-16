@@ -21,6 +21,7 @@ if [[ $# == 1 && $1 == --web-only ]]; then
   test -s "$REPO_ROOT/client/out/readest/reader.html"
   test -d "$REPO_ROOT/client/out/readest/_next/static"
   ssh "$VM_HOST" "test -s '$VM_DIR/out/readest/reader.html' && curl -fsS -o /dev/null --max-time 5 http://127.0.0.1:8787/api/health"
+  ssh "$VM_HOST" "cp -a '$VM_DIR/out' '$VM_DIR/out.before-web-$STAMP'"
   rsync -az --exclude '*.html' "$REPO_ROOT/client/out/" "$VM_HOST:$VM_DIR/out/"
   rsync -az --include '*/' --include '*.html' --exclude '*' "$REPO_ROOT/client/out/" "$VM_HOST:$VM_DIR/out/"
   curl_path=http://127.0.0.1:3001/readest/reader.html
@@ -31,6 +32,40 @@ elif [[ $# != 0 ]]; then
   echo 'Usage: deploy.sh [--web-only]' >&2
   exit 2
 fi
+
+# A full update replaces the API process. Check before syncing any source, and
+# again immediately before replacement, since dependency setup can take time.
+wait_for_playback_idle() {
+  ssh "$VM_HOST" bash -s <<'CHECK'
+set -euo pipefail
+[[ -n "$(docker ps -q --filter 'name=^/private-bookshelf-api$')" ]] || exit 0
+docker exec -i private-bookshelf-api node --no-warnings --input-type=module <<'NODE'
+import { DatabaseSync } from 'node:sqlite';
+import { setTimeout as delay } from 'node:timers/promises';
+const db = new DatabaseSync(process.env.PBS_DB_PATH, { readOnly: true });
+const exists = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?");
+const checks = [
+  ['media_processes', 'closed=0 AND touched > ?'],
+  ['book_cast_reader_leases', "state='playing' AND expires_at > ?", 0],
+  ['managed_tts_attempts', "source='immediate' AND (started_at > ? OR (status='pending' AND lease_until > unixepoch('now')*1000))"],
+  ['playback_quality_sessions', "updated_at > ? AND state IN ('starting','playing','waiting')"],
+  ['playback_quality_batches', "state='pending' AND received_at > ?"],
+  ['playback_quality_deliveries', 'created_at > ?'],
+].filter(([table]) => exists.get(table)).map(([table, predicate, windowMs = 90000]) => {
+  const query = db.prepare('SELECT 1 FROM ' + table + ' WHERE ' + predicate + ' LIMIT 1');
+  return () => query.get(Date.now() - windowMs);
+});
+let waiting = false;
+while (checks.some(active => active())) {
+  if (!waiting) console.log('[pbs] recent playback detected, waiting for 90s of inactivity before API restart');
+  waiting = true;
+  await delay(10000);
+}
+db.close();
+NODE
+CHECK
+}
+wait_for_playback_idle
 
 ssh "$VM_HOST" "mkdir -p '${VM_DIR}/server' '${VM_DIR}/out' '${VM_DIR}/scripts'"
 
@@ -70,6 +105,7 @@ rsync -az "${HERE}/.env.example" "${VM_HOST}:${VM_DIR}/.env.example"
 
 ssh "$VM_HOST" "if [ ! -f '${VM_DIR}/.env' ]; then cp '${VM_DIR}/.env.example' '${VM_DIR}/.env'; fi"
 
+wait_for_playback_idle
 echo "[pbs] starting containers"
 ssh "$VM_HOST" bash -s -- "$VM_DIR" <<'REMOTE'
 set -euo pipefail

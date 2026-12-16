@@ -194,10 +194,13 @@ describe('native continuous audio', () => {
     audio.moveTo(1);
     await vi.advanceTimersByTimeAsync(8_000);
     expect(audio.play).toHaveBeenCalledTimes(2);
-    expect(audio.currentTime).toBe(1);
+    expect(audio.currentTime).toBe(0);
+    expect(vi.mocked(URL.createObjectURL).mock.calls[1]?.[0]).toMatchObject({ size: 44 + 2 * 48_000 });
     expect(player.info()?.position).toBe(1);
     expect(emitPlaybackDiagnostic).toHaveBeenCalledExactlyOnceWith('clock_stall');
-    const drained = expect(player.drain()).rejects.toThrow('buffered audio stalled');
+    const drained = expect(player.drain()).rejects.toMatchObject({
+      code: 'audio_recovery_failed', engine: 'native', message: 'buffered audio stalled',
+    });
     await vi.advanceTimersByTimeAsync(8_000);
     await drained;
     expect(audio.play).toHaveBeenCalledTimes(2);
@@ -206,6 +209,88 @@ describe('native continuous audio', () => {
     expect(second.playing).not.toHaveBeenCalled();
     expect(audio.load).toHaveBeenCalledOnce();
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('accounts only for the remaining samples on a successful reload', async () => {
+    const { audio, player, abort } = setup(true);
+    const first = clipEvents();
+    const second = clipEvents();
+    await player.append(wav(2, 3000), true, 0, first);
+    await player.append(wav(2, 4000), true, 0.25, second);
+    player.releaseTitle();
+    audio.moveTo(2.75);
+    await vi.advanceTimersByTimeAsync(8_000);
+    expect(player.info()?.position).toBe(2.75);
+    expect(vi.mocked(URL.createObjectURL).mock.calls[1]?.[0]).toMatchObject({ size: 44 + 1.5 * 48_000 });
+    audio.moveTo(0.5);
+    expect(player.info()?.position).toBe(3.25);
+    audio.moveTo(1.5);
+    await player.drain();
+    expect(first.ended).toHaveBeenCalledExactlyOnceWith(true);
+    expect(second.playing).toHaveBeenCalledOnce();
+    expect(second.ended).toHaveBeenCalledExactlyOnceWith(true);
+    expect(second.advance.mock.calls.map(([ms]) => ms)).toEqual([500, 500, 1000]);
+    abort.abort();
+  });
+
+  it('silences a late playing event from a recovery canceled by a manual pause', async () => {
+    const { audio, player, abort, state } = setup();
+    const events = clipEvents();
+    await player.append(wav(2, 3000), true, 0, events);
+    const retry = Promise.withResolvers<void>();
+    audio.play.mockReturnValueOnce(retry.promise);
+    await vi.advanceTimersByTimeAsync(8_000);
+    player.pause();
+    audio.paused = false;
+    audio.dispatchEvent(new Event('playing'));
+    retry.resolve();
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(audio.paused).toBe(true);
+    expect(state).toHaveBeenLastCalledWith('paused');
+    expect(audio.play).toHaveBeenCalledTimes(2);
+    expect(events.playing).not.toHaveBeenCalled();
+    expect(player.signal.aborted).toBe(false);
+    abort.abort();
+  });
+
+  it('adopts a partly heard PCM slice, then accepts new slices and preserves completion order', async () => {
+    const { audio, player, abort } = setup();
+    const samples = new Float32Array(2400).fill(0.5);
+    const buffer = { numberOfChannels: 1, sampleRate: 24000, length: samples.length,
+      duration: 0.1, getChannelData: () => samples } as unknown as AudioBuffer;
+    const first = clipEvents();
+    const next = clipEvents();
+    const completed = vi.fn();
+    expect(player.adopt([{ buffer, localRate: false, events: first, offset: 0.05, gap: 0, heard: true,
+      decodeMs: 0, afterPlayed: completed }], 2)).toBe(true);
+    expect(await player.resume()).toBe(true);
+    player.appendBuffer(buffer, false, 0, next);
+    expect(vi.mocked(URL.createObjectURL).mock.calls[0]?.[0]).toMatchObject({ size: 44 + 2400 });
+    expect(player.info()?.position).toBeCloseTo(2.05);
+    audio.moveTo(0.05);
+    expect(first.playing).toHaveBeenCalledWith(expect.any(Function), 0, false);
+    expect(first.advance).toHaveBeenCalledExactlyOnceWith(50);
+    expect(completed).toHaveBeenCalledOnce();
+    expect(next.playing).not.toHaveBeenCalled();
+    audio.moveTo(0.1);
+    await player.drain();
+    expect(next.ended).toHaveBeenCalledExactlyOnceWith(true);
+    expect(player.info()?.position).toBeCloseTo(2.2);
+    abort.abort();
+  });
+
+  it('does not launch a replacement after an explicit resume rejects', async () => {
+    const { audio, player, abort, state } = setup();
+    await player.append(wav(2, 3000), true, 0, clipEvents());
+    audio.moveTo(0.25);
+    player.pause();
+    audio.play.mockRejectedValueOnce(new DOMException('interrupted', 'AbortError'));
+    expect(await player.resume()).toBe(false);
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(audio.play).toHaveBeenCalledTimes(2);
+    expect(state).toHaveBeenLastCalledWith('paused');
+    expect(player.info()?.position).toBe(0.25);
+    abort.abort();
   });
 
   it('waits for explicit resume after a native pause and ignores old events after abort', async () => {

@@ -104,7 +104,7 @@ function PlaybackBar({ bookKey, tts, entry, chapter, visible, gridInsets, expand
   const fraction = hasTime ? Math.min(1, Math.max(0, position / total)) : 0;
   const remaining = hasTime ? Math.max(0, total - position) : tts.chapterRemainingSec;
   const state = isWaiting ? '缓冲中' : !isPlaying ? '已暂停' : '';
-  const caption = [state, chapter].filter(Boolean).join(' · ');
+  const caption = tts.playbackFailure || [state, chapter].filter(Boolean).join(' · ');
   const title = entry.book.title;
   const command = (action: () => void) => { cancelPreview(); action(); };
   const icon = 'btn btn-circle btn-ghost pbs-icon';
@@ -124,7 +124,8 @@ function PlaybackBar({ bookKey, tts, entry, chapter, visible, gridInsets, expand
         </button>
         <button type='button' className='pbs-track' aria-label={'展开播放器 · ' + title} onClick={expand}>
           <strong className='truncate'>{title}</strong>
-          <span className='truncate'>{caption}</span>
+          {tts.playbackFailure ? <span role='status' className='break-words font-medium'>{caption}</span>
+            : <span className='truncate'>{caption}</span>}
         </button>
         <button type='button' className={icon + ' pbs-wide'} aria-label='上一段' onClick={() => command(() => tts.handleBackward(false))}><ChevronsLeft /></button>
         <button type='button' className={icon + ' pbs-wide'} aria-label='上一句' onClick={() => command(() => tts.handleBackward(true))}><ChevronLeft /></button>

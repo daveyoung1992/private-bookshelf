@@ -20,6 +20,13 @@ describe('read-only recovery while background audio is being published', () => {
   beforeEach(() => { vi.useFakeTimers(); });
   afterEach(() => { vi.useRealTimers(); });
 
+  it('dates the retry deadline at receipt without resending a failed synthesis', async () => {
+    const { start, fetchImpl } = setup(miss, 'unavailable');
+    const expected = Date.now() + 4000;
+    await expect(start({ ...range, manifest_id: '' })).rejects.toMatchObject({ retryAtMs: expected });
+    expect(fetchImpl).toHaveBeenCalledOnce();
+  });
+
   it('recovers after the four-second cooldown with only one billable dispatch', async () => {
     const readyAt = Date.now() + 4000;
     const { start, fetchImpl, dispatch } = setup(() => Date.now() < readyAt ? miss() : new Response(new Uint8Array([1, 2]), {

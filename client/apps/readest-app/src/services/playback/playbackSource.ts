@@ -54,7 +54,7 @@ export interface PlaybackSource extends EventTarget {
   stopAtChapterEnd: boolean;
   start(): Promise<void>;
   isResumingPlayback?(): boolean;
-  pause(): Promise<void>;
+  pause(reason?: 'system'): Promise<void>;
   forward(byMark?: boolean): Promise<void>;
   backward(byMark?: boolean): Promise<void>;
   setRate(rate: number): Promise<void>;

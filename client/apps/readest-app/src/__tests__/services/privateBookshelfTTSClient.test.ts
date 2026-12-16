@@ -741,17 +741,17 @@ describe('PrivateBookshelfTTSClient', () => {
     expect(requests.every((request) => request.voiceId === 'group/story')).toBe(true);
   });
 
-  async function makePlannedSingle(text = '甲。乙。丙。', title = '') {
+  async function makePlannedSingle(text = '甲。乙。丙。', title = '', reportQuality?: PrivateBookshelfApi['reportPlaybackQuality']) {
     const planSpeech = vi.fn(async (_bookId: string, request: SpeechPlanInput) => ({
       content_version: request.content_version, chapter_ordinal: request.chapter_ordinal, source: request.source,
       plan_revision_id: request.plan_revision_id ?? `plan-${request.chapter_ordinal}`,
       parts: [{ start: request.start, end: request.end }], next_offset: null as number | null,
     }));
-    api.capabilities.mockResolvedValue({ capabilities: { anchor_speech: true, reading_plan_v1: true } });
+    api.capabilities.mockResolvedValue({ capabilities: { anchor_speech: true, reading_plan_v1: true, playback_quality_v1: !!reportQuality } });
     const chapter = vi.fn(async (_bookId: string, ordinal: number) => ({ ordinal, title, text }));
     const onCastStatus = vi.fn();
     const client = new PrivateBookshelfTTSClient({ ...api, planSpeech, chapter } as unknown as PrivateBookshelfApi, {
-      bookId: 'book-1', contentVersion: 'v1:hash', createAudio, onCastStatus,
+      bookId: 'book-1', contentVersion: 'v1:hash', createAudio, onCastStatus, reportQuality,
     });
     expect(await client.init()).toBe(true);
     const doc = new DOMParser().parseFromString('<p></p>', 'text/html');
@@ -834,6 +834,112 @@ describe('PrivateBookshelfTTSClient', () => {
     await pending;
     expect(onAbort).toHaveBeenCalledOnce();
     expect(sources.every(source => source.stop.mock.calls.length === 1)).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('keeps the absolute API retry deadline without quality reporting and clears it for other failures', async () => {
+    const client = makeClient('book-1');
+    const error = new ApiError(429, 'rate limited', 'rate_limit');
+    error.retryAtMs = Date.now() + 15_000;
+    expect(client.playbackRetryAt).toBe(0);
+    client.finishQuality('error', error);
+    expect(client.playbackRetryAt).toBe(error.retryAtMs);
+    client.finishQuality('error', new Error('audio playback failed'));
+    expect(client.playbackRetryAt).toBe(0);
+    client.finishQuality('error', new Error('PCM stream interrupted', { cause: error }));
+    expect(client.playbackRetryAt).toBe(error.retryAtMs);
+    client.finishQuality('error');
+    expect(client.playbackRetryAt).toBe(0);
+  });
+
+  it('hands the unplayed WAV tail to the unlocked output without replaying marks or requesting speech again', async () => {
+    vi.useFakeTimers();
+    const diagnostic = vi.spyOn(qualityDiagnostics, 'emitPlaybackDiagnostic');
+    const { context, sources } = mockBufferedContext();
+    const { client, mark } = await makePlannedSingle();
+    api.speak.mockResolvedValue({ audio: wavBytes(4), contentType: 'audio/wav' });
+    const audio = document.createElement('audio');
+    const play = vi.spyOn(audio, 'play').mockResolvedValue(undefined);
+    vi.spyOn(audio, 'pause').mockImplementation(() => undefined);
+    vi.spyOn(audio, 'load').mockImplementation(() => undefined);
+    vi.spyOn(audio, 'currentSrc', 'get').mockImplementation(() => audio.src);
+    vi.spyOn(audio, 'readyState', 'get').mockReturnValue(4);
+    vi.spyOn(audio, 'paused', 'get').mockReturnValue(false);
+    client.takeUnlockedAudio = vi.fn(() => audio);
+    client.onContinuousState = vi.fn();
+    const onMark = vi.fn();
+    const pending = client.speakAnchored([mark(0, 2), mark(2, 4), mark(4, 6)], new AbortController().signal, onMark).next();
+    await vi.advanceTimersByTimeAsync(0);
+    context.currentTime = 5.04;
+    await vi.advanceTimersByTimeAsync(8_100);
+    expect(onMark.mock.calls).toEqual([['s0'], ['s2']]);
+    expect(client.getContinuousPlaybackInfo()).toMatchObject({ position: 5, duration: 12 });
+    expect(sources[1]?.stop).toHaveBeenCalledOnce();
+    expect(sources[2]?.stop).toHaveBeenCalledOnce();
+    expect(play).toHaveBeenCalledOnce();
+    expect(diagnostic.mock.calls).toEqual([['clock_stall'], ['web_audio_fallback']]);
+    audio.currentTime = 1;
+    audio.dispatchEvent(new Event('timeupdate'));
+    expect(client.getContinuousPlaybackInfo()?.position).toBe(6);
+    expect(await client.pause()).toBe(true);
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(play).toHaveBeenCalledOnce();
+    expect(await client.resume()).toBe(true);
+    audio.currentTime = 7;
+    audio.dispatchEvent(new Event('timeupdate'));
+    expect((await pending).value).toMatchObject({ code: 'end' });
+    expect(onMark.mock.calls).toEqual([['s0'], ['s2'], ['s4']]);
+    expect(api.speak.mock.calls.map(([request]) => request.anchor.start)).toEqual([0, 2, 4]);
+    expect(context.decodeAudioData).toHaveBeenCalledTimes(3);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('reports a terminal system interruption if the replacement native clock never starts', async () => {
+    vi.useFakeTimers();
+    const report = vi.fn<PrivateBookshelfApi['reportPlaybackQuality']>().mockResolvedValue(undefined);
+    const { sources } = mockBufferedContext();
+    const { client, mark } = await makePlannedSingle('甲。乙。', '', report);
+    client.beginQuality(1);
+    api.speak.mockResolvedValue({ audio: wavBytes(4), contentType: 'audio/wav' });
+    const audio = document.createElement('audio');
+    const play = vi.spyOn(audio, 'play').mockResolvedValue(undefined);
+    vi.spyOn(audio, 'pause').mockImplementation(() => undefined);
+    vi.spyOn(audio, 'load').mockImplementation(() => undefined);
+    client.takeUnlockedAudio = () => audio;
+    const onMark = vi.fn();
+    const pending = client.speakAnchored([mark(0, 2), mark(2, 4)], new AbortController().signal, onMark).next();
+    await vi.advanceTimersByTimeAsync(16_000);
+    expect((await pending).value).toMatchObject({ code: 'error', mark: 's0', message: expect.stringContaining('音频播放停滞') });
+    expect(onMark).not.toHaveBeenCalled();
+    expect(play).toHaveBeenCalledOnce();
+    expect(sources).toHaveLength(2);
+    expect(api.speak).toHaveBeenCalledTimes(2);
+    expect(report.mock.calls.flatMap(([, batch]) => batch.events)).toEqual(expect.arrayContaining([
+      expect.objectContaining({ kind: 'clock_stall' }),
+      expect.objectContaining({ kind: 'web_audio_fallback' }),
+      expect.objectContaining({ kind: 'interruption', reason: 'system' }),
+    ]));
+    expect(report.mock.lastCall?.[1]).toMatchObject({ state: 'error', played_ms: 0 });
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('returns the unplayed mark when a clock failure overtakes a later prefetched error', async () => {
+    vi.useFakeTimers();
+    const { context, sources } = mockBufferedContext();
+    const { client, mark } = await makePlannedSingle();
+    const onMark = vi.fn();
+    api.speak.mockResolvedValueOnce({ audio: wavBytes(), contentType: 'audio/wav' })
+      .mockResolvedValueOnce({ audio: wavBytes(), contentType: 'audio/wav' })
+      .mockRejectedValueOnce(new ApiError(429, 'quota', 'quota'));
+    const pending = client.speakAnchored([mark(0, 2), mark(2, 4), mark(4, 6)], new AbortController().signal, onMark).next();
+    await vi.advanceTimersByTimeAsync(0);
+    context.currentTime = 1.04;
+    await vi.advanceTimersByTimeAsync(16_100);
+    expect((await pending).value).toMatchObject({ code: 'error', mark: 's0', message: expect.stringContaining('音频播放停滞') });
+    expect(onMark.mock.calls).toEqual([['s0']]);
+    expect(sources).toHaveLength(4);
+    expect(context.decodeAudioData).toHaveBeenCalledTimes(2);
+    expect(api.speak).toHaveBeenCalledTimes(3);
     expect(vi.getTimerCount()).toBe(0);
   });
 
@@ -1093,7 +1199,7 @@ describe('PrivateBookshelfTTSClient', () => {
     castApi.speakBookCast.mockRejectedValueOnce(error);
     try {
       const result = (await read(1)).value;
-      expect(result).toEqual({ code: 'error', message: expect.stringContaining(hint) });
+      expect(result).toEqual({ code: 'error', mark: 's0', message: expect.stringContaining(hint) });
       expect(onCastStatus).toHaveBeenLastCalledWith(result?.message);
       expect(castApi.speakBookCast).toHaveBeenCalledOnce();
       expect(castApi.updateBookCastActivity.mock.calls.map(([, report]) => report.state)).toEqual(['ended']);
@@ -1306,6 +1412,26 @@ describe('PrivateBookshelfTTSClient', () => {
     } finally {
       await client.shutdown();
     }
+  });
+
+  it('retains the failed cast sentence and rate-limit deadline when clearing a drained queue', async () => {
+    vi.useFakeTimers();
+    const { context, sources } = mockBufferedContext();
+    const { client, castApi, castMark } = await makeCastClient(true);
+    const onMark = vi.fn();
+    const error = new ApiError(429, 'rate limited', 'rate_limit');
+    error.retryAtMs = Date.now() + 30_000;
+    castApi.speakBookCast.mockResolvedValueOnce({ audio: wavBytes(4), contentType: 'audio/wav' })
+      .mockRejectedValueOnce(error);
+    const result = client.speakBookCast([castMark(1), castMark(1, 1)], new AbortController().signal, onMark).next();
+    await vi.advanceTimersByTimeAsync(0);
+    context.currentTime = 4.05;
+    sources[0]?.onended?.();
+    expect((await result).value).toMatchObject({ code: 'error', mark: 's1' });
+    expect(client.playbackRetryAt).toBe(error.retryAtMs);
+    expect(onMark).toHaveBeenCalledExactlyOnceWith('s0');
+    expect(castApi.speakBookCast).toHaveBeenCalledTimes(2);
+    await client.shutdown();
   });
 
   it('reports a prefetched cast audio error when the clip is reached without retrying it', async () => {

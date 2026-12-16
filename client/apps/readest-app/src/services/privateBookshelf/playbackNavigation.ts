@@ -27,9 +27,14 @@ export async function saveCompanion(companion: Window | null | undefined) {
   return (await detail.saved) === true;
 }
 
+export type ReadingReturnOptions = { toc: boolean };
+
 export function expandNowPlaying() { window.dispatchEvent(new Event('pbs:expand')); }
 export function returnToReading(toc = false) {
-  window.dispatchEvent(new CustomEvent('pbs:read', { detail: { toc } }));
+  window.dispatchEvent(new CustomEvent<ReadingReturnOptions>('pbs:read', { detail: { toc } }));
+}
+export function focusReading(detail: ReadingReturnOptions) {
+  window.dispatchEvent(new CustomEvent<ReadingReturnOptions>('pbs:focus-reading', { detail }));
 }
 export function returnToShelf() {
   if (isCompanion()) window.parent.dispatchEvent(new Event('pbs:shelf'));

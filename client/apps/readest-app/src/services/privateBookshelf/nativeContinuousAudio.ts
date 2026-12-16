@@ -1,15 +1,13 @@
 import {
-  CLOCK_UPDATE_MS, MAX_QUEUED_CLIPS, TARGET_SECONDS,
-  type ClipEvents, type ContinuousPlayback, type ContinuousPlaybackInfo, type ContinuousState,
+  AudioRecoveryError, CLOCK_STALL_MS, CLOCK_UPDATE_MS, MAX_QUEUED_CLIPS, PLAY_CONFIRMATION_MS, TARGET_SECONDS,
+  type ClipEvents, type ContinuousPlayback, type ContinuousPlaybackInfo, type ContinuousState, type RetainedClip,
 } from './continuousAudio';
 import { emitPlaybackDiagnostic } from './playbackQuality';
 import { waitForSpeech } from './speechLookahead';
 
 const SAMPLE_RATE = 24_000;
 const BYTES_PER_FRAME = 2;
-const STALL_MS = 8_000;
 const TITLE_JOIN_MS = 1_200;
-const PLAY_CONFIRMATION_MS = 750;
 const END_TOLERANCE = 0.025;
 const MEDIA_EVENTS = ['timeupdate', 'playing', 'waiting', 'stalled', 'pause', 'ended', 'seeked', 'loadedmetadata', 'error'];
 
@@ -41,6 +39,18 @@ function wavSamples(audio: ArrayBuffer): Uint8Array<ArrayBuffer> | undefined {
     at = next;
   }
   return format ? samples : undefined;
+}
+
+// Streaming PCM arrives as 24 kHz samples, without a WAV container.
+function pcmSamples(buffer: AudioBuffer) {
+  if (buffer.numberOfChannels !== 1 || buffer.sampleRate !== SAMPLE_RATE || !buffer.length) return;
+  const channel = buffer.getChannelData(0);
+  const view = new DataView(new ArrayBuffer(channel.length * BYTES_PER_FRAME));
+  for (let i = 0; i < channel.length; i++) {
+    const value = Math.round(channel[i]! * 32768);
+    view.setInt16(i * BYTES_PER_FRAME, Math.max(-32768, Math.min(32767, value)), true);
+  }
+  return new Uint8Array(view.buffer);
 }
 
 function wavBlob(parts: BlobPart[], frames: number) {
@@ -75,6 +85,8 @@ type Clip = {
   localRate: boolean;
   events: ClipEvents;
   decodeMs: number;
+  offset?: number;
+  heard?: boolean;
   afterPlayed?: () => void;
 };
 type Span = { clip: Clip; start: number; end: number; heard: boolean; playing: boolean; measured: number };
@@ -84,6 +96,7 @@ type Block = {
   localRate: boolean;
   duration: number;
   position: number;
+  origin: number;
   resumeAt: number;
   retries: number;
   url?: string;
@@ -105,10 +118,11 @@ export class NativeContinuousAudio implements ContinuousPlayback {
   private state?: ContinuousState;
   private timer?: ReturnType<typeof setTimeout>;
   private playAttempt?: AbortController;
+  private resuming?: AbortController;
   private paused = false;
   private disposed = false;
   private updating = false;
-  private stallReported = false;
+  private adopted = false;
   private startDeadline?: number;
 
   constructor(private readonly createAudio: (url: string) => HTMLAudioElement, signal: AbortSignal,
@@ -128,7 +142,7 @@ export class NativeContinuousAudio implements ContinuousPlayback {
     const audio = this.element;
     if (!audio || audio.currentSrc !== block.url || audio.readyState < 1 || audio.seeking ||
         !Number.isFinite(audio.currentTime) || this.paused) return block.position;
-    return Math.min(block.duration, Math.max(block.position, audio.currentTime));
+    return Math.min(block.duration, Math.max(block.position, block.origin + audio.currentTime));
   }
 
   info(): ContinuousPlaybackInfo | null {
@@ -148,6 +162,32 @@ export class NativeContinuousAudio implements ContinuousPlayback {
     return queued + (block ? (block.duration - this.mediaPosition(block)) / this.rateFor(block.localRate) : 0);
   }
 
+  // Validate the entire tail before taking ownership. A partial transfer could
+  // strand a later sentence or cause both outputs to play the same samples.
+  adopt(clips: readonly RetainedClip[], completedSeconds: number): boolean {
+    const pending: Clip[] = [];
+    for (const clip of clips) {
+      const samples = clip.audio ? wavSamples(clip.audio) : pcmSamples(clip.buffer);
+      if (!samples) return false;
+      const duration = samples.length / BYTES_PER_FRAME / SAMPLE_RATE;
+      if (Math.abs(duration - clip.buffer.duration) > 2 / SAMPLE_RATE || clip.offset >= duration) return false;
+      const { localRate, events, decodeMs, offset, heard, afterPlayed } = clip;
+      const gapFrames = Math.round(clip.gap * this.rateFor(localRate) * SAMPLE_RATE);
+      pending.push({ samples, duration, localRate, gapFrames, events, decodeMs, offset, heard, afterPlayed });
+    }
+    this.paused = this.adopted = true;
+    this.completedSeconds = this.duration = completedSeconds;
+    for (const clip of pending) this.enqueue(clip);
+    return true;
+  }
+
+  appendBuffer(buffer: AudioBuffer, localRate: boolean, gap: number, events: ClipEvents) {
+    const samples = pcmSamples(buffer);
+    if (!samples) throw new AudioRecoveryError('native', events.mark);
+    this.enqueue({ samples, duration: buffer.duration, localRate, events, decodeMs: 0,
+      gapFrames: Math.round(gap * this.rateFor(localRate) * SAMPLE_RATE) });
+  }
+
   async append(audio: ArrayBuffer, localRate: boolean, gap: number, events: ClipEvents): Promise<boolean> {
     this.signal.throwIfAborted();
     const startedAt = performance.now();
@@ -155,11 +195,15 @@ export class NativeContinuousAudio implements ContinuousPlayback {
     if (!samples) return false;
     const gapFrames = Math.round(Math.max(0, gap) * this.rateFor(localRate) * SAMPLE_RATE);
     const duration = samples.length / BYTES_PER_FRAME / SAMPLE_RATE;
-    this.pending.push({ samples, gapFrames, duration, localRate, events, decodeMs: performance.now() - startedAt });
-    this.duration += duration + gapFrames / SAMPLE_RATE;
+    this.enqueue({ samples, gapFrames, duration, localRate, events, decodeMs: performance.now() - startedAt });
+    return true;
+  }
+
+  private enqueue(clip: Clip) {
+    this.pending.push(clip);
+    this.duration += clip.duration + clip.gapFrames / SAMPLE_RATE;
     if (this.holdTitle) this.startDeadline ??= performance.now() + TITLE_JOIN_MS;
     this.update();
-    return true;
   }
 
   private wake() {
@@ -208,7 +252,7 @@ export class NativeContinuousAudio implements ContinuousPlayback {
   }
 
   private startBlock() {
-    const { localRate } = this.pending[0]!;
+    const { localRate, offset = 0 } = this.pending[0]!;
     const parts: BlobPart[] = [];
     const spans: Span[] = [];
     let frames = 0;
@@ -220,19 +264,26 @@ export class NativeContinuousAudio implements ContinuousPlayback {
       const start = frames / SAMPLE_RATE;
       parts.push(clip.samples);
       frames += clip.samples.length / BYTES_PER_FRAME;
-      spans.push({ clip, start, end: frames / SAMPLE_RATE, heard: false, playing: false, measured: 0 });
+      spans.push({ clip, start, end: frames / SAMPLE_RATE, heard: !!clip.heard, playing: false, measured: clip.offset ?? 0 });
     }
     const block = this.block = {
       spans, blob: wavBlob(parts, frames), localRate, duration: frames / SAMPLE_RATE,
-      position: 0, resumeAt: 0, retries: 0,
+      position: offset, origin: 0, resumeAt: offset, retries: this.adopted ? 1 : 0,
     };
+    this.adopted = false;
     this.load(block);
   }
 
   private load(block: Block) {
     this.playAttempt?.abort();
     const oldUrl = block.url;
-    const url = block.url = URL.createObjectURL(block.blob);
+    // Safari may ignore a seek on a newly assigned Blob. Give it only the
+    // unplayed frames so a reload cannot replay the beginning of the block.
+    const frame = Math.floor(block.position * SAMPLE_RATE);
+    block.origin = frame / SAMPLE_RATE;
+    const tail = frame ? wavBlob([block.blob.slice(44 + frame * BYTES_PER_FRAME)],
+      Math.round(block.duration * SAMPLE_RATE) - frame) : block.blob;
+    const url = block.url = URL.createObjectURL(tail);
     try {
       if (this.element) {
         this.element.src = url;
@@ -244,7 +295,6 @@ export class NativeContinuousAudio implements ContinuousPlayback {
       }
       const audio = this.element;
       audio.playbackRate = this.rateFor(block.localRate);
-      if (block.resumeAt > 0) audio.currentTime = block.resumeAt;
       this.lastProgressAt = performance.now();
       this.notify('waiting');
       if (!this.disposed && !this.paused) void this.play();
@@ -253,32 +303,47 @@ export class NativeContinuousAudio implements ContinuousPlayback {
     }
   }
 
-  private async play() {
+  private async play(explicit = false) {
     const audio = this.element;
     if (!audio || !this.block || this.paused || this.disposed) return false;
     this.playAttempt?.abort();
     const attempt = this.playAttempt = new AbortController();
+    if (explicit) this.resuming = attempt;
     try {
       await waitForSpeech(Promise.resolve(audio.play()), attempt.signal);
-      return !attempt.signal.aborted && this.playAttempt === attempt;
+      return !this.paused && !attempt.signal.aborted && this.playAttempt === attempt;
     } catch (error) {
       if (attempt.signal.aborted || this.playAttempt !== attempt) return false;
-      if (error instanceof DOMException && error.name === 'NotAllowedError') this.interrupt();
-      else this.recover(error);
+      if (error instanceof DOMException &&
+          (error.name === 'NotAllowedError' || (error.name === 'AbortError' && audio.paused))) {
+        emitPlaybackDiagnostic('system_interruption');
+        this.interrupt();
+      } else this.recover(error);
       return false;
+    } finally {
+      if (this.resuming === attempt) this.resuming = undefined;
     }
   }
 
   private recover(error: unknown) {
     const block = this.block;
     if (!block || this.paused || this.disposed) return;
+    // A failed explicit resume must not leave another play() running after
+    // the controller receives false, including a racing error or timeout.
+    if (this.resuming && this.resuming === this.playAttempt) {
+      emitPlaybackDiagnostic('system_interruption');
+      this.interrupt();
+      return;
+    }
     if (block.retries >= 1) {
-      this.fail(error);
+      this.fail(new AudioRecoveryError('native', block.spans[0]?.clip.events.mark, error));
       return;
     }
     block.retries++;
     block.resumeAt = block.position;
-    try { this.load(block); } catch (loadError) { this.fail(loadError); }
+    try { this.load(block); } catch (loadError) {
+      this.fail(new AudioRecoveryError('native', block.spans[0]?.clip.events.mark, loadError));
+    }
   }
 
   private clipPosition(span: Span, position: number) {
@@ -313,15 +378,17 @@ export class NativeContinuousAudio implements ContinuousPlayback {
   }
 
   private readonly update = (event?: Event) => {
-    if (this.updating || this.disposed || this.paused) return;
+    if (this.disposed) return;
+    if (this.paused) {
+      if (event?.type === 'playing' && this.element && !this.element.paused) this.element.pause();
+      return;
+    }
+    if (this.updating) return;
     this.updating = true;
     clearTimeout(this.timer);
     try {
       if (this.block && this.element) {
         const { block, element: audio } = this;
-        if (event?.type === 'loadedmetadata' && audio.currentSrc === block.url && audio.currentTime < block.resumeAt) {
-          audio.currentTime = block.resumeAt;
-        }
         const position = this.mediaPosition(block);
         const atEnd = position >= block.duration || (audio.currentSrc === block.url && audio.ended &&
           position > block.resumeAt && position >= block.duration - END_TOLERANCE);
@@ -338,17 +405,14 @@ export class NativeContinuousAudio implements ContinuousPlayback {
           if (block.url) URL.revokeObjectURL(block.url);
           this.block = undefined;
         } else if (audio.currentSrc === block.url && audio.paused && !audio.ended &&
-            block.position > block.resumeAt && !audio.seeking) {
+            (block.position > block.resumeAt || event?.type === 'pause') && !audio.seeking) {
           this.interrupt();
           return;
         } else if (event?.type === 'error' && audio.error) {
           this.recover(new Error('audio playback failed'));
           return;
-        } else if (performance.now() - this.lastProgressAt >= STALL_MS) {
-          if (!this.stallReported) {
-            this.stallReported = true;
-            emitPlaybackDiagnostic('clock_stall');
-          }
+        } else if (performance.now() - this.lastProgressAt >= CLOCK_STALL_MS) {
+          if (!block.retries) emitPlaybackDiagnostic('clock_stall');
           this.recover(new Error('buffered audio stalled'));
           return;
         }
@@ -358,12 +422,14 @@ export class NativeContinuousAudio implements ContinuousPlayback {
         this.holdTitle = false;
         this.startDeadline = undefined;
         this.startBlock();
+        if (this.disposed || this.paused) return;
       }
       const span = this.block?.spans[0];
-      const moving = this.block && span?.playing && performance.now() - this.lastProgressAt < PLAY_CONFIRMATION_MS;
+      const moving = this.block && this.block.position > this.block.resumeAt && span?.playing &&
+        performance.now() - this.lastProgressAt < PLAY_CONFIRMATION_MS;
       this.notify(moving ? 'playing' : 'waiting');
     } catch (error) {
-      this.fail(error);
+      this.fail(this.block?.retries ? new AudioRecoveryError('native', this.block.spans[0]?.clip.events.mark, error) : error);
     } finally {
       this.updating = false;
       this.wake();
@@ -404,14 +470,18 @@ export class NativeContinuousAudio implements ContinuousPlayback {
     if (this.signal.aborted || this.disposed) return false;
     this.paused = false;
     this.lastProgressAt = performance.now();
-    if (this.block) {
+    if (this.block && this.block.position < this.block.duration) {
       this.block.resumeAt = this.block.position;
-      const playing = this.play();
+      const playing = this.play(true);
+      const attempt = this.playAttempt;
       this.update();
       try {
-        return await waitForSpeech(playing, AbortSignal.any([this.signal, AbortSignal.timeout(STALL_MS)]));
+        return await waitForSpeech(playing, AbortSignal.any([this.signal, AbortSignal.timeout(CLOCK_STALL_MS)]));
       } catch {
-        this.pause();
+        if (!this.signal.aborted && attempt === this.playAttempt && !this.paused) {
+          emitPlaybackDiagnostic('clock_stall');
+          this.interrupt();
+        }
         return false;
       }
     }

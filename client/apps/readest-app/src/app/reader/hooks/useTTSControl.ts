@@ -92,6 +92,30 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
   // replayed the current state on demand (see handleTTSSyncRequest).
   const playbackStateRef = useRef<'playing' | 'paused' | 'stopped'>('stopped');
   const [ttsController, setTtsController] = useState<TTSController | null>(null);
+  const [playbackFailure, setPlaybackFailure] = useState<string>();
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const update = () => {
+      clearTimeout(timer);
+      const failure = ttsController?.playbackFailure;
+      if (!failure) return setPlaybackFailure(undefined);
+      const left = Math.ceil((failure.retryAt - Date.now()) / 1000);
+      if (left > 0) {
+        setPlaybackFailure(left + ' 秒后可重试 · ' + failure.message.split('。')[0]);
+        timer = setTimeout(update, 1000);
+      } else {
+        setPlaybackFailure(failure.retryAt ? '现在可点播放重试 · ' + failure.message.split('。')[0] : failure.message);
+      }
+    };
+    update();
+    ttsController?.addEventListener('tts-playback-failure', update);
+    document.addEventListener('visibilitychange', update);
+    return () => {
+      clearTimeout(timer);
+      ttsController?.removeEventListener('tts-playback-failure', update);
+      document.removeEventListener('visibilitychange', update);
+    };
+  }, [ttsController]);
   const [ttsClientsInited, setTtsClientsInitialized] = useState(false);
   const [, setSupportsPlaybackInfo] = useState(false);
   const followPlayback = useCallback(async (navigate: () => unknown, virtual = false) => {
@@ -1364,6 +1388,7 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
   return {
     isPlaying,
     isPaused,
+    playbackFailure,
     isWaiting: isWaiting && ttsController !== null,
     ttsLang,
     ttsClientsInited,

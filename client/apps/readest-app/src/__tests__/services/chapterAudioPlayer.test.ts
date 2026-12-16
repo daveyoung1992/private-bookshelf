@@ -209,6 +209,36 @@ describe('ChapterAudioPlayer', () => {
     expect(revokeObjectURL).toHaveBeenCalledExactlyOnceWith('blob:chapter-audio');
   });
 
+  it.each(['reopen', 'fallback'])('keeps the latest seek while waiting for %s', async mode => {
+    const parts = makeParts([{ seconds: 6, sentence: 0 }]);
+    const audio = makeAudio();
+    const session = { activity: vi.fn(async () => undefined) } as unknown as PlaybackSession;
+    const gate = Promise.withResolvers<void>();
+    const media = makeMedia(parts);
+    const source = mode === 'reopen' ? {
+      ...media, reopen: async () => { await gate.promise; return makeMedia(parts); },
+    } : {
+      ...media, audio: { url: 'blob:first', release: vi.fn(), fallback: async () => { await gate.promise; return media.audio; } },
+    };
+    const player = new ChapterAudioPlayer(session, source, () => audio.element, 1, vi.fn(), vi.fn());
+    const controller = new AbortController();
+    const running = player.run(controller.signal);
+    audio.emit('playing');
+    audio.setPosition(1);
+    if (mode === 'reopen') {
+      player.pause();
+      audio.emit('pause');
+      vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 360_000);
+      void player.resume();
+    } else audio.emit('error');
+    expect(player.seek(2)).toBe(true);
+    expect(player.seek(4)).toBe(true);
+    gate.resolve();
+    await vi.waitFor(() => expect(audio.element.currentTime).toBe(4));
+    controller.abort();
+    await expect(running).rejects.toMatchObject({ name: 'AbortError' });
+  });
+
   it('reacquires an expired lease before resuming, preserving the media offset', async () => {
     const parts = makeParts([{ seconds: 6, sentence: 0 }]);
     const audio = makeAudio();

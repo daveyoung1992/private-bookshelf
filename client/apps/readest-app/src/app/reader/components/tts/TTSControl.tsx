@@ -120,7 +120,7 @@ const TTSControl: React.FC<TTSControlProps> = ({ bookKey, gridInsets }) => {
           session starts, before the TTS clients finish initializing. */}
       {isPrivateReader ? (
         <GlobalPlayback bookKey={bookKey} tts={tts} mounted={miniPlayerMounted}
-          visible={away || miniPlayerVisible} gridInsets={gridInsets} expand={handleExpand} stop={handleStop} />
+          visible={away || miniPlayerVisible || !!tts.playbackFailure} gridInsets={gridInsets} expand={handleExpand} stop={handleStop} />
       ) : miniPlayerMounted && (
         <TTSMiniPlayer
           bookKey={bookKey}
@@ -143,6 +143,7 @@ const TTSControl: React.FC<TTSControlProps> = ({ bookKey, gridInsets }) => {
       {tts.ttsClientsInited && showPlayerSheet && portal(
         <TTSPlayerSheet
           bookKey={bookKey}
+          playbackFailure={tts.playbackFailure}
           isOpen={showPlayerSheet}
           ttsLang={tts.ttsLang}
           isPlaying={tts.isPlaying}

@@ -4,7 +4,7 @@ import type { PrivateBookshelfApi, TtsAccountConfig, TtsAccountConfigInput, TtsB
 import { useAiRead } from './AdminAiState';
 import { AdminConfigDisclosure, AdminConfigField, AdminConfigForm, AdminCredentialField, configText } from './AdminProviderConfig';
 import { ttsGenders, ttsVisibility } from './AdminTtsGroupEditor';
-import { AdminTtsFeedback, ttsBillingLabel, ttsGroupHref } from './AdminTtsUi';
+import { AdminTtsFeedback, AdminTtsPreviewButton, ttsBillingLabel, ttsGroupHref, type PreviewStatus } from './AdminTtsUi';
 
 const providerLabels = {
   azure: 'Azure Speech', qwen: 'Qwen TTS', fish: 'Fish Audio', speechify: 'Speechify', mock: 'Mock',
@@ -195,10 +195,10 @@ function VoiceConfigForm({ voice, disabled, save, close }: {
   </AdminConfigForm>;
 }
 
-export function AdminTtsVoiceCatalog({ voices, disabled, previewBusy, onSave, onPreview, onCreateVoice, onEditVoice }: {
+export function AdminTtsVoiceCatalog({ voices, disabled, activePreview, onSave, onPreview, onCreateVoice, onEditVoice }: {
   voices: CatalogVoice[];
   disabled: boolean;
-  previewBusy: boolean;
+  activePreview?: PreviewStatus;
   onSave: (id: string, visibility: TtsVisibility) => void;
   onPreview: (id: string, label: string) => void;
   onCreateVoice: (input: NewVoiceInput) => Promise<boolean>;
@@ -254,8 +254,8 @@ export function AdminTtsVoiceCatalog({ voices, disabled, previewBusy, onSave, on
                 voiceEditButton.current = event.currentTarget;
                 setEditingVoice(editingVoice === voice.id ? undefined : voice.id);
               }}>编辑音色</button>
-            <button type='button' className='pbs-admin-button' disabled={disabled || previewBusy || !voice.available}
-              aria-label={`试听 ${voice.label}`} onClick={() => onPreview(voice.id, voice.label)}>试听</button>
+            <AdminTtsPreviewButton label={voice.label} phase={activePreview?.id === voice.id ? activePreview.phase : undefined}
+              disabled={disabled || !voice.available} onClick={() => onPreview(voice.id, voice.label)} />
           </div></td>
         </tr>
         {editingVoice === voice.id && <tr><td colSpan={6}>

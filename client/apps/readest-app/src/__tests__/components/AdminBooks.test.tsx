@@ -1,7 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import type { ComponentProps } from 'react';
 import { afterEach, expect, test, vi } from 'vitest';
-import { BookDetail } from '@/components/privateBookshelf/AdminBooks';
+import { AdminBooks, BookDetail } from '@/components/privateBookshelf/AdminBooks';
 import type { AdminBook } from '@/services/privateBookshelf';
 
 type BookDetailProps = ComponentProps<typeof BookDetail>;
@@ -33,6 +33,17 @@ function props(overrides: Partial<BookDetailProps> = {}): BookDetailProps {
 const button = (name: string) => screen.getByRole('button', { name });
 
 afterEach(cleanup);
+
+test('bounds the library rows and resets pagination on filter changes', async () => {
+  const books = Array.from({ length: 65 }, (_, i) => ({ ...book, id: String(i), title: '书目' + i }));
+  render(<AdminBooks books={books} categories={[]} />);
+  expect(screen.getAllByRole('row')).toHaveLength(31);
+  fireEvent.click(button('下一页'));
+  expect(screen.getByRole('link', { name: '书目30' })).toBeTruthy();
+  fireEvent.change(screen.getByRole('searchbox'), { target: { value: '书目0' } });
+  expect(await screen.findByRole('link', { name: '书目0' })).toBeTruthy();
+  expect(screen.queryByText('下一页')).toBeNull();
+});
 
 test('shows the summary by default and keeps edited fields through a failed save and retry', async () => {
   const update = vi.fn<BookDetailProps['update']>().mockRejectedValueOnce(new Error('save failed'));

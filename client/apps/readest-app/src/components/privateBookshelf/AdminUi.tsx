@@ -25,6 +25,24 @@ export function AdminStatus({ active, children, warning }: { active: boolean; ch
   return <span className={`pbs-admin-status${warning ? ' warning' : active ? ' active' : ''}`}>{children}</span>;
 }
 
+// Slice data before building row controls, cover loaders and dialogs.
+export function useAdminPage<T>(items: readonly T[], filterKey: string) {
+  const size = 30;
+  const [selection, select] = useState({ filterKey, index: 0 });
+  if (selection.filterKey !== filterKey) select({ filterKey, index: 0 });
+  const pages = Math.ceil(items.length / size);
+  const index = selection.filterKey === filterKey ? Math.max(0, Math.min(selection.index, pages - 1)) : 0;
+  const pageRows = items.slice(index * size, (index + 1) * size);
+  const pagination = pages > 1 && <div className='pbs-admin-actions'>
+    <Button type='button' className='pbs-admin-button' disabled={!index}
+      onClick={() => select({ filterKey, index: index - 1 })}>上一页</Button>
+    <span role='status'>第 {index + 1} / {pages} 页 · 共 {items.length} 项</span>
+    <Button type='button' className='pbs-admin-button' disabled={index + 1 >= pages}
+      onClick={() => select({ filterKey, index: index + 1 })}>下一页</Button>
+  </div>;
+  return { pageRows, pagination };
+}
+
 export function AdminTable({ headings, children }: { headings: string[]; children: ReactNode }) {
   // Keep real headers, row components, disclosure panels and form controls mounted across resizes.
   const labels = Object.fromEntries(headings.map((heading, index) => [`--col-${index + 1}`, JSON.stringify(heading)]));

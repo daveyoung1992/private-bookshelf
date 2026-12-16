@@ -45,6 +45,7 @@ function installNetworkPolicy(apiOrigin: string) {
 export default function ReaderHost({ bookId }: { bookId?: string } = {}) {
   const [hash, setHash] = useState('');
   const [error, setError] = useState('');
+  const [speechStatus, setSpeechStatus] = useState('');
   const [canReopen, setCanReopen] = useState(false);
 
   useEffect(() => {
@@ -134,7 +135,7 @@ export default function ReaderHost({ bookId }: { bookId?: string } = {}) {
         enableBookCast: true,
         initialVoiceId: snapshot.voiceId,
         onVoiceChanged: (voiceId) => snapshot.saveVoice(voiceId),
-        onCastStatus: (message) => { if (!signal.aborted) setError(message); },
+        onCastStatus: (message) => { if (!signal.aborted) setSpeechStatus(message); },
         onAudioStarted: () => {
           if (!bookKey || signal.aborted) return;
           const reader = useReaderStore.getState();
@@ -251,7 +252,7 @@ export default function ReaderHost({ bookId }: { bookId?: string } = {}) {
     <EnvProvider>
       <Providers>
         <Reader ids={hash} />
-        {error && <p className='alert fixed bottom-4 left-4 z-50 w-auto' role='status'>{error}</p>}
+        {(error || speechStatus) && <p className='alert fixed bottom-4 left-4 z-50 w-auto' role='status'>{error || speechStatus}</p>}
       </Providers>
     </EnvProvider>
   );

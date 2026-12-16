@@ -242,7 +242,7 @@ export class TTSMediaBridge {
           this.#starting || controller.isResumingPlayback?.()) {
         emitPlaybackDiagnostic('system_interruption');
         this.#endSkip();
-        void controller.pause().catch(() => undefined);
+        void controller.pause('system').catch(() => undefined);
       }
     };
     const refresh = () => {
@@ -519,6 +519,10 @@ export class TTSMediaBridge {
     }
     if (webSession) {
       try {
+        if (this.#meta?.privateWebPlayback && ctrl.state === 'waiting' && webSession.playbackState === 'playing') {
+          this.#clearPositionState(webSession);
+          return;
+        }
         webSession.playbackState = playing ? 'playing' : 'paused';
         const rate = info.playbackRate ?? 1;
         webSession.setPositionState?.({
@@ -570,6 +574,10 @@ export class TTSMediaBridge {
     if (mediaSession instanceof TauriMediaSession) {
       await mediaSession.updatePlaybackState({ playing: ctrl.state === 'playing' });
     } else {
+      // A handoff has no Media Session buffering state. Keep the Pause action
+      // available until a real interruption, failure or user pause arrives.
+      if (!ctrl.terminated && this.#meta?.privateWebPlayback && ctrl.state === 'waiting' &&
+          mediaSession.playbackState === 'playing') return;
       mediaSession.playbackState = ctrl.state === 'playing' ? 'playing' : 'paused';
     }
   }

@@ -18,7 +18,7 @@ import {
   type PrivateBookshelfApi,
 } from '@/services/privateBookshelf';
 import { bookHref } from './AdminBooks';
-import { AdminEmpty, AdminStatus, matchesSearch } from './AdminUi';
+import { AdminEmpty, AdminStatus, matchesSearch, useAdminPage } from './AdminUi';
 import { CastAuditionDialog, CastDialog, CastVoicePicker, CastVoiceStyles } from './AdminCastVoice';
 import {
   assignmentValue,
@@ -60,6 +60,7 @@ type AuditionState = {
 
 const FALLBACK_KEY = '__fallback__';
 const REBASE_KEY = '__rebase__';
+const SYNC_KEY = '__sync__';
 
 function rowKey(characterId: string | null) {
   return characterId ?? NARRATION_KEY;
@@ -156,6 +157,7 @@ export function AdminBookCast({
   const [confirmError, setConfirmError] = useState('');
   const [needsCastSync, setNeedsCastSync] = useState(false);
   const suggestionRequest = useRef<AbortController | null>(null);
+  const operating = useRef(false);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -347,15 +349,10 @@ export function AdminBookCast({
   const summary = data
     ? `已分析 ${analyzedChapters.length}${totalChapters === undefined ? '' : ` / ${totalChapters}`} 章 · ${data.characters.length} 位角色`
     : '';
-  const shownCharacters =
-    data?.characters.filter((character) =>
-      matchesSearch(
-        search,
-        character.name,
-        ...(character.aliases ?? []),
-        ...(character.personality ?? []),
-      ),
-    ) ?? [];
+  const shownCharacters = useMemo(() => data?.characters.filter((character) =>
+    matchesSearch(search, character.name, ...(character.aliases ?? []), ...(character.personality ?? [])),
+  ) ?? [], [data?.characters, search]);
+  const { pageRows, pagination } = useAdminPage(shownCharacters, search);
   const outdated = new Set(data?.outdated_voice_roles ?? []);
   const suggestionById = suggested?.assignments ?? new Map<string, string>();
   const suggestionHint =
@@ -419,7 +416,7 @@ export function AdminBookCast({
   }
 
   function requestReload() {
-    if (loading) return;
+    if (loading || operating.current) return;
     if (dirty) {
       setConfirmError('');
       setConfirm('reload');
@@ -484,23 +481,30 @@ export function AdminBookCast({
   }
 
   async function retrySync() {
-    if (!data || !form || anyBusy || loading) return;
+    if (!data || !form || operating.current || loading) return;
+    operating.current = true;
+    setSavingKey(SYNC_KEY);
     setError('');
     setNotice('');
-    const message = await syncLatestPreservingEdits();
-    if (message) {
-      setNeedsCastSync(false);
-      setRowErrors({});
-      setFallbackError('');
-      setConfirmError('');
-      setNotice(message);
-    } else {
-      setError('暂时无法读取最新配音表，请稍后重试；你的未保存修改仍保留。');
+    try {
+      const message = await syncLatestPreservingEdits();
+      if (message) {
+        setNeedsCastSync(false);
+        setRowErrors({});
+        setFallbackError('');
+        setConfirmError('');
+        setNotice(message);
+      } else {
+        setError('暂时无法读取最新配音表，请稍后重试；你的未保存修改仍保留。');
+      }
+    } finally {
+      operating.current = false;
+      setSavingKey(null);
     }
   }
 
   async function saveRow(characterId: string | null) {
-    if (!data?.analysis_revision_id || !form || anyBusy || loading || staleOnly) return;
+    if (!data?.analysis_revision_id || !form || operating.current || loading || staleOnly) return;
     const key = rowKey(characterId);
     const name = roleName(data.characters, characterId);
     const voiceId =
@@ -518,10 +522,11 @@ export function AdminBookCast({
       setRowErrors((current) => ({ ...current, [key]: '请先保存旁白音色，再保存角色配音。' }));
       return;
     }
+    operating.current = true;
+    setSavingKey(key);
     suggestionRequest.current?.abort();
     suggestionRequest.current = null;
     setSuggestionPending(false);
-    setSavingKey(key);
     setError('');
     setNotice('');
     setRowErrors((current) => {
@@ -566,20 +571,22 @@ export function AdminBookCast({
               : message,
       }));
     } finally {
+      operating.current = false;
       setSavingKey(null);
     }
   }
 
   async function saveFallback() {
-    if (!data?.analysis_revision_id || !form || anyBusy || loading || staleOnly) return;
+    if (!data?.analysis_revision_id || !form || operating.current || loading || staleOnly) return;
     if (expected === null) {
       setFallbackError('请先保存旁白音色，再设置换声。');
       return;
     }
+    operating.current = true;
+    setSavingKey(FALLBACK_KEY);
     suggestionRequest.current?.abort();
     suggestionRequest.current = null;
     setSuggestionPending(false);
-    setSavingKey(FALLBACK_KEY);
     setError('');
     setNotice('');
     setFallbackError('');
@@ -604,18 +611,20 @@ export function AdminBookCast({
       const reconciled = await reconcileAfterConflict(failure);
       setFallbackError(reconciled ?? castError(failure, '换声设置未保存，请重试。'));
     } finally {
+      operating.current = false;
       setSavingKey(null);
     }
   }
 
   async function rebaseDraft() {
-    if (!data || !form || anyBusy || loading || !validForm) return;
+    if (!data || !form || operating.current || loading || !validForm) return;
     const input = draftInput(data, form);
     if (!input) return;
+    operating.current = true;
+    setSavingKey(REBASE_KEY);
     suggestionRequest.current?.abort();
     suggestionRequest.current = null;
     setSuggestionPending(false);
-    setSavingKey(REBASE_KEY);
     setError('');
     setNotice('');
     try {
@@ -631,16 +640,18 @@ export function AdminBookCast({
       const reconciled = await reconcileAfterConflict(failure);
       setError(reconciled ?? castError(failure, '按当前分析重新保存未完成，请重试。'));
     } finally {
+      operating.current = false;
       setSavingKey(null);
     }
   }
 
   async function publishDraft() {
-    if (!data?.draft || data.draft.stale_reason !== null || anyBusy || loading) return;
+    if (!data?.draft || data.draft.stale_reason !== null || operating.current || loading) return;
+    operating.current = true;
+    setPublishing(true);
     suggestionRequest.current?.abort();
     suggestionRequest.current = null;
     setSuggestionPending(false);
-    setPublishing(true);
     setConfirmError('');
     try {
       const next = await api.adminPublishBookCast(book.id, data.draft.id);
@@ -655,6 +666,7 @@ export function AdminBookCast({
       const reconciled = await reconcileAfterConflict(failure);
       setConfirmError(reconciled ?? castError(failure, '发布配音未完成，请重试。'));
     } finally {
+      operating.current = false;
       setPublishing(false);
     }
   }
@@ -729,6 +741,7 @@ export function AdminBookCast({
         hint={[providerHint, hint].filter(Boolean).join(' ')}
         error={rowErrors[rowKey(id)]}
         busy={interactionBusy}
+        saving={savingKey === rowKey(id)}
         dirty={current !== value}
         canSave={canSaveRow(id, value)}
         onChange={(next) => (id === null ? selectNarration(next) : selectCharacter(id, next))}
@@ -820,7 +833,7 @@ export function AdminBookCast({
           >
             <LuPlay size={17} aria-hidden='true' />
           </button>
-          {isDirty && (
+          {(isDirty || saving) && (
             <button
               type='button'
               className='pbs-cast-icon save'
@@ -898,16 +911,17 @@ export function AdminBookCast({
               type='button'
               className='pbs-admin-button'
               disabled={loading || anyBusy}
+              aria-busy={savingKey === SYNC_KEY || undefined}
               onClick={() => void retrySync()}
             >
-              保留修改并重新读取最新绑定
+              {savingKey === SYNC_KEY ? '正在读取最新绑定…' : '保留修改并重新读取最新绑定'}
             </button>
           )}
           {error && (
             <button
               type='button'
               className='pbs-admin-button'
-              disabled={loading}
+              disabled={loading || anyBusy}
               onClick={requestReload}
             >
               {dirty ? '放弃修改并重新读取' : '重新读取配音表'}
@@ -1049,13 +1063,14 @@ export function AdminBookCast({
                       <span>操作</span>
                     </div>
                     {renderRow(null)}
-                    {shownCharacters.map((character) => renderRow(character))}
+                    {pageRows.map((character) => renderRow(character))}
                     {!shownCharacters.length && (
                       <p className='pbs-cast-empty' role='status'>
                         未找到匹配的角色。
                       </p>
                     )}
                   </div>
+                  {pagination}
 
                   <details className='pbs-cast-disclosure'>
                     <summary>

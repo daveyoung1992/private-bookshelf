@@ -15,6 +15,7 @@ import {
 } from 'react-icons/md';
 import {
   AudioLines,
+  BookOpen,
   Check,
   ChevronDown,
   ChevronLeft,
@@ -98,6 +99,7 @@ type TTSPlayerSheetProps = {
   ttsLang: string;
   isPlaying: boolean;
   isWaiting?: boolean;
+  playbackFailure?: string;
   hasTimeline: boolean;
   timeoutOption: number;
   timeoutTimestamp: number;
@@ -140,6 +142,7 @@ const TTSPlayerSheet = ({
   ttsLang,
   isPlaying,
   isWaiting,
+  playbackFailure,
   hasTimeline,
   timeoutOption,
   timeoutTimestamp,
@@ -365,9 +368,15 @@ const TTSPlayerSheet = ({
         {privateMain ? <ChevronDown size={24} /> : <ChevronLeft size={22} className='rtl:rotate-180' />}
       </button>
       {privateMain ? (
-        <strong className='text-center' role='status'>
-          {isWaiting ? '正在准备朗读' : isPlaying ? '正在朗读' : '朗读已暂停'}
-        </strong>
+        playbackFailure ? (
+          <p role='alert' className='whitespace-pre-wrap text-center text-sm font-semibold text-error [overflow-wrap:anywhere]'>
+            {playbackFailure}
+          </p>
+        ) : (
+          <strong className='text-center' role='status'>
+            {isWaiting ? '正在准备朗读' : isPlaying ? '正在朗读' : '朗读已暂停'}
+          </strong>
+        )
       ) : (
         <h2 className='text-center text-base font-bold'>{subpageTitle}</h2>
       )}
@@ -460,6 +469,11 @@ const TTSPlayerSheet = ({
               <p className='mt-1 truncate text-sm text-[color:var(--player-muted)]'>
                 {[sectionLabel && book?.title, book?.author].filter(Boolean).join(' · ')}
               </p>
+              <button type='button'
+                className='btn mt-3 min-h-11 rounded-full border-0 bg-[var(--player-accent)] px-5 text-white shadow-none hover:bg-[#0c5142]'
+                onClick={() => { onClose(); returnToReading(); }}>
+                <BookOpen size={18} aria-hidden='true' />回到原文
+              </button>
             </div>
           )}
           {!isPrivateMode && (

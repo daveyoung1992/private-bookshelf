@@ -205,7 +205,8 @@ try {
     const audio = admin.waitForResponse((response) => response.url().endsWith('/cast/preview') && response.request().method() === 'POST');
     await audition.getByRole('button', { name: /^(试听|重新试听)$/ }).click();
     assert.equal((await audio).status(), 200);
-    await audition.locator('audio').waitFor();
+    assert.equal(await audition.locator('audio[controls]').count(), 0);
+    await audition.getByText('正在生成试听音频…').waitFor({ state: 'hidden' });
     const stop = audition.getByRole('button', { name: '停止', exact: true });
     if (await stop.count()) await stop.click();
   }

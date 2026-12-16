@@ -80,6 +80,52 @@ const speakAll = (batch: ReturnType<typeof captureBatches>[number]) => {
 afterEach(() => unregisterPrivateBookshelfTTSClient());
 
 describe('private controller continuous marks', () => {
+  it.each(['single', 'cast'] as const)('keeps %s errors visible and respects the remaining cooldown', async (mode) => {
+    const { client, controller, initialSSML } = await setup(mode, '<p>继续朗读。</p>');
+    const retryAt = Date.now() + 15000;
+    const run = vi.spyOn(client, mode === 'cast' ? 'speakBookCast' : 'speakAnchored');
+    run.mockImplementation(async function* (marks: CastMark[]): AsyncGenerator<TTSMessageEvent> {
+      client.playbackRetryAt = retryAt;
+      yield { code: 'error', message: '服务正忙', mark: marks[0]?.mark };
+    });
+    try {
+      await controller.speak(initialSSML!);
+      await vi.waitFor(() => expect(controller.state).toBe('stop-paused'));
+      expect(controller.playbackFailure).toEqual({ message: '服务正忙', retryAt });
+      controller.refreshAfterForeground();
+      await controller.start();
+      expect(run).toHaveBeenCalledOnce();
+      const now = vi.spyOn(Date, 'now').mockReturnValue(retryAt + 1);
+      try {
+        expect(run).toHaveBeenCalledOnce();
+        await controller.start();
+        await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(2));
+      } finally {
+        now.mockRestore();
+      }
+      await controller.stop();
+      expect(controller.playbackFailure).toBeUndefined();
+    } finally {
+      await controller.shutdown();
+    }
+  });
+
+  it('distinguishes an unsuccessful resume from a manual pause', async () => {
+    const { client, controller } = await setup('single', '<p>继续朗读。</p>');
+    try {
+      controller.state = 'playing';
+      await controller.pause();
+      expect(controller.playbackFailure).toBeUndefined();
+      vi.mocked(client.resume).mockResolvedValueOnce(false);
+      await controller.start();
+      expect(controller.playbackFailure?.message).toContain('未能恢复');
+      await controller.start();
+      expect(controller.playbackFailure).toBeUndefined();
+    } finally {
+      await controller.shutdown();
+    }
+  });
+
   it('uses engine state, preserves pause on foreground and resumes the same batch', async () => {
     const clock = { position: 4.25, duration: 8.5, playbackRate: 1.25, measuredFraction: 1 };
     const { client, controller, initialSSML, positions } = await setup(

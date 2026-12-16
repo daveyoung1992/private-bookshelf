@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Disclosure, DisclosureButton, DisclosurePanel } from '@headlessui/react';
+import { Button, Disclosure, DisclosureButton, DisclosurePanel } from '@headlessui/react';
 import { VoiceCatalog } from './VoiceCatalog';
-import { trackPreview } from '@/services/privateBookshelf/previewAudio';
+import { usePreviewClip } from './AdminTtsUi';
 import { ApiError, type BookCastAdmin, type PrivateBookshelfApi } from '@/services/privateBookshelf';
 import {
   readingPlanAdmin,
@@ -124,19 +124,6 @@ function PlanScope({ page, characters, disabled, onAnalyze, onDiff }: {
   </fieldset>;
 }
 
-function AuditionPlayer({ clip }: { clip: { blob: Blob; position: number } }) {
-  const [url, setUrl] = useState<string>();
-  useEffect(() => {
-    const nextUrl = URL.createObjectURL(clip.blob);
-    setUrl(nextUrl);
-    return () => URL.revokeObjectURL(nextUrl);
-  }, [clip]);
-  return <div className='pbs-admin-inset pbs-admin-stack'>
-    <strong>片段 {clip.position + 1} 试听</strong>
-    <audio controls style={{ width: '100%' }} onPlay={event => trackPreview(event.currentTarget)} aria-label='朗读计划试听' src={url} />
-  </div>;
-}
-
 type Editing = { page: ReadingPlanPage; part: ReadingPlanPart; pronunciation?: ReadingPlanPronunciation };
 
 export function AdminReadingPlan({ api, bookId, cast, initialJobId, onAudioChange }: {
@@ -154,13 +141,13 @@ export function AdminReadingPlan({ api, bookId, cast, initialJobId, onAudioChang
   const [editing, setEditing] = useState<Editing>();
   const [preview, setPreview] = useState<{ diff: ReadingPlanDiff; requestId: string }>();
   const [voice, setVoice] = useState('');
-  const [clip, setClip] = useState<{ blob: Blob; position: number }>();
+  const audition = usePreviewClip();
+  const stopAudition = audition.stop;
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [audioJobId, setAudioJobId] = useState<string>();
   const pageRequest = useRef<AbortController | undefined>(undefined);
-  const auditionRequest = useRef<AbortController | undefined>(undefined);
   const operating = useRef(false);
   const requestIds = useRef(new Map<string, { key: string; id: string }>());
   const load = useCallback(() => {
@@ -169,10 +156,10 @@ export function AdminReadingPlan({ api, bookId, cast, initialJobId, onAudioChang
     pageRequest.current = controller;
     return client.chapter(chapter, offset, controller.signal);
   }, [client, chapter, offset]);
-  useEffect(() => () => {
-    pageRequest.current?.abort();
-    auditionRequest.current?.abort();
-  }, []);
+  useEffect(() => {
+    stopAudition();
+    return () => pageRequest.current?.abort();
+  }, [client, stopAudition]);
   const { data, error: loadError, loading, refresh } = useAiRead(load, '暂时无法读取朗读计划。');
   const page = data?.chapter_ordinal === chapter && data.offset === offset ? data : undefined;
   const disabled = busy || loading || !!loadError || !page;
@@ -202,7 +189,7 @@ export function AdminReadingPlan({ api, bookId, cast, initialJobId, onAudioChang
       if (failure instanceof ApiError && failure.status === 409) {
         setEditing(undefined);
         setPreview(undefined);
-        setClip(undefined);
+        stopAudition();
         setError('朗读计划、草稿或任务状态有冲突。请核对刷新后的数据再操作。');
         await refresh();
       } else {
@@ -219,7 +206,7 @@ export function AdminReadingPlan({ api, bookId, cast, initialJobId, onAudioChang
     setChapter(nextChapter);
     setChapterInput(String(nextChapter));
     setOffset(nextOffset);
-    setClip(undefined);
+    stopAudition();
     setError('');
     setNotice('');
   }
@@ -228,19 +215,23 @@ export function AdminReadingPlan({ api, bookId, cast, initialJobId, onAudioChang
     return run(async () => {
       const result = await client.annotations(page, [operation]);
       setEditing(undefined);
-      setClip(undefined);
+      stopAudition();
       return `已保存标音草稿，影响 ${result.affected_chapters.length} 章。`;
     }, '标音草稿未保存，请核对原文、拼音及修订。');
   }
 
-  function audition(page: ReadingPlanPage, position: number) {
-    return run(async () => {
-      const controller = new AbortController();
-      auditionRequest.current = controller;
-      setClip(undefined);
-      const blob = await client.audition(page, position, voiceId, controller.signal);
-      if (!controller.signal.aborted) setClip({ blob, position });
-    }, '试听请求未完成。再次发起前请核对用量。');
+  function startAudition(page: ReadingPlanPage, position: number) {
+    audition.toggle(String(position), async (signal) => {
+      try {
+        return await client.audition(page, position, voiceId, signal);
+      } catch (failure) {
+        if (!signal.aborted && failure instanceof ApiError && failure.status === 409) await refresh();
+        throw failure;
+      }
+    }, {
+      requestError: (failure) => aiError(failure, '试听请求未完成。再次发起前请核对用量。'),
+    });
+    return Promise.resolve(true);
   }
 
   const wantedChapter = Number(chapterInput);
@@ -257,11 +248,12 @@ export function AdminReadingPlan({ api, bookId, cast, initialJobId, onAudioChang
       </label>
       <button type='submit' className='pbs-admin-button' disabled={disabled || !validChapter}>查看章节</button>
       <button type='button' className='pbs-admin-button' disabled={busy || loading} onClick={() => {
-        setClip(undefined);
+        stopAudition();
         void refresh();
       }}>刷新朗读计划</button>
     </form>
     <AudioFeedback loading={loading} error={loadError || (!editing && !preview ? error : '')} notice={notice} />
+    {audition.error && <p role='alert' className='pbs-admin-message error'>{audition.error}</p>}
     {audioJobId && <a href={`${audioJobsHref(bookId)}/${encodeURIComponent(audioJobId)}`}>查看计划音频任务</a>}
     {analysisJobId && <PlanAnalysisJob key={analysisJobId} client={client} id={analysisJobId} refreshPlan={refresh} />}
     {page && <>
@@ -289,15 +281,14 @@ export function AdminReadingPlan({ api, bookId, cast, initialJobId, onAudioChang
         <DisclosurePanel>
           {({ close }) => <div style={{ display: 'flex', height: 'clamp(290px, 48dvh, 500px)' }}>
             <VoiceCatalog voices={cast?.voice_options ?? []} mode='plan' current={voiceId} value={voiceId}
-              onSelect={id => { setClip(undefined); setVoice(id); close(); }}>
+              onSelect={id => { stopAudition(); setVoice(id); close(); }}>
               <button type='button' className='pbs-admin-button' onClick={() => {
-                setClip(undefined); setVoice(''); close();
+                stopAudition(); setVoice(''); close();
               }}>当前配音或默认音色</button>
             </VoiceCatalog>
           </div>}
         </DisclosurePanel>
       </Disclosure>}
-      {clip && <AuditionPlayer clip={clip} />}
       {page.parts.length ? <AdminTable headings={['片段与角色', '原文', '标音', '操作']}>
         {page.parts.map((part) => <tr key={`${page.content_hash}:${page.chapter_ordinal}:${page.generation}:${page.draft_id}:${part.position}`}>
           <td>片段 {part.position + 1}<br />{part.source === 'heading' ? '标题' : '正文'} [{part.start}, {part.end})<br />
@@ -319,9 +310,19 @@ export function AdminReadingPlan({ api, bookId, cast, initialJobId, onAudioChang
               setError('');
               setEditing({ page, part });
             }}>新增标音</button>
-            <ConfirmAction label='试听' confirm='确认付费试听' disabled={disabled} onConfirm={() => audition(page, part.position)}>
+            {audition.active?.id === String(part.position) ? (
+              audition.active.phase === 'ready' ? (
+                <Button type='button' className='pbs-admin-button' onClick={audition.retry}>播放试听</Button>
+              ) : (
+                <Button type='button' className='pbs-admin-button' aria-label='停止试听'
+                  aria-busy={audition.active.phase === 'loading'} onClick={stopAudition}>
+                  {audition.active.phase === 'loading' ? '生成中 · 停止' : '试听中 · 停止'}
+                </Button>
+              )
+            ) : <ConfirmAction label='试听' confirm='确认付费试听' disabled={disabled}
+              onConfirm={() => startAudition(page, part.position)}>
               本次试听会发起一次实际合成并计入供应商用量。
-            </ConfirmAction>
+            </ConfirmAction>}
           </div></td>
         </tr>)}
       </AdminTable> : <AdminEmpty>本页暂无朗读片段。</AdminEmpty>}
@@ -339,7 +340,7 @@ export function AdminReadingPlan({ api, bookId, cast, initialJobId, onAudioChang
           const id = requestId('rollback', [readingPlanBase(page), page.chapter_ordinal, page.generation, target]);
           await client.rollback(page, target, id);
           requestIds.current.delete('rollback');
-          setClip(undefined);
+          stopAudition();
           await onAudioChange();
           return '已回滚本章朗读计划。';
         }, '回滚未完成，请核对当前计划。')}>
@@ -353,7 +354,7 @@ export function AdminReadingPlan({ api, bookId, cast, initialJobId, onAudioChang
       close={() => { setError(''); setPreview(undefined); }} apply={() => run(async () => {
         const result = await client.apply(preview.diff.diff_id, preview.requestId);
         setPreview(undefined);
-        setClip(undefined);
+        stopAudition();
         setAudioJobId(result.job_id ?? undefined);
         await onAudioChange();
         return result.job_id ? '已提交计划音频任务。' : '朗读计划已更新。';
