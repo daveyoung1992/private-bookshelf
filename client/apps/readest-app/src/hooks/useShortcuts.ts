@@ -38,6 +38,9 @@ const useShortcuts = (actions: KeyActionHandlers, dependencies: React.Dependency
   };
 
   const unifiedHandleKeyDown = (event: KeyboardEvent | MessageEvent) => {
+    if (document.documentElement.dataset['pbsAway'] || event.defaultPrevented) return;
+    if (event instanceof KeyboardEvent && event.target instanceof Element &&
+        event.target.closest('button, a, select, [role="button"], [role="dialog"]')) return;
     // Check if the focus is on an input, textarea, or contenteditable element
     const activeElement = document.activeElement as HTMLElement;
     const isInteractiveElement =

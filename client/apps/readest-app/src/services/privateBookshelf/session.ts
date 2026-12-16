@@ -61,6 +61,7 @@ export function clearSession(storage?: Pick<Storage, 'removeItem'>): void {
   storage.removeItem(REFRESH_KEY);
   storage.removeItem(SESSION_INFO_KEY);
   storage.removeItem(USER_KEY);
+  if (typeof window !== 'undefined' && storage === window.localStorage) window.dispatchEvent(new Event('pbs:session'));
 }
 
 /**

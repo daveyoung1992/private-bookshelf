@@ -14,7 +14,7 @@ function ReviewDialog({ title, busy, close, children }: {
   close: () => void;
   children: ReactNode;
 }) {
-  return <Dialog open onClose={() => { if (!busy) close(); }}>
+  return <Dialog open className='fixed inset-0 z-[110]' onClose={() => { if (!busy) close(); }}>
     <DialogBackdrop className='fixed inset-0 z-[60] bg-black/50' />
     <div className='pbs-admin fixed inset-0 z-[61] overflow-y-auto'>
       <div className='flex min-h-full items-center justify-center p-4'>

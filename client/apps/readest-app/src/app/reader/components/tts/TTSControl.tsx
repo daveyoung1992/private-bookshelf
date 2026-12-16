@@ -1,4 +1,8 @@
 import clsx from 'clsx';
+import { createPortal } from 'react-dom';
+import { isPrivateReader } from '@/services/privateBookshelf/readerHost';
+import { PlaybackAway } from '@/services/privateBookshelf/playbackNavigation';
+import { GlobalPlayback } from '@/components/privateBookshelf/GlobalPlayback';
 import React, { useEffect, useRef, useState } from 'react';
 import { useThemeStore } from '@/store/themeStore';
 import { useReaderStore } from '@/store/readerStore';
@@ -19,10 +23,21 @@ interface TTSControlProps {
 
 const TTSControl: React.FC<TTSControlProps> = ({ bookKey, gridInsets }) => {
   const _ = useTranslation();
+  const away = React.useContext(PlaybackAway);
+  const portal = (sheet: React.ReactNode) => isPrivateReader ? createPortal(
+    <div className='fixed inset-0 z-[200]' data-pbs-sheet=''>{sheet}</div>, document.body,
+  ) : sheet;
   const { safeAreaInsets } = useThemeStore();
   const { getViewSettings } = useReaderStore();
 
   const [showPlayerSheet, setShowPlayerSheet] = useState(false);
+  useEffect(() => { setShowPlayerSheet(false); }, [away]);
+  const restorePlayerFocus = useRef(false);
+  useEffect(() => {
+    if (!isPrivateReader || showPlayerSheet || !restorePlayerFocus.current) return;
+    restorePlayerFocus.current = false;
+    document.querySelector<HTMLButtonElement>('.pbs-player .pbs-track')?.focus({ preventScroll: true });
+  }, [showPlayerSheet]);
   const backButtonTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [shouldMountBackButton, setShouldMountBackButton] = useState(false);
   const [isBackButtonVisible, setIsBackButtonVisible] = useState(false);
@@ -40,7 +55,7 @@ const TTSControl: React.FC<TTSControlProps> = ({ bookKey, gridInsets }) => {
   const playerStyle = viewSettings?.ttsPlayerStyle ?? 'full';
   const hasTimeline = tts.ttsClientsInited && tts.handleSupportsPlaybackInfo();
   const miniPlayerMounted = tts.showIndicator && !showPlayerSheet;
-  const miniPlayerVisible = useMiniPlayerAutoHide(bookKey, playerStyle, miniPlayerMounted);
+  const miniPlayerVisible = useMiniPlayerAutoHide(bookKey, playerStyle, miniPlayerMounted && !away);
 
   useEffect(() => {
     if (tts.showBackToCurrentTTSLocation) {
@@ -65,6 +80,8 @@ const TTSControl: React.FC<TTSControlProps> = ({ bookKey, gridInsets }) => {
     // The mini player mounts as soon as the session starts; the full sheet
     // needs initialized clients (voices, timeline), so ignore taps until then.
     if (!tts.ttsClientsInited) return;
+    if (isPrivateReader) restorePlayerFocus.current = !!document.activeElement?.matches(':focus-visible');
+    if (away) document.querySelector<HTMLDialogElement>('dialog[aria-labelledby="settings-heading"][open]')?.close();
     tts.refreshTtsLang();
     setShowPlayerSheet(true);
   };
@@ -101,7 +118,10 @@ const TTSControl: React.FC<TTSControlProps> = ({ bookKey, gridInsets }) => {
       {/* One surface at a time: the sheet replaces the mini player while open.
           Mounts on showIndicator alone so the card appears the moment the
           session starts, before the TTS clients finish initializing. */}
-      {miniPlayerMounted && (
+      {isPrivateReader ? (
+        <GlobalPlayback bookKey={bookKey} tts={tts} mounted={miniPlayerMounted}
+          visible={away || miniPlayerVisible} gridInsets={gridInsets} expand={handleExpand} stop={handleStop} />
+      ) : miniPlayerMounted && (
         <TTSMiniPlayer
           bookKey={bookKey}
           isPlaying={tts.isPlaying}
@@ -120,7 +140,7 @@ const TTSControl: React.FC<TTSControlProps> = ({ bookKey, gridInsets }) => {
           onGetPlaybackInfo={tts.handleGetPlaybackInfo}
         />
       )}
-      {tts.ttsClientsInited && showPlayerSheet && (
+      {tts.ttsClientsInited && showPlayerSheet && portal(
         <TTSPlayerSheet
           bookKey={bookKey}
           isOpen={showPlayerSheet}

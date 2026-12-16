@@ -110,22 +110,29 @@ try {
   assert.equal(upstreamCalls.length, 1, 'an interrupted stream must not synthesize again automatically');
   // The mock connection works again. Expire the cooldown to avoid waiting 15 seconds in CI.
   db.prepare('UPDATE managed_tts_holds SET retry_at = ? WHERE account_id = ? AND code = ?').run(Date.now(), 'speech', 'unavailable');
-  const restarted = await start('Play');
+  const restarted = await start('继续朗读');
   assert.equal(first.book_id, book.id);
   assert.equal(restarted.book_id, first.book_id);
   assert.equal(restarted.source, first.source);
   assert.equal(restarted.start, first.start);
   assert.equal(readAnchoredSpeech(db, restarted), readAnchoredSpeech(db, first));
-  await button('Stop reading aloud').click();
+  await button('更多播放操作').click();
+  await reader.getByRole('menuitem', { name: '停止朗读' }).click();
   await awaitCancellation(attempts[1]);
   await start();
   await reader.getByTitle('Go to Library', { exact: true }).press('Enter');
   await reader.getByRole('link', { name: secondTitle, exact: true }).click();
-  await reader.waitForFunction(() => document.querySelector('foliate-view')?.lastLocation?.cfi);
+  await reader.frameLocator('iframe[data-pbs-companion]').locator('foliate-view').waitFor();
+  const dock = reader.getByTestId('global-player');
+  assert.match(await dock.innerText(), /夜雨/);
+  assert.equal(await Promise.race([attempts[2].canceled.promise.then(() => true), delay(250, false)]), false,
+    'browsing another book must not cancel the active native stream');
+  await dock.getByRole('button', { name: '更多播放操作' }).click();
+  await reader.getByRole('menuitem', { name: '停止朗读' }).click();
   await awaitCancellation(attempts[2]);
   allowEof.resolve();
   assert.deepEqual(upstreamCalls, Array(3).fill('raw-24khz-16bit-mono-pcm'));
-  console.log('[native-tts] PASS: early output, same-sentence restart after disconnect, cancellation on stop and on changing books');
+  console.log('[native-tts] PASS: early output, same-sentence restart after disconnect, keep stream across book browsing, cancel on explicit stop');
 } finally {
   allowEof.resolve();
   await browser.close();

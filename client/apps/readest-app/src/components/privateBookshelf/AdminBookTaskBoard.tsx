@@ -1,3 +1,4 @@
+import { RefreshCw } from 'lucide-react';
 import { useCallback, useState } from 'react';
 import type {
   AdminBookAnalysis,
@@ -105,7 +106,8 @@ function AnalysisCell({ analysis }: { analysis: AdminBookAnalysis }) {
     }${reading.stale ? '（任务租约已过期）' : ''}`
     : null;
   return <div>
-    <AdminStatus active={analysis.state === 'running' || analysis.state === 'ready'}>
+    <AdminStatus active={analysis.state === 'running' || analysis.state === 'ready'}
+      warning={analysis.stale || analysis.state === 'failed' || analysis.state === 'stale'}>
       {analysisLabels[analysis.state]}
     </AdminStatus>
     <SmallLines lines={[
@@ -120,7 +122,7 @@ function AnalysisCell({ analysis }: { analysis: AdminBookAnalysis }) {
 
 function CastCell({ cast }: { cast: AdminBookCast }) {
   return <div>
-    <AdminStatus active={cast.state === 'ready'}>{castLabels[cast.state]}</AdminStatus>
+    <AdminStatus active={cast.state === 'ready'} warning={cast.state === 'outdated' || cast.state === 'draft'}>{castLabels[cast.state]}</AdminStatus>
     <SmallLines lines={[
       cast.state === 'waiting'
         ? cast.waiting_for === 'analysis' ? '等待章节分析完成' : '等待可用音色或管理员发布'
@@ -144,7 +146,8 @@ function SynthesisCell({ bookId, synthesis }: { bookId: string; synthesis: Admin
     ? `当前目录第 ${progress.current_chapter_ordinal} 项` : null;
   const kind = synthesis.kind ? synthesisKinds[synthesis.kind] : null;
   return <div>
-    <AdminStatus active={synthesis.state === 'running' || synthesis.state === 'queued'}>
+    <AdminStatus active={synthesis.state === 'running' || synthesis.state === 'queued'}
+      warning={synthesis.stale || synthesis.state === 'failed' || synthesis.state === 'stale'}>
       {synthesisLabels[synthesis.state]}
     </AdminStatus>
     <SmallLines lines={[
@@ -168,7 +171,8 @@ function ReplenishmentCell({ replenishment }: { replenishment: AdminBookReplenis
   const next = replenishment.next_ordinal != null
     ? `下一候选目录第 ${replenishment.next_ordinal} 项 · 优先级 ${replenishment.priority}` : null;
   return <div>
-    <AdminStatus active={replenishment.state === 'running' || replenishment.state === 'pending'}>
+    <AdminStatus active={replenishment.state === 'running' || replenishment.state === 'pending'}
+      warning={replenishment.state === 'failed' || !!replenishment.reason}>
       {replenishmentLabels[replenishment.state]}
     </AdminStatus>
     <SmallLines lines={[summary, next, reasonLabel(replenishment.reason)]} />
@@ -177,7 +181,8 @@ function ReplenishmentCell({ replenishment }: { replenishment: AdminBookReplenis
 
 function ImmediateCell({ immediate }: { immediate: AdminBookImmediate }) {
   return <div>
-    <AdminStatus active={immediate.state === 'reserved' || immediate.state === 'running' || immediate.state === 'committing'}>
+    <AdminStatus active={immediate.state === 'reserved' || immediate.state === 'running' || immediate.state === 'committing'}
+      warning={immediate.stale > 0 || immediate.state === 'stale'}>
       {immediateLabels[immediate.state]}
     </AdminStatus>
     <SmallLines lines={[
@@ -209,7 +214,8 @@ function PlaybackCell({ playback }: { playback: AdminBookPlayback }) {
     playback.stale_sessions > 0 && playback.state !== 'stale' ? `另有 ${playback.stale_sessions} 个过期/断开` : null,
   ];
   return <div>
-    <AdminStatus active={playback.state === 'playing' || playback.state === 'waiting' || playback.state === 'starting'}>
+    <AdminStatus active={playback.state === 'playing' || playback.state === 'waiting' || playback.state === 'starting'}
+      warning={playback.state === 'stale' || playback.report === 'unreported'}>
       {label}
     </AdminStatus>
     <SmallLines lines={details} />
@@ -238,7 +244,7 @@ export function AdminBookTaskBoard({ load, bookId }: {
     <div className='pbs-admin-toolbar'>
       <h2>统一任务总览</h2>
       <button type='button' className='pbs-admin-button' disabled={loading}
-        onClick={() => void refresh()}>刷新统一状态</button>
+        onClick={() => void refresh()}><RefreshCw aria-hidden size={16} />刷新统一状态</button>
     </div>
     <p className='pbs-admin-caption'>
       新书排在前面。「过期/断开」表示任务租约已过期或播放上报已中断。「未上报」表示已收到播放活动，尚无播放质量明细。

@@ -430,6 +430,7 @@ export const usePagination = (
   };
 
   const handleHardwareDomKey = (event: KeyboardEvent | MessageEvent) => {
+    if (document.documentElement.dataset['pbsAway']) return;
     let candidate: KeyCandidate;
     let execute = true;
     if (event instanceof KeyboardEvent) {

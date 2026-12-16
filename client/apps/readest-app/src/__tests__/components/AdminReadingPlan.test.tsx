@@ -181,12 +181,14 @@ test('keeps the apply request ID after a lost response and refreshes after a pla
 
 test('confirms auditions and rollback, posts only authorized references, and releases the preview audio URL', async () => {
   const { api, readingPlanAudition, writes } = fixture();
+  vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
   const create = vi.fn(() => 'blob:reading-plan-test');
   const revoke = vi.fn();
   vi.stubGlobal('URL', Object.assign(class extends URL {}, { createObjectURL: create, revokeObjectURL: revoke }));
   mount(api);
-  await screen.findByRole('option', { name: '逻辑音色' });
-  fireEvent.change(screen.getByLabelText('试听音色'), { target: { value: 'logical-voice' } });
+  fireEvent.click(await screen.findByRole('button', { name: /试听音色 · 当前配音/ }));
+  fireEvent.mouseDown(await screen.findByRole('option', { name: /逻辑音色/ }), { button: 0 });
+  await screen.findByRole('button', { name: '试听音色 · 逻辑音色' });
   fireEvent.click(button('试听'));
   expect(readingPlanAudition).not.toHaveBeenCalled();
   fireEvent.click(button('确认付费试听'));
@@ -200,7 +202,7 @@ test('confirms auditions and rollback, posts only authorized references, and rel
   expect(await screen.findByText('已回滚本章朗读计划。')).toBeTruthy();
   expect(writes('/rollback')[0]?.body).toEqual({ ...base, ...rollback, chapter_ordinal: 1,
     expected_generation: 7, request_id: expect.stringMatching(uuid), confirm: true });
-  expect(revoke).toHaveBeenCalledWith('blob:reading-plan-test');
+  await waitFor(() => expect(revoke).toHaveBeenCalledWith('blob:reading-plan-test'));
 });
 
 test('queues a supplement, uses the job action endpoint and opens an existing job via the audio route', async () => {

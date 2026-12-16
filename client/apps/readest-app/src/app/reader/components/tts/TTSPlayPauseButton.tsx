@@ -1,4 +1,5 @@
 import { MdOutlinePause, MdPauseCircleFilled, MdPlayArrow, MdPlayCircleFilled } from 'react-icons/md';
+import { LoaderCircle, Pause, Play } from 'lucide-react';
 import { useTranslation } from '@/hooks/useTranslation';
 
 interface TTSPlayPauseButtonProps {
@@ -8,6 +9,8 @@ interface TTSPlayPauseButtonProps {
   className: string;
   iconSize: number;
   filled?: boolean;
+  bookshelf?: boolean;
+  label?: string;
 }
 
 export default function TTSPlayPauseButton({
@@ -17,21 +20,25 @@ export default function TTSPlayPauseButton({
   className,
   iconSize,
   filled,
+  bookshelf,
+  label,
 }: TTSPlayPauseButtonProps) {
   const _ = useTranslation();
   const PauseIcon = filled ? MdPauseCircleFilled : MdOutlinePause;
   const PlayIcon = filled ? MdPlayCircleFilled : MdPlayArrow;
-  const Icon = isPlaying ? PauseIcon : PlayIcon;
+  const Icon = bookshelf ? (isPlaying ? Pause : Play) : (isPlaying ? PauseIcon : PlayIcon);
 
   return (
     <button
       type='button'
       className={className}
-      aria-label={isPlaying || isWaiting ? _('Pause') : _('Play')}
+      aria-label={label ?? (isPlaying || isWaiting ? _('Pause') : _('Play'))}
       aria-busy={isWaiting || undefined}
       onClick={onTogglePlay}
     >
-      {isWaiting ? (
+      {isWaiting && bookshelf ? (
+        <LoaderCircle aria-hidden='true' size={iconSize} className='motion-safe:animate-spin' />
+      ) : isWaiting ? (
         <span
           aria-hidden='true'
           className='inline-grid place-items-center'

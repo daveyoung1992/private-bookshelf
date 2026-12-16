@@ -43,7 +43,7 @@ test('exports the Reader plus the Private Bookshelf own-protocol pages', () => {
   // The fork adds own-protocol pages for login/book list, chapter reading,
   // character casting and admin management; upstream Reader stays untouched.
   assert.deepEqual(pages, [
-    'admin.moke.tsx', 'cast.moke.tsx', 'index.moke.tsx', 'read.moke.tsx', 'reader.moke.tsx',
+    '_app.moke.tsx', 'admin.moke.tsx', 'cast.moke.tsx', 'index.moke.tsx', 'read.moke.tsx', 'reader.moke.tsx',
   ]);
   for (const excluded of [
     'apps/readest-app/src/app/api',

@@ -84,7 +84,7 @@ export function AdminTtsProviders({ api, accountId }: { api: PrivateBookshelfApi
       </section>
       <div style={{ marginTop: 16 }}>
         <AdminTtsVoiceCatalog disabled={disabled} previewBusy={previewBusy} voices={account.voices.map((voice) => ({
-          ...voice, available: voice.enabled, status: voiceStatus(voice, account),
+          ...voice, available: account.enabled && voice.enabled, status: voiceStatus(voice, account),
           groups: data.groups.filter(({ members }) => members.some(({ voice_id }) => voice_id === voice.id)),
         }))} onSave={(id, visibility) => {
           const voice = account.voices.find((item) => item.id === id);
@@ -139,7 +139,7 @@ function UnifiedVoices({ accounts, groups, candidates, disabled, preview }: {
       return { ...group, kind: 'group', account: '', href: ttsGroupHref(group.id), available };
     }),
     ...accounts.filter(({ enabled }) => enabled).flatMap((account) => account.voices.filter(({ visibility }) => visibility === 'public')
-      .map((voice) => ({ ...voice, kind: 'voice', account: account.label, href: ttsAccountHref(account.id), available: voice.enabled }))),
+      .map((voice) => ({ ...voice, kind: 'voice', account: account.label, href: ttsAccountHref(account.id), available: account.enabled && voice.enabled }))),
   ];
   const languages = [...new Set(rows.map((row) => row.language))].sort();
   const visible = rows.filter((row) => (!kind || row.kind === kind) && (!language || row.language === language)
@@ -186,7 +186,7 @@ export function AdminTtsGroups({ api, groupId, creating }: { api: PrivateBookshe
   const editing = !!groupId || creating;
   const candidates: TtsCandidate[] = data?.accounts.flatMap((account) => account.voices.map((voice) => ({
     voice_id: voice.id, label: voice.label, account: account.label, language: voice.language, gender: voice.gender,
-    visibility: voice.visibility, available: voice.enabled, status: voiceStatus(voice, account),
+    visibility: voice.visibility, available: account.enabled && voice.enabled, status: voiceStatus(voice, account),
   }))) ?? [];
   return <>
     {change && <AdminTtsImpactDialog api={api} change={change} onClose={() => setChange(undefined)} />}

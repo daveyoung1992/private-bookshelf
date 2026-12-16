@@ -1,4 +1,6 @@
-import { useCallback, useState } from 'react';
+import { Button } from '@headlessui/react';
+import { ListFilter, RefreshCw } from 'lucide-react';
+import { useCallback, useRef, useState } from 'react';
 import type {
   AdminBookTaskPage, AdminBookTaskQuery, AdminTask, AdminTaskCategory, AdminTaskPage, AdminTaskQuery, AdminTaskStatus,
 } from '@/services/privateBookshelf/adminTasks';
@@ -77,7 +79,8 @@ function TaskState({ task }: { task: AdminTask }) {
   const reason = task.reason && (Object.hasOwn(audioReasons, task.reason) ? audioReasons[task.reason]
     : aiReason(task.reason, '请到任务详情查看原因。'));
   return <>
-    <AdminStatus active={task.status === 'running' || task.status === 'ready'}>
+    <AdminStatus active={task.status === 'running' || task.status === 'ready'}
+      warning={task.status === 'failed' || task.status === 'partial' || task.status === 'awaiting_confirmation'}>
       {statuses[task.status]}
     </AdminStatus>
     {task.operation === 'invalid_preview' && <><br /><small>请返回原预览页检查拆章或清理规则。</small></>}
@@ -91,6 +94,7 @@ export function AdminTasks({ load, loadBookTasks }: {
   load: (query: AdminTaskQuery) => Promise<AdminTaskPage>;
   loadBookTasks?: (query: AdminBookTaskQuery) => Promise<AdminBookTaskPage>;
 }) {
+  const filters = useRef<HTMLSelectElement>(null);
   const [category, setCategory] = useState<AdminTaskCategory>();
   const [status, setStatus] = useState<AdminTaskStatus>();
   const [offset, setOffset] = useState(0);
@@ -100,12 +104,20 @@ export function AdminTasks({ load, loadBookTasks }: {
   const nextOffset = data?.next_offset ?? null;
 
   return <>
-    <AdminTitle title='任务中心' actions={<button type='button' className='pbs-admin-button' disabled={loading}
-      onClick={() => void refresh()}>刷新任务</button>} />
+    <AdminTitle title='任务中心' actions={<>
+      {loadBookTasks && <Button className='pbs-admin-button' onClick={() => {
+        filters.current?.focus({ preventScroll: true });
+        filters.current?.scrollIntoView({ block: 'center' });
+      }}><ListFilter size={16} aria-hidden />筛选后台任务</Button>}
+      <Button className='pbs-admin-button' disabled={loading} onClick={() => void refresh()}>
+        <RefreshCw size={16} aria-hidden />刷新任务
+      </Button>
+    </>} />
     {loadBookTasks && <AdminBookTaskBoard load={loadBookTasks} />}
     <section className='pbs-admin-panel pbs-admin-stack' aria-label='后台任务' aria-busy={loading}>
+      <h2>后台任务</h2>
       <div className='pbs-admin-toolbar'>
-        <select aria-label='任务分类' value={category ?? ''} onChange={(event) => {
+        <select ref={filters} aria-label='任务分类' value={category ?? ''} onChange={(event) => {
           setCategory((event.target.value || undefined) as AdminTaskCategory | undefined);
           setOffset(0);
         }}>

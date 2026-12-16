@@ -176,7 +176,8 @@ try {
   await reader.waitForFunction(text => navigator.mediaSession.metadata?.title === text, paragraphs[25], { timeout: 40_000 });
   assert.ok(requested.length >= 27);
   assert.deepEqual(requested, [heading, ...paragraphs].slice(0, requested.length), 'never resynthesize buffered sentences on resume');
-  await activate(button('Stop reading aloud'));
+  await activate(button('更多播放操作'));
+  await activate(reader.getByRole('menuitem', { name: '停止朗读' }));
   await reader.waitForFunction(() => window.timeline.entries.every(entry => entry.ended));
   assert.deepEqual(errors, []);
   if (nativePhone) {

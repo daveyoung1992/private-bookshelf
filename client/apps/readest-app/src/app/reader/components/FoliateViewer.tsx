@@ -103,7 +103,7 @@ import Spinner from '@/components/Spinner';
 import KOSyncConflictResolver from './KOSyncResolver';
 import ImageViewer from './ImageViewer';
 import TableViewer from './TableViewer';
-import { getTTSMiniPlayerClearance } from '../utils/ttsMiniPlayerPosition';
+import { BOOKSHELF_BAR_HEIGHT, BOOKSHELF_WIDE_BAR_HEIGHT, getTTSMiniPlayerClearance } from '../utils/ttsMiniPlayerPosition';
 
 const FoliateViewer: React.FC<{
   bookKey: string;
@@ -149,8 +149,8 @@ const FoliateViewer: React.FC<{
   const navSpinnerTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const librarySearchHighlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [scrollMargins, setScrollMargins] = useState({ top: 0, bottom: 0 });
-  const isWideViewport = useMediaQuery({ minWidth: 640 });
-  const keepClearAboveMobileToolbar = isPrivateReader && !isWideViewport;
+  const isWideViewport = useMediaQuery({ minWidth: 901 });
+  const playerHeight = isPrivateReader ? (isWideViewport ? BOOKSHELF_WIDE_BAR_HEIGHT : BOOKSHELF_BAR_HEIGHT) : undefined;
   const docLoaded = useRef(false);
 
   const autoScroll = useAutoScroll(bookKey, viewRef);
@@ -892,7 +892,7 @@ const FoliateViewer: React.FC<{
     const showBottomFooter = footerReservesBand(viewSettings) && !viewSettings.vertical;
     const moreTopInset = showTopHeader ? Math.max(0, 16 - insets.top) : 0;
     const miniPlayerClearance = viewState?.ttsEnabled
-      ? getTTSMiniPlayerClearance(viewSettings, gridInsets.bottom * 0.33, keepClearAboveMobileToolbar)
+      ? getTTSMiniPlayerClearance(viewSettings, gridInsets.bottom * 0.33, isPrivateReader, playerHeight)
       : 0;
     const moreBottomInset = showBottomFooter
       ? Math.max(0, Math.max(miniPlayerClearance, 16) - insets.bottom)
@@ -1076,7 +1076,7 @@ const FoliateViewer: React.FC<{
     viewSettings?.noContinuousScroll,
     viewState?.ttsEnabled,
     viewSettings?.ttsPlayerStyle,
-    keepClearAboveMobileToolbar,
+    playerHeight,
     // footerReservesBand inputs: the band must collapse/return live when the
     // user flips these settings.
     viewSettings?.showStickyProgressBar,

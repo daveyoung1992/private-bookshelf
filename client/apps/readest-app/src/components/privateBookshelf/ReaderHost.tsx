@@ -33,21 +33,22 @@ function installNetworkPolicy(apiOrigin: string) {
     "img-src 'self' blob: data:",
     "font-src 'self' blob: data:",
     "media-src 'self' blob: data:",
-    'frame-src blob:',
+    `frame-src blob: ${window.location.origin}${privateShelfUrl}reader.html`,
     "worker-src 'self' blob:",
+    "manifest-src 'self'",
     "base-uri 'none'",
     "form-action 'none'",
   ].join('; ');
   document.head.prepend(policy);
 }
 
-export default function ReaderHost() {
+export default function ReaderHost({ bookId }: { bookId?: string } = {}) {
   const [hash, setHash] = useState('');
   const [error, setError] = useState('');
   const [canReopen, setCanReopen] = useState(false);
 
   useEffect(() => {
-    const id = new URLSearchParams(window.location.search).get('book');
+    const id = bookId ?? new URLSearchParams(window.location.search).get('book');
     const host = loadHostConfig();
     let session = loadSession();
     if (!id || !/^[A-Za-z0-9_-]{1,64}$/.test(id) || !host || !session) {
@@ -106,7 +107,11 @@ export default function ReaderHost() {
       },
       fetchImpl: (input, init) => {
         if (signal.aborted || !hasSession()) return Promise.reject(new ApiError(401, 'session changed'));
-        const requestSignal = init?.signal ? AbortSignal.any([signal, init.signal]) : signal;
+        // A final keepalive progress PUT can outlive pagehide. Do not let the
+        // host teardown cancel it, or allow any new requests after teardown.
+        const requestSignal = init?.keepalive && init.method === 'PUT' && String(input).endsWith('/progress')
+          ? AbortSignal.timeout(10000)
+          : init?.signal ? AbortSignal.any([signal, init.signal]) : signal;
         return fetch(input, { ...init, signal: requestSignal, redirect: 'error', cache: 'no-store' });
       },
     });
@@ -167,6 +172,10 @@ export default function ReaderHost() {
       );
       if (savedState) entry.restoreReaderState(savedState);
       privateReaderBooks.set(readerHash, entry);
+      // useLibrary loads settings on the first mount only. Later books in
+      // this document must populate the hash index before initViewState.
+      const library = useLibraryStore.getState();
+      if (library.libraryLoaded) library.setLibrary([book]);
       setHash(readerHash);
     };
     void open().catch((error: unknown) => {
@@ -199,6 +208,11 @@ export default function ReaderHost() {
     };
     eventDispatcher.on('tts-playback-state', playbackChanged);
     eventDispatcher.on('private-reader-open-failed', failOpen);
+    const savePosition = (event: Event) => {
+      if (entry && hasSession()) (event as CustomEvent).detail.saved = entry.saveBeforeSwitch();
+    };
+    window.addEventListener('pbs:save-position', savePosition);
+    window.addEventListener('pbs:session', verifySession);
     window.addEventListener('storage', verifySession);
     window.addEventListener('pagehide', saveOnLeave);
     window.addEventListener('pageshow', restorePage);
@@ -206,15 +220,18 @@ export default function ReaderHost() {
     return () => {
       eventDispatcher.off('private-reader-open-failed', failOpen);
       eventDispatcher.off('tts-playback-state', playbackChanged);
+      window.removeEventListener('pbs:save-position', savePosition);
+      window.removeEventListener('pbs:session', verifySession);
       window.removeEventListener('storage', verifySession);
       window.removeEventListener('pagehide', saveOnLeave);
       window.removeEventListener('pageshow', restorePage);
       document.removeEventListener('visibilitychange', saveInBackground);
+      if (entry && hasSession()) void entry.flush();
       clearBook();
       unregisterPrivateBookshelfTTSClient();
       unregisterPrivateBookshelfBookIdResolver();
     };
-  }, []);
+  }, [bookId]);
 
   if (!hash) return (
     <main className='mx-auto max-w-md p-8'>

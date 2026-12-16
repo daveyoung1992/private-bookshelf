@@ -1865,7 +1865,7 @@ export class PrivateBookshelfTTSClient implements TTSClient {
     for (const voice of matched) {
       const key = `${voice.provider}:${voice.language}`;
       const list = groups.get(key) ?? [];
-      list.push({ id: voice.id, name: voice.label, lang: voice.language });
+      list.push({ id: voice.id, name: voice.label, lang: voice.language, gender: voice.gender });
       groups.set(key, list);
     }
     return [...groups.entries()].map(([id, voices]) => ({ id,

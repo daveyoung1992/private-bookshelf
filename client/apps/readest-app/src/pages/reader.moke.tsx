@@ -10,13 +10,12 @@ import Providers from '@/components/Providers';
 import { EnvProvider } from '@/context/EnvContext';
 import { bootstrapMokeLaunchContext } from '@/helpers/mokeLaunchContext';
 
-import '../styles/globals.css';
 
 if (!isPrivateReader && typeof window !== 'undefined') {
   bootstrapMokeLaunchContext();
 }
 
-export default function MokeReaderPage() {
+export default function MokeReaderPage({ bookId }: { bookId?: string }) {
   return (
     <>
       <Head>
@@ -26,10 +25,10 @@ export default function MokeReaderPage() {
           : <style>{'@view-transition { navigation: auto; }'}</style>}
         <meta
           name='viewport'
-          content='minimum-scale=1, initial-scale=1, width=device-width, shrink-to-fit=no, user-scalable=no, viewport-fit=cover'
+          content='initial-scale=1, width=device-width, viewport-fit=cover'
         />
       </Head>
-      {isPrivateReader ? <ReaderHost /> : (
+      {isPrivateReader ? <ReaderHost bookId={bookId} /> : (
         <EnvProvider>
           <Providers>
             <Reader />

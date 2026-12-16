@@ -107,15 +107,20 @@ cd server && PBS_CORS_ORIGINS=http://127.0.0.1:3001 \
 # 2) 静态前端（另一个终端）
 cd client && corepack pnpm build && \
   READEST_READER_DIST=out node scripts/serve-reader.mjs
-# 3) 验收
-node client/tests/e2e/own-protocol.mjs
+# 3) 私有 Reader 验收（隔离书库）
+node client/tests/e2e/reader-host.mjs
+node client/tests/e2e/mobile-listening.mjs
 ```
 
 打开 `http://127.0.0.1:3001/readest/`。`PBS_CORS_ORIGINS` 只接受精确
 http(s) origin（逗号分隔），不接受通配符/路径/凭据；客户端用
 `Authorization` 头而非 Cookie。
 
-P3 人物配音：书页 → 「人物配音设置」→ 服务端 `ensure` 分析（按书共享）→
+在阅读页点「听书」启动朗读。阅读页、书架、设置和管理后台共用底部播放条。点封面回到朗读位置，点书名展开播放器，点「更多播放操作」可选上一句或停止朗读。沉浸阅读时播放条随工具栏隐藏，轻触正文中央即可唤回。点另一书的朗读按钮才会询问是否切换。收起播放面板保留会话，「停止」结束会话。刷新浏览器或关闭标签页后需要主动续播。
+
+在播放器选择「切换音色」可浏览当前可用目录。试听会消耗用量，点「应用音色」才更改朗读。管理员在「书库 → 角色配音」先保存旁白，再为角色选择声音。草稿需确认启用，旧音频按需重生成。手机后台通过「更多」进入完整功能菜单。
+
+旧版独立演示入口使用 `build:moke-reader` 和 `tests/e2e/own-protocol.mjs`。P3 人物配音：书页 → 「人物配音设置」→ 服务端 `ensure` 分析（按书共享）→
 为人物绑定音色/语速（仅当前用户）→ 阅读页勾选「多角色朗读」→ 按片段
 `character_id` 串行合成。分析器为服务端 `rules-1` 规则版（`他说：`/引号/代词
 归一化），无提示词、模型或分析 SDK；`PBS_ANALYZER_VERSION` 参与缓存键。

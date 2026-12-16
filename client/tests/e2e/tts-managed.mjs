@@ -85,10 +85,9 @@ try {
   await admin.getByLabel('组名', { exact: true }).fill('暖声组合');
   await admin.getByLabel('语言', { exact: true }).fill('zh-CN');
   await admin.getByRole('combobox', { name: /分组路由/ }).selectOption('order');
-  const candidate = admin.getByRole('combobox', { name: /添加候选音色/ });
-  await candidate.selectOption('primary-voice');
+  await admin.getByRole('option', { name: /主音色/ }).click();
   await button('添加候选').click();
-  await candidate.selectOption('backup-voice');
+  await admin.getByRole('option', { name: /备用音色/ }).click();
   await button('添加候选').click();
   const [create] = await Promise.all([
     admin.waitForResponse((response) => response.url() === `${api}/api/admin/tts/groups` && response.request().method() === 'POST'),

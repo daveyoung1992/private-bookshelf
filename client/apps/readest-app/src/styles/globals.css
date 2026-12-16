@@ -1061,11 +1061,13 @@ textarea:focus-within,
 
 /* TTS player scrubber: the track is painted by an inline three-stop gradient
    (played / buffered / rest), so the native appearance must be blanked and
-   the element itself becomes the 4px track. Thumb inherits currentColor. */
+   the transparent border preserves a 44px touch target around the 4px track. */
 .tts-scrubber {
   -webkit-appearance: none;
   appearance: none;
-  height: 4px;
+  height: 44px;
+  border-block: 20px solid transparent;
+  background-clip: padding-box !important;
   border-radius: 9999px;
 }
 .tts-scrubber::-webkit-slider-thumb {
@@ -1083,6 +1085,86 @@ textarea:focus-within,
   border-radius: 9999px;
   background: currentColor;
 }
+/* The player follows the library and catalog palette independently of the book's paper color. */
+@media (prefers-color-scheme: dark) {
+  .modal-box.pbs-tts-surface {
+    --player-surface: #17221f; --player-top: #243f37; --player-ink: #edf7f3;
+    --player-muted: #b4cac1; --player-wash: #253e35; --player-line: #416057; --player-accent: #86dfc5;
+  }
+}
+.pbs-tts-surface .btn { font-family: system-ui, sans-serif; }
+@media (max-height: 740px) {
+  .pbs-tts-surface .pbs-player-main { gap: 8px; padding-block: 6px; }
+  .pbs-tts-surface .pbs-sheet-cover { width: clamp(64px, calc((100dvh - 448px) / 1.4), 168px); }
+  .pbs-player-main h2 { font-size: 18px; line-height: 1.25; }
+}
+@media (max-width: 639px) {
+  .modal-box.pbs-tts-options { height: auto !important; max-height: 90dvh; bottom: 0; }
+  .pbs-tts-options .dialog-header { padding-top: 0; }
+}
+.pbs-tts-options input[type=range] { touch-action: pan-y; }
+.pbs-tts-options button[aria-pressed=false]:hover:not(:focus-visible) { border-color: var(--player-line); }
+.pbs-tts-options button[aria-pressed=true] { font-weight: 700; }
+/* One transport for the private reader, library, settings and administration.
+   Keep the heights in sync with ttsMiniPlayerPosition.ts. */
+.pbs-player {
+  position: fixed; inset: auto 0 0; z-index: 90; display: flex; align-items: center; gap: 8px;
+  box-sizing: border-box; min-height: 78px; padding: 12px 3vw calc(12px + env(safe-area-inset-bottom));
+  background: #153e36; color: #fff; box-shadow: 0 -4px 20px #102b2618;
+  font: 14px/1.35 system-ui, sans-serif; isolation: isolate;
+}
+.pbs-player[data-reading] { padding-block: 12px; z-index: 40; transition: opacity 180ms, bottom 180ms; }
+.pbs-player[inert] { opacity: 0; visibility: hidden; pointer-events: none; }
+.pbs-player button { cursor: pointer; font-family: inherit; color: inherit; min-height: 44px; }
+.pbs-player .btn { box-shadow: none; text-shadow: none; }
+.pbs-player .btn-ghost:hover { background-color: #ffffff17; }
+.pbs-player button:focus-visible { outline: 2px solid #cbf6e7; outline-offset: 2px; }
+.pbs-player .pbs-icon, .pbs-player .pbs-art { display: grid; flex: 0 0 44px; place-items: center; width: 44px; height: 44px; padding: 0; }
+.pbs-art > [aria-hidden] { width: 32px; }
+.pbs-player .pbs-track { display: grid; min-width: 0; flex: 1; text-align: start; align-content: center; gap: 2px; }
+.pbs-track strong { font-size: 15px; }
+.pbs-track span { font-size: 13px; color: #d4ede4; }
+.pbs-player .pbs-toggle { color: #164c3f; background: #e3f5ed; }
+.pbs-player .pbs-toggle:hover { background: #fff; }
+.pbs-player .pbs-wide { display: flex; align-items: center; }
+.pbs-player .pbs-narrow { display: none; }
+.pbs-player .pbs-clock { flex: 1; flex-wrap: wrap; gap: 4px; margin: 0 1vw; justify-content: space-between; }
+.pbs-clock, .pbs-timer { font-size: 12px; font-variant-numeric: tabular-nums; color: #d4ede4; }
+.pbs-clock progress { width: 100%; height: 4px; border-radius: 4px; overflow: hidden; accent-color: #9ee3ca; }
+.pbs-timer { display: inline-flex; gap: 4px; align-items: center; }
+.pbs-play-menu { background: #fff; color: #16352f; border-color: #d9e5df; }
+.pbs-play-menu button { min-height: 44px; }
+.pbs-play-menu button[data-focus] { background: #e6f3ed; }
+@media (prefers-color-scheme: dark) {
+  .pbs-play-menu { background: #172b26; border-color: #35534a; color: #eaf6f1; }
+  .pbs-play-menu button[data-focus] { background: #275044; }
+}
+@media (max-width: 900px) {
+  .pbs-player .pbs-wide { display: none; }
+  .pbs-player .pbs-narrow { display: block; }
+  .pbs-player, .pbs-player[data-reading] {
+    inset: auto max(10px, env(safe-area-inset-right)) calc(9px + env(safe-area-inset-bottom)) max(10px, env(safe-area-inset-left));
+    border-radius: 17px; padding: 10px 7px; min-height: 70px; gap: 3px; overflow: hidden;
+  }
+  .pbs-timeline, .pbs-timeline span { position: absolute; inset: auto 0 0; height: 3px; background: #ffffff30; }
+  .pbs-timeline span:last-child { background: #a9f3d9; }
+}
+@media (max-width: 800px) {
+  body:has(.pbs-admin-bottom) .pbs-player { bottom: calc(77px + env(safe-area-inset-bottom)); }
+}
+@media (max-width: 360px) { .pbs-timer svg { display: none; } }
+@media (prefers-reduced-motion: reduce) { .pbs-player[data-reading] { transition: none; } }
+.pbs-reading-tools { padding-inline: 5%; }
+.pbs-reading-tools button { min-width: 44px; flex-direction: column; gap: 2px; overflow: visible; flex-wrap: nowrap; }
+.pbs-reading-tools button svg { flex: none; }
+.pbs-reading-tools button::after { font: 500 11px/1.15 system-ui; white-space: nowrap; }
+.pbs-reading-tools .pbs-tool-toc::after { content: '目录'; }
+.pbs-reading-tools .pbs-tool-color::after { content: '配色'; }
+.pbs-reading-tools .pbs-tool-progress::after { content: '进度'; }
+.pbs-reading-tools .pbs-tool-font::after { content: '排版'; }
+.pbs-reading-tools .pbs-tool-tts::after { content: '听书'; }
+.pbs-reading-tools button:has(.text-blue-500) { color: #218365; }
+.pbs-reading-tools .text-blue-500 { color: inherit; }
 .tts-scrubber:disabled {
   opacity: 0.5;
 }

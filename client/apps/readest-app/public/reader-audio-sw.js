@@ -5,7 +5,7 @@ const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const reader = (client) => {
   if (client?.type !== 'window') return false;
   const url = new URL(client.url);
-  return url.origin === self.location.origin && /^\/readest\/reader(?:\.html|\/)?$/.test(url.pathname);
+  return url.origin === self.location.origin && /^\/readest(?:\/(?:reader(?:\.html|\/)?|(?:index|admin)\.html)?)?$/.test(url.pathname);
 };
 const failure = (status) => new Response(null, { status, headers: { 'Cache-Control': 'no-store' } });
 self.addEventListener('install', (event) => event.waitUntil(self.skipWaiting()));

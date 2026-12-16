@@ -1,5 +1,15 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { LuLoaderCircle, LuPlay, LuRefreshCw, LuSave, LuSearch, LuSparkles } from 'react-icons/lu';
+import {
+  LuChevronRight,
+  LuLoaderCircle,
+  LuMic,
+  LuPlay,
+  LuRefreshCw,
+  LuSave,
+  LuSearch,
+  LuSparkles,
+  LuUserRound,
+} from 'react-icons/lu';
 import {
   ApiError,
   type AdminBook,
@@ -137,6 +147,11 @@ export function AdminBookCast({
   const [recent, setRecent] = useState<string[]>(() => readCastRecents());
   const [providers, setProviders] = useState<Map<string, string> | null>();
   const [audition, setAudition] = useState<AuditionState>();
+  const [editor, setEditor] = useState<{
+    id: string | null;
+    initial: string;
+    trigger: HTMLButtonElement;
+  }>();
   const [confirm, setConfirm] = useState<ConfirmKind>();
   const [confirmError, setConfirmError] = useState('');
   const [needsCastSync, setNeedsCastSync] = useState(false);
@@ -155,6 +170,7 @@ export function AdminBookCast({
     setConfirm(undefined);
     setConfirmError('');
     setAudition(undefined);
+    setEditor(undefined);
     setSuggested(undefined);
     setSuggestionPending(false);
     setNeedsCastSync(false);
@@ -315,6 +331,7 @@ export function AdminBookCast({
     data.draft.stale_reason === null &&
     !!data.analysis_revision_id &&
     !dirty &&
+    validForm &&
     !anyBusy &&
     !loading &&
     !!form;
@@ -389,6 +406,7 @@ export function AdminBookCast({
     returnFocus: HTMLElement | null,
   ) {
     if (!voice) return;
+    setEditor(undefined);
     setAudition({ characterId, name, voice, returnFocus });
   }
 
@@ -493,7 +511,10 @@ export function AdminBookCast({
         : !!voiceId && !voicesById.has(voiceId)
     )
       return;
-    if (characterId !== null && (!base?.narration_voice_id || narratorDirty)) {
+    if (
+      characterId !== null &&
+      (!base?.narration_voice_id || narratorDirty || !narrationAvailable)
+    ) {
       setRowErrors((current) => ({ ...current, [key]: '请先保存旁白音色，再保存角色配音。' }));
       return;
     }
@@ -521,6 +542,7 @@ export function AdminBookCast({
       setForm((current) =>
         current ? reconcileCastRow(current, next, characterId, voiceId) : current,
       );
+      if (editor?.id === characterId) closeEditor(false);
       if (voiceId) setRecent(rememberCastRecents([voiceId]));
       const stillOutdated = (next.outdated_voice_roles ?? []).includes(characterId);
       setNotice(
@@ -603,6 +625,7 @@ export function AdminBookCast({
       setForm(formOf(next, displayRevision(next)));
       setSuggested(undefined);
       setRecent(rememberCastRecents(castRecentVoices(next)));
+      setEditor(undefined);
       setNotice('已按当前正文和人物分析重新保存配音草稿，请确认发布。');
     } catch (failure) {
       const reconciled = await reconcileAfterConflict(failure);
@@ -636,6 +659,86 @@ export function AdminBookCast({
     }
   }
 
+  const savedNarration = display?.narration_voice_id ?? '';
+  const narrationAvailable = !!savedNarration && voicesById.has(savedNarration);
+
+  function closeEditor(cancel: boolean) {
+    if (!editor || (cancel && interactionBusy)) return;
+    if (cancel) {
+      if (editor.id === null) {
+        if (form?.narration !== editor.initial) selectNarration(editor.initial);
+      } else if (form?.assignments[editor.id] !== editor.initial)
+        selectCharacter(editor.id, editor.initial);
+    }
+    setEditor(undefined);
+    window.setTimeout(() => {
+      if (editor.trigger.isConnected) editor.trigger.focus({ preventScroll: true });
+    }, 0);
+  }
+
+  function canSaveRow(characterId: string | null, value: string) {
+    if (interactionBusy || staleOnly) return false;
+    if (characterId === null) return narratorDirty && voicesById.has(value);
+    return (
+      rowDirty(characterId) &&
+      narrationAvailable &&
+      !narratorDirty &&
+      (!value || voicesById.has(value))
+    );
+  }
+
+  function renderEditor() {
+    if (!editor || !data || !form) return null;
+    const { id } = editor;
+    const character = data.characters.find((item) => item.id === id);
+    if (id !== null && !character) return null;
+    const name = character?.name ?? '旁白';
+    const current = id === null ? savedNarration : assignmentValue(display, id);
+    const value = id === null ? form.narration : (form.assignments[id] ?? '');
+    const suggestedVoice = id === null ? suggested?.narrator?.narration : suggestionById.get(id);
+    const details = [
+      character && characterTraits(character),
+      suggestedVoice &&
+        voicesById.has(suggestedVoice) &&
+        `建议 · ${voicesById.get(suggestedVoice)?.label}`,
+    ]
+      .filter(Boolean)
+      .join(' · ');
+    const hint = staleOnly
+      ? '保留修改后，按当前分析重新保存整表并确认发布。'
+      : character && (!narrationAvailable || narratorDirty)
+        ? '请先保存可用的旁白音色，再保存角色配音。'
+        : enabled
+          ? '保存只影响后续生成，已有音频可按角色重生成。'
+          : '保存为草稿，确认启用后生效。';
+    return (
+      <CastVoicePicker
+        key={rowKey(id)}
+        api={api}
+        bookId={book.id}
+        target={{ characterId: id, name }}
+        options={catalog}
+        recent={recent}
+        current={current}
+        value={value}
+        narration={
+          voicesById.has(form.narration) && (staleOnly || !narratorDirty) ? form.narration : ''
+        }
+        details={details}
+        aliases={character?.aliases}
+        hint={[providerHint, hint].filter(Boolean).join(' ')}
+        error={rowErrors[rowKey(id)]}
+        busy={interactionBusy}
+        dirty={current !== value}
+        canSave={canSaveRow(id, value)}
+        onChange={(next) => (id === null ? selectNarration(next) : selectCharacter(id, next))}
+        onClose={() => closeEditor(true)}
+        onKeep={() => closeEditor(false)}
+        onSave={() => void saveRow(id)}
+      />
+    );
+  }
+
   function renderRow(character: Character | null) {
     if (!data || !form) return null;
     const characterId = character?.id ?? null;
@@ -643,65 +746,61 @@ export function AdminBookCast({
     const name = character?.name ?? '旁白';
     const value = character ? (form.assignments[character.id] ?? '') : form.narration;
     const isDirty = character ? rowDirty(character.id) : narratorDirty;
-    const effectiveVoiceId = character ? value || form.narration : value;
+    const effectiveVoiceId = character ? value || savedNarration : value;
     const voice = voicesById.get(effectiveVoiceId);
     const saving = savingKey === key;
     const rowError = rowErrors[key];
     const suggestionId = character ? suggestionById.get(character.id) : undefined;
     const suggestion = suggestionId ? voicesById.get(suggestionId) : undefined;
     const showOutdated = !isDirty && outdated.has(characterId);
-    const canSave =
-      character === null
-        ? !!form.narration && voicesById.has(form.narration) && !interactionBusy && !staleOnly
-        : isDirty &&
-          !!base?.narration_voice_id &&
-          !narratorDirty &&
-          !interactionBusy &&
-          !staleOnly &&
-          (!value || voicesById.has(value));
+    const canSave = canSaveRow(characterId, value);
+    const Icon = character ? LuUserRound : LuMic;
+    const voiceLabel = value
+      ? (voice?.label ?? '原音色已不可用')
+      : character
+        ? '使用旁白'
+        : '请选择音色';
     const saveHint = staleOnly
       ? '请先按当前分析重新保存整表'
       : character !== null && narratorDirty
         ? '请先保存旁白音色'
         : undefined;
     return (
-      <div key={key} className='pbs-cast-row' role='group' aria-label={name}>
+      <div
+        key={key}
+        className='pbs-cast-row'
+        role='group'
+        aria-label={name}
+        data-active={editor?.id === characterId}
+      >
         <div className='pbs-cast-subject'>
-          <strong>{name}</strong>
-          {character ? (
-            <>
-              {character.aliases?.length > 0 && <small>别名：{character.aliases.join('、')}</small>}
-              {characterTraits(character) && <small>{characterTraits(character)}</small>}
-            </>
-          ) : (
-            <small>全书叙述</small>
-          )}
-        </div>
-        <div className='pbs-cast-voice-cell'>
-          <CastVoicePicker
-            label={`${name}的音色`}
-            roleName={name}
-            value={value}
-            narration={form.narration}
-            options={catalog}
-            recent={recent}
-            bookLanguage={book.language}
-            allowNarration={character !== null}
+          <button
+            type='button'
+            className='pbs-cast-trigger'
+            aria-label={`${name}的音色`}
+            aria-expanded={editor?.id === characterId}
             disabled={interactionBusy}
-            providerHint={providerHint}
-            onChange={(next) => {
-              if (character) selectCharacter(character.id, next);
-              else selectNarration(next);
+            onClick={(event) => {
+              if (editor?.id === characterId) closeEditor(false);
+              else setEditor({ id: characterId, initial: value, trigger: event.currentTarget });
             }}
-            onAudition={(next, returnFocus) => openAudition(characterId, name, next, returnFocus)}
-          />
-          {!!value && !voicesById.has(value) && (
-            <small role='alert'>该音色当前不可用，请重新选择。</small>
-          )}
+          >
+            <Icon size={18} aria-hidden='true' />
+            <span>
+              <span className='pbs-role-name'>
+                <strong>{name}</strong>
+                {!!character?.aliases?.length && <span>{character.aliases.length} 个别名</span>}
+              </span>
+              <small>{voiceLabel}{!character && ' · 全书叙述'}</small>
+            </span>
+            <LuChevronRight size={16} aria-hidden='true' />
+          </button>
+          {!!value && !voice && <small role='alert'>该音色当前不可用，请重新选择。</small>}
           {suggestion && suggestion.id !== value && (
             <button
               type='button'
               className='pbs-cast-suggestion'
+              disabled={interactionBusy}
               aria-label={`为${name}采用建议音色 ${suggestion.label}`}
               onClick={() => character && selectCharacter(character.id, suggestion.id)}
             >
@@ -725,7 +824,7 @@ export function AdminBookCast({
             <button
               type='button'
               className='pbs-cast-icon save'
-              aria-label={saving ? `正在保存${name}的配音` : `保存${name}的配音`}
+              aria-label={`保存${name}的配音`}
               title={saveHint ?? `保存${name}的配音`}
               disabled={!canSave || saving}
               aria-busy={saving || undefined}
@@ -847,7 +946,8 @@ export function AdminBookCast({
                 <div>
                   <h2 id='book-cast-heading'>角色配音</h2>
                   <p className='pbs-admin-caption'>
-                    旁白置顶；人物留空时使用旁白。只有改动的行会出现保存按钮。
+                    {summary}
+                    {enabled && !data.ready && ` · ${availabilityLabel(data)}`}
                   </p>
                   {suggestionHint && (
                     <p className='pbs-admin-caption'>已预选建议的旁白音色，可手动修改。</p>
@@ -856,23 +956,6 @@ export function AdminBookCast({
                 <AdminStatus active={enabled}>
                   {enabled ? '分角色已启用' : data.draft ? '草稿待发布' : '尚未启用分角色'}
                 </AdminStatus>
-              </div>
-
-              <div className='pbs-cast-toolbar'>
-                <p className='pbs-admin-caption'>
-                  {summary}
-                  {enabled && !data.ready && ` · ${availabilityLabel(data)}`}
-                </p>
-                <label className='pbs-cast-search'>
-                  <LuSearch size={16} aria-hidden='true' />
-                  <input
-                    type='search'
-                    aria-label='搜索角色'
-                    placeholder='搜索角色'
-                    value={search}
-                    onChange={(event) => setSearch(event.target.value)}
-                  />
-                </label>
               </div>
 
               {data.published?.stale_reason && (
@@ -948,129 +1031,143 @@ export function AdminBookCast({
                 </p>
               )}
 
-              <div className='pbs-cast-list' aria-label='角色配音列表'>
-                <div className='pbs-cast-column-head' aria-hidden='true'>
-                  <span>发声对象</span>
-                  <span>音色</span>
-                  <span>操作</span>
-                </div>
-                {renderRow(null)}
-                {shownCharacters.map((character) => renderRow(character))}
-                {!shownCharacters.length && (
-                  <p className='pbs-cast-empty' role='status'>
-                    未找到匹配的角色。
-                  </p>
-                )}
-              </div>
-
-              <details className='pbs-cast-disclosure'>
-                <summary>
-                  换声设置{fallbackDirty && <span className='pbs-cast-dirty'>未保存</span>}
-                </summary>
-                <fieldset disabled={interactionBusy} className='pbs-admin-stack'>
-                  <label className='pbs-cast-choice'>
+              <div className='pbs-cast-workspace' data-editing={!!editor}>
+                <div className='pbs-cast-roles'>
+                  <label className='pbs-cast-search'>
+                    <LuSearch size={17} aria-hidden='true' />
                     <input
-                      type='radio'
-                      name='book-cast-fallback'
-                      value='sentence'
-                      checked={form.fallback === 'sentence'}
-                      onChange={() => selectFallback('sentence')}
+                      type='search'
+                      aria-label='搜索角色'
+                      placeholder='搜索角色或别名'
+                      value={search}
+                      onChange={(event) => setSearch(event.target.value)}
                     />
-                    <span>
-                      <strong>句间替换</strong>
-                      <small>
-                        从下一完整句段开始，改用已试听的组内替补；不改变已合成章节的固定音色。
-                      </small>
-                    </span>
                   </label>
-                  <label className='pbs-cast-choice'>
-                    <input
-                      type='radio'
-                      name='book-cast-fallback'
-                      value='hold'
-                      checked={form.fallback === 'hold'}
-                      onChange={() => selectFallback('hold')}
-                    />
-                    <span>
-                      <strong>保持原声</strong>
-                      <small>停在当前句，等待原音色恢复；不拼接半句，也不改用替补。</small>
-                    </span>
-                  </label>
-                </fieldset>
-                <p className='pbs-admin-caption'>
-                  未匹配的对白由旁白朗读。只有音色组会在组内切换实际音色，独立音色没有组内替补。
-                </p>
-                {fallbackDirty && (
-                  <div className='pbs-admin-actions'>
-                    <button
-                      type='button'
-                      className='pbs-admin-button'
-                      disabled={!canSaveFallback}
-                      onClick={() => void saveFallback()}
-                    >
-                      {savingKey === FALLBACK_KEY ? '正在保存…' : '保存换声设置'}
-                    </button>
-                    {expected === null && (
-                      <span className='pbs-admin-caption'>请先保存旁白音色，再设置换声。</span>
+                  <div className='pbs-cast-list' aria-label='角色配音列表'>
+                    <div className='pbs-cast-column-head' aria-hidden='true'>
+                      <span>角色与音色</span>
+                      <span>操作</span>
+                    </div>
+                    {renderRow(null)}
+                    {shownCharacters.map((character) => renderRow(character))}
+                    {!shownCharacters.length && (
+                      <p className='pbs-cast-empty' role='status'>
+                        未找到匹配的角色。
+                      </p>
                     )}
                   </div>
-                )}
-                {fallbackError && (
-                  <p role='alert' className='pbs-admin-message error'>
-                    {fallbackError}
-                  </p>
-                )}
-              </details>
 
-              <details className='pbs-cast-disclosure'>
-                <summary>版本与刷新</summary>
-                <p className='pbs-cast-meta'>
-                  <span>正文 v{data.content_version}</span>
-                  <span>
-                    分析修订 <code>{shortId(data.analysis_revision_id)}</code>
-                  </span>
-                  {data.published ? (
-                    <span>
-                      当前发布 <code>{shortId(data.published.id)}</code> ·{' '}
-                      <time dateTime={data.published.updated_at}>
-                        {timeLabel(data.published.updated_at)}
-                      </time>
-                    </span>
-                  ) : (
-                    <span>尚无已发布配音表</span>
-                  )}
-                  {data.draft && (
-                    <span>
-                      草稿 <code>{shortId(data.draft.id)}</code> ·{' '}
-                      <time dateTime={data.draft.updated_at}>
-                        {timeLabel(data.draft.updated_at)}
-                      </time>
-                    </span>
-                  )}
-                </p>
-                <p className='pbs-admin-caption'>
-                  配音表发布后，已分析的章节可分角色朗读。音色变更仅用于尚未生成的片段。
-                </p>
-                <div className='pbs-admin-actions'>
-                  <button
-                    type='button'
-                    className='pbs-admin-button'
-                    disabled={interactionBusy}
-                    onClick={requestReload}
-                  >
-                    {loading ? '正在读取…' : '刷新配音与分析进度'}
-                  </button>
-                  <a className='pbs-admin-button' href={bookHref(book.id, 'characters')}>
-                    人物分析结果
-                  </a>
-                  <a
-                    className='pbs-admin-button'
-                    href={`#audio-jobs/${encodeURIComponent(book.id)}`}
-                  >
-                    音频库存
-                  </a>
+                  <details className='pbs-cast-disclosure'>
+                    <summary>
+                      换声设置{fallbackDirty && <span className='pbs-cast-dirty'>未保存</span>}
+                    </summary>
+                    <fieldset disabled={interactionBusy} className='pbs-admin-stack'>
+                      <label className='pbs-cast-choice'>
+                        <input
+                          type='radio'
+                          name='book-cast-fallback'
+                          value='sentence'
+                          checked={form.fallback === 'sentence'}
+                          onChange={() => selectFallback('sentence')}
+                        />
+                        <span>
+                          <strong>句间替换</strong>
+                          <small>
+                            从下一完整句段开始，改用已试听的组内替补；不改变已合成章节的固定音色。
+                          </small>
+                        </span>
+                      </label>
+                      <label className='pbs-cast-choice'>
+                        <input
+                          type='radio'
+                          name='book-cast-fallback'
+                          value='hold'
+                          checked={form.fallback === 'hold'}
+                          onChange={() => selectFallback('hold')}
+                        />
+                        <span>
+                          <strong>保持原声</strong>
+                          <small>停在当前句，等待原音色恢复；不拼接半句，也不改用替补。</small>
+                        </span>
+                      </label>
+                    </fieldset>
+                    <p className='pbs-admin-caption'>
+                      未匹配的对白由旁白朗读。只有音色组会在组内切换实际音色，独立音色没有组内替补。
+                    </p>
+                    {fallbackDirty && (
+                      <div className='pbs-admin-actions'>
+                        <button
+                          type='button'
+                          className='pbs-admin-button'
+                          disabled={!canSaveFallback}
+                          onClick={() => void saveFallback()}
+                        >
+                          {savingKey === FALLBACK_KEY ? '正在保存…' : '保存换声设置'}
+                        </button>
+                        {expected === null && (
+                          <span className='pbs-admin-caption'>请先保存旁白音色，再设置换声。</span>
+                        )}
+                      </div>
+                    )}
+                    {fallbackError && (
+                      <p role='alert' className='pbs-admin-message error'>
+                        {fallbackError}
+                      </p>
+                    )}
+                  </details>
+
+                  <details className='pbs-cast-disclosure'>
+                    <summary>版本与刷新</summary>
+                    <p className='pbs-cast-meta'>
+                      <span>正文 v{data.content_version}</span>
+                      <span>
+                        分析修订 <code>{shortId(data.analysis_revision_id)}</code>
+                      </span>
+                      {data.published ? (
+                        <span>
+                          当前发布 <code>{shortId(data.published.id)}</code> ·{' '}
+                          <time dateTime={data.published.updated_at}>
+                            {timeLabel(data.published.updated_at)}
+                          </time>
+                        </span>
+                      ) : (
+                        <span>尚无已发布配音表</span>
+                      )}
+                      {data.draft && (
+                        <span>
+                          草稿 <code>{shortId(data.draft.id)}</code> ·{' '}
+                          <time dateTime={data.draft.updated_at}>
+                            {timeLabel(data.draft.updated_at)}
+                          </time>
+                        </span>
+                      )}
+                    </p>
+                    <p className='pbs-admin-caption'>
+                      配音表发布后，已分析的章节可分角色朗读。音色变更仅用于尚未生成的片段。
+                    </p>
+                    <div className='pbs-admin-actions'>
+                      <button
+                        type='button'
+                        className='pbs-admin-button'
+                        disabled={interactionBusy}
+                        onClick={requestReload}
+                      >
+                        {loading ? '正在读取…' : '刷新配音与分析进度'}
+                      </button>
+                      <a className='pbs-admin-button' href={bookHref(book.id, 'characters')}>
+                        人物分析结果
+                      </a>
+                      <a
+                        className='pbs-admin-button'
+                        href={`#audio-jobs/${encodeURIComponent(book.id)}`}
+                      >
+                        音频库存
+                      </a>
+                    </div>
+                  </details>
                 </div>
-              </details>
+                {renderEditor()}
+              </div>
             </section>
 
             {audition && (
@@ -1173,34 +1270,46 @@ export function AdminBookCast({
       .pbs-cast-panel { display: grid; gap: 14px; }
       .pbs-cast-header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-start; gap: 12px; }
       .pbs-cast-header p { margin-top: 4px; }
-      .pbs-cast-toolbar { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; }
+      .pbs-cast-workspace { display: grid; align-items: start; gap: 20px; grid-template-columns: minmax(0, 1fr); }
+      .pbs-cast-roles { display: grid; gap: 10px; min-width: 0; }
+      @media (min-width: 861px) {
+        .pbs-cast-workspace[data-editing=true] { grid-template-columns: minmax(230px, 32%) minmax(0, 1fr); }
+        .pbs-cast-workspace .pbs-cast-list { max-height: 62dvh; overflow-y: auto; }
+      }
       .pbs-cast-search {
         display: flex; align-items: center; gap: 8px; min-width: 0; padding: 0 10px;
-        border: 1px solid #c9d3c8; border-radius: 8px; background: #fff; color: var(--admin-muted);
+        border: 1px solid var(--admin-line); border-radius: 11px; background: var(--admin-soft); color: var(--admin-muted);
       }
       .pbs-cast-search:focus-within { box-shadow: 0 0 0 2px #4b855941; }
       .pbs-cast-search input {
-        width: min(240px, 60vw); min-height: 38px; padding: 0; border: 0 !important; outline: 0;
+        width: 100%; min-height: 44px; padding: 0; border: 0 !important; outline: 0;
         background: transparent; color: var(--admin-ink); font: inherit; font-size: 16px;
       }
       .pbs-cast-list {
-        min-width: 0; border: 1px solid var(--admin-line); border-radius: 10px; overflow: hidden;
+        min-width: 0; overflow: hidden;
         background: var(--admin-paper);
       }
       .pbs-cast-column-head {
-        display: grid; grid-template-columns: minmax(100px, .8fr) minmax(220px, 2fr) minmax(120px, 1fr);
-        gap: 12px; padding: 9px 12px; background: #f2f5ed; color: var(--admin-muted);
+        display: grid; grid-template-columns: minmax(0, 1fr) 94px;
+        gap: 6px; padding: 5px 6px; color: var(--admin-muted);
         font-size: 12px; font-weight: 650;
       }
       .pbs-cast-list :global(.pbs-cast-row) {
-        display: grid; grid-template-columns: minmax(100px, .8fr) minmax(220px, 2fr) minmax(120px, 1fr);
-        gap: 12px; align-items: center; padding: 11px 12px; border-bottom: 1px solid var(--admin-line);
+        display: grid; grid-template-columns: minmax(0, 1fr) 94px;
+        gap: 6px; align-items: center; padding: 8px 6px; border-bottom: 1px solid var(--admin-line);
       }
       .pbs-cast-list :global(.pbs-cast-row:last-child) { border-bottom: 0; }
       .pbs-cast-list :global(.pbs-cast-subject) { display: grid; gap: 2px; min-width: 0; }
       .pbs-cast-list :global(.pbs-cast-subject small) { display: block; color: var(--admin-muted); font-size: 12px; overflow-wrap: anywhere; }
-      .pbs-cast-list :global(.pbs-cast-voice-cell) { display: grid; gap: 5px; min-width: 0; }
-      .pbs-cast-list :global(.pbs-cast-voice-cell > small) { color: var(--admin-red); }
+      .pbs-cast-list :global(.pbs-cast-row[data-active=true]) { background: var(--admin-soft); box-shadow: inset 0 0 0 1.5px var(--admin-green); border-radius: 12px; }
+      .pbs-cast-list :global(.pbs-cast-trigger) { display: flex; align-items: center; gap: 8px; min-height: 54px; width: 100%; min-width: 0; text-align: start; padding: 3px; border: 0; background: transparent; color: inherit; font: inherit; cursor: pointer; }
+      .pbs-cast-list :global(.pbs-cast-trigger > svg) { flex: none; }
+      .pbs-cast-list :global(.pbs-cast-trigger > span) { flex: 1; min-width: 0; }
+      .pbs-cast-list :global(.pbs-role-name) { display: flex; align-items: center; gap: 6px; }
+      .pbs-cast-list :global(.pbs-role-name strong) { overflow-wrap: anywhere; }
+      .pbs-cast-list :global(.pbs-role-name > span) { flex: none; padding: 2px 6px; border-radius: 6px; color: var(--admin-green); background: var(--admin-soft); font-size: 12px; }
+      .pbs-cast-list :global(.pbs-cast-trigger:hover) { color: var(--admin-green); }
+      .pbs-cast-list :global(.pbs-cast-subject > small) { color: var(--admin-red); }
       .pbs-cast-list :global(.pbs-cast-actions) { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
       .pbs-cast-list :global(.pbs-cast-icon) {
         display: grid; place-items: center; flex: 0 0 auto; width: 40px; height: 40px; padding: 0;
@@ -1208,7 +1317,7 @@ export function AdminBookCast({
         color: var(--admin-ink); text-decoration: none; cursor: pointer;
       }
       .pbs-cast-list :global(.pbs-cast-icon:hover:not(:disabled)) { background: var(--admin-soft); }
-      .pbs-cast-list :global(.pbs-cast-icon.save) { border-color: var(--admin-green); background: var(--admin-green); color: #fff; }
+      .pbs-cast-list :global(.pbs-cast-icon.save) { border-color: #106757; background: #106757; color: #fff; }
       .pbs-cast-list :global(.pbs-cast-icon.save:hover:not(:disabled)) { background: #1c3b2e; }
       .pbs-cast-list :global(.pbs-cast-icon:disabled) { opacity: .5; cursor: default; }
       .pbs-cast-list :global(.pbs-cast-suggestion) {
@@ -1218,13 +1327,13 @@ export function AdminBookCast({
       }
       .pbs-cast-list :global(.pbs-cast-row-error) {
         grid-column: 1 / -1; margin: 0; padding: 8px 10px; border-radius: 6px;
-        background: #faebe7; color: var(--admin-red); font-size: 13px;
+        background: var(--admin-soft); color: var(--admin-red); font-size: 13px;
       }
       .pbs-cast-list :global(.pbs-cast-row-status) { grid-column: 1 / -1; color: var(--admin-muted); font-size: 12px; }
       .pbs-cast-empty { padding: 20px 12px; text-align: center; color: var(--admin-muted); }
       .pbs-cast-enable { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; }
       .pbs-cast-enable p { margin-top: 3px; }
-      .pbs-cast-disclosure { border-top: 1px solid var(--admin-line); padding-top: 8px; margin-top: 2px; }
+      .pbs-cast-disclosure { border: 1px solid var(--admin-line); padding: 6px 10px; border-radius: 10px; }
       .pbs-cast-disclosure > summary { padding: 5px 0; color: var(--admin-green); font-weight: 650; cursor: pointer; }
       .pbs-cast-disclosure[open] > summary { margin-bottom: 8px; }
       .pbs-cast-choice {
@@ -1245,10 +1354,9 @@ export function AdminBookCast({
       @media (max-width: 720px) {
         .pbs-cast-column-head { display: none; }
         .pbs-cast-list :global(.pbs-cast-row) { grid-template-columns: minmax(0, 1fr) auto; gap: 8px 6px; padding: 10px 0; }
-        .pbs-cast-list :global(.pbs-cast-subject) { grid-column: 1 / -1; }
         .pbs-cast-list :global(.pbs-cast-row-error), .pbs-cast-list :global(.pbs-cast-row-status) { grid-column: 1 / -1; }
-        .pbs-cast-list :global(.pbs-cast-icon) { width: 42px; height: 42px; }
-        .pbs-cast-list { padding-inline: 10px; }
+        .pbs-cast-list :global(.pbs-cast-icon) { width: 44px; height: 44px; }
+        .pbs-cast-list { padding-inline: 3px; }
         .pbs-cast-enable { align-items: flex-start; }
         .pbs-cast-enable .pbs-admin-button { width: 100%; }
       }

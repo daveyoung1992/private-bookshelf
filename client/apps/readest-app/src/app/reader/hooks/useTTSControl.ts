@@ -22,6 +22,7 @@ import {
   hasPrivateBookshelfTTSClient,
 } from '@/services/privateBookshelf/registerTTSClient';
 import { privateReaderBooks } from '@/services/privateBookshelf/readerHost';
+import { requestBookSwitch } from '@/services/privateBookshelf/playbackNavigation';
 import { fetchImageAsBase64 } from '@/utils/image';
 import type { Book } from '@/types/book';
 import { eventDispatcher } from '@/utils/event';
@@ -720,7 +721,9 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
     if (!view || !ttsLocation) return;
 
     const resolved = view.resolveNavigation(ttsLocation);
-    view.renderer.goTo?.(resolved);
+    // Returning to an audible sentence must not turn a paused sentence CFI
+    // into the CFI of the entire displayed page.
+    void followPlayback(() => view.renderer.goTo?.(resolved), true);
   };
 
   const viewSettings = getViewSettings(bookKey);
@@ -883,6 +886,7 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
   const handleTTSSpeak = async (event: CustomEvent) => {
     const { bookKey: ttsBookKey, range, index, oneTime = false } = event.detail;
     if (bookKey !== ttsBookKey) return;
+    if (requestBookSwitch()) return;
     // Guard against concurrent starts (e.g. rapid double-clicks on the TTS
     // icon). Without this, both invocations race past the `await`s below and
     // end up creating two TTSController instances that speak simultaneously.
@@ -1259,30 +1263,54 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
   const handleSetVoice = useMemo(() => {
     const isCurrent = (controller: TTSController) =>
       ttsControllerRef.current === controller && !controller.terminated;
-    const selectVoice = async (controller: TTSController, voice: string, lang: string) => {
+    const selectVoice = async (controller: TTSController, voice: string, lang: string, resumePreview = false) => {
       if (!isCurrent(controller)) return;
       const privateClient = getPrivateBookshelfTTSClient(controller.ttsClient);
-      if (privateClient && privateClient.getVoiceId() === voice) {
-        // Confirm the current default without resetting playback or its cast binding.
-        await privateClient.setVoice(voice);
+      const wasPlaying = controller.state === 'playing' || controller.state === 'waiting';
+      if (!privateClient) {
+        if (wasPlaying) await controller.stop();
+        if (!isCurrent(controller)) return;
+        await controller.setVoice(voice, lang);
+        if (wasPlaying && isCurrent(controller)) await controller.start();
         return;
       }
-      const wasPlaying = controller.state === 'playing' || controller.state === 'waiting';
-      if (wasPlaying && !privateClient) await controller.stop();
-      if (!isCurrent(controller)) return;
-      await controller.setVoice(voice, lang);
-      if (wasPlaying && isCurrent(controller)) await controller.start();
+
+      // The picker has revoked the sample's automatic resume. Restart only
+      // this controller, after the chosen voice is active.
+      const resume = resumePreview && controller.state.includes('paused');
+      const previous = privateClient.getVoiceId();
+      if (previous === voice) {
+        // Confirm the current default without resetting playback or its cast binding.
+        await privateClient.setVoice(voice);
+        if (resume && isCurrent(controller)) await controller.start();
+        return;
+      }
+      try {
+        await controller.setVoice(voice, lang);
+        // A stale or unavailable id can be ignored without rejecting setVoice.
+        if (!isCurrent(controller) || controller.getVoiceId() !== voice) {
+          throw new Error('Voice unavailable');
+        }
+        if (wasPlaying || resume) await controller.start();
+      } catch (error) {
+        // Restore the selection if startup failed after the engine committed it.
+        // Never restart synthesis automatically on failure.
+        if (isCurrent(controller) && controller.getVoiceId() === voice) {
+          await controller.setVoice(previous, lang);
+        }
+        throw error;
+      }
     };
     const selectThrottled = throttle(selectVoice, 3000);
     let pendingPrivateSelection = Promise.resolve();
-    return (voice: string, lang: string) => {
+    return (voice: string, lang: string, resumePreview = false): void | Promise<void> => {
       const controller = ttsControllerRef.current;
       if (!controller) return;
       if (getPrivateBookshelfTTSClient(controller.ttsClient)) {
-        // Each click belongs to the current controller, even during rapid changes.
-        pendingPrivateSelection = pendingPrivateSelection
-          .then(() => selectVoice(controller, voice, lang))
-          .catch((error: unknown) => console.warn('TTS voice selection failed:', error));
+        // Keep later selections usable after failure, but let the picker observe this result.
+        const selection = pendingPrivateSelection.then(() => selectVoice(controller, voice, lang, resumePreview));
+        pendingPrivateSelection = selection.catch(() => undefined);
+        return selection;
       } else {
         selectThrottled(controller, voice, lang);
       }

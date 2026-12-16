@@ -7,7 +7,7 @@ export type ProgressiveAudio = {
 };
 
 const workerPath = '/readest/reader-audio-sw.js';
-const scope = '/readest/reader';
+const scope = '/readest/';
 let registration: Promise<ServiceWorkerRegistration> | undefined;
 
 async function bindWorker(signal: AbortSignal) {
@@ -33,7 +33,7 @@ async function bindWorker(signal: AbortSignal) {
 export async function openProgressiveAudio(sid: string, size: number, signal: AbortSignal,
   getAccess: (refresh: boolean) => Promise<string | undefined>, fallback: ProgressiveAudio['fallback']): Promise<ProgressiveAudio | null> {
   if (!globalThis.isSecureContext || !navigator.serviceWorker || !crypto.randomUUID ||
-      !/^\/readest\/reader(?:\.html|\/)?$/.test(location.pathname)) return null;
+      !/^\/readest(?:\/(?:reader(?:\.html|\/)?|(?:index|admin)\.html)?)?$/.test(location.pathname)) return null;
   const setup = AbortSignal.any([signal, AbortSignal.timeout(6000)]);
   const key = crypto.randomUUID();
   const url = `/readest/reader-media/${key}.wav`;

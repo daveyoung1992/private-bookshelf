@@ -69,10 +69,16 @@ try {
   await button(original, 'Speak').click();
   const firstVoice = (await firstAudio).request().postDataJSON().voice_id;
   const chosenVoice = firstVoice === 'zh-male-1' ? 'zh-female-1' : 'zh-male-1';
-  await button(original, 'Open Read Aloud player').click();
+  await original.getByRole('button', { name: /^展开播放器 ·/ }).click();
   await button(original, 'Voice').click();
+  const search = original.getByRole('combobox', { name: '搜索音色、语言或供应商' });
+  await search.waitFor();
+  await original.waitForFunction(() => document.activeElement?.tagName === 'INPUT');
+  await original.keyboard.type('zh');
+  assert.equal(await search.inputValue(), 'zh', 'desktop search accepts typing without another click');
   const voiceWrite = saved(original, (data) => data.voice_id === chosenVoice);
-  await button(original, chosenVoice === 'zh-male-1' ? '云希 · 男声 阳光' : '晓晓 · 女声 温柔').click();
+  await original.getByRole('option', { name: chosenVoice === 'zh-male-1' ? /云希 · 男声 阳光/ : /晓晓 · 女声 温柔/ }).click();
+  await button(original, '应用音色').click();
   await voiceWrite;
   await original.close();
 

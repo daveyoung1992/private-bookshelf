@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import type { TtsRouting, TtsVisibility, TtsVoiceGroupDraft, Voice } from '@/services/privateBookshelf';
+import { VoiceCatalog } from './VoiceCatalog';
 import { AdminEmpty, AdminStatus, AdminTable } from './AdminUi';
 
 export const ttsRoutes = {
@@ -157,11 +158,15 @@ export function AdminTtsGroupEditor({ group, candidates, disabled, previewBusy, 
               </tr>;
             })}
           </AdminTable> : <AdminEmpty>暂无候选音色。添加候选后，该组才能参与合成。</AdminEmpty>}
-          {unselected.length ? <div className='pbs-admin-actions'>
-            <label className='pbs-admin-field'>添加候选音色<select value={addKey} onChange={(event) => setAddKey(event.target.value)}>
-              <option value=''>选择音色与账号</option>
-              {unselected.map(({ voice_id }) => <option key={voice_id} value={voice_id}>{memberLabel(voice_id)}</option>)}
-            </select></label>
+          {unselected.length ? <div className='pbs-admin-stack'>
+            <h3>添加候选音色</h3>
+            <div style={{ display: 'flex', height: 'clamp(290px, 48dvh, 500px)' }}>
+              <VoiceCatalog mode='group' current='' value={addKey} searchLabel='添加候选音色' autoFocus={false}
+                voices={unselected.map(v => ({ id: v.voice_id, label: v.label, language: v.language,
+                  provider: v.account, gender: v.gender, disabled: !v.available }))}
+                onSelect={setAddKey} previewBusy={previewBusy}
+                onPreview={id => { const voice = choices.get(id); if (voice?.available) onPreviewVoice(voice); }} />
+            </div>
             <button type='button' className='pbs-admin-button' disabled={!selected} onClick={() => {
               if (!selected) return;
               setMembers((current) => [...current, { voice_id: selected.voice_id, weight: '1' }]);

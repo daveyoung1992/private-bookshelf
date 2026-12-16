@@ -113,7 +113,8 @@ try {
   await nextWhileFirstPlays;
   await secondRequested.promise;
   assert.deepEqual(await reader.evaluate(() => window.prefetchAudio), { started: 2, ended: 1, playing: 1 });
-  await button('Stop reading aloud').click();
+  await button('更多播放操作').click();
+  await reader.getByRole('menuitem', { name: '停止朗读' }).click();
   const canceled = new AbortController();
   try {
     await Promise.race([abandonedRequest.promise, delay(8_000, undefined, { signal: canceled.signal }).then(() => {

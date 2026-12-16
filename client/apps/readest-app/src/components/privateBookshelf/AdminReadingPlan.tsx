@@ -1,4 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Disclosure, DisclosureButton, DisclosurePanel } from '@headlessui/react';
+import { VoiceCatalog } from './VoiceCatalog';
+import { trackPreview } from '@/services/privateBookshelf/previewAudio';
 import { ApiError, type BookCastAdmin, type PrivateBookshelfApi } from '@/services/privateBookshelf';
 import {
   readingPlanAdmin,
@@ -130,7 +133,7 @@ function AuditionPlayer({ clip }: { clip: { blob: Blob; position: number } }) {
   }, [clip]);
   return <div className='pbs-admin-inset pbs-admin-stack'>
     <strong>片段 {clip.position + 1} 试听</strong>
-    <audio controls aria-label='朗读计划试听' src={url} />
+    <audio controls style={{ width: '100%' }} onPlay={event => trackPreview(event.currentTarget)} aria-label='朗读计划试听' src={url} />
   </div>;
 }
 
@@ -279,12 +282,21 @@ export function AdminReadingPlan({ api, bookId, cast, initialJobId, onAudioChang
           const diff = await client.diff(page, input);
           setPreview({ diff, requestId: crypto.randomUUID() });
         }, '暂时无法预览朗读计划差异。', false)} />
-      {!!page.parts.length && <label className='pbs-admin-field'>试听音色
-        <select value={voiceId} disabled={disabled} onChange={(event) => setVoice(event.target.value)}>
-          <option value=''>当前配音或默认音色</option>
-          {cast?.voice_options.map(({ id, label }) => <option key={id} value={id}>{label}</option>)}
-        </select>
-      </label>}
+      {!!page.parts.length && <Disclosure as='div' className='pbs-admin-stack'>
+        <DisclosureButton className='pbs-admin-button' disabled={disabled}>
+          试听音色 · {cast?.voice_options.find(item => item.id === voiceId)?.label ?? '当前配音或默认音色'}
+        </DisclosureButton>
+        <DisclosurePanel>
+          {({ close }) => <div style={{ display: 'flex', height: 'clamp(290px, 48dvh, 500px)' }}>
+            <VoiceCatalog voices={cast?.voice_options ?? []} mode='plan' current={voiceId} value={voiceId}
+              onSelect={id => { setClip(undefined); setVoice(id); close(); }}>
+              <button type='button' className='pbs-admin-button' onClick={() => {
+                setClip(undefined); setVoice(''); close();
+              }}>当前配音或默认音色</button>
+            </VoiceCatalog>
+          </div>}
+        </DisclosurePanel>
+      </Disclosure>}
       {clip && <AuditionPlayer clip={clip} />}
       {page.parts.length ? <AdminTable headings={['片段与角色', '原文', '标音', '操作']}>
         {page.parts.map((part) => <tr key={`${page.content_hash}:${page.chapter_ordinal}:${page.generation}:${page.draft_id}:${part.position}`}>

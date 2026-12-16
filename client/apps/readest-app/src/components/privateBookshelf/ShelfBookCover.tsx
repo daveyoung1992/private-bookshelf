@@ -1,11 +1,14 @@
 import { useEffect, useRef, useState } from 'react';
-import { LuBookOpen } from 'react-icons/lu';
+import { BookOpen } from 'lucide-react';
+import s from './Shelf.module.css';
+
+const colors = ['#367572', '#665a42', '#405677', '#995338', '#6b5f82'];
 
 export type ShelfCoverLoader = (bookId: string, signal: AbortSignal) => Promise<Blob | null>;
 
 type LoadedCover = { bookId: string; loader: ShelfCoverLoader; url: string };
 
-export function ShelfBookCover({ bookId, loadCover }: { bookId: string; loadCover?: ShelfCoverLoader }) {
+export function ShelfBookCover({ bookId, title, loadCover }: { bookId: string; title?: string; loadCover?: ShelfCoverLoader }) {
   const placeholder = useRef<HTMLSpanElement>(null);
   const [loaded, setLoaded] = useState<LoadedCover | null>(null);
 
@@ -45,8 +48,9 @@ export function ShelfBookCover({ bookId, loadCover }: { bookId: string; loadCove
   }, [bookId, loadCover]);
 
   const image = loaded?.bookId === bookId && loaded.loader === loadCover ? loaded : null;
+  const tone = Array.from(bookId).reduce((n, c) => (n * 31 + c.charCodeAt(0)) % colors.length, 0);
   return (
-    <span className='cover' ref={placeholder} aria-hidden='true'>
+    <span className={s['cover']} ref={placeholder} aria-hidden='true' style={{ backgroundColor: colors[tone] }}>
       {image ? (
         // The authenticated object URL is already local to this browser.
         // eslint-disable-next-line @next/next/no-img-element
@@ -54,21 +58,7 @@ export function ShelfBookCover({ bookId, loadCover }: { bookId: string; loadCove
           URL.revokeObjectURL(image.url);
           setLoaded((current) => current === image ? null : current);
         }} />
-      ) : <LuBookOpen size={20} />}
-      <style jsx>{`
-        .cover {
-          position: relative;
-          display: grid;
-          place-items: center;
-          width: 3.5rem;
-          aspect-ratio: 2 / 3;
-          overflow: hidden;
-          border-radius: 5px;
-          color: #476856;
-          background: linear-gradient(90deg, #bdc9b9 0 4px, #e1e8dc 4px);
-        }
-        img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
-      `}</style>
+      ) : title ? <span>{title}</span> : <BookOpen size={20} />}
     </span>
   );
 }

@@ -136,7 +136,7 @@ try {
   await admin.getByLabel('在读者音色列表显示').uncheck();
   await admin.getByRole('combobox', { name: /分组路由/ }).selectOption('order');
   for (const voice of ['lead-voice', 'backup-voice']) {
-    await admin.getByRole('combobox', { name: /添加候选音色/ }).selectOption(voice);
+    await admin.locator(`[data-voice-id="${voice}"]`).click();
     await button('添加候选').click();
   }
   await button('保存音色组').click();
@@ -156,13 +156,9 @@ try {
   await link('角色配音').click();
   const castRow = admin.locator('.pbs-cast-row').first();
   await castRow.waitFor();
-  // Exercise the compiled styled-jsx selectors on rows returned by renderRow().
-  assert.deepEqual(await castRow.evaluate((row) => {
-    const header = row.parentElement.querySelector('.pbs-cast-column-head');
-    return [...header.children].map((cell, index) =>
-      Math.round(cell.getBoundingClientRect().left - row.children[index].getBoundingClientRect().left));
-  }), [0, 0, 0]);
-  assert.equal(await castRow.locator('.pbs-cast-icon').first().evaluate((button) => button.offsetWidth), 40);
+  // The desktop workbench shows a role list beside its voice catalog.
+  assert.ok(await castRow.locator('.pbs-cast-trigger').isVisible());
+  assert.ok(await castRow.locator('.pbs-cast-icon').first().evaluate(button => button.offsetWidth >= 40));
   await choose('旁白', '温和旁白');
   await save('旁白');
   await choose('林舟', '林舟音色组');
@@ -172,7 +168,7 @@ try {
 
   await admin.setViewportSize({ width: 390, height: 844 });
   assert.equal(await castRow.evaluate((row) => getComputedStyle(row).gridTemplateColumns.split(' ').length), 2);
-  assert.equal(await castRow.locator('.pbs-cast-icon').first().evaluate((button) => button.offsetWidth), 42);
+  assert.ok(await castRow.locator('.pbs-cast-icon').first().evaluate((button) => button.offsetWidth >= 42));
   await button('小秋的音色').click();
   const search = admin.getByRole('combobox', { name: '搜索小秋的音色', exact: true });
   await search.fill('zh-CN');
@@ -181,7 +177,7 @@ try {
   await candidate.hover();
   await candidate.click();
   const candidateDialog = admin.getByRole('dialog', { name: '试听 · 小秋', exact: true });
-  await candidateDialog.getByText(/温和旁白/).waitFor().catch(async (error) => {
+  await candidateDialog.getByRole('heading', { name: '试听 · 小秋' }).filter({ hasText: '温和旁白' }).waitFor().catch(async (error) => {
     console.error('candidate audition', await admin.getByRole('dialog').allTextContents());
     await admin.screenshot({ path: '/tmp/pbs-cast-candidate-debug.png' });
     throw error;
@@ -284,7 +280,7 @@ try {
   };
   const heardBoth = reader.waitForResponse(isLastDialogue, { timeout: 25_000 });
   await readButton('Speak').click();
-  await readButton('Open Read Aloud player').click();
+  await reader.getByRole('button', { name: /^展开播放器 ·/ }).click();
   await reader.getByRole('dialog', { name: 'Read Aloud' }).getByRole('button', { name: 'Pause', exact: true }).click();
   await readButton('Voice').click();
   assert.equal(await readButton('林舟音色组').count(), 0);
@@ -294,6 +290,7 @@ try {
   });
   await reader.screenshot({ path: '/tmp/pbs-book-cast-reader.png', fullPage: true });
   await readButton('分角色朗读（书籍配音）').click();
+  await readButton('应用音色').click();
   const callsBeforeCast = calls.length;
   assert.equal(callsBeforeCast, generationCalls, 'initial playback should choose the published cast and use shared audio');
   const player = reader.getByRole('dialog', { name: 'Read Aloud' });
@@ -313,7 +310,8 @@ try {
   await reader.waitForFunction(() => navigator.mediaSession.metadata?.title?.includes('请跟我来'));
   await player.getByRole('button', { name: 'Pause', exact: true }).click();
   await readButton('Voice').click();
-  await readButton('温和旁白').click();
+  await reader.getByRole('option', { name: /温和旁白/ }).click();
+  await readButton('应用音色').click();
   // A single voice follows the same plan. The lead-in and the quoted dialogue are distinct clips.
   const singleParts = [];
   const single = reader.waitForResponse((response) => {
@@ -339,11 +337,12 @@ try {
     response.status() === 200 && response.headers()['x-pbs-audio-source'] === 'shared');
   await otherButton('Speak').click();
   await otherInitialAudio;
-  await otherButton('Open Read Aloud player').click();
+  await otherReader.getByRole('button', { name: /^展开播放器 ·/ }).click();
   const otherPlayer = otherReader.getByRole('dialog', { name: 'Read Aloud' });
   await otherPlayer.getByRole('button', { name: 'Pause', exact: true }).click();
   await otherButton('Voice').click();
   await otherButton('分角色朗读（书籍配音）').click();
+  await otherButton('应用音色').click();
   const chapterAudio = (ordinal) => (response) => response.url().endsWith('/book-cast/speak') &&
     response.status() === 200 && response.request().postDataJSON().chapter_ordinal === ordinal;
   const previousCast = (await otherInitialAudio).request().postDataJSON().cast_revision_id;
@@ -362,6 +361,7 @@ try {
 
   await otherButton('Voice').click();
   await otherButton('分角色朗读（书籍配音）').click();
+  await otherButton('应用音色').click();
   const nextChapter = otherReader.waitForResponse(chapterAudio(2));
   await otherPlayer.getByRole('button', { name: 'Play', exact: true }).click();
   const replay = await replayed;

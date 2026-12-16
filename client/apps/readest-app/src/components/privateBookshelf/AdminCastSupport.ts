@@ -8,7 +8,6 @@ import {
   type BookCastRevision,
   type PrivateBookshelfApi,
 } from '@/services/privateBookshelf';
-import { isSameLang } from '@/utils/lang';
 
 export type CastForm = {
   narration: string;
@@ -126,7 +125,6 @@ export function formOf(data: BookCastAdmin, revision: BookCastDraftInput | undef
   };
 }
 
-
 export function assignmentValue(revision: BookCastDraftInput | undefined, characterId: string) {
   return (
     revision?.assignments.find(({ character_id }) => character_id === characterId)?.voice_id ?? ''
@@ -155,7 +153,6 @@ export function reconcileCastRow(
     revision?.assignments.find(({ character_id }) => character_id === characterId)?.voice_id ?? '';
   return { ...current, assignments };
 }
-
 
 export function knownCharacters(data: BookCastAdmin) {
   const bindings = [...(data.published?.assignments ?? []), ...(data.draft?.assignments ?? [])];
@@ -218,78 +215,6 @@ export function availabilityLabel(data: BookCastAdmin) {
 
 export function staleLabel(reason: 'content_changed' | 'analysis_changed' | null | undefined) {
   return reason === 'content_changed' ? '旧正文' : '旧人物分析';
-}
-
-export function voiceKindLabel(voice: CastVoice) {
-  return voice.kind === 'group' ? '音色组' : '独立音色';
-}
-
-const voiceLanguageNames = new Intl.DisplayNames(['zh-CN'], { type: 'language' });
-
-export function voiceLanguageName(language: string) {
-  if (!language) return '';
-  try {
-    return voiceLanguageNames.of(language.replaceAll('_', '-')) ?? language;
-  } catch {
-    return language;
-  }
-}
-
-export function normalizeSearch(text: string) {
-  return text.normalize('NFKC').toLowerCase();
-}
-
-export function searchCastVoices(
-  options: CastVoice[],
-  query: string,
-  providerName: (voice: CastVoice) => string,
-) {
-  const terms = normalizeSearch(query).trim().split(/\s+/u).filter(Boolean);
-  if (!terms.length) return [];
-  return options.filter((voice) => {
-    const haystack = normalizeSearch(
-      [
-        voice.label,
-        voice.provider ?? '',
-        providerName(voice),
-        voice.language,
-        voiceLanguageName(voice.language),
-        voiceKindLabel(voice),
-      ].join(' '),
-    );
-    return terms.every((term) => haystack.includes(term));
-  });
-}
-
-export function defaultCastVoices(
-  options: CastVoice[],
-  recentIds: string[],
-  value: string,
-  bookLanguage: string,
-) {
-  const byId = new Map(options.map((voice) => [voice.id, voice]));
-  const current = byId.get(value);
-  const recents = [...new Set(recentIds)]
-    .map((id) => byId.get(id))
-    .filter((voice): voice is CastVoice => !!voice && voice.id !== value)
-    .slice(0, 8);
-  if (recents.length)
-    return {
-      voices: [current, ...recents].filter((voice): voice is CastVoice => !!voice),
-      label: '当前与最近保存',
-    };
-  const preferred = options.filter(
-    (voice) => voice.id !== value && isSameLang(voice.language, bookLanguage),
-  );
-  const rest = options.filter(
-    (voice) => voice.id !== value && !isSameLang(voice.language, bookLanguage),
-  );
-  return {
-    voices: [current, ...preferred, ...rest]
-      .filter((voice): voice is CastVoice => !!voice)
-      .slice(0, 9),
-    label: '当前与书籍语言',
-  };
 }
 
 export function saveCastBinding(

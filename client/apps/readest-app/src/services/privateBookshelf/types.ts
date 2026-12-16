@@ -287,7 +287,7 @@ export type BookCastDraftInput = {
 export type BookCastRevision = BookCastDraftInput & { id: string; updated_at: string; stale_reason: 'content_changed' | 'analysis_changed' | null };
 export type BookCastAdmin = BookCastAvailability & {
   characters: Omit<AiCharacter, 'evidence'>[];
-  voice_options: (Pick<Voice, 'id' | 'label' | 'language' | 'kind'> & { provider?: string })[];
+  voice_options: (Pick<Voice, 'id' | 'label' | 'language' | 'kind'> & Partial<Pick<Voice, 'provider' | 'gender'>>)[];
   outdated_voice_roles?: (string | null)[];
   analyzed_chapters?: number[];
   chapter_results?: { chapter_ordinal: number; analysis_ready: boolean; ready: boolean; reason: BookCastAvailability['reason'] }[];

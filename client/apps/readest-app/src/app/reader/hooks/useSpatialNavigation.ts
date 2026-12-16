@@ -68,7 +68,12 @@ export function useSpatialNavigation(
     if (!isVisible || !wasKeyboardActivated.current) return;
     const container = containerRef.current;
     if (!container) return;
-    const timer = setTimeout(() => focusFirstButton(container), 100);
+    const timer = setTimeout(() => {
+      // A playback dialog may have opened or restored focus to its trigger
+      // after this toolbar animation began.
+      if (document.activeElement?.closest('.pbs-player, .pbs-play-menu, [data-pbs-sheet]')) return;
+      focusFirstButton(container);
+    }, 100);
     return () => clearTimeout(timer);
   }, [isVisible, containerRef]);
 

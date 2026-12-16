@@ -206,7 +206,7 @@ test('Reader plays two pre-generated cast chapters as real virtual WAVs', { time
       return [image.width, image.height];
     });
     assert.deepEqual(artwork, [512, 512], 'a book without cover gets its own title page');
-    await button('Open Read Aloud player').click();
+    await page.getByRole('button', { name: /^展开播放器 ·/ }).click();
     const player = page.getByRole('dialog', { name: 'Read Aloud' });
     await player.getByRole('button', { name: 'Pause', exact: true }).click();
     await page.waitForFunction(() => {

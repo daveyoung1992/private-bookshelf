@@ -274,7 +274,12 @@ test('Reader plays a partial native WAV, seeks, and advances without synthesis',
     proxy.release();
 
     stage = 'dragging the scrubber beyond the seven-second prefix';
-    await button('Open Read Aloud player').click();
+    await page.goBack();
+    const dock = page.getByTestId('global-player');
+    await dock.waitFor();
+    const probeStatus = await page.evaluate(async url => (await fetch(url, { headers: { Range: 'bytes=0-1' } })).status, mediaUrl);
+    assert.equal(probeStatus, 206, 'the original document retains its media grant on the shelf');
+    await dock.getByRole('button', { name: /展开播放器/ }).click();
     const sheet = page.getByRole('dialog', { name: 'Read Aloud' });
     await sheet.getByText('整章播放', { exact: true }).waitFor();
     const slider = sheet.getByRole('slider', { name: 'Chapter progress' });
@@ -300,6 +305,10 @@ test('Reader plays a partial native WAV, seeks, and advances without synthesis',
     await checkCard(0, 1);
     stage = 'playing through the end of chapter 1 into chapter 2';
     await dragScrubber(page, slider, 0.96);
+    const timeOrigin = await page.evaluate(() => performance.timeOrigin);
+    await sheet.getByRole('button', { name: 'Close', exact: true }).click();
+    await dock.waitFor();
+    assert.equal(await page.evaluate(() => performance.timeOrigin), timeOrigin);
     await page.waitForFunction(({ index, chapterDuration }) => {
       const { items } = window.progressiveAudio;
       return items[index].events.some(({ type, time }) => type === 'ended' && Math.abs(time - chapterDuration) < 0.05)
@@ -311,6 +320,9 @@ test('Reader plays a partial native WAV, seeks, and advances without synthesis',
 
     stage = 'checking the new audio chapter independently of the displayed page';
     await checkCard(1, 0);
+    // A validated, prefetched chapter may legitimately play from a Blob.
+    assert.ok(await dock.isVisible());
+    assert.ok(proxy.audio.every(request => request.authorized), 'including any prefetched chapter');
     stage = 'checking synthesis requests and provider usage';
     assert.ok(!proxy.posts.some((path) => path === '/api/tts/speak' || path === '/api/tts/stream'
       || path === `${bookPath}/book-cast/speak`), 'playback must not request per-segment synthesis');

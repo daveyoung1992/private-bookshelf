@@ -40,17 +40,19 @@ await page.getByLabel('密码').fill('dev-admin-change-me');
 await page.getByRole('button', { name: '登录' }).click();
 await page.waitForTimeout(900);
 const shelfText = await page.locator('body').innerText();
-assert.ok(shelfText.includes('可读书籍'), 'book list section must appear after login');
+await page.getByRole('heading', { name: '可读书籍' }).waitFor();
 assert.ok(shelfText.includes('示例'), 'seed books must be listed');
 step('books listed', (shelfText.match(/示例/g) || []).length);
 
 // 3) Voice catalog from the server, with filters.
-assert.ok(shelfText.includes('音色'));
-await page.getByLabel('性别').selectOption('female');
+await page.getByRole('button', { name: '设置', exact: true }).click();
+await page.getByRole('button', { name: '筛选', exact: true }).click();
+await page.getByLabel('性别', { exact: true }).selectOption('女声');
 await page.waitForTimeout(500);
 const femaleText = await page.locator('body').innerText();
 assert.ok(femaleText.includes('晓晓') || femaleText.includes('Serena'));
 step('female voices', 'present');
+await page.getByRole('button', { name: '关闭', exact: true }).click();
 
 // 4) Source link (AGPL 13).
 const source = await page.getByRole('link', { name: /Source/ }).getAttribute('href');

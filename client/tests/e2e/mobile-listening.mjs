@@ -64,6 +64,14 @@ async function openReader(width, height, fastClips = 0) {
     const audio = [];
     const sources = new Set();
     const ended = new Set();
+    // With accelerated playback the progress watchdog can observe ended=true
+    // and release the source before Chrome delivers its queued ended event.
+    // Both paths require the native element to reach the end of this source.
+    const remove = HTMLMediaElement.prototype.removeAttribute;
+    HTMLMediaElement.prototype.removeAttribute = function (name) {
+      if (name === 'src' && this.ended && sources.has(this.src)) ended.add(this.src);
+      return remove.call(this, name);
+    };
     const play = HTMLMediaElement.prototype.play;
     HTMLMediaElement.prototype.play = function () {
       if (this.src.startsWith('blob:') && !sources.has(this.src)) {
@@ -121,6 +129,11 @@ try {
   const pages = await page.locator('foliate-view').evaluate((view) => view.renderer.pages);
   assert.ok(pages >= 3, `expected a multi-page chapter, got ${pages} pages`);
   await speak(first);
+  await page.waitForFunction(() => window.listening.audio.some(clip => !clip.paused));
+  const originTime = await page.evaluate(() => performance.timeOrigin);
+  await page.goBack();
+  await page.getByTestId('global-player').waitFor();
+  assert.equal(await page.evaluate(() => performance.timeOrigin), originTime);
   const playingCheckpoint = await page.waitForFunction((text) => {
     const { audio, actions } = window.listening;
     const clip = audio.at(-1);
@@ -147,6 +160,9 @@ try {
     [secondHeading, before, checkpoint]);
   console.log(`[mobile-listening] ${chapterCodePoints}-code-point chapter (${pages} pages) crossed naturally into chapter 2`);
 
+  await page.getByRole('button', { name: '回到正在朗读的位置' }).tap();
+  await page.waitForURL(new URL(`reader.html?book=${book.id}`, shelf).href);
+  assert.equal(await page.evaluate(() => performance.timeOrigin), originTime);
   const progress = savedProgress();
   assert.equal(progress?.chapter, 2);
   assert.ok(progress.revision >= 1);

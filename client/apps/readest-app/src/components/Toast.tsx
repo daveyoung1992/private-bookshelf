@@ -118,6 +118,7 @@ export const Toast = () => {
     toastMessage && (
       <div
         data-capture-invalidating-overlay='true'
+        role={toastType === 'error' ? 'alert' : 'status'}
         className={clsx(
           'toast z-[130] w-auto max-w-screen-sm transition-all duration-300',
           toastClassMap[toastType],

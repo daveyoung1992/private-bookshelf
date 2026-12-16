@@ -3192,8 +3192,9 @@ export class Paginator extends HTMLElement {
                 ? this.#scrollTo(this.#getViewOffset(this.#primaryIndex), reason)
                 : this.#scrollToPage(this.#getPagesBeforeView(this.#primaryIndex), reason)
             await this.#scrollToRect(rect, reason)
-            // focus the element when navigating with keyboard or screen reader
-            if (reason === 'navigation') {
+            // A background read-aloud navigation may still scroll the book.
+            // Never focus its iframe over a dialog or an inert reading pane.
+            if (reason === 'navigation' && this.#canFocusView()) {
                 let node = anchor.focus ? anchor : undefined
                 if (!node && anchor.startContainer) {
                     node = anchor.startContainer
@@ -3883,8 +3884,12 @@ export class Paginator extends HTMLElement {
             requestAnimationFrame(() => this.#replaceBackground())
         }
     }
+    #canFocusView() {
+        return !this.getRootNode().host?.closest('[inert]') &&
+            !this.ownerDocument.querySelector('dialog[open], [role="dialog"][aria-modal="true"]')
+    }
     focusView() {
-        this.#primaryView?.document?.defaultView?.focus()
+        if (this.#canFocusView()) this.#primaryView?.document?.defaultView?.focus()
     }
     showLoupe(winX, winY, { isVertical, color, gap, margin, radius, magnification }) {
         this.#primaryView?.showLoupe(winX, winY, { isVertical, color, gap, margin, radius, magnification })

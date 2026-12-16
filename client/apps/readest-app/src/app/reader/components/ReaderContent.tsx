@@ -4,6 +4,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import dynamic from 'next/dynamic';
 import { useRouter, useSearchParams } from 'next/navigation';
 
+import { returnToShelf } from '@/services/privateBookshelf/playbackNavigation';
 import { isPrivateReader, privateReaderBooks, privateShelfUrl } from '@/services/privateBookshelf/readerHost';
 import { Book } from '@/types/book';
 import { useEnv } from '@/context/EnvContext';
@@ -457,7 +458,7 @@ const ReaderContent: React.FC<{ ids?: string; settings: SystemSettings }> = ({ i
 
   const navigateBackToLibrary = async (recover = false) => {
     if (isPrivateReader) {
-      window.location.assign(privateShelfUrl);
+      returnToShelf();
       return;
     }
     await navigateReaderBack({

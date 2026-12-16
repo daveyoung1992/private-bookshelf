@@ -250,6 +250,26 @@ afterEach(() => {
 });
 
 describe('AdminBookCast row workflow', () => {
+  test('keeps long alias lists out of the row and still searches every alias', async () => {
+    const data = cast();
+    const aliases = Array.from({ length: 55 }, (_, i) => '曾用名' + (i + 1));
+    data.characters = characters.map((role) => role.id === 'lin' ? { ...role, aliases } : role);
+    const { api } = makeApi(data);
+    const { row, container } = await renderCast(api);
+    expect(row.textContent).toContain('55 个别名');
+    expect(row.textContent).not.toContain('曾用名');
+    fireEvent.change(getByRole(container, 'searchbox', { name: '搜索角色' }), { target: { value: '曾用名55' } });
+    expect(getByRole(container, 'group', { name: '林舟' })).toBe(row);
+    expect(within(container).queryByRole('group', { name: '小秋' })).toBeNull();
+    fireEvent.click(within(row).getByRole('button', { name: '林舟的音色' }));
+    const expand = await findByRole(document.body, 'button', { name: '查看全部 55 个别名' });
+    expect(within(document.body).queryByText('曾用名55')).toBeNull();
+    fireEvent.click(expand);
+    expect((await findByRole(document.body, 'list', { name: '全部别名' })).children).toHaveLength(55);
+    fireEvent.click(expand);
+    await waitFor(() => expect(within(document.body).queryByText('曾用名55')).toBeNull());
+  });
+
   test('searches voices and auditions a sibling button without selecting it', async () => {
     const { api, adminSaveBookCastBinding } = makeApi(cast());
     const { row } = await renderCast(api);

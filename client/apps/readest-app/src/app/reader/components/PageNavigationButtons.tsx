@@ -87,6 +87,7 @@ const PageNavigationButtons: React.FC<PageNavigationButtonsProps> = ({
       )}
 
       <div
+        inert={!isPageNavigationButtonsVisible && !appService?.isAndroidApp || undefined}
         className={clsx(
           'absolute left-2 -translate-y-1/2',
           'flex items-center gap-1',
@@ -139,6 +140,7 @@ const PageNavigationButtons: React.FC<PageNavigationButtonsProps> = ({
       </div>
 
       <div
+        inert={!isPageNavigationButtonsVisible && !appService?.isAndroidApp || undefined}
         className={clsx(
           'absolute right-2 -translate-y-1/2',
           'flex items-center gap-1',

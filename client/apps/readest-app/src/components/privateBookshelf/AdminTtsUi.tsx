@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import type { TtsBilling } from '@/services/privateBookshelf';
+import { playPreview, trackPreview } from '@/services/privateBookshelf/previewAudio';
 import { aiError } from './AdminAiState';
 
 export const ttsBillingLabel = { auto: '自动识别', plan: '套餐', payg: '按量' } satisfies Record<TtsBilling, string>;
@@ -57,7 +58,7 @@ export function AdminTtsPreviewPlayer({ children }: {
   }, []);
 
   useEffect(() => {
-    if (playing) void audio.current?.play().catch(() => undefined);
+    if (playing && audio.current) void playPreview(audio.current).catch(() => undefined);
   }, [playing]);
 
   async function preview(label: string, request: (signal: AbortSignal) => Promise<Blob>) {
@@ -92,7 +93,7 @@ export function AdminTtsPreviewPlayer({ children }: {
       {error && <p role='alert' className='pbs-admin-message error'>{error}</p>}
       {playing && <>
         <p role='status'>{playing.label}的固定试听片段已就绪。</p>
-        <audio ref={audio} src={playing.url} controls aria-label={`${playing.label}的试听音频`}
+        <audio ref={audio} onPlay={event => trackPreview(event.currentTarget)} src={playing.url} controls aria-label={`${playing.label}的试听音频`}
           style={{ maxWidth: '100%' }} onError={() => setError('浏览器无法播放此试听音频。')} />
       </>}
     </section>}

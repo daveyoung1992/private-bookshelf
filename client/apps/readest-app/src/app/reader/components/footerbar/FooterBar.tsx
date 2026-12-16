@@ -16,6 +16,7 @@ import { RSVPControl } from '../rsvp';
 import MobileFooterBar from './MobileFooterBar';
 import DesktopFooterBar from './DesktopFooterBar';
 import { getFooterBarPosition } from './position';
+import { expandNowPlaying } from '@/services/privateBookshelf/playbackNavigation';
 import { isPrivateReader } from '@/services/privateBookshelf/readerHost';
 import TTSControl from '../tts/TTSControl';
 
@@ -96,6 +97,10 @@ const FooterBar: React.FC<FooterBarProps> = ({
   const handleSpeakText = useCallback(async () => {
     if (!view || !progress || !viewState) return;
 
+    if (isPrivateReader && viewState.ttsEnabled) {
+      expandNowPlaying();
+      return;
+    }
     const eventType = viewState.ttsEnabled ? 'tts-stop' : 'tts-speak';
     eventDispatcher.dispatch(eventType, { bookKey });
   }, [view, progress, viewState, bookKey]);

@@ -43,6 +43,7 @@ async function signIn(role) {
 try {
   const page = await signIn('admin');
   await page.getByRole('link', { name: /后台管理/ }).click();
+  await page.getByRole('button', { name: '更多', exact: true }).click();
   await page.getByRole('link', { name: '操作记录', exact: true }).click();
   await page.getByRole('heading', { name: '操作记录', exact: true }).waitFor();
   await page.getByLabel('操作分组').selectOption('books');

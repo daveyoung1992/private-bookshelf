@@ -15,6 +15,7 @@ export type TTSHighlightOptions = {
 
 export type TTSVoice = {
   id: string;
+  gender?: string;
   name: string;
   lang: string;
   disabled?: boolean;

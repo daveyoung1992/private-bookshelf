@@ -150,7 +150,7 @@ function VoiceVisibilityField({ voice, disabled, onSave }: {
   onSave: (visibility: TtsVisibility) => void;
 }) {
   const [value, setValue] = useState(voice.visibility);
-  return <form className='pbs-admin-actions' onSubmit={(event) => {
+  return <form className='pbs-admin-actions pbs-voice-visibility' onSubmit={(event) => {
     event.preventDefault();
     if (value !== voice.visibility && !disabled) onSave(value);
   }}>
@@ -220,8 +220,10 @@ export function AdminTtsVoiceCatalog({ voices, disabled, previewBusy, onSave, on
     setEditingVoice(undefined);
   }
 
-  return <section className='pbs-admin-panel pbs-admin-stack'>
-    <h2>本账号音色目录</h2>
+  return <section className='pbs-admin-panel pbs-admin-stack pbs-account-voices'>
+    <div className='pbs-admin-toolbar'><h2>本账号音色目录</h2>
+      <span className='pbs-admin-caption' role='status'>{visible.length} / {voices.length} 个音色</span>
+    </div>
     <AdminConfigDisclosure title='新增音色' disabled={disabled}>{(close) => <VoiceConfigForm disabled={disabled} close={close}
       save={onCreateVoice} />}</AdminConfigDisclosure>
     {voices.length > 0 && <div className='pbs-admin-toolbar'>
@@ -242,7 +244,7 @@ export function AdminTtsVoiceCatalog({ voices, disabled, previewBusy, onSave, on
           <td>{voice.groups.length ? voice.groups.map((group) => <div key={group.id}>
             <a href={ttsGroupHref(group.id)}>{group.label}</a>
           </div>) : '—'}</td>
-          <td><AdminStatus active={voice.available}>{voice.status}</AdminStatus></td>
+          <td><AdminStatus active={voice.available} warning={!voice.available}>{voice.status}</AdminStatus></td>
           <td><VoiceVisibilityField key={voice.visibility} voice={voice} disabled={disabled}
             onSave={(visibility) => onSave(voice.id, visibility)} /></td>
           <td><div className='pbs-admin-actions'>

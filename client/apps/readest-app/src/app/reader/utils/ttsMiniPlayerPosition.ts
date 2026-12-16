@@ -4,6 +4,8 @@ import { footerInfoVisible } from './footerBand';
 // Card height of the TTS mini player (h-14). See getTTSMiniPlayerClearance for
 // when the reader text reserves a band of this height.
 export const TTS_MINI_PLAYER_HEIGHT = 56;
+export const BOOKSHELF_BAR_HEIGHT = 70;
+export const BOOKSHELF_WIDE_BAR_HEIGHT = 78;
 
 // 64px mobile nav bar / 52px desktop footer bar, plus an 8px gap.
 const ABOVE_MOBILE_BAR = 72;
@@ -41,19 +43,20 @@ export const getTTSMiniPlayerBottomOffset = (
  * active, measured at the card's resting position (bottom bar dismissed).
  * FoliateViewer consumes it via applyMarginAndGap.
  *
- * The persistent 'minimal' card reserves its resting position. On narrow
- * Private Bookshelf screens, keep both styles clear of the text even when
- * the toolbar is open. A stable band avoids repagination as the toolbar hides.
+ * The persistent 'minimal' card reserves its resting position. In Private
+ * Bookshelf the common bar reserves a stable band through toolbar changes,
+ * so the text does not reflow as controls hide.
  */
 export const getTTSMiniPlayerClearance = (
   viewSettings: ViewSettings,
   safeAreaBottom: number,
   keepClearAboveMobileToolbar = false,
+  height = TTS_MINI_PLAYER_HEIGHT,
 ): number => {
   if (!keepClearAboveMobileToolbar && viewSettings.ttsPlayerStyle !== 'minimal') return 0;
   const restingOffset = getTTSMiniPlayerBottomOffset(viewSettings);
   const bottomOffset = keepClearAboveMobileToolbar
     ? Math.max(restingOffset, ABOVE_MOBILE_BAR)
     : restingOffset;
-  return bottomOffset + TTS_MINI_PLAYER_HEIGHT + safeAreaBottom;
+  return bottomOffset + height + safeAreaBottom;
 };

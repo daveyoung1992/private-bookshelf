@@ -11,6 +11,7 @@ import { useTranslation } from '@/hooks/useTranslation';
 import { useSidebarStore } from '@/store/sidebarStore';
 import { useResponsiveSize } from '@/hooks/useResponsiveSize';
 import Button from '@/components/Button';
+import { isPrivateReader } from '@/services/privateBookshelf/readerHost';
 import { Insets } from '@/types/misc';
 
 interface NavigationBarProps {
@@ -43,6 +44,7 @@ export const NavigationBar: React.FC<NavigationBarProps> = ({
     <div
       className={clsx(
         'not-eink:bg-base-200 eink:bg-base-100 z-30 mt-auto flex w-full justify-between px-8 py-4',
+        isPrivateReader && 'pbs-reading-tools',
         'eink:border-base-content eink:border-t',
         !forceMobileLayout && 'sm:hidden',
       )}
@@ -56,17 +58,20 @@ export const NavigationBar: React.FC<NavigationBarProps> = ({
         <Button
           label={_('Table of Contents')}
           icon={<TOCIcon size={tocIconSize} />}
+          className={isPrivateReader ? 'pbs-tool-toc' : undefined}
           onClick={() => onSetActionTab('toc')}
         />
       )}
       <Button
         label={_('Color')}
         icon={<ColorIcon className={clsx(actionTab === 'color' && 'text-blue-500')} />}
+        className={isPrivateReader ? 'pbs-tool-color' : undefined}
         onClick={() => onSetActionTab('color')}
       />
       <Button
         label={_('Reading Progress')}
         icon={<SliderIcon className={clsx(actionTab === 'progress' && 'text-blue-500')} />}
+        className={isPrivateReader ? 'pbs-tool-progress' : undefined}
         onClick={() => onSetActionTab('progress')}
       />
       <Button
@@ -74,11 +79,13 @@ export const NavigationBar: React.FC<NavigationBarProps> = ({
         icon={
           <FontIcon size={fontIconSize} className={clsx(actionTab === 'font' && 'text-blue-500')} />
         }
+        className={isPrivateReader ? 'pbs-tool-font' : undefined}
         onClick={() => onSetActionTab('font')}
       />
       <Button
         label={_('Speak')}
         icon={<TTSIcon className={viewState?.ttsEnabled ? 'text-blue-500' : ''} />}
+        className={isPrivateReader ? 'pbs-tool-tts' : undefined}
         onClick={() => onSetActionTab('tts')}
       />
     </div>

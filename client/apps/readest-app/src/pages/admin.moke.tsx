@@ -5,7 +5,7 @@ import {
   ApiError, PrivateBookshelfApi, clearSession, loadHostConfig, loadSession, saveSession,
   type AdminBook, type AdminUser, type BookCategory, type BookGroup, type ImportedBook,
 } from '@/services/privateBookshelf';
-import { AdminBooks, BookDetail, BookStatus, ManualBook, bookHref } from '@/components/privateBookshelf/AdminBooks';
+import { AdminBooks, BookDetail, BookStatus, ManualBook, bookHref, type BookFilters } from '@/components/privateBookshelf/AdminBooks';
 import { AdminBookVersions } from '@/components/privateBookshelf/AdminBookVersions';
 import { AdminAudit } from '@/components/privateBookshelf/AdminAudit';
 import { AdminTasks } from '@/components/privateBookshelf/AdminTasks';
@@ -21,31 +21,12 @@ import type { QualityQuery, QualitySection } from '@/services/privateBookshelf/q
 import { AdminCollections, GroupDetail, groupHref } from '@/components/privateBookshelf/AdminCollections';
 import { AdminCleanupProfiles } from '@/components/privateBookshelf/AdminCleanupProfiles';
 import { AdminMembers, BookAccess, MemberDetail, accessSettings, memberHref } from '@/components/privateBookshelf/AdminMembers';
-import { AdminEmpty, AdminStyles, AdminTitle, type AdminMutation } from '@/components/privateBookshelf/AdminUi';
+import { AdminEmpty, AdminTitle, type AdminMutation } from '@/components/privateBookshelf/AdminUi';
 import { AdminTtsGroups, AdminTtsProviders } from '@/components/privateBookshelf/AdminTts';
 import { AdminTtsUsage } from '@/components/privateBookshelf/AdminTtsUsage';
-import { SourceLink } from '@/components/privateBookshelf/SourceLink';
+import { AdminLayout } from '@/components/privateBookshelf/AdminLayout';
 import { EpubImportForm } from '@/components/privateBookshelf/EpubImportForm';
 import { TxtImportForm } from '@/components/privateBookshelf/TxtImportForm';
-
-const navigation = [
-  { route: 'home', label: '概览', icon: '◫' },
-  { route: 'tasks', label: '任务中心', icon: '☷' },
-  { route: 'books', label: '书库', icon: '▤' },
-  { route: 'collections', label: '分类与分组', icon: '▦' },
-  { route: 'upload', label: '导入', icon: '⇧' },
-  { route: 'cleanup-profiles', label: '清理规则组', icon: '≡' },
-  { route: 'users', label: '成员与权限', icon: '♙' },
-  { route: 'ai-providers', label: 'AI 供应商', icon: '◈' },
-  { route: 'jobs', label: '人物分析任务', icon: '◷' },
-  { route: 'speech', label: 'TTS 供应商', icon: '◖' },
-  { route: 'voice-groups', label: '音色与分组', icon: '≋' },
-  { route: 'tts-usage', label: 'TTS 用量', icon: '▥' },
-  { route: 'audio-jobs', label: '音频库存', icon: '▷' },
-  { route: 'playback-quality', label: '播放体验', icon: '∿' },
-  { route: 'storage', label: '音频存储与回收', icon: '▣' },
-  { route: 'audit', label: '操作记录', icon: '▤' },
-] as const;
 
 type AdminData = { books: AdminBook[]; categories: BookCategory[]; groups: BookGroup[]; users: AdminUser[] };
 type AdminError = { message: string; switchAccount?: boolean };
@@ -124,6 +105,7 @@ function ImportSection({ api, data, active, busy, refresh, mutate }: {
           onClick={() => setFormat('txt')}>TXT</button>
         <button type='button' className={`pbs-admin-button${format === 'epub' ? ' primary' : ''}`} aria-pressed={format === 'epub'}
           onClick={() => setFormat('epub')}>EPUB</button>
+        <a href='#manual' className='pbs-admin-button'>手动录入</a>
       </div>} />
     <div className='pbs-admin-grid detail'>
       <section className='pbs-admin-panel pbs-admin-stack' aria-labelledby='import-txt-heading' hidden={format !== 'txt'}>
@@ -181,7 +163,7 @@ export default function AdminPage() {
   const [busy, setBusy] = useState(false);
   const [route, setRoute] = useState('home');
   const [openedImport, setOpenedImport] = useState(false);
-  const main = useRef<HTMLElement>(null);
+  const bookFilters = useRef<BookFilters>({ query: '', status: '', category: '', age: '', format: '' });
   const mutating = useRef(false);
   const refreshSequence = useRef(0);
 
@@ -193,6 +175,7 @@ export default function AdminPage() {
       const next = hashRoute.replace(/^(books\/[^/]+)\/tts$/, '$1/cast');
       if (next !== hashRoute) window.history.replaceState(window.history.state, '', `#${next}`);
       if (next === 'upload') setOpenedImport(true);
+      if (next.startsWith('books/')) setNotice('');
       setRoute(next);
     };
     syncRoute();
@@ -236,11 +219,6 @@ export default function AdminPage() {
   const ready = !!data;
   const pageRoute = /^playback-quality(?:\/|\?|$)/.test(route) ? route.split('?', 1)[0]! : route;
   const qualitySearch = route.includes('?') ? route.slice(route.indexOf('?') + 1) : undefined;
-  useEffect(() => {
-    const heading = main.current?.querySelector<HTMLElement>(':scope h1');
-    heading?.focus({ preventScroll: true });
-    window.scrollTo(0, 0);
-  }, [pageRoute, ready]);
 
   const mutate: AdminMutation = async (work, success) => {
     if (mutating.current) return false;
@@ -271,7 +249,6 @@ export default function AdminPage() {
   const regenerateCharacter = regenerateSubject === 'narration' ? null : regenerateSubject || undefined;
   const current = section === 'manual' ? 'books' : section === 'new-user' ? 'users' : section === 'new-group' ? 'collections'
     : section === 'analysis-settings' ? 'ai-providers' : section;
-  const crumb = navigation.find(({ route: item }) => item === current)?.label ?? '管理后台';
   const coverLoad = useCallback((id: string, signal: AbortSignal) => api!.adminBookCover(id, signal), [api]);
   const loadTasks = useCallback((query: AdminTaskQuery) => api!.adminTasks(query), [api]);
   const loadTaskBooks = useCallback((query: AdminBookTaskQuery) => api!.adminTaskBooks(query), [api]);
@@ -308,7 +285,8 @@ export default function AdminPage() {
           search={qualitySearch} load={loadPlaybackQuality} books={books} users={users} />;
       }
     }
-    if (section === 'books' && !pathId) content = <AdminBooks books={books} categories={categories} />;
+    if (section === 'books' && !pathId) content = <AdminBooks books={books} categories={categories}
+      loadCover={coverLoad} initialFilters={bookFilters.current} onFiltersChange={(next) => { bookFilters.current = next; }} />;
     if (book) content = <BookDetail key={book.id} book={book} categories={categories} groups={groups} busy={busy} mutate={mutate}
       update={(id, fields) => api.adminUpdateBook(id, fields)}
       onDelete={async (input) => {
@@ -370,47 +348,24 @@ export default function AdminPage() {
   }
 
   return <>
-    <Head><title>后台管理 · 私有书架</title><meta name='viewport' content='width=device-width, initial-scale=1' /></Head>
-    <div className='pbs-admin' lang='zh-CN'>
-      <aside className='pbs-admin-sidebar'>
-        <div className='pbs-admin-brand'><span className='pbs-admin-mark' aria-hidden='true'>书</span>
-          <div><strong>私有书架</strong><small>管理后台</small></div>
-        </div>
-        {ready && <nav className='pbs-admin-nav' aria-label='后台导航'>
-          {navigation.map((item) => <a key={item.route} href={`#${item.route}`} aria-current={item.route === current
-            ? route === item.route ? 'page' : 'location' : undefined}>
-            <span aria-hidden='true'>{item.icon}</span>{item.label}
-          </a>)}
-        </nav>}
-        <div className='pbs-admin-sidefoot'><a href='/readest/index.html'>← 返回书架</a></div>
-      </aside>
-      <main className='pbs-admin-main' ref={main}>
-        <div className='pbs-admin-top'><span>{ready ? crumb : '管理后台'}</span>
-          <div className='pbs-admin-actions'>
-            {sourceUrl !== undefined && <SourceLink url={sourceUrl} />}
-            {ready && <span className='pbs-admin-status active'>管理员</span>}
-          </div>
-        </div>
-        <div className='pbs-admin-content'>
-          {!ready && <AdminTitle title='后台管理' />}
-          <div className='pbs-admin-feedback'>
-            {error && <p role='alert' className='pbs-admin-message error'>{error.message}</p>}
-            {notice && <p role='status' className='pbs-admin-message'>{notice}</p>}
-            {error?.switchAccount && <button className='pbs-admin-button primary' type='button' onClick={async () => {
-              try { await api?.logout(); }
-              finally { clearSession(); window.location.assign('/readest/'); }
-            }}>切换账号</button>}
-            {api && error && !error.switchAccount && loadSession() && <button className='pbs-admin-button' type='button' disabled={busy || loading}
-              onClick={() => { setLoading(true); void refresh(); }}>刷新管理数据</button>}
-            {loading && <p role='status'>正在读取管理数据…</p>}
-          </div>
-          {content}
-          {api && data && openedImport && <div hidden={section !== 'upload'}>
-            <ImportSection api={api} data={data} active={section === 'upload'} busy={busy} refresh={refresh} mutate={mutate} />
-          </div>}
-        </div>
-      </main>
-      <AdminStyles />
-    </div>
+    <Head><title>后台管理 · 私有书架</title><meta name='viewport' content='width=device-width, initial-scale=1, viewport-fit=cover' /></Head>
+    <AdminLayout current={current} route={pageRoute} ready={ready} sourceUrl={sourceUrl}>
+      {!ready && <AdminTitle title='后台管理' />}
+      <div className='pbs-admin-feedback'>
+        {error && <p role='alert' className='pbs-admin-message error'>{error.message}</p>}
+        {notice && <p role='status' className='pbs-admin-message'>{notice}</p>}
+        {error?.switchAccount && <button className='pbs-admin-button primary' type='button' onClick={async () => {
+          try { await api?.logout(); }
+          finally { clearSession(); window.location.assign('/readest/'); }
+        }}>切换账号</button>}
+        {api && error && !error.switchAccount && loadSession() && <button className='pbs-admin-button' type='button' disabled={busy || loading}
+          onClick={() => { setLoading(true); void refresh(); }}>刷新管理数据</button>}
+        {loading && <p role='status'>正在读取管理数据…</p>}
+      </div>
+      {content}
+      {api && data && openedImport && <div hidden={section !== 'upload'}>
+        <ImportSection api={api} data={data} active={section === 'upload'} busy={busy} refresh={refresh} mutate={mutate} />
+      </div>}
+    </AdminLayout>
   </>;
 }

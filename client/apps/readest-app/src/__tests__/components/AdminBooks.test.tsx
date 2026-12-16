@@ -84,6 +84,27 @@ test('keeps an in-flight save and the new editor scoped to their books', async (
   expect(title.value).toBe('山路小记');
 });
 
+test('switching tabs removes old analysis panels but keeps the metadata draft', () => {
+  const initial = props({
+    characters: <form key={book.id} aria-label='人物复核' />,
+    cast: <div>配音工作区</div>, audio: <div>章节音频列表</div>, versions: <input aria-label='正文草稿' />,
+  });
+  const view = render(<BookDetail {...initial} />);
+  fireEvent.click(button('编辑资料'));
+  const title = screen.getByRole<HTMLInputElement>('textbox', { name: '书名' });
+  fireEvent.change(title, { target: { value: '未保存的书名' } });
+  for (let cycle = 0; cycle < 4; cycle++) {
+    for (const tab of ['characters', 'cast', 'audio', 'versions', undefined] as const) {
+      view.rerender(<BookDetail {...initial} tab={tab} />);
+      expect(screen.queryAllByLabelText('人物复核')).toHaveLength(tab === 'characters' ? 1 : 0);
+      expect(screen.queryAllByText('配音工作区')).toHaveLength(tab === 'cast' ? 1 : 0);
+      expect(screen.queryAllByText('章节音频列表')).toHaveLength(tab === 'audio' ? 1 : 0);
+    }
+    expect(screen.getByRole('textbox', { name: '书名' })).toBe(title);
+    expect(title.value).toBe('未保存的书名');
+  }
+});
+
 test('keeps the cover, permissions, listing and deletion actions discoverable', async () => {
   const initial = props();
   render(<BookDetail {...initial} />);

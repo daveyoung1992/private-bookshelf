@@ -1,11 +1,20 @@
-import { Disclosure, DisclosureButton, DisclosurePanel } from '@headlessui/react';
+import { Button, Disclosure, DisclosureButton, DisclosurePanel } from '@headlessui/react';
+import { ChevronRight, Plus, Search, SlidersHorizontal } from 'lucide-react';
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import type { AdminBook, BookCategory, BookDeletionInput, BookGroup } from '@/services/privateBookshelf';
+import { ShelfBookCover, type ShelfCoverLoader } from './ShelfBookCover';
 import {
   AdminEmpty, AdminStatus, AdminTable, AdminTitle, ConfirmAction, matchesSearch, type AdminMutation,
 } from './AdminUi';
 
-type BooksProps = { books: (AdminBook & { format?: string | null })[]; categories: BookCategory[] };
+export type BookFilters = { query: string; status: string; category: string; age: string; format: string };
+type BooksProps = {
+  books: (AdminBook & { format?: string | null })[];
+  categories: BookCategory[];
+  loadCover?: ShelfCoverLoader;
+  initialFilters?: BookFilters;
+  onFiltersChange?: (filters: BookFilters) => void;
+};
 
 export function BookStatus({ enabled }: { enabled: boolean }) {
   return <AdminStatus active={enabled}>{enabled ? '已上架' : '未上架'}</AdminStatus>;
@@ -13,66 +22,101 @@ export function BookStatus({ enabled }: { enabled: boolean }) {
 
 type BookTab = 'versions' | 'characters' | 'cast' | 'audio';
 
+const bookTabs = [
+  [undefined, '资料', '资料'],
+  ['versions', '正文版本', '正文'],
+  ['characters', '人物分析结果', '人物'],
+  ['cast', '角色配音', '配音'],
+  ['audio', '章节音频', '音频'],
+] as const;
+
 export function bookHref(id: string, tab?: BookTab) {
   return `#books/${encodeURIComponent(id)}${tab ? `/${tab}` : ''}`;
 }
 
-export function AdminBooks({ books, categories }: BooksProps) {
-  const [query, setQuery] = useState('');
-  const [status, setStatus] = useState('');
-  const [category, setCategory] = useState('');
-  const [age, setAge] = useState('');
-  const [format, setFormat] = useState('');
+export function AdminBooks({ books, categories, loadCover, initialFilters, onFiltersChange }: BooksProps) {
+  const [filters, setFilters] = useState(initialFilters ?? { query: '', status: '', category: '', age: '', format: '' });
+  const { query, status, category, age, format } = filters;
+  function filter(change: Partial<BookFilters>) {
+    const next = { ...filters, ...change };
+    setFilters(next);
+    onFiltersChange?.(next);
+  }
+  const filterCount = [category, age, format].filter(Boolean).length;
   const formats = Array.from(new Set(books.flatMap((book) => book.format ? [book.format] : []))).sort();
   const categoryNames = new Map(categories.map(({ id, name }) => [id, name]));
-  const visible = books.filter((book) => matchesSearch(query, book.title, book.author) &&
-    (!status || book.enabled === (status === 'listed')) &&
+  const matches = books.filter((book) => matchesSearch(query, book.title, book.author) &&
     (!category || (category === 'uncategorized' ? !book.category_id : book.category_id === category)) &&
     (!age || (age === 'unknown' ? book.age_min === null : book.age_min !== null && book.age_min <= Number(age))) &&
     (!format || book.format === format));
 
-  return <>
-    <AdminTitle title='书库' description='查找书籍，维护资料和上架状态。'
-      actions={<a href='#upload' className='pbs-admin-button primary'>导入书籍</a>} />
-    <section className='pbs-admin-panel pbs-admin-stack' aria-label='书籍列表'>
-      <div className='pbs-admin-toolbar'>
-        <input type='search' aria-label='搜索书库' placeholder='搜索书名或作者' value={query}
-          onChange={(event) => setQuery(event.target.value)} />
-        <select aria-label='上架状态' value={status} onChange={(event) => setStatus(event.target.value)}>
-          <option value=''>全部状态</option><option value='listed'>已上架</option><option value='unlisted'>未上架</option>
-        </select>
-        <select aria-label='筛选分类' value={category} onChange={(event) => setCategory(event.target.value)}>
-          <option value=''>全部分类</option><option value='uncategorized'>未分类</option>
-          {categories.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
-        </select>
-        <select aria-label='筛选适龄' value={age} onChange={(event) => setAge(event.target.value)}>
-          <option value=''>全部适龄</option><option value='unknown'>未标注适龄</option>
-          {[6, 8, 12, 16, 18].map((limit) => <option key={limit} value={limit}>适龄下限 ≤ {limit} 岁</option>)}
-        </select>
-        {formats.length > 0 && <select aria-label='筛选格式' value={format} onChange={(event) => setFormat(event.target.value)}>
-          <option value=''>全部格式</option>{formats.map((item) => <option key={item} value={item}>{item.toUpperCase()}</option>)}
-        </select>}
-        <a href='#collections' className='pbs-admin-button'>分类与分组</a>
-        <a href='#manual' className='pbs-admin-button'>手动录入</a>
+  const listed = matches.filter((book) => book.enabled).length;
+  const visible = status ? matches.filter((book) => book.enabled === (status === 'listed')) : matches;
+  const states = [
+    { id: '', label: '全部', count: matches.length },
+    { id: 'listed', label: '已上架', count: listed },
+    { id: 'unlisted', label: '未上架', count: matches.length - listed },
+  ];
+  return <div className='pbs-admin-library'>
+    <AdminTitle title='书库' count={books.length} actions={<a href='#upload' className='pbs-admin-button primary'
+      aria-label='导入书籍'><Plus size={18} aria-hidden />导入</a>} />
+    <section className='pbs-admin-panel' aria-label='书籍列表'>
+      <Disclosure>
+        {({ open }) => <>
+          <div className='pbs-library-tools'>
+            <label><Search aria-hidden size={19} />
+              <input type='search' aria-label='搜索书库' placeholder='搜索书名或作者' value={query}
+                onChange={(event) => filter({ query: event.target.value })} />
+            </label>
+            <DisclosureButton className='pbs-admin-button'><SlidersHorizontal aria-hidden size={18} />
+              筛选{filterCount > 0 && ` ${filterCount}`}
+            </DisclosureButton>
+          </div>
+          <DisclosurePanel static className='pbs-admin-toolbar pbs-library-filters' data-expanded={open}>
+            <select aria-label='上架状态' value={status} onChange={(event) => filter({ status: event.target.value })}>
+              <option value=''>全部状态</option><option value='listed'>已上架</option><option value='unlisted'>未上架</option>
+            </select>
+            <select aria-label='筛选分类' value={category} onChange={(event) => filter({ category: event.target.value })}>
+              <option value=''>全部分类</option><option value='uncategorized'>未分类</option>
+              {categories.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
+            </select>
+            <select aria-label='筛选适龄' value={age} onChange={(event) => filter({ age: event.target.value })}>
+              <option value=''>全部适龄</option><option value='unknown'>未标注适龄</option>
+              {[6, 8, 12, 16, 18].map((limit) => <option key={limit} value={limit}>适龄下限 ≤ {limit} 岁</option>)}
+            </select>
+            {formats.length > 0 && <select aria-label='筛选格式' value={format} onChange={(event) => filter({ format: event.target.value })}>
+              <option value=''>全部格式</option>{formats.map((item) => <option key={item} value={item}>{item.toUpperCase()}</option>)}
+            </select>}
+            <a href='#collections' className='pbs-admin-button'>分类与分组</a>
+            <a href='#manual' className='pbs-admin-button'>手动录入</a>
+            {filterCount > 0 && <Button className='pbs-admin-button' onClick={() => filter({ category: '', age: '', format: '' })}>重置筛选</Button>}
+          </DisclosurePanel>
+        </>}
+      </Disclosure>
+      <div className='pbs-library-states' role='group' aria-label='上架状态'>
+        {states.map(({ id, label, count }) => <Button key={id} aria-pressed={status === id}
+          onClick={() => filter({ status: id })}>{label} {count}</Button>)}
       </div>
-      {visible.length ? <>
-        <AdminTable headings={['书名 / 作者', '分类', '最低适龄', ...(formats.length ? ['格式'] : []), '状态', '操作']}>
+      {visible.length ? <AdminTable headings={['书名 / 作者', '分类', '最低适龄', ...(formats.length ? ['格式'] : []), '状态', '操作']}>
           {visible.map((book) => <tr key={book.id}>
-            <td><div className='pbs-admin-book-cell'>
-              <span aria-hidden='true' className='pbs-admin-book-mark'>{Array.from(book.title)[0] || '书'}</span>
-              <div><a href={bookHref(book.id)}>{book.title}</a><small>{book.author || '作者未填写'}</small></div>
-            </div></td>
+            <td><a className='pbs-admin-book-cell' href={bookHref(book.id)} aria-label={book.title}>
+              <ShelfBookCover bookId={book.id} title={book.title} loadCover={book.has_cover ? loadCover : undefined} />
+              <span><strong>{book.title}</strong><small>{book.author || '作者未填写'}
+                <span className='pbs-book-category'> · {categoryNames.get(book.category_id ?? '') ?? '未分类'}</span>
+              </small></span>
+            </a></td>
             <td>{categoryNames.get(book.category_id ?? '') ?? '未分类'}</td>
             <td>{book.age_min === null ? '未标注' : `${book.age_min}+`}</td>
             {formats.length > 0 && <td>{book.format?.toUpperCase() ?? '—'}</td>}
-            <td><BookStatus enabled={book.enabled} /></td>
-            <td><a className='pbs-admin-button' href={bookHref(book.id)} aria-label={`管理《${book.title}》`}>管理</a></td>
+            <td className='pbs-book-status'><BookStatus enabled={book.enabled} /></td>
+            <td className='pbs-book-manage'><a className='pbs-admin-button' href={bookHref(book.id)} aria-label={`管理《${book.title}》`}>
+              <span>管理</span><ChevronRight aria-hidden size={18} />
+            </a></td>
           </tr>)}
-        </AdminTable>
-        <p className='pbs-admin-caption'>显示 {visible.length} 本，共 {books.length} 本书</p>
-      </> : <AdminEmpty>{books.length ? '没有符合条件的书籍。' : '书库暂无书籍。可导入 TXT 或手动录入。'}</AdminEmpty>}
+        </AdminTable> : <AdminEmpty>{books.length ? '没有符合条件的书籍。' : '书库暂无书籍。可导入 TXT、EPUB 或手动录入。'}</AdminEmpty>}
+      <p className='pbs-admin-caption' role='status'>显示 {visible.length} 本，共 {books.length} 本书</p>
     </section>
-  </>;
+  </div>;
 }
 
 type BookFields = {
@@ -240,13 +284,18 @@ function BookOverview({ book, actions, busy, mutate, children }: {
     </DisclosurePanel>
     <style jsx>{`
       .book-overview { display: grid; grid-template-columns: 112px minmax(0, 1fr); align-items: start; gap: clamp(12px, 2vw, 24px); }
-      .book-cover-preview { display: grid; justify-items: start; gap: 8px; min-width: 0; }
+      .book-cover-preview { display: grid; justify-items: center; gap: 8px; min-width: 0; text-align: center; }
+      .book-cover-preview :global(.pbs-admin-button) { width: 100%; padding-inline: 4px; font-size: 14px; }
       .book-cover-placeholder {
         display: grid; place-items: center; width: 112px; max-width: 100%; aspect-ratio: 112 / 150;
         border-left: 5px solid var(--admin-green); border-radius: 8px; background: #3c5a48;
         color: #f6e3b8; font: 24px Georgia, serif;
       }
-      @media (max-width: 340px) { .book-overview { grid-template-columns: minmax(0, 1fr); } }
+      @media (max-width: 600px) {
+        .book-overview { grid-template-columns: 88px minmax(0, 1fr); gap: 16px; }
+        .book-cover-preview :global(.pbs-admin-cover img), .book-cover-placeholder { width: 88px; height: 120px; }
+        .book-cover-preview small { font-size: 12px; }
+      }
     `}</style>
   </Disclosure>;
 }
@@ -351,20 +400,22 @@ export function BookDetail({ book, categories, groups, busy, mutate, update, onD
   const subtitle = [book.author || '作者未填写', book.format, book.content_version != null && `正文 v${book.content_version}`]
     .filter(Boolean).join(' · ');
   return <>
-    <AdminTitle title={book.title} description={subtitle}
-      actions={<a className='pbs-admin-button' href='#books'>返回书库</a>} />
+    <div className='book-header'>
+      <AdminTitle title={book.title} description={subtitle}
+        actions={<a className='pbs-admin-button' href='#books'>返回书库</a>} />
+    </div>
     <nav className='book-tabs' aria-label='书籍管理'>
-      <a href={bookHref(book.id)} aria-current={tab ? undefined : 'page'}>资料</a>
-      <a href={bookHref(book.id, 'versions')} aria-current={tab === 'versions' ? 'page' : undefined}>正文版本</a>
-      <a href={bookHref(book.id, 'characters')} aria-current={tab === 'characters' ? 'page' : undefined}>人物分析结果</a>
-      <a href={bookHref(book.id, 'cast')} aria-current={tab === 'cast' ? 'page' : undefined}>角色配音</a>
-      <a href={bookHref(book.id, 'audio')} aria-current={tab === 'audio' ? 'page' : undefined}>章节音频</a>
+      {bookTabs.map(([id, label, short]) => <a key={label} href={bookHref(book.id, id)}
+        aria-label={label} aria-current={tab === id ? 'page' : undefined}>
+        <span>{label}</span><span>{short}</span>
+      </a>)}
     </nav>
     <div hidden={tab !== 'versions'}>{versions}</div>
-    {tab === 'characters' && characters}
-    {tab === 'cast' && cast}
-    {tab === 'audio' && audio}
-    <div key={book.id} className='book-details' hidden={!!tab}>
+    {/* Isolate caller-provided keys from the two panels that retain unsaved edits. */}
+    {tab && tab !== 'versions' && <div key={tab} className='book-tab-content'>
+      {{ characters, cast, audio }[tab]}
+    </div>}
+    <div key={`metadata-${book.id}`} className='book-details' hidden={!!tab}>
       <Disclosure as='section' className='pbs-admin-panel pbs-admin-stack' aria-labelledby={metadataId}>
         {({ open }) => <>
           <div className='book-details-heading'>
@@ -377,15 +428,13 @@ export function BookDetail({ book, categories, groups, busy, mutate, update, onD
           <div className='pbs-admin-stack' hidden={open}>
             <BookOverview book={book} actions={covers} busy={busy} mutate={mutate}>
               <dl className='book-metadata'>
-                <div><dt>书名</dt><dd>{book.title}</dd></div>
-                <div><dt>作者</dt><dd>{book.author || '未填写'}</dd></div>
                 <div><dt>分类</dt><dd>{category || '未分类'}</dd></div>
                 <div><dt>最低适龄</dt><dd>{book.age_min == null ? '未标注' : `${book.age_min} 岁及以上`}</dd></div>
                 <div><dt>语言</dt><dd>{book.language || '未标注'}</dd></div>
                 <div><dt>标签</dt><dd>{book.tags?.length ? book.tags.join('、') : '未设置'}</dd></div>
-                <div className='book-summary'><dt>简介</dt><dd>{book.summary || '暂无简介'}</dd></div>
               </dl>
             </BookOverview>
+            <div className='book-summary'><h3>简介</h3><p>{book.summary || '暂无简介'}</p></div>
           </div>
           <DisclosurePanel>
             {({ close }) => <BookMetadata book={book} categories={categories} busy={busy} close={close}
@@ -414,25 +463,50 @@ export function BookDetail({ book, categories, groups, busy, mutate, update, onD
       <BookDeletion book={book} busy={busy} onDelete={onDelete} />
     </div>
     <style jsx>{`
-      .book-details { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; overflow-wrap: anywhere; }
+      .book-header :global(.pbs-admin-title) { display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 10px; margin-bottom: 12px; overflow-wrap: anywhere; }
+      .book-header :global(.pbs-admin-title h1) { font-size: clamp(22px, 2.4vw, 28px); }
+      .book-header :global(.pbs-admin-title p), .book-header :global(.pbs-admin-button) { font-size: 14px; }
+      .book-details { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; overflow-wrap: anywhere; font-size: 15px; }
+      @media (min-width: 1180px) {
+        .book-details:not(:has([aria-expanded=true])) { grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); }
+        .book-details > :global(.pbs-admin-panel) { align-content: start; }
+        .book-details > :global(.book-danger) { grid-column: 1 / -1; }
+      }
+      .book-details :global(.pbs-admin-button) { font-size: 14px; min-height: 44px; }
+      .book-details :global(h2) { font-size: 17px; }
+      .book-details :global(h3) { font-size: 15px; }
+      .book-tab-content { min-width: 0; }
       .book-details > :global(.pbs-admin-panel) { margin-top: 0; }
       .book-details-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
-      .book-metadata { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 18px; margin: 0; }
-      .book-metadata dt { color: var(--admin-muted); font-size: 12px; font-weight: 600; }
-      .book-metadata dd { margin: 3px 0 0; }
-      .book-summary { grid-column: 1 / -1; }
-      .book-summary dd { white-space: pre-wrap; }
+      .book-metadata { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; align-content: start; margin: 0; }
+      .book-metadata dt { color: var(--admin-muted); font-size: 13px; }
+      .book-metadata dd { margin: 3px 0 0; font-weight: 550; }
+      .book-summary { padding-top: 14px; border-top: 1px solid var(--admin-line); }
+      .book-summary p { margin-top: 6px; white-space: pre-wrap; line-height: 1.7; }
       .book-access-actions { align-items: start; }
       .book-access-actions > :global(.pbs-admin-confirm) { min-width: 0; max-width: 100%; }
       .book-groups { display: grid; gap: 8px; }
       .book-groups ul { display: flex; flex-wrap: wrap; gap: 4px 14px; margin: 0; padding: 0; list-style: none; }
-      .book-tabs { display: flex; flex-wrap: wrap; gap: 4px; border-bottom: 1px solid var(--admin-line); margin-bottom: 16px; }
+      .book-tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--admin-line); margin-bottom: 16px; }
       .book-tabs a {
-        display: inline-flex; align-items: center; min-height: 44px; padding: 8px 14px;
-        border-bottom: 2px solid transparent; color: var(--admin-muted); text-decoration: none;
+        display: flex; align-items: center; justify-content: center; min-height: 46px; padding: 8px 16px;
+        font-size: 15px; font-weight: 600; border-bottom: 3px solid transparent; color: var(--admin-muted); text-decoration: none;
       }
       .book-tabs a:hover { background: var(--admin-soft); }
-      .book-tabs a[aria-current='page'] { border-bottom-color: var(--admin-green); color: var(--admin-green); font-weight: 700; }
+      .book-tabs a[aria-current='page'] { border-bottom-color: var(--admin-green); color: var(--admin-green); }
+      .book-tabs span:last-child { display: none; }
+      @media (min-width: 601px) and (max-width: 900px) { .book-tabs a { padding-inline: 10px; } }
+      @media (max-width: 600px) {
+        .book-tabs { display: grid; grid-template-columns: repeat(5,minmax(0,1fr)); gap: 0; }
+        .book-tabs a { padding-inline: 0; }
+        .book-tabs span:first-child { display: none; }
+        .book-tabs span:last-child { display: inline; }
+        .book-metadata { grid-template-columns: minmax(0,1fr); gap: 10px; }
+        .book-metadata > div { display: grid; gap: 6px; grid-template-columns: 4.2em minmax(0,1fr); align-items: baseline; }
+        .book-metadata dd { margin: 0; }
+        .book-details-heading { gap: 6px; }
+        .book-details-heading :global(.pbs-admin-actions) { gap: 6px; }
+      }
     `}</style>
   </>;
 }

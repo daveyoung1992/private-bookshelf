@@ -188,7 +188,7 @@ function RegenerationDialog({
   }
 
   return (
-    <Dialog open={open} onClose={requestClose} initialFocus={startInput}>
+    <Dialog className='fixed inset-0 z-[110]' open={open} onClose={requestClose} initialFocus={startInput}>
       <DialogBackdrop
         style={{ position: 'fixed', inset: 0, zIndex: 60, background: 'rgba(16, 32, 26, 0.56)' }}
       />

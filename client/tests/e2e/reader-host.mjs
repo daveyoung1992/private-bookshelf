@@ -122,11 +122,71 @@ try {
     await returnToShelf(fresh);
     assert.deepEqual(savedProgress(book), previous);
   }
-  for (const book of books.slice(0, 2)) {
-    await openFromShelf(fresh, book);
-    await checkMockSpeech(fresh, book);
-    await returnToShelf(fresh);
-  }
+  await openFromShelf(fresh, books[0]);
+  await checkMockSpeech(fresh, books[0]);
+  await fresh.waitForFunction(() => navigator.mediaSession.playbackState === 'playing');
+  const started = await fresh.evaluate(() => performance.timeOrigin);
+  const dock = fresh.getByTestId('global-player');
+  await dock.waitFor();
+  const expandPlayer = dock.getByRole('button', { name: /^展开播放器 ·/ });
+  await expandPlayer.focus();
+  await fresh.keyboard.press('Enter');
+  const player = fresh.getByRole('dialog', { name: 'Read Aloud' });
+  await player.waitFor();
+  assert.equal(await dock.isVisible(), false);
+  await fresh.waitForFunction(() => document.activeElement?.id === 'tts_player_sheet');
+  await fresh.keyboard.press('Escape');
+  await dock.waitFor();
+  // The reader toolbar performs its own deferred focus after 100 ms.
+  await fresh.waitForTimeout(250);
+  assert.ok(await expandPlayer.evaluate(el => el === document.activeElement), 'keyboard goes back to the player');
+  const originalBar = await dock.elementHandle();
+  const geometry = () => dock.evaluate(el => [el.offsetWidth, el.offsetHeight, getComputedStyle(el).backgroundColor,
+    ...Array.from(el.querySelectorAll('button'), button => button.getAttribute('aria-label'))]);
+  const readingBar = await geometry();
+  await returnToShelf(fresh);
+  await dock.waitFor();
+  assert.ok(await dock.evaluate((el, before) => el === before, originalBar), 'navigation preserves the same player element');
+  assert.deepEqual(await geometry(), readingBar, 'reading and library share the same controls and dimensions');
+  await originalBar.dispose();
+  assert.match(await dock.innerText(), /Alpha/);
+  await fresh.getByRole('button', { name: '设置', exact: true }).click();
+  await fresh.getByRole('dialog', { name: '设置' }).waitFor();
+  assert.equal(await fresh.evaluate(() => navigator.mediaSession.playbackState), 'playing');
+  await dock.getByRole('button', { name: '暂停朗读' }).click();
+  await fresh.getByRole('button', { name: '关闭', exact: true }).click();
+  await fresh.waitForFunction(() => navigator.mediaSession.playbackState === 'paused');
+  await fresh.getByRole('link', { name: books[1].title, exact: true }).click();
+  const second = fresh.frameLocator('iframe[data-pbs-companion]');
+  await second.locator('foliate-view').waitFor();
+  assert.equal(await fresh.getByRole('dialog').count(), 0, 'browsing another book must not prompt or replace playback');
+  const secondView = second.locator('foliate-view');
+  await fresh.waitForFunction(() => document.querySelector('iframe[data-pbs-companion]')?.contentDocument?.querySelector('foliate-view')?.lastLocation?.cfi);
+  const secondLocation = await secondView.evaluate(async view => { await view.next(); return view.lastLocation.cfi; });
+  await fresh.goBack();
+  await fresh.getByRole('link', { name: books[1].title, exact: true }).waitFor();
+  assert.equal(savedProgress(books[1]).cfi, secondLocation, 'Back saves the companion position before destroying its view');
+  await fresh.goForward();
+  await secondView.waitFor();
+  await dock.getByRole('button', { name: '继续朗读' }).click();
+  await fresh.waitForFunction(() => navigator.mediaSession.playbackState === 'playing');
+  await fresh.mouse.move(425, 582);
+  const speak = second.getByRole('button', { name: 'Speak', exact: true });
+  await speak.click();
+  await fresh.getByRole('button', { name: '继续听原书' }).click();
+  assert.match(await dock.innerText(), /Alpha/);
+  await fresh.mouse.move(425, 581);
+  await speak.click();
+  const nextSpeech = fresh.waitForRequest(req => req.url() === api + '/api/tts/speak' &&
+    req.method() === 'POST' && req.postDataJSON().book_id === books[1].id);
+  await fresh.getByRole('button', { name: '切换朗读' }).click();
+  await nextSpeech;
+  await fresh.waitForFunction(() => navigator.mediaSession.playbackState === 'playing');
+  assert.equal(await fresh.evaluate(() => performance.timeOrigin), started);
+  assert.equal(await fresh.locator('iframe[data-pbs-companion]').count(), 0);
+  await returnToShelf(fresh);
+  await dock.waitFor();
+  assert.match(await dock.innerText(), /Beta/);
   await fresh.goto(new URL(`read.html?book=${books[0].id}`, shelf).href);
   await fresh.waitForURL(new URL(`reader.html?book=${books[0].id}`, shelf).href);
   await fresh.waitForFunction(() => document.querySelector('foliate-view')?.lastLocation?.cfi);

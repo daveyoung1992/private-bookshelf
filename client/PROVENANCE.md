@@ -397,3 +397,7 @@ hygiene / `docker compose config` 通过。
 - 播放体验监测通过 `app/reader/hooks/useTTSControl.ts` 和 `services/tts/TTSController.ts` 将起播意图时间、定位与停止信号传给私有朗读客户端。时钟采样与批量上报留在私有适配层，依赖本站能力开关。
 - 上游 `services/tts/TTSController.ts` 与 `ttsMediaBridge.ts` 接入私有章节时钟、章末切换、倍速、暂停和控制中心定位，私有阅读器通过用户手势解锁媒体元素和 Web Audio，浏览器支持时声明 `playback` 音频会话，处理中断和恢复后的状态同步。`services/playback/playbackSource.ts` 提供可选的恢复中状态，供系统控件区分用户再次暂停和重复播放。系统位置接口暂停时也使用非零速率。
 - `app/reader/hooks/useTTSControl.ts`、`app/reader/components/tts/usePlaybackInfo.ts` 和 `TTSScrubber.tsx` 复用原界面，处理精确时钟更新、跟随正文、取消拖动和跨设备冲突。显式注册边界及三个 vendor 版本不变。阅读器增加同源渐进播放，`public/reader-audio-sw.js` 只转发页面登记的 WAV，权限由书架 API 逐次检查。临时媒体地址和凭据仅在当前会话使用，不引入离线缓存或第三方播放库。
+- `vendor/foliate-js/paginator.js` 在后台跟读翻页时检查宿主的 inert 状态和前台对话框，避免正文 iframe 抢走搜索框与管理表单的键盘焦点。原有导航及分页算法保留。
+- 私有 Web 入口在 `_app.moke.tsx` 和 `BookshelfShell.tsx` 内使用 Next 站内导航。`ReaderContent`、`ReaderHost`、`useTTSControl` 与 `GlobalPlayback` 在同一文档内保留活动书籍和控制器。另一阅读视图只在需要时加载，确认后才切换收听对象。音频 Worker 的作用域覆盖 `/readest/`，仅接收本站阅读页、书架和管理页的绑定，仍按发起文档隔离媒体授权。
+- 私有阅读页与其他页面统一挂载 `GlobalPlayback` 内的 `PlaybackBar`，独立上游入口继续使用 `TTSMiniPlayer`。两个入口共用 `useMiniPlayerPosition` 测量工具面板，`FoliateViewer` 与 `ttsMiniPlayerPosition` 按播放条高度预留正文空间。私有迷你条、展开面板和音色目录通过 `TTSPlayPauseButton` 共用 Lucide 图标及缓冲时暂停的行为。`TickRuler` 为窄屏刻度留出标注间隙。
+- `FooterBar`、`NavigationBar`、`TTSControl`、`TTSMiniPlayer`、`TTSPlayerSheet`、`PageNavigationButtons`、`Toast`、`useShortcuts`、`useSpatialNavigation`、`usePagination` 和全局样式调整触控、焦点与错误提示。`services/tts/types.ts` 传递可选音色性别。书架、后台与私有播放器通过已有 Headless UI 等依赖组合音色目录和试听控制。

@@ -56,9 +56,22 @@ export class PrivateReaderBook {
     private readonly hasCover: boolean,
   ) {}
 
+  // Reuse the cover only for the lifetime of this authorized reader. The
+  // Media Session, player and sheet each manage their own image URLs.
+  private coverRequest?: Promise<Blob | null>;
+  readonly loadCover = async (bookId: string, signal: AbortSignal) => {
+    if (!this.hasCover || bookId !== this.bookId || signal.aborted || this.signal.aborted) return null;
+    this.coverRequest ??= this.api.bookCover(bookId, this.signal).catch(() => {
+      this.coverRequest = undefined;
+      return null;
+    });
+    const cover = await this.coverRequest;
+    return signal.aborted || this.signal.aborted ? null : cover;
+  };
+
   readonly loadArtwork = async () => {
     this.signal.throwIfAborted();
-    const cover = this.hasCover ? await this.api.bookCover(this.bookId, this.signal).catch(() => null) : null;
+    const cover = await this.loadCover(this.bookId, this.signal);
     this.signal.throwIfAborted();
     return playbackArtwork(this.book.title, this.book.author, cover);
   };
@@ -229,6 +242,24 @@ export class PrivateReaderBook {
     this.onContentVersionConflict();
   }
 
+  // A completed flush can also mean the server rejected the write. An
+  // explicit change of narrator must not discard that distinction.
+  async saveBeforeSwitch(): Promise<boolean> {
+    // A stalled read, refresh lock or write must not hold the old document
+    // indefinitely. A timeout never grants permission to start another book.
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const complete = await Promise.race([
+        this.flush().then(() => true),
+        new Promise<boolean>(resolve => { timeout = setTimeout(() => resolve(false), 10_000); }),
+      ]);
+      if (!complete) return false;
+    } finally {
+      clearTimeout(timeout);
+    }
+    return !this.signal.aborted && !this.needsRevision && !this.contentVersionChanged && !this.progressConflict;
+  }
+
   async flush(): Promise<void> {
     clearTimeout(this.timer);
     this.timer = undefined;
@@ -257,6 +288,7 @@ export class PrivateReaderBook {
         }, this.signal);
         this.progress = { ...location, revision: result.revision };
       } catch (error) {
+        const latest = this.pending ?? location;
         this.discardPendingProgress();
         if (this.signal.aborted) return;
         if (isBookContentVersionConflict(error)) {
@@ -275,6 +307,8 @@ export class PrivateReaderBook {
         } else if ([401, 403, 404].includes(status)) {
           this.report('登录已失效或书籍已不可读。', true);
         } else {
+          // Retain the last position for an explicit retry without arming a retry loop.
+          this.pending = latest;
           this.report('阅读进度暂未保存。继续阅读后将重新同步。');
         }
         return;

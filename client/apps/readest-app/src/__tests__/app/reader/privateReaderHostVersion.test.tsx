@@ -111,6 +111,21 @@ it('rejects mismatched file and progress versions and reads the new progress on 
   expect(screen.queryByRole('button', { name: '重新打开书籍' })).toBeNull();
 });
 
+it('blocks a book switch on failed progress and retries only on explicit confirmation', async () => {
+  const saveProgress = vi.fn().mockReturnValueOnce(new Response(null, { status: 503 }))
+    .mockReturnValueOnce(Response.json({ ok: true, revision: 3 }));
+  mockApi({ saveProgress });
+  render(<ReaderHost />);
+  const entry = await waitForBook();
+  await act(async () => {
+    entry.relocate(newCfi, 1, 'navigation');
+    expect(await entry.saveBeforeSwitch()).toBe(false);
+    expect(saveProgress).toHaveBeenCalledTimes(1);
+    expect(await entry.saveBeforeSwitch()).toBe(true);
+  });
+  expect(entry.location).toBe(newCfi);
+});
+
 it('keeps revision-conflict recovery versioned and discards old CFI writes after a version conflict', async () => {
   const fetchImpl = mockApi({
     getProgress: vi.fn().mockReturnValueOnce(Response.json(progressAt(2))).mockReturnValueOnce(Response.json(progressAt(3))),

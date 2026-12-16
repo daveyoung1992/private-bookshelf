@@ -1,22 +1,44 @@
 import clsx from 'clsx';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   MdAlarm,
   MdArrowBackIosNew,
   MdCheck,
+  MdChevronRight,
+  MdClose,
   MdKeyboardArrowLeft,
   MdKeyboardArrowRight,
   MdKeyboardDoubleArrowLeft,
   MdKeyboardDoubleArrowRight,
   MdOutlineFileDownload,
-  MdChevronRight,
 } from 'react-icons/md';
+import {
+  AudioLines,
+  Check,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  ChevronsLeft,
+  ChevronsRight,
+  CircleStop,
+  Download,
+  Gauge,
+  List,
+  Moon,
+} from 'lucide-react';
 import { RiVoiceAiFill } from 'react-icons/ri';
 import { useRouter } from 'next/navigation';
 import { TTSVoicesGroup } from '@/services/tts';
 import { MEDIA_OVERLAY_VOICE_ID } from '@/services/tts/mediaOverlay';
 import { BOOK_CAST_VOICE } from '@/services/privateBookshelf/PrivateBookshelfTTSClient';
 import { hasPrivateBookshelfTTSClient } from '@/services/privateBookshelf/registerTTSClient';
+import { returnToReading } from '@/services/privateBookshelf/playbackNavigation';
+import { cancelPreview } from '@/services/privateBookshelf/previewAudio';
+import { loadSession } from '@/services/privateBookshelf/session';
+import { privateReaderBooks } from '@/services/privateBookshelf/readerHost';
+import { ReaderVoicePicker } from '@/components/privateBookshelf/ReaderVoicePicker';
+import { ShelfBookCover } from '@/components/privateBookshelf/ShelfBookCover';
 import { useEnv } from '@/context/EnvContext';
 import { useAuth } from '@/context/AuthContext';
 import { useReaderStore } from '@/store/readerStore';
@@ -27,9 +49,9 @@ import { TranslationFunc, useTranslation } from '@/hooks/useTranslation';
 import { useResponsiveSize } from '@/hooks/useResponsiveSize';
 import { useQuotaStats } from '@/hooks/useQuotaStats';
 import { isTTSCacheAllowed } from '@/utils/access';
+import { eventDispatcher } from '@/utils/event';
 import { navigateToLogin, navigateToProfile } from '@/utils/nav';
-import { getLanguageName, isSameLang } from '@/utils/lang';
-import { getLocale } from '@/utils/misc';
+import { getLanguageName } from '@/utils/lang';
 import { formatPlaybackTime } from '@/utils/time';
 import Dialog from '@/components/Dialog';
 import { TTSPlaybackInfo } from './usePlaybackInfo';
@@ -38,13 +60,18 @@ import { useCountdownLabel } from './useCountdownLabel';
 import TTSScrubber from './TTSScrubber';
 import SpeedRuler, { formatRate } from './SpeedRuler';
 import TTSChaptersView from './TTSChaptersView';
-import { TTS_STOP_AT_CHAPTER_END } from '@/services/tts/TTSSessionManager';
+import { getBookHashFromKey, TTS_STOP_AT_CHAPTER_END } from '@/services/tts/TTSSessionManager';
 import type { UseTTSDownloadsResult } from '@/app/reader/hooks/useTTSDownloads';
 
 type SheetView = 'main' | 'speed' | 'voice' | 'timer' | 'chapters';
 
-// Exported so the audiobook player route (src/app/player/components/PlayerView.tsx)
-// can reuse the same sleep-timer preset list instead of duplicating it.
+const privateIconButton =
+  'btn btn-ghost btn-circle size-11 min-h-11 shrink-0 text-inherit hover:bg-[var(--player-wash)]';
+const privateOptionButton =
+  'btn h-auto min-h-11 min-w-0 rounded-xl border-[var(--player-line)] bg-[var(--player-surface)] px-2 text-inherit shadow-none hover:border-[var(--player-accent)] hover:bg-[var(--player-wash)] aria-pressed:border-[var(--player-accent)] aria-pressed:bg-[var(--player-wash)] aria-pressed:text-[color:var(--player-accent)]';
+const speedPresets = [0.75, 1, 1.25, 1.5, 2, 2.5];
+
+// Shared with the audiobook player route.
 export const getTTSTimeoutOptions = (_: TranslationFunc) => {
   return [
     { label: _('No Timeout'), value: 0 },
@@ -81,7 +108,7 @@ type TTSPlayerSheetProps = {
   onForward: (byMark: boolean) => void;
   onSetRate: (rate: number) => void;
   onGetVoices: (lang: string) => Promise<TTSVoicesGroup[]>;
-  onSetVoice: (voice: string, lang: string) => void;
+  onSetVoice: (voice: string, lang: string, resumePreview?: boolean) => void | Promise<void>;
   onGetVoiceId: () => string;
   onSelectTimeout: (bookKey: string, value: number) => void;
   onSeek: (seconds: number) => Promise<void>;
@@ -91,182 +118,22 @@ type TTSPlayerSheetProps = {
   activeSectionIndex: number | null;
 };
 
-const PRIVATE_VOICE_PAGE_SIZE = 30;
-const VOICE_PROVIDER_NAMES: Record<string, string> = {
-  qwen: 'Qwen',
-  azure: 'Azure',
-  fish: 'Fish',
-  speechify: 'Speechify',
-};
-
-const normalizeVoiceSearch = (text: string) => text.normalize('NFKC').toLowerCase();
-
-const getVoiceLanguageLabel = (language: string, names: Intl.DisplayNames) => {
-  if (!language) return '';
+// Scope history by login and book. The catalog intersects it with today's
+// authorized ids, including when a provider or a group has been disabled.
+function recentReaderVoices(key: string, id: string, save = false): string[] {
+  const current = id && id !== BOOK_CAST_VOICE ? [id] : [];
   try {
-    return names.of(language.replaceAll('_', '-')) ?? language;
-  } catch {
-    return getLanguageName(language);
-  }
-};
+    const login = loadSession()?.loginId;
+    if (!login) return current;
+    const storageKey = 'private-bookshelf:recent-voices:' + login + ':' + getBookHashFromKey(key);
+    const raw: unknown = JSON.parse(sessionStorage.getItem(storageKey) ?? '[]');
+    const previous = Array.isArray(raw) ? raw.filter((item): item is string => typeof item === 'string') : [];
+    const recent = [...new Set([...current, ...previous])].slice(0, 10);
+    if (save) sessionStorage.setItem(storageKey, JSON.stringify(recent));
+    return recent;
+  } catch { return current; }
+}
 
-type PrivateVoicePickerProps = {
-  groups: TTSVoicesGroup[] | null;
-  ttsLang: string;
-  selectedVoice: string;
-  onSelect: TTSPlayerSheetProps['onSetVoice'];
-};
-
-const PrivateVoicePicker = ({ groups, ttsLang, selectedVoice, onSelect }: PrivateVoicePickerProps) => {
-  const _ = useTranslation();
-  const locale = getLocale();
-  const [query, setQuery] = useState('');
-  const [allLanguages, setAllLanguages] = useState(false);
-  const [page, setPage] = useState(0);
-  const languageNames = useMemo(() => new Intl.DisplayNames(locale, { type: 'language' }), [locale]);
-  const catalog = useMemo(() => {
-    const languageTerms = new Map<string, string>();
-    return (groups ?? []).flatMap((group) => {
-      const [provider = ''] = group.id.split(':', 1);
-      const providerLabel = VOICE_PROVIDER_NAMES[provider] ?? _(group.name);
-      return group.voices.map((voice) => {
-        let language = languageTerms.get(voice.lang);
-        if (language === undefined) {
-          const localized = getVoiceLanguageLabel(voice.lang, languageNames);
-          language = `${voice.lang} ${localized} ${getLanguageName(voice.lang)}`;
-          languageTerms.set(voice.lang, language);
-        }
-        const detail = voice.id === BOOK_CAST_VOICE ? '' : `${providerLabel} · ${voice.lang}`;
-        const searchText = normalizeVoiceSearch(`${voice.name} ${provider} ${providerLabel} ${language}`);
-        return { voice, detail, searchText };
-      });
-    });
-  }, [groups, languageNames, _]);
-
-  // The two pinned options keep their own rows across filters and pages.
-  const cast = catalog.find(({ voice }) => voice.id === BOOK_CAST_VOICE);
-  const selected = catalog.find(({ voice }) => voice.id === selectedVoice);
-  const terms = normalizeVoiceSearch(query).trim().split(/\s+/).filter(Boolean);
-  const matches = catalog.filter(
-    ({ voice, searchText }) =>
-      (allLanguages || !ttsLang || voice.id === BOOK_CAST_VOICE || isSameLang(voice.lang, ttsLang)) &&
-      terms.every((term) => searchText.includes(term)),
-  );
-  const results = matches.filter((option) => option !== cast && option !== selected);
-  const lastPage = Math.max(0, Math.ceil(results.length / PRIVATE_VOICE_PAGE_SIZE) - 1);
-  const currentPage = Math.min(page, lastPage);
-  const start = currentPage * PRIVATE_VOICE_PAGE_SIZE;
-  const end = Math.min(start + PRIVATE_VOICE_PAGE_SIZE, results.length);
-
-  const renderVoice = ({ voice, detail }: (typeof catalog)[number]) => (
-    <button
-      key={voice.id}
-      type='button'
-      data-voice-id={voice.id}
-      aria-label={_(voice.name)}
-      aria-pressed={selectedVoice === voice.id}
-      disabled={voice.disabled}
-      onClick={() => onSelect(voice.id, voice.lang)}
-      className='hover:bg-base-200 flex w-full items-center gap-2 rounded-lg px-2 py-2 text-start'
-    >
-      <span aria-hidden='true' className='flex h-6 w-6 shrink-0 items-center justify-center'>
-        {selectedVoice === voice.id && <MdCheck className='text-base-content' />}
-      </span>
-      <span className={clsx('flex min-w-0 flex-col', voice.disabled && 'text-base-content/40')}>
-        <span className='break-words text-base sm:text-sm'>{_(voice.name)}</span>
-        {detail && <span className='text-base-content/60 text-xs'>{detail}</span>}
-      </span>
-    </button>
-  );
-
-  return (
-    <div className='flex w-full flex-col gap-2 pb-4'>
-      <div className='flex flex-wrap items-center gap-2'>
-        <input
-          type='search'
-          data-testid='tts-voice-search'
-          aria-label={_('Search')}
-          placeholder={`${_('Name')} / ${_('Provider')} / ${_('Language')}`}
-          value={query}
-          onChange={(event) => {
-            setQuery(event.target.value);
-            setPage(0);
-          }}
-          className='input input-bordered input-sm min-w-36 flex-1'
-        />
-        <select
-          data-testid='tts-voice-language'
-          aria-label={_('Language')}
-          value={allLanguages ? 'all' : 'current'}
-          onChange={(event) => {
-            setAllLanguages(event.target.value === 'all');
-            setPage(0);
-          }}
-          className='select select-bordered select-sm max-w-full'
-        >
-          <option value='current'>
-            {getVoiceLanguageLabel(ttsLang, languageNames) || _('Language')}
-          </option>
-          <option value='all'>{_('All')}</option>
-        </select>
-      </div>
-      {(cast || selected) && (
-        <div>
-          {cast && renderVoice(cast)}
-          {selected && selected !== cast && renderVoice(selected)}
-        </div>
-      )}
-      {groups === null && (
-        <p role='status' className='px-2 text-sm'>
-          {_('Loading…')}
-        </p>
-      )}
-      {groups !== null && matches.length === 0 && (
-        <p role='status' className='px-2 text-sm'>
-          {_('No results found')}
-        </p>
-      )}
-      {lastPage > 0 && (
-        <div className='flex items-center justify-between gap-2'>
-          <button
-            type='button'
-            data-testid='tts-voice-previous'
-            className='btn btn-ghost btn-sm'
-            disabled={currentPage === 0}
-            onClick={() => setPage(currentPage - 1)}
-          >
-            {_('Previous')}
-          </button>
-          <span className='text-sm tabular-nums' role='status'>
-            {start + 1}–{end} / {results.length}
-          </span>
-          <button
-            type='button'
-            data-testid='tts-voice-next'
-            className='btn btn-ghost btn-sm'
-            disabled={currentPage === lastPage}
-            onClick={() => setPage(currentPage + 1)}
-          >
-            {_('Next')}
-          </button>
-        </div>
-      )}
-      {results.length > 0 && (
-        <div
-          key={`${ttsLang}:${allLanguages}:${query}:${currentPage}`}
-          data-testid='tts-voice-results'
-          className='max-h-[35dvh] overflow-y-auto'
-        >
-          {results.slice(start, end).map(renderVoice)}
-        </div>
-      )}
-    </div>
-  );
-};
-
-// Full player sheet: cover, chapter, scrubber, transport, and one compact
-// row of speed / voice / sleep-timer buttons that drill into in-sheet
-// sub-views (dropdowns clip inside the dialog's scroll container).
 const TTSPlayerSheet = ({
   bookKey,
   isOpen,
@@ -300,23 +167,11 @@ const TTSPlayerSheet = ({
   const { getBookData } = useBookDataStore();
   const progress = useBookProgress(bookKey);
   const viewSettings = getViewSettings(bookKey);
-
-  // Offline audio (pre-downloading Read Aloud audio per chapter) is a premium
-  // feature: any paid plan can use it; free / signed-out users see the row with
-  // a Premium badge that routes to the upgrade page instead of the per-chapter
-  // download controls. Mirrors the cloud-sync paywall in IntegrationsPanel.
   const { userProfilePlan } = useQuotaStats();
   const isDownloadPremium = isTTSCacheAllowed(userProfilePlan ?? 'free');
-  // Only badge users who can't use it yet: signed out (known at once), or a
-  // resolved plan without the feature. Suppress it while a signed-in user's
-  // plan is still loading so it never flashes at an entitled user.
   const premiumBadge =
     !user || (userProfilePlan !== undefined && !isDownloadPremium) ? _('Premium') : undefined;
 
-  // A book can carry a coverImageUrl that no longer resolves (cover never
-  // extracted, file pruned). A broken <img> still occupies its h-32 box, so
-  // drop it from the layout entirely rather than leaving a blank band above
-  // the title.
   const [coverFailed, setCoverFailed] = useState(false);
   const [view, setView] = useState<SheetView>('main');
   const [voiceGroups, setVoiceGroups] = useState<TTSVoicesGroup[]>([]);
@@ -324,46 +179,55 @@ const TTSPlayerSheet = ({
   const isPrivateMode = hasPrivateBookshelfTTSClient();
   const [rate, setRate] = useState(viewSettings?.ttsRate ?? 1.0);
   const [selectedVoice, setSelectedVoice] = useState('');
+  const voiceButton = useRef<HTMLButtonElement>(null);
+  const speedButton = useRef<HTMLButtonElement>(null);
+  const timerButton = useRef<HTMLButtonElement>(null);
+  const subpageBack = useRef<HTMLButtonElement>(null);
+  const previousView = useRef<SheetView>('main');
+  const [pickerHost, setPickerHost] = useState<HTMLDivElement | null>(null);
+  const restoreVoiceFocus = useRef(false);
+  const touchOpen = useRef(false);
+  const [focusSearch, setFocusSearch] = useState(false);
+  const [recent, setRecent] = useState<string[]>([]);
   const timerLabel = useCountdownLabel(timeoutTimestamp);
   const iconSize18 = useResponsiveSize(18);
   const iconSize24 = useResponsiveSize(24);
   const iconSize28 = useResponsiveSize(28);
   const iconSize32 = useResponsiveSize(32);
 
-  const book = getBookData(bookKey)?.book;
+  const bookHash = getBookHashFromKey(bookKey);
+  const entry = isPrivateMode ? privateReaderBooks.get(bookHash) : undefined;
+  const book = getBookData(bookKey)?.book ?? entry?.book;
   const sectionLabel = progress?.sectionLabel;
   const isEink = viewSettings?.isEink ?? false;
-
-  // Books with recorded narration expose it as a voice; while it is playing
-  // there is nothing to pre-download, since the audio ships with the book.
   const hasNarrationVoice = voiceGroups.some((group) =>
     group.voices.some((voice) => voice.id === MEDIA_OVERLAY_VOICE_ID),
   );
   const isNarrating = selectedVoice === MEDIA_OVERLAY_VOICE_ID;
 
-  // Fresh open: land on the main view with current rate/voice.
   useEffect(() => {
     if (!isOpen) return;
     setView('main');
     setRate(getViewSettings(bookKey)?.ttsRate ?? 1.0);
-    setSelectedVoice(onGetVoiceId());
+    const voice = onGetVoiceId();
+    setSelectedVoice(voice);
+    setRecent(isPrivateMode ? recentReaderVoices(bookKey, voice) : []);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isOpen]);
+  }, [isOpen, bookKey]);
+
+  useEffect(() => {
+    setCoverFailed(false);
+  }, [isOpen, book?.coverImageUrl]);
 
   useEffect(() => {
     if (!isOpen || !isPrivateMode) return;
     let cancelled = false;
     setPrivateVoiceGroups(null);
-    // The private client already holds the catalog. Load its groups once so
-    // the main view can show even a selected voice outside the book language.
-    const loadVoices = async () => {
-      const groups = await onGetVoices('').catch(() => []);
+    // The private client already holds the complete server-authorized catalog.
+    void onGetVoices('').catch(() => []).then((groups) => {
       if (!cancelled) setPrivateVoiceGroups(groups);
-    };
-    void loadVoices();
-    return () => {
-      cancelled = true;
-    };
+    });
+    return () => { cancelled = true; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isOpen, isPrivateMode, bookKey]);
 
@@ -388,18 +252,42 @@ const TTSPlayerSheet = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isOpen, isPrivateMode, ttsLang]);
 
+  useEffect(() => {
+    // Dialog focuses its container after opening. Keep a user's faster tap or
+    // keyboard focus inside the sheet, including a just-opened voice search.
+    const dialog = voiceButton.current?.closest('dialog');
+    if (!isOpen || !dialog) return;
+    const keepFocus = (event: FocusEvent) => {
+      const target = event.relatedTarget;
+      if (target instanceof HTMLElement && dialog.contains(target)) {
+        target.focus({ preventScroll: true });
+      }
+    };
+    dialog.addEventListener('focus', keepFocus);
+    return () => dialog.removeEventListener('focus', keepFocus);
+  }, [isOpen, isPrivateMode]);
+
+  useEffect(() => {
+    const previous = previousView.current;
+    previousView.current = view;
+    if (!isOpen || !isPrivateMode) return;
+    if (view === 'speed' || view === 'timer') {
+      subpageBack.current?.focus({ preventScroll: true });
+    } else if (view === 'main' && restoreVoiceFocus.current) {
+      restoreVoiceFocus.current = false;
+      voiceButton.current?.focus({ preventScroll: true });
+    } else if (view === 'main' && (previous === 'speed' || previous === 'timer')) {
+      (previous === 'speed' ? speedButton : timerButton).current?.focus({ preventScroll: true });
+    }
+  }, [isOpen, isPrivateMode, view]);
+
   const handleSelectRate = (value: number) => {
     setRate(value);
-    // The pauses are derived from the rate and persisted by onSetRate's handler
-    // — every entry point that changes the rate has to re-derive them, so only
-    // one of them may own it (#5750).
+    // The pauses are derived from the rate and persisted by onSetRate's handler.
     onSetRate(value);
-
     const vs = getViewSettings(bookKey)!;
     vs.ttsRate = value;
     setViewSettings(bookKey, vs);
-    // Read the store fresh at call time: a `settings` captured at render goes
-    // stale if anything else persisted settings since this sheet mounted.
     const { settings, setSettings, saveSettings } = useSettingsStore.getState();
     settings.globalViewSettings.ttsRate = value;
     setSettings(settings);
@@ -409,16 +297,26 @@ const TTSPlayerSheet = ({
   const handleSelectVoice = (voice: string, lang: string) => {
     onSetVoice(voice, lang);
     setSelectedVoice(voice);
-    if (!isPrivateMode) {
-      const vs = getViewSettings(bookKey)!;
-      vs.ttsVoice = voice;
-      // Remember whether the reader wants the book's own narrator.
-      if (hasNarrationVoice) {
-        vs.ttsUseNarration = voice === MEDIA_OVERLAY_VOICE_ID;
-      }
-      setViewSettings(bookKey, vs);
-    }
+    const vs = getViewSettings(bookKey)!;
+    vs.ttsVoice = voice;
+    if (hasNarrationVoice) vs.ttsUseNarration = voice === MEDIA_OVERLAY_VOICE_ID;
+    setViewSettings(bookKey, vs);
     setView('main');
+  };
+
+  const closePicker = () => {
+    restoreVoiceFocus.current = true;
+    setView('main');
+  };
+
+  const confirmPrivateVoice = async (id: string, language: string, resumePreview: boolean) => {
+    await onSetVoice(id, language, resumePreview);
+    if (onGetVoiceId() !== id) throw new Error('Voice change was not applied');
+    setSelectedVoice(id);
+    if (id !== BOOK_CAST_VOICE) {
+      setRecent(recentReaderVoices(bookKey, id, true));
+    }
+    closePicker();
   };
 
   const handleSelectTimeout = (value: number) => {
@@ -426,9 +324,6 @@ const TTSPlayerSheet = ({
     setView('main');
   };
 
-  // Entitled users drill into the per-chapter download view; everyone else is
-  // routed to the upgrade page (or sign-in), the sheet closing first so the
-  // navigation isn't hidden behind it.
   const handleOpenDownloads = () => {
     if (isDownloadPremium) {
       setView('chapters');
@@ -442,206 +337,271 @@ const TTSPlayerSheet = ({
   };
 
   const timeoutOptions = getTTSTimeoutOptions(_);
-  const currentVoiceName = useMemo(() => {
+  const currentVoice = useMemo(() => {
     const groups = isPrivateMode ? privateVoiceGroups ?? [] : voiceGroups;
-    return groups.flatMap((group) => group.voices).find((voice) => voice.id === selectedVoice)?.name;
+    return groups.flatMap((group) => group.voices).find((voice) => voice.id === selectedVoice);
   }, [isPrivateMode, privateVoiceGroups, voiceGroups, selectedVoice]);
-  // Armed timer shows its live countdown on the button; the chapter-end mode
-  // has no countdown so it just names itself; otherwise the button falls
-  // back to naming the feature (the alarm icon already carries the
-  // affordance).
   const timerCaption =
     timeoutOption === TTS_STOP_AT_CHAPTER_END
       ? _('End of Chapter')
       : timeoutOption > 0 && timerLabel
         ? timerLabel
-        : _('Sleep Timer');
+        : isPrivateMode ? '定时' : _('Sleep Timer');
 
-  // The main view carries no header label (the content speaks for itself and
-  // vertical space is tight); sub-views keep the back button and their title.
-  // Desktop hides the drag handle and has no swipe-to-dismiss, so the main
-  // view floats the standard dialog close pill over its top-right corner.
-  const header =
-    view === 'main' ? (
+  const privateMain = isPrivateMode && view === 'main';
+  const privatePicker = isPrivateMode && view === 'voice';
+  const subpageTitle = view === 'speed'
+    ? _('Speed')
+    : view === 'voice'
+      ? _('Select Voice')
+      : view === 'chapters'
+        ? _('Offline Audio')
+        : isPrivateMode ? '睡眠定时' : _('Set Timeout');
+  const header = privatePicker ? <></> : isPrivateMode ? (
+    <div className='grid min-h-12 w-full grid-cols-[44px_minmax(0,1fr)_44px] items-center'>
+      <button type='button' ref={privateMain ? undefined : subpageBack}
+        aria-label={privateMain ? _('Close') : _('Go Back')} className={privateIconButton}
+        onClick={privateMain ? onClose : () => setView('main')}>
+        {privateMain ? <ChevronDown size={24} /> : <ChevronLeft size={22} className='rtl:rotate-180' />}
+      </button>
+      {privateMain ? (
+        <strong className='text-center' role='status'>
+          {isWaiting ? '正在准备朗读' : isPlaying ? '正在朗读' : '朗读已暂停'}
+        </strong>
+      ) : (
+        <h2 className='text-center text-base font-bold'>{subpageTitle}</h2>
+      )}
+    </div>
+  ) : view === 'main' ? (
+    <button
+      type='button'
+      aria-label={_('Close')}
+      onClick={onClose}
+      className='bg-base-300/65 btn btn-ghost btn-circle absolute end-3 top-1 z-10 hidden h-6 min-h-6 w-6 focus:outline-none sm:flex'
+    >
+      <MdClose />
+    </button>
+  ) : (
+    <div className='relative flex h-11 w-full items-center px-1'>
       <button
         type='button'
-        aria-label={_('Close')}
-        onClick={onClose}
-        className='bg-base-300/65 btn btn-ghost btn-circle absolute end-3 top-1 z-10 hidden h-6 min-h-6 w-6 focus:outline-none sm:flex'
+        aria-label={_('Go Back')}
+        onClick={() => setView('main')}
+        className='btn btn-ghost btn-circle z-10 flex h-8 min-h-8 w-8 hover:bg-transparent focus:outline-none'
       >
-        <svg xmlns='http://www.w3.org/2000/svg' width='1em' height='1em' viewBox='0 0 24 24'>
-          <path
-            fill='currentColor'
-            d='M19 6.41L17.59 5L12 10.59L6.41 5L5 6.41L10.59 12L5 17.59L6.41 19L12 13.41L17.59 19L19 17.59L13.41 12z'
-          />
-        </svg>
+        <MdArrowBackIosNew size={iconSize24 * 0.8} className='rtl:rotate-180' />
       </button>
-    ) : (
-      <div className='relative flex h-11 w-full items-center px-1'>
-        <button
-          type='button'
-          aria-label={_('Go Back')}
-          onClick={() => setView('main')}
-          className='btn btn-ghost btn-circle z-10 flex h-8 min-h-8 w-8 hover:bg-transparent focus:outline-none'
-        >
-          <MdArrowBackIosNew size={iconSize24 * 0.8} className='rtl:rotate-180' />
-        </button>
-        <div className='pointer-events-none absolute inset-0 flex items-center justify-center'>
-          <span className='line-clamp-1 text-center font-bold'>
-            {view === 'speed'
-              ? _('Speed')
-              : view === 'voice'
-                ? _('Select Voice')
-                : view === 'chapters'
-                  ? _('Offline Audio')
-                  : _('Set Timeout')}
-          </span>
-        </div>
+      <div className='pointer-events-none absolute inset-0 flex items-center justify-center'>
+        <span className='line-clamp-1 text-center font-bold'>
+          {subpageTitle}
+        </span>
       </div>
-    );
+    </div>
+  );
+
+  const cover = book?.coverImageUrl;
+  const section = progress?.section;
+  const transportButton = isPrivateMode ? privateIconButton : 'rounded-full p-2';
+  const toolbarButton =
+    'btn btn-ghost h-auto min-h-11 min-w-11 flex-col gap-1 px-1 py-2 text-xs font-medium text-inherit hover:bg-[var(--player-wash)]';
+  const scrubber = hasTimeline && (
+    <TTSScrubber
+      bookKey={bookKey}
+      isEink={isEink}
+      onSeek={onSeek}
+      onSeekPreview={onSeekPreview}
+      onGetPlaybackInfo={onGetPlaybackInfo}
+    />
+  );
+  const voiceLanguage = currentVoice?.lang;
+  const languageLabel = voiceLanguage && /^(zh(-hans)?(-cn)?|cmn(-cn)?)$/i.test(voiceLanguage)
+    ? '普通话' : voiceLanguage;
 
   return (
     <Dialog
       id='tts_player_sheet'
       isOpen={isOpen}
-      snapHeight={0.65}
+      snapHeight={isPrivateMode ? undefined : 0.65}
       title={_('Read Aloud')}
       header={header}
-      boxClassName='sm:!h-auto sm:!max-h-[85%] sm:!w-[420px] sm:!min-w-0'
-      contentClassName='!px-4 sm:!px-4 mt-[-4px]'
+      boxClassName={isPrivateMode ? clsx(
+        'pbs-tts-surface sm:!w-[460px] sm:!min-w-0 !overflow-hidden',
+        (view === 'speed' || view === 'timer') && 'pbs-tts-options',
+        '[--player-surface:#fff] [--player-top:#dfefe9] [--player-ink:#16352f] [--player-muted:#49645c] [--player-wash:#eaf4ef] [--player-line:#d5e4de] [--player-accent:#106552]',
+        'bg-[var(--player-surface)] text-[color:var(--player-ink)]',
+        privatePicker
+          ? 'sm:!h-[min(88%,820px)] [&_.drag-handle]:hidden'
+          : 'bg-[linear-gradient(var(--player-top),var(--player-surface)_65%)] sm:!h-auto sm:!max-h-[92%] sm:pt-2 [&_.drag-handle]:mb-0 [&_.dialog-header]:pt-[env(safe-area-inset-top)] sm:[&_.dialog-header]:pt-0',
+      ) : 'sm:!h-auto sm:!max-h-[85%] sm:!w-[420px] sm:!min-w-0'}
+      contentClassName={isPrivateMode ? clsx(
+        '!my-0 flex min-h-0 flex-col !px-4 !text-[color:var(--player-ink)] sm:!px-6',
+        'pb-[max(0.5rem,env(safe-area-inset-bottom))] [&_:is(button,input):focus-visible]:outline [&_:is(button,input):focus-visible]:outline-2 [&_:is(button,input):focus-visible]:outline-[var(--player-accent)]',
+        (privateMain || privatePicker) && '!overflow-hidden',
+        privatePicker && 'pt-[env(safe-area-inset-top)]',
+      ) : '!px-4 sm:!px-4 mt-[-4px]'}
       onClose={onClose}
     >
-      {view === 'main' && (
-        // sm:pt-4 keeps the cover clear of the box's rounded top edge on
-        // desktop, where the mobile drag handle (and its clearance) is
-        // hidden; on mobile the handle already provides the gap.
-        <div className='flex w-full flex-col items-center gap-4 pb-4 sm:pt-4'>
-          {book?.coverImageUrl && !coverFailed ? (
-            // eslint-disable-next-line @next/next/no-img-element
-            <img
-              src={book.coverImageUrl}
-              alt=''
-              className='not-eink:shadow-lg eink-bordered h-32 w-auto rounded-xl object-cover'
-              onError={() => setCoverFailed(true)}
-            />
-          ) : null}
-          <div className='flex w-full flex-col items-center gap-0.5 text-center'>
-            <span className='line-clamp-1 font-semibold'>{book?.title ?? ''}</span>
-            {sectionLabel && (
-              <span className='text-base-content/70 line-clamp-1 text-sm'>{sectionLabel}</span>
-            )}
-            {isPrivateMode && selectedVoice === BOOK_CAST_VOICE && (
-              <span className='badge badge-sm badge-outline mt-1' role='status'>
-                {hasTimeline ? '整章播放' : '逐段播放'}
-              </span>
-            )}
-          </div>
-          {hasTimeline ? (
-            <TTSScrubber
-              bookKey={bookKey}
-              isEink={isEink}
-              onSeek={onSeek}
-              onSeekPreview={onSeekPreview}
-              onGetPlaybackInfo={onGetPlaybackInfo}
-            />
-          ) : (
-            chapterRemainingSec !== null && (
+      {/* Keep the shelf cover mounted while visiting settings inside the open sheet. */}
+      {(view === 'main' || isPrivateMode) && (
+        <div hidden={view !== 'main'} className={view === 'main' ? clsx(
+          'flex w-full flex-col items-center',
+          isPrivateMode
+            ? 'pbs-player-main min-h-0 flex-1 gap-3 overflow-y-auto overscroll-contain py-4 after:mt-auto'
+            : 'gap-4 pb-4 sm:pt-4',
+        ) : undefined}>
+          {isPrivateMode && isOpen && (
+            <div className='pbs-sheet-cover mt-auto w-[clamp(7rem,min(52vw,27dvh),13rem)] shrink-0 [&>span]:!w-full [&>span]:shadow-lg'>
+              <ShelfBookCover bookId={entry?.bookId ?? bookHash} title={book?.title} loadCover={entry?.loadCover} />
+            </div>
+          )}
+          {privateMain && (
+            <div className='mt-1 w-full shrink-0 text-center'>
+              <h2 className='line-clamp-2 break-words text-xl font-bold sm:text-2xl'>{sectionLabel || book?.title}</h2>
+              <p className='mt-1 truncate text-sm text-[color:var(--player-muted)]'>
+                {[sectionLabel && book?.title, book?.author].filter(Boolean).join(' · ')}
+              </p>
+            </div>
+          )}
+          {!isPrivateMode && (
+            <>
+              {cover && !coverFailed && (
+                // eslint-disable-next-line @next/next/no-img-element
+                <img src={cover} alt='' className='not-eink:shadow-lg eink-bordered h-32 w-auto rounded-xl object-cover'
+                  onError={() => setCoverFailed(true)} />
+              )}
+              <div className='flex w-full flex-col items-center gap-0.5 text-center'>
+                <span className='line-clamp-1 font-semibold'>{book?.title ?? ''}</span>
+                {sectionLabel && (
+                  <span className='text-base-content/70 line-clamp-1 text-sm'>{sectionLabel}</span>
+                )}
+              </div>
+            </>
+          )}
+          {privateMain ? (
+            <div className='w-full shrink-0 space-y-1 text-xs text-[color:var(--player-muted)]'>
+              {hasTimeline && <div className='[&_.tts-scrubber]:!text-[color:var(--player-accent)]'>{scrubber}</div>}
+              <div className='flex flex-wrap items-center justify-between gap-x-2 gap-y-1'>
+                <span role='status'>{hasTimeline ? '整章播放' : '逐段播放'}</span>
+                {section && section.total > 0 && section.current >= 0 && section.current < section.total && (
+                  <span className='tabular-nums'>第 {section.current + 1} / {section.total} 章</span>
+                )}
+              </div>
+              {!hasTimeline && chapterRemainingSec !== null && (
+                <p className='text-center tabular-nums'>本章预计剩余 {formatPlaybackTime(chapterRemainingSec)}</p>
+              )}
+            </div>
+          ) : !isPrivateMode && (
+            hasTimeline ? <div className='w-full shrink-0'>{scrubber}</div> : chapterRemainingSec !== null && (
               <span className='text-base-content/70 text-xs'>
                 {_('{{time}} left in chapter', { time: formatPlaybackTime(chapterRemainingSec) })}
               </span>
             )
           )}
-          <div dir='ltr' className='flex items-center justify-center gap-1'>
-            <button
-              type='button'
-              className='rounded-full p-2'
-              title={_('Previous Paragraph')}
-              aria-label={_('Previous Paragraph')}
-              onClick={() => onBackward(false)}
-            >
-              <MdKeyboardDoubleArrowLeft size={iconSize24} />
-            </button>
-            <button
-              type='button'
-              className='rounded-full p-2'
-              title={_('Previous Sentence')}
-              aria-label={_('Previous Sentence')}
-              onClick={() => onBackward(true)}
-            >
-              <MdKeyboardArrowLeft size={iconSize28} />
-            </button>
-            <TTSPlayPauseButton
-              className='btn btn-primary btn-circle mx-2 h-14 min-h-14 w-14'
-              isPlaying={isPlaying}
-              isWaiting={isWaiting}
-              onTogglePlay={onTogglePlay}
-              iconSize={iconSize32}
-            />
-            <button
-              type='button'
-              className='rounded-full p-2'
-              title={_('Next Sentence')}
-              aria-label={_('Next Sentence')}
-              onClick={() => onForward(true)}
-            >
-              <MdKeyboardArrowRight size={iconSize28} />
-            </button>
-            <button
-              type='button'
-              className='rounded-full p-2'
-              title={_('Next Paragraph')}
-              aria-label={_('Next Paragraph')}
-              onClick={() => onForward(false)}
-            >
-              <MdKeyboardDoubleArrowRight size={iconSize24} />
-            </button>
-          </div>
-          <div className='flex w-full gap-2'>
-            <button
-              type='button'
-              aria-label={_('Speed')}
-              onClick={() => setView('speed')}
-              className='not-eink:bg-base-200 eink-bordered flex h-14 min-w-0 flex-1 flex-col items-center justify-center gap-0.5 rounded-xl'
-            >
-              <span className='text-sm font-semibold tabular-nums'>{formatRate(rate)}</span>
-              <span className='text-base-content/60 max-w-full truncate px-1 text-xs'>
-                {_('Speed')}
+          {view === 'main' && (
+            <div dir='ltr' className={isPrivateMode
+              ? 'grid w-full shrink-0 grid-cols-[1fr_1fr_auto_1fr_1fr] items-center justify-items-center'
+              : 'flex items-center justify-center gap-1'}>
+              <button type='button' className={transportButton} title={_('Previous Paragraph')}
+                aria-label={_('Previous Paragraph')} onClick={() => onBackward(false)}>
+                {isPrivateMode ? <ChevronsLeft size={23} /> : <MdKeyboardDoubleArrowLeft size={iconSize24} />}
+              </button>
+              <button type='button' className={transportButton} title={_('Previous Sentence')}
+                aria-label={_('Previous Sentence')} onClick={() => onBackward(true)}>
+                {isPrivateMode ? <ChevronLeft size={23} /> : <MdKeyboardArrowLeft size={iconSize28} />}
+              </button>
+              <TTSPlayPauseButton
+                bookshelf={isPrivateMode}
+                className={isPrivateMode
+                  ? 'btn btn-circle size-14 min-h-14 border-0 bg-[#106552] text-white shadow-none hover:bg-[#0c5142] min-[360px]:size-16'
+                  : 'btn btn-primary btn-circle mx-2 h-14 min-h-14 w-14'}
+                isPlaying={isPlaying}
+                isWaiting={isWaiting}
+                onTogglePlay={() => {
+                  if (isPrivateMode) cancelPreview();
+                  onTogglePlay();
+                }}
+                iconSize={isPrivateMode ? 29 : iconSize32}
+              />
+              <button type='button' className={transportButton} title={_('Next Sentence')}
+                aria-label={_('Next Sentence')} onClick={() => onForward(true)}>
+                {isPrivateMode ? <ChevronRight size={23} /> : <MdKeyboardArrowRight size={iconSize28} />}
+              </button>
+              <button type='button' className={transportButton} title={_('Next Paragraph')}
+                aria-label={_('Next Paragraph')} onClick={() => onForward(false)}>
+                {isPrivateMode ? <ChevronsRight size={23} /> : <MdKeyboardDoubleArrowRight size={iconSize24} />}
+              </button>
+            </div>
+          )}
+          {privateMain ? (
+            <button type='button' ref={voiceButton} aria-label={_('Voice')}
+              onPointerDown={(event) => { touchOpen.current = event.pointerType === 'touch' || event.pointerType === 'pen'; }}
+              onClick={(event) => {
+                const touch = (event.detail > 0 && touchOpen.current) || window.matchMedia?.('(pointer: coarse)').matches;
+                setFocusSearch(!touch);
+                setView('voice');
+              }}
+              className='btn h-auto min-h-11 w-full shrink-0 gap-2.5 rounded-2xl border border-transparent bg-[var(--player-wash)] px-3 py-3 text-inherit shadow-none hover:border-[var(--player-line)] hover:bg-[var(--player-wash)]'>
+              <AudioLines size={25} className='shrink-0 text-[color:var(--player-accent)]' />
+              <span className='flex min-w-0 flex-1 flex-col items-start gap-1 text-start'>
+                <strong className='w-full truncate text-sm sm:text-base'>{currentVoice?.name || _('Voice')}</strong>
+                <span className='w-full truncate text-xs font-normal text-[color:var(--player-muted)]'>
+                  {selectedVoice === BOOK_CAST_VOICE ? '分角色朗读' : ['单人朗读', languageLabel].filter(Boolean).join(' · ')}
+                </span>
+              </span>
+              <span className='flex shrink-0 items-center gap-0.5 text-xs text-[color:var(--player-accent)] sm:text-sm'>
+                切换音色<ChevronRight size={17} className='rtl:rotate-180' />
               </span>
             </button>
-            <button
-              type='button'
-              aria-label={_('Voice')}
-              onClick={() => setView('voice')}
-              className='not-eink:bg-base-200 eink-bordered flex h-14 min-w-0 flex-1 flex-col items-center justify-center gap-0.5 rounded-xl'
-            >
-              <RiVoiceAiFill size={iconSize18} />
-              <span className='text-base-content/60 max-w-full truncate px-1 text-xs'>
-                {currentVoiceName ? _(currentVoiceName) : _('Voice')}
-              </span>
-            </button>
-            <button
-              type='button'
-              aria-label={_('Sleep Timer')}
-              onClick={() => setView('timer')}
-              className='not-eink:bg-base-200 eink-bordered flex h-14 min-w-0 flex-1 flex-col items-center justify-center gap-0.5 rounded-xl'
-            >
-              <MdAlarm size={iconSize18} />
-              <span className='text-base-content/60 max-w-full truncate px-1 text-xs tabular-nums'>
-                {timerCaption}
-              </span>
-            </button>
-          </div>
-          {!isNarrating && downloads.supported && downloads.chapters.length > 0 && (
+          ) : !isPrivateMode && (
+            <div className='flex w-full gap-2'>
+              <button
+                type='button'
+                aria-label={_('Speed')}
+                onClick={() => setView('speed')}
+                className='not-eink:bg-base-200 eink-bordered flex h-14 min-w-0 flex-1 flex-col items-center justify-center gap-0.5 rounded-xl'
+              >
+                <span className='text-sm font-semibold tabular-nums'>{formatRate(rate)}</span>
+                <span className='text-base-content/60 max-w-full truncate px-1 text-xs'>
+                  {_('Speed')}
+                </span>
+              </button>
+              <button
+                type='button'
+                aria-label={_('Voice')}
+                onClick={() => setView('voice')}
+                className='not-eink:bg-base-200 eink-bordered flex h-14 min-w-0 flex-1 flex-col items-center justify-center gap-0.5 rounded-xl'
+              >
+                <RiVoiceAiFill size={iconSize18} />
+                <span className='text-base-content/60 max-w-full truncate px-1 text-xs'>
+                  {currentVoice ? _(currentVoice.name) : _('Voice')}
+                </span>
+              </button>
+              <button
+                type='button'
+                aria-label={_('Sleep Timer')}
+                onClick={() => setView('timer')}
+                className='not-eink:bg-base-200 eink-bordered flex h-14 min-w-0 flex-1 flex-col items-center justify-center gap-0.5 rounded-xl'
+              >
+                <MdAlarm size={iconSize18} />
+                <span className='text-base-content/60 max-w-full truncate px-1 text-xs tabular-nums'>
+                  {timerCaption}
+                </span>
+              </button>
+            </div>
+          )}
+          {view === 'main' && !isNarrating && downloads.supported && downloads.chapters.length > 0 && (
             <button
               type='button'
               aria-label={_('Offline Audio')}
               onClick={handleOpenDownloads}
-              className='not-eink:bg-base-200 eink-bordered flex w-full items-center gap-3 rounded-xl px-3 py-2.5'
+              className={clsx('eink-bordered flex w-full items-center gap-3 rounded-xl px-3 py-2.5',
+                isPrivateMode ? 'min-h-11 shrink-0 bg-[var(--player-wash)]' : 'not-eink:bg-base-200')}
             >
-              <MdOutlineFileDownload size={iconSize24} className='shrink-0' />
+              {isPrivateMode ? <Download size={22} className='shrink-0' /> : <MdOutlineFileDownload size={iconSize24} className='shrink-0' />}
               <div className='flex min-w-0 flex-1 flex-col items-start'>
                 <span className='text-sm font-semibold'>{_('Offline Audio')}</span>
-                <span className='text-base-content/60 line-clamp-1 text-start text-xs'>
+                <span className={clsx('line-clamp-1 text-start text-xs',
+                  isPrivateMode ? 'text-[color:var(--player-muted)]' : 'text-base-content/60')}>
                   {premiumBadge
                     ? _('Download chapters for offline playback')
                     : _('{{done}} of {{total}} downloaded', {
@@ -654,9 +614,27 @@ const TTSPlayerSheet = ({
               {premiumBadge && (
                 <span className='badge badge-sm badge-ghost shrink-0'>{premiumBadge}</span>
               )}
-              <MdChevronRight size={iconSize24} className='shrink-0 rtl:rotate-180' />
+              {isPrivateMode ? <ChevronRight size={20} className='shrink-0 rtl:rotate-180' />
+                : <MdChevronRight size={iconSize24} className='shrink-0 rtl:rotate-180' />}
             </button>
           )}
+        </div>
+      )}
+      {privateMain && (
+        <div className='grid w-full shrink-0 grid-cols-4 border-t border-[var(--player-line)] pt-1.5 text-[color:var(--player-muted)]'>
+          <button type='button' className={toolbarButton} onClick={() => { onClose(); returnToReading(true); }}>
+            <List size={21} />原文目录
+          </button>
+          <button type='button' ref={speedButton} className={toolbarButton} aria-label={_('Speed')} onClick={() => setView('speed')}>
+            <Gauge size={21} />{formatRate(rate)}
+          </button>
+          <button type='button' ref={timerButton} className={toolbarButton} aria-label={_('Sleep Timer')} onClick={() => setView('timer')}>
+            <Moon size={21} /><span className='max-w-full truncate tabular-nums'>{timerCaption}</span>
+          </button>
+          <button type='button' className={toolbarButton} aria-label={_('Stop')}
+            onClick={() => { cancelPreview(); onClose(); void eventDispatcher.dispatch('tts-stop', { bookKey }); }}>
+            <CircleStop size={21} />停止
+          </button>
         </div>
       )}
       {view === 'chapters' && (
@@ -667,25 +645,40 @@ const TTSPlayerSheet = ({
         />
       )}
       {view === 'speed' && (
-        <div className='flex w-full flex-col items-center pb-4 pt-2'>
-          <SpeedRuler rate={rate} onSelect={handleSelectRate} />
-        </div>
+        isPrivateMode ? (
+          <div className='grid w-full gap-3 py-4'>
+            <div className='rounded-2xl border border-[var(--player-line)] bg-[var(--player-wash)] p-3 [&:has(input:focus-visible)]:ring-2 [&:has(input:focus-visible)]:ring-[var(--player-accent)] [&_.font-semibold]:text-[color:var(--player-accent)] [&_span:not(.font-semibold)]:text-[color:var(--player-muted)]'>
+              <SpeedRuler rate={rate} onSelect={handleSelectRate} />
+            </div>
+            <div className='grid grid-cols-3 gap-2'>
+              {speedPresets.map((preset) => (
+                <button key={preset} type='button' aria-pressed={rate === preset}
+                  className={clsx(privateOptionButton, 'tabular-nums')} onClick={() => handleSelectRate(preset)}>
+                  {formatRate(preset)}
+                </button>
+              ))}
+            </div>
+          </div>
+        ) : (
+          <div className='flex w-full flex-col items-center pb-4 pt-2'>
+            <SpeedRuler rate={rate} onSelect={handleSelectRate} />
+          </div>
+        )
       )}
-      {view === 'voice' && isPrivateMode && (
-        <PrivateVoicePicker
-          groups={privateVoiceGroups}
-          ttsLang={ttsLang}
-          selectedVoice={selectedVoice}
-          onSelect={handleSelectVoice}
-        />
+      {/* Dialog stops native keydown propagation. Delegate React events inside
+          it so the combobox receives arrows, Enter, IME and Escape first. */}
+      {privatePicker && <div ref={setPickerHost} className='min-h-0 flex-1' />}
+      {privatePicker && pickerHost && createPortal(
+        <ReaderVoicePicker groups={privateVoiceGroups} current={selectedVoice} recent={recent}
+          autoFocus={focusSearch} isPlaying={isPlaying} isWaiting={isWaiting} onTogglePlay={onTogglePlay}
+          onBack={closePicker} onConfirm={confirmPrivateVoice} />,
+        pickerHost,
       )}
       {view === 'voice' && !isPrivateMode && (
         <div className='flex w-full flex-col pb-4'>
           {voiceGroups.map((voiceGroup) => (
             <div key={voiceGroup.id}>
               <div className='text-base-content/60 px-2 py-1 text-sm sm:text-xs'>
-                {/* A single-voice group (a book's own narrator) would otherwise
-                    read "Narration: 1 voices". */}
                 {voiceGroup.voices.length === 1
                   ? _(voiceGroup.name)
                   : _('{{engine}}: {{count}} voices', {
@@ -719,20 +712,35 @@ const TTSPlayerSheet = ({
         </div>
       )}
       {view === 'timer' && (
-        <div className='flex w-full flex-col pb-4'>
-          {timeoutOptions.map((option) => (
-            <button
-              key={option.value}
-              type='button'
-              onClick={() => handleSelectTimeout(option.value)}
-              className='flex w-full items-center gap-2 rounded-lg px-2 py-2 text-start'
-            >
-              <span className='flex h-6 w-6 items-center justify-center'>
-                {timeoutOption === option.value && <MdCheck className='text-base-content' />}
-              </span>
-              <span className='text-base sm:text-sm'>{option.label}</span>
-            </button>
-          ))}
+        <div className={isPrivateMode ? 'grid w-full grid-cols-2 gap-2 py-4' : 'flex w-full flex-col pb-4'}>
+          {timeoutOptions.map((option) => {
+            const selected = timeoutOption === option.value;
+            return (
+              <button
+                key={option.value}
+                type='button'
+                aria-pressed={isPrivateMode ? selected : undefined}
+                onClick={() => handleSelectTimeout(option.value)}
+                className={isPrivateMode
+                  ? clsx(privateOptionButton, 'justify-between gap-1.5 whitespace-normal py-2 text-start sm:px-3')
+                  : 'flex w-full items-center gap-2 rounded-lg px-2 py-2 text-start'}
+              >
+                {isPrivateMode ? (
+                  <>
+                    <span className='min-w-0 break-words'>{option.label}</span>
+                    <span className='grid size-4 shrink-0 place-items-center'>{selected && <Check size={16} />}</span>
+                  </>
+                ) : (
+                  <>
+                    <span className='flex h-6 w-6 items-center justify-center'>
+                      {selected && <MdCheck className='text-base-content' />}
+                    </span>
+                    <span className='text-base sm:text-sm'>{option.label}</span>
+                  </>
+                )}
+              </button>
+            );
+          })}
         </div>
       )}
     </Dialog>

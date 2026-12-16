@@ -1,5 +1,5 @@
 import clsx from 'clsx';
-import { useLayoutEffect, useState } from 'react';
+import { useState } from 'react';
 import {
   MdAlarm,
   MdClose,
@@ -18,12 +18,11 @@ import { useBookDataStore } from '@/store/bookDataStore';
 import { useResponsiveSize } from '@/hooks/useResponsiveSize';
 import { useTranslation } from '@/hooks/useTranslation';
 import { formatCompactTime, formatPlaybackTime } from '@/utils/time';
-import { isForcedMobileLayout } from '../../utils/mobileLayout';
+import { useMiniPlayerPosition } from './useMiniPlayerPosition';
 import { TTSPlaybackInfo, usePlaybackInfo } from './usePlaybackInfo';
 import { useCountdownLabel } from './useCountdownLabel';
 import TTSPlayPauseButton from './TTSPlayPauseButton';
 import { formatRate } from './SpeedRuler';
-import { getTTSMiniPlayerBottomOffset } from '../../utils/ttsMiniPlayerPosition';
 
 // Playback-settings glyph: a hex nut whose top-right edge is left open so
 // the current speed sits in the gap (podcast-player convention). The number
@@ -101,7 +100,7 @@ const TTSMiniPlayer = ({
 }: TTSMiniPlayerProps) => {
   const _ = useTranslation();
   const { appService } = useEnv();
-  const { hoveredBookKey, setHoveredBookKey, getViewSettings, bottomBarTab } = useReaderStore();
+  const { setHoveredBookKey, getViewSettings } = useReaderStore();
   const { getBookData } = useBookDataStore();
   const progress = useBookProgress(bookKey);
   const playback = usePlaybackInfo({ bookKey, isEink, onGetPlaybackInfo });
@@ -112,6 +111,7 @@ const TTSMiniPlayer = ({
   const iconSize28 = useResponsiveSize(28);
   const iconSize40 = useResponsiveSize(40);
 
+  const [focused, setFocused] = useState(false);
   const book = getBookData(bookKey)?.book;
   const sectionLabel = progress?.sectionLabel;
 
@@ -120,43 +120,8 @@ const TTSMiniPlayer = ({
   // dismissed, or a 16px resting offset. Mirrors FooterBar's mobile/desktop
   // layout split (see forceMobileLayout there) to pick the right bar height.
   const viewSettings = getViewSettings(bookKey);
-  const barVisible = hoveredBookKey === bookKey;
-  const safeAreaMargin = appService?.hasSafeAreaInset ? gridInsets.bottom * 0.33 : 0;
-  const forceMobileLayout = isForcedMobileLayout(appService?.isMobile);
-  const usesMobileBar = forceMobileLayout || window.innerWidth < 640 || window.innerHeight < 640;
-
-  // Distance from the bottom edge (safe-area margin excluded) to the top of
-  // the expanded action panel, so the card rides above it. Measured from the
-  // DOM because panel heights are content-driven and their anchor differs per
-  // platform. The panels' paddings are constant and the slide is
-  // transform-only, so subtracting the in-flight translate yields the settled
-  // top edge even mid-animation.
-  // A book can carry a coverImageUrl that no longer resolves (cover never
-  // extracted, file pruned). Showing the browser's broken-image glyph in the
-  // card is worse than showing no cover at all.
   const [coverFailed, setCoverFailed] = useState(false);
-
-  const [panelTopOffset, setPanelTopOffset] = useState(0);
-  useLayoutEffect(() => {
-    const cell = document.getElementById(`gridcell-${bookKey}`);
-    const panel =
-      barVisible && bottomBarTab ? cell?.querySelector(`.footerbar-${bottomBarTab}-mobile`) : null;
-    const rect = panel?.getBoundingClientRect();
-    if (!cell || !panel || !rect || rect.height === 0) {
-      setPanelTopOffset(0);
-      return;
-    }
-    const transform = getComputedStyle(panel).transform;
-    const translateY = transform && transform !== 'none' ? new DOMMatrixReadOnly(transform).m42 : 0;
-    const settledTop = rect.top - translateY;
-    setPanelTopOffset(
-      Math.max(0, Math.round(cell.getBoundingClientRect().bottom - settledTop - safeAreaMargin)),
-    );
-  }, [barVisible, bottomBarTab, bookKey, safeAreaMargin]);
-
-  const bottomOffset = viewSettings
-    ? getTTSMiniPlayerBottomOffset(viewSettings, { barVisible, usesMobileBar, panelTopOffset })
-    : 16;
+  const { bottomOffset, safeAreaMargin } = useMiniPlayerPosition(bookKey, gridInsets);
   const playerStyle = viewSettings?.ttsPlayerStyle ?? 'full';
 
   const { ready, position, total, measuredFraction } = playback;
@@ -189,12 +154,15 @@ const TTSMiniPlayer = ({
 
   return (
     <div
-      role='status'
+      role='group'
+      onFocusCapture={() => setFocused(true)}
+      onBlurCapture={event => { if (!event.currentTarget.contains(event.relatedTarget)) setFocused(false); }}
+      inert={(!visible && !focused) || undefined}
       aria-label={`${_('Reading aloud')}: ${book?.title ?? ''}`}
       className={clsx(
         'absolute z-40 inset-x-4 sm:inset-x-0 sm:mx-auto sm:w-full sm:max-w-md',
         'transition-[bottom,opacity] duration-300',
-        visible ? 'pointer-events-auto opacity-100' : 'pointer-events-none opacity-0',
+        visible || focused ? 'pointer-events-auto opacity-100' : 'pointer-events-none opacity-0',
       )}
       style={{
         bottom: `${bottomOffset}px`,
@@ -231,7 +199,11 @@ const TTSMiniPlayer = ({
               tabIndex={0}
               onClick={onExpand}
               onKeyDown={(e) => {
-                if (e.key === 'Enter' || e.key === ' ') onExpand();
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  onExpand();
+                }
               }}
               aria-label={_('Open Read Aloud player')}
               className='flex min-w-0 flex-1 cursor-pointer items-center gap-2'
@@ -367,7 +339,11 @@ const TTSMiniPlayer = ({
               tabIndex={0}
               onClick={onExpand}
               onKeyDown={(e) => {
-                if (e.key === 'Enter' || e.key === ' ') onExpand();
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  onExpand();
+                }
               }}
               aria-label={_('Open Read Aloud player')}
               className='flex w-14 min-w-0 cursor-pointer flex-col items-center justify-center gap-0.5'
