@@ -38,6 +38,7 @@ import { ReadingPlanStore } from './tts/reading-plan-store.ts';
 import { ReadingSessions } from './tts/reading-sessions.ts';
 import { ReadingPlanDiffs } from './tts/reading-plan-diff.ts';
 import { recoverTtsPlanWork } from './tts/plan-work.ts';
+import { pruneAudit } from './audit.ts';
 import type { Analyzer } from "./analysis/analyzer.ts";
 
 export function createApp(env: NodeJS.ProcessEnv = process.env, analyzer?: Analyzer): {
@@ -154,6 +155,9 @@ export function createApp(env: NodeJS.ProcessEnv = process.env, analyzer?: Analy
   }));
   let audioCleanup: ReturnType<typeof setInterval> | undefined;
   server.once('listening', () => {
+    // Bound the audit trail at startup too, not only via recordAudit's
+    // periodic prune, so an oversized table from before is trimmed.
+    try { pruneAudit(db); } catch { console.warn('[private-bookshelf] audit prune could not complete'); }
     recoverTtsPlanWork(db);
     aiJobs.recoverFailedTimeouts();
     aiJobs.startScheduler();
@@ -168,6 +172,7 @@ export function createApp(env: NodeJS.ProcessEnv = process.env, analyzer?: Analy
     audioJobs.startScheduler();
     audioCleanup = setInterval(() => {
       try {
+        pruneAudit(db);
         deliveries?.prune();
         playback.prune();
         db.prepare('DELETE FROM tts_plan_sessions WHERE expires<=?').run(Date.now());

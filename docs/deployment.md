@@ -29,6 +29,7 @@ cp .env.example .env        # 不要提交 .env；模板只有占位值
 | `PBS_DB_PATH` | SQLite 文件路径；`:memory:` 仅供测试，生产用仓库外的绝对路径 |
 | `PBS_ADMIN_USERNAME` / `PBS_ADMIN_PASSWORD` | **部署前必须改掉** PoC 默认口令 |
 | `PBS_CORS_ORIGINS` | 精确 http(s) origin 白名单，逗号分隔；禁止通配符/路径/凭据 |
+| `PBS_TRUSTED_PROXIES` | 可选。登入限流信任其 `X-Real-IP`/`X-Forwarded-For` 的反向代理 IP，逗号分隔，只接受字面 IP；loopback 代理（默认部署）始终可信，无需设置 |
 | `PBS_SOURCE_URL` | AGPL §13 的源码入口，客户端设置页展示 "Source" 链接 |
 | `PBS_TTS_PROVIDER` | `mock`（默认，可解码 WAV 正弦波）或 `azure` |
 | `PBS_AZURE_SPEECH_KEY` / `PBS_AZURE_SPEECH_REGION` | 仅 `azure` 模式需要，**只放本地 `.env`**，永不进仓 |

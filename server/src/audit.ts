@@ -33,6 +33,14 @@ export const AUDIT_ACTIONS = {
   auditRead: "audit.read",
 } as const;
 
+/** Retention bound for the audit trail; see pruneAudit. */
+export const AUDIT_KEEP = 10000;
+// Pruning on every insert would tax the hot path; checking every N inserts
+// keeps the table within AUDIT_KEEP + N rows even under a failure flood,
+// with no separate scheduler required for the bound to hold.
+const PRUNE_EVERY_INSERTS = 128;
+const insertsSincePrune = new WeakMap<DatabaseSync, number>();
+
 /** `detail` is a short, non-sensitive metadata string (<= 200 chars). */
 export function recordAudit(
   db: DatabaseSync,
@@ -52,6 +60,13 @@ export function recordAudit(
       entry.outcome,
       detail,
     );
+  const inserts = (insertsSincePrune.get(db) ?? 0) + 1;
+  if (inserts >= PRUNE_EVERY_INSERTS) {
+    insertsSincePrune.set(db, 0);
+    pruneAudit(db);
+  } else {
+    insertsSincePrune.set(db, inserts);
+  }
 }
 
 // Legacy denial and login records could hold arbitrary values supplied by a caller.
@@ -150,7 +165,7 @@ export function auditPage(db: DatabaseSync, params: URLSearchParams): { entries:
 }
 
 /** Bounded retention for local deployments; never deletes anything else. */
-export function pruneAudit(db: DatabaseSync, keep = 10000): number {
+export function pruneAudit(db: DatabaseSync, keep = AUDIT_KEEP): number {
   const result = db.prepare(`DELETE FROM audit_log WHERE id IN (
     SELECT id FROM audit_log ORDER BY at DESC, rowid DESC LIMIT -1 OFFSET ?
   )`).run(keep);
