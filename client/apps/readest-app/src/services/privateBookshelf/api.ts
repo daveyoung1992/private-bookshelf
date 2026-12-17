@@ -323,8 +323,9 @@ export class PrivateBookshelfApi {
         stored !== null && this.lastRotation.consumedRefreshTokens.has(stored.refreshToken));
     if (!stillCurrent) return null;
     const updated = sessionFromResponse(body, session.loginId);
-    const consumedRefreshTokens = this.lastRotation?.session.loginId === updated.loginId
-      ? this.lastRotation.consumedRefreshTokens : new Set<string>();
+    const previousRotation = this.lastRotation;
+    const consumedRefreshTokens = previousRotation && previousRotation.session.loginId === updated.loginId
+      ? previousRotation.consumedRefreshTokens : new Set<string>();
     consumedRefreshTokens.add(session.refreshToken);
     this.lastRotation = { consumedRefreshTokens, session: updated };
     this.notifySessionRefreshed(updated);
