@@ -119,9 +119,12 @@ try {
   await reader.getByRole('link', { name: /^示例 · 小王子风格短章/ }).click();
   await reader.waitForFunction(() => document.querySelector('foliate-view')?.lastLocation?.cfi);
   await reader.mouse.move(425, 672);
+  // Foliate exposes a CFI before the footer has committed reading progress.
+  // Use the keyboard so the hover strip cannot intercept the animated button.
+  await reader.getByRole('textbox', { name: 'Go to Page', exact: true }).waitFor();
   const [speech] = await Promise.all([
     reader.waitForResponse((response) => response.url() === `${api}/api/tts/speak` && response.request().method() === 'POST'),
-    reader.getByRole('button', { name: 'Speak', exact: true }).click(),
+    reader.getByRole('button', { name: 'Speak', exact: true }).press('Enter'),
   ]);
   assert.equal(speech.status(), 200);
   assert.equal(speech.request().postDataJSON().voice_id, group.id);
