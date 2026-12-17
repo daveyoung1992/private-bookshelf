@@ -159,8 +159,25 @@ test('nginx negotiates gzip for public text and preserves private and binary res
     .replace('127.0.0.1:3001', `127.0.0.1:${port}`);
   const conf = join(root, 'nginx.conf');
   await mkdir(join(root, 'logs'));
-  await writeFile(conf, `daemon off;\npid nginx.pid;\nerror_log stderr;\nevents {}\nhttp {\ngzip on;\ngzip_types application/json;\n${vhost}\n}\n`);
-  proxy = spawn(nginx, ['-p', `${root}/`, '-c', conf], { stdio: ['ignore', 'ignore', 'inherit'] });
+  // Distribution builds can default to absolute /var/log and /var/lib paths
+  // even with -p. Keep all test writes under the unprivileged fixture prefix.
+  await writeFile(conf, `daemon off;
+pid nginx.pid;
+error_log stderr;
+events {}
+http {
+  access_log off;
+  client_body_temp_path client_body;
+  proxy_temp_path proxy;
+  fastcgi_temp_path fastcgi;
+  uwsgi_temp_path uwsgi;
+  scgi_temp_path scgi;
+  gzip on;
+  gzip_types application/json;
+  ${vhost}
+}
+`);
+  proxy = spawn(nginx, ['-e', 'stderr', '-p', `${root}/`, '-c', conf], { stdio: ['ignore', 'ignore', 'inherit'] });
   closed = once(proxy, 'close');
   const viaProxy = (path, accept) => request(nginxPort, path, { tls: true, headers: { 'Accept-Encoding': accept } });
   for (let attempt = 0; ; attempt++) {
