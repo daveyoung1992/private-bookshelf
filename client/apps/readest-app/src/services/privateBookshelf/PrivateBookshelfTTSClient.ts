@@ -30,7 +30,7 @@ import { createCastAnchor, createMediaRanges, splitsSurrogatePair, type CastRang
 import { getAlreadyRunningPcmContext, getRunningPcmContext, PcmDecoder, PcmStreamPlayer, SAMPLE_RATE as PCM_SAMPLE_RATE } from './pcmStream';
 import { SpeechLookahead, waitForSpeech } from './speechLookahead';
 import { BufferedWebAudioClip } from './bufferedWebAudioClip';
-import { AudioRecoveryError, CLOCK_STALL_MS, ContinuousAudio, type ContinuousPlayback, type ContinuousPlaybackInfo, type ContinuousState } from './continuousAudio';
+import { AudioRecoveryError, CLOCK_STALL_MS, ContinuousAudio, PAUSED_DRAIN_TIMEOUT_MS, type ContinuousPlayback, type ContinuousPlaybackInfo, type ContinuousState } from './continuousAudio';
 import { NativeContinuousAudio, prefersNativeContinuousAudio } from './nativeContinuousAudio';
 import { emitPlaybackDiagnostic, mediaReading, PlaybackQuality, playbackQualityError, type QualityMedia } from './playbackQuality';
 
@@ -274,6 +274,7 @@ export class PrivateBookshelfTTSClient implements TTSClient {
   private lookaheadEpoch = 0;
   private legacyLookaheadChapter?: number;
   private activeSpeech?: AbortController;
+  private activeSpeechSignal?: AbortSignal;
   private quality?: PlaybackQuality;
   private readonly qualityIntent?: PlaybackQualityIntent;
   private readonly reportQuality?: PrivateBookshelfApi['reportPlaybackQuality'];
@@ -284,6 +285,8 @@ export class PrivateBookshelfTTSClient implements TTSClient {
   private currentBuffered?: BufferedPlayback;
   private currentContinuous?: ContinuousPlayback;
   private pauseEpoch = 0;
+  /** Pause pressed while speech is still being prepared; honored when audio becomes audible. */
+  private pauseIntent = false;
   private currentGap?: { pause(): void; resume(): void };
   private currentPcm?: PcmStreamPlayer;
   private readonly createAudio: (url: string) => HTMLAudioElement;
@@ -452,10 +455,12 @@ export class PrivateBookshelfTTSClient implements TTSClient {
   }
 
   private beginSpeech(playbackSignal: AbortSignal) {
+    this.pauseIntent = false;
     this.activeSpeech?.abort();
     const abort = new AbortController();
     this.activeSpeech = abort;
     const signal = AbortSignal.any([playbackSignal, this.snapshotSignal, abort.signal]);
+    this.activeSpeechSignal = signal;
     const cancel = () => { if (this.activeSpeech === abort) this.cancelUnsentLookahead(); };
     if (signal.aborted) cancel();
     else signal.addEventListener('abort', cancel, { once: true });
@@ -464,9 +469,11 @@ export class PrivateBookshelfTTSClient implements TTSClient {
       finish: (completed: boolean) => {
         signal.removeEventListener('abort', cancel);
         if (this.activeSpeech !== abort) return;
+        this.pauseIntent = false;
         this.clearPreparation?.();
         if (!completed && !signal.aborted) this.cancelLookahead();
         this.activeSpeech = undefined;
+        this.activeSpeechSignal = undefined;
       },
     };
   }
@@ -517,6 +524,7 @@ export class PrivateBookshelfTTSClient implements TTSClient {
       this.onAudioStarted?.();
     }, quality);
     this.currentPcm = player;
+    if (this.pauseIntent) player.pause();
     try {
       await player.play(async (streamSignal) => {
         const requestedAt = quality ? performance.now() : undefined;
@@ -851,7 +859,7 @@ export class PrivateBookshelfTTSClient implements TTSClient {
       signal.throwIfAborted();
       completed = true;
     } catch (error) {
-      await queue?.drain().catch(() => undefined);
+      await queue?.drain(PAUSED_DRAIN_TIMEOUT_MS).catch(() => undefined);
       if (signal.aborted) return;
       if (queue?.signal.reason instanceof AudioRecoveryError) error = queue.signal.reason;
       this.clearPreparation?.();
@@ -1100,6 +1108,7 @@ export class PrivateBookshelfTTSClient implements TTSClient {
                 this.onAudioStarted?.();
               }, playing => { if (!signal.aborted) this.onVirtualState?.(playing); }, canAdvance, this.quality);
               this.virtualPlayer = player;
+              if (this.pauseIntent) player.pause();
               try {
                 // Stay in waiting until the media element actually plays or is interrupted.
                 await player.run(signal);
@@ -1209,7 +1218,7 @@ export class PrivateBookshelfTTSClient implements TTSClient {
       await queue?.drain();
       completed = true;
     } catch (error) {
-      await queue?.drain().catch(() => undefined);
+      await queue?.drain(PAUSED_DRAIN_TIMEOUT_MS).catch(() => undefined);
       if (!signal.aborted) {
         if (queue?.signal.reason instanceof AudioRecoveryError) error = queue.signal.reason;
         this.clearPreparation?.();
@@ -1456,7 +1465,8 @@ export class PrivateBookshelfTTSClient implements TTSClient {
     const queue: ContinuousPlayback = context ? new ContinuousAudio(context, signal, this.rate, interrupted, changed, native)
       : native(signal, this.rate);
     this.currentContinuous = queue;
-    changed('waiting');
+    if (this.pauseIntent) queue.pause();
+    else changed('waiting');
     return queue;
   }
 
@@ -1541,7 +1551,7 @@ export class PrivateBookshelfTTSClient implements TTSClient {
       };
       this.currentGap = gap;
       signal.addEventListener('abort', abort, { once: true });
-      gap.resume();
+      if (!this.pauseIntent) gap.resume();
     });
   }
 
@@ -1555,7 +1565,7 @@ export class PrivateBookshelfTTSClient implements TTSClient {
     await new Promise<void>((resolve, reject) => {
       let audio: HTMLAudioElement | undefined;
       let webAudio: BufferedWebAudioClip | undefined;
-      let paused = false;
+      let paused = this.pauseIntent;
       let started = false;
       let settled = false;
       let mediaAttempt: AbortController | undefined;
@@ -1779,7 +1789,7 @@ export class PrivateBookshelfTTSClient implements TTSClient {
           if (!plannedSingle || audio?.ended) finish();
         };
         audio.onerror = () => finish(new Error('audio playback failed'));
-        void resume();
+        if (!paused) void resume();
       } catch (error) {
         fail(error);
       }
@@ -1788,7 +1798,11 @@ export class PrivateBookshelfTTSClient implements TTSClient {
 
   async pause(): Promise<boolean> {
     this.pauseEpoch++;
-    if (this.virtualPlayer) { this.virtualPlayer.pause(); return true; }
+    if (this.virtualPlayer) {
+      this.pauseIntent = true;
+      this.virtualPlayer.pause();
+      return true;
+    }
     this.quality?.pause();
     this.clearPreparation?.();
     const playback = this.currentBuffered;
@@ -1800,13 +1814,21 @@ export class PrivateBookshelfTTSClient implements TTSClient {
     queue?.pause();
     gap?.pause();
     this.pauseCast();
-    const resumable = !!(playback || pcm || queue || gap);
-    if (!resumable) this.activeSpeech?.abort();
+    // Speech still being prepared (synthesis, chapter anchor, session open)
+    // keeps its in-flight work: record the intent instead of aborting the
+    // sentence, and honor it when the audio becomes audible.
+    const resumable = !!(playback || pcm || queue || gap ||
+      (this.activeSpeech && !this.activeSpeechSignal?.aborted));
+    if (resumable) this.pauseIntent = true;
     return resumable;
   }
 
   async resume(): Promise<boolean> {
-    if (this.virtualPlayer) return this.virtualPlayer.resume();
+    if (this.virtualPlayer) {
+      const resumed = await this.virtualPlayer.resume();
+      if (resumed) this.pauseIntent = false;
+      return resumed;
+    }
     this.quality?.resume();
     const queue = this.currentContinuous;
     if (queue) {
@@ -1821,14 +1843,24 @@ export class PrivateBookshelfTTSClient implements TTSClient {
     this.currentGap?.resume();
     if (this.currentPcm) {
       this.currentPcm.resume();
+      this.pauseIntent = false;
       return true;
     }
     const playback = this.currentBuffered;
-    if (playback) return await playback.resume() && this.currentBuffered === playback;
-    return !!(queue || this.currentGap);
+    if (playback) {
+      const resumed = await playback.resume() && this.currentBuffered === playback;
+      if (resumed) this.pauseIntent = false;
+      return resumed;
+    }
+    // Still preparing: clearing the intent lets the sentence sound when ready.
+    const resumable = !!(queue || this.currentGap ||
+      (this.pauseIntent && this.activeSpeech && !this.activeSpeechSignal?.aborted));
+    if (resumable) this.pauseIntent = false;
+    return resumable;
   }
 
   async stop(handover = false, retainLookahead = false, retainQuality = false): Promise<void> {
+    this.pauseIntent = false;
     this.activeSpeech?.abort();
     if (!handover && !retainQuality) this.finishQuality('canceled');
     if (!handover || (!retainLookahead && this.legacyLookaheadChapter === undefined && !this.usesSpeechAnchor() && !this.usesBookCast())) {

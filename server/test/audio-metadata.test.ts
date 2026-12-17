@@ -277,3 +277,29 @@ test('an in-flight legacy index cannot describe a different object after a bindi
   assert.equal(leases(), 0);
   assert.deepEqual(await store.indexMedia(anchor), { hash: next, offset: 44, length: 2 });
 });
+
+test('a media reader renews its read lease so a slow chapter download outlives the lease', async (t) => {
+  const { db, store, put, leases, time } = setup(t);
+  const anchor = key('slow-download');
+  const hash = put(anchor, wav(Buffer.from([1, 2, 3, 4])));
+  assert.ok(await store.indexMedia(anchor));
+  const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+  await store.withMediaReader([anchor], [{ hash }], async (read) => {
+    assert.deepEqual(await read(0, 44, 48), Buffer.from([1, 2, 3, 4]));
+    // Chunk reads keep renewing: total elapsed passes the original deadline.
+    time.now += 90;
+    assert.deepEqual(await read(0, 44, 46), Buffer.from([1, 2]));
+    time.now += 90;
+    assert.deepEqual(await read(0, 46, 48), Buffer.from([3, 4]));
+    // A backpressure stall with no reads is covered by the periodic renew.
+    const deadline = () => Number(db.prepare(
+      "SELECT expires FROM shared_audio_leases WHERE kind = 'read'").get()?.expires);
+    const before = deadline();
+    time.now += 60;
+    for (let attempt = 0; attempt < 100 && deadline() <= before; attempt++) await sleep(50);
+    assert.ok(deadline() > before, 'lease row renewed while serving stalls');
+    time.now += 60;
+    assert.deepEqual(await read(0, 44, 48), Buffer.from([1, 2, 3, 4]));
+  });
+  assert.equal(leases(), 0);
+});

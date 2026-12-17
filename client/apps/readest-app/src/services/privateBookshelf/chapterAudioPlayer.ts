@@ -176,6 +176,7 @@ export class ChapterAudioPlayer {
   pause() {
     this.quality?.pause();
     this.desired = false;
+    this.pausedAt ??= Date.now();
     this.reconnect?.abort();
     this.media.cancelPreparation?.();
     this.player.pause();

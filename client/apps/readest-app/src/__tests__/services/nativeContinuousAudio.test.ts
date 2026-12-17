@@ -308,4 +308,23 @@ describe('native continuous audio', () => {
     expect(events.ended).toHaveBeenCalledExactlyOnceWith(false);
     expect(await player.resume()).toBe(false);
   });
+
+  it('times out a paused drain instead of hanging, then drains after resume', async () => {
+    const { audio, player } = setup();
+    await player.append(wav(2, 3000), true, 0, clipEvents());
+    audio.moveTo(0.5);
+    player.pause();
+    let settled = false;
+    const drained = player.drain(5_000).then((value) => { settled = true; return value; });
+    await vi.advanceTimersByTimeAsync(4_999);
+    expect(settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(await drained).toBe(false);
+    expect(await player.resume()).toBe(true);
+    const again = player.drain(5_000);
+    audio.moveTo(2);
+    expect(await again).toBe(true);
+    player.dispose();
+    expect(vi.getTimerCount()).toBe(0);
+  });
 });

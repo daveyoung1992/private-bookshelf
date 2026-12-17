@@ -627,6 +627,63 @@ describe('PrivateBookshelfTTSClient', () => {
     expect(await client.pause()).toBe(false);
   });
 
+  it('keeps speech paused during synthesis and plays the prepared audio on resume', async () => {
+    const ready = Promise.withResolvers<void>();
+    api.speak.mockImplementationOnce(async () => {
+      await ready.promise;
+      return { audio: wavBytes(), contentType: 'audio/x-wav' };
+    });
+    const client = makeClient();
+    await client.init();
+    const pending = client.speak('准备中暂停。', new AbortController().signal).next();
+    await vi.waitFor(() => expect(api.speak).toHaveBeenCalledOnce());
+    expect(await client.pause()).toBe(true);
+    ready.resolve();
+    await vi.waitFor(() => expect(createAudio).toHaveBeenCalledOnce());
+    expect(fakeAudio.play).not.toHaveBeenCalled();
+    expect(await client.resume()).toBe(true);
+    expect(fakeAudio.play).toHaveBeenCalledOnce();
+    fakeAudio.finish();
+    expect((await pending).value?.code).toBe('end');
+    expect(api.speak).toHaveBeenCalledOnce();
+  });
+
+  it('sounds prepared speech when resumed before synthesis finishes', async () => {
+    const ready = Promise.withResolvers<void>();
+    api.speak.mockImplementationOnce(async () => {
+      await ready.promise;
+      return { audio: wavBytes(), contentType: 'audio/x-wav' };
+    });
+    const client = makeClient();
+    await client.init();
+    const pending = client.speak('准备中恢复。', new AbortController().signal).next();
+    await vi.waitFor(() => expect(api.speak).toHaveBeenCalledOnce());
+    expect(await client.pause()).toBe(true);
+    expect(await client.resume()).toBe(true);
+    ready.resolve();
+    await vi.waitFor(() => expect(fakeAudio.play).toHaveBeenCalledOnce());
+    fakeAudio.finish();
+    expect((await pending).value?.code).toBe('end');
+    expect(api.speak).toHaveBeenCalledOnce();
+  });
+
+  it('surfaces a synthesis error that lands while paused during preparation', async () => {
+    const ready = Promise.withResolvers<void>();
+    api.speak.mockImplementationOnce(async () => {
+      await ready.promise;
+      throw new Error('synthesis failed');
+    });
+    const client = makeClient();
+    await client.init();
+    const pending = client.speak('准备中出错。', new AbortController().signal).next();
+    await vi.waitFor(() => expect(api.speak).toHaveBeenCalledOnce());
+    expect(await client.pause()).toBe(true);
+    ready.resolve();
+    expect((await pending).value?.code).toBe('error');
+    expect(api.speak).toHaveBeenCalledOnce();
+    expect(await client.pause()).toBe(false);
+  });
+
   it('plays the same response through WebAudio when the media element is blocked', async () => {
     const { context, sources } = mockBufferedContext();
     const bytes = wavBytes();
