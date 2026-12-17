@@ -67,11 +67,14 @@ test('real Reader clocks reach the admin reports and an isolated stall opens in 
   const navigation = admin.getByRole('navigation', { name: '后台导航' });
   for (const name of ['任务中心', '音频库存']) {
     await navigation.getByRole('link', { name, exact: true }).click();
+    // Both routes render the same board. Do not match the previous route's row
+    // while the destination is still loading its own task data.
+    await admin.getByRole('heading', { level: 1, name, exact: true }).waitFor();
     const board = admin.getByRole('region', { name: '按书统一任务' });
-    await board.getByRole('link', { name: f.book.title, exact: true }).waitFor();
-    const status = await board.innerText();
-    for (const field of ['分析', '配音', '后台合成', '补货', '即时合成', '实时播放', '正在播放']) {
-      assert.ok(status.includes(field), 'missing book status ' + field);
+    const row = board.getByRole('row').filter({ has: admin.getByRole('link', { name: f.book.title, exact: true }) });
+    await row.getByText('正在播放', { exact: true }).waitFor();
+    for (const field of ['分析', '配音', '后台合成', '补货', '即时合成', '实时播放']) {
+      await board.getByRole('columnheader', { name: field, exact: true }).waitFor();
     }
     await admin.setViewportSize({ width: 390, height: 844 });
     assert.equal(await admin.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
