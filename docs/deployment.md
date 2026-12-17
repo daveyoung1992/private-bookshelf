@@ -16,6 +16,10 @@
 
 完整部署在同步源码前和重建容器前检查媒体进程、播放租约、即时合成及播放质量记录。检测到近期播放时每 10 秒复查，等待近 90 秒的活动消退、在途即时请求结束和播放租约释放或到期。锁屏可能延迟上报，最后一次检查后也可能开始新会话，因此仍应尽量选择无人收听的时间重建服务。
 
+发布脚本用远端目录锁串行执行。先暂存静态文件，完整发布还会将服务端暂存到独立目录，空闲检查后再替换源码目录，避免旧进程启动新版 Worker。新 API 的健康与能力接口通过后，检查静态服务和 nginx，先同步带指纹资源，最后更新 HTML。公开指纹脚本、样式缓存一年，入口重新验证。私有 API 和正文仍使用 `no-store`。若进程被强制终止，先确认没有发布进程并检查远端 `.deploy-lock` 与 `server.before-*`，不要覆盖运行数据。
+
+使用站点专用 Compose 配置时，将 `PBS_COMPOSE_DIR` 指向仓库外的配置目录，内含 `docker-compose.vm.yml`。按运行时顺序用 `PBS_COMPOSE_OVERRIDES` 指定逗号分隔的附加文件名，例如 `docker-compose.media.yml,docker-compose.local.yml`。两项均应在部署环境长期保存，更新前与当前运行配置对照。脚本不会复制站点凭据。
+
 ```bash
 cd server
 cp .env.example .env        # 不要提交 .env；模板只有占位值
@@ -183,7 +187,7 @@ node server/scripts/backup.mjs "$PBS_DB_PATH" ./backups
 脚本用 SQLite `VACUUM INTO` 生成一致性快照，再按快照引用复制上传原件和阅读文件。
 一份备份包括 `.db`、`.db.manifest.json`，以及有导入书籍时的 `.db.files/`。
 清单记录数据库和各文件的 SHA-256。所有产物输出到 gitignored 的 `backups/`，默认保留最近 14 份
-（`PBS_BACKUP_KEEP` 可调）。快照含用户数据与审计日志，**保持私有、绝不提交**。
+（`PBS_BACKUP_KEEP` 只接受正十进制安全整数）。同一目录的并发备份会被拒绝。快照通过 SQLite 完整性、文件摘要及必要密钥校验后才发布清单。轮换遇到残缺组会保留并告警。快照含用户数据与审计日志，**保持私有、绝不提交**。
 可放到 cron/systemd timer，但不要让它写入仓库内或推送到远端。
 
 ### 后台管理
@@ -219,6 +223,8 @@ node server/scripts/backup.mjs "$PBS_DB_PATH" ./backups
 复制到与目标数据库同名并加 `.files` 后缀的目录。例如目标是 `/data/bookshelf.db`，文件目录为
 `/data/bookshelf.db.files/`。从空目录恢复或先移走目标数据库原有的 WAL、SHM 和文件目录，
 若清单包含 `provider_key`，将对应密钥文件一并恢复为 `${PBS_DB_PATH}.providers.key`，权限设为 `0600`。后台录入的凭据需要该密钥才能解密。仍来自部署环境的凭据继续在恢复环境配置。启动服务后，用普通读者账户打开一本导入书并核对保存位置。
+
+独立音频不随上述脚本复制。更新前另存 `PBS_AUDIO_DIRECTORY` 或默认 `<db>.audio`，对照快照的 `shared_audio_objects` 核对对象名称、大小与 SHA-256。恢复时先在隔离副本核验媒体引用，缺失时保持后台生成关闭，确认缺失清单后再处理，避免自动补货产生费用。
 
 ### 日志与失败处理
 
