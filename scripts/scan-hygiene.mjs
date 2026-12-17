@@ -18,6 +18,11 @@ const BINARY_EXT = /\.(png|jpe?g|gif|webp|ico|woff2?|ttf|otf|pfb|wasm|mp3|wav|og
 
 const RULES = [
   {
+    name: 'personal home directory or private network host in deployment documentation',
+    pattern: /\/(?:Users|home)\/[\w.-]+\/|\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d+\.\d+\b/,
+    only: /^(?:deploy\/|docs\/.*\.md$|[\w.-]+\.md$)/,
+  },
+  {
     name: 'SECRET-shaped substitution token',
     pattern: /\{\{SECRET_[A-Za-z0-9_]+\}\}/,
   },

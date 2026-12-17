@@ -38,7 +38,9 @@ jobs:
         with:
           node-version: '24'
       - name: Prepare pnpm 11.1.1
-        run: corepack prepare pnpm@11.1.1 --activate
+        run: |
+          corepack enable pnpm
+          corepack prepare pnpm@11.1.1 --activate
       - name: Install (frozen lockfile)
         working-directory: client
         run: corepack pnpm install --frozen-lockfile
@@ -73,7 +75,9 @@ jobs:
         with:
           node-version: '24'
       - name: Prepare pnpm 11.1.1
-        run: corepack prepare pnpm@11.1.1 --activate
+        run: |
+          corepack enable pnpm
+          corepack prepare pnpm@11.1.1 --activate
       - name: Install (frozen lockfile)
         working-directory: client
         run: corepack pnpm install --frozen-lockfile

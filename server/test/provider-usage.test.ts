@@ -93,6 +93,27 @@ test('Fish free balance cannot block synthesis, paid wallet influences route unt
   assert.equal(quotaAllows(meter.snapshot(paid, 'paid-current', now()), 10), true);
 });
 
+test('private usage namespace stays server-side for existing accounts', async (t) => {
+  const { db, usage, close } = fixture();
+  t.after(close);
+  const before = process.env.PBS_USAGE_NAMESPACE;
+  t.after(() => {
+    if (before === undefined) delete process.env.PBS_USAGE_NAMESPACE;
+    else process.env.PBS_USAGE_NAMESPACE = before;
+  });
+  process.env.PBS_USAGE_NAMESPACE = 'custom';
+  const store = new ProviderConfigStore(db, ':memory:', 'usage');
+  store.set('ai', 'analysis', { source: 'custom', base_url: 'http://127.0.0.1:8123/v1' }, sampleKey);
+  assert.deepEqual(usage.config('ai', 'analysis'), { source: 'gateway', credential_configured: true });
+  const requests: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    requests.push(url);
+    return Response.json({ data: [] });
+  });
+  await usage.refresh('ai', 'analysis');
+  assert.ok(requests.length > 0 && requests.every(url => url.startsWith('http://127.0.0.1:8123/v1/custom/')));
+});
+
 test('Gateway cannot send a dedicated key to a changed AI origin', async (t) => {
   const { usage, ai, close } = fixture();
   t.after(close);

@@ -109,7 +109,7 @@ Fish 的免费和付费模型分开处理 402，鉴权和限流继续共用账�
 
 后台自动读取已启用账号的供应商用量。正常情况下每五分钟更新一次，失败时延后检查。也可从账号详情或「TTS 用量」立即刷新。页面显示读数时间和来源，读取失败时保留最近一次有值的快照并标为过期。本站 Token、字符数、请求次数及结果未知的请求独立保留。
 
-- **Gateway**通过 AI 账号的服务地址读取网关额度和汇总。先在该账号配置「用量网关」，建议录入具备只读权限的专用 gateway key。各账号的用量窗口单独展示，费用标为 Gateway 的估算，可能包含其他客户端。
+- **用量网关**默认使用 `/v1/gateway/` 下的 `quotas` 与 `usage` 接口。使用其他路径时，将 `PBS_USAGE_NAMESPACE` 设置为替代 `gateway` 的单个路径段。此值也用于识别旧版已保存的同名用量来源。通过 AI 账号的服务地址读取网关额度和汇总。先在该账号配置「用量网关」，建议录入具备只读权限的专用 gateway key。各账号的用量窗口单独展示，费用标为 Gateway 的估算，可能包含其他客户端。
 - **自定义 JSON**适用于自行部署的账号额度接口。返回 `as_of`、`windows`、`balance` 或 `spend`。窗口使用 `period`（`1h`、`5h`、`day`、`week`、`month`、`other`）、`unit` 以及可用的 `used`、`limit`、`used_percent`、`starts_at`、`reset_at`。余额使用 `remaining` 和 `currency` 或 `unit`，费用使用 `amount`、`currency` 和可选的 `period`。Bearer 令牌可单独填写。
 - **Fish Audio**读取钱包余额和套餐用量，免费 `s3-pro-free` 继续按实际可用性路由。**Speechify**读取余额、月度费用、按模型字符数和套餐并发。两者沿用合成账号的凭据，由书架直接调用官方接口。
 - **Azure Monitor**在 Azure 账号详情独立配置租户、客户端、Speech 资源 ID 和读取密钥。显示官方当月累计字符数。可选的本站字符上限参与路由，官方费用仍从 Azure 账单核对。**Qwen**展示本站合成记录。

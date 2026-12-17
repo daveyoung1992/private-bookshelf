@@ -8,7 +8,7 @@ import type { ManagedTtsSettings } from '../tts/managed-settings.ts';
 import { quotaTime, type TtsQuotaFile } from '../tts/tts-quota.ts';
 import { collectAzureUsage, validAzureResourceId } from './azure-source.ts';
 import { collectBalanceUsage, parseBalanceUrl, usageAmount, usageObject } from './balance-source.ts';
-import { collectGatewayUsage } from './gateway-source.ts';
+import { collectGatewayUsage, usageNamespace } from './gateway-source.ts';
 import { UsageFetchError } from './transport.ts';
 import { collectTtsUsage } from './tts-sources.ts';
 import type { ProviderUsageReading, ProviderUsageSnapshot, UsageSource } from './types.ts';
@@ -92,9 +92,19 @@ export class ProviderUsage {
     this.#signal.abort();
   }
 
+  #saved(kind: ProviderKind, id: string) {
+    const saved = this.#store.get(kind, id);
+    const config = usageObject(saved?.config);
+    // Some installations stored the API namespace as the source identifier.
+    if (saved && kind === 'ai' && typeof config?.base_url === 'string' && config.source === usageNamespace()) {
+      return { ...saved, config: { ...config, source: 'gateway' } };
+    }
+    return saved;
+  }
+
   config(kind: ProviderKind, id: string) {
     this.#assertAccount(kind, id);
-    const saved = this.#store.get(kind, id);
+    const saved = this.#saved(kind, id);
     const config = (saved?.config ?? { source: 'none' }) as SavedConfig;
     return { ...(config.source === 'gateway' ? { source: config.source } : config), credential_configured: !!saved?.credential };
   }
@@ -129,7 +139,7 @@ export class ProviderUsage {
       config = { source, tenant_id, client_id, resource_id, monthly_limit };
     } else throw new AdminInputError('usage source is incompatible with this account');
     return withImmediateTransaction(this.#db, () => {
-      const previous = this.#store.get(kind, id);
+      const previous = this.#saved(kind, id);
       const old = previous?.config as SavedConfig | undefined;
       let targetChanged = old?.source !== config.source;
       if (old?.source === 'balance_url' && config.source === 'balance_url') targetChanged ||= old.url !== config.url;
@@ -205,7 +215,7 @@ export class ProviderUsage {
   }
 
   #plan(kind: ProviderKind, id: string): SourcePlan {
-    const saved = this.#store.get(kind, id);
+    const saved = this.#saved(kind, id);
     const config = saved?.config as SavedConfig | undefined;
     if (kind === 'ai') {
       const account = this.#ai.getAccounts().find((candidate) => candidate.id === id);
@@ -221,7 +231,7 @@ export class ProviderUsage {
         const key = saved?.credential ?? resolved?.apiKey;
         const collect = key && account.enabled && baseUrl === config.base_url
           ? (signal: AbortSignal) => collectGatewayUsage(baseUrl, key, signal) : undefined;
-        return { source: 'gateway', identity: fingerprint(config, baseUrl, key), collect };
+        return { source: 'gateway', identity: fingerprint(config, usageNamespace(), baseUrl, key), collect };
       }
       return { source: 'none', identity: 'none' };
     }

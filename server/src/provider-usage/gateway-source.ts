@@ -75,11 +75,17 @@ async function dailySummary(read: (path: string) => Promise<unknown>) {
   return { metrics, partial: !priced || unpriced !== 0 };
 }
 
+export function usageNamespace(): string {
+  const value = process.env.PBS_USAGE_NAMESPACE || 'gateway';
+  if (!/^[a-zA-Z0-9_-]+$/.test(value)) throw new UsageFetchError('invalid_response');
+  return value;
+}
+
 export async function collectGatewayUsage(baseUrl: string, credential: string, signal?: AbortSignal): Promise<ProviderUsageReading> {
   const url = parseBalanceUrl(baseUrl);
   if (!url || !credential.trim()) throw new UsageFetchError(!url ? 'invalid_response' : 'auth');
   const root = url.replace(/\/+$/u, '').replace(/\/v1$/u, '');
-  const read = (path: string) => readUsageJson(`${root}/v1/gateway/${path}`, {
+  const read = (path: string) => readUsageJson(`${root}/v1/${usageNamespace()}/${path}`, {
     method: 'GET', headers: { Accept: 'application/json', Authorization: `Bearer ${credential}` },
   }, signal);
   const [quota, usage] = await Promise.allSettled([read('quotas?kept=1').then(quotaWindows), dailySummary(read)]);
