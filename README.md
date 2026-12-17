@@ -190,7 +190,11 @@ GET  /api/books/:id/analysis
 GET  /api/books/:id/analysis/status
 GET  /api/me/books/:id/cast             当前用户 人物→音色
 PUT  /api/me/books/:id/cast
-PUT  /api/me/books/:id/progress
+GET  /api/me/books/:id/open             当前书籍、位置提示、偏好和书签
+GET  /api/me/books/:id/resume           章数及最近阅读章节
+GET  /api/books/:id/file                已授权的当前 EPUB 与文件摘要
+GET  /api/me/books/:id/progress
+PUT  /api/me/books/:id/progress         近似续读，最后一次有效保存生效
 ```
 
 完整字段与 ACL 语义见 [`docs/design.md`](docs/design.md) §4–§5。
