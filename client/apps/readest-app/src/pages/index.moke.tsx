@@ -76,8 +76,10 @@ export default function PrivateBookshelfHome() {
       session: getSession,
       onSessionRefreshed: (session) => {
         if (!getSession()) return;
-        saveSession(session);
+        // In memory first; a failed save must not throw the rotated
+        // session away and leave the consumed refresh token to replay.
         setBooksSession(session);
+        try { saveSession(session); } catch { /* API client keeps it in memory */ }
       },
     });
   }, [baseUrl]);

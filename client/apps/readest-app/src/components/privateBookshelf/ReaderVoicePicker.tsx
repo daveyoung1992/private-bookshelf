@@ -26,9 +26,15 @@ function previewApi() {
   return new PrivateBookshelfApi({
     host, session,
     onSessionRefreshed(next) {
-      if (!session()) throw new Error('Session changed');
-      saveSession(next);
+      // Adopt the rotated session in memory first and never throw: the old
+      // refresh token is already consumed, and replaying it would revoke
+      // the whole login family. Persist only if storage still holds this
+      // login, so a switched account is never overwritten.
+      const stillCurrent = Boolean(session());
       login = next;
+      if (stillCurrent) {
+        try { saveSession(next); } catch { /* in-memory session stands */ }
+      }
     },
   });
 }

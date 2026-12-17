@@ -155,14 +155,17 @@ export function useDefaultPrivateBookshelfTTSClient(
       session: () => session,
       onSessionRefreshed: (next) => {
         const current = loadSession();
-        if (
+        const stillCurrent = Boolean(
           current &&
           current.accessToken === session.accessToken &&
-          current.refreshToken === session.refreshToken
-        ) {
-          saveSession(next);
-        }
+          current.refreshToken === session.refreshToken,
+        );
+        // In memory first, never throw: the old refresh token is already
+        // consumed and must not be presented again (family revocation).
         session = next;
+        if (stillCurrent) {
+          try { saveSession(next); } catch { /* in-memory session stands */ }
+        }
       },
     });
     const client = new PrivateBookshelfTTSClient(api, {

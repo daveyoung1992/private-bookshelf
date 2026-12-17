@@ -170,6 +170,15 @@ export class PrivateBookshelfApi {
   private readonly onSessionRefreshed?: (session: Session) => void;
   private readonly fetchImpl: typeof fetch;
   private refreshInFlight?: Promise<Session | null>;
+  /**
+   * The most recent rotation this client performed, kept in memory so a
+   * failed persist (quota, privacy mode) cannot resurrect a consumed
+   * refresh token: while storage still holds any token this client already
+   * consumed (persist may have failed several rotations in a row), the
+   * rotated session is used instead of replaying it and revoking the whole
+   * login family. A cleared or switched stored session always wins.
+   */
+  private lastRotation?: { consumedRefreshTokens: Set<string>; session: Session };
 
   constructor(options: ApiClientOptions) {
     this.host = options.host;
@@ -180,19 +189,39 @@ export class PrivateBookshelfApi {
 
   /** Run playback work only when this login has a stable cross-tab lock identity. */
   async withPlaybackLock<T>(key: string, work: (loginId: string) => Promise<T>): Promise<T | null> {
-    const session = this.getSession();
+    const session = this.currentSession();
     const locks = typeof navigator === 'undefined' ? undefined : navigator.locks;
     if (!session?.loginId || !locks || typeof locks.request !== 'function') return null;
     const loginId = session.loginId;
     return await locks.request(`private-bookshelf:playback:${this.host.baseUrl}:${loginId}:${key}`, async () => {
-      if (this.getSession()?.loginId !== loginId) return null;
+      if (this.currentSession()?.loginId !== loginId) return null;
       return await work(loginId);
     });
   }
 
   playbackLoginId(): string | null {
-    const id = this.getSession()?.loginId;
+    const id = this.currentSession()?.loginId;
     return typeof id === 'string' && id.length > 0 ? id : null;
+  }
+
+  /** Stored session, unless it still holds a refresh token this client already consumed. */
+  private currentSession(): Session | null {
+    const stored = this.getSession();
+    const rotation = this.lastRotation;
+    if (!stored || !rotation) return stored;
+    if (!rotation.consumedRefreshTokens.has(stored.refreshToken)) return stored;
+    if (stored.loginId && rotation.session.loginId && stored.loginId !== rotation.session.loginId) {
+      return stored;
+    }
+    return rotation.session;
+  }
+
+  private notifySessionRefreshed(session: Session): void {
+    // Persisting the rotated session must never fail the request or lose
+    // the new tokens: the old refresh token is already consumed, so a
+    // throw here would leave it to be replayed. lastRotation covers the
+    // in-memory path until a later save lands.
+    try { this.onSessionRefreshed?.(session); } catch { /* kept in memory */ }
   }
 
   private async request<T>(
@@ -207,7 +236,7 @@ export class PrivateBookshelfApi {
     if (init.body !== undefined && !headers.has('content-type')) {
       headers.set('content-type', 'application/json');
     }
-    const session = authenticated ? this.getSession() : null;
+    const session = authenticated ? this.currentSession() : null;
     if (authenticated && session) headers.set('authorization', `Bearer ${session.accessToken}`);
     const url = apiUrl(this.host, path, query);
     // `withRetry` sees the status by translating a retryable response into a
@@ -250,15 +279,18 @@ export class PrivateBookshelfApi {
   private async refresh(session: Session): Promise<Session | null> {
     if (!this.refreshInFlight) {
       const renew = async () => {
-        const latest = this.getSession();
+        const latest = this.currentSession();
         if (!latest) return null;
         if (latest.refreshToken !== session.refreshToken) {
           return latest.loginId && latest.loginId === session.loginId ? latest : null;
         }
         if (session.loginId) {
           const shared = loadSession();
-          if (shared?.loginId === session.loginId && shared.refreshToken !== session.refreshToken) {
-            this.onSessionRefreshed?.(shared);
+          // A shared session is only newer if it is not the refresh token
+          // this client already consumed in a rotation that failed to persist.
+          if (shared?.loginId === session.loginId && shared.refreshToken !== session.refreshToken &&
+              !this.lastRotation?.consumedRefreshTokens.has(shared.refreshToken)) {
+            this.notifySessionRefreshed(shared);
             return shared;
           }
         }
@@ -283,9 +315,19 @@ export class PrivateBookshelfApi {
     });
     if (!response.ok) return null;
     const body = (await response.json()) as SessionResponse;
-    if (this.getSession()?.refreshToken !== session.refreshToken) return null;
+    const stored = this.getSession();
+    const stillCurrent = stored?.refreshToken === session.refreshToken ||
+      // Storage still holds the predecessor of the in-memory session whose
+      // persist failed earlier; that is this same login, not a switch.
+      (this.lastRotation?.session.refreshToken === session.refreshToken &&
+        stored !== null && this.lastRotation.consumedRefreshTokens.has(stored.refreshToken));
+    if (!stillCurrent) return null;
     const updated = sessionFromResponse(body, session.loginId);
-    this.onSessionRefreshed?.(updated);
+    const consumedRefreshTokens = this.lastRotation?.session.loginId === updated.loginId
+      ? this.lastRotation.consumedRefreshTokens : new Set<string>();
+    consumedRefreshTokens.add(session.refreshToken);
+    this.lastRotation = { consumedRefreshTokens, session: updated };
+    this.notifySessionRefreshed(updated);
     return updated;
   }
 
@@ -295,7 +337,8 @@ export class PrivateBookshelfApi {
   }
 
   async logout(): Promise<void> {
-    const session = this.getSession();
+    const session = this.currentSession();
+    this.lastRotation = undefined;
     if (!session) return;
     await this.fetchImpl(apiUrl(this.host, '/api/auth/logout'), {
       method: 'POST',
@@ -307,7 +350,7 @@ export class PrivateBookshelfApi {
   /** Public; also the AGPL §13 source entry the settings UI must display. */
   /** Telemetry must never refresh a login, retry a POST, or expose a bearer in a URL. */
   async reportPlaybackQuality(bookId: string, batch: QualityBatch, keepalive = false): Promise<void> {
-    const session = this.getSession();
+    const session = this.currentSession();
     if (!session) return;
     const body = JSON.stringify(batch);
     if (new TextEncoder().encode(body).byteLength > 16 * 1024) throw new Error('quality batch too large');
@@ -336,6 +379,7 @@ export class PrivateBookshelfApi {
       body: JSON.stringify({ username, password }),
     });
     if (!response.ok) throw new ApiError(response.status, '登录失败，请检查账号与后台地址');
+    this.lastRotation = undefined;
     const body = (await response.json()) as {
       user: PublicUser;
     } & SessionResponse;
@@ -401,7 +445,7 @@ export class PrivateBookshelfApi {
   }
 
   private async synthesisResponse(path: string, body: Record<string, unknown>, signal?: AbortSignal, onDispatch?: () => void) {
-    let session = this.getSession();
+    let session = this.currentSession();
     if (session?.accessExpiresAt && session.accessExpiresAt - Date.now() < 5000) {
       session = await this.refresh(session);
     }
@@ -764,7 +808,7 @@ export class PrivateBookshelfApi {
             cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(4500),
           });
         }
-        const current = this.getSession();
+        const current = this.currentSession();
         return current?.loginId === login ? current.accessToken : undefined;
       }, fetchBlob);
       if (stream) return stream;
@@ -833,7 +877,7 @@ export class PrivateBookshelfApi {
     const path = `/api/books/${encodeURIComponent(bookId)}/book-cast`;
     const body = { content_version, chapter_ordinal, source, start, end, cast_revision_id, playback_id,
       sentence_start, rate, plan_revision_id, manifest_id };
-    const login = this.getSession();
+    const login = this.currentSession();
     const diagnostic = capturePlaybackDiagnosticEmitter();
     try {
       return await this.synthesize(`${path}/speak`, body, signal, onDispatch);
@@ -858,7 +902,7 @@ export class PrivateBookshelfApi {
         await abortableDelay(delay, signal);
         const remaining = deadline - Date.now();
         if (remaining <= 0) break;
-        const current = this.getSession();
+        const current = this.currentSession();
         if (!current || (login.loginId ? current.loginId !== login.loginId : current.refreshToken !== login.refreshToken)) {
           throw new ApiError(401, 'authentication required');
         }

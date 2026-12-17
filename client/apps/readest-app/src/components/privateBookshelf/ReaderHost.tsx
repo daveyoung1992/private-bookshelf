@@ -102,9 +102,17 @@ export default function ReaderHost({ bookId }: { bookId?: string } = {}) {
       host,
       session: () => session,
       onSessionRefreshed: (updated) => {
-        if (signal.aborted || !hasSession()) throw new ApiError(401, 'session changed');
-        saveSession(updated);
+        // The old refresh token is already consumed server-side: adopt the
+        // rotated session in memory first and never throw, or the consumed
+        // token would be presented again and revoke the whole family.
+        // Persist only while storage still belongs to this login, so a
+        // switched account is never overwritten; a failed save is covered
+        // by the in-memory session until a later one lands.
+        const stillCurrent = hasSession();
         session = updated;
+        if (stillCurrent) {
+          try { saveSession(updated); } catch { /* in-memory session stands */ }
+        }
       },
       fetchImpl: (input, init) => {
         if (signal.aborted || !hasSession()) return Promise.reject(new ApiError(401, 'session changed'));
