@@ -256,21 +256,6 @@ const TTSPlayerSheet = ({
   }, [isOpen, isPrivateMode, ttsLang]);
 
   useEffect(() => {
-    // Dialog focuses its container after opening. Keep a user's faster tap or
-    // keyboard focus inside the sheet, including a just-opened voice search.
-    const dialog = voiceButton.current?.closest('dialog');
-    if (!isOpen || !dialog) return;
-    const keepFocus = (event: FocusEvent) => {
-      const target = event.relatedTarget;
-      if (target instanceof HTMLElement && dialog.contains(target)) {
-        target.focus({ preventScroll: true });
-      }
-    };
-    dialog.addEventListener('focus', keepFocus);
-    return () => dialog.removeEventListener('focus', keepFocus);
-  }, [isOpen, isPrivateMode]);
-
-  useEffect(() => {
     const previous = previousView.current;
     previousView.current = view;
     if (!isOpen || !isPrivateMode) return;

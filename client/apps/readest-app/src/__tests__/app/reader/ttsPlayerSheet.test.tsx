@@ -88,6 +88,23 @@ afterEach(() => {
   cancelPreview();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+  vi.useRealTimers();
+});
+
+it('keeps a drag started before the dialog initial focus timer commits', async () => {
+  vi.useFakeTimers();
+  const seek = vi.fn().mockResolvedValue(undefined);
+  await mount({ hasTimeline: true, onSeek: seek, onGetPlaybackInfo: () => ({
+    sessionId: 'chapter', duration: 33, position: 1, measuredFraction: 1,
+  }) });
+  const slider = screen.getByRole('slider', { name: 'Chapter progress' });
+  fireEvent.pointerDown(slider);
+  slider.focus();
+  fireEvent.change(slider, { target: { value: '10' } });
+  act(() => vi.advanceTimersByTime(100));
+  fireEvent.change(slider, { target: { value: '19.8' } });
+  await act(async () => { fireEvent.pointerUp(slider); });
+  expect(seek).toHaveBeenCalledExactlyOnceWith(19.8);
 });
 
 it('browses all languages continuously, keeps focus on desktop search, and waits for a verified switch', async () => {

@@ -104,9 +104,9 @@ const Dialog: React.FC<DialogProps> = ({
     }
 
     const timer = setTimeout(() => {
-      if (dialogRef.current) {
-        dialogRef.current.focus();
-      }
+      // Moving focus even briefly cancels an in-progress scrub or text edit.
+      const dialog = dialogRef.current;
+      if (dialog && !dialog.contains(dialog.ownerDocument.activeElement)) dialog.focus();
     }, 100);
     return () => {
       clearTimeout(timer);

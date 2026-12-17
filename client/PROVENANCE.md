@@ -401,4 +401,5 @@ hygiene / `docker compose config` 通过。
 - 私有播放器在 `TTSController.ts`、`useTTSControl.ts`、`TTSControl.tsx` 和 `TTSPlayerSheet.tsx` 中保留失败位置、错误提示及服务端冷却截止时间。展开面板可直达原文。`ttsMediaBridge.ts` 与 `playbackSource.ts` 区分系统音频中断和主动暂停，已出声的网页会话在短时缓冲期间保留暂停操作。
 - 私有 Web 入口在 `_app.moke.tsx` 和 `BookshelfShell.tsx` 内使用 Next 站内导航。`ReaderContent`、`ReaderHost`、`useTTSControl` 与 `GlobalPlayback` 在同一文档内保留活动书籍和控制器。另一阅读视图只在需要时加载，确认后才切换收听对象。音频 Worker 的作用域覆盖 `/readest/`，仅接收本站阅读页、书架和管理页的绑定，仍按发起文档隔离媒体授权。
 - 私有阅读页与其他页面统一挂载 `GlobalPlayback` 内的 `PlaybackBar`，独立上游入口继续使用 `TTSMiniPlayer`。两个入口共用 `useMiniPlayerPosition` 测量工具面板，`FoliateViewer` 与 `ttsMiniPlayerPosition` 按播放条高度预留正文空间。私有迷你条、展开面板和音色目录通过 `TTSPlayPauseButton` 共用 Lucide 图标及缓冲时暂停的行为。`TickRuler` 为窄屏刻度留出标注间隙。
+- `Dialog.tsx` 延迟设置初始焦点时保留弹窗内已获焦的控件，避免取消正在进行的进度拖动。`TTSPlayerSheet.tsx` 移除了事后抢回焦点的监听。
 - `FooterBar`、`NavigationBar`、`TTSControl`、`TTSMiniPlayer`、`TTSPlayerSheet`、`PageNavigationButtons`、`Toast`、`useShortcuts`、`useSpatialNavigation`、`usePagination` 和全局样式调整触控、焦点与错误提示。`services/tts/types.ts` 传递可选音色性别。书架、后台与私有播放器通过已有 Headless UI 等依赖组合音色目录和试听控制。
