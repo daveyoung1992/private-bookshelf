@@ -10,6 +10,7 @@ import { randomUUID } from 'node:crypto';
 import { buildSineWav } from '../src/tts/wav.ts';
 import { monthlyCharsUsed, recordUsage, trackUnmanagedTtsAttempt } from '../src/tts/usage.ts';
 import { TtsQuota, finishTtsAttempt, recoverExpiredTtsReservations } from '../src/tts/tts-quota.ts';
+import { TtsProviderError } from '../src/tts/provider.ts';
 import { auth, jsonBody, startTestServer } from './helpers.ts';
 
 const preview = '这是私有书架的语音试听。';
@@ -46,10 +47,13 @@ test('monthly totals sum providers, isolate users and preserve the UTC dispatch 
   const interrupted = trackUnmanagedTtsAttempt(db, ticket, () => lost.promise);
   other.prepare("UPDATE managed_tts_attempts SET lease_until=1 WHERE status='pending'").run();
   recoverExpiredTtsReservations(other, Date.now());
-  await trackUnmanagedTtsAttempt(other, ticket, async () => true);
+  assert.equal(monthlyCharsUsed(other, 'reader'), 80,
+    'an expired dispatched attempt settles as uncertain and is charged to personal usage');
+  await assert.rejects(trackUnmanagedTtsAttempt(other, ticket, async () => assert.fail('uncertain usage must block dispatch')),
+    { status: 429 });
   lost.reject(new Error('disconnected'));
   await assert.rejects(interrupted, /disconnected/);
-  assert.equal(monthlyCharsUsed(db, 'reader'), 80);
+  assert.equal(monthlyCharsUsed(db, 'reader'), 80, 'a late failure after uncertain settlement does not charge twice');
 });
 
 for (const mode of ['concurrent', 'logout', 'demote'] as const) {
@@ -93,3 +97,23 @@ for (const mode of ['concurrent', 'logout', 'demote'] as const) {
     assert.equal(app.db.prepare("SELECT COUNT(*) AS n FROM managed_tts_attempts WHERE status='pending'").get()?.n, 0);
   });
 }
+
+test('uncertain unmanaged attempts charge personal usage while definite rejections do not', async t => {
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  db.exec(`CREATE TABLE tts_usage(user_id TEXT, provider TEXT, month TEXT, chars INTEGER, requests INTEGER,
+    PRIMARY KEY(user_id,provider,month))`);
+  new TtsQuota(db);
+  const ticket = { userId: 'reader', voiceId: 'v', bookId: null, provider: 'mock', chars: 40, personalLimit: 100 };
+  await assert.rejects(trackUnmanagedTtsAttempt(db, ticket, async () => {
+    throw new TtsProviderError('timeout', { uncertain: true });
+  }), { code: 'timeout' });
+  assert.equal(monthlyCharsUsed(db, 'reader'), 40);
+  assert.equal(db.prepare('SELECT status FROM managed_tts_attempts').get()?.status, 'uncertain');
+  await assert.rejects(trackUnmanagedTtsAttempt(db, ticket, async () => {
+    throw new TtsProviderError('auth');
+  }), { code: 'auth' });
+  assert.equal(monthlyCharsUsed(db, 'reader'), 40, 'a definite rejection was not charged and stays uncharged');
+  await assert.rejects(trackUnmanagedTtsAttempt(db, { ...ticket, chars: 61 },
+    async () => assert.fail('uncertain usage must count toward the monthly limit')), { status: 429 });
+});

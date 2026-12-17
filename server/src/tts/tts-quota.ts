@@ -137,8 +137,22 @@ export function recoverExpiredTtsReservations(db: DatabaseSync, now: number): vo
   const recover = () => {
     db.prepare(`DELETE FROM managed_tts_attempts
       WHERE status = 'pending' AND lease_until <= ? AND dispatched_at IS NULL`).run(now);
-    db.prepare(`UPDATE managed_tts_attempts SET status = 'uncertain', error = 'timeout', finished_at = lease_until
-      WHERE status = 'pending' AND lease_until <= ? AND dispatched_at IS NOT NULL`).run(now);
+    // Recovery can run before the personal-usage migration on a legacy schema.
+    if (!db.prepare("SELECT 1 FROM pragma_table_info('managed_tts_attempts') WHERE name = 'personal_month'").get()) {
+      db.prepare(`UPDATE managed_tts_attempts SET status = 'uncertain', error = 'timeout', finished_at = lease_until
+        WHERE status = 'pending' AND lease_until <= ? AND dispatched_at IS NOT NULL`).run(now);
+      return;
+    }
+    // A dispatched attempt whose outcome was lost may already have been charged. Settle it as
+    // uncertain and charge personal usage exactly once, like any other uncertain finish.
+    const expired = db.prepare(`UPDATE managed_tts_attempts SET status = 'uncertain', error = 'timeout', finished_at = lease_until
+      WHERE status = 'pending' AND lease_until <= ? AND dispatched_at IS NOT NULL
+      RETURNING personal_month, user_id, provider, requested_chars`).all(now);
+    for (const attempt of expired) {
+      if (!attempt.personal_month) continue;
+      recordUsage(db, String(attempt.user_id), String(attempt.provider), Number(attempt.requested_chars),
+        new Date(String(attempt.personal_month) + '-01T00:00:00Z'));
+    }
   };
   if (db.isTransaction) recover();
   else withImmediateTransaction(db, recover);
@@ -158,10 +172,14 @@ export function finishTtsAttempt(db: DatabaseSync, id: string, status: Exclude<A
   error: TtsUsageAttempt['error'], now: number,
 ): void {
   const finish = () => {
+    const previous = db.prepare('SELECT status FROM managed_tts_attempts WHERE id = ?').get(id)?.status;
     const updated = db.prepare(`UPDATE managed_tts_attempts SET status = ?, error = ?, finished_at = ?, latency_ms = MAX(1, ? - started_at)
       WHERE id = ? AND dispatched_at IS NOT NULL AND (status = 'pending' OR (status = 'uncertain' AND ? = 'succeeded'))
       RETURNING work_key,personal_month,user_id,provider,requested_chars`).get(status, error, now, now, id, status);
-    if (updated?.personal_month && status === 'succeeded') {
+    // Uncertain attempts may already have been charged by the provider, so they count toward
+    // personal monthly usage just like successes; definite rejections do not. The pending-only
+    // guard keeps a later uncertain -> succeeded reconciliation from charging twice.
+    if (updated?.personal_month && previous === 'pending' && (status === 'succeeded' || status === 'uncertain')) {
       recordUsage(db, String(updated.user_id), String(updated.provider), Number(updated.requested_chars),
         new Date(String(updated.personal_month) + '-01T00:00:00Z'));
     }

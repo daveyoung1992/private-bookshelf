@@ -1823,9 +1823,13 @@ function renderFailure(error: unknown, attempted: boolean): { code: AudioJobErro
     return { code, wait: { code, retryAt, kind: 'wait' } };
   }
   if (error instanceof TtsProviderError) {
-    const { code, retryAt, uncertain } = error;
+    const { code, retryAt, uncertain, delivery } = error;
     if (!uncertain && (code === 'quota' || code === 'rate_limit')) return { code, wait: { code, retryAt, kind: 'wait' } };
-    const retryable = uncertain || code === 'unavailable' || code === 'timeout';
+    // An uncertain or unknown-delivery send may already have been charged; automatically
+    // resending it would double-bill. Fail the job for an explicit manual retry instead.
+    // Only proven not-sent transient failures (and definite rejections) retry automatically.
+    const mayHaveBeenCharged = delivery !== 'not_sent' && (uncertain || delivery === 'unknown');
+    const retryable = !mayHaveBeenCharged && (code === 'unavailable' || code === 'timeout');
     return { code, wait: retryable ? { code, retryAt, kind: 'retry' } : undefined };
   }
   const reason = (error as { code?: unknown } | null)?.code;

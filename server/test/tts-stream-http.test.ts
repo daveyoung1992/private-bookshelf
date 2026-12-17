@@ -177,7 +177,8 @@ test('revocation during a PCM stream interrupts the response without retrying sy
   assert.equal(attempt.status, 'uncertain');
   assert.equal(attempt.error, 'canceled');
   assert.equal(outstanding(), null);
-  assert.equal(f.app.db.prepare('SELECT COUNT(*) AS n FROM tts_usage WHERE user_id=?').get(f.user.id)?.n, 0);
+  assert.equal(f.app.db.prepare('SELECT COALESCE(SUM(chars), 0) AS chars FROM tts_usage WHERE user_id=?').get(f.user.id)?.chars, 8,
+    'a canceled stream may already have been charged, so its uncertain attempt counts toward personal usage');
   assert.equal('reconciliation' in attempt, false);
   assert.equal('redispatch_eligible' in attempt, false);
   assert.deepEqual(usage.summary.by_status.uncertain, { requests: 1, chars: 8 });

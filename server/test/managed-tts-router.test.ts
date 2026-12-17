@@ -12,7 +12,7 @@ import {
 } from '../src/tts/managed-router.ts';
 import { TtsProviderError, type SynthesisResult } from '../src/tts/provider.ts';
 import { insertTtsAttempt, recoverExpiredTtsReservations, TTS_RESERVATION_MS, type TtsQuotaFile } from '../src/tts/tts-quota.ts';
-import { listTtsAttemptUsage, trackUnmanagedTtsAttempt, TtsUsageError } from '../src/tts/usage.ts';
+import { listTtsAttemptUsage, monthlyCharsUsed, trackUnmanagedTtsAttempt, TtsUsageError } from '../src/tts/usage.ts';
 import { assertTtsPlanWorkDispatchable, commitTtsPlanWork, failTtsPlanWorkCommit,
   getTtsPlanWork, recoverTtsPlanWork, reserveTtsPlanWork } from '../src/tts/plan-work.ts';
 import { withImmediateTransaction } from '../src/db.ts';
@@ -779,6 +779,49 @@ test('buffered cast recovery checks authorization and uses a new inventory hit b
   assert.equal(item.recoveredFromInventory, true);
   assert.equal(f.calls.length, 1);
   assert.equal(router.listUsage().attempts[0].status, 'uncertain');
+});
+
+test('buffered cast recovery never resends after an uncertain failure, but a proven not-sent failure may resend', async t => {
+  const f = fixture(t, ['a']);
+  let sends = 0;
+  const router = f.makeRouter(async () => {
+    sends++;
+    if (sends === 1) throw new TtsProviderError('unavailable', { uncertain: true });
+    return audio;
+  });
+  await assert.rejects(router.speak({ ...request, castAssigned: true, recoverClip: () => null }),
+    providerCode('unavailable'));
+  assert.equal(f.calls.length, 1, 'an uncertain send may already have been charged and must not be repeated');
+  assert.deepEqual(router.listUsage().attempts.map(({ status }) => status), ['uncertain']);
+
+  const g = fixture(t, ['a']);
+  g.group.routing = 'manual';
+  g.group.manualVoiceId = 'voice-a';
+  let provenSends = 0;
+  const proven = g.makeRouter(async () => {
+    provenSends++;
+    if (provenSends === 1) {
+      throw new TtsProviderError('unavailable', { uncertain: false, delivery: 'not_sent', scope: 'network' });
+    }
+    return audio;
+  });
+  const item = await proven.speak({ ...request, castAssigned: true,
+    recoverClip: () => { g.clock.now += 1_000; return null; } });
+  assert.equal(item.actualVoiceId, 'voice-a');
+  assert.equal(g.calls.length, 2, 'a proven not-sent failure was never charged and may be resent once');
+  assert.deepEqual(proven.listUsage().attempts.map(({ status }) => status).sort(), ['rejected', 'succeeded']);
+});
+
+test('an uncertain managed attempt charges personal monthly usage and blocks further sends at the limit', async t => {
+  const f = fixture(t);
+  f.db.exec(`CREATE TABLE tts_usage(user_id TEXT, provider TEXT, month TEXT, chars INTEGER, requests INTEGER,
+    PRIMARY KEY(user_id,provider,month))`);
+  const router = f.makeRouter(async () => { throw new TtsProviderError('timeout', { uncertain: true }); });
+  await assert.rejects(router.speak({ ...request, personalLimit: 3 }), providerCode('timeout'));
+  assert.equal(monthlyCharsUsed(f.db, 'reader', new Date(START)), 3);
+  assert.deepEqual(router.listUsage().summary.by_status.uncertain, { requests: 1, chars: 3 });
+  await assert.rejects(router.speak({ ...request, personalLimit: 3 }), errorCode('quota'));
+  assert.equal(f.calls.length, 1, 'uncertain usage counts toward the personal limit instead of releasing it');
 });
 
 test('cancel during recovery, an explicit long hold and revoked authorization prevent another cast send', async t => {
