@@ -78,6 +78,8 @@ test('AI jobs checkpoint chapters in order and retry just the unfinished chapter
   assert.equal(failed.error, 'provider_error');
   assert.deepEqual(calls, [1, 2]);
   assert.equal(jobs.result(job.id)?.chapters.length, 1);
+  const partial = jobs.adminResult(job.id, { page: 0 })!;
+  assert.equal(partial.chapters.length, 1);
   fail = false;
   state.account = 'new-default';
   state.model = 'new-model';
@@ -86,10 +88,53 @@ test('AI jobs checkpoint chapters in order and retry just the unfinished chapter
   assert.equal(ready.completedChapters, 2);
   assert.equal(ready.accountId, 'new-default');
   assert.equal(ready.modelId, 'new-model');
+  const afterRetry = jobs.adminResult(job.id, { page: 0 })!;
+  assert.notEqual(afterRetry.resultVersion, partial.resultVersion);
+  assert.equal(afterRetry.chapters.length, 2);
   assert.deepEqual(calls, [1, 2, 2]);
   assert.deepEqual(jobs.usage('account', '2000-01-01T00:00:00.000Z', 'model'), usage);
   assert.deepEqual(jobs.usage('new-default', '2000-01-01T00:00:00.000Z', 'new-model'), usage);
   assert.deepEqual(analysisResult(db, book.id), existing);
+});
+
+test('three unchanged status reads over a thousand chapters never load candidates, and result pages share a merge', (t) => {
+  const { db, book, jobs, close } = fixture({ autoStart: false, analyzeChapter: async () => assert.fail('unexpected analysis') });
+  t.after(close);
+  const job = jobs.start(book.id, 'admin');
+  const chapterCount = 1000;
+  db.prepare('DELETE FROM ai_analysis_chapters WHERE job_id = ?').run(job.id);
+  const insert = db.prepare(`INSERT INTO ai_analysis_chapters
+    (job_id, chapter_id, ordinal, content_hash, candidate_json, completed_sequence) VALUES (?, ?, ?, ?, ?, ?)`);
+  for (let ordinal = 1; ordinal <= chapterCount; ordinal++) {
+    const chapterId = `chapter-${ordinal}`;
+    const span = { chapterId, start: 0, end: 2, quote: '你好', paragraphIndex: 0, endParagraphIndex: 0 };
+    const name = ordinal === 1 ? '小青' : '林青';
+    insert.run(job.id, chapterId, ordinal, job.contentHash, JSON.stringify({
+      characters: [{ name, aliases: ordinal === 1 ? [] : ['小青'], gender: null, age: null,
+        confidence: null, personality: [], evidence: [span] }],
+      dialogue: [{ ...span, speaker: name }],
+    }), ordinal);
+  }
+  db.prepare(`UPDATE ai_analysis_jobs SET status = 'running', chapter_count = ? WHERE id = ?`).run(chapterCount + 1, job.id);
+  const prepare = t.mock.method(db, 'prepare');
+  const status = jobs.adminStatus(job.id)!;
+  assert.equal(status.completedSequence, chapterCount);
+  assert.equal(status.job.completedChapters, chapterCount);
+  for (let tick = 0; tick < 3; tick++) assert.deepEqual(jobs.adminStatus(job.id), status);
+  assert.equal(prepare.mock.calls.length, 4);
+  assert.ok(prepare.mock.calls.every(({ arguments: [sql] }) => !/SELECT\s+chapter_id, ordinal, candidate_json|result_json/i.test(sql)));
+  assert.doesNotMatch(JSON.stringify(status), /你好|characters|dialogue/);
+
+  const first = jobs.adminResult(job.id, { page: 0 })!;
+  assert.equal(first.resultVersion, status.resultVersion);
+  assert.deepEqual(first.characters, [{ id: `${job.id}:1`, name: '林青' }]);
+  assert.equal(first.dialogue.length, 20);
+  const last = jobs.adminResult(job.id, { page: 49, characterId: first.characters[0].id })!;
+  assert.equal(last.dialogue.length, 20);
+  assert.equal(last.dialogue.at(-1)?.chapterId, 'chapter-1000');
+  assert.equal(last.dialogue.at(-1)?.characterId, first.characters[0].id);
+  assert.equal(jobs.adminResult(job.id)?.result.dialogue.length, chapterCount);
+  assert.equal(prepare.mock.calls.filter(({ arguments: [sql] }) => /SELECT\s+chapter_id, ordinal, candidate_json/i.test(sql)).length, 1);
 });
 
 test('pausing fences a late response even if immediately resumed, and cancel prevents saving it', async (t) => {
@@ -652,9 +697,14 @@ test('merge aliases, verify offsets, preserve evidence, and publish immutable re
   })!;
   assert.equal(jobs.result(job.id)?.candidate.characters[0].gender, 'female');
   assert.equal(jobs.result(job.id)?.revision?.characters[0].gender, null);
+  const draftStatus = jobs.adminStatus(job.id)!;
+  assert.equal(draftStatus.latestRevisionId, draft.id);
+  assert.equal(jobs.adminResult(job.id, { page: 0 })?.character?.gender, null);
   assert.throws(() => jobs.saveRevision(job.id, { ...result.candidate, userId: 'other' }), { code: 'revision_conflict' });
   const published = jobs.saveRevision(job.id, { ...draft, userId: 'publisher', baseRevisionId: draft.id, publish: true })!;
   assert.equal(jobs.result(job.id)?.publishedRevisionId, published.id);
+  assert.notEqual(jobs.adminStatus(job.id)?.resultVersion, draftStatus.resultVersion);
+  assert.equal(jobs.adminResult(job.id)?.publishedRevision?.id, published.id);
   assert.equal(jobs.revision(job.id, draft.id)?.userId, 'reviewer');
   assert.equal(jobs.revision(job.id, published.id)?.baseRevisionId, draft.id);
   assert.equal(jobs.getCastAnalysis(book.id)?.id, published.id);

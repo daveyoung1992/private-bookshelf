@@ -10,7 +10,7 @@ import { auth, jsonBody, startTestServer } from './helpers.ts';
 
 const route = '/api/admin/epub-imports';
 
-test('document upload keeps the exact source across cleanup, publication and restoration', async t => {
+test('document upload keeps the exact source across cleanup and publication', async t => {
   const app = await startTestServer();
   const imports = new EpubImports(app.db, app.config.dbPath);
   t.after(async () => { await imports.close(); await app.close(); });
@@ -54,8 +54,9 @@ test('document upload keeps the exact source across cleanup, publication and res
   assert.deepEqual(stored(), before);
   assert.equal(gc.collect().removed, 1);
   await imports.confirm(admin, next.id, { revision: preview.revision });
-  assert.equal(gc.queueStatus().pending, 0);
+  assert.equal(gc.queueStatus().pending, 1);
   assert.notEqual(stored().epub_hash, before.epub_hash);
-  await imports.restoreVersion(admin, book.id, 1, 2);
-  assert.deepEqual(stored(), before);
+  assert.equal(stored().original_hash, before.original_hash);
+  assert.equal(gc.collect().removed, 1);
+  assert.deepEqual(await readReadingFile(app.config.dbPath, String(before.original_hash)), source);
 });

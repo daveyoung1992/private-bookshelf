@@ -395,7 +395,8 @@ const ReaderContent: React.FC<{ ids?: string; settings: SystemSettings }> = ({ i
         return () => {};
       });
     }
-    window.addEventListener('beforeunload', handleCloseBooks);
+    // The private host owns pagehide. Closing here destroys the Foliate view before BFCache snapshots it.
+    if (!isPrivateReader) window.addEventListener('beforeunload', handleCloseBooks);
     eventDispatcher.on('beforereload', handleCloseBooks);
     eventDispatcher.on('close-reader', handleCloseReaderToLibrary);
     eventDispatcher.on('quit-app', handleCloseBooks);
@@ -509,7 +510,7 @@ const ReaderContent: React.FC<{ ids?: string; settings: SystemSettings }> = ({ i
   const handleCloseBooksToLibrary = async () => {
     if (isPrivateReader) {
       const entry = privateReaderBooks.get(ids ?? '');
-      await Promise.race([entry?.flush(), new Promise((resolve) => setTimeout(resolve, 1500))]);
+      entry?.saveBeforeSwitch();
       await navigateBackToLibrary();
       return;
     }

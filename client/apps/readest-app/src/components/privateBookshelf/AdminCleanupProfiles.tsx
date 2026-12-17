@@ -234,7 +234,7 @@ export function AdminCleanupProfiles({ api }: { api: PrivateBookshelfApi }) {
   const blocked = busy || loading;
   const listLocked = blocked || loadFailed || !!draft;
   return <div data-testid='admin-cleanup-profiles'>
-    <AdminTitle title='清理规则组' description='导入 TXT 时可以试跑规则组。已入库的书籍可在「正文版本」中重新清理，核对预览后再发布。'
+    <AdminTitle title='清理规则组' description='导入 TXT 时可以试跑规则组。已入库的书籍可在「正文」中重新清理，核对预览后再发布。'
       actions={<>
         <a className='pbs-admin-button' href='#upload'>前往导入书籍</a>
         <button type='button' className='pbs-admin-button primary' disabled={listLocked} onClick={() => openDraft({ kind: 'new' })}>新建规则组</button>

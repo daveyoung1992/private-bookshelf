@@ -1,6 +1,6 @@
+import type { TOCItem } from '@/libs/document';
 import type { Book, BookConfig, BookNote } from '@/types/book';
 import type { FoliateView } from '@/types/view';
-import { eventDispatcher } from '@/utils/event';
 import { playbackArtwork } from './playbackArtwork';
 import { ApiError, type PrivateBookshelfApi, type ReadingProgress } from './api';
 import { bookmarkChapter, bookmarkUpsert, changedReaderPreferences, mergeReaderStatePatches, restoreBookmark } from './readerState';
@@ -13,7 +13,38 @@ export const privateReaderUrl = (id: string) => `${basePath}/reader.html?book=${
 
 export const privateReaderBooks = new Map<string, PrivateReaderBook>();
 
-type Location = { chapter: number; position: number; cfi: string };
+const isChapter = (chapter: unknown): chapter is number =>
+  typeof chapter === 'number' && Number.isSafeInteger(chapter) && chapter > 0;
+const bookFraction = (value: unknown): number | null =>
+  typeof value === 'number' && value >= 0 && value <= 1 ? value : null;
+const approximateChapter = (fraction: number, count: number) => Math.min(count, 1 + Math.floor(fraction * count));
+const textEncoder = new TextEncoder();
+const controlCharacters = /[\u0000-\u001f\u007f]/u;
+const isProgressHint = (value: string, maxBytes: number) =>
+  value.length <= maxBytes && !controlCharacters.test(value) && textEncoder.encode(value).byteLength <= maxBytes;
+const cfiOrNull = (value: string | null | undefined) =>
+  value && /^epubcfi\(\/[0-9].*\)$/u.test(value) && isProgressHint(value, 4096) ? value : null;
+
+export function progressChapterTitle(title: string | null | undefined): string | null {
+  const trimmed = title?.trim();
+  return trimmed && isProgressHint(trimmed, 1024) ? trimmed : null;
+}
+
+export function resumeChapter(progress: ReadingProgress | null, count: number, titleMatches: number[]): number {
+  const previous = isChapter(progress?.chapter) ? progress.chapter : null;
+  if (titleMatches.length) {
+    const distanceFrom = previous ?? 1;
+    return titleMatches.reduce((best, chapter) =>
+      Math.abs(chapter - distanceFrom) < Math.abs(best - distanceFrom) ? chapter : best);
+  }
+  if (previous !== null && previous <= count) return previous;
+  const fraction = bookFraction(progress?.book_fraction);
+  if (fraction !== null) return approximateChapter(fraction, count);
+  return previous === null ? 1 : Math.min(previous, count);
+}
+
+export type ReaderRelocation = { count: number; fraction?: number; title?: string };
+
 type ObservedBookmark = Pick<BookNote, 'cfi' | 'text' | 'createdAt'> & { chapter: number };
 const observeBookmark = ({ cfi, text, createdAt }: BookNote, chapter: number): ObservedBookmark =>
   ({ cfi, text, createdAt, chapter });
@@ -23,24 +54,39 @@ export function isBookContentVersionConflict(error: unknown): boolean {
     error.message === 'book content version changed';
 }
 
+export function isReaderAccessDenied(error: unknown): boolean {
+  return error instanceof ApiError && (error.status === 401 || error.status === 403 ||
+    (error.status === 404 && error.message === 'book not found'));
+}
+
+function sameLocation(a: ReadingProgress, b: ReadingProgress | null | undefined) {
+  return a.chapter === b?.chapter && a.position === b.position && a.cfi === b.cfi &&
+    (a.chapter_title ?? null) === (b.chapter_title ?? null) && (a.book_fraction ?? null) === (b.book_fraction ?? null);
+}
+
 export class PrivateReaderBook {
-  private pending?: Location;
+  private latestPosition?: ReadingProgress;
+  private pending?: ReadingProgress;
   private timer?: ReturnType<typeof setTimeout>;
   private writing?: Promise<void>;
-  private needsRevision = false;
+  private suspended = false;
+  private writeGeneration = 0;
   private speechPlaying = false;
-  private progressConflict = false;
-  private speechWritesFrozen = false;
   private playbackNavigation = 0;
-  private virtualNavigation = 0;
   private readerStateLoaded = false;
   private savedVoiceId: string | null = null;
   private restoredTheme?: string;
   private observedPreferences: ReaderPreferences = {};
+  private configLoaded = false;
+  private preferencesReady = false;
   private bookmarksToRestore: ReaderBookmark[] = [];
+  private readonly bookmarkListeners = new Set<() => void>();
   private observedBookmarks = new Map<string, ObservedBookmark>();
-  private readerStateWrites = Promise.resolve();
-  private failedReaderStatePatch?: ReaderStatePatch;
+  private preferenceWrites = Promise.resolve();
+  private bookmarkWrites = Promise.resolve();
+  private failedPreferences?: ReaderStatePatch;
+  private failedBookmarks?: ReaderStatePatch;
+  private bookmarksUnsaved = false;
   private contentVersionChanged = false;
 
   constructor(
@@ -54,19 +100,21 @@ export class PrivateReaderBook {
     private readonly report: (message: string, locked?: boolean) => void,
     private readonly onContentVersionConflict: () => void,
     private readonly hasCover: boolean,
-  ) {}
+    private contentMatched = Boolean(contentVersion),
+  ) {
+    this.onAbort(() => this.discardPendingProgress());
+  }
 
-  // Reuse the cover only for the lifetime of this authorized reader. The
-  // Media Session, player and sheet each manage their own image URLs.
+  // Each authorized reader shares one in-memory cover with its playback UI.
   private coverRequest?: Promise<Blob | null>;
   readonly loadCover = async (bookId: string, signal: AbortSignal) => {
-    if (!this.hasCover || bookId !== this.bookId || signal.aborted || this.signal.aborted) return null;
+    if (!this.hasCover || bookId !== this.bookId || signal.aborted || this.signal.aborted || this.suspended) return null;
     this.coverRequest ??= this.api.bookCover(bookId, this.signal).catch(() => {
       this.coverRequest = undefined;
       return null;
     });
     const cover = await this.coverRequest;
-    return signal.aborted || this.signal.aborted ? null : cover;
+    return signal.aborted || this.signal.aborted || this.suspended ? null : cover;
   };
 
   readonly loadArtwork = async () => {
@@ -76,11 +124,15 @@ export class PrivateReaderBook {
     return playbackArtwork(this.book.title, this.book.author, cover);
   };
 
-  get location() { return this.progress?.cfi; }
+  get location() { return cfiOrNull(this.progress?.cfi); }
+  get readingPosition() { return this.latestPosition ?? this.progress; }
   get voiceId() { return this.savedVoiceId; }
   get readerTheme() { return this.restoredTheme; }
   get hasReaderState() { return this.readerStateLoaded; }
   get hasBookmarksToRestore() { return this.bookmarksToRestore.length > 0; }
+  get hasUnsavedBookmarks() { return this.bookmarksUnsaved; }
+  get active() { return !this.signal.aborted && !this.suspended; }
+  get contentFeaturesAvailable() { return this.contentMatched && !this.contentVersionChanged; }
 
   restoreReaderState(state: ReaderStateSnapshot | null): void {
     if (!state || this.readerStateLoaded || this.signal.aborted) return;
@@ -88,19 +140,32 @@ export class PrivateReaderBook {
     this.savedVoiceId = state.voice_id;
     this.restoredTheme = state.preferences.theme;
     this.observedPreferences = changedReaderPreferences(state.preferences);
+    if (this.contentFeaturesAvailable) this.bookmarksToRestore = state.bookmarks;
+  }
+
+  matchContent(state: ReaderStateSnapshot | null): void {
+    if (this.signal.aborted || this.contentVersionChanged || this.contentMatched) return;
+    this.contentMatched = Boolean(this.contentVersion);
+    if (!this.contentMatched || !state) return;
+    if (!this.configLoaded) this.restoreReaderState(state);
     this.bookmarksToRestore = state.bookmarks;
+    for (const listener of this.bookmarkListeners) listener();
+  }
+
+  onBookmarksAvailable(listener: () => void): void {
+    this.bookmarkListeners.add(listener);
+    this.onAbort(() => this.bookmarkListeners.delete(listener));
   }
 
   loadReaderConfig(config: BookConfig): BookConfig {
-    if (!this.readerStateLoaded) return config;
+    this.configLoaded = true;
     const viewSettings = { ...config.viewSettings, ...this.observedPreferences };
-    // Inherited defaults become the local baseline, so opening or flipping a
-    // page never uploads defaults over a preference another device saved.
     this.observedPreferences = changedReaderPreferences(viewSettings);
     return { ...config, viewSettings };
   }
 
   takeRestoredBookmarks(view: FoliateView): BookNote[] {
+    if (!this.active || !this.contentFeaturesAvailable) return [];
     const bookmarks = this.bookmarksToRestore;
     this.bookmarksToRestore = [];
     const notes: BookNote[] = [];
@@ -115,19 +180,17 @@ export class PrivateReaderBook {
     return notes;
   }
 
-  saveReaderConfig(config: BookConfig, view?: FoliateView): Promise<void> {
-    if (!this.readerStateLoaded || this.signal.aborted) return Promise.resolve();
-    const delta: ReaderStatePatch = {};
-    if (config.viewSettings) {
-      const preferences = changedReaderPreferences(config.viewSettings, this.observedPreferences);
-      if (Object.keys(preferences).length) {
-        Object.assign(this.observedPreferences, preferences);
-        delta.preferences = preferences;
-      }
+  saveReaderConfig(config: BookConfig, view?: FoliateView, explicitPreference = false): Promise<void> {
+    if (!this.active) return Promise.resolve();
+    let preferencesSaved = this.preferenceWrites;
+    if (config.viewSettings && (this.readerStateLoaded || explicitPreference)) {
+      const changed = changedReaderPreferences(config.viewSettings, this.observedPreferences);
+      Object.assign(this.observedPreferences, changed);
+      if (Object.keys(changed).length) preferencesSaved = this.queueReaderState({ preferences: changed }, false);
     }
+
     const bookmarks: NonNullable<ReaderStatePatch['bookmarks']> = { upsert: [], remove: [] };
-    // Readest represents deletions as tombstones. A missing note may still be
-    // waiting for the Foliate view or have been created on a different device.
+    // A missing note can still be loading or have been created on another device.
     for (const note of config.booknotes ?? []) {
       if (note.type !== 'bookmark') continue;
       const previous = this.observedBookmarks.get(note.id);
@@ -143,16 +206,30 @@ export class PrivateReaderBook {
       this.observedBookmarks.set(note.id, observeBookmark(note, chapter));
       bookmarks.upsert.push(bookmarkUpsert(note, chapter));
     }
-    if (bookmarks.upsert.length || bookmarks.remove.length) delta.bookmarks = bookmarks;
-    return Object.keys(delta).length ? this.queueReaderState(delta) : this.readerStateWrites;
+    if (!bookmarks.upsert.length && !bookmarks.remove.length) return preferencesSaved;
+    const bookmarksSaved = this.queueReaderState({ bookmarks }, true);
+    return Promise.all([preferencesSaved, bookmarksSaved]).then(() => undefined);
+  }
+
+  baselinePreferences(preferences: ReaderPreferences): void {
+    this.observedPreferences = changedReaderPreferences(preferences);
+    this.preferencesReady = true;
+  }
+
+  saveVisiblePreferenceChange(preferences: ReaderPreferences): void {
+    if (!this.active || this.readerStateLoaded || !this.preferencesReady) return;
+    const changed = changedReaderPreferences(preferences, this.observedPreferences);
+    const [key, ...others] = Object.keys(changed) as (keyof ReaderPreferences)[];
+    if (key && !others.length && this.observedPreferences[key] !== undefined) {
+      void this.queueReaderState({ preferences: changed }, false);
+    }
+    Object.assign(this.observedPreferences, changed);
   }
 
   saveVoice(voiceId: string | null): Promise<void> {
-    if (!this.readerStateLoaded || this.signal.aborted || voiceId === this.savedVoiceId) {
-      return this.readerStateWrites;
-    }
+    if (!this.active || voiceId === this.savedVoiceId) return this.preferenceWrites;
     this.savedVoiceId = voiceId;
-    return this.queueReaderState({ voice_id: voiceId });
+    return this.queueReaderState({ voice_id: voiceId }, false);
   }
 
   onAbort(callback: () => void): void {
@@ -160,72 +237,126 @@ export class PrivateReaderBook {
     else this.signal.addEventListener('abort', callback, { once: true });
   }
 
-  private queueReaderState(delta: ReaderStatePatch): Promise<void> {
-    this.readerStateWrites = this.readerStateWrites.then(async () => {
-      if (!this.contentVersion || this.signal.aborted || this.contentVersionChanged) return;
-      const patch = this.failedReaderStatePatch
-        ? mergeReaderStatePatches(this.failedReaderStatePatch, delta) : delta;
-      this.failedReaderStatePatch = undefined;
+  private queueReaderState(delta: ReaderStatePatch, bookmarks: boolean): Promise<void> {
+    const generation = this.writeGeneration;
+    const write = async () => {
+      if (!this.active || generation !== this.writeGeneration) return;
+      const failed = bookmarks ? this.failedBookmarks : this.failedPreferences;
+      const patch = failed ? mergeReaderStatePatches(failed, delta) : delta;
+      if (bookmarks && !this.contentFeaturesAvailable) {
+        this.bookmarksUnsaved = true;
+        this.report('书签暂未保存。请重新打开书籍后定位并添加书签。');
+        return;
+      }
+      if (bookmarks) this.failedBookmarks = undefined;
+      else this.failedPreferences = undefined;
       try {
-        // A response can include concurrent changes we have never shown in this
-        // session. Keep generating deltas against the observed local values.
-        await this.api.saveReaderState(this.bookId, this.contentVersion, patch, this.signal);
+        await this.api.saveReaderState(this.bookId, bookmarks ? this.contentVersion : null, patch, this.signal);
+        if (bookmarks && failed && this.contentFeaturesAvailable) this.bookmarksUnsaved = false;
       } catch (error) {
-        if (this.signal.aborted) return;
-        if (isBookContentVersionConflict(error)) {
-          this.handleContentVersionConflict();
-          return;
-        }
-        const status = error instanceof ApiError ? error.status : 0;
-        if ([401, 403, 404].includes(status)) {
+        if (!this.active || generation !== this.writeGeneration) return;
+        if (isReaderAccessDenied(error)) {
           this.report('登录已失效或书籍已不可读。', true);
           return;
         }
-        if (!status || status >= 500) this.failedReaderStatePatch = patch;
-        this.report('阅读偏好、音色或书签暂未保存。');
+        if (bookmarks) {
+          this.bookmarksUnsaved = true;
+          if (isBookContentVersionConflict(error)) this.markContentChanged();
+          else if (this.contentFeaturesAvailable && (!(error instanceof ApiError) || error.status >= 500)) this.failedBookmarks = patch;
+          this.report('书签暂未保存。请重新定位后重试。');
+        } else {
+          if (!(error instanceof ApiError) || error.status >= 500) this.failedPreferences = patch;
+          this.report('阅读偏好或音色暂未保存。');
+        }
       }
-    });
-    return this.readerStateWrites;
+    };
+    if (bookmarks) return this.bookmarkWrites = this.bookmarkWrites.then(write);
+    return this.preferenceWrites = this.preferenceWrites.then(write);
   }
 
-  chapterStart(view: FoliateView) {
-    const index = (this.progress?.chapter ?? 1) - 1;
-    return index >= 0 && index < view.book.sections.length ? index : 0;
+  chapterStart(view: FoliateView): number {
+    const matches: number[] = [];
+    const title = this.progress?.chapter_title?.trim();
+    const count = view.book.sections.length;
+    const findTitle = (items: TOCItem[]) => {
+      for (const item of items) {
+        if (item.label?.trim() === title && item.href) {
+          const target = view.resolveNavigation(item.href);
+          if (target && target.index >= 0 && target.index < count) matches.push(target.index + 1);
+        }
+        if (item.subitems) findTitle(item.subitems);
+      }
+    };
+    if (title && view.book.toc) findTitle(view.book.toc);
+    if (!matches.length && !isChapter(this.progress?.chapter) && bookFraction(this.progress?.book_fraction) === null) {
+      return this.firstChapter(view);
+    }
+    return resumeChapter(this.progress, count, matches) - 1;
+  }
+
+  firstChapter(view: FoliateView): number {
+    const index = view.book.sections.findIndex(section => section.linear !== 'no');
+    return index < 0 && view.book.sections.length ? 0 : index;
   }
 
   playbackChanged(playing: boolean) {
-    if (playing && !this.speechPlaying && !this.progressConflict) this.speechWritesFrozen = false;
-    this.speechPlaying = playing;
+    this.speechPlaying = playing && this.active && this.contentFeaturesAvailable;
     if (!playing) void this.flush();
   }
 
-  async followPlayback(navigate: () => unknown, virtual = false): Promise<void> {
+  async restoreLocation(view: FoliateView, cfi: string | null | undefined): Promise<boolean> {
+    const anchor = cfiOrNull(cfi);
+    if (!anchor || !this.active) return false;
+    try {
+      const target = view.resolveNavigation(anchor);
+      if (!target || !view.book.sections[target.index]) return false;
+      await view.init({ lastLocation: anchor });
+      const doc = view.renderer.getContents().find(content => content.index === target.index)?.doc;
+      return Boolean(doc && (!target.anchor || target.anchor(doc)));
+    } catch {
+      return false;
+    }
+  }
+
+  async followPlayback(navigate: () => unknown, _virtual = false): Promise<void> {
     this.playbackNavigation++;
-    if (virtual) this.virtualNavigation++;
     try {
       await navigate();
     } finally {
       this.playbackNavigation--;
-      if (virtual) this.virtualNavigation--;
     }
   }
 
-  relocate(cfi: string | undefined, index: number, reason: string) {
-    if (this.signal.aborted || this.contentVersionChanged) return;
-    if (!cfi?.startsWith('epubcfi(') || !Number.isInteger(index) || index < 0) return;
-    if (!['page', 'scroll', 'snap', 'navigation', 'speech'].includes(reason)) return;
-    if (reason === 'speech') {
-      if (this.speechWritesFrozen) return;
-    } else {
-      if (this.virtualNavigation || (this.speechWritesFrozen && this.playbackNavigation)) return;
-      if (this.progressConflict) {
-        this.progressConflict = false;
-      } else if (this.speechPlaying) {
-        return;
-      }
-    }
-    if (cfi === this.progress?.cfi && !this.pending && !this.writing && !this.needsRevision) return;
-    this.pending = { chapter: index + 1, position: 0, cfi };
+  relocateView(view: FoliateView, index: number, reason: string, cfi = view.lastLocation?.cfi): void {
+    const count = view.book.sections.length;
+    const last = view.lastLocation as (typeof view.lastLocation & {
+      section?: { current: number }; fraction?: number; tocItem?: TOCItem;
+    });
+    const visible = last?.section?.current === index ? last : undefined;
+    const item = visible?.tocItem;
+    const title = item?.href && view.resolveNavigation(item.href)?.index === index ? item.label : undefined;
+    const anchor = cfi && bookmarkChapter(view, cfi) === index + 1 ? cfi : null;
+    this.relocate(anchor, index, reason, { count, fraction: visible?.fraction, title });
+  }
+
+  relocate(cfi: string | null | undefined, index: number, reason: string, details?: ReaderRelocation) {
+    if (!this.active || !['page', 'scroll', 'snap', 'navigation', 'speech'].includes(reason)) return;
+    if (reason === 'speech' ? !this.contentFeaturesAvailable : this.playbackNavigation || this.speechPlaying) return;
+    const fraction = bookFraction(details?.fraction);
+    const count = details?.count ?? 0;
+    const hasIndex = isChapter(index + 1) && (!count || index < count);
+    if (!hasIndex && (fraction === null || !isChapter(count))) return;
+    const title = hasIndex ? progressChapterTitle(details?.title) : null;
+    const location: ReadingProgress = {
+      chapter: hasIndex ? index + 1 : approximateChapter(fraction!, count),
+      position: 0,
+      cfi: hasIndex && this.contentFeaturesAvailable ? cfiOrNull(cfi) : null,
+      ...(title ? { chapter_title: title } : {}),
+      ...(fraction !== null ? { book_fraction: fraction } : {}),
+    };
+    this.latestPosition = location;
+    if (!this.pending && !this.writing && sameLocation(location, this.progress)) return;
+    this.pending = location;
     if (!this.timer) this.timer = setTimeout(() => void this.flush(), 400);
   }
 
@@ -235,35 +366,37 @@ export class PrivateReaderBook {
     this.timer = undefined;
   }
 
-  private handleContentVersionConflict() {
+  markContentChanged() {
     if (this.contentVersionChanged) return;
     this.contentVersionChanged = true;
-    this.discardPendingProgress();
+    this.speechPlaying = false;
+    this.bookmarksToRestore = [];
+    this.failedBookmarks = undefined;
+    if (this.pending) this.pending = { ...this.pending, cfi: null };
+    if (this.latestPosition) this.latestPosition = { ...this.latestPosition, cfi: null };
     this.onContentVersionConflict();
   }
 
-  // A completed flush can also mean the server rejected the write. An
-  // explicit change of narrator must not discard that distinction.
-  async saveBeforeSwitch(): Promise<boolean> {
-    // A stalled read, refresh lock or write must not hold the old document
-    // indefinitely. A timeout never grants permission to start another book.
-    let timeout: ReturnType<typeof setTimeout> | undefined;
-    try {
-      const complete = await Promise.race([
-        this.flush().then(() => true),
-        new Promise<boolean>(resolve => { timeout = setTimeout(() => resolve(false), 10_000); }),
-      ]);
-      if (!complete) return false;
-    } finally {
-      clearTimeout(timeout);
-    }
-    return !this.signal.aborted && !this.needsRevision && !this.contentVersionChanged && !this.progressConflict;
+  saveBeforeSwitch(): void { void this.flush(); }
+
+  suspend(): void {
+    this.saveBeforeSwitch();
+    this.suspended = true;
+    this.speechPlaying = false;
+    this.writeGeneration++;
+    this.discardPendingProgress();
+  }
+
+  resume(): void {
+    this.suspended = false;
+    for (const listener of this.bookmarkListeners) listener();
   }
 
   async flush(): Promise<void> {
     clearTimeout(this.timer);
     this.timer = undefined;
     if (this.writing) return this.writing;
+    if (!this.active || !this.pending) return;
     this.writing = this.writePending();
     try {
       await this.writing;
@@ -273,44 +406,18 @@ export class PrivateReaderBook {
   }
 
   private async writePending() {
-    while (this.pending && !this.signal.aborted && !this.contentVersionChanged && !this.progressConflict) {
+    while (this.pending && this.active) {
       const location = this.pending;
       this.pending = undefined;
+      if (sameLocation(location, this.progress)) continue;
       try {
-        if (this.needsRevision) {
-          this.progress = await this.api.getProgress(this.bookId, this.signal, this.contentVersion);
-          this.needsRevision = false;
-        }
-        if (this.signal.aborted || this.contentVersionChanged || location.cfi === this.progress?.cfi) continue;
-        const result = await this.api.saveReadingProgress(this.bookId, {
-          ...location, revision: this.progress?.revision ?? 0,
-          ...(this.contentVersion === null ? {} : { content_version: this.contentVersion }),
-        }, this.signal);
-        this.progress = { ...location, revision: result.revision };
+        await this.api.saveReadingProgress(this.bookId, location, this.signal);
+        if (this.active) this.progress = location;
       } catch (error) {
-        const latest = this.pending ?? location;
         this.discardPendingProgress();
-        if (this.signal.aborted) return;
-        if (isBookContentVersionConflict(error)) {
-          this.handleContentVersionConflict();
-          return;
-        }
-        this.needsRevision = true;
-        const status = error instanceof ApiError ? error.status : 0;
-        // The progress endpoint exposes only content-version and revision conflicts.
-        // The API adapter preserves the former and normalizes the latter to status 409.
-        if (status === 409) {
-          this.progressConflict = true;
-          this.speechWritesFrozen = true;
-          void eventDispatcher.dispatch('private-reading-progress-conflict', { bookHash: this.book.hash });
-          this.report('另一设备已更新进度。继续翻页或跳章后，将保存新的位置。');
-        } else if ([401, 403, 404].includes(status)) {
-          this.report('登录已失效或书籍已不可读。', true);
-        } else {
-          // Retain the last position for an explicit retry without arming a retry loop.
-          this.pending = latest;
-          this.report('阅读进度暂未保存。继续阅读后将重新同步。');
-        }
+        if (!this.active) return;
+        if (isReaderAccessDenied(error)) this.report('登录已失效或书籍已不可读。', true);
+        else this.report('阅读进度暂未保存。继续阅读后将重新同步。');
         return;
       }
     }

@@ -24,6 +24,8 @@ const api = `http://127.0.0.1:${server.address().port}`;
 const useWebkit = process.env.PBS_E2E_CHANNEL === 'webkit';
 const nativePhone = useWebkit || process.env.PBS_TEST_IPHONE === '1';
 const browser = useWebkit ? await webkit.launch() : await launchBrowser();
+console.log('[continuous-listening] browser:', browser.browserType().name());
+if (process.env.PBS_E2E_CHANNEL === 'webkit') assert.equal(browser.browserType().name(), 'webkit');
 const reader = await browser.newPage({ ...(nativePhone ? devices['iPhone 15'] : { viewport: { width: 390, height: 790 }, isMobile: true, hasTouch: true }), locale: 'en-US' });
 reader.setDefaultTimeout(15_000);
 const requested = [];
@@ -176,6 +178,15 @@ try {
   await reader.waitForFunction(text => navigator.mediaSession.metadata?.title === text, paragraphs[25], { timeout: 40_000 });
   assert.ok(requested.length >= 27);
   assert.deepEqual(requested, [heading, ...paragraphs].slice(0, requested.length), 'never resynthesize buffered sentences on resume');
+  // Freeze the clock before operating the menu on a short synthetic chapter.
+  await action('pause');
+  await reader.waitForFunction(() => navigator.mediaSession.playbackState === 'paused');
+  const player = reader.getByTestId('global-player');
+  if (await player.evaluate(element => element.inert)) {
+    // Return to the shelf where the dock stays visible even on WebKit phones.
+    await reader.evaluate(() => window.dispatchEvent(new Event('pbs:shelf')));
+    await reader.waitForFunction(() => document.querySelector('[data-testid="global-player"]')?.inert === false);
+  }
   await activate(button('更多播放操作'));
   await activate(reader.getByRole('menuitem', { name: '停止朗读' }));
   await reader.waitForFunction(() => window.timeline.entries.every(entry => entry.ended));

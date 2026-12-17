@@ -24,7 +24,7 @@ import type { TTSClient, TTSCapabilities, TTSMessageEvent } from '../tts/TTSClie
 import type { TTSGranularity, TTSMediaMark, TTSVoice, TTSVoicesGroup } from '../tts/types';
 import { ApiError, type PrivateBookshelfApi } from './api';
 import { PCM_STREAM_FORMAT, type BookCastActivity, type BookCastPlan, type BookCastPlaybackBinding, type Chapter, type SpeakOptions, type SpeechAnchor, type SpeechPlan, type SpeechPlanInput, type Voice } from './types';
-import { ChapterAudioPlayer } from './chapterAudioPlayer';
+import { ChapterAudioPlayer, type ChapterEnd } from './chapterAudioPlayer';
 import { PlaybackSession } from './playbackSession';
 import { createCastAnchor, createMediaRanges, splitsSurrogatePair, type CastRange } from './castAnchor';
 import { getAlreadyRunningPcmContext, getRunningPcmContext, PcmDecoder, PcmStreamPlayer, SAMPLE_RATE as PCM_SAMPLE_RATE } from './pcmStream';
@@ -35,6 +35,8 @@ import { NativeContinuousAudio, prefersNativeContinuousAudio } from './nativeCon
 import { emitPlaybackDiagnostic, mediaReading, PlaybackQuality, playbackQualityError, type QualityMedia } from './playbackQuality';
 
 export type PlaybackQualityIntent = { at: number; chapter: number };
+export type ChapterHandoff = { chapter: number; end: ChapterEnd; current: () => boolean };
+const NEEDS_PLAY = '下一章暂无可直接播放的音频。请点播放继续。';
 
 type BufferedPlayback = { pause(): void; resume(): Promise<boolean>; measure(): void; setRate(rate: number): void };
 type AudioResult = { audio: ArrayBuffer; contentType: string; provider?: string; localRate?: boolean;
@@ -133,7 +135,7 @@ function playbackErrorMessage(error: unknown): string {
   if (error instanceof Error) {
     if (error.name === 'NotAllowedError') return '浏览器拦住了音频。请在播放器上点播放。';
     if (error.name === 'TimeoutError') return '朗读音频连接超时。请检查网络，再按播放重试。';
-    if (error.message === ANCHOR_MISMATCH) return ANCHOR_MISMATCH;
+    if (error.message === ANCHOR_MISMATCH || error.message === NEEDS_PLAY) return error.message;
     if (error.message === 'buffered audio stalled') return '音频播放停滞。请在播放器上再按播放，从这句开头继续。';
     if (error.message === 'PCM stream interrupted') return '这句朗读失败。请再按播放，从这句开头重试。';
     if (error.message === 'PCM audio context interrupted') return '音频播放已中断。请在播放器上再按播放。';
@@ -254,6 +256,8 @@ export class PrivateBookshelfTTSClient implements TTSClient {
     return this.chapterElement = audio;
   };
   private attemptedChapter?: number;
+  private initialCast?: { login: string; revision: string; until: number };
+  private castLogin?: string | null;
   onVirtualState?: (playing: boolean) => void;
   onContinuousState?: (state: ContinuousState) => void;
 
@@ -354,7 +358,13 @@ export class PrivateBookshelfTTSClient implements TTSClient {
       signal.throwIfAborted();
       const catalog = [...voices];
       if (this.enableBookCast && this.bookId && this.contentVersion) {
+        const login = this.castLogin = this.api.playbackLoginId?.();
+        this.initialCast = undefined;
         const cast = await waitForSpeech(this.api.bookCast(this.bookId, signal).catch(() => null), signal);
+        if (login && login === this.api.playbackLoginId() && cast?.ready && cast.book_id === this.bookId &&
+            cast.cast_revision_id && this.contentVersion.startsWith(`v${cast.content_version}:`)) {
+          this.initialCast = { login, revision: cast.cast_revision_id, until: Date.now() + 30_000 };
+        }
         if (cast?.ready) catalog.push({ id: BOOK_CAST_VOICE, label: '分角色朗读（书籍配音）',
           language: this.primaryLang, gender: 'unknown', provider: 'book-cast', formats: [], enabled: true });
       }
@@ -731,7 +741,8 @@ export class PrivateBookshelfTTSClient implements TTSClient {
   }
 
   private checkContentConflict(error: unknown): boolean {
-    if (!(error instanceof ApiError) || error.message !== 'book content version changed' || this.snapshotSignal.aborted) return false;
+    if (!(error instanceof ApiError) || (error.message !== 'book content version changed' && error.code !== 'content_changed') ||
+        this.snapshotSignal.aborted) return false;
     this.stale.abort();
     this.onContentVersionConflict?.();
     return true;
@@ -1003,10 +1014,54 @@ export class PrivateBookshelfTTSClient implements TTSClient {
     return null;
   }
 
+  private async openChapter(session: PlaybackSession, ordinal: number, source: 'text' | 'heading', start: number,
+    version: number, signal: AbortSignal, handoff?: ChapterHandoff) {
+    const initial = this.initialCast;
+    this.initialCast = undefined;
+    const login = this.api.playbackLoginId();
+    const check = () => {
+      signal.throwIfAborted();
+      handoff?.end.denied.throwIfAborted();
+      if (!login || login !== this.api.playbackLoginId()) throw new ApiError(401, 'login changed');
+      if (handoff && (!handoff.current() || ordinal !== handoff.chapter)) throw new Error(NEEDS_PLAY);
+    };
+    const request = handoff ? AbortSignal.any([signal, handoff.end.denied]) : signal;
+    const lookup = async () => {
+      check();
+      const status = await this.api.bookCast(this.bookId!, request);
+      check();
+      if (status.content_version !== version || status.book_id !== this.bookId || status.reason === 'content_changed') {
+        throw new ApiError(409, 'book content version changed');
+      }
+      return status.ready ? status.cast_revision_id : null;
+    };
+    const open = async (revision: string | null) => {
+      check();
+      if (!revision) return null;
+      const media = await session.open(ordinal, revision, source, start, request, true, undefined, !!this.quality, handoff?.current);
+      try { check(); } catch (error) {
+        if (media && !(media.audio instanceof Blob)) media.audio.release();
+        throw error;
+      }
+      return media;
+    };
+    const cached = initial && initial.login === login && initial.until > Date.now() ? initial.revision : undefined;
+    const revision = cached ?? await lookup();
+    try {
+      return await open(revision);
+    } catch (error) {
+      // Only refresh a rejected revision. An uncertain handoff gets one create, even if the cast changed.
+      if (handoff || !(error instanceof ApiError) || error.code !== 'cast_changed') throw error;
+      const fresh = await lookup();
+      if (!fresh || fresh === revision) throw error;
+      return open(fresh);
+    }
+  }
+
   async *speakBookCast(
     marks: CastMark[], playbackSignal: AbortSignal, onMark: (mark: string) => void, lookahead?: CastMark,
-    onVirtualMark?: (range: Range, mark: TTSMediaMark) => void, onVirtualEnded?: () => void,
-    canAdvance?: () => boolean,
+    onVirtualMark?: (range: Range, mark: TTSMediaMark) => void, onVirtualEnded?: (end: ChapterEnd) => void,
+    canAdvance?: () => boolean, handoff?: ChapterHandoff,
   ): AsyncGenerator<TTSMessageEvent> {
     const { bookId, contentVersion } = this;
     const version = Number(/^v(\d+):/.exec(contentVersion ?? '')?.[1]);
@@ -1038,6 +1093,13 @@ export class PrivateBookshelfTTSClient implements TTSClient {
     let completed = false;
     try {
       this.resetPlaybackStatus();
+      if (this.castLogin && this.castLogin !== this.api.playbackLoginId()) throw new ApiError(401, 'login changed');
+      if (handoff) {
+        const { chapter } = handoff;
+        handoff.end.denied.throwIfAborted();
+        if (!handoff.current() || marks.some(mark => mark.chapter !== chapter)) throw new Error(NEEDS_PLAY);
+        this.castLookahead.clear();
+      }
       for (const [index, { range, chapter: ordinal, mark, allowLookahead, gapBeforeSec }] of marks.entries()) {
         signal.throwIfAborted();
         if (allowLookahead === false) {
@@ -1059,7 +1121,8 @@ export class PrivateBookshelfTTSClient implements TTSClient {
           signal.throwIfAborted();
         }
         activeMark = mark;
-        const anchor = await this.getChapterAnchor({ chapter: ordinal, range }, signal, ANCHOR_MISMATCH);
+        const anchorSignal = handoff ? AbortSignal.any([signal, handoff.end.denied]) : signal;
+        const anchor = await this.getChapterAnchor({ chapter: ordinal, range }, anchorSignal, ANCHOR_MISMATCH);
         const sentence = this.anchoredSentence(anchor, range!);
         if (!sentence) throw new Error(ANCHOR_MISMATCH);
         const { start, end, source } = sentence.bounds;
@@ -1069,11 +1132,9 @@ export class PrivateBookshelfTTSClient implements TTSClient {
         if (this.virtualEnabled && this.attemptedChapter !== ordinal && !this.castActivity &&
             onVirtualMark && onVirtualEnded && contentVersion && range) {
           this.attemptedChapter = ordinal;
-          const status = await this.api.bookCast(bookId, signal);
-          signal.throwIfAborted();
-          if (status.ready && status.cast_revision_id && status.content_version === version) {
-            const session = this.mediaSession ??= new PlaybackSession(this.api, bookId, contentVersion);
-            const media = await session.open(ordinal, status.cast_revision_id, source, start, signal, true, undefined, !!this.quality);
+          const session = this.mediaSession ??= new PlaybackSession(this.api, bookId, contentVersion);
+          try {
+            const media = await this.openChapter(session, ordinal, source, start, version, signal, handoff);
             signal.throwIfAborted();
             if (session.disabled) {
               this.virtualEnabled = false;
@@ -1083,7 +1144,10 @@ export class PrivateBookshelfTTSClient implements TTSClient {
             if (media) {
               const locate = createMediaRanges(range.startContainer.ownerDocument!, anchor.chapter);
               const ranges = media.parts.map(part => locate(part));
-              if (ranges.some(item => !item)) throw new Error(ANCHOR_MISMATCH);
+              if (ranges.some(item => !item)) {
+                if (!(media.audio instanceof Blob)) media.audio.release();
+                throw new Error(ANCHOR_MISMATCH);
+              }
               this.castLookahead.clear();
               const player = new ChapterAudioPlayer(session, media, this.createChapterAudio, this.rate, part => {
                 if (signal.aborted) return;
@@ -1097,23 +1161,42 @@ export class PrivateBookshelfTTSClient implements TTSClient {
                   paragraphStart: !previous || previous.source !== part.source ||
                     /[\r\n\u2028\u2029]/u.test(original.slice(previous.end, part.start)),
                 });
+                // ReaderHost records the audible CFI at each distinct part.
                 this.onAudioStarted?.();
               }, playing => { if (!signal.aborted) this.onVirtualState?.(playing); }, canAdvance, this.quality);
               this.virtualPlayer = player;
               try {
                 // Stay in waiting until the media element actually plays or is interrupted.
-                await player.run(signal);
+                const end = await player.run(signal);
                 signal.throwIfAborted();
+                if (!end) throw new Error('章节播放已中断。');
+                end.denied.throwIfAborted();
                 // A later fallback needs a fresh clip lease, even on a segmented → virtual → segmented run.
                 if (this.castPlayback === playback) this.castPlayback = undefined;
-                onVirtualEnded();
+                onVirtualEnded(end);
+                handoff = undefined;
                 break;
               } finally {
-                if (this.virtualPlayer === player) this.virtualPlayer = undefined;
-                this.attemptedChapter = undefined;
+                if (this.virtualPlayer === player) {
+                  this.virtualPlayer = undefined;
+                  this.attemptedChapter = undefined;
+                }
               }
             }
+          } catch (error) {
+            if (this.castPlayback === playback) this.attemptedChapter = undefined;
+            throw error;
           }
+        }
+        if (handoff) {
+          // No published chapter. Only an actual receipt may unlock the clip
+          // plan, its lookahead, and any paid synthesis. Never re-open here.
+          await waitForSpeech(handoff.end.settled, signal);
+          signal.throwIfAborted();
+          handoff.end.denied.throwIfAborted();
+          if (this.castLogin && this.castLogin !== this.api.playbackLoginId()) throw new ApiError(401, 'login changed');
+          if (!handoff.current() || handoff.end.existingOnly) throw new Error(NEEDS_PLAY);
+          handoff = undefined;
         }
         if (nativeMedia) {
           const holdTitle = source === 'heading' && marks[index + 1]?.chapter === ordinal;
@@ -1206,6 +1289,7 @@ export class PrivateBookshelfTTSClient implements TTSClient {
           else await waitForSpeech(this.recordCastCoverage(anchor.chapter, start, end), signal);
         }
       }
+      if (handoff) throw new Error(NEEDS_PLAY);
       await queue?.drain();
       completed = true;
     } catch (error) {

@@ -116,7 +116,7 @@ function sendMediaAction(page, action) {
 }
 
 function savedProgress() {
-  return db.prepare('SELECT chapter, cfi, revision FROM user_progress WHERE user_id = ? AND book_id = ?').get(user.id, book.id);
+  return db.prepare('SELECT chapter, cfi FROM user_progress WHERE user_id = ? AND book_id = ?').get(user.id, book.id);
 }
 
 function speechOffset({ book_id, chapter_ordinal, content_version, source, start, end }) {
@@ -165,7 +165,7 @@ try {
   assert.equal(await page.evaluate(() => performance.timeOrigin), originTime);
   const progress = savedProgress();
   assert.equal(progress?.chapter, 2);
-  assert.ok(progress.revision >= 1);
+  assert.match(progress.cfi, /^epubcfi\(/);
   const exactText = await page.locator('foliate-view').evaluate((view, cfi) => {
     const { index, anchor } = view.resolveCFI(cfi);
     const { doc } = view.renderer.getContents().find((item) => item.index === index);

@@ -100,7 +100,7 @@ test("publishes the same thousand chapters in the preview, SQLite and authorized
     const eligible = app.db.prepare('SELECT id FROM users WHERE username = ?').get('reader');
     app.db.prepare('UPDATE users SET age_limit = ? WHERE id = ?').run(12, eligible!.id);
     const progressPath = `/api/me/books/${book.id}/progress`;
-    const progress = { chapter: 1001, position: 0.2, cfi: 'epubcfi(/6/2002!/4/4:2)', revision: 0 };
+    const progress = { chapter: 1001, position: 0.2, cfi: 'epubcfi(/6/2002!/4/4:2)', chapter_title: titles[999], book_fraction: 0.5 };
     const token = await app.login('reader', credential);
     assert.equal((await app.request(progressPath, auth(token, jsonBody(progress, { method: 'PUT' })))).status, 200);
 
@@ -119,7 +119,7 @@ test("publishes the same thousand chapters in the preview, SQLite and authorized
       assert.deepEqual(Buffer.from(await restoredFile.arrayBuffer()), epub);
       assert.deepEqual(await readFile(readingFilePath(restoredPath, String(refs.original_hash))), source);
       const restoredProgress = await restored.request(progressPath, auth(restoredToken));
-      assert.deepEqual(await restoredProgress.json(), { progress: { ...progress, revision: 1 } });
+      assert.deepEqual(await restoredProgress.json(), { progress });
     } finally {
       await restored.close();
     }
@@ -162,7 +162,7 @@ test("can recover from a wrong encoding or rule and select paragraph or custom s
   }
 });
 
-test("publishes from the selected preview chapter while keeping the original TXT and mapping", async () => {
+test("publishes from the selected preview chapter and preserves the original TXT and saved progress", async () => {
   const directory = await mkdtemp(join(tmpdir(), "pbs-import-range-"));
   const dbPath = join(directory, "test.sqlite");
   const app = await startTestServer({ PBS_DB_PATH: dbPath, PBS_ADMIN_PASSWORD: credential });
@@ -200,6 +200,21 @@ test("publishes from the selected preview chapter while keeping the original TXT
     assert.doesNotMatch(entries.get("EPUB/nav.xhtml")!, /序言/);
     assert.equal(entries.has("EPUB/chapter-3.xhtml"), false);
     assert.deepEqual(await readFile(readingFilePath(dbPath, preview.sha256)), source);
+
+    const progress = { chapter: 2, position: 0.3, cfi: 'epubcfi(/6/4!/4/2:1)', chapter_title: '第2章 继续', book_fraction: 0.8 };
+    const readerPath = `/api/me/books/${book.id}`;
+    const saved = await app.request(`${readerPath}/progress`, auth(admin, jsonBody(progress, { method: 'PUT' })));
+    assert.deepEqual(await saved.json(), { ok: true });
+    const rows = app.db.prepare('SELECT * FROM user_progress WHERE book_id = ?');
+    const before = rows.all(book.id);
+    const revision = await app.request(`/api/admin/books/${book.id}/txt-revision`, auth(admin, jsonBody({})));
+    assert.equal(revision.status, 201);
+    const { import: draft } = await revision.json();
+    const published = await app.request(`${ROOT}/${draft.id}/confirm`, auth(admin, jsonBody({ revision: draft.revision, start_ordinal: 3 })));
+    assert.equal(published.status, 200);
+    assert.deepEqual(rows.all(book.id), before);
+    const resume = await app.request(`${readerPath}/resume`, auth(admin));
+    assert.deepEqual(await resume.json(), { chapter_count: 1, chapter: 1, title: '第2章 继续' });
   } finally {
     await app.close();
     await rm(directory, { recursive: true, force: true });

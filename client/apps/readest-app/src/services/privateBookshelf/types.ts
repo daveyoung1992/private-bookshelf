@@ -106,18 +106,13 @@ export type EpubImportPreview = {
   cleanup_error?: string | null;
 };
 
-export type BookVersion = {
-  version: number;
-  content_hash: string;
-  created_at: string;
+export type AdminBookContent = {
+  content_version: number;
   chapter_count: number;
-  current: boolean;
-  can_download?: boolean;
-  can_restore?: boolean;
-  restored_from?: number;
+  can_download: boolean;
+  can_revise_txt: boolean;
+  can_revise_epub: boolean;
 };
-
-export type BookVersions = { versions: BookVersion[]; can_revise: boolean; can_revise_epub?: boolean };
 
 export type PublicUser = {
   id: string;

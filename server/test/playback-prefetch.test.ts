@@ -29,7 +29,7 @@ test('next-audio reads a complete successor without switching or renewing playba
   const revision = response.headers.get('x-playback-revision');
   assert.match(revision ?? '', /^[0-9a-f]{64}$/);
   assert.equal(response.headers.get('access-control-allow-origin'), origin);
-  assert.equal(response.headers.get('access-control-expose-headers'), 'Content-Range, Accept-Ranges, Content-Length, X-Playback-Revision');
+  assert.equal(response.headers.get('access-control-expose-headers'), 'Content-Range, Accept-Ranges, Content-Length, X-Playback-Revision, Retry-After');
   assert.match(response.headers.get('cache-control') ?? '', /\bno-store\b/);
   assert.equal(response.headers.get('content-type'), 'audio/wav');
   const prefetched = Buffer.from(await response.arrayBuffer());

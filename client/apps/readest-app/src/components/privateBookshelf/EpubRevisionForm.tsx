@@ -75,6 +75,7 @@ export function EpubRevisionForm({
   const [error, setError] = useState<string>();
   const [blocked, setBlocked] = useState<string>();
   const [needsRefresh, setNeedsRefresh] = useState(false);
+  const [confirmationUncertain, setConfirmationUncertain] = useState(false);
   const request = useRef<AbortController | null>(null);
   useEffect(() => () => request.current?.abort(), []);
 
@@ -84,9 +85,9 @@ export function EpubRevisionForm({
   const versionError = initialPreview.book_id !== bookId || baseVersion === undefined || revision === undefined
     ? '草稿缺少有效的书籍或版本信息，请放弃草稿后重新清理。'
     : currentVersion !== undefined && baseVersion !== currentVersion ? staleBookMessage : undefined;
-  const editingLocked = busy || Boolean(blocked || versionError);
-  const canPublish = !editingLocked && !needsRefresh && currentVersion === baseVersion && !edited && !preview.cleanup_error &&
-    revision !== undefined && trialRevision === revision;
+  const editingLocked = busy || Boolean(blocked || versionError) || confirmationUncertain;
+  const canPublish = !busy && !blocked && (confirmationUncertain || (!versionError && currentVersion === baseVersion)) &&
+    !needsRefresh && !edited && !preview.cleanup_error && revision !== undefined && trialRevision === revision;
 
   async function run(operation: Operation, work: (signal: AbortSignal) => Promise<void>) {
     if (disabled || request.current) return false;
@@ -102,7 +103,8 @@ export function EpubRevisionForm({
       if (signal.aborted) return false;
       const status = failure instanceof ApiError ? failure.status : undefined;
       if (operation === '发布新版正文' && (status === undefined || status >= 500)) {
-        setBlocked('暂未确认发布结果。请放弃草稿，然后查看正文版本记录。');
+        setConfirmationUncertain(true);
+        setError('暂未确认发布结果。请用同一草稿重试确认，或退出后查看当前正文。');
       } else if (operation === '加入规则组' || operation === '放弃草稿') {
         setError(operationError(failure, operation));
       } else if (status === 404) {
@@ -257,7 +259,7 @@ export function EpubRevisionForm({
     {!edited && !preview.cleanup_error && !blocked && !versionError && trialRevision !== revision &&
       <p className='pbs-admin-caption'>请先试跑并核对清理结果，再发布新版正文。</p>}
     <ConfirmAction key={revision} label='发布新正文' confirm='确认发布' disabled={!canPublish} onConfirm={publish}>
-      将试跑通过的清理结果发布为新的正文版本。阅读正文和目录将切换到新版，受影响的续读定位可能调整，分角色朗读可能需要重新分析。
+      试跑通过的清理结果将替换当前正文和目录。受影响的续读位置可能调整，分角色朗读可能需要重新分析。原件会保留。
     </ConfirmAction>
     <style jsx>{`
       .comparison { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }

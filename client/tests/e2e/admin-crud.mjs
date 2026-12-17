@@ -48,9 +48,20 @@ try {
   const go = (name) => nav.getByRole('link', { name, exact: true }).click();
   const button = (name) => admin.getByRole('button', { name, exact: true });
   const link = (name) => admin.getByRole('link', { name, exact: true });
+  const listReads = [];
+  let bookWrites = 0;
+  admin.on('request', (request) => {
+    const path = new URL(request.url()).pathname;
+    if (request.method() === 'GET' && /^\/api\/admin\/(books|users|categories|book-groups)$/.test(path)) listReads.push(path);
+    if (request.method() === 'PUT' && /^\/api\/admin\/books\/[^/]+$/.test(path)) bookWrites++;
+  });
 
   await go('清理规则组');
+  await button('新建规则组').waitFor();
+  listReads.length = 0;
+  await admin.reload();
   await button('新建规则组').click();
+  assert.deepEqual(listReads, [], 'direct entry to cleanup must not read unrelated admin lists');
   await admin.getByLabel('规则组名称').fill('保护句号示例');
   await admin.getByLabel('启用规则组').check();
   const rules = [
@@ -156,9 +167,21 @@ try {
   assert.equal(await bookNameField.inputValue(), bookTitle);
   await admin.getByLabel('分类', { exact: true }).selectOption({ label: '测试分类' });
   await admin.getByLabel('最低适龄').fill('12');
+  const failBookRead = (route) => route.request().method() === 'GET'
+    ? route.fulfill({ status: 400, headers: { 'access-control-allow-origin': shelf.origin } }) : route.continue();
+  await admin.route(`${api}/api/admin/books`, failBookRead);
+  listReads.length = 0;
+  const writesBeforeSave = bookWrites;
   await button('保存资料').click();
   await admin.getByText('书籍资料已保存。', { exact: true }).waitFor();
+  await admin.getByText('暂时无法读取管理数据，请重试。', { exact: true }).waitFor();
   await bookNameField.waitFor({ state: 'hidden' });
+  assert.equal(await button('编辑资料').isDisabled(), true);
+  await admin.unroute(`${api}/api/admin/books`, failBookRead);
+  await button('刷新管理数据').click();
+  await admin.getByText('暂时无法读取管理数据，请重试。', { exact: true }).waitFor({ state: 'hidden' });
+  assert.equal(bookWrites, writesBeforeSave + 1, 'a refresh failure must not repeat the saved update');
+  assert.deepEqual(listReads, ['/api/admin/books', '/api/admin/books']);
   await button('编辑封面').click();
   await admin.getByLabel('选择封面图片').setInputFiles({
     name: 'cover.png', mimeType: 'image/png',
@@ -215,18 +238,33 @@ try {
   } else {
     await reader.getByText('好的。今天下雨请带伞', { exact: true }).waitFor();
   }
+  const progress = () => db.prepare(`SELECT p.chapter, p.position, p.cfi, p.revision, p.updated_at
+    FROM user_progress p JOIN users u ON p.user_id = u.id WHERE u.username = ?`).get(readerName);
   if (privateReader) {
-    const beforeVersion = reader.waitForResponse((response) => response.url().startsWith(api) &&
+    const saved = reader.waitForResponse((response) => response.url().startsWith(api) &&
       response.url().endsWith('/progress') && response.request().method() === 'PUT' &&
       response.request().postDataJSON().chapter === 2 && response.status() === 200);
     await reader.locator('foliate-view').evaluate((view) => view.goTo(1));
-    assert.ok((await beforeVersion).request().postDataJSON().content_version);
+    assert.equal(Object.hasOwn((await saved).request().postDataJSON(), 'content_version'), false);
   }
+  const savedProgress = progress();
 
-  await link('正文版本').click();
-  await admin.getByRole('row', { name: /v1.*当前发布/ }).waitFor();
+  await link('正文').click();
+  await admin.getByText('当前正文 · 2 章', { exact: true }).waitFor();
   await button('重新清理').click();
-  await admin.getByRole('heading', { name: '重新清理 · 基于 v1' }).waitFor();
+  await admin.getByRole('heading', { name: '重新清理', exact: true }).waitFor();
+  async function downloadCurrent() {
+    const [file, response] = await Promise.all([
+      admin.waitForEvent('download'),
+      admin.waitForResponse((item) => item.url().endsWith('/content/file')),
+      button('下载当前 EPUB').click(),
+    ]);
+    assert.equal(response.status(), 200);
+    assert.match(response.headers()['content-disposition'], /^attachment;/u);
+    assert.equal(response.headers()['cache-control'], 'no-store');
+    assert.equal(file.suggestedFilename(), `${bookTitle}.epub`);
+    return readEpubZip(await readFile(await file.path())).get('EPUB/chapter-2.xhtml').toString('utf8');
+  }
   const visibleField = (name) => admin.getByLabel(name, { exact: true }).filter({ visible: true });
   assert.equal(await visibleField('规则名称').count(), 3, 'revising reloads the published rules');
   await button('新增规则').click();
@@ -236,15 +274,18 @@ try {
   await visibleField('目录与正文预览').selectOption('2');
   await button('试跑并更新对照').click();
   await cleaned.getByText('把信交给站长', { exact: true }).waitFor();
+  const beforePublish = await downloadCurrent();
+  assert.match(beforePublish, /把信收好/u);
+  assert.doesNotMatch(beforePublish, /把信交给站长/u);
   await button('发布新正文').click();
   await button('确认发布').click();
-  await admin.getByRole('row', { name: /v2.*当前发布/ }).waitFor();
-  await admin.getByRole('row', { name: /v1.*历史版本/ }).waitFor();
+  await admin.getByText('新版正文已发布。', { exact: true }).waitFor();
+  assert.match(await downloadCurrent(), /把信交给站长/u);
+  assert.equal(await button('回退此版本').count(), 0);
+  assert.deepEqual(progress(), savedProgress);
 
   if (privateReader) {
-    await reader.locator('foliate-view').evaluate((view) => view.goTo(0));
-    await reader.getByText('书籍正文已更新。请重新打开书籍，从更新后的阅读位置继续。').waitFor();
-    await reader.getByRole('button', { name: '重新打开书籍' }).click();
+    await reader.reload();
     await reader.waitForFunction(() => {
       const view = document.querySelector('foliate-view');
       const cfi = view?.lastLocation?.cfi;
@@ -262,43 +303,16 @@ try {
     assert.match(speech.request().postDataJSON().content_version, /^v2:/);
     assert.match(readAnchoredSpeech(db, speech.request().postDataJSON()), /把信交给站长/);
   }
-  const versionOne = admin.getByTestId('book-version-1');
-  const downloadHistory = admin.waitForEvent('download');
-  const downloadResponse = admin.waitForResponse((response) => response.url().endsWith('/versions/1/file'));
-  await versionOne.getByRole('button', { name: '下载 EPUB' }).click();
-  const historicalFile = await downloadHistory;
-  const headers = (await downloadResponse).headers();
-  assert.match(headers['content-disposition'], /^attachment;/u);
-  assert.equal(headers['cache-control'], 'no-store');
-  assert.match(historicalFile.suggestedFilename(), /v1\.epub$/u);
-  const zipped = readEpubZip(await readFile(await historicalFile.path()));
-  const originalText = zipped.get('EPUB/chapter-2.xhtml').toString('utf8');
-  assert.match(originalText, /把信收好/u);
-  assert.doesNotMatch(originalText, /把信交给站长/u);
-  await versionOne.getByRole('button', { name: '回退此版本' }).click();
-  await versionOne.getByRole('button', { name: '确认回退' }).click();
-  const restoredVersion = admin.getByTestId('book-version-3');
-  await restoredVersion.getByText('当前发布', { exact: true }).waitFor();
-  await restoredVersion.getByText('回退自 v1', { exact: true }).waitFor();
-  await admin.getByTestId('book-version-2').getByText('历史版本', { exact: true }).waitFor();
-  await reader.reload();
-  if (privateReader) {
-    await reader.waitForFunction(() => {
-      const view = document.querySelector('foliate-view');
-      const cfi = view?.lastLocation?.cfi;
-      return cfi && view.resolveCFI(cfi).index === 1 &&
-        Array.from(view.renderer.getContents()).some(({ doc }) => doc?.body?.textContent?.includes('把信收好'));
-    });
-  }
   assert.deepEqual(errors.filter((message) => !message.startsWith('Transition was aborted')), []);
-  await admin.screenshot({ path: '/tmp/pbs-book-versions.png', fullPage: true });
+  await admin.screenshot({ path: '/tmp/pbs-book-content.png', fullPage: true });
   await link('任务中心').click();
   await admin.getByLabel('任务分类').selectOption('cleanup');
   await admin.getByLabel('任务状态').selectOption('ready');
-  const restoreTask = admin.getByRole('row').filter({ hasText: '恢复历史正文' }).filter({ hasText: bookTitle });
-  await restoreTask.getByText('正文 v3', { exact: true }).waitFor();
+  const publicationTask = admin.getByRole('region', { name: '后台任务', exact: true })
+    .getByRole('row').filter({ hasText: bookTitle }).filter({ hasText: '正文 v2' });
+  await publicationTask.getByText('正文 v2', { exact: true }).waitFor();
   await admin.screenshot({ path: '/tmp/pbs-task-center.png', fullPage: true });
-  await restoreTask.getByRole('link', { name: '前往正文版本', exact: true }).click();
+  await publicationTask.getByRole('link', { name: '前往正文', exact: true }).click();
   await link('资料').click();
   await button('永久删除书籍').click();
   const nameConfirmation = admin.getByLabel('输入完整书名以确认');
@@ -311,7 +325,7 @@ try {
   assert.equal(await link(`管理《${bookTitle}》`).count(), 0);
   await reader.goto(shelf.href);
   await reader.getByText('暂无可读书籍。', { exact: true }).waitFor();
-  console.log('[admin] PASS: reusable cleanup, version restoration, book access and confirmed permanent deletion');
+  console.log('[admin] PASS: reusable cleanup, current downloads, book access and confirmed permanent deletion');
 } finally {
   await browser.close();
   await new Promise((resolve) => server.close(resolve));

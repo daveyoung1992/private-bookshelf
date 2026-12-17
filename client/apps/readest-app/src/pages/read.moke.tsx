@@ -15,7 +15,10 @@ import {
   ApiError, PrivateBookshelfApi, loadHostConfig, loadSession, saveSession,
   type ChapterRef, type Voice, type Chapter,
 } from '@/services/privateBookshelf';
-import { isPrivateReader, privateReaderUrl, privateShelfUrl } from '@/services/privateBookshelf/readerHost';
+import type { ReadingProgress } from '@/services/privateBookshelf/api';
+import {
+  isPrivateReader, isReaderAccessDenied, privateReaderUrl, privateShelfUrl, progressChapterTitle, resumeChapter,
+} from '@/services/privateBookshelf/readerHost';
 import { SourceLink } from '@/components/privateBookshelf/SourceLink';
 import { ChapterFoliateView, type FoliateChapter } from '@/components/privateBookshelf/ChapterFoliateView';
 import { playSegments, planSegments } from '@/services/privateBookshelf/multiVoiceQueue';
@@ -63,6 +66,8 @@ function PrivateBookshelfReader() {
   const [bookTitle, setBookTitle] = useState('私有书架');
   const [cast, setCast] = useState<CastBinding[]>([]);
   const [multiVoice, setMultiVoice] = useState(false);
+  const [progressStatus, setProgressStatus] = useState<string | null>(null);
+  const selectChapter = useRef<(ordinal: number) => void>(() => {});
   const [analysis, setAnalysis] = useState<AnalysisResult | null>(null);
   const [busyAnalysis, setBusyAnalysis] = useState(false);
   const multiVoiceAbort = useRef<AbortController | null>(null);
@@ -80,52 +85,96 @@ function PrivateBookshelfReader() {
       setError(!api ? '尚未配置后台地址。' : '缺少书籍 id。');
       return;
     }
-    let cancelled = false;
+    const lifetime = new AbortController();
+    const { signal } = lifetime;
+    let chapterRead: AbortController | undefined;
+    let pending: ReadingProgress | undefined;
+    let saving = false;
+    const loseAccess = () => {
+      lifetime.abort();
+      audioRef.current?.pause();
+      multiVoiceAbort.current?.abort();
+      setPlaying(false);
+      setChapter(null);
+      setChapters([]);
+      setFoliateChapters(null);
+      setAnalysis(null);
+      setError('登录已失效或书籍已不可读。');
+    };
+    const save = async (chapter: Chapter) => {
+      pending = { chapter: chapter.ordinal, position: 0, cfi: null, chapter_title: progressChapterTitle(chapter.title) };
+      if (saving) return;
+      saving = true;
+      try {
+        while (pending && !signal.aborted) {
+          const progress = pending;
+          pending = undefined;
+          await api.saveReadingProgress(bookId, progress, signal);
+          if (!signal.aborted) setProgressStatus(null);
+        }
+      } catch (error) {
+        pending = undefined;
+        if (!signal.aborted) {
+          if (isReaderAccessDenied(error)) loseAccess();
+          else setProgressStatus('阅读进度暂未保存。继续阅读后将重新同步。');
+        }
+      } finally {
+        saving = false;
+      }
+    };
+    const openChapter = async (ordinal: number, userSelected: boolean) => {
+      chapterRead?.abort();
+      const request = chapterRead = new AbortController();
+      const chapterSignal = AbortSignal.any([request.signal, signal]);
+      try {
+        const result = await api.chapter(bookId, ordinal, undefined, chapterSignal);
+        if (chapterSignal.aborted) return;
+        setChapter(result);
+        setError(null);
+        if (userSelected) void save(result);
+      } catch (error) {
+        if (!chapterSignal.aborted) setError(versionMessage(error, '章节读取失败或无权访问。'));
+      }
+    };
+    selectChapter.current = (ordinal) => { void openChapter(ordinal, true); };
     (async () => {
       try {
-        const [list, catalog, caps, detail] = await Promise.all([
-          api.chapters(bookId), api.voices(), api.capabilities(), api.book(bookId),
+        const [list, catalog, caps, detail, progress] = await Promise.all([
+          api.chapters(bookId, signal), api.voices(), api.capabilities(), api.book(bookId, signal),
+          api.getProgress(bookId, signal).catch(error => {
+            if (isReaderAccessDenied(error)) throw error;
+            return null;
+          }),
         ]);
-        if (cancelled) return;
+        if (signal.aborted) return;
         setChapters(list);
         setVoices(catalog);
         setVoiceId(catalog[0]?.id ?? '');
         setSourceUrl(caps.source_url);
         setBookTitle(detail.title);
-        api.getCast(bookId).then((bindings) => { if (!cancelled) setCast(bindings); }).catch(() => undefined);
-        if (list[0]) await openChapter(api, bookId, list[0].ordinal, setChapter, setError);
-      } catch {
-        if (!cancelled) setError('无法读取章节或音色目录，请检查登录状态与书籍权限。');
+        api.getCast(bookId).then((bindings) => { if (!signal.aborted) setCast(bindings); }).catch(() => undefined);
+        const title = progress?.chapter_title?.trim();
+        const matches = title ? list.filter(item => item.title.trim() === title).map(item => item.ordinal) : [];
+        if (list.length) await openChapter(resumeChapter(progress, list.length, matches), false);
+        else setError('这本书没有可读正文。');
+      } catch (error) {
+        if (signal.aborted) return;
+        if (isReaderAccessDenied(error)) loseAccess();
+        else setError('无法读取章节或音色目录，请检查登录状态与书籍权限。');
       }
     })();
     return () => {
-      cancelled = true;
+      lifetime.abort();
+      selectChapter.current = () => {};
+      multiVoiceAbort.current?.abort();
       const player = audioRef.current;
       if (player) { player.pause(); player.src = ''; }
       const url = objectUrlRef.current;
       if (url) URL.revokeObjectURL(url);
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [api, bookId]);
 
-  const openChapter = async (
-    client: PrivateBookshelfApi, id: string, ordinal: number,
-    setCurrent: (c: Chapter) => void, setErr: (e: string | null) => void,
-  ) => {
-    try {
-      const result = await client.chapter(id, ordinal);
-      setCurrent(result);
-      setErr(null);
-      await client.putProgress(id, ordinal, 0, result.content_version);
-    } catch (error) {
-      setErr(versionMessage(error, '章节读取失败或无权访问。'));
-    }
-  };
-
-  const onSelectChapter = (ordinal: number) => {
-    if (!api || !bookId) return;
-    void openChapter(api, bookId, ordinal, setChapter, setError);
-  };
+  const onSelectChapter = (ordinal: number) => selectChapter.current(ordinal);
 
   const onEnableFoliate = useCallback(async () => {
     if (!api || !bookId || foliateChapters) {
@@ -270,6 +319,7 @@ function PrivateBookshelfReader() {
           </div>
         </header>
         {error && <p style={styles.error}>{error}</p>}
+        {progressStatus && <p role='status'>{progressStatus}</p>}
 
         <section style={styles.card}>
           <h2 style={styles.h2}>章节</h2>

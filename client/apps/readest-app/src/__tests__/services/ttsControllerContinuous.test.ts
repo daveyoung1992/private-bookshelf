@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { PrivateBookshelfApi } from '@/services/privateBookshelf/api';
+import { ChapterEnd } from '@/services/privateBookshelf/chapterAudioPlayer';
 import {
   BOOK_CAST_VOICE, PrivateBookshelfTTSClient, type CastMark,
 } from '@/services/privateBookshelf/PrivateBookshelfTTSClient';
@@ -108,6 +109,82 @@ describe('private controller continuous marks', () => {
     } finally {
       await controller.shutdown();
     }
+  });
+
+  it('binds a pending end to just the next chapter, defers navigation, and requires Play after a miss', async () => {
+    const { client, controller, initialSSML, positions } = await setup('cast', '<p>本章。</p>');
+    const receipt = Promise.withResolvers<{ ok: true; completed: boolean }>();
+    const end = new ChapterEnd(receipt.promise);
+    const follow = vi.fn(async () => {});
+    controller.onSectionChange = follow;
+    const speak = vi.spyOn(client, 'speakBookCast').mockImplementationOnce(async function* (
+      _marks, _signal, _mark, _lookahead, _virtualMark, finish,
+    ) {
+      finish!(end);
+      finish!(end);
+      yield { code: 'end' };
+    }).mockImplementationOnce(async function* (marks) {
+      yield { code: 'error', message: '请点播放继续。', mark: marks[0]!.mark };
+    }).mockImplementation(async function* (_marks, signal) {
+      await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }));
+      yield { code: 'end' };
+    });
+    try {
+      await controller.speak(initialSSML!);
+      await vi.waitFor(() => expect(controller.state).toBe('stop-paused'));
+      expect(speak).toHaveBeenCalledTimes(2);
+      const second = speak.mock.calls[1]!;
+      expect(second[3]).toBeUndefined();
+      expect(second[7]?.chapter).toBe(2);
+      expect(second[7]?.end).toBe(end);
+      expect(second[7]?.current()).toBe(false);
+      expect(follow).not.toHaveBeenCalled();
+      expect(positions).toEqual([]);
+      receipt.resolve({ ok: true, completed: true });
+      await end.settled;
+      expect(speak).toHaveBeenCalledTimes(2);
+      expect(controller.playbackFailure?.message).toContain('点播放');
+      await controller.start();
+      await vi.waitFor(() => expect(speak).toHaveBeenCalledTimes(3));
+      expect(speak.mock.calls[2]?.[7]).toBeUndefined();
+      expect(speak.mock.calls[2]?.[0][0]?.chapter).toBe(2);
+    } finally { await controller.shutdown(); }
+  });
+
+  it.each(['timer', 'manual', 'stop'] as const)('cancels automatic chapter handoff on %s even with a late receipt', async action => {
+    const { client, controller, initialSSML, view } = await setup('cast', '<p>第一段。</p><p>第二段。</p>');
+    const receipt = Promise.withResolvers<{ ok: true; completed: boolean }>();
+    const end = new ChapterEnd(receipt.promise);
+    const next = view.book.sections[1]!;
+    const gate = Promise.withResolvers<void>();
+    const create = next.createDocument.bind(next);
+    const prepare = vi.spyOn(next, 'createDocument').mockImplementation(async () => { await gate.promise; return create(); });
+    const speak = vi.spyOn(client, 'speakBookCast').mockImplementationOnce(async function* (
+      _marks, _signal, _mark, _lookahead, _virtualMark, finish,
+    ) {
+      finish!(end);
+      yield { code: 'end' };
+    }).mockImplementation(async function* (_marks, signal) {
+      await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }));
+      yield { code: 'end' };
+    });
+    try {
+      controller.stopAtChapterEnd = action === 'timer';
+      await controller.speak(initialSSML!);
+      if (action === 'timer') {
+        await vi.waitFor(() => expect(controller.state).toBe('forward-paused'));
+        expect(prepare).not.toHaveBeenCalled();
+      } else {
+        await vi.waitFor(() => expect(prepare).toHaveBeenCalledOnce());
+        if (action === 'manual') await controller.forward(true);
+        else await controller.stop();
+      }
+      receipt.resolve({ ok: true, completed: true });
+      gate.resolve();
+      await end.settled;
+      if (action === 'manual') await vi.waitFor(() => expect(speak).toHaveBeenCalledTimes(2));
+      expect(speak.mock.calls.map(([marks]) => marks[0]?.chapter)).toEqual(action === 'manual' ? [1, 1] : [1]);
+    } finally { gate.resolve(); await controller.shutdown(); }
   });
 
   it('distinguishes an unsuccessful resume from a manual pause', async () => {

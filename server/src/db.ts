@@ -65,6 +65,18 @@ export const SEED_BOOKS: SeedBook[] = [
   },
 ];
 
+export function withReadTransaction<T>(db: DatabaseSync, work: () => T): T {
+  db.exec('BEGIN');
+  try {
+    const result = work();
+    db.exec('COMMIT');
+    return result;
+  } catch (error) {
+    if (db.isTransaction) db.exec('ROLLBACK');
+    throw error;
+  }
+}
+
 export function withImmediateTransaction<T>(db: DatabaseSync, work: () => T): T {
   db.exec("BEGIN IMMEDIATE");
   try {
@@ -283,6 +295,12 @@ export function createDatabase(config: Config) {
     if (!progressColumns.some((column) => column.name === 'revision')) {
       db.exec('ALTER TABLE user_progress ADD COLUMN revision INTEGER NOT NULL DEFAULT 0');
     }
+    if (!progressColumns.some((column) => column.name === 'chapter_title')) {
+      db.exec('ALTER TABLE user_progress ADD COLUMN chapter_title TEXT');
+    }
+    if (!progressColumns.some((column) => column.name === 'book_fraction')) {
+      db.exec('ALTER TABLE user_progress ADD COLUMN book_fraction REAL');
+    }
   });
 
   const bookIds = config.demoMode ? seedBooks(db) : [];
@@ -478,6 +496,13 @@ export function getBookContentIdentity(db: DatabaseSync, bookId: string): BookCo
   return row && { ...row };
 }
 
+type ChapterSummary = Pick<Chapter, 'id' | 'ordinal' | 'title' | 'wordCount'>;
+
+export function listChapterSummaries(db: DatabaseSync, bookId: string): ChapterSummary[] {
+  return db.prepare('SELECT id, ordinal, title, word_count AS wordCount FROM chapters WHERE book_id = ? ORDER BY ordinal')
+    .all(bookId) as ChapterSummary[];
+}
+
 export function listChapters(db: DatabaseSync, bookId: string): Chapter[] {
   const rows = db.prepare("SELECT * FROM chapters WHERE book_id = ? ORDER BY ordinal")
     .all(bookId) as Array<Record<string, unknown>>;
@@ -501,6 +526,110 @@ function mapChapter(row: Record<string, unknown>): Chapter {
     wordCount: Number(row.word_count),
     text: String(row.text),
   };
+}
+
+type ReadingProgress = {
+  chapter: number;
+  position: number;
+  cfi: string | null;
+  chapter_title: string | null;
+  book_fraction: number | null;
+};
+
+type ChapterLocation = Pick<Chapter, 'ordinal' | 'title'>;
+
+// ECMAScript trim whitespace, also used for chapter titles in SQLite.
+const titleWhitespace = '\t\n\v\f\r \u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff';
+
+export function isReadingCfi(value: unknown): value is string {
+  return typeof value === 'string' && Buffer.byteLength(value) <= 4096 && value.isWellFormed() &&
+    /^epubcfi\(\/[0-9]/u.test(value) && value.endsWith(')') && !/[\x00-\x1f\x7f]/u.test(value);
+}
+
+export function parseReadingProgress(fields: Record<string, unknown>): ReadingProgress | null {
+  const { chapter, position, cfi, chapter_title, book_fraction } = fields;
+  if (typeof chapter !== 'number' || !Number.isSafeInteger(chapter) || chapter < 1 ||
+      typeof position !== 'number' || !Number.isFinite(position)) return null;
+  const title = typeof chapter_title === 'string' ? chapter_title.trim() : '';
+  return {
+    chapter, position, cfi: isReadingCfi(cfi) ? cfi : null,
+    chapter_title: title && Buffer.byteLength(title) <= 1024 && title.isWellFormed() && !/[\x00-\x1f\x7f]/u.test(title) ? title : null,
+    book_fraction: typeof book_fraction === 'number' && book_fraction >= 0 && book_fraction <= 1 ? book_fraction : null,
+  };
+}
+
+function countChapters(db: DatabaseSync, bookId: string): number {
+  return (db.prepare('SELECT COUNT(*) AS count FROM chapters WHERE book_id = ?').get(bookId) as { count: number }).count;
+}
+
+function chapterLocation(db: DatabaseSync, bookId: string, ordinal: number): ChapterLocation | undefined {
+  return db.prepare('SELECT ordinal, title FROM chapters WHERE book_id = ? AND ordinal = ?')
+    .get(bookId, ordinal) as ChapterLocation | undefined;
+}
+
+function resolveReadingChapter(db: DatabaseSync, bookId: string, progress: ReadingProgress, chapterCount?: number) {
+  const { chapter, chapter_title, book_fraction } = progress;
+  const exact = chapterLocation(db, bookId, chapter);
+  if (exact && (chapter_title === null || exact.title.trim() === chapter_title)) return exact;
+  if (chapter_title !== null) {
+    const match = db.prepare(`SELECT ordinal, title FROM chapters WHERE book_id = ? AND trim(title, ?) = ?
+      ORDER BY abs(ordinal - ?), ordinal LIMIT 1`).get(bookId, titleWhitespace, chapter_title, chapter) as ChapterLocation | undefined;
+    if (match) return match;
+  }
+  if (exact) return exact;
+
+  if (book_fraction !== null) {
+    const count = chapterCount ?? countChapters(db, bookId);
+    const offset = Math.min(Math.floor(book_fraction * count), count - 1);
+    if (offset < 0) return undefined;
+    return db.prepare('SELECT ordinal, title FROM chapters WHERE book_id = ? ORDER BY ordinal LIMIT 1 OFFSET ?')
+      .get(bookId, offset) as ChapterLocation | undefined;
+  }
+  const before = db.prepare('SELECT ordinal, title FROM chapters WHERE book_id = ? AND ordinal < ? ORDER BY ordinal DESC LIMIT 1')
+    .get(bookId, chapter) as ChapterLocation | undefined;
+  const after = db.prepare('SELECT ordinal, title FROM chapters WHERE book_id = ? AND ordinal > ? ORDER BY ordinal LIMIT 1')
+    .get(bookId, chapter) as ChapterLocation | undefined;
+  if (!before) return after;
+  return !after || chapter - before.ordinal <= after.ordinal - chapter ? before : after;
+}
+
+function readResolvedProgress(db: DatabaseSync, userId: string, bookId: string, chapterCount?: number) {
+  // SQLite can store integers beyond JavaScript's safe range, or non-integers in a legacy row.
+  const row = db.prepare(`SELECT CASE WHEN typeof(chapter) = 'integer' THEN CAST(chapter AS REAL) END AS chapter,
+    position, cfi, chapter_title, book_fraction FROM user_progress WHERE user_id = ? AND book_id = ?`).get(userId, bookId);
+  if (!row) return null;
+  const position = typeof row.position === 'number' && Number.isFinite(row.position) ? row.position : 0;
+  const progress = parseReadingProgress({ ...row, position });
+  if (!progress) return null;
+  const location = resolveReadingChapter(db, bookId, progress, chapterCount);
+  if (!location) return null;
+  return {
+    progress: { ...progress, chapter: location.ordinal, position: location.ordinal === progress.chapter ? position : 0 },
+    title: location.title,
+  };
+}
+
+export function getReadingProgress(db: DatabaseSync, userId: string, bookId: string) {
+  return readResolvedProgress(db, userId, bookId)?.progress ?? null;
+}
+
+export function getReadingResume(db: DatabaseSync, userId: string, bookId: string) {
+  const chapter_count = countChapters(db, bookId);
+  const resolved = chapter_count ? readResolvedProgress(db, userId, bookId, chapter_count) : null;
+  return { chapter_count, chapter: resolved?.progress.chapter ?? null, title: resolved?.title ?? null };
+}
+
+/** The caller keeps chapter resolution and the UPSERT in the same write transaction. */
+export function saveReadingProgress(db: DatabaseSync, userId: string, bookId: string, progress: ReadingProgress): boolean {
+  const location = chapterLocation(db, bookId, progress.chapter) ?? resolveReadingChapter(db, bookId, progress);
+  if (!location) return false;
+  const position = location.ordinal === progress.chapter ? progress.position : 0;
+  db.prepare(`INSERT INTO user_progress (user_id, book_id, chapter, position, cfi, chapter_title, book_fraction, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(user_id, book_id) DO UPDATE SET
+      chapter = excluded.chapter, position = excluded.position, cfi = excluded.cfi,
+      chapter_title = excluded.chapter_title, book_fraction = excluded.book_fraction, updated_at = excluded.updated_at`)
+    .run(userId, bookId, location.ordinal, position, progress.cfi, progress.chapter_title, progress.book_fraction, new Date().toISOString());
+  return true;
 }
 
 export type VoiceRow = {

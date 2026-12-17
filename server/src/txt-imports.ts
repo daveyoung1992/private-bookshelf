@@ -4,7 +4,6 @@ import type { IncomingMessage } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
-import { isDeepStrictEqual } from "node:util";
 import { Worker } from "node:worker_threads";
 import {
   AdminInputError, bookContentHash, createBook, parseBookInput, readChapterText, replaceBookChapters, sameChapterText,
@@ -12,9 +11,10 @@ import {
 import { recordAudit } from "./audit.ts";
 import type { ImportTaskSnapshot } from './admin-tasks.ts';
 import { getAdminBook, withImmediateTransaction, type BookContentIdentity } from "./db.ts";
-import { hasReadingFile, hasReadingFiles, readReadingFile, readingFilePath, saveReadingFile, verifyReadingFile } from "./reading-files.ts";
+import { queuePendingReadingFile, retainPublishedFile } from "./reading-file-gc.ts";
+import { hasReadingFile, hasReadingFiles, readReadingFile, saveReadingFile, verifyReadingFile } from "./reading-files.ts";
 import { CleanupInputError, failedCleanup, readCleanupRules, SAMPLE_LENGTH, textSample, type CleanupResult } from "./txt-cleanup.ts";
-import type { CleanupTrial, EpubResult, ImportWork, ParsedChapter, ParsedImport, PreviewSettings, SourceSpan } from "./txt-import-worker.ts";
+import type { CleanupTrial, ImportWork, ParsedChapter, ParsedImport, PreviewSettings, SourceSpan } from "./txt-import-worker.ts";
 import type { User } from "./types.ts";
 
 import { discardImport as discard, importFilename, ImportError, IMPORT_TTL_MS as TTL_MS,
@@ -29,8 +29,6 @@ class StaleRevision extends ImportError {
 }
 
 type BookReceipt = { id: string; title: string; enabled: boolean; start_ordinal: number; version?: number };
-type VersionSummary = { version: number; content_hash: string; created_at: string; chapter_count: number };
-type BookVersion = VersionSummary & { current: boolean; can_download: boolean; can_restore: boolean; restored_from?: number };
 type VersionRules = {
   chapter_count: number;
   source_hash: string | null;
@@ -38,26 +36,21 @@ type VersionRules = {
   chapter_rule_json: string | null;
   cleanup_rules_json: string | null;
   rule_start_ordinal: number | null;
-  restored_from: number | null;
   chapter_rule?: string | null;
   legacy_start_ordinal?: number | null;
 };
 type VersionState = BookContentIdentity & VersionRules & {
-  created_at: string;
   original_name: string | null;
   original_hash: string | null;
   epub_hash: string | null;
   file_content_hash: string | null;
 };
-type HistoricalVersion = VersionSummary & VersionRules & { original_hash: string; epub_hash: string };
 type RevisionSource = VersionState & { original_name: string; original_hash: string; epub_hash: string };
-type Restore = { target: HistoricalVersion; beforeCommit?: () => void };
 type RuleSnapshot = { settings: PreviewSettings; parsed: ParsedImport; start: number; cleanup: CleanupResult | null };
 type RevisionBase = {
   bookId: string;
   source: RevisionSource;
-  spans: SourceSpan[];
-  legacy?: { settings: PreviewSettings; encoding: ParsedImport["detected_encoding"]; start: number };
+  startLine: number;
 };
 type Task = {
   id: string;
@@ -112,11 +105,6 @@ function chapterOrdinal(value: unknown): number {
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1) {
     throw new ImportError(400, "invalid chapter ordinal");
   }
-  return value;
-}
-
-function versionNumber(value: number): number {
-  if (!Number.isSafeInteger(value) || value < 1) throw new ImportError(400, "invalid book version");
   return value;
 }
 
@@ -207,16 +195,12 @@ function publishedChapters(baseline: Pick<RuleSnapshot, "parsed" | "cleanup">, s
 }
 
 function revisionBase(bookId: string, source: RevisionSource, baseline: RuleSnapshot): RevisionBase {
-  const { start, parsed, settings } = baseline;
-  return {
-    bookId, source, spans: parsed.source_spans.slice(start - 1),
-    legacy: source.source_hash === null ? { settings, encoding: parsed.detected_encoding, start } : undefined,
-  };
+  const { start, parsed } = baseline;
+  return { bookId, source, startLine: parsed.source_spans[start - 1].start };
 }
 
 export class TxtImports {
   private readonly tasks = new Map<string, Task>();
-  private readonly restoring = new Set<string>();
   private uploads = 0;
   private trials = 0;
   private readonly db: DatabaseSync;
@@ -266,70 +250,21 @@ export class TxtImports {
     }));
   }
 
-  listVersions(bookId: string): { versions: BookVersion[]; can_revise: boolean } {
+  currentContent(bookId: string) {
     const state = this.versionState(bookId);
     if (!state) throw new ImportError(404, "book not found");
-    const can_revise = this.canRevise(state);
-    const current: BookVersion = {
-      version: state.content_version, content_hash: state.content_hash, created_at: state.created_at,
-      chapter_count: state.chapter_count, current: true, can_download: this.readableHash(state) !== null, can_restore: false,
-      ...(state.restored_from === null ? {} : { restored_from: state.restored_from }),
+    return {
+      content_version: state.content_version, chapter_count: state.chapter_count,
+      can_download: this.readableHash(state) !== null, can_revise_txt: this.canRevise(state),
     };
-    const history = this.historicalVersions(bookId, state.content_version);
-    const versions: BookVersion[] = [current, ...history.map((entry) => {
-      const { version, content_hash, created_at, chapter_count, restored_from } = entry;
-      const can_download = hasReadingFile(this.dbPath, entry.epub_hash);
-      return {
-        version, content_hash, created_at, chapter_count, current: false, can_download,
-        can_restore: can_download && can_revise && this.hasRestoreRules(state, entry),
-        ...(restored_from === null ? {} : { restored_from }),
-      };
-    })];
-    return { versions, can_revise };
   }
 
-  versionFile(bookId: string, version: number): { hash: string; title: string } {
-    version = versionNumber(version);
+  currentFile(bookId: string): { hash: string; version: number } {
     const state = this.versionState(bookId);
     if (!state) throw new ImportError(404, "book not found");
-    if (version > state.content_version) throw new ImportError(404, "book version not found");
-    const hash = version === state.content_version ? this.readableHash(state)
-      : this.historicalVersions(bookId, state.content_version, version)[0]?.epub_hash;
-    if (!hash || !hasReadingFile(this.dbPath, hash)) throw new ImportError(404, "book version reading file not found");
-    return { hash, title: getAdminBook(this.db, bookId)!.title };
-  }
-
-  async restoreVersion(admin: User, bookId: string, version: number, expectedCurrent: number, beforeCommit?: () => void): Promise<BookReceipt> {
-    version = versionNumber(version);
-    expectedCurrent = versionNumber(expectedCurrent);
-    const source = this.versionState(bookId);
-    if (!source) throw new ImportError(404, "book not found");
-    if (source.content_version !== expectedCurrent) throw new StaleRevision();
-    if (version === expectedCurrent) throw new ImportError(409, "book version is already current");
-    const target = this.historicalVersions(bookId, expectedCurrent, version)[0];
-    if (!target) throw new ImportError(404, "book version not found");
-    if (!this.canRevise(source) || !this.hasRestoreRules(source, target)) {
-      throw new ImportError(409, "book version has no usable original TXT and import rules");
-    }
-    if (!hasReadingFile(this.dbPath, target.epub_hash)) throw new ImportError(409, "historical EPUB is missing or damaged");
-    if (this.restoring.has(bookId)) throw new ImportError(409, "book version restore is busy");
-    if (this.tasks.size + this.uploads >= MAX_TASKS) throw new ImportError(429, "too many active TXT imports");
-    this.restoring.add(bookId);
-    this.uploads++;
-    let directory: string | undefined;
-    try {
-      directory = await mkdtemp(join(tmpdir(), "pbs-txt-import-"));
-      const { path } = await this.stageOriginal(directory, source.original_hash);
-      this.checkBase(bookId, source);
-      const base = revisionBase(bookId, source, await this.reproduce(path, source, readChapterText(this.db, bookId)));
-      const baseline = await this.reproduce(path, target);
-      const chapters = publishedChapters(baseline, baseline.start);
-      return await this.publishRevision(baseline, base, admin, baseline.start, chapters, { target, beforeCommit });
-    } finally {
-      this.uploads--;
-      if (directory) await discard(directory);
-      this.restoring.delete(bookId);
-    }
+    const hash = this.readableHash(state);
+    if (!hash) throw new ImportError(404, "current reading file not found");
+    return { hash, version: state.content_version };
   }
 
   async revise(admin: User, bookId: string): Promise<TxtImportPreview> {
@@ -450,7 +385,7 @@ export class TxtImports {
     try {
       const parsed = sameParsing(settings, task.settings) ? task.parsed : await this.parse(task.path, settings);
       const startOrdinal = task.base && parsed.source_spans.length
-        ? chapterAtLine(parsed.source_spans, task.base.spans[0].start) : 1;
+        ? chapterAtLine(parsed.source_spans, task.base.startLine) : 1;
       const ordinal = requested !== null && requested <= parsed.chapters.length ? requested : startOrdinal;
       const cleanup = await this.clean(parsed, settings, ordinal);
       const revision = task.revision + 1;
@@ -539,10 +474,9 @@ export class TxtImports {
 
   private versionState(bookId: string): VersionState | undefined {
     return this.db.prepare(`SELECT b.content_version, b.content_hash, b.chapter_rule,
-      COALESCE(s.created_at, b.created_at) AS created_at,
       (SELECT COUNT(*) FROM chapters c WHERE c.book_id = b.id) AS chapter_count,
       f.original_name, f.original_hash, f.epub_hash, f.content_hash AS file_content_hash,
-      s.source_hash, s.encoding, s.chapter_rule_json, s.cleanup_rules_json, s.start_ordinal AS rule_start_ordinal, s.restored_from,
+      s.source_hash, s.encoding, s.chapter_rule_json, s.cleanup_rules_json, s.start_ordinal AS rule_start_ordinal,
       (SELECT r.start_ordinal FROM txt_import_receipts r WHERE r.book_id = b.id AND r.version = 1
         ORDER BY r.rowid LIMIT 1) AS legacy_start_ordinal
       FROM books b LEFT JOIN reading_files f ON f.book_id = b.id
@@ -550,28 +484,9 @@ export class TxtImports {
       WHERE b.id = ?`).get(bookId) as VersionState | undefined;
   }
 
-  private historicalVersions(bookId: string, current: number, version?: number): HistoricalVersion[] {
-    return this.db.prepare(`SELECT v.version, v.content_hash, v.created_at, v.chapter_count, v.original_hash, v.epub_hash,
-      s.source_hash, s.encoding, s.chapter_rule_json, s.cleanup_rules_json, s.start_ordinal AS rule_start_ordinal, s.restored_from
-      FROM txt_book_versions v LEFT JOIN txt_import_rule_sets s ON s.book_id = v.book_id AND s.version = v.version
-      WHERE v.book_id = ? AND v.version < ? ${version === undefined ? '' : 'AND v.version = ?'} ORDER BY v.version DESC`)
-      .all(bookId, current, ...(version === undefined ? [] : [version])) as HistoricalVersion[];
-  }
-
   private readableHash(state: VersionState): string | null {
     return state.file_content_hash === state.content_hash && state.epub_hash && hasReadingFile(this.dbPath, state.epub_hash)
       ? state.epub_hash : null;
-  }
-
-  private hasRestoreRules(source: RevisionSource, target: HistoricalVersion): boolean {
-    if (target.original_hash !== source.original_hash || target.source_hash !== target.original_hash) return false;
-    try {
-      storedSettings(target);
-      return true;
-    } catch (error) {
-      if (error instanceof ImportError) return false;
-      throw error;
-    }
   }
 
   private async stageOriginal(directory: string, hash: string): Promise<{ path: string; size: number }> {
@@ -608,7 +523,7 @@ export class TxtImports {
     }
   }
 
-  private async reproduce(path: string, state: VersionRules, current?: ReturnType<typeof readChapterText>): Promise<RuleSnapshot> {
+  private async reproduce(path: string, state: VersionRules, current: ReturnType<typeof readChapterText>): Promise<RuleSnapshot> {
     const { settings, start } = storedSettings(state);
     const candidates = [settings];
     if (state.source_hash === null) {
@@ -625,11 +540,11 @@ export class TxtImports {
       const cleanup = await this.clean(parsed, candidate, start);
       if (cleanup?.error) continue;
       const chapters = cleanup?.chapters ?? parsed.chapters;
-      if (chapters.length === parsed.chapters.length && (!current || sameChapterText(chapters.slice(start - 1), current))) {
+      if (chapters.length === parsed.chapters.length && sameChapterText(chapters.slice(start - 1), current)) {
         return { parsed, cleanup, settings: { ...candidate, encoding: parsed.detected_encoding! }, start };
       }
     }
-    throw new ImportError(409, `stored TXT and rules cannot reproduce the ${current ? "current" : "historical"} chapters`);
+    throw new ImportError(409, "stored TXT and rules cannot reproduce the current chapters");
   }
 
   private async clean(parsed: ParsedImport, settings: PreviewSettings, ordinal: number): Promise<CleanupResult | null> {
@@ -685,7 +600,7 @@ export class TxtImports {
     if ("chapters" in body || "cleanup_rules" in body) throw new ImportError(400, "confirm uses the previewed chapters and rules");
     const start = body.start_ordinal === undefined ? task.startOrdinal : chapterOrdinal(body.start_ordinal);
     const chapters = publishedChapters(task, start);
-    if (task.base) return this.publishRevision({ ...task, receipt: task }, task.base, admin, start, chapters);
+    if (task.base) return this.publishRevision(task, task.base, admin, start, chapters);
     let input;
     try {
       input = parseBookInput({
@@ -723,44 +638,30 @@ export class TxtImports {
   }
 
   private async publishRevision(
-    publication: Pick<Task, "settings" | "parsed"> & { receipt?: Pick<Task, "id" | "owner" | "revision"> },
-    base: RevisionBase, admin: User, start: number, chapters: ParsedChapter[], restore?: Restore,
+    publication: Task, base: RevisionBase, admin: User, start: number, chapters: ParsedChapter[],
   ): Promise<BookReceipt> {
     const { bookId, source } = base;
-    const checkBase = () => {
-      this.checkBase(bookId, source);
-      if (restore && !isDeepStrictEqual(
-        this.historicalVersions(bookId, source.content_version, restore.target.version)[0], restore.target,
-      )) throw new ImportError(409, "historical book version changed");
-    };
-    checkBase();
+    this.checkBase(bookId, source);
     const book = getAdminBook(this.db, bookId)!;
-    // Keep the prepared restore artifact stable across retries from the same
-    // book state, including retries where the commit hook rejected publication.
     const epubBook = {
       id: bookId, title: book.title, author: book.author, language: book.language,
-      updatedAt: restore ? book.updatedAt : new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
     };
-    const historical = restore ? { path: readingFilePath(this.dbPath, restore.target.epub_hash), hash: restore.target.epub_hash } : undefined;
     const [epub, previousFileIntact, originalIntact] = await Promise.all([
-      workInThread<EpubResult>({ action: "epub", book: epubBook, chapters, historical }),
+      workInThread<Uint8Array>({ action: "epub", book: epubBook, chapters }),
       verifyReadingFile(this.dbPath, source.epub_hash),
       verifyReadingFile(this.dbPath, source.original_hash),
     ]);
     if (!previousFileIntact) throw new ImportError(409, "current EPUB is missing or damaged");
     if (!originalIntact) throw new ImportError(409, "stored original TXT is missing or damaged");
-    if ("error" in epub) throw new ImportError(409, epub.error);
-    checkBase();
+    this.checkBase(bookId, source);
+    queuePendingReadingFile(this.db, createHash("sha256").update(epub).digest("hex"));
     const epubHash = await saveReadingFile(this.dbPath, epub);
-    const spans = publication.parsed.source_spans.slice(start - 1);
     const version = source.content_version + 1;
     const chapterRule = rawChapterRule(publication.settings.chapter_rule);
 
-    // Files are durable before the transaction exposes them. Reauthorize before
-    // the transaction so the hook can use the database without a write lock.
-    restore?.beforeCommit?.();
     return withImmediateTransaction(this.db, () => {
-      checkBase();
+      this.checkBase(bookId, source);
       if (!hasReadingFiles(this.dbPath, source.original_hash, epubHash)) throw new ImportError(409, 'reading files changed; retry confirmation');
       const current = getAdminBook(this.db, bookId)!;
       if (book.title !== current.title || book.author !== current.author || book.language !== current.language) {
@@ -777,63 +678,22 @@ export class TxtImports {
         .run(version, contentHash, chapterRule, now, bookId, source.content_version, source.content_hash);
       if (written.changes !== 1) throw new StaleRevision();
 
-      this.archiveVersion(bookId, source, previousChapters.length);
       if (contentChanged) replaceBookChapters(this.db, bookId, chapters);
       this.db.prepare("UPDATE reading_files SET epub_hash = ?, content_hash = ? WHERE book_id = ?")
         .run(epubHash, contentHash, bookId);
-      this.migrateProgress(bookId, base.spans, previousChapters, spans, chapters);
-      if (base.legacy) {
-        const { settings, encoding, start: oldStart } = base.legacy;
-        // Zero denotes a legacy receipt whose preview revision was never stored.
-        this.writeRuleSet(bookId, source.content_version, 0, source.original_hash, settings, encoding, oldStart, source.created_at);
-      }
-      const restoredFrom = restore?.target.version ?? null;
-      const { receipt, settings, parsed } = publication;
-      this.writeRuleSet(bookId, version, receipt?.revision ?? 0, source.original_hash, settings, parsed.detected_encoding, start, now, restoredFrom);
-      if (receipt) this.writeReceipt(receipt, bookId, current.title, current.enabled, start, version);
+      retainPublishedFile(this.db, epubHash);
+      if (epubHash !== source.epub_hash) queuePendingReadingFile(this.db, source.epub_hash);
+      const { revision, settings, parsed } = publication;
+      this.writeRuleSet(bookId, version, revision, source.original_hash, settings, parsed.detected_encoding, start, now);
+      this.writeReceipt(publication, bookId, current.title, current.enabled, start, version);
       recordAudit(this.db, {
         actor_id: admin.id, actor_username: admin.username,
-        action: restore ? "admin.import.restore_version" : "admin.import.publish_revision",
+        action: "admin.import.publish_revision",
         target: bookId, outcome: "success",
-        detail: `version=${version} chapters=${chapters.length}${restore ? ` source_version=${restoredFrom}` : ""}`,
+        detail: `version=${version} chapters=${chapters.length}`,
       });
       return { id: bookId, title: current.title, enabled: current.enabled, start_ordinal: start, version };
     });
-  }
-
-  private archiveVersion(bookId: string, source: RevisionSource, chapterCount: number): void {
-    const jobs = this.db.prepare("SELECT * FROM analysis_jobs WHERE book_id = ? AND content_hash = ?").all(bookId, source.content_hash);
-    const ready = jobs.some((job) => job.status === "ready");
-    const characters = ready ? this.db.prepare("SELECT * FROM analysis_characters WHERE book_id = ?").all(bookId) : [];
-    const segments = ready ? this.db.prepare("SELECT * FROM analysis_segments WHERE book_id = ?").all(bookId) : [];
-    const analysis = jobs.length ? JSON.stringify({ jobs, characters, segments }) : null;
-    this.db.prepare(`INSERT INTO txt_book_versions
-      (book_id, version, content_hash, original_hash, epub_hash, chapter_count, created_at, analysis_json)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
-      .run(bookId, source.content_version, source.content_hash, source.original_hash, source.epub_hash, chapterCount, source.created_at, analysis);
-  }
-
-  private migrateProgress(
-    bookId: string, previousSpans: SourceSpan[], previousChapters: ReturnType<typeof readChapterText>,
-    spans: SourceSpan[], chapters: ParsedChapter[],
-  ): void {
-    const progress = this.db.prepare("SELECT user_id, chapter FROM user_progress WHERE book_id = ?").all(bookId);
-    const retain = this.db.prepare("UPDATE user_progress SET revision = revision + 1 WHERE user_id = ? AND book_id = ?");
-    const reset = this.db.prepare(`UPDATE user_progress SET chapter = ?, position = 0, cfi = NULL, revision = revision + 1
-      WHERE user_id = ? AND book_id = ?`);
-    for (const row of progress) {
-      const ordinal = Number(row.chapter);
-      const previousSpan = previousSpans[ordinal - 1];
-      const previousChapter = previousChapters[ordinal - 1];
-      const target = previousSpan ? chapterAtLine(spans, previousSpan.start) : ordinal < 1 ? 1 : chapters.length;
-      const chapter = chapters[target - 1];
-      if (ordinal === target && previousSpan?.start === spans[target - 1].start
-        && previousChapter && previousChapter.title === chapter.title && previousChapter.text === chapter.text) {
-        retain.run(row.user_id, bookId);
-      } else {
-        reset.run(target, row.user_id, bookId);
-      }
-    }
   }
 
   private writeReceipt(task: Pick<Task, "id" | "owner">, bookId: string, title: string, enabled: boolean, start: number, version: number): void {
@@ -843,13 +703,13 @@ export class TxtImports {
 
   private writeRuleSet(
     bookId: string, version: number, revision: number, sourceHash: string, settings: PreviewSettings,
-    encoding: ParsedImport["detected_encoding"], start: number, now: string, restoredFrom: number | null = null,
+    encoding: ParsedImport["detected_encoding"], start: number, now: string,
   ): void {
     this.db.prepare(`INSERT INTO txt_import_rule_sets
-      (book_id, version, preview_revision, source_hash, encoding, chapter_rule_json, cleanup_rules_json, start_ordinal, created_at, restored_from)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      (book_id, version, preview_revision, source_hash, encoding, chapter_rule_json, cleanup_rules_json, start_ordinal, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
       .run(bookId, version, revision, sourceHash, encoding, JSON.stringify(settings.chapter_rule),
-        JSON.stringify(settings.cleanup_rules), start, now, restoredFrom);
+        JSON.stringify(settings.cleanup_rules), start, now);
   }
 }
 

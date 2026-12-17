@@ -1,9 +1,10 @@
 import '@/utils/polyfill';
 import Head from 'next/head';
+import { useRouter } from 'next/router';
 import { Button, Input, Select } from '@headlessui/react';
 import { BookOpen, ChevronLeft, ChevronRight, CircleUserRound, ListFilter, Search, X } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
-import { ShelfBookCover, type ShelfCoverLoader } from '@/components/privateBookshelf/ShelfBookCover';
+import { ShelfBookCover, scopeShelfCover, type ShelfCoverLoader } from '@/components/privateBookshelf/ShelfBookCover';
 import { ShelfBookDetail } from '@/components/privateBookshelf/ShelfBookDetail';
 import { ShelfFeatured } from '@/components/privateBookshelf/ShelfFeatured';
 import { ShelfAccountLinks, ShelfSettings } from '@/components/privateBookshelf/ShelfSettings';
@@ -12,7 +13,7 @@ import {
   PrivateBookshelfApi, ApiError, loadHostConfig, saveHostConfig, loadSession, saveSession,
   clearSession, saveCurrentUser, loadCurrentUser, type Book, type Capabilities, type PublicUser, type Session,
 } from '@/services/privateBookshelf';
-import { useNowPlaying } from '@/services/privateBookshelf/playbackNavigation';
+import { nowPlaying as getNowPlaying, useNowPlaying } from '@/services/privateBookshelf/playbackNavigation';
 import { isPrivateReader, privateReaderUrl, privateShelfUrl } from '@/services/privateBookshelf/readerHost';
 
 type Stage = 'loading' | 'setup' | 'login' | 'ready';
@@ -42,6 +43,7 @@ function isCurrentShelfSession(baseUrl: string, shelfSession: Session) {
 }
 
 export default function PrivateBookshelfHome() {
+  const router = useRouter();
   const [stage, setStage] = useState<Stage>('loading');
   const [baseUrl, setBaseUrl] = useState('');
   const [baseUrlInput, setBaseUrlInput] = useState('');
@@ -67,20 +69,28 @@ export default function PrivateBookshelfHome() {
   const searchField = useRef<HTMLInputElement>(null);
   const settingsDialog = useRef<HTMLDialogElement>(null);
   const nowPlaying = useNowPlaying();
+  const loginId = booksSession?.loginId;
+  const legacyLogin = loginId ? undefined : booksSession?.refreshToken;
+
+  const getShelfSession = useCallback(() => {
+    if (loadHostConfig()?.baseUrl !== baseUrl) return null;
+    const current = loadSession();
+    if (!current) return null;
+    return (loginId ? current.loginId === loginId : current.refreshToken === legacyLogin) ? current : null;
+  }, [baseUrl, loginId, legacyLogin]);
 
   const api = useMemo(() => {
     if (!baseUrl) return null;
-    const getSession = () => loadHostConfig()?.baseUrl === baseUrl ? loadSession() : null;
     return new PrivateBookshelfApi({
       host: { baseUrl },
-      session: getSession,
+      session: getShelfSession,
       onSessionRefreshed: (session) => {
-        if (!getSession()) return;
+        if (!getShelfSession()) return;
         saveSession(session);
         setBooksSession(session);
       },
     });
-  }, [baseUrl]);
+  }, [baseUrl, getShelfSession]);
 
   useEffect(() => {
     const host = loadHostConfig();
@@ -122,12 +132,11 @@ export default function PrivateBookshelfHome() {
     let active = true;
     setBooksLoading(true);
     setBooksError('');
-    const attemptedSession = loadSession();
+    const attemptedSession = getShelfSession();
     api.books().then((result) => {
-      const session = loadSession();
-      if (!active || !session || loadHostConfig()?.baseUrl !== baseUrl ||
-          (attemptedSession?.loginId && session.loginId !== attemptedSession.loginId)) return;
-      if (nowPlaying && !result.some(book => book.id === nowPlaying.bookId)) {
+      if (!active || !getShelfSession()) return;
+      const playing = getNowPlaying();
+      if (playing && !result.some(book => book.id === playing.bookId)) {
         window.dispatchEvent(new Event('pbs:replace'));
       }
       setBooks(result);
@@ -135,7 +144,8 @@ export default function PrivateBookshelfHome() {
     }).catch((error) => {
       if (!active) return;
       if (error instanceof ApiError && error.status === 401) {
-        const currentSession = loadSession();
+        const currentSession = getShelfSession();
+        if (!currentSession) return;
         if (currentSession && currentSession.refreshToken !== attemptedSession?.refreshToken) {
           setBooksAttempt((attempt) => attempt + 1);
           return;
@@ -154,16 +164,25 @@ export default function PrivateBookshelfHome() {
       if (active) setBooksLoading(false);
     });
     return () => { active = false; };
-  }, [api, baseUrl, stage, booksAttempt]);
+  }, [api, getShelfSession, stage, booksAttempt]);
 
+  const canPrefetchReader = isPrivateReader && stage === 'ready' && books.length > 0;
+  useEffect(() => {
+    if (!canPrefetchReader) return;
+    // Preload the reader's public route assets while the user browses the shelf.
+    void router.prefetch('/reader').catch(() => {});
+  }, [canPrefetchReader, router]);
+
+  const coverScope = JSON.stringify(books.filter(book => book.has_cover).map(book => book.id).sort());
   const loadCover = useMemo<ShelfCoverLoader | undefined>(() => {
-    if (!api || !booksSession) return undefined;
-    return async (id, signal) => {
-      if (!isCurrentShelfSession(baseUrl, booksSession)) return null;
+    if (!api || (!loginId && !legacyLogin)) return undefined;
+    // The loader identity also changes when the authorized cover set changes.
+    return scopeShelfCover(async (id, signal) => {
+      if (!getShelfSession()) return null;
       const blob = await api.bookCover(id, signal);
-      return isCurrentShelfSession(baseUrl, booksSession) ? blob : null;
-    };
-  }, [api, baseUrl, booksSession]);
+      return getShelfSession() ? blob : null;
+    }, baseUrl, loginId);
+  }, [api, baseUrl, getShelfSession, loginId, legacyLogin, coverScope]);
 
   useEffect(() => {
     if (!booksSession) return;
@@ -189,8 +208,12 @@ export default function PrivateBookshelfHome() {
       setBooksAttempt((attempt) => attempt + 1);
     };
     window.addEventListener('storage', syncSession);
+    window.addEventListener('pbs:session', syncSession);
     syncSession();
-    return () => window.removeEventListener('storage', syncSession);
+    return () => {
+      window.removeEventListener('storage', syncSession);
+      window.removeEventListener('pbs:session', syncSession);
+    };
   }, [baseUrl, booksSession]);
 
   const recentKey = isPrivateReader && user ? `private-bookshelf:recent:${JSON.stringify([baseUrl, user.id])}` : '';
@@ -280,6 +303,11 @@ export default function PrivateBookshelfHome() {
     setSettingsOpen(true);
   };
   const reloadBooks = useCallback(() => setBooksAttempt((attempt) => attempt + 1), []);
+  const removeBook = useCallback((id: string) => {
+    if (!getShelfSession()) return;
+    setBooks(current => current.filter(book => book.id !== id));
+    if (getNowPlaying()?.bookId === id) window.dispatchEvent(new Event('pbs:replace'));
+  }, [getShelfSession]);
   const categories = useMemo(() => {
     const names = new Map<string, string>();
     for (const book of books) {
@@ -367,14 +395,16 @@ export default function PrivateBookshelfHome() {
             </section>
           )}
           {ready && detailId && api && booksSession && (
-            <ShelfBookDetail key={JSON.stringify([baseUrl, booksSession.loginId ?? user?.id, detailId])}
+            <ShelfBookDetail key={detailId}
               bookId={detailId} api={api} loadCover={loadCover} readerHref={bookUrl(detailId)} resumeAvailable={isPrivateReader}
-              onOpen={() => rememberBook(detailId)} onSessionExpired={reloadBooks} />
+              nowPlaying={nowPlaying?.bookId === detailId ? nowPlaying : null} isCurrent={getShelfSession}
+              onOpen={() => rememberBook(detailId)} onSessionExpired={reloadBooks} onUnavailable={removeBook} />
           )}
           {ready && !detailId && (
             <section aria-labelledby='books-heading'>
               {featured && api && <ShelfFeatured key={JSON.stringify([recentKey, featured.id])} book={featured}
-                api={api} loadCover={loadCover} nowPlaying={playingBook ? nowPlaying : null}
+                api={api} loadCover={loadCover} nowPlaying={playingBook ? nowPlaying : null} isCurrent={getShelfSession}
+                onSessionExpired={reloadBooks} onUnavailable={removeBook}
                 readerHref={bookUrl(featured.id)} onOpen={() => rememberBook(featured.id)} />}
               <div className={s['listHeading']}>
                 <h2 id='books-heading' aria-label='可读书籍'>

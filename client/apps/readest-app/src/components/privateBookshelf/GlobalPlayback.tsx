@@ -1,4 +1,4 @@
-import { useContext, useEffect, useRef, useState } from 'react';
+import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Menu, MenuButton, MenuItem, MenuItems } from '@headlessui/react';
 import { AudioLines, ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, CircleStop, Ellipsis, Moon, StepForward } from 'lucide-react';
@@ -15,9 +15,13 @@ import { useMiniPlayerPosition } from '@/app/reader/components/tts/useMiniPlayer
 import { useCountdownLabel } from '@/app/reader/components/tts/useCountdownLabel';
 import type { Insets } from '@/types/misc';
 import { formatCompactTime } from '@/utils/time';
-import { ShelfBookCover } from './ShelfBookCover';
+import { ShelfBookCover, scopeShelfCover } from './ShelfBookCover';
+import { loadHostConfig } from '@/services/privateBookshelf/config';
+import { loadSession } from '@/services/privateBookshelf/session';
 import { privateReaderBooks, type PrivateReaderBook } from '@/services/privateBookshelf/readerHost';
-import { PlaybackAway, publishPlayback, returnToReading, takeNarrationRequest, saveCompanion, nowPlaying } from '@/services/privateBookshelf/playbackNavigation';
+import {
+  nowPlaying, notifyPositionSave, PlaybackAway, publishPlayback, readingSessionGuard, playbackHost, playbackPortal, returnToReading, type NowPlaying,
+} from '@/services/privateBookshelf/playbackNavigation';
 import { bindNarration, cancelPreview } from '@/services/privateBookshelf/previewAudio';
 
 type Transport = ReturnType<typeof useTTSControl>;
@@ -28,20 +32,57 @@ type Props = { bookKey: string; tts: Transport; mounted: boolean; visible: boole
 export function GlobalPlayback({ bookKey, tts, mounted, visible, gridInsets, expand, stop }: Props) {
   const entry = privateReaderBooks.get(getBookHashFromKey(bookKey));
   const progress = useBookProgress(bookKey);
-  const chapter = progress?.sectionLabel || (progress ? '第 ' + (progress.index + 1) + ' 章' : '');
   const { showIndicator, isPlaying, isWaiting } = tts;
+  const away = useContext(PlaybackAway);
+  useLayoutEffect(() => {
+    if (!away || !entry || !showIndicator) return;
+    const host = playbackHost();
+    const viewport = host.visualViewport;
+    if (!viewport) return;
+    const style = host.document.documentElement.style;
+    const measure = () => {
+      if (viewport.height <= 0) return;
+      style.setProperty('--pbs-companion-viewport-top', `${viewport.offsetTop}px`);
+      style.setProperty('--pbs-companion-viewport-height', `${viewport.height}px`);
+    };
+    measure();
+    viewport.addEventListener('resize', measure);
+    viewport.addEventListener('scroll', measure);
+    host.addEventListener('resize', measure);
+    return () => {
+      viewport.removeEventListener('resize', measure);
+      viewport.removeEventListener('scroll', measure);
+      host.removeEventListener('resize', measure);
+      style.removeProperty('--pbs-companion-viewport-top');
+      style.removeProperty('--pbs-companion-viewport-height');
+    };
+  }, [away, entry, showIndicator]);
+  const [listeningIndex, setListeningIndex] = useState<number>();
+  const sectionIndex = listeningIndex ?? progress?.index;
+  const chapterOrdinal = sectionIndex === undefined ? undefined : sectionIndex + 1;
+  const matchingTitle = progress?.index === sectionIndex ? progress?.sectionLabel : undefined;
+  const chapter = matchingTitle || (chapterOrdinal ? `第 ${chapterOrdinal} 章` : '');
+  const published = useRef<NowPlaying | null>(null);
   const controls = useRef({ tts, expand, stop });
   controls.current = { tts, expand, stop };
-  const ready = useReaderStore(state => state.viewStates[bookKey]?.inited);
   useEffect(() => {
-    if (entry && ready && progress?.range && takeNarrationRequest(entry.bookId)) {
-      void eventDispatcher.dispatch('tts-speak', { bookKey });
+    if (!showIndicator) {
+      setListeningIndex(undefined);
+      return;
     }
-  }, [bookKey, entry, ready, progress]);
+    const update = ({ detail }: CustomEvent<{ bookKey: string; sectionIndex: number; kind: string }>) => {
+      if (detail.bookKey === bookKey && detail.kind === 'sentence' && detail.sectionIndex >= 0) {
+        setListeningIndex(detail.sectionIndex);
+      }
+    };
+    eventDispatcher.on('tts-position', update);
+    return () => eventDispatcher.off('tts-position', update);
+  }, [bookKey, showIndicator]);
   useEffect(() => {
     if (!entry || !showIndicator) return;
-    publishPlayback({ bookId: entry.bookId, title: entry.book.title, chapter, playing: isPlaying || isWaiting });
-  }, [entry, showIndicator, chapter, isPlaying, isWaiting]);
+    published.current = { bookId: entry.bookId, title: entry.book.title, chapter, chapterOrdinal, playing: isPlaying || isWaiting };
+    publishPlayback(published.current);
+  }, [entry, showIndicator, chapter, chapterOrdinal, isPlaying, isWaiting]);
   useEffect(() => {
     if (!entry || !showIndicator) return;
     const onExpand = () => controls.current.expand();
@@ -68,23 +109,20 @@ export function GlobalPlayback({ bookKey, tts, mounted, visible, gridInsets, exp
     window.addEventListener('pbs:replace', onStop);
     return () => {
       unbind();
-      const snapshot = nowPlaying();
-      // Stop sound synchronously. Keep the host until its final writes have
-      // settled, including a second book's last page when a timer fires.
-      const companion = document.querySelector<HTMLIFrameElement>('iframe[data-pbs-companion]');
-      void Promise.allSettled([entry.saveBeforeSwitch(), saveCompanion(companion?.contentWindow)]).then(() => {
-        if (snapshot === nowPlaying()) publishPlayback(null);
-      });
       window.removeEventListener('pbs:focus-reading', focusReading);
       window.removeEventListener('pbs:expand', onExpand);
       window.removeEventListener('pbs:replace', onStop);
+      const snapshot = published.current;
+      notifyPositionSave(() => entry.saveBeforeSwitch());
+      if (!snapshot || snapshot !== nowPlaying()) return;
+      if (snapshot === nowPlaying()) publishPlayback(null);
     };
   }, [entry, bookKey, showIndicator]);
   if (!mounted || !entry || !showIndicator) return null;
   return createPortal(
     <PlaybackBar bookKey={bookKey} tts={tts} visible={visible} gridInsets={gridInsets}
       expand={expand} stop={stop} entry={entry} chapter={chapter} />,
-    document.body,
+    playbackPortal(away),
   );
 }
 
@@ -92,7 +130,31 @@ type BarProps = Omit<Props, 'mounted'> & { entry: PrivateReaderBook; chapter: st
 
 function PlaybackBar({ bookKey, tts, entry, chapter, visible, gridInsets, expand, stop }: BarProps) {
   const away = useContext(PlaybackAway);
+  const bar = useRef<HTMLElement>(null);
+  useLayoutEffect(() => {
+    const dock = bar.current;
+    if (!away || !dock) return;
+    const style = dock.ownerDocument.documentElement.style;
+    const measure = () => {
+      style.setProperty('--pbs-companion-dock-height', `${dock.getBoundingClientRect().height}px`);
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(dock, { box: 'border-box' });
+    return () => {
+      observer.disconnect();
+      style.removeProperty('--pbs-companion-dock-height');
+    };
+  }, [away]);
   const { bottomOffset, safeAreaMargin } = useMiniPlayerPosition(bookKey, gridInsets);
+  const loadCover = useMemo(() => {
+    const isCurrent = readingSessionGuard();
+    return scopeShelfCover(async (id, signal) => {
+      if (!entry.active || !isCurrent()) return null;
+      const blob = await entry.loadCover(id, signal);
+      return entry.active && isCurrent() ? blob : null;
+    }, loadHostConfig()?.baseUrl, loadSession()?.loginId);
+  }, [entry]);
   const { isPlaying, isWaiting } = tts;
   const [focused, setFocused] = useState(false);
   const timer = useCountdownLabel(tts.timeoutTimestamp);
@@ -111,7 +173,7 @@ function PlaybackBar({ bookKey, tts, entry, chapter, visible, gridInsets, expand
   const toggle = isPlaying || isWaiting ? '暂停朗读' : '继续朗读';
   return <Menu as='div'>
     {({ open }) => (
-      <section aria-label='正在收听' data-testid='global-player' className='pbs-player'
+      <section ref={bar} aria-label='正在收听' data-testid='global-player' className='pbs-player'
         data-reading={!away || undefined}
         inert={!(visible || focused || open)}
         onFocusCapture={() => setFocused(true)}
@@ -120,7 +182,7 @@ function PlaybackBar({ bookKey, tts, entry, chapter, visible, gridInsets, expand
         }}
         style={away ? undefined : { bottom: bottomOffset + safeAreaMargin }}>
         <button type='button' className='pbs-art' aria-label='回到正在朗读的位置' onClick={() => returnToReading()}>
-          <ShelfBookCover bookId={entry.bookId} title={title} loadCover={entry.loadCover} />
+          <ShelfBookCover bookId={entry.bookId} title={title} loadCover={loadCover} />
         </button>
         <button type='button' className='pbs-track' aria-label={'展开播放器 · ' + title} onClick={expand}>
           <strong className='truncate'>{title}</strong>

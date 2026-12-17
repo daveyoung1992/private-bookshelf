@@ -71,7 +71,7 @@ test('Reader plays two pre-generated cast chapters as real virtual WAVs', { time
   const providerCalls = calls.slice();
   const usageBefore = listTtsAttemptUsage(app.db).summary.requests;
   const playbackPath = `${bookPath}/playback-sessions`;
-  const progress = () => app.db.prepare('SELECT chapter, cfi, revision FROM user_progress WHERE user_id = ? AND book_id = ?')
+  const progress = () => app.db.prepare('SELECT chapter, cfi FROM user_progress WHERE user_id = ? AND book_id = ?')
     .get(owner.id, book.id);
 
   const browser = await launchBrowser();
@@ -315,7 +315,7 @@ test('Reader plays two pre-generated cast chapters as real virtual WAVs', { time
     assert.equal(responses.filter(({ pathname }) => pathname === sessions[1].audio_path).length, 0);
     const saved = progress();
     assert.equal(saved?.chapter, 2);
-    assert.ok(saved.revision >= 1);
+    assert.match(saved.cfi, /^epubcfi\(/);
     const anchor = await page.locator('foliate-view').evaluate((view, cfi) => {
       const { index, anchor } = view.resolveCFI(cfi);
       const { doc } = view.renderer.getContents().find((item) => item.index === index);

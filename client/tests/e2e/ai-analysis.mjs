@@ -68,11 +68,13 @@ try {
   const page = await browser.newPage({ viewport: { width: 1250, height: 910 }, locale: 'zh-CN' });
   page.setDefaultTimeout(12_000);
   const origins = new Set();
+  const jobViews = [];
   const errors = [];
   page.on('pageerror', (error) => errors.push(error.message));
   page.on('request', (request) => {
     const url = new URL(request.url());
     if (/^https?:$/.test(url.protocol)) origins.add(url.origin);
+    if (request.method() === 'GET' && /^\/api\/admin\/ai\/jobs\/[^/]+$/.test(url.pathname)) jobViews.push(url.searchParams.get('view'));
   });
   const button = (name) => page.getByRole('button', { name, exact: true });
   const link = (name) => page.getByRole('link', { name, exact: true });
@@ -108,19 +110,25 @@ try {
     ['probe', 'story-test'], ['chapter', 'story-test'], ['chapter', 'story-backup'],
   ], 'the next chapter call after a 503 must use the second model');
   await link('最近使用 local-test / story-backup').first().waitFor();
+  assert.ok(jobViews.includes('status') && jobViews.includes('page'));
+  assert.ok(!jobViews.includes('review') && !jobViews.includes(null));
+  await button('开始复核').click();
   const characters = page.getByRole('combobox', { name: /选择人物/ });
   await characters.selectOption({ label: '小猫' });
   await page.getByLabel('姓名', { exact: true }).fill('小猫咪');
   await characters.selectOption({ label: '小家伙' });
+  await button('刷新结果').click();
   await page.getByRole('combobox', { name: /将当前人物合并到/ }).selectOption({ label: '小猫咪' });
+  assert.equal(jobViews.filter((view) => view === 'review').length, 1);
   await button('保存复核草稿').click();
   await page.getByText('复核草稿已保存。', { exact: true }).waitFor();
   await button('确认人物复核').click();
   await page.getByText('人物复核已确认。', { exact: true }).waitFor();
   await page.reload();
   await page.getByText('已确认', { exact: true }).waitFor();
-  assert.equal(await page.getByLabel('姓名', { exact: true }).inputValue(), '小猫咪');
   assert.equal(await characters.locator('option').count(), 1);
+  await button('开始复核').click();
+  assert.equal(await page.getByLabel('姓名', { exact: true }).inputValue(), '小猫咪');
   assert.equal(await page.getByLabel('别名（每行一个）').inputValue(), '小家伙');
   await page.screenshot({ path: '/tmp/pbs-ai-analysis.png', fullPage: true });
   await link('AI 供应商').click();

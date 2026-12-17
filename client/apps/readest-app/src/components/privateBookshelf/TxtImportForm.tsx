@@ -36,7 +36,7 @@ function importError(error: unknown, operation: string, revising: boolean) {
   if (revising) {
     if (status === 400) return `${operation}失败，请检查预览设置。`;
     if (status === 404) return '预览已失效。请退出本次编辑，再从原件重新清理。';
-    if (status === 409 && error instanceof ApiError && error.message === 'book content version changed') {
+    if (status === 409 && error instanceof ApiError && error.message.startsWith('book content version changed')) {
       return '当前正文版本已变化。请退出本次编辑，再基于最新版本重新清理。';
     }
     if (status === 409) return '预览正在处理或书籍有更新，请稍后重试。若当前版本已变化，请退出本次编辑后重新清理。';
@@ -275,12 +275,11 @@ export function TxtImportForm({ api, disabled, initialPreview: initial, review, 
                   {previewReady && !trialReady && <p>请先试跑清理并核对正文，再发布新版本。</p>}
                   <ConfirmAction key={`${preview.revision}:${startOrdinal}`} label='发布新正文' confirm='确认发布'
                     disabled={busy || !previewReady || !trialReady} onConfirm={confirmRevision}>
-                    发布后，阅读正文、目录和单音色朗读会切换到新版。受正文改动影响的阅读进度可能回到章首，分角色朗读可能需要重新分析与配置。
-                    原始 TXT、现有阅读授权和上架状态都会保留。
+                    试跑通过的清理结果将替换当前正文和目录。受影响的续读位置可能调整，分角色朗读可能需要重新分析。原始 TXT 会保留。
                   </ConfirmAction>
                   {pending === '确认发布' && <p role='status'>正在发布新版正文…</p>}
                   {error?.publishing && <p role='alert'>{confirmationUncertain
-                    ? '暂未确认发布结果。请用同一预览重试确认发布，或退出后查看版本记录。' : error.message}</p>}
+                    ? '暂未确认发布结果。请用同一预览重试确认发布，或退出后查看当前正文。' : error.message}</p>}
                 </>}
               </div>
             </>

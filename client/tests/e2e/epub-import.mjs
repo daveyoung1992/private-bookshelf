@@ -7,6 +7,7 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createApp } from '../../../server/src/app.ts';
+import { readEpubZip } from '../../../server/src/epub-zip.ts';
 import { epubFixture } from '../../../server/test/epub-fixture.ts';
 import { launchBrowser } from './_launch.mjs';
 
@@ -106,11 +107,24 @@ try {
   assert.match(speech.request().postDataJSON().book_id, /^book-/);
   assert.match(speech.headers()['content-type'], /^audio\//);
 
+  const progress = () => db.prepare(`SELECT p.chapter, p.position, p.cfi, p.revision, p.updated_at
+    FROM user_progress p JOIN users u ON p.user_id = u.id WHERE u.username = ?`).get(readerName);
+  const saved = reader.waitForResponse((response) => response.url().endsWith('/progress') && response.status() === 200 &&
+    response.request().method() === 'PUT' && response.request().postDataJSON().chapter === 2);
+  await reader.locator('foliate-view').evaluate((view) => view.goTo(1));
+  assert.equal(Object.hasOwn((await saved).request().postDataJSON(), 'content_version'), false);
+  assert.equal(progress().chapter, 2);
+
   const adminButton = (name) => admin.getByRole('button', { name, exact: true });
+  async function downloadCurrent() {
+    const [file] = await Promise.all([admin.waitForEvent('download'), adminButton('下载当前 EPUB').click()]);
+    const zip = readEpubZip(await readFile(await file.path()));
+    return zip.get('EPUB/chapter-1.xhtml').toString('utf8');
+  }
   const visibleField = (name) => admin.getByLabel(name).filter({ visible: true });
   await nav.getByRole('link', { name: '书库', exact: true }).click();
   await admin.getByRole('link', { name: `管理《${bookTitle}》`, exact: true }).click();
-  await admin.getByRole('link', { name: '正文版本', exact: true }).click();
+  await admin.getByRole('link', { name: '正文', exact: true }).click();
   await adminButton('重新清理').click();
   await adminButton('新增规则').click();
   await visibleField('规则名称').last().fill('改写开头');
@@ -128,17 +142,52 @@ try {
   await visibleField('查找文本').last().fill('站台');
   await visibleField('替换文本').last().fill('清晨站台');
   await visibleField('作用内容').last().selectOption('title');
-  await adminButton('试跑并更新对照').click();
+  const trialPath = '**/api/admin/epub-imports/*/preview';
+  const finishTrial = Promise.withResolvers();
+  await admin.route(trialPath, async (route) => {
+    await finishTrial.promise;
+    await route.continue();
+  }, { times: 1 });
+  try {
+    await Promise.all([admin.waitForRequest(trialPath), adminButton('试跑并更新对照').click()]);
+    assert.match(await downloadCurrent(), /雾还没有散/u);
+  } finally {
+    finishTrial.resolve();
+  }
   await admin.getByRole('region', { name: '清理前正文' }).getByText(/清晨的雾还没有散/).waitFor();
   await admin.getByRole('region', { name: '清理后正文' }).getByText(/清晨的雾已经散了/).waitFor();
   await admin.screenshot({ path: '/tmp/pbs-epub-cleanup-preview.png', fullPage: true });
+  const progressPath = '**/api/me/books/*/progress';
+  // Isolate writes by publication from follow-up relocate events in the reader.
+  await reader.route(progressPath, async (route) => {
+    if (route.request().method() === 'PUT') await route.abort();
+    else await route.continue();
+  });
+  const savedProgress = progress();
+  const confirmPath = '**/api/admin/epub-imports/*/confirm';
+  let committedStatus;
+  await admin.route(confirmPath, async (route) => {
+    const response = await route.fetch();
+    committedStatus = response.status();
+    await route.abort('failed');
+  }, { times: 1 });
   await adminButton('发布新正文').click();
   await adminButton('确认发布').click();
-  await admin.getByTestId('book-version-2').getByText('当前发布', { exact: true }).waitFor();
-  await admin.getByTestId('book-version-1').getByText('历史版本', { exact: true }).waitFor();
+  await admin.getByTestId('epub-revision-error').getByText(/暂未确认发布结果/).waitFor();
+  assert.equal(committedStatus, 200);
+  assert.match(await downloadCurrent(), /雾已经散了/u);
+  await adminButton('确认发布').click();
+  await admin.getByText('新版正文已发布。', { exact: true }).waitFor();
+  assert.equal(db.prepare('SELECT content_version FROM books WHERE title = ?').get(bookTitle).content_version, 2);
+  assert.equal(await adminButton('回退此版本').count(), 0);
+  assert.deepEqual(progress(), savedProgress);
+  await reader.unroute(progressPath);
 
   await reader.reload();
-  await reader.waitForFunction(() => document.querySelector('foliate-view')?.lastLocation?.cfi);
+  await reader.waitForFunction(() => {
+    const view = document.querySelector('foliate-view');
+    return view?.lastLocation?.cfi && view.resolveCFI(view.lastLocation.cfi).index === 1;
+  });
   await reader.locator('foliate-view').evaluate((view) => view.goTo(0));
   await reader.waitForFunction(() => document.querySelector('foliate-view')?.renderer.getContents().some(({ doc }) =>
     doc?.querySelector('.opening')?.textContent === '清晨的雾已经散了。'));
@@ -167,48 +216,7 @@ try {
   const v2Progress = reader.waitForResponse((response) => response.url().endsWith('/progress') && response.status() === 200 &&
     response.request().method() === 'PUT' && response.request().postDataJSON().chapter === 2);
   await reader.locator('foliate-view').evaluate((view) => view.goTo(1));
-  assert.match((await v2Progress).request().postDataJSON().content_version, /^v2:/u);
-
-  async function downloadVersion(row) {
-    const downloaded = admin.waitForEvent('download');
-    await row.getByRole('button', { name: '下载 EPUB', exact: true }).click();
-    return readFile(await (await downloaded).path());
-  }
-  const versionOne = admin.getByTestId('book-version-1');
-  const archivedBytes = await downloadVersion(versionOne);
-  await versionOne.getByRole('button', { name: '回退此版本', exact: true }).click();
-  await versionOne.getByRole('button', { name: '确认回退', exact: true }).click();
-  const restoredVersion = admin.getByTestId('book-version-3');
-  await restoredVersion.getByText('当前发布', { exact: true }).waitFor();
-  await restoredVersion.getByText('回退自 v1', { exact: true }).waitFor();
-  await admin.getByTestId('book-version-2').getByText('历史版本', { exact: true }).waitFor();
-  assert.deepEqual(await downloadVersion(restoredVersion), archivedBytes, 'restoring reuses the verified historical EPUB');
-
-  await reader.reload();
-  await reader.waitForFunction(() => {
-    const view = document.querySelector('foliate-view');
-    return view?.lastLocation?.cfi && view.resolveCFI(view.lastLocation.cfi).index === 1;
-  });
-  await reader.locator('foliate-view').evaluate((view) => view.goTo(0));
-  await reader.waitForFunction(() => document.querySelector('foliate-view')?.renderer.getContents().some(({ doc }) =>
-    doc?.querySelector('.opening')?.textContent === '清晨的雾还没有散。'));
-  const restored = await reader.locator('foliate-view').evaluate((view) => {
-    const doc = view.renderer.getContents().find(({ doc }) => doc?.querySelector('.opening')).doc;
-    return { toc: view.book.toc.map(({ label, href }) => [label, href]),
-      illustration: doc.querySelector('img')?.getAttribute('src'),
-      weight: doc.defaultView.getComputedStyle(doc.querySelector('.opening')).fontWeight };
-  });
-  assert.deepEqual(restored.toc, chapter.toc.map((label, index) => [label, chapter.anchors[index]]));
-  assert.match(restored.illustration, /^blob:/u);
-  assert.equal(restored.weight, '700');
-  await reader.mouse.move(425, 672);
-  const [restoredSpeech] = await Promise.all([
-    reader.waitForResponse((response) => response.url() === `${api}/api/tts/speak` && response.request().method() === 'POST' &&
-      readAnchoredSpeech(db, response.request().postDataJSON()).includes('清晨的雾还没有散')),
-    reader.getByRole('button', { name: 'Speak', exact: true }).click(),
-  ]);
-  assert.equal(restoredSpeech.status(), 200);
-  assert.match(restoredSpeech.request().postDataJSON().content_version, /^v3:/u);
+  assert.equal(Object.hasOwn((await v2Progress).request().postDataJSON(), 'content_version'), false);
   // One mixed selection, including a server rejection between two valid previews.
   await nav.getByRole('link', { name: '导入', exact: true }).click();
   await form.getByLabel('书籍文件').setInputFiles([
@@ -239,7 +247,7 @@ try {
   assert.equal(imported()[1].author, '林舟');
   assert.deepEqual([...origins].sort(), [api, shelf.origin].sort());
   assert.deepEqual(errors.filter((message) => !message.startsWith('Transition was aborted')), []);
-  console.log('[epub] PASS: EPUB cleanup and restore, preserved reading progress, original resources and anchored speech');
+  console.log('[epub] PASS: EPUB cleanup, current downloads, publication replay, preserved reading progress and anchored speech');
 } finally {
   await browser.close();
   await new Promise((resolve) => server.close(resolve));

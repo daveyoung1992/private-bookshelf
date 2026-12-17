@@ -28,7 +28,9 @@ function makeParts(spec: Array<{ seconds: number; sentence: number; source?: 'te
 }
 
 function makeMedia(parts: VirtualPart[], start = 0) {
+  const expires = Date.now() + 360_000;
   return {
+    expiresAt: () => expires,
     audio: new Blob([new Uint8Array([0, 1, 2])], { type: 'audio/wav' }),
     parts,
     sid: 'sid-1',
@@ -202,7 +204,7 @@ describe('ChapterAudioPlayer', () => {
     audio.setPosition(4);
     audio.setEnded(true);
     audio.emit('ended');
-    await expect(running).resolves.toBeUndefined();
+    expect((await running)?.existingOnly).toBe(true);
     expect(activity).toHaveBeenLastCalledWith(
       'completed', sec(4), 4000, [[sec(2), sec(4)]], 1, media.sid,
     );
@@ -400,7 +402,7 @@ describe('ChapterAudioPlayer', () => {
     audio.setEnded(true);
     audio.emit('ended');
 
-    await expect(running).resolves.toBeUndefined();
+    expect((await running)?.existingOnly).toBe(true);
     expect(activity).toHaveBeenLastCalledWith(
       'completed', sec(2), 2000, [[0, sec(2)]], 1, 'sid-1',
     );
@@ -475,7 +477,10 @@ describe('ChapterAudioPlayer', () => {
     audio.setEnded(true);
     audio.emit('ended');
 
-    await expect(running).rejects.toThrow('completed refused');
+    const end = await running;
+    await end!.settled;
+    expect(end!.denied.reason.message).toBe('completed refused');
+    expect(end!.completed).toBeUndefined();
     expect(audio.element.hasAttribute('src')).toBe(false);
     expect(audio.load).toHaveBeenCalledOnce();
     expect(revokeObjectURL).toHaveBeenCalledExactlyOnceWith('blob:chapter-audio');
@@ -511,7 +516,43 @@ describe('ChapterAudioPlayer', () => {
     audio.setPosition(2);
     audio.setEnded(true);
     audio.emit('ended');
-    await expect(running).resolves.toBeUndefined();
+    expect((await running)?.existingOnly).toBe(true);
+  });
+
+  it.each([true, false])('releases media before the server decides coverage (%s)', async completed => {
+    const { player, audio, activity } = setupPlayer();
+    const pending = Promise.withResolvers<{ ok: true; completed: boolean }>();
+    const running = player.run(new AbortController().signal);
+    audio.emit('playing');
+    activity.mockReturnValueOnce(pending.promise);
+    audio.setPosition(4);
+    audio.setEnded(true);
+    audio.emit('ended');
+    audio.emit('ended');
+    const end = (await running)!;
+    expect(audio.load).toHaveBeenCalledOnce();
+    expect(activity.mock.calls.map(([state]) => state)).toEqual(['playing', 'completed']);
+    expect(end.existingOnly).toBe(true);
+    expect(end.completed).toBeUndefined();
+    pending.resolve({ ok: true, completed });
+    await end.settled;
+    expect(end.completed).toBe(completed);
+    expect(end.existingOnly).toBe(false);
+  });
+
+  it('stops even buffered media at the last acknowledged expiry without another playback event', async () => {
+    vi.useFakeTimers();
+    try {
+      const { player, audio, media } = setupPlayer();
+      const expires = Date.now() + 500;
+      media.expiresAt = () => expires;
+      const running = player.run(new AbortController().signal);
+      audio.emit('playing');
+      const expired = expect(running).rejects.toMatchObject({ code: 'session_expired' });
+      await vi.advanceTimersByTimeAsync(500);
+      await expired;
+      expect(audio.pause).toHaveBeenCalledOnce();
+    } finally { vi.useRealTimers(); }
   });
 
   it('rejects run on a non-autoplay play error and releases the resource', async () => {

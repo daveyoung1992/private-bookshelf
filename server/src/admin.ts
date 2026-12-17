@@ -8,6 +8,14 @@ import type { AccessScope, Book, Policy, Role, User } from "./types.ts";
 
 export class AdminInputError extends Error {}
 
+export class LastAdminError extends Error {
+  readonly code = "last_admin";
+
+  constructor() {
+    super("at least one enabled administrator is required");
+  }
+}
+
 export type BookInput = {
   title: string;
   author?: string;
@@ -73,8 +81,8 @@ function intOrNull(value: unknown, name: string, min: number, max: number): numb
 
 function parseChapters(value: unknown): Array<{ title: string; text: string }> | undefined {
   if (value === undefined) return undefined;
-  if (!Array.isArray(value) || value.length > 500) {
-    throw new AdminInputError("chapters must be an array of at most 500 items");
+  if (!Array.isArray(value) || !value.length || value.length > 500) {
+    throw new AdminInputError("chapters must contain 1 to 500 items");
   }
   return value.map((entry, index) => {
     if (typeof entry !== "object" || entry === null) throw new AdminInputError("invalid chapter");
@@ -321,6 +329,10 @@ export function updateUser(db: DatabaseSync, id: string, input: UserInput): User
     if (!current) throw new AdminInputError("user not found");
     const role = input.role ?? current.role;
     const disabled = input.disabled ?? current.disabled;
+    if (current.role === "admin" && !current.disabled && (disabled || role !== "admin")) {
+      const otherAdmin = db.prepare("SELECT 1 FROM users WHERE role = 'admin' AND disabled = 0 AND id <> ? LIMIT 1").get(id);
+      if (!otherAdmin) throw new LastAdminError();
+    }
     const access = resolveAccess(input, current);
     // A legacy admin may already have had a restricted policy. Its account can
     // still be reset or suspended, while new restrictions and promotions are checked.

@@ -50,10 +50,10 @@ import {
   getPrivateBookshelfTTSClient,
   hasPrivateBookshelfTTSClient,
 } from '@/services/privateBookshelf/registerTTSClient';
-import { BOOK_CAST_VOICE, type CastMark, type PlaybackQualityIntent } from '@/services/privateBookshelf/PrivateBookshelfTTSClient';
+import { BOOK_CAST_VOICE, type CastMark, type ChapterHandoff, type PlaybackQualityIntent } from '@/services/privateBookshelf/PrivateBookshelfTTSClient';
 import { takeUnlockedAudio } from './ttsMediaBridge';
 import { emitPlaybackDiagnostic } from '@/services/privateBookshelf/playbackQuality';
-import { eventDispatcher } from '@/utils/event';
+import type { ChapterEnd } from '@/services/privateBookshelf/chapterAudioPlayer';
 import {
   PrivateBookshelfTTSUnavailableError,
   PrivateBookshelfUnavailableTTSClient,
@@ -237,6 +237,7 @@ export class TTSController extends EventTarget {
   #privateVoiceChange?: Promise<void>;
   #privateCompletedBlock = false;
   #privateCompletedChapter?: number;
+  #deferredFollow?: number;
   #privateStartRange?: Range;
   #virtualRange?: Range;
   #hiddenFollow?: AbortController;
@@ -863,6 +864,7 @@ export class TTSController extends EventTarget {
     sectionIndex: number,
     canCommit?: () => boolean,
     virtual = !!canCommit,
+    deferFollow = false,
   ): Promise<boolean> {
     const sections = this.view.book.sections;
     if (!sections || sectionIndex < 0 || sectionIndex >= sections.length) {
@@ -917,6 +919,7 @@ export class TTSController extends EventTarget {
       : undefined;
     if (canCommit && !canCommit()) return false;
     this.#ttsSectionIndex = sectionIndex;
+    this.#deferredFollow = needsFollow && deferFollow ? sectionIndex : undefined;
 
     // The section changed (or is initializing): any previous timeline maps a
     // dead document.
@@ -929,7 +932,7 @@ export class TTSController extends EventTarget {
     if (existing && existing.doc === doc) {
       this.#tts = existing;
       this.view.tts = existing;
-      if (needsFollow && followAfterCommit) this.#followPrivateSection(sectionIndex);
+      if (needsFollow && followAfterCommit && !deferFollow) this.#followPrivateSection(sectionIndex);
       return true;
     }
 
@@ -970,7 +973,7 @@ export class TTSController extends EventTarget {
       granularity,
     );
     this.view.tts = this.#tts;
-    if (needsFollow && followAfterCommit) this.#followPrivateSection(sectionIndex);
+    if (needsFollow && followAfterCommit && !deferFollow) this.#followPrivateSection(sectionIndex);
     console.log(`[TTS] Initialized TTS for section ${sectionIndex}`);
 
     return true;
@@ -1228,7 +1231,6 @@ export class TTSController extends EventTarget {
 
   #bindPrivatePlaybackClient(client: VirtualPlaybackClient) {
     this.ttsClient = client;
-    eventDispatcher.on('private-reading-progress-conflict', this.#handleProgressConflict);
     const getContinuousPlaybackInfo = client.getContinuousPlaybackInfo?.bind(client);
     if (getContinuousPlaybackInfo) {
       client.onContinuousState = (state) => {
@@ -1680,6 +1682,7 @@ export class TTSController extends EventTarget {
     ssml: string | undefined | Promise<string>,
     oneTime = false,
     retainedLookahead?: PrivateLookahead,
+    transition?: { chapter: number; end: ChapterEnd },
   ) {
     // A handover, not a stop: recorded narration and the cast binding may
     // stay live. Only natural progress into the previewed block retains audio.
@@ -1720,6 +1723,17 @@ export class TTSController extends EventTarget {
         const sectionId = rangeClient ? this.view.book.sections[sectionIndex]?.id : undefined;
         const chapterMatch = typeof sectionId === 'string' ? /(?:^|\/)chapter-(\d+)\.xhtml$/.exec(sectionId) : null;
         const chapter = Number(chapterMatch?.[1]);
+        const handoff: ChapterHandoff | undefined = transition && { ...transition, current: () =>
+          !signal.aborted && this.#privateStopEpoch === stopEpoch && this.#privatePauseEpoch === pauseEpoch &&
+          !this.#privatePauseRequested && !this.stopAtChapterEnd && this.#hasPlaybackIntent() &&
+          this.#ttsSectionIndex === sectionIndex && this.ttsClient === cast && chapter === transition.chapter };
+        const pauseHandoff = () => {
+          this.state = 'stop-paused';
+          this.#setPlaybackFailure('下一章暂时无法自动播放。请点播放继续。');
+          this.#syncAudioKeepAlive();
+          resolve();
+        };
+        if (handoff && (!cast || !handoff.current())) return pauseHandoff();
         if (rangeClient && rawSsml && chapterMatch && !oneTime && source && 'getRangeForMark' in source) {
           for (const { name } of parseSSMLMarks(rawSsml).marks) {
             const range = source.getRangeForMark(name);
@@ -1731,6 +1745,7 @@ export class TTSController extends EventTarget {
         const processed = selectionWithoutRange ? '' : await this.#preprocessSSML(rawSsml);
         if (signal.aborted) return;
         ssml = processed ?? '';
+        if (handoff && (!ssml || !handoff.current())) return pauseHandoff();
         if (!ssml && !selectionWithoutRange) {
           this.#nossmlCnt++;
           // FIXME: in case we are at the end of the book, need a better way to handle this
@@ -1762,6 +1777,7 @@ export class TTSController extends EventTarget {
         const { plainText, marks } = parseSSMLMarks(ssml);
         if (!oneTime) {
           if (!plainText || marks.length === 0) {
+            if (handoff) return pauseHandoff();
             resolve();
             return await this.forward(false, true);
           } else if (!rangeClient) {
@@ -1784,7 +1800,7 @@ export class TTSController extends EventTarget {
           if (marks[0]?.name !== mark || (cast && !isUnchangedCastMark(mark))) own?.cancelLookahead();
         }
         const sameSource = () => source === this.#getTts() && sectionIndex === this.#ttsSectionIndex;
-        const canPreview = () => !signal.aborted && sameSource() && !this.#privatePauseRequested;
+        const canPreview = () => !handoff?.end.existingOnly && !signal.aborted && sameSource() && !this.#privatePauseRequested;
         const namedMarks = new Map(rangeClient ? marks.map((mark) => [mark.name, mark]) : []);
         const anchoredMarks: CastMark[] = [...namedMarks.keys()].map((mark) => ({
           mark, chapter, range: ranges.get(mark), ...(cast && { allowLookahead: isUnchangedCastMark(mark) }),
@@ -1818,6 +1834,11 @@ export class TTSController extends EventTarget {
         const canSkipOnError = this.ttsClient === this.ttsNativeClient;
         let liveBlock = 0;
         let lastMarkId: string | undefined;
+        const followWhenAudible = () => {
+          if (this.#deferredFollow !== sectionIndex) return;
+          this.#deferredFollow = undefined;
+          this.#followPrivateSection(sectionIndex);
+        };
         const onMark = (id: string) => {
           const mark = namedMarks.get(id);
           if (!mark || signal.aborted || !sameSource() || id === lastMarkId) return;
@@ -1829,12 +1850,13 @@ export class TTSController extends EventTarget {
             liveBlock++;
           }
           lastMarkId = id;
+          followWhenAudible();
           if (this.state === 'waiting' && !this.#continuousState && !this.#privatePauseRequested) {
             this.state = 'playing';
           }
           this.dispatchSpeakMark(mark, paragraphStart);
         };
-        let virtualEnded = false;
+        let chapterEnd: ChapterEnd | undefined;
         let virtualRange: Range | undefined;
         let endPauseEpoch = this.#privatePauseEpoch;
         const iter = cast
@@ -1842,18 +1864,20 @@ export class TTSController extends EventTarget {
               anchoredMarks, signal, onMark, lookahead?.rangeMark,
               (range, mark) => {
                 if (!signal.aborted && sectionIndex === this.#ttsSectionIndex) {
+                  followWhenAudible();
                   virtualRange = range;
                   this.#dispatchVirtualMark(range, mark);
                 }
               },
-              () => {
-                if (signal.aborted) return;
-                virtualEnded = true;
+              (end) => {
+                if (signal.aborted || chapterEnd || sectionIndex !== this.#ttsSectionIndex) return;
+                chapterEnd = end;
                 this.#privateCompletedChapter = sectionIndex;
                 endPauseEpoch = this.#privatePauseEpoch;
               },
               () => !oneTime && !this.stopAtChapterEnd && !this.#privatePauseRequested &&
                 !signal.aborted && sectionIndex + 1 < this.view.book.sections.length,
+              handoff,
             )
           : anchoredSingle
             ? anchoredSingle.speakAnchored(anchoredMarks, signal, onMark, prepareAnchorLookahead)
@@ -1874,16 +1898,21 @@ export class TTSController extends EventTarget {
         }
         if (signal.aborted) return;
 
-        if (lastCode === 'end' && virtualEnded && !oneTime) {
+        if (lastCode === 'end' && !chapterEnd && handoff?.end.existingOnly) return pauseHandoff();
+        if (lastCode === 'end' && chapterEnd && !oneTime) {
           resolve();
-          const stillAdvancing = () => !signal.aborted && endPauseEpoch === this.#privatePauseEpoch;
+          const stillAdvancing = () => !signal.aborted && endPauseEpoch === this.#privatePauseEpoch &&
+            stopEpoch === this.#privateStopEpoch && this.ttsClient === cast;
           if (!stillAdvancing()) return;
           this.#consecutiveSpeakErrors = 0;
-          if (this.stopAtChapterEnd || this.#privatePauseRequested) {
-            await this.#stopAtChapterBoundary(stillAdvancing);
-            if (stillAdvancing()) this.#privateCompletedChapter = undefined;
+          if (this.#privatePauseRequested || !this.#hasPlaybackIntent()) return;
+          if (this.stopAtChapterEnd) {
+            this.state = 'forward-paused';
+            own?.pauseQuality();
+            this.#syncAudioKeepAlive();
           } else {
-            await this.#continuePrivateChapter(sectionIndex, stillAdvancing);
+            const next = chapterEnd.existingOnly ? { chapter: chapter + 1, end: chapterEnd } : undefined;
+            await this.#continuePrivateChapter(sectionIndex, stillAdvancing, next);
           }
         } else if (lastCode === 'end' && !oneTime && (this.state === 'playing' || own)) {
           resolve();
@@ -2015,12 +2044,23 @@ export class TTSController extends EventTarget {
     }
   }
 
-  async #continuePrivateChapter(completed: number, canCommit: () => boolean) {
-    const hasNext = this.#ttsSectionIndex > completed || await this.#initTTSForNextSection(canCommit);
+  async #continuePrivateChapter(completed: number, canCommit: () => boolean,
+    transition?: { chapter: number; end: ChapterEnd }) {
     if (!canCommit()) return;
+    const ready = () => canCommit() && !this.#privatePauseRequested && this.#hasPlaybackIntent() &&
+      (!transition || !this.stopAtChapterEnd);
+    // Prepare the text cursor only. Reader navigation and marks wait for actual audio.
+    const hasNext = this.#ttsSectionIndex > completed || (transition
+      ? await this.#initTTSForSection(completed + 1, ready, true, true)
+      : await this.#initTTSForNextSection(ready));
+    if (!canCommit()) return;
+    if (!ready()) {
+      if (this.stopAtChapterEnd) this.state = 'forward-paused';
+      return;
+    }
     this.#privateCompletedChapter = undefined;
     if (hasNext) {
-      void this.#speak(this.#getTts()?.start());
+      void this.#speak(this.#getTts()?.start(), false, undefined, transition);
     } else {
       this.#terminate('ended');
       await this.stop();
@@ -2144,11 +2184,6 @@ export class TTSController extends EventTarget {
       if (this.#privateResume === resume) this.#privateResume = undefined;
     }
   }
-
-  #handleProgressConflict = async (event: CustomEvent<{ bookHash: string }>) => {
-    if (this.bookKey?.split('-')[0] !== event.detail.bookHash) return;
-    if (this.#hasPlaybackIntent() || this.#privateResume) await this.pause();
-  };
 
   stop(handover = false) {
     return this.#stop(handover);
@@ -2750,7 +2785,6 @@ export class TTSController extends EventTarget {
   async shutdown() {
     stopAudioKeepAlive();
     if (this.#privateBookshelfMode) {
-      eventDispatcher.off('private-reading-progress-conflict', this.#handleProgressConflict);
       const client = this.ttsClient as VirtualPlaybackClient;
       client.onVirtualState = undefined;
       client.onContinuousState = undefined;

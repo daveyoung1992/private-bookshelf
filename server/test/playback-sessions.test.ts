@@ -205,6 +205,28 @@ test('playback sessions serve generated chapters through the authenticated virtu
     }
   });
 
+  await t.test('late completion after activation is a 409 on the old lease and a 404 for another login', async () => {
+    const firstRequest = createBody();
+    const first = await openVirtual(firstRequest);
+    const next = await openVirtual({ ...firstRequest, request_id: randomUUID(), chapter_ordinal: 2 });
+    const path = `${sessionPath(first.sid)}/activity`;
+    const finish = { sequence: 1, state: 'completed', position_sample: 5760, played_ms: 240, intervals: [[0, 5760]] };
+    const late = await app.request(path, auth(reader, {
+      method: 'POST', headers: { origin, 'content-type': 'application/json' }, body: JSON.stringify(finish),
+    }));
+    assert.equal(late.status, 409);
+    assert.equal((await late.json() as { code: string }).code, 'session_expired');
+    const foreign = await send(path, await loginReaderAgain(), finish);
+    assert.equal(foreign.status, 404);
+    assert.equal((await foreign.json() as { code: string }).code, 'not_found');
+    assert.equal(app.db.prepare('SELECT sequence FROM media_chapters WHERE sid=?').get(first.sid)?.sequence, 0);
+    await expectStatus(await send(`${sessionPath(next.sid)}/activity`, reader, activity), 200);
+    assert.equal(late.headers.get('X-Playback-Error'), 'session_expired');
+    const exposed = headerList(late, 'access-control-expose-headers');
+    assert.ok(exposed.includes('x-playback-error') && exposed.includes('retry-after'));
+    assert.equal(foreign.headers.has('X-Playback-Error'), false);
+  });
+
   await t.test('process close requires the current generation and prevents reopening', async () => {
     const firstRequest = createBody();
     const first = await openVirtual(firstRequest);
@@ -248,6 +270,31 @@ test('playback sessions serve generated chapters through the authenticated virtu
     await expectStatus(await send(path, reader, transition), 404);
     await expectStatus(await app.request(next.audio_path, auth(reader, { method: 'HEAD' })), 200);
     await expectStatus(await send(path, reader, { ...transition, playback_id: randomUUID() }), 200);
+  });
+
+  await t.test('lost acknowledgments, stale sequences and overlapping coverage never double count', async () => {
+    const { sid } = await openVirtual();
+    const post = (body: object) => send(sessionPath(sid) + '/activity', reader, body);
+    const ranges = Array.from({ length: 256 }, (_, i) => [i * 2, i * 2 + 1]);
+    const first = { ...activity, position_sample: 512, played_ms: 20, intervals: ranges };
+    await expectStatus(await post({ ...first, intervals: [...ranges, [512, 513]] }), 400);
+    const usage = () => app.db.prepare('SELECT SUM(plays) AS n, SUM(duration_ms) AS duration FROM shared_audio_playback_usage').get()!;
+    const before = usage();
+    await expectStatus(await post(first), 200); // Lose the response after the commit.
+    const next = { ...first, sequence: 3, state: 'paused', position_sample: 720, played_ms: 30, intervals: [[0, 720]] };
+    const ack = await json<{ sequence: number; expires_at: number }>(await post(next));
+    assert.equal(ack.sequence, 3);
+    assert.ok(ack.expires_at > Date.now());
+    assert.equal(ack.expires_at, app.db.prepare('SELECT expires FROM media_chapters WHERE sid=?').get(sid)?.expires);
+    assert.deepEqual(await json(await post({ ...first, sequence: 2 })), ack);
+    assert.deepEqual(await json(await post(next)), ack);
+    const after = usage();
+    assert.equal(Number(after.n) - Number(before.n), 1);
+    assert.equal(Number(after.duration) - Number(before.duration), 30);
+    const finish = { ...next, sequence: 4, state: 'completed', position_sample: 5760, intervals: [] };
+    assert.deepEqual(await json(await post(finish)), { ok: true, sequence: 4, completed: false });
+    await expectStatus(await post(finish), 409);
+    assert.deepEqual(usage(), after);
   });
 
   await t.test('completion needs confirmed coverage, including across a resumed chapter', async () => {
@@ -295,6 +342,7 @@ test('playback sessions serve generated chapters through the authenticated virtu
       access_scope: 'selected', allowed_book_ids: [],
     }, 'PUT'), 200);
     await expectStatus(await app.request(`${sessionPath(session.sid)}/timeline`, auth(reader)), 404);
+    await expectStatus(await send(`${sessionPath(session.sid)}/activity`, reader, activity), 404);
     await expectStatus(await app.request(session.audio_path, auth(reader, { headers: { range: 'bytes=0-1' } })), 404);
     await expectStatus(await open(createBody()), 404);
   });

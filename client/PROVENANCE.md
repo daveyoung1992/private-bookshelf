@@ -379,7 +379,7 @@ hygiene / `docker compose config` 通过。
   `readerAppService.ts` 适配授权文件、Reader 标识、返回书架和服务端进度；私有 Reader 通过该适配层同步每本书的书签、排版和已选音色。
 - `environment.ts` 为私有 profile 选择宿主服务，`i18n/i18n.ts` 使用静态站
   前缀加载语言包。`ReaderContent` 与 `FoliateViewer` 接入原 Foliate 视图、
-  恢复位置、导航和失败处理。
+  恢复位置、导航和失败处理。私有阅读器优先恢复可解析的 CFI，缺失时按章节续读。书签维持正文校验，偏好和位置独立保存。历史页面仅在重新确认当前登录和书籍授权后恢复。
 - `HeaderBar`、页脚、侧栏、设置、选区工具、字体和全局样式按私有模式
   限制依赖外部服务或独立宿主的入口。Reader 页面配置资源策略，取书、
   进度及音频走用户配置的自有 API。

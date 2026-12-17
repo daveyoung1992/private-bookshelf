@@ -24,7 +24,7 @@ type BookTab = 'versions' | 'characters' | 'cast' | 'audio';
 
 const bookTabs = [
   [undefined, '资料', '资料'],
-  ['versions', '正文版本', '正文'],
+  ['versions', '正文', '正文'],
   ['characters', '人物分析结果', '人物'],
   ['cast', '角色配音', '配音'],
   ['audio', '章节音频', '音频'],

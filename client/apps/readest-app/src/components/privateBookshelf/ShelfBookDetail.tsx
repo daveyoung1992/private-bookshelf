@@ -2,7 +2,9 @@ import { Button, Disclosure, DisclosureButton, DisclosurePanel } from '@headless
 import { BookOpen, ChevronDown, List, RefreshCw } from 'lucide-react';
 import { useEffect, useEffectEvent, useMemo, useRef, useState } from 'react';
 import { ShelfBookCover, type ShelfCoverLoader } from './ShelfBookCover';
-import { ApiError, type PrivateBookshelfApi, type ReadingProgress } from '@/services/privateBookshelf/api';
+import { ApiError, type PrivateBookshelfApi } from '@/services/privateBookshelf/api';
+import type { NowPlaying } from '@/services/privateBookshelf/playbackNavigation';
+import type { Session } from '@/services/privateBookshelf/session';
 import type { Book, ChapterRef } from '@/services/privateBookshelf/types';
 import s from './Shelf.module.css';
 
@@ -12,13 +14,16 @@ type ShelfBookDetailProps = {
   loadCover?: ShelfCoverLoader;
   readerHref: string;
   resumeAvailable?: boolean;
+  nowPlaying?: NowPlaying | null;
+  isCurrent: () => Session | null;
   onOpen?: () => void;
   onSessionExpired?: () => void;
+  onUnavailable?: (id: string) => void;
 };
 
-type DetailResult =
-  | { status: 'ready'; book: Book; chapters: ChapterRef[]; progress: ReadingProgress | null }
-  | { status: 'unavailable' | 'expired' | 'error' };
+type Resume = Awaited<ReturnType<PrivateBookshelfApi['resumeBook']>>;
+type AccessFailure = 'unavailable' | 'expired';
+type DetailResult = { status: 'ready'; book: Book } | { status: AccessFailure | 'error' };
 
 function accessFailure(error: unknown) {
   if (!(error instanceof ApiError)) return undefined;
@@ -28,46 +33,49 @@ function accessFailure(error: unknown) {
 }
 
 export function ShelfBookDetail({
-  bookId, api, loadCover, readerHref, resumeAvailable = true, onOpen, onSessionExpired,
+  bookId, api, loadCover, readerHref, resumeAvailable = true, nowPlaying, isCurrent,
+  onOpen, onSessionExpired, onUnavailable,
 }: ShelfBookDetailProps) {
   const [attempt, setAttempt] = useState(0);
-  const request = useMemo(() => ({ api, bookId, attempt }), [api, bookId, attempt]);
+  const request = useMemo(() => ({ api, bookId, isCurrent, attempt }), [api, bookId, isCurrent, attempt]);
   const [resolved, setResolved] = useState<{ request: typeof request; result: DetailResult }>();
+  const [resume, setResume] = useState<{ request: typeof request; summary: Resume }>();
   const heading = useRef<HTMLHeadingElement>(null);
-  const notifySessionExpired = useEffectEvent(() => onSessionExpired?.());
+  const notifyAccess = useEffectEvent((status: AccessFailure) => {
+    if (status === 'expired') onSessionExpired?.();
+    else onUnavailable?.(bookId);
+  });
   const result = resolved?.request === request ? resolved.result : undefined;
+  const summary = resume?.request === request ? resume.summary : undefined;
   const status = result?.status ?? 'loading';
 
   useEffect(() => {
+    if (!request.isCurrent()) return;
     const controller = new AbortController();
     const { signal } = controller;
     const { api, bookId } = request;
+    const active = () => !signal.aborted && request.isCurrent();
+    const fail = (status: AccessFailure | 'error') => {
+      if (!active()) return;
+      setResolved({ request, result: { status } });
+      controller.abort();
+    };
 
-    async function loadDetail() {
-      try {
-        const book = await api.book(bookId, signal);
-        if (signal.aborted) return;
-        const [chapters, progress] = await Promise.all([
-          api.chapters(bookId, signal),
-          api.getProgress(bookId, signal),
-        ]);
-        if (!signal.aborted) {
-          setResolved({ request, result: { status: 'ready', book, chapters, progress } });
-        }
-      } catch (error) {
-        if (signal.aborted) return;
-        setResolved({ request, result: { status: accessFailure(error) ?? 'error' } });
-        controller.abort();
-      }
-    }
-
-    void loadDetail();
+    void api.book(bookId, signal).then((book) => {
+      if (active()) setResolved({ request, result: { status: 'ready', book } });
+    }).catch((error: unknown) => fail(accessFailure(error) ?? 'error'));
+    void api.resumeBook(bookId, signal).then((summary) => {
+      if (active()) setResume({ request, summary });
+    }).catch((error: unknown) => {
+      const status = accessFailure(error);
+      if (status) fail(status);
+    });
     return () => controller.abort();
   }, [request]);
 
   useEffect(() => {
-    if (status === 'expired') notifySessionExpired();
-  }, [status]);
+    if (status === 'expired' || status === 'unavailable') notifyAccess(status);
+  }, [status, request]);
 
   useEffect(() => {
     if (status === 'ready' && document.activeElement === document.body) {
@@ -75,10 +83,13 @@ export function ShelfBookDetail({
     }
   }, [status]);
 
-  const ready = result?.status === 'ready' ? result : undefined;
-  const savedOrdinal = ready?.progress?.chapter;
-  const currentChapter = ready?.chapters.find((chapter) => chapter.ordinal === savedOrdinal);
-  const book = ready?.book;
+  const book = result?.status === 'ready' ? result.book : undefined;
+  const savedOrdinal = summary?.chapter;
+  const savedTitle = savedOrdinal == null ? '' : summary?.title || `第 ${savedOrdinal} 章`;
+  const listeningTitle = nowPlaying?.chapter;
+  const currentOrdinal = listeningTitle ? nowPlaying?.chapterOrdinal : savedOrdinal;
+  const openLabel = nowPlaying ? '回到原文' : !resumeAvailable || summary?.chapter === null ? '开始阅读'
+    : savedTitle ? '继续阅读' : '阅读';
 
   return (
     <div data-testid='shelf-book-detail' data-state={status}>
@@ -92,7 +103,7 @@ export function ShelfBookDetail({
           </Button>
         </div>
       )}
-      {book && ready && (
+      {book && (
         <article className={s['detail']}>
           <div className={s['intro']}>
             <ShelfBookCover bookId={bookId} title={book.title} loadCover={book.has_cover ? loadCover : undefined} />
@@ -104,35 +115,77 @@ export function ShelfBookDetail({
               {book.tags.length > 0 && <small>标签 {book.tags.join('、')}</small>}
             </div>
           </div>
-          {savedOrdinal !== undefined && <p data-testid='shelf-book-current-chapter'>
-            上次读到 {currentChapter?.title || `第 ${savedOrdinal} 章`}
+          {(listeningTitle || savedTitle) && <p data-testid='shelf-book-current-chapter'>
+            {listeningTitle ? `${nowPlaying?.playing ? '正在听' : '已暂停在'} ${listeningTitle}` : `上次读到 ${savedTitle}`}
           </p>}
           <a className={s['primary']} data-testid='shelf-book-open' href={readerHref} onClick={onOpen}>
-            <BookOpen size={19} />{resumeAvailable && ready.progress ? '继续阅读' : '开始阅读'}
+            <BookOpen size={19} />{openLabel}
           </a>
           {book.summary && <section>
             <h3>简介</h3>
             <p className={s['summary']}>{book.summary}</p>
           </section>}
           <Disclosure as='section' data-testid='shelf-book-toc'>
-            {({ open }) => <>
-              <div className={s['row']}>
-                <h3><List size={19} />目录 <small>{ready.chapters.length} 章可读</small></h3>
-                {ready.chapters.length > 0 && <DisclosureButton className={s['secondary']}>
-                  {open ? '收起目录' : '展开目录'}<ChevronDown size={16} />
-                </DisclosureButton>}
-              </div>
-              <DisclosurePanel as='ul' role='list' className={s['chapters']}>
-                {ready.chapters.map((chapter) => (
-                  <li key={chapter.id} aria-current={chapter === currentChapter ? 'location' : undefined}>
-                    {chapter.title || `第 ${chapter.ordinal} 章`}
-                  </li>
-                ))}
-              </DisclosurePanel>
-            </>}
+            {({ open }) => <ShelfBookToc open={open} api={api} bookId={bookId} isCurrent={isCurrent}
+              count={summary?.chapter_count} currentOrdinal={currentOrdinal}
+              onAccessFailure={status => setResolved({ request, result: { status } })} />}
           </Disclosure>
         </article>
       )}
     </div>
   );
+}
+
+function ShelfBookToc({ open, api, bookId, isCurrent, count, currentOrdinal, onAccessFailure }: {
+  open: boolean;
+  api: PrivateBookshelfApi;
+  bookId: string;
+  isCurrent: () => Session | null;
+  count?: number;
+  currentOrdinal?: number | null;
+  onAccessFailure: (status: AccessFailure) => void;
+}) {
+  const [chapters, setChapters] = useState<ChapterRef[]>();
+  const [failed, setFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  const reportAccess = useEffectEvent(onAccessFailure);
+  useEffect(() => {
+    if (!open || chapters || !isCurrent()) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    void api.chapters(bookId, signal).then((list) => {
+      if (!signal.aborted && isCurrent()) setChapters(list);
+    }).catch((error: unknown) => {
+      if (signal.aborted || !isCurrent()) return;
+      const status = accessFailure(error);
+      if (status) reportAccess(status);
+      else setFailed(true);
+    });
+    return () => controller.abort();
+  }, [open, api, bookId, isCurrent, chapters, attempt]);
+
+  const total = chapters?.length ?? count;
+  return <>
+    <div className={s['row']}>
+      <h3><List size={19} />目录 {total !== undefined && <small>{total} 章可读</small>}</h3>
+      {(total !== 0 || open) && <DisclosureButton className={s['secondary']} onClick={() => setFailed(false)}>
+        {open ? '收起目录' : '展开目录'}<ChevronDown size={16} />
+      </DisclosureButton>}
+    </div>
+    <DisclosurePanel>
+      {failed ? <div className={s['row']}>
+        <p role='alert'>无法读取目录，请稍后重试。</p>
+        <Button className={s['secondary']} onClick={() => {
+          setFailed(false);
+          setAttempt(value => value + 1);
+        }}>重试</Button>
+      </div> : !chapters ? <p role='status'>正在读取目录…</p> : (
+        <ul role='list' className={s['chapters']}>
+          {chapters.map(chapter => <li key={chapter.id} aria-current={chapter.ordinal === currentOrdinal ? 'location' : undefined}>
+            {chapter.title || `第 ${chapter.ordinal} 章`}
+          </li>)}
+        </ul>
+      )}
+    </DisclosurePanel>
+  </>;
 }

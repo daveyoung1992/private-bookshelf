@@ -1,11 +1,10 @@
 import type { DatabaseSync } from 'node:sqlite';
-import { getBookContentIdentity, withImmediateTransaction } from './db.ts';
+import { getBookContentIdentity, isReadingCfi, withImmediateTransaction, withReadTransaction } from './db.ts';
 import type { Book } from './types.ts';
 
 const MAX_BOOKMARKS = 200;
 const MAX_BOOKMARK_BYTES = 512 * 1024;
 const MAX_ID_LENGTH = 128;
-const MAX_CFI_BYTES = 4096;
 const MAX_TEXT_BYTES = 1024;
 const MAX_TIMESTAMP = 8.64e15;
 
@@ -75,6 +74,10 @@ export class ReaderStateError extends Error {
   }
 }
 
+export class ReaderStateUnavailableError extends Error {
+  constructor() { super('reader state unavailable'); }
+}
+
 function invalid(message: string): never {
   throw new ReaderStateError('invalid_reader_state', message);
 }
@@ -121,8 +124,7 @@ function readBookmarkId(value: unknown): string {
 
 function readUpsert(value: unknown): BookmarkUpsert {
   const { id, cfi, chapter, text, created_at } = record(value, ['id', 'cfi', 'chapter', 'text', 'created_at']);
-  if (cfi !== null && (typeof cfi !== 'string' || Buffer.byteLength(cfi) > MAX_CFI_BYTES ||
-      !cfi.isWellFormed() || !/^epubcfi\(\/[0-9]/u.test(cfi) || !cfi.endsWith(')') || /[\x00-\x1f\x7f]/u.test(cfi))) {
+  if (cfi !== null && !isReadingCfi(cfi)) {
     invalid('invalid bookmark CFI');
   }
   if (typeof chapter !== 'number' || !Number.isSafeInteger(chapter) || chapter < 1) {
@@ -164,7 +166,7 @@ function readPatch(body: Record<string, unknown>) {
   };
 }
 
-/** Call with the authenticated user and authorized book. HTTP validates the public voice ID and version token. */
+/** Call with the authenticated user and authorized book. HTTP validates the public voice ID and bookmark version token. */
 export class ReaderState {
   readonly #db: DatabaseSync;
 
@@ -184,55 +186,72 @@ export class ReaderState {
   }
 
   get(userId: string, book: Book): ReaderStateSnapshot {
-    // Keep the version check, saved state, and chapter lookup on one read snapshot.
-    this.#db.exec('BEGIN');
-    try {
-      this.#checkBook(book);
-      const snapshot = this.#snapshot(book, this.#read(userId, book.id));
-      this.#db.exec('COMMIT');
-      return snapshot;
-    } catch (error) {
-      this.#db.exec('ROLLBACK');
-      throw error;
-    }
+    return withReadTransaction(this.#db, () => this.getInTransaction(userId, this.#currentBook(book, true)));
+  }
+
+  /** The caller has loaded and authorized the book in the same transaction. */
+  getInTransaction(userId: string, book: Book): ReaderStateSnapshot {
+    return this.#snapshot(book, this.#read(userId, book.id));
   }
 
   update(userId: string, book: Book, body: Record<string, unknown>): ReaderStateSnapshot {
     const patch = readPatch(body);
     return withImmediateTransaction(this.#db, () => {
-      this.#checkBook(book);
+      const current = this.#currentBook(book, patch.bookmarks !== undefined);
       const state = this.#read(userId, book.id);
       Object.assign(state.preferences, patch.preferences);
       if (patch.voice_id !== undefined) state.voice_id = patch.voice_id;
-      if (patch.bookmarks) this.#applyBookmarks(book, state, patch.bookmarks);
+      if (patch.bookmarks) this.#applyBookmarks(current, state, patch.bookmarks);
       const bookmarksJson = JSON.stringify(state.bookmarks);
       if (Buffer.byteLength(bookmarksJson) > MAX_BOOKMARK_BYTES) invalid('saved bookmarks exceed storage limit');
       this.#db.prepare(`INSERT INTO reader_state (user_id, book_id, preferences_json, voice_id, bookmarks_json)
         VALUES (?, ?, ?, ?, ?) ON CONFLICT (user_id, book_id) DO UPDATE SET
           preferences_json = excluded.preferences_json, voice_id = excluded.voice_id, bookmarks_json = excluded.bookmarks_json`)
         .run(userId, book.id, JSON.stringify(state.preferences), state.voice_id, bookmarksJson);
-      return this.#snapshot(book, state);
+      return this.#snapshot(current, state);
     });
   }
 
-  #checkBook(book: Book): void {
+  #currentBook(book: Book, requireMatch: boolean): Book {
     const current = getBookContentIdentity(this.#db, book.id);
     if (!current) throw new ReaderStateError('book_not_found', 'book not found');
-    if (current.content_version !== (book.contentVersion ?? 1) || current.content_hash !== book.contentHash) {
-      throw new ReaderStateError('content_changed', 'book content version changed');
-    }
+    if (current.content_version === (book.contentVersion ?? 1) && current.content_hash === book.contentHash) return book;
+    if (requireMatch) throw new ReaderStateError('content_changed', 'book content version changed');
+    return { ...book, contentVersion: current.content_version, contentHash: current.content_hash };
   }
 
   #read(userId: string, bookId: string): StoredState {
-    const row = this.#db.prepare(`SELECT preferences_json, voice_id, bookmarks_json FROM reader_state
-      WHERE user_id = ? AND book_id = ?`).get(userId, bookId) as {
-        preferences_json: string; voice_id: string | null; bookmarks_json: string;
-      } | undefined;
-    return row ? {
-      preferences: JSON.parse(row.preferences_json),
-      voice_id: row.voice_id,
-      bookmarks: JSON.parse(row.bookmarks_json),
-    } : { preferences: {}, voice_id: null, bookmarks: [] };
+    let row;
+    try {
+      row = this.#db.prepare(`SELECT preferences_json, voice_id, bookmarks_json FROM reader_state
+        WHERE user_id = ? AND book_id = ?`).get(userId, bookId) as {
+          preferences_json: string; voice_id: string | null; bookmarks_json: string;
+        } | undefined;
+    } catch (error) {
+      // Treat a missing state table and SQLite busy/locked errors during this read as local failures.
+      if (error instanceof Error && 'errcode' in error && typeof error.errcode === 'number' &&
+          ([5, 6].includes(error.errcode & 0xff) || error.message === 'no such table: reader_state')) {
+        throw new ReaderStateUnavailableError();
+      }
+      throw error;
+    }
+    if (!row) return { preferences: {}, voice_id: null, bookmarks: [] };
+    try {
+      const preferences = readPreferences(JSON.parse(row.preferences_json));
+      const bookmarks = JSON.parse(row.bookmarks_json) as StoredBookmark[];
+      if ((row.voice_id !== null && typeof row.voice_id !== 'string') || !Array.isArray(bookmarks) ||
+          bookmarks.some((entry) => !entry || typeof entry.id !== 'string' || !Number.isSafeInteger(entry.chapter) ||
+            (entry.cfi !== null && typeof entry.cfi !== 'string') || typeof entry.title !== 'string' ||
+            typeof entry.text !== 'string' || !Number.isSafeInteger(entry.created_at) ||
+            typeof entry.chapter_hash !== 'string' || !Number.isSafeInteger(entry.content_version) ||
+            typeof entry.content_hash !== 'string')) throw new ReaderStateUnavailableError();
+      return { preferences, voice_id: row.voice_id, bookmarks };
+    } catch (error) {
+      if (error instanceof SyntaxError || (error instanceof ReaderStateError && error.code === 'invalid_reader_state')) {
+        throw new ReaderStateUnavailableError();
+      }
+      throw error;
+    }
   }
 
   #applyBookmarks(book: Book, state: StoredState, patch: ReturnType<typeof readBookmarkPatch>): void {

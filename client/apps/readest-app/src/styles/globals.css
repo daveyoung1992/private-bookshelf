@@ -1152,6 +1152,35 @@ textarea:focus-within,
 @media (max-width: 800px) {
   body:has(.pbs-admin-bottom) .pbs-player { bottom: calc(77px + env(safe-area-inset-bottom)); }
 }
+/* The iframe and dock share the visual viewport edge, including when Safari's
+   toolbar moves independently of the layout viewport. The dock owns the bottom safe area. */
+:root:has(iframe[data-pbs-companion]) {
+  --pbs-companion-top: calc(var(--pbs-companion-viewport-top, 0px) + var(--safe-area-inset-top));
+  --pbs-companion-bottom: calc(var(--pbs-companion-viewport-top, 0px) + var(--pbs-companion-viewport-height, var(--reader-viewport-height)));
+  --pbs-companion-dock-padding: 12px;
+  --pbs-companion-dock-min-height: calc(78px + var(--safe-area-inset-bottom));
+}
+iframe[data-pbs-companion] {
+  position: fixed; top: var(--pbs-companion-top); left: var(--safe-area-inset-left); border: 0;
+  width: calc(100% - var(--safe-area-inset-left) - var(--safe-area-inset-right));
+  height: max(0px, calc(var(--pbs-companion-bottom) - var(--pbs-companion-top) - var(--pbs-companion-dock-height, var(--pbs-companion-dock-min-height))));
+}
+:root:has(iframe[data-pbs-companion]) .pbs-player:not([data-reading]) {
+  inset: var(--pbs-companion-bottom) 0 auto;
+  transform: translateY(-100%);
+  min-height: var(--pbs-companion-dock-min-height);
+  padding: var(--pbs-companion-dock-padding) max(10px, var(--safe-area-inset-right))
+    calc(var(--pbs-companion-dock-padding) + var(--safe-area-inset-bottom)) max(10px, var(--safe-area-inset-left));
+  border-radius: 0;
+}
+:root:has(iframe[data-pbs-companion]) .pbs-track { min-width: 44px; }
+:root:has(iframe[data-pbs-companion]) .pbs-timeline { bottom: var(--safe-area-inset-bottom); }
+@media (max-width: 900px) {
+  :root:has(iframe[data-pbs-companion]) {
+    --pbs-companion-dock-padding: 6px;
+    --pbs-companion-dock-min-height: calc(56px + var(--safe-area-inset-bottom));
+  }
+}
 @media (max-width: 360px) { .pbs-timer svg { display: none; } }
 @media (prefers-reduced-motion: reduce) { .pbs-player[data-reading] { transition: none; } }
 .pbs-reading-tools { padding-inline: 5%; }

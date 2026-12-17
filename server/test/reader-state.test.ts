@@ -6,7 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { createBook, updateBook } from '../src/admin.ts';
 import { loadConfig } from '../src/config.ts';
-import { createDatabase, findUserByUsername, getAdminBook } from '../src/db.ts';
+import { createDatabase, findUserByUsername, getAdminBook, getReadingProgress } from '../src/db.ts';
 import { ReaderState, ReaderStateError } from '../src/reader-state.ts';
 
 const config = loadConfig({ PBS_DB_PATH: ':memory:', PBS_TTS_PROVIDER: 'mock' });
@@ -88,10 +88,11 @@ test('bookmarks retain their saved chapter and reconcile conservatively after co
     { title: 'Duplicate', text: 'Other new text' },
   ] });
   assert.equal(revised.contentVersion, book.contentVersion, 'local edits can change only the hash');
-  assert.throws(() => state.update(user.id, book, { preferences: { ttsRate: 2 } }), changed);
+  const savedPreferences = state.update(user.id, book, { preferences: { ttsRate: 2 } });
   assert.throws(() => state.get(user.id, book), changed);
   const mapped = state.get(user.id, revised);
-  assert.deepEqual(mapped.preferences, saved.preferences);
+  assert.deepEqual(mapped, savedPreferences);
+  assert.deepEqual(mapped.preferences, { ttsRate: 2 });
   assert.deepEqual(mapped.bookmarks, [
     { ...saved.bookmarks[0], cfi: null, status: 'chapter' },
     { ...saved.bookmarks[1], cfi: null, chapter: 3, status: 'chapter' },
@@ -157,6 +158,27 @@ test('invalid and oversized state patches leave previous preferences and bookmar
   assert.deepEqual(state.get(user.id, book), previous);
   const full = state.update(user.id, book, { bookmarks: { upsert: newBookmarks, remove: ['saved'] } });
   assert.equal(full.bookmarks.length, 200);
+});
+
+test('progress schema upgrades an old row without rewriting its location or timestamp', (t) => {
+  const directory = mkdtempSync(join(tmpdir(), 'pbs-progress-migration-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const dbPath = join(directory, 'books.db');
+  const legacy = createDatabase({ ...config, dbPath });
+  const book = createBook(legacy, { title: 'Old book', chapters: [firstChapter] });
+  const user = findUserByUsername(legacy, 'admin')!;
+  legacy.exec('ALTER TABLE user_progress DROP COLUMN chapter_title; ALTER TABLE user_progress DROP COLUMN book_fraction');
+  legacy.prepare(`INSERT INTO user_progress (user_id, book_id, chapter, position, updated_at, cfi, revision)
+    VALUES (?, ?, 1, 42, '2000-01-01', ?, 9)`).run(user.id, book.id, cfi);
+  legacy.close();
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    using db = createDatabase({ ...config, dbPath });
+    const row = db.prepare('SELECT * FROM user_progress WHERE user_id = ? AND book_id = ?').get(user.id, book.id);
+    assert.deepEqual({ ...row }, { user_id: user.id, book_id: book.id, chapter: 1, position: 42, cfi,
+      updated_at: '2000-01-01', revision: 9, chapter_title: null, book_fraction: null });
+    assert.deepEqual(getReadingProgress(db, user.id, book.id), { chapter: 1, position: 42, cfi, chapter_title: null, book_fraction: null });
+  }
 });
 
 test('reader state is deleted by user and book foreign-key cascades', () => {

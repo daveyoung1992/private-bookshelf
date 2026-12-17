@@ -36,7 +36,13 @@ try {
   const page = await context.newPage();
   page.setDefaultTimeout(12_000);
   const errors = [];
+  const reads = [];
   page.on('pageerror', (error) => errors.push(error.message));
+  page.on('request', (request) => {
+    if (request.method() === 'GET' && request.url().startsWith(`${api}/api/`)) {
+      reads.push(new URL(request.url()).pathname);
+    }
+  });
   const button = (name) => page.getByRole('button', { name, exact: true });
   const link = (name) => page.getByRole('link', { name, exact: true });
   await page.goto(shelf.href);
@@ -60,6 +66,7 @@ try {
   await signIn();
   await link(featured.title).waitFor();
   await link(second.title).waitFor();
+  assert.equal(reads.filter(path => path.endsWith('/resume')).length, 0);
   const detailsLink = link(`查看《${featured.title}》详情`);
   async function checkBookCard(width) {
     await page.setViewportSize({ width, height: 844 });
@@ -98,6 +105,16 @@ try {
   await page.getByText(featured.summary, { exact: true }).waitFor();
   await page.getByText(/第二章 老渡口/).first().waitFor();
   await link('继续阅读').waitFor();
+  const resumePath = `/api/me/books/${featured.id}/resume`;
+  const tocPath = `/api/books/${featured.id}/chapters`;
+  assert.deepEqual(reads.filter(path => path.endsWith('/resume')), [resumePath]);
+  assert.equal(reads.filter(path => path.endsWith('/chapters') || path.endsWith('/progress')).length, 0);
+  await button('展开目录').click();
+  const currentChapter = page.getByRole('listitem').filter({ hasText: '第二章 老渡口' });
+  await currentChapter.waitFor();
+  assert.equal(await currentChapter.getAttribute('aria-current'), 'location');
+  assert.deepEqual(reads.filter(path => path.endsWith('/chapters')), [tocPath]);
+  await button('收起目录').click();
   assert.equal(new URL(page.url()).hash, `#book/${featured.id}`);
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 390);
   await page.screenshot({ path: '/tmp/pbs-shelf-details.png', fullPage: true });

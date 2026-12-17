@@ -17,7 +17,7 @@ import { isRetryableStatus, isSafeToRetry, withRetry } from './retry';
 import { PCM_STREAM_FORMAT } from './types';
 import type {
   AnalysisResult, Book, Capabilities, CastBinding, Chapter, ChapterRef,
-  AccessPreview, AccessSettings, AdminBook, AdminUser, BookCategory, BookDeletionInput, BookGroup, BookVersions, CleanupProfile, CleanupProfileInput,
+  AccessPreview, AccessSettings, AdminBook, AdminBookContent, AdminUser, BookCategory, BookDeletionInput, BookGroup, CleanupProfile, CleanupProfileInput,
   AiAccount, AiAccountConfig, AiAccountConfigInput, AiBookPolicy, AiCatalogAccount, AiJob, AiJobAction, AiJobDetail, AiModel, AiModelInput, AiProbe, AiRevision, AiSettings,
   AudioCleanupResult, AudioInventoryItem, AudioJob, AudioJobAction, AudioJobScope, AudioStorage, AuditFilters, AuditPage,
   BookAudioPage, BookCastActivity, BookCastAdmin, BookCastAvailability, BookCastBindingInput, BookCastDraftInput, BookCastPlan, BookCastPlanInput, BookCastRangeInput, BookCastRegeneration,
@@ -31,8 +31,8 @@ export type ReadingProgress = {
   chapter: number;
   position: number;
   cfi: string | null;
-  revision: number;
-  content_version?: string;
+  chapter_title?: string | null;
+  book_fraction?: number | null;
 };
 
 export type ApiClientOptions = {
@@ -137,9 +137,14 @@ async function apiError(response: Response, operation: string, path = ''): Promi
     path === '/api/tts/speak' || path === PCM_STREAM_PATH || /\/book-cast(?:\/|$)/.test(path) ||
     /^\/api\/books\/[^/]+\/speech-plan$/u.test(path);
   const epubUpload = path === '/api/admin/epub-imports' && response.status === 422;
-  if (response.status === 409 || epubUpload || codeResponse) {
+  const missingBook = response.status === 404 && (path.startsWith('/api/books/') || path.startsWith('/api/me/books/'));
+  if (response.status === 409 || missingBook || epubUpload || codeResponse) {
     const body: { error?: unknown; code?: unknown } | null = await response.json().catch(() => null);
+    if (missingBook && body?.error === 'book not found') return new ApiError(404, 'book not found');
     if (response.status === 409 && body?.error === 'book content version changed') return new ApiError(409, body.error);
+    if (response.status === 409 && body?.code === 'last_admin' && /^\/api\/admin\/users\/[^/]+$/u.test(path)) {
+      return new ApiError(409, message, body.code);
+    }
     if (readerState && response.status === 404 && body?.error === 'not found') return new ApiError(404, 'not found');
     if (response.status === 400 && body?.error === 'invalid speech anchor' && (path === '/api/tts/speak' || path === PCM_STREAM_PATH)) {
       return new ApiError(400, message, 'invalid_anchor');
@@ -697,8 +702,8 @@ export class PrivateBookshelfApi {
     })).policy;
   }
 
-  async adminAiJobs(bookId?: string): Promise<AiJob[]> {
-    return (await this.request<{ jobs: AiJob[] }>('/api/admin/ai/jobs', { cache: 'no-store' }, true, false, { book_id: bookId })).jobs;
+  async adminAiJobs(bookId?: string, signal?: AbortSignal): Promise<AiJob[]> {
+    return (await this.request<{ jobs: AiJob[] }>('/api/admin/ai/jobs', { cache: 'no-store', signal }, true, false, { book_id: bookId })).jobs;
   }
 
   async adminStartAiJob(bookId: string): Promise<AiJob> {
@@ -707,8 +712,33 @@ export class PrivateBookshelfApi {
     })).job;
   }
 
-  adminAiJob(id: string): Promise<AiJobDetail> {
-    return this.request(`/api/admin/ai/jobs/${encodeURIComponent(id)}`, { cache: 'no-store' });
+  adminAiJob(id: string, signal?: AbortSignal): Promise<AiJobDetail> {
+    return this.request(`/api/admin/ai/jobs/${encodeURIComponent(id)}`, { cache: 'no-store', signal });
+  }
+
+  adminAiJobStatus(id: string, signal?: AbortSignal): Promise<{
+    job: AiJob; completedSequence: number; latestRevisionId: string | null;
+    publishedRevisionId: string | null; resultVersion: string;
+  }> {
+    return this.request(`/api/admin/ai/jobs/${encodeURIComponent(id)}`, { cache: 'no-store', signal }, true, false, { view: 'status' });
+  }
+
+  adminAiJobPage(id: string, page: number, character?: string, signal?: AbortSignal): Promise<
+    Pick<Awaited<ReturnType<PrivateBookshelfApi['adminAiJobReview']>>, 'chapters' | 'revision' | 'publishedRevision' | 'resultVersion'> & {
+      page: number; pageSize: number; dialogueCount: number;
+      characters: Pick<AiJobDetail['candidate']['characters'][number], 'id' | 'name'>[];
+      character: AiJobDetail['candidate']['characters'][number] | null;
+      dialogue: AiJobDetail['candidate']['dialogue'];
+    }> {
+    return this.request(`/api/admin/ai/jobs/${encodeURIComponent(id)}`, { cache: 'no-store', signal }, true, false,
+      { view: 'page', page: String(page), character });
+  }
+
+  adminAiJobReview(id: string, signal?: AbortSignal): Promise<{
+    result: AiJobDetail['candidate']; chapters: AiJobDetail['chapters']; resultVersion: string;
+    revision: AiJobDetail['revisions'][number] | null; publishedRevision: AiJobDetail['revisions'][number] | null;
+  }> {
+    return this.request(`/api/admin/ai/jobs/${encodeURIComponent(id)}`, { cache: 'no-store', signal }, true, false, { view: 'review' });
   }
 
   async adminAiJobAction(id: string, action: AiJobAction): Promise<AiJob> {
@@ -795,10 +825,40 @@ export class PrivateBookshelfApi {
   async postPlaybackActivity(sid: string, input: {
     sequence: number; state: 'playing' | 'paused' | 'completed' | 'ended';
     position_sample: number; played_ms: number; intervals: number[][]; rate: number;
-  }, signal?: AbortSignal): Promise<void> {
-    await this.request(`/api/playback-sessions/${encodeURIComponent(sid)}/activity`, {
-      method: 'POST', body: JSON.stringify(input), signal, cache: 'no-store', redirect: 'error',
-    });
+  }, signal?: AbortSignal): Promise<{ ok: true; sequence?: number; expires_at?: number; completed?: boolean }> {
+    // The generic request helper discards Retry-After on errors. Only a rejected
+    // credential can be refreshed here, never replay an uncertain delivery.
+    const path = `/api/playback-sessions/${encodeURIComponent(sid)}/activity`;
+    const session = this.getSession();
+    if (!session) throw new ApiError(401, 'authentication required');
+    const send = (current: Session) => {
+      signal?.throwIfAborted();
+      if (current.loginId !== session.loginId || this.getSession()?.loginId !== session.loginId) {
+        throw new ApiError(401, 'login changed');
+      }
+      return this.fetchImpl(apiUrl(this.host, path), {
+        method: 'POST', body: JSON.stringify(input), signal, cache: 'no-store', redirect: 'error',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${current.accessToken}` },
+      });
+    };
+    let response = await send(session);
+    if (response.status === 401) {
+      const refreshed = await this.refresh(session);
+      if (refreshed) response = await send(refreshed);
+    }
+    if (!response.ok) {
+      // A stalled error body must not turn a known denial into an ambiguous timeout.
+      const code = response.status === 409 ? response.headers.get('X-Playback-Error') : null;
+      const error = new ApiError(response.status, 'activity failed', code && /^[a-z_]{1,40}$/.test(code) ? code : undefined);
+      void response.body?.cancel().catch(() => undefined);
+      const retry = response.headers.get('retry-after')?.trim();
+      if (retry) {
+        const at = /^\d+$/.test(retry) ? Date.now() + Number(retry) * 1000 : Date.parse(retry);
+        if (Number.isSafeInteger(at)) error.retryAtMs = at;
+      }
+      throw error;
+    }
+    return response.json();
   }
 
   async deletePlaybackSession(sid: string, signal?: AbortSignal): Promise<void> {
@@ -1094,21 +1154,14 @@ export class PrivateBookshelfApi {
     return this.request('/api/admin/tts/usage', { cache: 'no-store' }, true, false, Object.fromEntries(filters));
   }
 
-  adminBookVersions(id: string, signal?: AbortSignal): Promise<BookVersions> {
-    return this.request(`/api/admin/books/${encodeURIComponent(id)}/versions`, { signal, cache: 'no-store' });
+  adminBookContent(id: string, signal?: AbortSignal): Promise<AdminBookContent> {
+    return this.request(`/api/admin/books/${encodeURIComponent(id)}/content`, { signal, cache: 'no-store', redirect: 'error' });
   }
 
-  adminBookVersionFile(id: string, version: number, signal?: AbortSignal): Promise<Blob> {
-    return this.request(`/api/admin/books/${encodeURIComponent(id)}/versions/${version}/file`, {
+  adminCurrentBookFile(id: string, signal?: AbortSignal): Promise<Blob> {
+    return this.request(`/api/admin/books/${encodeURIComponent(id)}/content/file`, {
       signal, cache: 'no-store', redirect: 'error',
     }, true, false, {}, (response) => response.blob());
-  }
-
-  async adminRestoreBookVersion(id: string, version: number, expectedCurrent: number): Promise<ImportedBook> {
-    const result = await this.request<{ book: ImportedBook }>(`/api/admin/books/${encodeURIComponent(id)}/versions/${version}/restore`, {
-      method: 'POST', body: JSON.stringify({ expected_current_version: expectedCurrent }), redirect: 'error',
-    });
-    return result.book;
   }
 
   async adminReviseEpubBook(id: string, signal?: AbortSignal): Promise<EpubImportPreview> {
@@ -1120,7 +1173,7 @@ export class PrivateBookshelfApi {
 
   async adminReviseBook(id: string, signal?: AbortSignal): Promise<TxtImportPreview> {
     const result = await this.request<{ import: TxtImportPreview }>(
-      `/api/admin/books/${encodeURIComponent(id)}/versions`, { method: 'POST', signal },
+      `/api/admin/books/${encodeURIComponent(id)}/txt-revision`, { method: 'POST', signal, redirect: 'error' },
     );
     return result.import;
   }
@@ -1238,38 +1291,62 @@ export class PrivateBookshelfApi {
     });
   }
 
-  async bookFile(id: string, signal: AbortSignal): Promise<File> {
-    return (await this.bookFileWithVersion(id, signal)).file;
-  }
-
-  bookFileWithVersion(id: string, signal: AbortSignal): Promise<{ file: File; contentVersion: string | null }> {
+  bookContentVersion(id: string, signal: AbortSignal): Promise<string | null> {
     return this.request(
-      `/api/books/${encodeURIComponent(id)}/file`,
-      { signal, cache: 'no-store', redirect: 'error' }, true, false, {}, async (response) => ({
-        file: new File([await response.blob()], 'book.epub', { type: 'application/epub+zip' }),
-        contentVersion: response.headers.get('x-pbs-content-version'),
-      }),
+      `/api/books/${encodeURIComponent(id)}`, { signal, cache: 'no-store', redirect: 'error' },
+      true, false, {}, async (response) => {
+        await response.arrayBuffer();
+        return response.headers.get('x-pbs-content-version');
+      },
     );
   }
 
-  async getProgress(id: string, signal: AbortSignal, contentVersion?: string | null): Promise<ReadingProgress | null> {
+  openBook(id: string, signal: AbortSignal) {
+    return this.request<{
+      book: Book;
+      content_version: string;
+      progress: ReadingProgress | null;
+      state: ReaderStateSnapshot | null;
+      state_available: boolean;
+    }>(`/api/me/books/${encodeURIComponent(id)}/open`, { signal, cache: 'no-store', redirect: 'error' });
+  }
+
+  resumeBook(id: string, signal?: AbortSignal) {
+    return this.request<{ chapter_count: number; chapter: number | null; title: string | null }>(
+      `/api/me/books/${encodeURIComponent(id)}/resume`, { signal, cache: 'no-store', redirect: 'error' },
+    );
+  }
+
+  bookFileWithVersion(id: string, signal: AbortSignal) {
+    return this.request(
+      `/api/books/${encodeURIComponent(id)}/file`,
+      { signal, cache: 'no-store', redirect: 'error' }, true, false, {}, async (response) => {
+        const blob = await response.blob();
+        const length = response.headers.get('content-length');
+        if (response.status !== 200 || !blob.size || (length !== null && !response.headers.has('content-encoding') && Number(length) !== blob.size)) {
+          throw new ApiError(422, 'incomplete reading file');
+        }
+        const hash = response.headers.get('x-pbs-file-sha256');
+        const origin = new URL(this.host.baseUrl);
+        const trusted = origin.protocol === 'https:' || ['localhost', '127.0.0.1', '[::1]'].includes(origin.hostname);
+        return {
+          file: new File([blob], 'book.epub', { type: 'application/epub+zip' }),
+          contentVersion: response.headers.get('x-pbs-content-version'),
+          fileHash: trusted && hash && /^[a-f0-9]{64}$/.test(hash) ? hash : null,
+        };
+      },
+    );
+  }
+
+  async getProgress(id: string, signal: AbortSignal): Promise<ReadingProgress | null> {
     const { progress } = await this.request<{ progress: ReadingProgress | null }>(
-      `/api/me/books/${encodeURIComponent(id)}/progress`,
-      { signal, cache: 'no-store', redirect: 'error' }, true, false, { content_version: contentVersion ?? undefined },
+      `/api/me/books/${encodeURIComponent(id)}/progress`, { signal, cache: 'no-store', redirect: 'error' },
     );
     return progress;
   }
 
-  async readerState(id: string, contentVersion: string, signal?: AbortSignal): Promise<ReaderStateSnapshot> {
-    const result = await this.request<{ state: ReaderStateSnapshot }>(
-      `/api/me/books/${encodeURIComponent(id)}/reader-state`, { signal, cache: 'no-store', redirect: 'error' },
-      true, false, { content_version: contentVersion },
-    );
-    return result.state;
-  }
-
-  async saveReaderState(id: string, contentVersion: string, patch: ReaderStatePatch, signal?: AbortSignal): Promise<ReaderStateSnapshot> {
-    const body = JSON.stringify({ ...patch, content_version: contentVersion });
+  async saveReaderState(id: string, contentVersion: string | null, patch: ReaderStatePatch, signal?: AbortSignal): Promise<ReaderStateSnapshot> {
+    const body = JSON.stringify({ ...patch, content_version: patch.bookmarks ? contentVersion : undefined });
     const result = await this.request<{ state: ReaderStateSnapshot }>(
       `/api/me/books/${encodeURIComponent(id)}/reader-state`, {
         method: 'PUT', body, signal, redirect: 'error', keepalive: new TextEncoder().encode(body).byteLength <= 48 * 1024,
@@ -1279,16 +1356,16 @@ export class PrivateBookshelfApi {
   }
 
   saveReadingProgress(id: string, progress: ReadingProgress, signal: AbortSignal) {
-    return this.request<{ ok: true; revision: number }>(
+    return this.request<{ ok: true }>(
       `/api/me/books/${encodeURIComponent(id)}/progress`,
       { method: 'PUT', body: JSON.stringify(progress), signal, keepalive: true, redirect: 'error' },
     );
   }
 
-  async putProgress(bookId: string, chapter: number, position: number, contentVersion?: string): Promise<void> {
+  async putProgress(bookId: string, chapter: number, position: number): Promise<void> {
     await this.request(
       `/api/me/books/${encodeURIComponent(bookId)}/progress`,
-      { method: 'PUT', body: JSON.stringify({ chapter, position, content_version: contentVersion }) },
+      { method: 'PUT', body: JSON.stringify({ chapter, position }) },
     );
   }
 }

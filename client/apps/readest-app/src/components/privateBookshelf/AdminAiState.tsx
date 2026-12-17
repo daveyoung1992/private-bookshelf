@@ -30,7 +30,7 @@ const reasons: Readonly<Record<string, string>> = {
   invalid_response: '供应商返回格式异常。',
   invalid_output: '结构化分析输出未通过校验。',
   invalid_revision: '提交的复核内容未通过校验。',
-  revision_conflict: '其他管理员已保存了复核草稿，请刷新后核对。',
+  revision_conflict: '其他管理员已保存了复核草稿。当前修改仍保留，请核对最新结果。',
   active_job_exists: '当前正文版本已有进行中的任务。',
   job_not_ready: '任务尚未完成分析。',
 };
@@ -53,28 +53,29 @@ export function aiError(failure: unknown, fallback: string) {
   return fallback;
 }
 
-export function useAiRead<T>(load: () => Promise<T>, fallback: string, poll?: (data: T) => boolean) {
+export function useAiRead<T>(load: (signal: AbortSignal) => Promise<T>, fallback: string, poll?: (data: T) => boolean) {
   const [data, setData] = useState<T>();
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(true);
-  const sequence = useRef(0);
-  const pending = useRef(false);
+  const pending = useRef<AbortController | null>(null);
   const lastResult = useRef<T | undefined>(undefined);
+  const activeLoad = useRef<typeof load | null>(null);
 
   const refresh = useCallback(async (background = false) => {
-    if (background && (pending.current || document.hidden)) return;
-    const request = ++sequence.current;
-    pending.current = true;
+    if (activeLoad.current !== load || (background && (pending.current || document.hidden))) return;
+    pending.current?.abort();
+    const controller = new AbortController();
+    pending.current = controller;
     if (!background) setLoading(true);
     try {
-      const response = await load();
-      if (sequence.current === request) {
+      const response = await load(controller.signal);
+      if (!controller.signal.aborted) {
         lastResult.current = response;
         setData(response);
         setError('');
       }
     } catch (failure) {
-      if (sequence.current === request) {
+      if (!controller.signal.aborted) {
         if (failure instanceof ApiError && [401, 403, 404].includes(failure.status)) {
           lastResult.current = undefined;
           setData(undefined);
@@ -82,29 +83,31 @@ export function useAiRead<T>(load: () => Promise<T>, fallback: string, poll?: (d
         setError(aiError(failure, fallback));
       }
     } finally {
-      if (sequence.current === request) {
-        pending.current = false;
+      if (pending.current === controller) {
+        pending.current = null;
         setLoading(false);
       }
     }
   }, [fallback, load]);
 
   useEffect(() => {
+    activeLoad.current = load;
     void refresh();
     const interval = poll ? window.setInterval(() => {
       if (lastResult.current !== undefined && poll(lastResult.current)) void refresh(true);
     }, 5000) : undefined;
     return () => {
-      ++sequence.current;
-      pending.current = false;
+      activeLoad.current = null;
+      pending.current?.abort();
+      pending.current = null;
       window.clearInterval(interval);
     };
-  }, [poll, refresh]);
+  }, [load, poll, refresh]);
 
   // A successful write supersedes any older status read still in flight.
   function replace(value: T) {
-    ++sequence.current;
-    pending.current = false;
+    pending.current?.abort();
+    pending.current = null;
     lastResult.current = value;
     setData(value);
     setError('');

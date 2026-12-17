@@ -1,7 +1,10 @@
-import { useState } from 'react';
-import type { AiCharacter as Character, AiEvidence as Evidence, AiJobDetail as JobDetail, PrivateBookshelfApi } from '@/services/privateBookshelf';
-import { AdminEmpty, AdminStatus, AdminTable } from './AdminUi';
-import { AiFeedback, AiTime, useAiMutation } from './AdminAiState';
+import { useCallback, useState, type ReactNode } from 'react';
+import type { AiCharacter as Character, AiDialogue, AiEvidence as Evidence, AiRevision, PrivateBookshelfApi } from '@/services/privateBookshelf';
+import { AdminEmpty, AdminStatus, AdminTable, ConfirmAction } from './AdminUi';
+import { AiFeedback, AiTime, useAiMutation, useAiRead } from './AdminAiState';
+
+type JobStatus = Awaited<ReturnType<PrivateBookshelfApi['adminAiJobStatus']>>;
+type JobReview = Awaited<ReturnType<PrivateBookshelfApi['adminAiJobReview']>>;
 
 type ChapterNumbers = ReadonlyMap<string, number>;
 
@@ -42,10 +45,50 @@ function onePerLine(text: string) {
   return [...new Set(text.split(/\r?\n/u).map((item) => item.trim()).filter(Boolean))];
 }
 
-type ReviewProps = { api: PrivateBookshelfApi; detail: JobDetail; disabled: boolean; refresh: () => Promise<void> };
+type ReviewProps = {
+  api: PrivateBookshelfApi; status: JobStatus; disabled: boolean; refresh: () => Promise<void>;
+};
 
-function ReviewForm({ api, detail, disabled, refresh, mutation }: ReviewProps & { mutation: ReturnType<typeof useAiMutation> }) {
-  const source = detail.revision ?? detail.candidate;
+function ReviewLabel({ job, revision, publishedRevision }: Pick<JobReview, 'revision' | 'publishedRevision'> & { job: JobStatus['job'] }) {
+  const confirmed = !!revision && revision.id === publishedRevision?.id;
+  return <AdminStatus active={confirmed}>{confirmed ? '已确认' : revision ? '复核草稿'
+    : job.status === 'ready' ? '待复核' : '部分结果'}</AdminStatus>;
+}
+
+function Chapters({ chapters }: Pick<JobReview, 'chapters'>) {
+  return chapters.length > 0 && <details>
+    <summary>已完成章节（{chapters.length}）</summary>
+    <p>第 {chapters.map(({ ordinal }) => ordinal).join('、')} 章</p>
+  </details>;
+}
+
+function DialogueTable({ dialogue, chapters, speaker }: {
+  dialogue: AiDialogue[]; chapters: ChapterNumbers; speaker: (line: AiDialogue, index: number) => ReactNode;
+}) {
+  return <AdminTable headings={['位置', '原文', '发言归属']}>
+    {dialogue.map((line, index) => <tr key={evidenceKey(line)}>
+      <td><EvidenceLocation evidence={line} chapters={chapters} /></td>
+      <td style={{ whiteSpace: 'pre-wrap' }}>{line.quote}</td>
+      <td>{speaker(line, index)}</td>
+    </tr>)}
+  </AdminTable>;
+}
+
+function DialoguePages({ page, pageSize, count, setPage, disabled }: {
+  page: number; pageSize: number; count: number; setPage: (page: number) => void; disabled?: boolean;
+}) {
+  const pages = Math.ceil(count / pageSize);
+  return pages > 1 && <div className='pbs-admin-actions'>
+    <button type='button' className='pbs-admin-button' disabled={disabled || page === 0} onClick={() => setPage(page - 1)}>上一页</button>
+    <span>第 {page + 1} / {pages} 页，共 {count} 条</span>
+    <button type='button' className='pbs-admin-button' disabled={disabled || page + 1 === pages} onClick={() => setPage(page + 1)}>下一页</button>
+  </div>;
+}
+
+function ReviewForm({ api, status, detail, disabled, onSaved, close, mutation }: Pick<ReviewProps, 'api' | 'status' | 'disabled'> & {
+  detail: JobReview; onSaved: (value: AiRevision) => Promise<void>; close: () => void; mutation: ReturnType<typeof useAiMutation>;
+}) {
+  const { result: source, publishedRevision: confirmed } = detail;
   const [selectedId, setSelectedId] = useState<string>();
   const [edits, setEdits] = useState<Record<string, Attributes>>({});
   const [speakers, setSpeakers] = useState<Record<string, string | null>>({});
@@ -55,10 +98,9 @@ function ReviewForm({ api, detail, disabled, refresh, mutation }: ReviewProps & 
   const chapters = new Map(detail.chapters.map(({ chapterId, ordinal }) => [chapterId, ordinal]));
   const selected = source.characters.find(({ id }) => id === selectedId) ?? source.characters[0];
   const names = new Map(source.characters.map(({ id, name }) => [id, edits[id]?.name.trim() || name]));
-  const editsAllowed = detail.job.status === 'ready' && detail.job.current;
+  const editsAllowed = status.job.status === 'ready' && status.job.current;
   const busy = mutation.busy || disabled;
   const dirty = Object.keys(edits).length > 0 || Object.keys(speakers).length > 0 || !!merge;
-  const confirmed = detail.revisions.find(({ id }) => id === detail.publishedRevisionId);
   const currentConfirmed = !!confirmed && confirmed.id === detail.revision?.id;
   const pageSize = 20;
   const lastPage = Math.max(0, Math.ceil(source.dialogue.length / pageSize) - 1);
@@ -98,12 +140,12 @@ function ReviewForm({ api, detail, disabled, refresh, mutation }: ReviewProps & 
         ? [{ chapterId: line.chapterId, start: line.start, end: line.end, characterId }] : [];
     });
     await mutation.run(async () => {
-      await api.adminSaveAiResult(detail.job.id, {
+      const revision = await api.adminSaveAiResult(status.job.id, {
         baseRevisionId: detail.revision?.id ?? null,
         patch: { characters, dialogue },
         publish,
       });
-      await refresh();
+      await onSaved(revision);
     }, publish ? '人物复核已确认。' : '复核草稿已保存。');
   }
 
@@ -112,15 +154,15 @@ function ReviewForm({ api, detail, disabled, refresh, mutation }: ReviewProps & 
     if (editsAllowed && !busy && (dirty || !detail.revision)) void save(false);
   }}>
     <AiFeedback error={validation || mutation.error} notice={mutation.notice} />
-    {detail.job.status !== 'ready' && detail.job.completedChapters > 0 && <section className='pbs-admin-panel pbs-admin-stack'>
-      <h2>当前已识别的人物</h2>
-      <p className='pbs-admin-caption'>已分析 {detail.job.completedChapters} / {detail.job.totalChapters} 章，识别到 {source.characters.length} 位人物。</p>
-    </section>}
+    <div className='pbs-admin-actions'>
+      {dirty ? <ConfirmAction label='退出复核' confirm='放弃未保存的修改' disabled={mutation.busy}
+        onConfirm={async () => { close(); return true; }}>退出复核会放弃未保存的修改。</ConfirmAction>
+        : <button type='button' className='pbs-admin-button' disabled={mutation.busy} onClick={close}>返回结果浏览</button>}
+    </div>
     {selected ? <div className='pbs-admin-grid detail'>
       <section className='pbs-admin-panel pbs-admin-stack'>
         <div className='pbs-admin-actions'><h2>人物与原文证据</h2>
-          <AdminStatus active={currentConfirmed}>{currentConfirmed ? '已确认' : detail.revision ? '复核草稿'
-            : detail.job.status === 'ready' ? '待复核' : '部分结果'}</AdminStatus>
+          <ReviewLabel job={status.job} revision={detail.revision} publishedRevision={confirmed} />
         </div>
         <label className='pbs-admin-field'>选择人物（{source.characters.length}）
           <select aria-label='选择人物' value={selected.id} onChange={(event) => setSelectedId(event.target.value)}>
@@ -164,30 +206,23 @@ function ReviewForm({ api, detail, disabled, refresh, mutation }: ReviewProps & 
           </div>}
         </fieldset>
       </section>
-    </div> : <section className='pbs-admin-panel'><AdminEmpty>{detail.job.completedChapters > 0
-      ? '已完成的章节暂未识别到有原文证据的人物。' : '完成首章分析后，这里会显示识别到的人物及原文证据。'}</AdminEmpty></section>}
+    </div> : <section className='pbs-admin-panel'><AdminEmpty>已完成的章节暂未识别到有原文证据的人物。</AdminEmpty></section>}
     {source.dialogue.length > 0 && <section className='pbs-admin-panel pbs-admin-stack'>
       <h2>发言证据</h2>
-      <AdminTable headings={['位置', '原文', '发言归属']}>
-        {source.dialogue.slice(currentPage * pageSize, (currentPage + 1) * pageSize).map((line, index) => {
+      <DialogueTable chapters={chapters} dialogue={source.dialogue.slice(currentPage * pageSize, (currentPage + 1) * pageSize)}
+        speaker={(line, index) => {
           const key = evidenceKey(line);
           const speaker = Object.hasOwn(speakers, key) ? speakers[key] : line.characterId;
-          return <tr key={key}>
-            <td><EvidenceLocation evidence={line} chapters={chapters} /></td>
-            <td style={{ whiteSpace: 'pre-wrap' }}>{line.quote}</td>
-            <td>{editsAllowed ? <select aria-label={`第 ${currentPage * pageSize + index + 1} 条发言的归属`} disabled={busy}
-              value={speaker ?? ''} onChange={(event) => setSpeakers({ ...speakers, [key]: event.target.value || null })}>
-              <option value=''>未知</option>
-              {Array.from(names, ([id, name]) => <option key={id} value={id}>{name}</option>)}
-            </select> : (speaker && names.get(speaker)) || '未知'}</td>
-          </tr>;
-        })}
-      </AdminTable>
-      {lastPage > 0 && <div className='pbs-admin-actions'>
-        <button type='button' className='pbs-admin-button' disabled={currentPage === 0} onClick={() => setPage(currentPage - 1)}>上一页</button>
-        <span>第 {currentPage + 1} / {lastPage + 1} 页，共 {source.dialogue.length} 条</span>
-        <button type='button' className='pbs-admin-button' disabled={currentPage === lastPage} onClick={() => setPage(currentPage + 1)}>下一页</button>
-      </div>}
+          return editsAllowed ? <select aria-label={`第 ${currentPage * pageSize + index + 1} 条发言的归属`} disabled={busy}
+            value={speaker ?? ''} onChange={(event) => {
+              const value = event.target.value || null;
+              setSpeakers((current) => ({ ...current, [key]: value }));
+            }}>
+            <option value=''>未知</option>
+            {Array.from(names, ([id, name]) => <option key={id} value={id}>{name}</option>)}
+          </select> : (speaker && names.get(speaker)) || '未知';
+        }} />
+      <DialoguePages page={currentPage} pageSize={pageSize} count={source.dialogue.length} setPage={setPage} />
     </section>}
     {(source.characters.length > 0 || source.dialogue.length > 0) && <section className='pbs-admin-panel pbs-admin-stack'>
       <h2>复核与确认</h2>
@@ -206,7 +241,64 @@ function ReviewForm({ api, detail, disabled, refresh, mutation }: ReviewProps & 
   </form>;
 }
 
-export function AdminAiReview(props: ReviewProps) {
+function ReviewEditor({ api, status, disabled, refresh, close }: ReviewProps & { close: () => void }) {
+  const jobId = status.job.id;
+  const load = useCallback((signal: AbortSignal) => api.adminAiJobReview(jobId, signal), [api, jobId]);
+  const { data, loading, error, refresh: read, replace } = useAiRead(load, '暂时无法读取完整复核内容。');
   const mutation = useAiMutation();
-  return <ReviewForm key={`${props.detail.job.id}:${props.detail.revision?.id ?? ''}`} {...props} mutation={mutation} />;
+  return data ? <ReviewForm api={api} status={status} detail={data} disabled={disabled} close={close}
+    key={data.revision?.id ?? ''} mutation={mutation} onSaved={async ({ characters, dialogue, ...revision }) => {
+      replace({ ...data, result: { characters, dialogue }, revision,
+        publishedRevision: revision.published ? revision : data.publishedRevision });
+      await refresh();
+    }} /> : <section className='pbs-admin-panel pbs-admin-stack'>
+    <button type='button' className='pbs-admin-button' onClick={close}>返回结果浏览</button>
+    <AiFeedback error={error} loading={loading} retry={() => void read()} />
+  </section>;
+}
+
+function ReviewBrowse({ api, status, disabled, edit }: Omit<ReviewProps, 'refresh'> & { edit: () => void }) {
+  const [page, setPage] = useState(0);
+  const [selectedId, setSelectedId] = useState<string>();
+  const { job, resultVersion } = status;
+  const load = useCallback((signal: AbortSignal) => api.adminAiJobPage(job.id, page, selectedId, signal),
+    [api, job.id, page, selectedId, resultVersion]);
+  const { data, error, loading, refresh } = useAiRead(load, '暂时无法读取人物与发言。');
+  const chapters = new Map(data?.chapters.map(({ chapterId, ordinal }) => [chapterId, ordinal]));
+  const names = new Map(data?.characters.map(({ id, name }) => [id, name]));
+  const selected = data?.character;
+  return <>
+    <AiFeedback loading={loading} error={error} retry={() => void refresh()} />
+    {data && <>
+      <section className='pbs-admin-panel pbs-admin-stack'>
+        <Chapters chapters={data.chapters} />
+        <div className='pbs-admin-actions'><h2>人物与原文证据</h2>
+          <ReviewLabel job={job} revision={data.revision} publishedRevision={data.publishedRevision} />
+          {job.status === 'ready' && job.current && (data.characters.length > 0 || data.dialogueCount > 0) &&
+            <button type='button' className='pbs-admin-button primary' disabled={disabled || loading || !!error}
+              onClick={edit}>开始复核</button>}
+        </div>
+        {selected ? <>
+          <label className='pbs-admin-field'>选择人物（{data.characters.length}）
+            <select aria-label='选择人物' value={selected.id} disabled={loading} onChange={(event) => setSelectedId(event.target.value)}>
+              {data.characters.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
+            </select>
+          </label>
+          {selected.confidence != null && <p className='pbs-admin-caption'>模型置信度 {Math.round(selected.confidence * 100)}%</p>}
+          <EvidenceList key={selected.id} evidence={selected.evidence} chapters={chapters} />
+        </> : <AdminEmpty>已完成的章节暂未识别到有原文证据的人物。</AdminEmpty>}
+      </section>
+      {data.dialogueCount > 0 && <section className='pbs-admin-panel pbs-admin-stack'>
+        <h2>发言证据</h2>
+        <DialogueTable dialogue={data.dialogue} chapters={chapters} speaker={(line) => (line.characterId && names.get(line.characterId)) || '未知'} />
+        <DialoguePages page={data.page} pageSize={data.pageSize} count={data.dialogueCount} setPage={setPage} disabled={loading} />
+      </section>}
+    </>}
+  </>;
+}
+
+export function AdminAiReview(props: ReviewProps) {
+  const [editing, setEditing] = useState(false);
+  return editing ? <ReviewEditor {...props} close={() => setEditing(false)} />
+    : <ReviewBrowse {...props} edit={() => setEditing(true)} />;
 }

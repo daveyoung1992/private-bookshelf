@@ -1,9 +1,9 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { ApiError, type PrivateBookshelfApi } from '@/services/privateBookshelf/api';
+import { ApiError, type PrivateBookshelfApi, type ReadingProgress } from '@/services/privateBookshelf/api';
 import { PrivateReaderAppService } from '@/services/privateBookshelf/readerAppService';
-import { PrivateReaderBook, privateReaderBooks } from '@/services/privateBookshelf/readerHost';
+import { PrivateReaderBook, privateReaderBooks, resumeChapter } from '@/services/privateBookshelf/readerHost';
 import type { ReaderBookmark, ReaderStatePatch, ReaderStateSnapshot } from '@/services/privateBookshelf/types';
-import type { Book, BookConfig, BookNote } from '@/types/book';
+import type { Book, BookConfig, BookNote, ViewSettings } from '@/types/book';
 import type { SystemSettings } from '@/types/settings';
 import type { FoliateView } from '@/types/view';
 
@@ -11,6 +11,7 @@ const stores = vi.hoisted(() => ({
   config: null as BookConfig | null,
   view: undefined as FoliateView | undefined,
   openView: undefined as (() => void) | undefined,
+  changeViewSettings: undefined as ((viewSettings: ViewSettings) => void) | undefined,
   changeTheme: undefined as ((theme: { themeColor: string; themeMode: string }, previous: { themeColor: string; themeMode: string }) => void) | undefined,
   theme: { themeColor: 'default', themeMode: 'auto' },
 }));
@@ -27,12 +28,23 @@ vi.mock('@/store/bookDataStore', () => ({
   }) },
 }));
 vi.mock('@/store/readerStore', () => {
-  const reader = { getViewsById: () => [stores.view], bookKeys: [] };
+  const key = 'book-hash-view';
+  const reader = {
+    getViewsById: () => [stores.view], bookKeys: [key],
+    viewStates: { [key]: { inited: true } },
+    getViewState: () => ({ isPrimary: true }),
+    getViewSettings: (): ViewSettings | undefined => undefined,
+  };
   return { useReaderStore: {
     getState: () => reader,
-    subscribe: (callback: (state: typeof reader) => void) => {
-      stores.openView = () => callback(reader);
-      return () => { stores.openView = undefined; };
+    subscribe: (callback: (state: typeof reader, previous: typeof reader) => void) => {
+      stores.openView = () => callback(reader, reader);
+      stores.changeViewSettings = (viewSettings) => callback({
+        ...reader,
+        viewStates: { [key]: { inited: true } },
+        getViewSettings: () => viewSettings,
+      }, reader);
+      return () => { stores.openView = undefined; stores.changeViewSettings = undefined; };
     },
   } };
 });
@@ -69,15 +81,15 @@ const first: ReaderBookmark = { id: 'first', status: 'exact', chapter: 1, cfi, t
 const empty: ReaderStateSnapshot = { preferences: {}, voice_id: null, bookmarks: [] };
 const settings = { globalViewSettings: { defaultFontSize: 16, lineHeight: 1.6, overrideFont: false } } as SystemSettings;
 
-function create(state: ReaderStateSnapshot | null = empty) {
+function create(state: ReaderStateSnapshot | null = empty, progress: ReadingProgress | null = null) {
   const controller = new AbortController();
   session.add(controller);
-  const saveReaderState = vi.fn(async (_id: string, _version: string, _patch: ReaderStatePatch, _signal?: AbortSignal) => empty);
+  const saveReaderState = vi.fn(async (_id: string, _version: string | null, _patch: ReaderStatePatch, _signal?: AbortSignal) => empty);
   const api = { saveReaderState } as unknown as PrivateBookshelfApi;
   const report = vi.fn();
-  const revisionConflict = vi.fn();
-  const entry = new PrivateReaderBook(book, 'book', new File([], 'book.epub'), contentVersion, api, null,
-    controller.signal, report, revisionConflict, false);
+  const contentConflict = vi.fn();
+  const entry = new PrivateReaderBook(book, 'book', new File([], 'book.epub'), contentVersion, api, progress,
+    controller.signal, report, contentConflict, false);
   entry.restoreReaderState(state);
   privateReaderBooks.set(book.hash, entry);
   const view = {
@@ -86,7 +98,7 @@ function create(state: ReaderStateSnapshot | null = empty) {
     resolveCFI: vi.fn((value: string) => ({ index: [chapterStart, cfi].includes(value) ? 0 : -1 })),
   } as unknown as FoliateView;
   const service = new PrivateReaderAppService();
-  return { entry, saveReaderState, view, report, revisionConflict, service };
+  return { entry, saveReaderState, view, report, contentConflict, service };
 }
 
 it('uses the live config to save native bookmarks and allowed preference changes immediately', async () => {
@@ -106,14 +118,16 @@ it('uses the live config to save native bookmarks and allowed preference changes
     viewSettings: { ...initial.viewSettings, overrideFont: true, defaultFont: 'device-only' },
   };
   await service.saveBookConfig(book, initial);
-  expect(saveReaderState).toHaveBeenCalledExactlyOnceWith('book', contentVersion, {
+  expect(saveReaderState).toHaveBeenNthCalledWith(1, 'book', null, {
     preferences: { overrideFont: true },
+  }, expect.any(AbortSignal));
+  expect(saveReaderState).toHaveBeenNthCalledWith(2, 'book', contentVersion, {
     bookmarks: { upsert: [{ id: bookmark.id, cfi, chapter: 1, created_at: 1, text: bookmark.text }], remove: [] },
   }, expect.any(AbortSignal));
   expect((await service.loadBookConfig(book, settings)).booknotes).toEqual([annotation, bookmark, excerpt]);
 });
 
-it('serializes writes and removes only explicitly deleted bookmarks from this session', async () => {
+it('serializes bookmark writes and lets a separate voice write complete while a bookmark is pending', async () => {
   const { entry, saveReaderState, view } = create({ ...empty, bookmarks: [first], voice_id: 'initial' });
   const [restored] = entry.takeRestoredBookmarks(view);
   expect(entry.voiceId).toBe('initial');
@@ -123,9 +137,10 @@ it('serializes writes and removes only explicitly deleted bookmarks from this se
   await Promise.resolve();
   const voice = entry.saveVoice('other');
   const deletion = entry.saveReaderConfig({ updatedAt: 2, booknotes: [{ ...restored!, deletedAt: 2 }] }, view);
-  expect(saveReaderState).toHaveBeenCalledTimes(1);
+  await voice;
+  expect(saveReaderState).toHaveBeenCalledTimes(2);
   finish({ ...empty, bookmarks: [{ ...first, id: 'added-from-another-device' }] });
-  await Promise.all([pending, voice, deletion]);
+  await Promise.all([pending, deletion]);
   await entry.saveReaderConfig({ updatedAt: 3, booknotes: [] }, view);
   expect(saveReaderState.mock.calls.map(([, , patch]) => patch)).toEqual([
     { bookmarks: { upsert: [{ id: 'first', cfi, chapter: 1, text: '编辑', created_at: 1 }], remove: [] } },
@@ -173,14 +188,23 @@ it('produces a navigable chapter bookmark with the actual EPUB spine CFI', async
   expect(view.resolveNavigation(note!.cfi)?.index).toBe(0);
 });
 
-it('leaves config and voice in memory when personal reader state is unavailable', async () => {
+it('ignores config snapshots when reader state is unavailable and saves explicit single-field edits', async () => {
   const { entry, service, saveReaderState } = create(null);
   const loaded = await service.loadBookConfig(book, settings);
-  expect(loaded.viewSettings?.defaultFontSize).toBe(16);
   expect(entry.voiceId).toBeNull();
-  await entry.saveVoice('voice');
+  expect(loaded.viewSettings?.defaultFontSize).toBe(16);
+  const visible = loaded.viewSettings as ViewSettings;
+  entry.baselinePreferences(visible);
   await service.saveBookConfig(book, { ...loaded, viewSettings: { defaultFontSize: 23 } });
+  stores.changeViewSettings?.(visible);
   expect(saveReaderState).not.toHaveBeenCalled();
+
+  stores.changeViewSettings?.({ ...visible, defaultFontSize: 23 });
+  await entry.saveVoice('voice');
+  expect(saveReaderState.mock.calls.map(([, version, patch]) => [version, patch])).toEqual([
+    [null, { preferences: { defaultFontSize: 23 } }],
+    [null, { voice_id: 'voice' }],
+  ]);
 });
 
 it('applies the saved native theme and captures native theme and TTS changes', async () => {
@@ -199,19 +223,48 @@ it('applies the saved native theme and captures native theme and TTS changes', a
   ]);
 });
 
-it('merges a failed transport write into the next edit and stops queued writes on a content conflict', async () => {
-  const { entry, saveReaderState, revisionConflict, report } = create();
-  saveReaderState.mockRejectedValueOnce(new TypeError('Failed to fetch'));
-  saveReaderState.mockRejectedValueOnce(new ApiError(409, 'book content version changed'));
-  await entry.saveVoice('other');
-  expect(report).toHaveBeenCalledOnce();
-  await Promise.all([
-    entry.saveReaderConfig({ updatedAt: 2, viewSettings: { scrolled: true } }),
-    entry.saveVoice('latest'),
+it('keeps a conflicted bookmark marked locally while saving preferences independently', async () => {
+  const { entry, saveReaderState, contentConflict, view } = create();
+  saveReaderState.mockImplementation(async (_id, _version, patch) => {
+    if (patch.bookmarks) throw new ApiError(409, 'book content version changed');
+    return empty;
+  });
+  await entry.saveReaderConfig({ updatedAt: 2, booknotes: [bookmark], viewSettings: { scrolled: true } }, view);
+  expect(entry.hasUnsavedBookmarks).toBe(true);
+  expect(contentConflict).toHaveBeenCalledOnce();
+  await entry.saveVoice('latest');
+  expect(saveReaderState.mock.calls.map(([, version, patch]) => [version, patch])).toEqual([
+    [null, { preferences: { scrolled: true } }],
+    [contentVersion, { bookmarks: { upsert: [{ id: bookmark.id, cfi, chapter: 1, text: bookmark.text, created_at: 1 }], remove: [] } }],
+    [null, { voice_id: 'latest' }],
   ]);
-  expect(saveReaderState.mock.calls.map(([, , patch]) => patch)).toEqual([
-    { voice_id: 'other' },
-    { voice_id: 'other', preferences: { scrolled: true } },
-  ]);
-  expect(revisionConflict).toHaveBeenCalledOnce();
+});
+
+it('accepts a resolved precise anchor in a different chapter and falls back to the closest matching title', async () => {
+  const { entry } = create(empty, { chapter: 3, position: 0, cfi, chapter_title: ' 重名 ' });
+  const doc = document.implementation.createHTMLDocument();
+  const init = vi.fn();
+  const current = {
+    book: {
+      sections: Array.from({ length: 5 }, () => ({})),
+      toc: [{ label: '重名', href: 'first' }, { label: '重名 ', href: 'fourth' }],
+    },
+    resolveNavigation: vi.fn((target: string) => ({
+      index: target === 'fourth' ? 3 : 0,
+      anchor: () => target === cfi ? doc.createRange() : null,
+    })),
+    renderer: { getContents: () => [{ index: 0, doc }] },
+    init,
+  } as unknown as FoliateView;
+  expect(await entry.restoreLocation(current, cfi)).toBe(true);
+  expect(init).toHaveBeenCalledExactlyOnceWith({ lastLocation: cfi });
+  expect(await entry.restoreLocation(current, oldCfi)).toBe(false);
+  expect(entry.chapterStart(current)).toBe(3);
+});
+
+it('uses a legal chapter before the fraction and clamps an obsolete chapter or unavailable hint', () => {
+  expect(resumeChapter({ chapter: 2, position: 872, cfi: null, book_fraction: 0.89 }, 4, [])).toBe(2);
+  expect(resumeChapter({ chapter: 20, position: 872, cfi: null, book_fraction: 0.4 }, 4, [])).toBe(2);
+  expect(resumeChapter({ chapter: 20, position: 872, cfi: null }, 4, [])).toBe(4);
+  expect(resumeChapter(null, 4, [])).toBe(1);
 });

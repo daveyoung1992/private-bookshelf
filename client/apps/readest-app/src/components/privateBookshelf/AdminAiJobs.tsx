@@ -1,5 +1,5 @@
 import { useCallback, useState, type ReactNode } from 'react';
-import type { AdminBook, AiJob as Job, AiJobAction as JobAction, AiJobDetail as JobDetail, AiSettings, PrivateBookshelfApi } from '@/services/privateBookshelf';
+import type { AdminBook, AiJob as Job, AiJobAction as JobAction, AiSettings, PrivateBookshelfApi } from '@/services/privateBookshelf';
 import { bookHref } from './AdminBooks';
 import { AdminEmpty, AdminStatus, AdminTable, AdminTitle, ConfirmAction, matchesSearch } from './AdminUi';
 import { AiFeedback, AiTime, aiReason, useAiMutation, useAiRead } from './AdminAiState';
@@ -19,8 +19,8 @@ const actions: Record<JobAction, { label: string; notice: string }> = {
 
 const inProgress = (job: Job) => job.status === 'queued' || job.status === 'running' || job.status === 'waiting_quota' || !!job.retryAt;
 const pollJobs = (jobs: Job[]) => jobs.some(inProgress);
-const pollBookJobs = (jobs: Job[]) => !jobs.some((job) => job.current) || pollJobs(jobs);
-const pollResult = (detail: JobDetail) => inProgress(detail.job);
+type JobStatus = Awaited<ReturnType<PrivateBookshelfApi['adminAiJobStatus']>>;
+const pollResult = (detail: JobStatus | null) => !!detail?.job.current && inProgress(detail.job);
 const activeJob = (jobs?: Job[]) => jobs?.find((job) => job.current && (inProgress(job) || job.status === 'paused'));
 
 function resultHref(job: Job, book?: AdminBook) {
@@ -54,8 +54,8 @@ function JobProgress({ job }: { job: Job }) {
 }
 
 export function AdminImportedAiStatus({ api, bookId }: { api: PrivateBookshelfApi; bookId: string }) {
-  const load = useCallback(() => api.adminAiJobs(bookId), [api, bookId]);
-  const { data, error, loading, refresh } = useAiRead(load, '暂时无法读取本书的分析任务。', pollBookJobs);
+  const load = useCallback((signal: AbortSignal) => api.adminAiJobs(bookId, signal), [api, bookId]);
+  const { data, error, loading, refresh } = useAiRead(load, '暂时无法读取本书的分析任务。', pollJobs);
   const job = activeJob(data) ?? data?.find((entry) => entry.current);
   return <div className='pbs-admin-inset pbs-admin-stack'>
     <h3>导入后的人物分析</h3>
@@ -111,14 +111,15 @@ function JobTable({ jobs, books, selectedId, controls }: {
   </AdminTable>;
 }
 
-function JobResult({ api, jobId, bookId }: { api: PrivateBookshelfApi; jobId: string; bookId?: string }) {
-  const load = useCallback(async () => {
-    const detail = await api.adminAiJob(jobId);
+function JobResult({ api, jobId, bookId, refreshCount }: {
+  api: PrivateBookshelfApi; jobId: string; bookId?: string; refreshCount?: number;
+}) {
+  const load = useCallback(async (signal: AbortSignal) => {
+    const detail = await api.adminAiJobStatus(jobId, signal);
     if (bookId && detail.job.bookId !== bookId) return null;
     return detail;
-  }, [api, bookId, jobId]);
-  const poll = useCallback((result: JobDetail | null) => !!result && pollResult(result), []);
-  const { data, error, loading, refresh } = useAiRead(load, '暂时无法读取人物分析结果。', poll);
+  }, [api, bookId, jobId, refreshCount]);
+  const { data, error, loading, refresh } = useAiRead(load, '暂时无法读取人物分析结果。', pollResult);
   const mutation = useAiMutation();
   const act = (action: JobAction) => mutation.run(async () => {
     await api.adminAiJobAction(jobId, action);
@@ -142,30 +143,33 @@ function JobResult({ api, jobId, bookId }: { api: PrivateBookshelfApi; jobId: st
           <JobProgress job={data.job} />
           <JobModel job={data.job} />
         </div>
-        {data.chapters.length > 0 && <details>
-          <summary>已完成章节（{data.chapters.length}）</summary>
-          <p>第 {data.chapters.map(({ ordinal }) => ordinal).join('、')} 章</p>
-        </details>}
         {bookId && <a href={bookHref(bookId, 'cast')}>查看角色配音</a>}
         {!bookId && <JobControls job={data.job} disabled={mutation.busy || loading || !!error} act={act} />}
       </>}
     </section>
-    {data && <AdminAiReview api={api} detail={data} disabled={loading || !!error} refresh={() => refresh()} />}
+    {data && (data.job.completedChapters > 0
+      ? <AdminAiReview api={api} status={data} disabled={loading || !!error} refresh={refresh} />
+      : <section className='pbs-admin-panel'><AdminEmpty>完成首章分析后，这里会显示识别到的人物及原文证据。</AdminEmpty></section>)}
   </>;
 }
 
 export function AdminAiJobs({ api, books, jobId }: { api: PrivateBookshelfApi; books: AdminBook[]; jobId: string }) {
-  const load = useCallback(() => api.adminAiJobs(), [api]);
+  return <>
+    <AdminTitle title={jobId ? '人物分析结果' : '人物分析任务'} description='查看导入后自动发起的分析、逐章进度、部分结果和自动重试时间。'
+      actions={jobId ? <a className='pbs-admin-button' href='#jobs'>返回任务列表</a>
+        : <a className='pbs-admin-button' href='#analysis-settings'>模型设置</a>} />
+    {jobId ? <JobResult key={jobId} api={api} jobId={jobId} /> : <JobList api={api} books={books} />}
+  </>;
+}
+
+function JobList({ api, books }: { api: PrivateBookshelfApi; books: AdminBook[] }) {
+  const load = useCallback((signal: AbortSignal) => api.adminAiJobs(undefined, signal), [api]);
   const { data, error, loading, refresh } = useAiRead(load, '暂时无法读取人物分析任务。', pollJobs);
   const [query, setQuery] = useState('');
   const [status, setStatus] = useState('');
   const bookNames = new Map(books.map(({ id, title }) => [id, title]));
   const visible = data?.filter((job) => matchesSearch(query, bookNames.get(job.bookId)) && (!status || status === job.status));
-  return <>
-    <AdminTitle title={jobId ? '人物分析结果' : '人物分析任务'} description='查看导入后自动发起的分析、逐章进度、部分结果和自动重试时间。'
-      actions={jobId ? <a className='pbs-admin-button' href='#jobs'>返回任务列表</a>
-        : <a className='pbs-admin-button' href='#analysis-settings'>模型设置</a>} />
-    {jobId ? <JobResult api={api} jobId={jobId} /> : <section className='pbs-admin-panel pbs-admin-stack'>
+  return <section className='pbs-admin-panel pbs-admin-stack'>
       <div className='pbs-admin-toolbar'>
         <select aria-label='任务状态' value={status} onChange={(event) => setStatus(event.target.value)}>
           <option value=''>全部状态</option>
@@ -178,8 +182,7 @@ export function AdminAiJobs({ api, books, jobId }: { api: PrivateBookshelfApi; b
       <AiFeedback error={error} loading={loading} />
       {visible && (visible.length ? <JobTable jobs={visible} books={books} />
         : <AdminEmpty>{data?.length ? '没有符合条件的任务。' : '暂无人物分析任务。启用分析模型后，导入书籍会自动分析，也可在书籍详情手动发起。'}</AdminEmpty>)}
-    </section>}
-  </>;
+  </section>;
 }
 
 const pollCooling = (settings: AiSettings) => settings.models.some((model) => model.enabled && !!model.cooldown_until);
@@ -208,8 +211,8 @@ function StartJob({ api, disabled, restart, start }: {
 }
 
 export function AdminAiBook({ api, book, jobId }: { api: PrivateBookshelfApi; book: AdminBook; jobId: string }) {
-  const load = useCallback(() => api.adminAiJobs(book.id), [api, book.id]);
-  const { data, error, loading, refresh } = useAiRead(load, '暂时无法读取本书的分析任务。', pollBookJobs);
+  const load = useCallback((signal: AbortSignal) => api.adminAiJobs(book.id, signal), [api, book.id]);
+  const { data, error, loading, refresh } = useAiRead(load, '暂时无法读取本书的分析任务。', pollJobs);
   const mutation = useAiMutation();
   const [resultRefresh, setResultRefresh] = useState(0);
   const active = activeJob(data);
@@ -244,6 +247,6 @@ export function AdminAiBook({ api, book, jobId }: { api: PrivateBookshelfApi; bo
         }, actions[action].notice)} />
       } /> : <AdminEmpty>本书暂无分析任务。启用分析模型后，导入书籍时会自动发起，也可在此手动发起。</AdminEmpty>)}
     </section>
-    {selectedId && <JobResult key={`${selectedId}:${resultRefresh}`} api={api} bookId={book.id} jobId={selectedId} />}
+    {selectedId && <JobResult key={selectedId} api={api} bookId={book.id} jobId={selectedId} refreshCount={resultRefresh} />}
   </>;
 }

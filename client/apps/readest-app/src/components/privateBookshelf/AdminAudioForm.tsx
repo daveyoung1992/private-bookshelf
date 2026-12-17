@@ -22,17 +22,16 @@ function AudioScopeFields({ api, book, busy, start }: {
   start: (bookId: string, scope: AudioScope) => void;
 }) {
   const load = useCallback(async () => {
-    const [cast, versions] = await Promise.all([api.adminBookCast(book.id), api.adminBookVersions(book.id)]);
-    const version = versions.versions.find((item) => item.current && item.version === cast.content_version);
-    return { cast, version };
+    const [cast, content] = await Promise.all([api.adminBookCast(book.id), api.adminBookContent(book.id)]);
+    return { cast, content: content.content_version === cast.content_version ? content : null };
   }, [api, book.id]);
   const { data, error, loading, refresh } = useAiRead(load, '暂时无法读取本书的发布版本及章节数。');
   const [validation, setValidation] = useState('');
-  const chapters = data?.version?.chapter_count;
+  const chapters = data?.content?.chapter_count;
   const reason = data?.cast.reason;
   const blocked = !book.enabled ? '请先上架本书。'
     : reason && reason !== 'voice_unavailable' && castReasons[reason] ? castReasons[reason]
-    : data && !data.version ? '无法匹配当前正文版本，请刷新版本。'
+    : data && !data.content ? '无法匹配当前正文版本，请刷新版本。'
     : chapters === 0 ? '当前正文没有章节。' : '';
   const disabled = busy || loading || !!error || !!blocked || chapters === undefined;
 
@@ -66,7 +65,7 @@ function AudioScopeFields({ api, book, busy, start }: {
       <a href={bookHref(book.id, 'cast')}>查看本书配音</a>
       <button className='pbs-admin-button' type='button' disabled={busy || loading} onClick={() => void refresh()}>刷新版本</button>
     </div>
-    <fieldset key={data?.version?.version} className='pbs-admin-stack' disabled={disabled}>
+    <fieldset key={data?.content?.content_version} className='pbs-admin-stack' disabled={disabled}>
       <div className='pbs-admin-form-grid'>
         <label className='pbs-admin-field'>起始章<input name='start' type='number' min={1} max={chapters} required /></label>
         <label className='pbs-admin-field'>结束章<input name='end' type='number' min={1} max={chapters} required /></label>

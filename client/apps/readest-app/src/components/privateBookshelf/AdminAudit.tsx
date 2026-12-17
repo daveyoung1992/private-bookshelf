@@ -37,6 +37,7 @@ const actionLabels: Readonly<Record<string, string>> = {
   'admin.book.cover.update': '更新封面',
   'admin.book.cover.remove': '移除封面',
   'admin.book.version.download': '下载书籍版本',
+  'admin.book.content.download': '下载当前正文',
   'admin.import.upload': '上传 TXT',
   'admin.import.preview': '预览 TXT 导入',
   'admin.import.confirm': '确认 TXT 入库',

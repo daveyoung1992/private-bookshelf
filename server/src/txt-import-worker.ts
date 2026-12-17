@@ -1,7 +1,5 @@
-import { createHash } from "node:crypto";
-import { lstat, readFile } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import { parentPort, workerData } from "node:worker_threads";
-import { EpubZipError, readEpubZip } from "./epub-zip.ts";
 import { readerEpub } from "./reader-epub.ts";
 import { cleanChapters, countCodePoints, SAMPLE_LENGTH, textSample, type CleanupRule, type CleanupTrace } from "./txt-cleanup.ts";
 
@@ -25,13 +23,11 @@ export type CleanupTrial = {
   sample: { text: string; title: string; truncated: boolean; title_truncated: boolean } | null;
   error: string | null;
 };
-type HistoricalEpub = { path: string; hash: string };
-export type EpubResult = Uint8Array | { error: string };
 export type ImportWork =
   | { action: "parse"; path: string; settings: Pick<PreviewSettings, "encoding" | "chapter_rule"> }
   | { action: "cleanup"; chapters: ParsedChapter[]; rules: CleanupRule[]; traceOrdinal: number }
   | { action: "trial"; chapter: ParsedChapter; rules: CleanupRule[]; chapterCount: number }
-  | { action: "epub"; book: Parameters<typeof readerEpub>[0]; chapters: ParsedChapter[]; historical?: HistoricalEpub };
+  | { action: "epub"; book: Parameters<typeof readerEpub>[0]; chapters: ParsedChapter[] };
 
 const HEADING = /^(?:第[\d０-９零〇一二三四五六七八九十百千万两壹贰叁肆伍陆柒捌玖拾佰仟]+[章节卷回部篇集]|chapter\s+\d+\b|(?:序章|楔子|前言|后记|尾声|番外)(?=\s|[:：]|$))/iu;
 const MAX_CHAPTERS = 5000;
@@ -140,37 +136,6 @@ function splitChapters(text: string, rule: PreviewSettings["chapter_rule"]) {
   return { chapters, source_spans };
 }
 
-async function verifyHistoricalEpub({ path, hash }: HistoricalEpub, epub: Buffer, chapterCount: number): Promise<string | null> {
-  // The two generated files can differ in the book metadata and navigation
-  // title. Limit the read to the size expected for this rendered content.
-  const file = await lstat(path).catch(() => null);
-  const archivedBytes = file?.isFile() && file.size <= epub.byteLength + 64 * 1024
-    ? await readFile(path).catch(() => null) : null;
-  if (!archivedBytes || createHash("sha256").update(archivedBytes).digest("hex") !== hash) {
-    return "historical EPUB is missing or damaged";
-  }
-  try {
-    const archived = readEpubZip(archivedBytes);
-    const rebuilt = readEpubZip(epub);
-    const container = "META-INF/container.xml";
-    const oldPackage = archived.get("EPUB/book.opf")?.toString();
-    const packageXml = rebuilt.get("EPUB/book.opf")!.toString();
-    // Keep the book identifier and the ordered spine and manifest.
-    const structure = (opf: string) => opf.replace(/<\/dc:identifier>.*?<\/metadata>/su, "</dc:identifier></metadata>");
-    const mismatch = "rebuilt chapters differ from the historical EPUB";
-    if (archived.size !== rebuilt.size || !archived.get(container)?.equals(rebuilt.get(container)!)
-      || !oldPackage || structure(oldPackage) !== structure(packageXml)) return mismatch;
-    for (let ordinal = 1; ordinal <= chapterCount; ordinal++) {
-      const member = `EPUB/chapter-${ordinal}.xhtml`;
-      if (!archived.get(member)?.equals(rebuilt.get(member)!)) return mismatch;
-    }
-    return null;
-  } catch (error) {
-    if (!(error instanceof EpubZipError)) throw error;
-    return `cannot verify the historical EPUB: ${error.message}`;
-  }
-}
-
 const work = workerData as ImportWork;
 if (work.action === "parse") {
   parentPort!.postMessage(parse(await readFile(work.path), work.settings));
@@ -188,12 +153,7 @@ if (work.action === "parse") {
   parentPort!.postMessage(trial);
 } else {
   const epub = readerEpub(work.book, work.chapters);
-  const error = work.historical ? await verifyHistoricalEpub(work.historical, epub, work.chapters.length) : null;
-  if (error) {
-    parentPort!.postMessage({ error } satisfies EpubResult);
-  } else {
-    const transferable = epub.byteOffset === 0 && epub.byteLength === epub.buffer.byteLength
-      ? epub : Uint8Array.from(epub);
-    parentPort!.postMessage(transferable, [transferable.buffer as ArrayBuffer]);
-  }
+  const transferable = epub.byteOffset === 0 && epub.byteLength === epub.buffer.byteLength
+    ? epub : Uint8Array.from(epub);
+  parentPort!.postMessage(transferable, [transferable.buffer as ArrayBuffer]);
 }

@@ -54,7 +54,7 @@ function TaskLink({ task }: { task: Task }) {
   }
   if (operation === 'audio_reclaim') return <a href='#storage'>查看音频存储与回收</a>;
   if (operation === 'reading_reclaim' || (!bookId && task.status === 'ready')) return <a href='#audit'>查看操作记录</a>;
-  if (category === 'cleanup' && bookId) return <a href={bookHref(bookId, 'versions')}>前往正文版本</a>;
+  if (category === 'cleanup' && bookId) return <a href={bookHref(bookId, 'versions')}>前往正文</a>;
   if (bookId) return <a href={bookHref(bookId)}>查看书籍</a>;
   return <a href='#upload'>前往导入页</a>;
 }

@@ -11,7 +11,9 @@ import type { AudioInventory } from './tts/audio-inventory.ts';
 import { bearerToken, Sessions } from "./auth.ts";
 import type { Config } from "./config.ts";
 import {
-  getBookContentIdentity, getCast, getChapter, getVoice, listAdminBooks, listChapters, listUsers, listVoices,
+  getBookContentIdentity, getCast, getChapter, getReadingProgress, getReadingResume, getVoice,
+  listAdminBooks, listChapterSummaries, listChapters, listUsers, listVoices, parseReadingProgress,
+  saveReadingProgress, withImmediateTransaction, withReadTransaction,
 } from "./db.ts";
 import {
   analysisResult, cachedJob, latestJob,
@@ -51,13 +53,13 @@ import { listAdminBookAudio, withAudioBindingStatus } from './tts/admin-book-aud
 import { AiModelCatalogError } from './analysis/ai-model-catalog.ts';
 import { previewAdminTtsImpact } from './tts/admin-impact.ts';
 import {
-  AdminInputError, createBook, createUser, disableBook,
+  AdminInputError, LastAdminError, createBook, createUser, disableBook,
   parseBookInput, parseUserInput, publicAdminUser, updateBook, updateUser,
 } from "./admin.ts";
 import type { Book, User } from "./types.ts";
 import { BookDeletionError, deleteBookPermanently } from './book-deletion.ts';
 import type { ReadingFileGc } from './reading-file-gc.ts';
-import { ReaderStateError, type ReaderState } from './reader-state.ts';
+import { ReaderStateError, ReaderStateUnavailableError, type ReaderState, type ReaderStateSnapshot } from './reader-state.ts';
 import type { TxtImports } from "./txt-imports.ts";
 import { CleanupProfileError, type CleanupProfiles } from './cleanup-profiles.ts';
 import { documentExtension } from './import-staging.ts';
@@ -132,11 +134,11 @@ function applyCors(req: IncomingMessage, res: ServerResponse, allowed: string[])
   const allowHeaders = uploadPath === '/api/admin/imports' || uploadPath === '/api/admin/epub-imports'
     ? "Authorization, Content-Type, X-Upload-Filename" : "Authorization, Content-Type";
   res.setHeader("Access-Control-Allow-Headers", allowHeaders);
-  res.setHeader("Access-Control-Expose-Headers", "X-PBS-Content-Version, X-TTS-Provider, X-PBS-Audio-Rate, X-PBS-Audio-Source, X-PBS-Audio-Format, X-PBS-Delivery-Id, Retry-After");
+  res.setHeader("Access-Control-Expose-Headers", "X-PBS-Content-Version, X-PBS-File-SHA256, X-TTS-Provider, X-PBS-Audio-Rate, X-PBS-Audio-Source, X-PBS-Audio-Format, X-PBS-Delivery-Id, Retry-After");
   if (uploadPath?.startsWith('/api/playback-sessions/')) {
     res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, POST, DELETE, OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, Range');
-    res.setHeader('Access-Control-Expose-Headers', 'Content-Range, Accept-Ranges, Content-Length, X-Playback-Revision');
+    res.setHeader('Access-Control-Expose-Headers', 'Content-Range, Accept-Ranges, Content-Length, X-Playback-Revision, Retry-After');
   } else if (uploadPath?.includes('/listening-processes/')) {
     res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, If-Match');
   } else if (uploadPath?.endsWith('/book-cast/available-audio')) {
@@ -266,12 +268,33 @@ function publicBook(book: ReturnType<typeof listVisibleBooks>[number]) {
   };
 }
 
-function publicChapter(chapter: ReturnType<typeof listChapters>[number], includeText = false) {
+function publicChapter(chapter: ReturnType<typeof listChapterSummaries>[number] & { text?: string }, includeText = false) {
   return {
     id: chapter.id, ordinal: chapter.ordinal, title: chapter.title,
     word_count: chapter.wordCount,
     ...(includeText ? { text: chapter.text } : {}),
   };
+}
+
+function withReaderBook<T>(ctx: Ctx, bookId: string, transaction: typeof withReadTransaction,
+  work: (user: User, book: Book) => T): T {
+  const user = requireUser(ctx);
+  const denied = new HttpError(404, 'book not found');
+  try {
+    return transaction(ctx.db, () => {
+      const book = readableBook(ctx.db, user, bookId);
+      if (!book) throw denied;
+      return work(user, book);
+    });
+  } catch (error) {
+    if (error === denied) {
+      recordAudit(ctx.db, {
+        actor_id: user.id, actor_username: user.username,
+        action: AUDIT_ACTIONS.bookDenied, target: knownAuditBook(ctx.db, bookId), outcome: 'denied',
+      });
+    }
+    throw error;
+  }
 }
 
 export function createHandler(ctxBase: Omit<Ctx, "req" | "res" | "url" | "user" | "body">) {
@@ -642,7 +665,13 @@ async function routeAiAdmin(ctx: Ctx, method: string, path: string) {
     return;
   }
   if (section === 'jobs' && id && !action && method === 'GET') {
-    const detail = aiJobs.result(id);
+    const view = ctx.url.searchParams.get('view');
+    if (view !== null && view !== 'status' && view !== 'page' && view !== 'review') throw new HttpError(400, 'invalid view');
+    const page = Number(ctx.url.searchParams.get('page') ?? '0');
+    if (view === 'page' && (!Number.isSafeInteger(page) || page < 0)) throw new HttpError(400, 'invalid page');
+    const detail = view === 'status' ? aiJobs.adminStatus(id) : view === 'page'
+      ? aiJobs.adminResult(id, { page, characterId: ctx.url.searchParams.get('character') ?? undefined })
+      : view === 'review' ? aiJobs.adminResult(id) : aiJobs.result(id);
     if (!detail) throw new HttpError(404, 'analysis job not found');
     json(res, 200, detail);
     return;
@@ -979,23 +1008,25 @@ async function routeTtsAdmin(ctx: Ctx, method: string, path: string) {
   throw new HttpError(404, 'not found');
 }
 
-async function sendBookVersion(ctx: Ctx, admin: User, id: string, version: number) {
-  const { hash } = ctx.imports.versionFile(id, version);
+async function sendCurrentBookFile(ctx: Ctx, admin: User, id: string) {
+  const { hash, version } = ctx.imports.currentFile(id);
+  // A publish can change the SQLite pointer while this immutable file is open.
   const handle = await open(readingFilePath(ctx.config.dbPath, hash), 'r').catch(() => null);
-  if (!handle) throw new HttpError(404, 'book version file not found');
+  if (!handle) throw new HttpError(409, 'current reading file changed; retry download');
   try {
     const details = await handle.stat();
-    if (!details.isFile() || details.size === 0) throw new HttpError(404, 'book version file not found');
+    if (!details.isFile() || details.size === 0) throw new HttpError(409, 'current reading file changed; retry download');
+    assertCurrentAdmin(ctx, admin);
     const { res } = ctx;
     res.writeHead(200, {
       'content-type': 'application/epub+zip',
-      'content-disposition': `attachment; filename="book-v${version}.epub"`,
+      'content-disposition': 'attachment; filename="book.epub"',
       'content-length': details.size,
       'cache-control': 'no-store',
       'x-content-type-options': 'nosniff',
     });
     await pipeline(handle.createReadStream(), res);
-    recordAudit(ctx.db, { actor_id: admin.id, actor_username: admin.username, action: 'admin.book.version.download',
+    recordAudit(ctx.db, { actor_id: admin.id, actor_username: admin.username, action: 'admin.book.content.download',
       target: id, outcome: 'success', detail: `version=${version}` });
   } finally { await handle.close(); }
 }
@@ -1153,6 +1184,7 @@ async function route(ctx: Ctx): Promise<void> {
       source_url: ctx.config.sourceUrl || null,
       license: "AGPL-3.0-only",
       capabilities: {
+        reader_open_v1: true,
         ...(ctx.playback.enabled && { virtual_chapter_v1: true }),
         ...(ctx.quality && { playback_quality_v1: true }),
         voices: ctx.ttsSettings.managed ? ctx.ttsSettings.publicVoices().length > 0 : ctx.config.ttsProvider !== 'disabled',
@@ -1305,56 +1337,31 @@ async function route(ctx: Ctx): Promise<void> {
     return;
   }
 
-  const versionsMatch = /^\/api\/admin\/books\/([^/]+)\/versions$/.exec(path);
-  if (versionsMatch && (method === 'GET' || method === 'POST')) {
+  const bookContent = /^\/api\/admin\/books\/([^/]+)\/content(\/file)?$/.exec(path);
+  if (bookContent && method === 'GET') {
     const admin = requireAdmin(ctx);
-    const id = decodeURIComponent(versionsMatch[1]);
-    if (method === 'GET') {
-      const history = ctx.imports.listVersions(id);
-      const epub = ctx.epubImports;
-      const isEpub = epub.isEpubBook(id);
-      if (isEpub) {
-        const publishedAt = epub.versionPublishedAt(id);
-        if (publishedAt && history.versions[0]?.current) history.versions[0].created_at = publishedAt;
-        const epubDetails = new Map(epub.versionDetails(id).map((entry) => [entry.version, entry]));
-        for (const version of history.versions) {
-          const details = epubDetails.get(version.version);
-          if (!details) continue;
-          version.can_restore = details.can_restore;
-          if (details.restored_from !== null) version.restored_from = details.restored_from;
-        }
-      }
-      json(res, 200, { ...history, can_revise_epub: isEpub && epub.canRevise(id) });
-    } else json(res, 201, { import: await ctx.imports.revise(admin, id) });
+    const id = decodeURIComponent(bookContent[1]);
+    if (bookContent[2]) {
+      await sendCurrentBookFile(ctx, admin, id);
+    } else {
+      const content = withReadTransaction(ctx.db, () => ({
+        ...ctx.imports.currentContent(id), can_revise_epub: ctx.epubImports.canRevise(id),
+      }));
+      json(res, 200, content);
+    }
     return;
   }
 
+  const txtRevision = /^\/api\/admin\/books\/([^/]+)\/txt-revision$/.exec(path);
+  if (txtRevision && method === 'POST') {
+    const admin = requireAdmin(ctx);
+    json(res, 201, { import: await ctx.imports.revise(admin, decodeURIComponent(txtRevision[1])) });
+    return;
+  }
   const epubRevision = /^\/api\/admin\/books\/([^/]+)\/epub-revision$/.exec(path);
   if (epubRevision && method === 'POST') {
     const admin = requireAdmin(ctx);
     json(res, 201, { import: await ctx.epubImports.revise(admin, decodeURIComponent(epubRevision[1])) });
-    return;
-  }
-  const bookVersionAction = /^\/api\/admin\/books\/([^/]+)\/versions\/([^/]+)\/(file|restore)$/.exec(path);
-  if (bookVersionAction) {
-    const admin = requireAdmin(ctx);
-    const id = decodeURIComponent(bookVersionAction[1]);
-    const version = Number(bookVersionAction[2]);
-    const action = bookVersionAction[3];
-    if (!/^[1-9]\d*$/u.test(bookVersionAction[2]) || !Number.isSafeInteger(version)) throw new HttpError(400, 'invalid book version');
-    if (action === 'file' && method === 'GET') await sendBookVersion(ctx, admin, id, version);
-    else if (action === 'restore' && method === 'POST') {
-      const body = objectBody(ctx);
-      const { expected_current_version } = body;
-      if (Object.keys(body).length !== 1 || typeof expected_current_version !== 'number' ||
-          !Number.isSafeInteger(expected_current_version) || expected_current_version < 1) {
-        throw new HttpError(400, 'invalid expected current book version');
-      }
-      const importer = ctx.epubImports.isEpubBook(id) ? ctx.epubImports : ctx.imports;
-      const book = await importer.restoreVersion(admin, id, version, expected_current_version, () => assertCurrentAdmin(ctx, admin));
-      enqueueImportedAnalysis(ctx, id, admin.id);
-      json(res, 201, { book });
-    } else throw new HttpError(404, 'not found');
     return;
   }
 
@@ -1442,6 +1449,14 @@ async function route(ctx: Ctx): Promise<void> {
       input = parseUserInput(objectBody(ctx), false);
       user = updateUser(ctx.db, userId, input);
     } catch (error) {
+      if (error instanceof LastAdminError) {
+        recordAudit(ctx.db, {
+          actor_id: admin.id, actor_username: admin.username,
+          action: "admin.user.update", target: userId, outcome: "denied", detail: error.code,
+        });
+        json(res, 409, { error: error.message, code: error.code });
+        return;
+      }
       if (error instanceof AdminInputError) throw new HttpError(400, error.message);
       throw error;
     }
@@ -1476,10 +1491,36 @@ async function route(ctx: Ctx): Promise<void> {
     return;
   }
 
-  const meMatch = /^\/api\/me\/books\/([^/]+)\/(cast|progress|reader-state)$/.exec(path);
+  const meMatch = /^\/api\/me\/books\/([^/]+)\/(cast|progress|reader-state|open|resume)$/.exec(path);
   if (meMatch) {
     const bookId = decodeURIComponent(meMatch[1]);
     const kind = meMatch[2];
+    const { db } = ctx;
+    if (method === 'GET' && (kind === 'open' || kind === 'resume' || kind === 'progress')) {
+      const snapshot = withReaderBook(ctx, bookId, withReadTransaction, (user, book) => {
+        if (kind === 'resume') return getReadingResume(db, user.id, bookId);
+        const progress = getReadingProgress(db, user.id, bookId);
+        if (kind === 'progress') return { progress };
+        let state: ReaderStateSnapshot | null = null;
+        try {
+          state = ctx.readerState.getInTransaction(user.id, book);
+        } catch (error) {
+          if (!(error instanceof ReaderStateUnavailableError) || !db.isTransaction) throw error;
+        }
+        return { book: publicBook(book), content_version: bookVersionToken(book), progress, state, state_available: state !== null };
+      });
+      json(res, 200, snapshot);
+      return;
+    }
+    if (kind === 'progress' && method === 'PUT') {
+      withReaderBook(ctx, bookId, withImmediateTransaction, (user) => {
+        const progress = parseReadingProgress(objectBody(ctx));
+        if (!progress) throw new HttpError(400, 'invalid progress');
+        if (!saveReadingProgress(db, user.id, bookId, progress)) throw new HttpError(404, 'chapter not found');
+      });
+      json(res, 200, { ok: true });
+      return;
+    }
     const { user, book } = requireBook(ctx, bookId);
     if (kind === 'reader-state') {
       if (method === 'GET') {
@@ -1489,8 +1530,10 @@ async function route(ctx: Ctx): Promise<void> {
       }
       if (method === 'PUT') {
         const { content_version, ...delta } = objectBody(ctx);
-        if (content_version === undefined) throw new HttpError(400, 'content_version required');
-        requireContentVersion(content_version, bookVersionToken(book));
+        if (Object.hasOwn(delta, 'bookmarks')) {
+          if (content_version === undefined) throw new HttpError(400, 'content_version required');
+          requireContentVersion(content_version, bookVersionToken(book));
+        }
         if (delta.voice_id != null && delta.voice_id !== '@private-bookshelf/book-cast') {
           const voices = ctx.ttsSettings.managed ? ctx.ttsSettings.publicVoices() : legacyPublicVoices(ctx);
           if (typeof delta.voice_id !== 'string' || !voices.some(({ id }) => id === delta.voice_id)) {
@@ -1532,50 +1575,6 @@ async function route(ctx: Ctx): Promise<void> {
         return;
       }
     }
-    if (kind === "progress" && method === "GET") {
-      requireContentVersion(url.searchParams.get('content_version') ?? undefined, bookVersionToken(book));
-      const progress = ctx.db.prepare(`SELECT chapter, position, cfi, revision FROM user_progress
-        WHERE user_id = ? AND book_id = ?`).get(user.id, bookId);
-      res.setHeader('Cache-Control', 'no-store');
-      json(res, 200, { progress: progress ?? null });
-      return;
-    }
-    if (kind === "progress" && method === "PUT") {
-      const body = objectBody(ctx);
-      requireBookWriteVersion(body.content_version, book);
-      const chapter = typeof body.chapter === "number" ? Math.trunc(body.chapter) : NaN;
-      const position = typeof body.position === "number" ? body.position : NaN;
-      if (!Number.isInteger(chapter) || chapter < 1 || !Number.isFinite(position)) {
-        throw new HttpError(400, "invalid progress");
-      }
-      if (!getChapter(ctx.db, bookId, chapter)) throw new HttpError(404, "chapter not found");
-      const updatedAt = new Date().toISOString();
-      if (body.cfi === undefined && body.revision === undefined) {
-        ctx.db.prepare(`INSERT INTO user_progress (user_id, book_id, chapter, position, updated_at)
-          VALUES (?, ?, ?, ?, ?) ON CONFLICT(user_id, book_id) DO UPDATE SET
-            chapter = excluded.chapter, position = excluded.position, updated_at = excluded.updated_at
-          WHERE user_progress.revision = 0`).run(user.id, bookId, chapter, position, updatedAt);
-        json(res, 200, { ok: true });
-        return;
-      }
-      const { cfi, revision } = body;
-      if (typeof cfi !== 'string' || !cfi.startsWith('epubcfi(') || cfi.length > 4096 ||
-          typeof revision !== 'number' || !Number.isSafeInteger(revision) || revision < 0) {
-        throw new HttpError(400, 'invalid progress location or revision');
-      }
-      const updated = ctx.db.prepare(`INSERT INTO user_progress
-        (user_id, book_id, chapter, position, updated_at, cfi, revision)
-        SELECT ?, ?, ?, ?, ?, ?, 1 WHERE ? = 0 OR EXISTS (
-          SELECT 1 FROM user_progress WHERE user_id = ? AND book_id = ?
-        ) ON CONFLICT(user_id, book_id) DO UPDATE SET
-          chapter = excluded.chapter, position = excluded.position, updated_at = excluded.updated_at,
-          cfi = excluded.cfi, revision = user_progress.revision + 1
-        WHERE user_progress.revision = ? RETURNING revision`)
-        .get(user.id, bookId, chapter, position, updatedAt, cfi, revision, user.id, bookId, revision);
-      if (!updated) throw new HttpError(409, 'reading progress changed');
-      json(res, 200, { ok: true, revision: updated.revision });
-      return;
-    }
   }
 
   throw new HttpError(404, "not found");
@@ -1586,6 +1585,7 @@ async function routeBook(ctx: Ctx, method: string, bookId: string, tail: string)
   const { user, book } = requireBook(ctx, bookId);
 
   if (method === "GET" && tail === "") {
+    res.setHeader('X-PBS-Content-Version', bookVersionToken(book));
     json(res, 200, { book: publicBook(book) });
     return;
   }
@@ -1666,24 +1666,40 @@ async function routeBook(ctx: Ctx, method: string, bookId: string, tail: string)
   }
 
   if (method === 'GET' && tail === 'file') {
-    const stored = db.prepare(`SELECT epub_hash FROM reading_files
-      WHERE book_id = ? AND content_hash = ?`).get(bookId, book.contentHash);
+    const lookup = db.prepare('SELECT epub_hash, content_hash FROM reading_files WHERE book_id = ?');
+    const stored = lookup.get(bookId);
     let epub: Buffer;
     if (stored) {
-      epub = await readReadingFile(config.dbPath, String(stored.epub_hash));
-      requireContentVersion(bookVersionToken(book), bookVersionToken(requireBook(ctx, bookId).book));
+      if (stored.content_hash !== book.contentHash) throw new HttpError(422, 'reading file unavailable');
+      try {
+        epub = await readReadingFile(config.dbPath, String(stored.epub_hash));
+      } catch {
+        throw new HttpError(422, 'reading file unavailable');
+      }
     } else {
       const chapters = listChapters(db, bookId);
       if (!chapters.length) throw new HttpError(404, 'book has no reading content');
       epub = readerEpub(book, chapters);
     }
+    const hash = Buffer.from(await crypto.subtle.digest('SHA-256', epub)).toString('hex');
+    if (res.destroyed) return;
+    const current = ctx.sessions.authenticate(bearerToken(ctx.req.headers.authorization));
+    if (current?.id !== user.id) throw new HttpError(401, 'authentication required');
+    const latest = requireBook({ ...ctx, user: current }, bookId).book;
+    requireContentVersion(bookVersionToken(book), bookVersionToken(latest));
+    if (stored?.epub_hash !== lookup.get(bookId)?.epub_hash ||
+        (!stored && (book.title !== latest.title || book.author !== latest.author || book.language !== latest.language))) {
+      throw new HttpError(409, 'book content version changed');
+    }
+    if (!epub.length || (stored && hash !== stored.epub_hash)) throw new HttpError(422, 'reading file unavailable');
+    res.setHeader('X-PBS-File-SHA256', hash);
     res.setHeader('X-PBS-Content-Version', bookVersionToken(book));
     binary(res, 200, 'application/epub+zip', epub);
     return;
   }
 
   if (method === "GET" && tail === "chapters") {
-    json(res, 200, { chapters: listChapters(db, bookId).map((chapter) => publicChapter(chapter)) });
+    json(res, 200, { chapters: listChapterSummaries(db, bookId).map((chapter) => publicChapter(chapter)) });
     return;
   }
 

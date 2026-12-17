@@ -25,8 +25,9 @@ test("admin write endpoints are admin-only", async () => {
     ["/api/admin/cleanup-profiles/example", {}],
     ["/api/admin/cleanup-profiles/example", jsonBody({ revision: 1, name: 'Renamed' }, { method: 'PUT' })],
     ["/api/admin/cleanup-profiles/example?revision=1", { method: 'DELETE' }],
-    ["/api/admin/books/example/versions/1/file", {}],
-    ["/api/admin/books/example/versions/1/restore", jsonBody({ expected_current_version: 2 })],
+    ["/api/admin/books/example/content", {}],
+    ["/api/admin/books/example/content/file", {}],
+    ["/api/admin/books/example/txt-revision", { method: 'POST' }],
     ["/api/admin/books/example/epub-revision", { method: 'POST' }],
     ["/api/admin/epub-imports/example/preview", jsonBody({ cleanup_rules: [] }, { method: 'PUT' })],
   ] as Array<[string, RequestInit]>) {
@@ -101,6 +102,71 @@ test("create/update a user with all three policies; child accounts cannot be adm
 
   const list = (await (await app.request("/api/admin/users", auth(adminToken))).json()) as { users: Array<{ id: string; role: string; policy: string }> };
   assert.ok(list.users.some((u) => u.id === user.id && u.role === "admin" && u.policy === "all"));
+});
+
+test("last enabled administrator survives suspension, demotion and concurrent updates", async (t) => {
+  const credential = randomUUID();
+  const isolated = await startTestServer({ PBS_DEMO_MODE: "0", PBS_ADMIN_PASSWORD: credential });
+  t.after(() => isolated.close());
+  const token = await isolated.login("admin", credential);
+  const usersPath = "/api/admin/users";
+  const list = () => isolated.request(usersPath, auth(token));
+  const initial = await list();
+  assert.equal(initial.status, 200);
+  const { users: [admin] } = await initial.json() as { users: Array<{ id: string; display_name: string }> };
+  const update = (actorToken: string, id: string, input: Record<string, unknown>) =>
+    isolated.request(`${usersPath}/${id}`, auth(actorToken, jsonBody(input, { method: "PUT" })));
+  const deniedAudit = isolated.db.prepare(`SELECT actor_id, target, detail FROM audit_log
+    WHERE action = 'admin.user.update' AND outcome = 'denied' ORDER BY rowid`);
+
+  const backupCredential = randomUUID();
+  const backup = await isolated.request(usersPath, auth(token, jsonBody({
+    username: "backup-admin", password: backupCredential, role: "admin", disabled: true,
+  })));
+  assert.equal(backup.status, 201);
+  const { user: { id: backupId } } = await backup.json() as { user: { id: string } };
+
+  for (const input of [
+    { disabled: true, display_name: "Rejected change", password: randomUUID() },
+    { role: "member" },
+  ]) {
+    const denied = await update(token, admin.id, input);
+    assert.equal(denied.status, 409);
+    assert.equal((await denied.json()).code, "last_admin");
+  }
+  assert.deepEqual(deniedAudit.all().map((row) => ({ ...row })), Array.from({ length: 2 }, () => ({
+    actor_id: admin.id, target: admin.id, detail: "last_admin",
+  })));
+  const unchanged = await list();
+  assert.equal(unchanged.status, 200);
+  const { users } = await unchanged.json();
+  const current = users.find((user: { id: string }) => user.id === admin.id);
+  assert.equal(current.display_name, admin.display_name);
+  assert.equal(current.role, "admin");
+  assert.equal(current.disabled, false);
+
+  assert.equal((await update(token, backupId, { disabled: false })).status, 200);
+  const backupToken = await isolated.login("backup-admin", backupCredential);
+  assert.equal((await update(token, backupId, { disabled: true })).status, 200);
+  assert.equal((await isolated.request(usersPath, auth(backupToken))).status, 401);
+  assert.equal((await list()).status, 200);
+
+  assert.equal((await update(token, backupId, { disabled: false })).status, 200);
+  const otherToken = await isolated.login("backup-admin", backupCredential);
+  const responses = await Promise.all([
+    update(token, admin.id, { disabled: true }),
+    update(otherToken, backupId, { disabled: true }),
+  ]);
+  assert.deepEqual(responses.map(({ status }) => status).sort(), [200, 409]);
+  const survivorIndex = responses.findIndex(({ status }) => status === 409);
+  assert.equal((await responses[survivorIndex]!.json()).code, "last_admin");
+  const survivor = [{ id: admin.id, token }, { id: backupId, token: otherToken }][survivorIndex]!;
+  assert.deepEqual(isolated.db.prepare("SELECT id FROM users WHERE role = 'admin' AND disabled = 0")
+    .all().map(({ id }) => id), [survivor.id]);
+  const denials = deniedAudit.all();
+  assert.equal(denials.length, 3);
+  assert.deepEqual({ ...denials.at(-1) }, { actor_id: survivor.id, target: survivor.id, detail: "last_admin" });
+  assert.equal((await isolated.request(usersPath, auth(survivor.token))).status, 200);
 });
 
 test("management preview and existing reader routes reflect group revocation immediately", async () => {

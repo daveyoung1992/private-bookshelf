@@ -20,6 +20,7 @@ import { loadSession, saveSession } from '@/services/privateBookshelf/session';
 import { TTSController } from '@/services/tts/TTSController';
 import type { TTSClient } from '@/services/tts/TTSClient';
 import { ApiError, PrivateBookshelfApi } from '@/services/privateBookshelf/api';
+import { ChapterEnd } from '@/services/privateBookshelf/chapterAudioPlayer';
 import { getRunningPcmContext } from '@/services/privateBookshelf/pcmStream';
 import * as qualityDiagnostics from '@/services/privateBookshelf/playbackQuality';
 import type { QualityBatch } from '@/services/privateBookshelf/qualityTypes';
@@ -53,7 +54,7 @@ function wavBytes(seconds = 0): ArrayBuffer {
 }
 
 /** Controllable HTMLAudioElement stand-in with the events the client uses. */
-class FakeAudio {
+class FakeAudio extends EventTarget {
   onended: (() => void) | null = null;
   onerror: (() => void) | null = null;
   onplaying: (() => void) | null = null;
@@ -67,13 +68,17 @@ class FakeAudio {
     this.paused = false;
     this.ended = false;
     this.onplaying?.();
+    this.dispatchEvent(new Event('playing'));
   }
   pause = vi.fn(() => { this.paused = true; });
   removeAttribute(name: string) { if (name === 'src') this.src = ''; }
   load() { this.currentTime = 0; this.ended = false; }
   finish(notify = true) {
     this.ended = true;
-    if (notify) this.onended?.();
+    if (notify) {
+      this.onended?.();
+      this.dispatchEvent(new Event('ended'));
+    }
   }
   fail() { this.onerror?.(); }
 }
@@ -205,6 +210,7 @@ describe('PrivateBookshelfTTSClient', () => {
   afterEach(() => {
     vi.useRealTimers();
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
     vi.mocked(getRunningPcmContext).mockReset().mockResolvedValue(undefined);
     unregisterPrivateBookshelfTTSClient();
     unregisterPrivateBookshelfBookIdResolver();
@@ -1180,6 +1186,182 @@ describe('PrivateBookshelfTTSClient', () => {
     return { client, castApi, publication, onCastStatus, onContentVersionConflict, onAudioStarted, castMark, read, finish };
   }
 
+  async function virtualFixture() {
+    const fixture = await makeCastClient(true);
+    const { castApi, client, castMark } = fixture;
+    vi.stubGlobal('navigator', { locks: { request: vi.fn() }, userAgent: '' });
+    const status = { ready: true, book_id: 'book-1', content_version: 1, cast_revision_id: 'cast-a' };
+    castApi.bookCast.mockReset().mockResolvedValue(status);
+    castApi.capabilities.mockResolvedValue({ capabilities: { reading_plan_v1: true, virtual_chapter_v1: true } });
+    const receipt = Promise.withResolvers<{ ok: true; completed: boolean }>();
+    const virtual = Object.assign(castApi, {
+      playbackLoginId: vi.fn(() => 'login'),
+      withPlaybackLock: vi.fn((_id: string, fn: () => Promise<unknown>) => fn()),
+      createPlaybackSession: vi.fn<PrivateBookshelfApi['createPlaybackSession']>(async (book_id, body) => ({
+        ...body, book_id, mode: 'virtual', sid: `sid-${body.chapter_ordinal}`, duration_ms: 2000,
+        start_position_ms: 0, expires_at: Date.now() + 360_000, plan_revision_id: 'plan', manifest_id: 'manifest',
+      })),
+      playbackTimeline: vi.fn(async () => ({ next_cursor: null, parts: [0, 1].map(index => ({
+        index, source: 'text', start: index * 2, end: index * 2 + 2, sentence_start: index * 2,
+        start_sample: index * 24000, end_sample: (index + 1) * 24000,
+      })) })),
+      playbackSource: vi.fn(async () => new Blob([wavBytes(2)])),
+      playbackProcessState: vi.fn(async () => ({ state: 'closed' })),
+      deletePlaybackSession: vi.fn(async () => {}),
+      postPlaybackActivity: vi.fn<PrivateBookshelfApi['postPlaybackActivity']>(async (_sid, body) =>
+        body.state === 'completed' ? receipt.promise : { ok: true, sequence: body.sequence, expires_at: Date.now() + 360_000 }),
+    });
+    expect(await client.init()).toBe(true);
+    const signal = new AbortController();
+    const ended = vi.fn<(end: ChapterEnd) => void>();
+    const play = (chapter: number, end?: ChapterEnd) => client.speakBookCast([castMark(chapter)], signal.signal,
+      vi.fn(), castMark(chapter, 1), vi.fn(), ended, () => true,
+      end && { chapter, end, current: () => !signal.signal.aborted }).next();
+    const finishChapter = async () => {
+      const pending = play(1);
+      await vi.waitFor(() => expect(fakeAudio.play).toHaveBeenCalledOnce());
+      fakeAudio.currentTime = 1;
+      fakeAudio.dispatchEvent(new Event('timeupdate'));
+      fakeAudio.currentTime = 2;
+      fakeAudio.finish();
+      expect((await pending).value).toMatchObject({ code: 'end' });
+      expect(ended).toHaveBeenCalledOnce();
+      return ended.mock.calls[0]![0];
+    };
+    return { ...fixture, virtual, status, signal, receipt, play, finishChapter, ended };
+  }
+
+  it('uses one cast lookup for first audio and hands off once despite a hanging completion', async () => {
+    const { virtual, receipt, client, signal, finishChapter, onAudioStarted, play, ended } = await virtualFixture();
+    const end = await finishChapter();
+    expect(virtual.bookCast).toHaveBeenCalledOnce();
+    expect(onAudioStarted).toHaveBeenCalledTimes(2); // Both audible positions still reach ReaderHost.
+    expect(end.existingOnly).toBe(true);
+    const next = play(2, end);
+    await vi.waitFor(() => expect(fakeAudio.play).toHaveBeenCalledTimes(2));
+    receipt.resolve({ ok: true, completed: true });
+    await end.settled;
+    expect(end.completed).toBeUndefined();
+    expect(ended).toHaveBeenCalledOnce();
+    expect(virtual.createPlaybackSession.mock.calls.map(([, body]) => body.chapter_ordinal)).toEqual([1, 2]);
+    expect(virtual.planBookCast).not.toHaveBeenCalled();
+    expect(virtual.speakBookCast).not.toHaveBeenCalled();
+    signal.abort();
+    await next;
+    await client.shutdown();
+  });
+
+  it.each(['virtual', 'segmented', 'failed', 'canceled'] as const)(
+    'does not cancel an in-flight create on old session_expired and only plays a validated successor (%s)', async mode => {
+      const { virtual, client, signal, finishChapter, receipt, play, ended } = await virtualFixture();
+      const end = await finishChapter();
+      const release = Promise.withResolvers<void>();
+      const create = virtual.createPlaybackSession.getMockImplementation()!;
+      virtual.createPlaybackSession.mockImplementationOnce(async (...args) => {
+        const next = await create(...args);
+        await release.promise;
+        if (mode === 'failed') throw new ApiError(404, 'revoked');
+        return mode === 'segmented' ? { mode, reason: 'incomplete_audio' } : next;
+      });
+      const next = play(2, end);
+      await vi.waitFor(() => expect(virtual.createPlaybackSession).toHaveBeenCalledTimes(2));
+      receipt.reject(new ApiError(409, 'expired', 'session_expired'));
+      await end.settled;
+      const request = virtual.createPlaybackSession.mock.calls[1]![2];
+      expect(request.aborted).toBe(false);
+      expect(end.completed).toBeUndefined();
+      expect(fakeAudio.play).toHaveBeenCalledOnce();
+      if (mode === 'canceled') signal.abort();
+      release.resolve();
+      if (mode === 'virtual') {
+        await vi.waitFor(() => expect(fakeAudio.play).toHaveBeenCalledTimes(2));
+        expect(client.getVirtualPlaybackInfo()?.sessionId).toBe('sid-2');
+        signal.abort();
+      }
+      const result = await next;
+      if (mode === 'segmented' || mode === 'failed') expect(result.value?.code).toBe('error');
+      expect(ended).toHaveBeenCalledOnce();
+      expect(fakeAudio.play).toHaveBeenCalledTimes(mode === 'virtual' ? 2 : 1);
+      expect(virtual.createPlaybackSession).toHaveBeenCalledTimes(2);
+      expect(virtual.planBookCast).not.toHaveBeenCalled();
+      expect(virtual.speakBookCast).not.toHaveBeenCalled();
+      expect(virtual.speak).not.toHaveBeenCalled();
+      await client.shutdown();
+    },
+  );
+
+  it.each([[404, 'not_found'], [403, 'forbidden'], [409, 'content_changed'], [409, 'cast_changed'], [409, undefined]] as const)(
+    'aborts a pending successor on an explicit old chapter refusal (%i %s)', async (status, code) => {
+      const { virtual, client, finishChapter, receipt, play } = await virtualFixture();
+      const end = await finishChapter();
+      const release = Promise.withResolvers<void>();
+      const create = virtual.createPlaybackSession.getMockImplementation()!;
+      virtual.createPlaybackSession.mockImplementationOnce(async (...args) => { await release.promise; return create(...args); });
+      const next = play(2, end);
+      await vi.waitFor(() => expect(virtual.createPlaybackSession).toHaveBeenCalledTimes(2));
+      receipt.reject(new ApiError(status, 'refused', code));
+      await end.settled;
+      expect(virtual.createPlaybackSession.mock.calls[1]![2].aborted).toBe(true);
+      release.resolve();
+      expect((await next).value?.code).toBe('error');
+      expect(fakeAudio.play).toHaveBeenCalledOnce();
+      expect(virtual.planBookCast).not.toHaveBeenCalled();
+      expect(virtual.speakBookCast).not.toHaveBeenCalled();
+      await client.shutdown();
+    },
+  );
+
+  it.each(['lost', 'refused', 'cast_changed', 'canceled', 'incomplete'] as const)(
+    'keeps missing next audio gated by the terminal receipt (%s)', async fault => {
+      const { client, virtual, signal, receipt, finishChapter, play } = await virtualFixture();
+      const end = await finishChapter();
+      if (fault === 'cast_changed') virtual.createPlaybackSession.mockRejectedValueOnce(new ApiError(409, 'changed', 'cast_changed'));
+      else virtual.createPlaybackSession.mockResolvedValueOnce({ mode: 'segmented', reason: 'incomplete_audio' });
+      const next = play(2, end);
+      await vi.waitFor(() => expect(virtual.createPlaybackSession).toHaveBeenCalledTimes(2));
+      expect(virtual.planBookCast).not.toHaveBeenCalled();
+      if (fault === 'canceled') signal.abort();
+      if (fault === 'lost') receipt.reject(new TypeError('lost'));
+      else if (fault === 'refused') receipt.reject(new ApiError(404, 'revoked'));
+      else receipt.resolve({ ok: true, completed: false });
+      if (fault === 'incomplete') {
+        await vi.waitFor(() => expect(virtual.speakBookCast).toHaveBeenCalled());
+        expect(end.completed).toBe(false);
+        signal.abort();
+      }
+      const result = await next;
+      if (fault !== 'incomplete') {
+        if (fault !== 'canceled') expect(result.value?.code).toBe('error');
+        expect(virtual.planBookCast).not.toHaveBeenCalled();
+        expect(virtual.speakBookCast).not.toHaveBeenCalled();
+        expect(virtual.speak).not.toHaveBeenCalled();
+      }
+      expect(virtual.createPlaybackSession).toHaveBeenCalledTimes(2);
+      await client.shutdown();
+    },
+  );
+
+  it('drops the initial cast and never submits a request under a different login', async () => {
+    const { virtual, client, play } = await virtualFixture();
+    virtual.playbackLoginId.mockReturnValue('another-login');
+    expect((await play(1)).value?.code).toBe('error');
+    expect(virtual.bookCast).toHaveBeenCalledOnce();
+    expect(virtual.createPlaybackSession).not.toHaveBeenCalled();
+    expect(virtual.speakBookCast).not.toHaveBeenCalled();
+    await client.shutdown();
+  });
+
+  it('refreshes an obsolete first cast exactly once and never retries a refused second create', async () => {
+    const { virtual, play, client, status } = await virtualFixture();
+    virtual.createPlaybackSession.mockRejectedValue(new ApiError(409, 'changed', 'cast_changed'));
+    virtual.bookCast.mockResolvedValue({ ...status, cast_revision_id: 'cast-b' });
+    expect((await play(1)).value?.code).toBe('error');
+    expect(virtual.bookCast).toHaveBeenCalledTimes(2);
+    expect(virtual.createPlaybackSession.mock.calls.map(([, body]) => body.cast_revision_id)).toEqual(['cast-a', 'cast-b']);
+    expect(virtual.speakBookCast).not.toHaveBeenCalled();
+    await client.shutdown();
+  });
+
   it.each([
     [new ApiError(503, 'Fish unavailable', 'unavailable'), '服务暂时异常'],
     [new ApiError(503, 'synthesis failed'), '服务暂时异常'],
@@ -2115,7 +2297,7 @@ describe('private mode TTSController', () => {
       const range = docs[0]!.createRange();
       range.selectNodeContents(docs[0]!.querySelectorAll('p')[1]!);
       virtualMark?.(range, { text: range.toString(), sectionLabel: 'Chapter 1', paragraphStart: true });
-      virtualEnd?.();
+      virtualEnd?.(new ChapterEnd(Promise.resolve({ ok: true, completed: true })));
       clock.mockReturnValue(null);
       yield { code: 'end' };
     }).mockImplementation(async function* (_marks, signal) {

@@ -13,6 +13,8 @@ test('cached heading and live dialogue and narration share one scheduled output'
   const f = await playbackFixture(t, { origin: shelf.origin, browser: true, headingOnly: !coldStart, coldStart, parallelRefill: !late });
   const phone = process.env.PBS_E2E_CHANNEL === 'webkit';
   const browser = phone ? await webkit.launch() : await launchBrowser();
+  console.log('[continuous-cast] browser:', browser.browserType().name());
+  if (process.env.PBS_E2E_CHANNEL === 'webkit') assert.equal(browser.browserType().name(), 'webkit');
   t.after(() => browser.close());
   const page = await browser.newPage({ ...(phone ? devices['iPhone 15'] : { viewport: { width: 900, height: 740 } }), locale: 'en-US' });
   page.setDefaultTimeout(15_000);
@@ -21,6 +23,7 @@ test('cached heading and live dialogue and narration share one scheduled output'
   const reads = [];
   const events = [];
   let background;
+  const drained = Promise.withResolvers();
   let rejected = 0;
   if (recovery) {
     // The reader receives a cooldown response while a separate inventory job
@@ -34,7 +37,10 @@ test('cached heading and live dialogue and narration share one scheduled output'
       await route.fulfill({ status: limited ? 429 : 503, headers: { 'access-control-allow-origin': shelf.origin,
         'access-control-expose-headers': 'Retry-After', 'retry-after': '4' }, json: { code: limited ? 'rate_limit' : 'no_candidate' } });
       background ??= (async () => {
-        await new Promise(resolve => setTimeout(resolve, limited ? 389 : 3900));
+        // Drive the late case from the actual empty-buffer transition. Wall time
+        // alone can publish too early when the browser starts its audio clock late.
+        if (late) await drained.promise;
+        else await new Promise(resolve => setTimeout(resolve, limited ? 389 : 3900));
         const response = await f.send('/api/admin/tts/audio-jobs', f.admin, {
           book_id: f.book.id, selection: { kind: 'range', start: 1, end: 1 },
         });
@@ -103,7 +109,9 @@ test('cached heading and live dialogue and narration share one scheduled output'
       if (late) {
         await page.waitForFunction(() => window.castNodes.length === 2 &&
           window.castNodes[1].node.context.currentTime > window.castNodes[1].end + 0.2 &&
-          navigator.mediaSession.playbackState === 'paused' && document.querySelector('button[aria-busy="true"]'));
+          // The private media bridge preserves play intent during buffering.
+          navigator.mediaSession.playbackState === 'playing' && document.querySelector('button[aria-busy="true"]'));
+        drained.resolve();
       }
       await page.waitForFunction(() => window.castNodes.length >= 3);
       const clock = await page.evaluate(recovery => {

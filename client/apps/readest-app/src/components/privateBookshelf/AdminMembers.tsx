@@ -170,6 +170,7 @@ export function MemberDetail({ api, user, books, groups, initialBookId, busy, mu
   const [ageEnabled, setAgeEnabled] = useState(initial.age_limit !== null);
   const [age, setAge] = useState(initial.age_limit?.toString() ?? '');
   const [reset, setReset] = useState(false);
+  const [disableResult, setDisableResult] = useState<'disabled' | 'last_admin' | null>(null);
   const admin = user?.role === 'admin';
   const validAge = !ageEnabled || (age !== '' && Number.isInteger(Number(age)) && Number(age) >= 0 && Number(age) <= 120);
   const authorization: AccessSettings = {
@@ -189,6 +190,7 @@ export function MemberDetail({ api, user, books, groups, initialBookId, busy, mu
         const display_name = String(fields.get('display_name') ?? '').trim();
         if (!username) return;
         const identity = { username, display_name: display_name || username };
+        setDisableResult(null);
         if (user) void mutate(() => api.adminUpdateUser(user.id, admin ? identity : { ...identity, ...authorization }), '成员设置已保存。');
         else onCreate({ ...identity, ...authorization, password: fields.get('password') });
       }}>
@@ -244,14 +246,30 @@ export function MemberDetail({ api, user, books, groups, initialBookId, busy, mu
             <button type='button' className='pbs-admin-button' disabled={busy} aria-expanded={reset}
               onClick={() => setReset(!reset)}>重置密码</button>
             {user.disabled ? <button type='button' className='pbs-admin-button' disabled={busy}
-              onClick={() => void mutate(() => api.adminUpdateUser(user.id, { disabled: false }), '账号已启用。')}>启用账号</button>
+              onClick={() => {
+                setDisableResult(null);
+                void mutate(() => api.adminUpdateUser(user.id, { disabled: false }), '账号已启用。');
+              }}>启用账号</button>
               : <ConfirmAction label='停用账号' confirm='确认停用' disabled={busy}
-                onConfirm={() => mutate(() => api.adminUpdateUser(user.id, { disabled: true }), '账号已停用。')}>
+                onConfirm={() => mutate(async () => {
+                  setDisableResult(null);
+                  try {
+                    await api.adminUpdateUser(user.id, { disabled: true });
+                    setDisableResult('disabled');
+                  } catch (error) {
+                    if (!(error instanceof ApiError) || error.code !== 'last_admin') throw error;
+                    // Let the shared mutation flow refresh the member list after the refusal.
+                    setDisableResult('last_admin');
+                  }
+                }, '')}>
                 停用账号会结束该账号的现有会话。
               </ConfirmAction>}
           </div>
+          {disableResult === 'last_admin' && <p role='alert' className='pbs-admin-message error'>至少需要保留一名启用的管理员，无法停用此账号。</p>}
+          {disableResult === 'disabled' && <p role='status' className='pbs-admin-message'>账号已停用。</p>}
           {reset && <form className='pbs-admin-inset pbs-admin-stack' onSubmit={async (event) => {
             event.preventDefault();
+            setDisableResult(null);
             const password = new FormData(event.currentTarget).get('password');
             if (await mutate(() => api.adminUpdateUser(user.id, { password }), '密码已重置。')) setReset(false);
           }}>

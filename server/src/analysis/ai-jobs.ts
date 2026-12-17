@@ -170,6 +170,7 @@ export class AiJobs {
   private readonly settings: AiJobSettings;
   private readonly options: AiJobOptions;
   private readonly owner = randomUUID();
+  private readonly adminResults = new Map<string, { version: string; result: AiCandidate; chapters: { chapterId: string; ordinal: number }[] }>();
   private timer?: ReturnType<typeof setTimeout>;
   private controller?: AbortController;
   private activeId?: string;
@@ -402,6 +403,64 @@ export class AiJobs {
       candidate, revision: latest ? revisionOf(latest) : null, revisions,
       publishedRevisionId: (published?.revision_id as string | undefined) ?? null,
     };
+  }
+
+  adminStatus(id: string) {
+    const row = this.db.prepare(`SELECT job.*,
+      (SELECT coalesce(max(c.completed_sequence), 0) FROM ai_analysis_chapters c
+        WHERE c.job_id = job.id AND c.candidate_json IS NOT NULL) AS completed_sequence,
+      (SELECT r.id FROM ai_analysis_revisions r WHERE r.job_id = job.id ORDER BY r.rowid DESC LIMIT 1) AS latest_revision_id,
+      p.revision_id AS publication_id, r.job_id AS publication_job_id
+      FROM (${jobSelect} WHERE j.id = ?) job
+      LEFT JOIN ai_analysis_publications p ON job.is_current AND p.book_id = job.book_id
+        AND p.content_hash = job.content_hash AND p.content_version = job.content_version
+      LEFT JOIN ai_analysis_revisions r ON r.id = p.revision_id`).get(id) as (JobRow & {
+      completed_sequence: number; latest_revision_id: string | null; publication_id: string | null; publication_job_id: string | null;
+    }) | undefined;
+    if (!row) return null;
+    const { completed_sequence: completedSequence, latest_revision_id: latestRevisionId } = row;
+    const publishedRevisionId = row.publication_job_id === id ? row.publication_id : null;
+    const resultVersion = JSON.stringify([row.content_hash, row.content_version, row.is_current, row.completed,
+      completedSequence, row.status, row.updated_at, latestRevisionId, row.publication_id]);
+    return { job: publicJob(row), completedSequence, latestRevisionId, publishedRevisionId, resultVersion };
+  }
+
+  adminResult(id: string, browsing?: { page: number; characterId?: string }) {
+    const status = this.adminStatus(id);
+    if (!status) return null;
+    const metadata = (revisionId: string | null) => {
+      if (!revisionId) return null;
+      const row = this.db.prepare(`SELECT id, parent_id, user_id, created_at, published, note
+        FROM ai_analysis_revisions WHERE id = ?`).get(revisionId) as Omit<RevisionRow, 'result_json'>;
+      return revisionMetadata(row);
+    };
+    const revision = metadata(status.latestRevisionId);
+    const publishedRevision = status.publishedRevisionId === revision?.id ? revision : metadata(status.publishedRevisionId);
+    let cached = this.adminResults.get(id);
+    if (!cached || cached.version !== status.resultVersion) {
+      const candidates = revision ? undefined : this.chapterCandidates(id);
+      const result = candidates ? mergeChapters(id, candidates) : this.revision(id, revision!.id)!;
+      const chapters = candidates
+        ? candidates.map(({ chapterId, ordinal }) => ({ chapterId, ordinal })).sort((a, b) => a.ordinal - b.ordinal)
+        : (this.db.prepare(`SELECT chapter_id, ordinal FROM ai_analysis_chapters
+          WHERE job_id = ? AND candidate_json IS NOT NULL ORDER BY ordinal`).all(id) as Pick<ChapterRow, 'chapter_id' | 'ordinal'>[])
+          .map(({ chapter_id, ordinal }) => ({ chapterId: chapter_id, ordinal }));
+      cached = { version: status.resultVersion, result: { characters: result.characters, dialogue: result.dialogue }, chapters };
+    }
+    // Page changes and evidence selection reuse the same whole-book character IDs.
+    this.adminResults.delete(id);
+    this.adminResults.set(id, cached);
+    if (this.adminResults.size > 4) this.adminResults.delete(this.adminResults.keys().next().value!);
+    const { result, chapters } = cached;
+    const base = { resultVersion: status.resultVersion, chapters, revision, publishedRevision };
+    if (!browsing) return { ...base, result };
+    const pageSize = 20;
+    const dialogueCount = result.dialogue.length;
+    const page = Math.min(browsing.page, Math.max(0, Math.ceil(dialogueCount / pageSize) - 1));
+    const character = result.characters.find(({ id: characterId }) => characterId === browsing.characterId) ?? result.characters[0] ?? null;
+    return { ...base, page, pageSize, dialogueCount, character,
+      characters: result.characters.map(({ id, name }) => ({ id, name })),
+      dialogue: result.dialogue.slice(page * pageSize, (page + 1) * pageSize) };
   }
 
   revision(id: string, revisionId: string): AiRevision | null {

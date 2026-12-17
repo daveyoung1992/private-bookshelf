@@ -1,4 +1,4 @@
-import { MAX_VIRTUAL_AUDIO_BYTES, PrivateBookshelfApi, VirtualAudioLimitError, type PlaybackSessionCreateResponse } from './api';
+import { ApiError, MAX_VIRTUAL_AUDIO_BYTES, PrivateBookshelfApi, VirtualAudioLimitError, type PlaybackSessionCreateResponse } from './api';
 import type { VirtualPart } from './types';
 import type { ProgressiveAudio } from './progressiveAudio';
 import { waitForSpeech } from './speechLookahead';
@@ -11,6 +11,7 @@ const OPEN_SETTLE_TIMEOUT_MS = 8_000;
 type Revision = { plan_revision_id: string; manifest_id: string };
 type PlaybackResult = {
   audio: Blob | ProgressiveAudio; parts: VirtualPart[]; sid: string; duration: number; start: number;
+  expiresAt: () => number;
   deliveryId?: string;
   prefetched?: boolean;
   requestMs?: number;
@@ -61,6 +62,124 @@ function withTimeout<T>(work: (signal: AbortSignal) => Promise<T>, timeoutMs: nu
   });
 }
 
+type ActivityInput = Parameters<PrivateBookshelfApi['postPlaybackActivity']>[1];
+type Receipt = Awaited<ReturnType<PrivateBookshelfApi['postPlaybackActivity']>>;
+const PAGE_SIZE = 256;
+const MAX_RANGES = 4096;
+
+// Coverage is a union, while played_ms is a cumulative clock (including replays).
+// If the queue fills, under-report rather than fill a gap the reader skipped.
+function coverage(ranges: number[][]) {
+  const result: number[][] = [];
+  for (const [start, end] of ranges.sort((a, b) => a[0]! - b[0]!)) {
+    const last = result.at(-1);
+    if (last && start! <= last[1]!) last[1] = Math.max(last[1]!, end!);
+    else if (result.length < MAX_RANGES) result.push([start!, end!]);
+  }
+  return result;
+}
+
+// Each resource owns one request and one coalesced successor. A slow old
+// chapter must never serialize a new chapter's first heartbeat behind it.
+class ActivityQueue {
+  private sequence = 0;
+  private ranges: number[][] = [];
+  private pending?: ActivityInput;
+  private queued?: Promise<Receipt | undefined>;
+  private request?: AbortController;
+  private terminal?: PlaybackState;
+  private completionDeadline?: number;
+  private failure?: unknown;
+  private canceled = false;
+  replacement?: AbortSignal;
+  tail: Promise<Receipt | undefined> = Promise.resolve(undefined);
+
+  constructor(private readonly api: PrivateBookshelfApi, readonly sid: string, readonly chapter: number,
+    public expires: number, private readonly cooldown: { until: number }) {}
+
+  cancel(closing = false) {
+    if (this.terminal === 'ended' || (closing && this.terminal === 'completed')) return;
+    this.canceled = true;
+    this.request?.abort();
+  }
+
+  report(input: Omit<ActivityInput, 'sequence'>) {
+    if (this.failure) return Promise.reject(this.failure);
+    if (this.canceled || this.terminal) return Promise.resolve(undefined);
+    if (input.state === 'completed' || input.state === 'ended') this.terminal = input.state;
+    if (input.state === 'completed') this.completionDeadline = Date.now() + ACTIVITY_TIMEOUT_MS;
+    if (input.state === 'ended') this.request?.abort();
+    this.ranges = coverage([...this.ranges, ...input.intervals]);
+    this.pending = { ...input, intervals: [], sequence: ++this.sequence };
+    if (this.queued) return this.queued;
+    this.queued = this.tail.then(() => {
+      const payload = this.pending!;
+      this.pending = undefined;
+      this.queued = undefined;
+      if (this.canceled) return;
+      return this.send(payload);
+    });
+    return this.tail = this.queued;
+  }
+
+  private async send(payload: ActivityInput): Promise<Receipt | undefined> {
+    const controller = this.request = new AbortController();
+    const terminal = payload.state === 'completed' || payload.state === 'ended';
+    try {
+      if (Date.now() >= this.expires) throw new ApiError(409, 'lease expired', 'session_expired');
+      // Time spent behind a heartbeat counts against the chapter-end deadline.
+      const deadline = this.completionDeadline ?? Date.now() + ACTIVITY_TIMEOUT_MS;
+      const remaining = deadline - Date.now();
+      if (remaining <= 0 || Date.now() < this.cooldown.until) return;
+      payload.intervals = this.ranges.splice(0, PAGE_SIZE);
+      const receipt = await withTimeout(timeout => {
+        const signal = AbortSignal.any([controller.signal, timeout]);
+        return waitForSpeech(this.api.postPlaybackActivity(this.sid, payload, signal), signal);
+      }, remaining);
+      if (controller.signal.aborted) return;
+      // Background timers may fire after a late fetch response.
+      if (Date.now() >= deadline) throw new DOMException('activity timed out', 'TimeoutError');
+      if (receipt?.ok !== true || (receipt.sequence !== undefined && receipt.sequence !== payload.sequence)) {
+        throw new SyntaxError('invalid activity receipt');
+      }
+      if (terminal) return typeof receipt.completed === 'boolean' ? receipt : undefined;
+      if (receipt.sequence !== payload.sequence || !Number.isSafeInteger(receipt.expires_at)) {
+        throw new SyntaxError('missing lease receipt');
+      }
+      this.expires = receipt.expires_at!;
+      if (Date.now() >= this.expires) throw new ApiError(409, 'lease expired', 'session_expired');
+      return receipt;
+    } catch (error) {
+      if (controller.signal.aborted) {
+        if (this.terminal === 'ended') this.ranges = coverage([...payload.intervals, ...this.ranges]);
+        return;
+      }
+      // activate() can release this lease before the authorized successor's
+      // response arrives. Drop only the outgoing queue, never acknowledge it.
+      if (this.terminal === 'completed' && this.replacement && !this.replacement.aborted &&
+          error instanceof ApiError && error.status === 409 && error.code === 'session_expired' && Date.now() < this.expires) {
+        this.cancel();
+        return;
+      }
+      const transient = error instanceof ApiError ? error.status === 408 || error.status === 429 || error.status >= 500
+        : error instanceof TypeError || error instanceof SyntaxError ||
+          ((error instanceof DOMException || error instanceof Error) && error.name === 'TimeoutError');
+      if (!transient || Date.now() >= this.expires) {
+        this.failure = error;
+        throw error;
+      }
+      if (error instanceof ApiError) {
+        const until = error.retryAtMs ?? Date.now() + (error.retryAfterSeconds ?? 0) * 1000;
+        this.cooldown.until = Math.max(this.cooldown.until, until);
+      }
+      if (!terminal) this.ranges = coverage([...payload.intervals, ...this.ranges]);
+      return;
+    } finally {
+      this.request = undefined;
+    }
+  }
+}
+
 export class PlaybackSession {
   private readonly playbackId = uuid();
   private readonly api: PrivateBookshelfApi;
@@ -68,15 +187,13 @@ export class PlaybackSession {
   private readonly readerVersion: string;
   private processGeneration: string | undefined;
   private currentSid: string | undefined;
-  private endedSid: string | undefined;
-  private readonly sids = new Set<string>();
-  private sequence = 0;
-  private activityQueue: Promise<void> = Promise.resolve();
+  private activities?: ActivityQueue;
+  private readonly cooldown = { until: 0 };
+  private readonly loginId: string | null;
   private openEpoch = 0;
   private openController: AbortController | undefined;
   private openTask: Promise<PlaybackResult | null> | undefined;
   private readonly openTasks = new Set<Promise<PlaybackResult | null>>();
-  private activityController: AbortController | undefined;
   private closeTask: Promise<void> | undefined;
   private createAttempted = false;
   private closed = false;
@@ -103,6 +220,7 @@ export class PlaybackSession {
 
   constructor(api: PrivateBookshelfApi, bookId: string, readerVersion: string) {
     this.api = api;
+    this.loginId = api.playbackLoginId();
     this.bookId = bookId;
     this.readerVersion = readerVersion;
   }
@@ -128,15 +246,16 @@ export class PlaybackSession {
     requireRevision = false,
     revision?: Revision,
     measureQuality = false,
+    canOpen?: () => boolean,
   ): Promise<PlaybackResult | null> {
     const contentVersion = numericContentVersion(this.readerVersion);
+    if (this.loginId && this.api.playbackLoginId() !== this.loginId) throw new ApiError(401, 'login changed');
     if (this.closed || !contentVersion || !Number.isSafeInteger(chapter) || chapter < 1 ||
       !Number.isSafeInteger(offset) || offset < 0 || !castRevision || signal.aborted ||
-      !this.api.playbackLoginId() || typeof navigator === 'undefined' || !navigator.locks?.request) return null;
+      !this.loginId || typeof navigator === 'undefined' || !navigator.locks?.request) return null;
 
     if (this.prepared && (this.prepared.chapter !== chapter || this.prepared.cast !== castRevision)) this.discardPrepared();
     this.openController?.abort();
-    this.activityController?.abort();
     const epoch = ++this.openEpoch;
     const controller = new AbortController();
     const abortFromCaller = () => controller.abort(signal.reason);
@@ -144,15 +263,18 @@ export class PlaybackSession {
     this.openController = controller;
 
     const operation = this.api.withPlaybackLock(this.playbackId, async () => {
-      if (this.closed || epoch !== this.openEpoch || controller.signal.aborted) return null;
+      if (this.closed || epoch !== this.openEpoch || controller.signal.aborted || (canOpen && !canOpen())) return null;
       const requestId = uuid();
       let sid: string | undefined;
       let previousSid: string | undefined;
       let keepSid = false;
       this.createAttempted = true;
       const requestedAt = measureQuality ? performance.now() : undefined;
+      const outgoing = this.activities && this.activities.sid === this.currentSid && chapter === this.activities.chapter + 1
+        ? this.activities : undefined;
+      if (outgoing) outgoing.replacement = controller.signal;
       try {
-        const created: PlaybackSessionCreateResponse = await this.api.createPlaybackSession(this.bookId, {
+        const created: PlaybackSessionCreateResponse & { expires_at?: number } = await this.api.createPlaybackSession(this.bookId, {
           playback_id: this.playbackId,
           request_id: requestId,
           ...revision,
@@ -168,19 +290,25 @@ export class PlaybackSession {
         }
         sid = typeof created.sid === 'string' && created.sid.length > 0 ? created.sid : undefined;
         if (this.closed || epoch !== this.openEpoch || controller.signal.aborted) return null;
+        if (this.api.playbackLoginId() !== this.loginId) throw new ApiError(401, 'login changed');
         previousSid = this.currentSid;
         if (created.mode !== 'virtual') {
+          // A segmented reply did not replace the previous server lease. Its
+          // terminal receipt can still authorize the normal fallback policy.
           this.currentSid = undefined;
-          this.sids.clear();
           if (created.mode === 'segmented' && created.reason === 'mode_disabled') this.isDisabled = true;
           return null;
         }
         if (!sid || sid === previousSid || created.playback_id !== this.playbackId || created.book_id !== this.bookId ||
           created.chapter_ordinal !== chapter || created.content_version !== contentVersion ||
           created.cast_revision_id !== castRevision) throw new Error('playback session binding mismatch');
+        this.activities?.cancel();
         this.currentSid = sid;
-        this.sids.clear();
-        this.sids.add(sid);
+        const expires = created.expires_at;
+        if (typeof expires !== 'number' || !Number.isSafeInteger(expires) || expires <= Date.now()) {
+          throw new ApiError(409, 'lease expired', 'session_expired');
+        }
+        const activities = this.activities = new ActivityQueue(this.api, sid, chapter, expires, this.cooldown);
         this.isDisabled = false;
         if (!Number.isFinite(created.duration_ms) || created.duration_ms! < 0 ||
           created.duration_ms! / 1000 > MAX_DURATION_SECONDS || !Number.isFinite(created.start_position_ms) ||
@@ -227,6 +355,7 @@ export class PlaybackSession {
         keepSid = true;
         const activeSid = sid;
         return {
+          expiresAt: () => activities.expires,
           reopen: plan_revision_id && manifest_id ? (part: VirtualPart, nextSignal: AbortSignal) =>
             this.open(chapter, castRevision, part.source, part.start, nextSignal, requireRevision, { plan_revision_id, manifest_id }, measureQuality) : undefined,
           prepareNext: created.media_revision ? () => this.prepareNext(activeSid, chapter, castRevision) : undefined,
@@ -248,8 +377,8 @@ export class PlaybackSession {
         if (controller.signal.aborted || this.closed || epoch !== this.openEpoch || error instanceof VirtualAudioLimitError) return null;
         throw error;
       } finally {
+        if (outgoing?.replacement === controller.signal) outgoing.replacement = undefined;
         if (sid && sid !== previousSid && !keepSid && !this.closed) {
-          this.sids.delete(sid);
           if (this.currentSid === sid) this.currentSid = undefined;
           await withTimeout((timeoutSignal) => this.api.deletePlaybackSession(sid!, timeoutSignal), CLOSE_TIMEOUT_MS).catch(() => undefined);
         }
@@ -268,41 +397,14 @@ export class PlaybackSession {
   }
 
   activity(state: PlaybackState, positionSample: number, playedMs: number, intervals: number[][],
-    rate = 1, sid = this.currentSid): Promise<void> {
-    if (!sid || sid !== this.currentSid || this.closed || sid === this.endedSid) return Promise.resolve();
-    const sequence = ++this.sequence;
-    const epoch = this.openEpoch;
+    rate = 1, sid = this.currentSid): Promise<Receipt | undefined> {
+    if (!sid || sid !== this.currentSid || this.closed || this.activities?.sid !== sid) return Promise.resolve(undefined);
+    if (this.api.playbackLoginId() !== this.loginId) return Promise.reject(new ApiError(401, 'login changed'));
     if (!Number.isSafeInteger(positionSample) || positionSample < 0 || !Number.isFinite(playedMs) || playedMs < 0 ||
       !Number.isFinite(rate) || rate < 0.5 || rate > 2 ||
       !intervals.every((range) => range.length === 2 && Number.isSafeInteger(range[0]) && range[0]! >= 0 &&
-        Number.isSafeInteger(range[1]) && range[1]! >= range[0]!)) return Promise.reject(new Error('invalid playback activity'));
-    if (state === 'ended') {
-      this.endedSid = sid;
-      this.activityController?.abort();
-    }
-    const payload = {
-      sequence,
-      state,
-      position_sample: positionSample,
-      played_ms: playedMs,
-      rate,
-      intervals: intervals.map((interval) => [...interval]),
-    };
-    const send = this.activityQueue.then(() => {
-      if (state !== 'ended' && (this.closed || epoch !== this.openEpoch || !this.sids.has(sid) || sid === this.endedSid)) return;
-      return withTimeout((timeout) => {
-        if (state === 'ended') return this.api.postPlaybackActivity(sid, payload, timeout);
-        const controller = this.activityController = new AbortController();
-        const signal = AbortSignal.any([timeout, controller.signal]);
-        return waitForSpeech(this.api.postPlaybackActivity(sid, payload, signal), signal).catch((error: unknown) => {
-          if (!controller.signal.aborted) throw error;
-        }).finally(() => {
-          if (this.activityController === controller) this.activityController = undefined;
-        });
-      }, ACTIVITY_TIMEOUT_MS);
-    });
-    this.activityQueue = send.catch(() => undefined);
-    return send;
+        Number.isSafeInteger(range[1]) && range[1]! > range[0]!)) return Promise.reject(new Error('invalid playback activity'));
+    return this.activities.report({ state, position_sample: positionSample, played_ms: playedMs, rate, intervals });
   }
 
   close(): Promise<void> {
@@ -312,9 +414,8 @@ export class PlaybackSession {
     this.discardPrepared();
     this.openEpoch++;
     this.openController?.abort();
-    this.activityController?.abort();
+    this.activities?.cancel(true);
     this.currentSid = undefined;
-    this.sids.clear();
     this.closeTask = this.finishClose();
     return this.closeTask;
   }
@@ -325,7 +426,7 @@ export class PlaybackSession {
       new Promise<void>((resolve) => setTimeout(resolve, OPEN_SETTLE_TIMEOUT_MS)),
     ]);
     await Promise.race([
-      this.activityQueue.catch(() => undefined),
+      this.activities?.tail.catch(() => undefined),
       new Promise<void>((resolve) => setTimeout(resolve, ACTIVITY_TIMEOUT_MS)),
     ]);
     if (!this.createAttempted) return;

@@ -1,4 +1,5 @@
 import type { PlaybackSession } from './playbackSession';
+import { ApiError } from './api';
 import type { VirtualPart } from './types';
 import { mediaReading, type PlaybackQuality, type QualityMedia } from './playbackQuality';
 
@@ -9,6 +10,23 @@ function playerTimeAtBufferEnd(player: HTMLAudioElement, bufferMs: number) {
 }
 type ChapterMedia = NonNullable<Awaited<ReturnType<PlaybackSession['open']>>>;
 type Activity = Parameters<PlaybackSession['activity']>[0];
+
+/** Natural end schedules one handoff. Only a server receipt can confirm coverage.
+ * A negative coverage decision is still a normal, acknowledged chapter end. */
+export class ChapterEnd {
+  private readonly refusal = new AbortController();
+  readonly denied = this.refusal.signal;
+  readonly settled: Promise<void>;
+  completed?: boolean;
+
+  constructor(report: ReturnType<PlaybackSession['activity']>) {
+    this.settled = report.then(receipt => {
+      if (receipt?.ok === true && typeof receipt.completed === 'boolean') this.completed = receipt.completed;
+    }, error => this.refusal.abort(error));
+  }
+
+  get existingOnly() { return this.completed === undefined; }
+}
 
 /** All times are in original media seconds. Only the element applies playbackRate. */
 export class ChapterAudioPlayer {
@@ -36,6 +54,20 @@ export class ChapterAudioPlayer {
   private recoverySeek?: number;
   private restoringPosition?: number;
   private qualityMedia?: QualityMedia;
+  private leaseTimer?: ReturnType<typeof setTimeout>;
+
+  private checkLease() {
+    if (this.media.expiresAt() <= Date.now()) throw new ApiError(409, 'lease expired', 'session_expired');
+  }
+
+  private watchLease() {
+    clearTimeout(this.leaseTimer);
+    if (this.disposed || this.pausedAt !== undefined || this.reconnect) return;
+    this.leaseTimer = setTimeout(() => {
+      if (this.disposed || this.pausedAt !== undefined || this.reconnect) return;
+      try { this.checkLease(); this.watchLease(); } catch (error) { this.fail?.(error); }
+    }, Math.max(0, this.media.expiresAt() - Date.now()));
+  }
 
   private sourceUrl(media: ChapterMedia) {
     return media.audio instanceof Blob ? URL.createObjectURL(media.audio) : media.audio.url;
@@ -104,7 +136,7 @@ export class ChapterAudioPlayer {
     if (this.previous !== undefined && now > this.previous) {
       const last = this.intervals.at(-1);
       if (last && last[1] === this.previous) last[1] = now;
-      else this.intervals.push([this.previous, now]);
+      else if (this.intervals.length < 4096) this.intervals.push([this.previous, now]);
       this.playedMs += (now - this.previous) / 24 / this.rate;
     }
     this.previous = now;
@@ -122,14 +154,10 @@ export class ChapterAudioPlayer {
     }
   }
 
-  private async report(state: Activity) {
-    const intervals = this.intervals.splice(0, 256);
-    try {
-      await this.session.activity(state, this.sample(), Math.round(this.playedMs), intervals, this.rate, this.media.sid);
-    } catch (error) {
-      this.intervals.unshift(...intervals);
-      throw error;
-    }
+  private report(state: Activity) {
+    const intervals = this.intervals;
+    this.intervals = [];
+    return this.session.activity(state, this.sample(), Math.round(this.playedMs), intervals, this.rate, this.media.sid);
   }
 
   setRate(rate: number) {
@@ -186,7 +214,8 @@ export class ChapterAudioPlayer {
     this.quality?.resume();
     this.desired = true;
     if (this.switching) return true; // The in-flight fallback will honor desired and the latest seek.
-    if (this.pausedAt && Date.now() - this.pausedAt >= 240_000 && this.media.reopen) {
+    if ((this.media.expiresAt() <= Date.now() ||
+        (this.pausedAt !== undefined && Date.now() - this.pausedAt >= 240_000)) && this.media.reopen) {
       // Reacquire a bounded, authorized resource before resuming an expired paused lease.
       const request = this.reconnect = new AbortController();
       const position = this.sample();
@@ -225,6 +254,7 @@ export class ChapterAudioPlayer {
       }
     }
     try {
+      this.checkLease();
       await this.player.play();
       return !this.disposed && this.desired && !this.player.paused;
     } catch {
@@ -264,7 +294,14 @@ export class ChapterAudioPlayer {
           try { handler(); } catch (e) { reject(e); }
         }, { signal: events.signal });
         signal.throwIfAborted();
-        const notify = (state: Activity) => { void this.report(state).catch(reject); };
+        this.checkLease();
+        this.watchLease();
+        const notify = (state: Activity) => {
+          const sid = this.media.sid;
+          void this.report(state).then(() => {
+            if (sid === this.media.sid) this.watchLease();
+          }, error => { if (sid === this.media.sid) reject(error); });
+        };
         signal.addEventListener('abort', () => {
           this.desired = false;
           this.observe();
@@ -273,16 +310,19 @@ export class ChapterAudioPlayer {
         }, { once: true, signal: events.signal });
         listen('playing', () => {
           if (!this.desired || signal.aborted || player.paused) { player.pause(); return; }
+          this.checkLease();
           this.qualityMedia?.playing();
           if (this.active) return;
           this.active = this.started = true;
           this.pausedAt = undefined;
+          this.watchLease();
           this.state(true);
           this.observe();
           notify('playing');
           this.prepareNext();
         });
         listen('timeupdate', () => {
+          if (this.active) this.checkLease();
           this.qualityMedia?.sample();
           this.observe();
           this.prepareNext();
@@ -347,6 +387,7 @@ export class ChapterAudioPlayer {
         listen('error', () => { void recover().catch(reject); });
         listen('ended', () => {
           if (!player.ended) return;
+          this.checkLease();
           this.qualityMedia?.finish(true);
           this.observe();
           resolve();
@@ -371,7 +412,11 @@ export class ChapterAudioPlayer {
         });
       });
       signal.throwIfAborted();
-      if (this.started) await this.report('completed'); // Server validates the reported coverage.
+      if (!this.started || !this.desired || this.seeking || player.seeking || !player.ended) {
+        if (this.started) void this.report('ended').catch(() => undefined);
+        return;
+      }
+      return new ChapterEnd(this.report('completed'));
     } finally {
       if (signal.aborted) this.qualityMedia?.finish(false);
       else this.qualityMedia?.freeze();
@@ -380,6 +425,7 @@ export class ChapterAudioPlayer {
       this.reconnect?.abort();
       this.fail = undefined;
       clearInterval(heartbeat);
+      clearTimeout(this.leaseTimer);
       events.abort();
       try {
         if (priorType === 'auto' && session?.type === 'playback') session.type = priorType;

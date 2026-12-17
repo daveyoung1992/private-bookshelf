@@ -23,9 +23,13 @@ for (const username of ['preferences-reader', 'other-reader']) {
     access_scope: 'selected', allowed_book_ids: [book.id] }, true));
 }
 const browser = await launchBrowser();
-const saved = (page, accept) => page.waitForResponse((response) => response.url().endsWith('/reader-state') &&
-  response.request().method() === 'PUT' && response.ok() && accept(response.request().postDataJSON()));
+const openUrl = `${api}/api/me/books/${book.id}/open`;
+const stateUrl = `${api}/api/me/books/${book.id}/reader-state`;
+const isStateWrite = (request) => request.url() === stateUrl && request.method() === 'PUT';
+const saved = (page, accept) => page.waitForResponse((response) => isStateWrite(response.request()) &&
+  response.ok() && accept(response.request().postDataJSON()));
 const button = (page, name) => page.getByRole('button', { name, exact: true });
+const ready = (page) => page.waitForFunction(() => document.querySelector('foliate-view')?.lastLocation?.cfi);
 
 async function open(username = 'preferences-reader') {
   const page = await browser.newPage({ viewport: { width: 1050, height: 850 }, locale: 'en-US' });
@@ -35,17 +39,30 @@ async function open(username = 'preferences-reader') {
   await page.getByLabel('用户名', { exact: true }).fill(username);
   await page.getByLabel('密码', { exact: true }).fill(passphrase);
   await button(page, '登录').click();
-  await page.getByRole('link', { name: book.title, exact: true }).click();
-  await page.waitForFunction(() => document.querySelector('foliate-view')?.lastLocation?.cfi);
-  return page;
+  const [response] = await Promise.all([
+    page.waitForResponse((result) => result.url() === openUrl && result.request().method() === 'GET'),
+    page.getByRole('link', { name: book.title, exact: true }).click(),
+  ]);
+  assert.equal(response.status(), 200);
+  const snapshot = await response.json();
+  assert.equal(snapshot.book.id, book.id);
+  assert.equal(snapshot.state_available, true);
+  assert.ok(snapshot.state);
+  await ready(page);
+  return { page, state: snapshot.state };
 }
 
 try {
-  const original = await open();
+  const { page: original, state: empty } = await open();
+  assert.deepEqual(empty.bookmarks, []);
+  assert.deepEqual(empty.preferences, {});
+  assert.equal(empty.voice_id, null);
   const bookmarkWrite = saved(original, (data) => data.bookmarks?.upsert.length > 0);
   await original.mouse.move(490, 7);
   await button(original, 'Add Bookmark').click();
-  const bookmark = (await (await bookmarkWrite).json()).state.bookmarks[0];
+  const bookmarkResponse = await bookmarkWrite;
+  assert.ok(bookmarkResponse.request().postDataJSON().content_version);
+  const bookmark = (await bookmarkResponse.json()).state.bookmarks[0];
   assert.equal(bookmark.chapter, 1);
   assert.equal(bookmark.status, 'exact');
 
@@ -55,7 +72,9 @@ try {
   const font = original.getByRole('slider', { name: 'Font Size' });
   const preferenceWrite = saved(original, (data) => data.preferences?.defaultFontSize !== undefined);
   await font.press('End');
-  const fontSize = (await preferenceWrite).request().postDataJSON().preferences.defaultFontSize;
+  const fontPatch = (await preferenceWrite).request().postDataJSON();
+  assert.deepEqual(Object.keys(fontPatch), ['preferences']);
+  const fontSize = fontPatch.preferences.defaultFontSize;
   await button(original, 'Font & Layout').press('Enter');
   await button(original, 'Color').press('Enter');
   const themeWrite = saved(original, (data) => data.preferences?.theme?.startsWith('sepia'));
@@ -82,7 +101,10 @@ try {
   await voiceWrite;
   await original.close();
 
-  const fresh = await open();
+  const { page: fresh, state: restored } = await open();
+  assert.equal(restored.bookmarks[0]?.id, bookmark.id);
+  assert.equal(restored.preferences.defaultFontSize, fontSize);
+  assert.equal(restored.voice_id, chosenVoice);
   await fresh.mouse.move(490, 7);
   await button(fresh, 'Remove Bookmark').waitFor();
   await fresh.waitForFunction(() => document.documentElement.getAttribute('data-theme')?.startsWith('sepia'));
@@ -98,15 +120,50 @@ try {
   assert.equal((await spoken).request().postDataJSON().voice_id, chosenVoice);
   await fresh.close();
 
-  const other = await open('other-reader');
+  const { page: other, state: privateState } = await open('other-reader');
   await other.mouse.move(490, 7);
   await button(other, 'Add Bookmark').waitFor();
   assert.ok(!(await other.locator('html').getAttribute('data-theme'))?.startsWith('sepia'));
-  await other.route('**/reader-state?*', (route) => route.fulfill({ status: 404, json: { error: 'not found' } }));
-  await other.reload();
-  await other.waitForFunction(() => document.querySelector('foliate-view')?.lastLocation?.cfi);
+  assert.deepEqual(privateState.bookmarks, []);
+  assert.equal(privateState.voice_id, null);
   await other.close();
-  const reopen = await open();
+
+  const { page: degraded } = await open();
+  const writes = [];
+  degraded.on('request', (request) => { if (isStateWrite(request)) writes.push(request.postDataJSON()); });
+  let faults = 0;
+  await degraded.route(openUrl, async (route) => {
+    if (route.request().method() !== 'GET') return route.continue();
+    const upstream = await route.fetch();
+    const snapshot = await upstream.json();
+    assert.equal(upstream.status(), 200);
+    assert.equal(snapshot.state_available, true);
+    assert.equal(snapshot.state.bookmarks[0]?.id, bookmark.id);
+    faults++;
+    await route.fulfill({ response: upstream, json: { ...snapshot, state: null, state_available: false } });
+  });
+  const faultyResponse = degraded.waitForResponse((response) => response.url() === openUrl && response.request().method() === 'GET');
+  await degraded.reload();
+  assert.equal((await (await faultyResponse).json()).state_available, false);
+  assert.equal(faults, 1);
+  await degraded.getByRole('status').filter({ hasText: /暂时无法读取已保存的书签、阅读偏好和音色/ }).waitFor();
+  await ready(degraded);
+  await degraded.setViewportSize({ width: 580, height: 850 });
+  await degraded.mouse.move(280, 841);
+  await button(degraded, 'Font & Layout').press('Enter');
+  assert.deepEqual(writes, [], 'initial layout does not upload defaults after a state fault');
+  const degradedFont = degraded.getByRole('slider', { name: 'Font Size' });
+  const explicitWrite = saved(degraded, (data) => data.preferences?.defaultFontSize !== undefined);
+  await degradedFont.press('Home');
+  const updated = (await (await explicitWrite).json()).state;
+  assert.deepEqual(writes, [{ preferences: { defaultFontSize: updated.preferences.defaultFontSize } }]);
+  assert.notEqual(updated.preferences.defaultFontSize, fontSize);
+  assert.equal(updated.preferences.theme, restored.preferences.theme);
+  assert.equal(updated.voice_id, chosenVoice);
+  assert.equal(updated.bookmarks[0]?.id, bookmark.id);
+  await degraded.close();
+
+  const { page: reopen } = await open();
   const removed = saved(reopen, (data) => data.bookmarks?.remove.includes(bookmark.id));
   await reopen.mouse.move(490, 7);
   await button(reopen, 'Remove Bookmark').click();

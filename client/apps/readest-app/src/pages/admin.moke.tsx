@@ -28,13 +28,33 @@ import { AdminLayout } from '@/components/privateBookshelf/AdminLayout';
 import { AdminBookImports } from '@/components/privateBookshelf/AdminBookImports';
 
 type AdminData = { books: AdminBook[]; categories: BookCategory[]; groups: BookGroup[]; users: AdminUser[] };
-type AdminError = { message: string; switchAccount?: boolean };
+type AdminResource = keyof AdminData;
+type AdminError = { message: string; switchAccount?: boolean; read?: boolean };
+const emptyData: AdminData = { books: [], categories: [], groups: [], users: [] };
+const resources = (route: string): AdminResource[] => {
+  const [section, id, tab] = route.split('?')[0]!.split('/');
+  switch (section) {
+    case 'home': return ['books', 'categories', 'groups', 'users'];
+    case 'books': return !id ? ['books', 'categories'] : ['versions', 'characters', 'cast', 'audio'].includes(tab ?? '')
+      ? ['books'] : ['books', 'categories', 'groups', 'users'];
+    case 'upload': return ['books', 'categories', 'users'];
+    case 'collections': return id ? ['books', 'groups', 'users'] : ['books', 'categories', 'groups'];
+    case 'new-group': return ['books'];
+    case 'users': return id ? ['books', 'groups', 'users'] : ['users'];
+    case 'new-user': return ['books', 'groups'];
+    case 'playback-quality': return ['books', 'users'];
+    case 'jobs': return id ? [] : ['books'];
+    case 'tasks': case 'storage': case 'audio-jobs': return ['books'];
+    default: return [];
+  }
+};
+const sessionId = (session: ReturnType<typeof loadSession>) => session?.loginId ?? session?.refreshToken ?? null;
 
 function errorMessage(failure: unknown, loading: boolean): AdminError {
   const status = failure instanceof ApiError ? failure.status : 0;
   if (status === 401) return { message: '登录已过期，请重新登录管理员账号。', switchAccount: true };
   if (status === 403) return { message: '当前账号没有管理权限，请切换到管理员账号。', switchAccount: true };
-  if (loading) return { message: '暂时无法读取管理数据，请重试。' };
+  if (loading) return { message: '暂时无法读取管理数据，请重试。', read: true };
   if (failure instanceof ApiError && failure.code === 'book_changed') return { message: '书名或正文版本已变化，请核对书籍后重新确认删除。' };
   if (status === 400 || status === 422) return { message: '操作失败，请检查表单内容。' };
   if (status === 404) return { message: '该项目已不存在，请刷新管理数据后重试。' };
@@ -77,8 +97,9 @@ function AdminOverview({ data }: { data: AdminData }) {
   </>;
 }
 
-function ImportSection({ api, data, active, busy, refresh, mutate }: {
-  api: PrivateBookshelfApi; data: AdminData; active: boolean; busy: boolean; refresh: () => Promise<boolean>; mutate: AdminMutation;
+function ImportSection({ api, data, active, busy, onLibraryChanged, mutateBook, mutateMember }: {
+  api: PrivateBookshelfApi; data: AdminData; active: boolean; busy: boolean; onLibraryChanged: () => Promise<boolean>;
+  mutateBook: AdminMutation; mutateMember: AdminMutation;
 }) {
   const [receipts, setReceipts] = useState<ImportedBook[]>([]);
   const [selectedId, setSelectedId] = useState('');
@@ -96,7 +117,7 @@ function ImportSection({ api, data, active, busy, refresh, mutate }: {
     setReceipts((current) => [...books, ...current]);
     setSelectedId(books[0]!.id);
     setGrantUserId('');
-    await refresh();
+    await onLibraryChanged();
   }
 
   return <>
@@ -127,7 +148,7 @@ function ImportSection({ api, data, active, busy, refresh, mutate }: {
               </select>
             </label> : <p className='pbs-admin-caption'>暂无启用且使用指定范围的成员。</p>}
             {member && (member.allowed_book_ids.includes(book.id) ? <p>该用户的直接书单已有此书。</p>
-              : <button type='button' className='pbs-admin-button' disabled={busy} onClick={() => void mutate(async () => {
+              : <button type='button' className='pbs-admin-button' disabled={busy} onClick={() => void mutateMember(async () => {
                 const latest = (await api.adminUsers()).find((user) => user.id === member.id);
                 if (!latest || !eligible(latest)) throw new ApiError(409, 'member changed');
                 if (!latest.allowed_book_ids.includes(book.id)) {
@@ -141,7 +162,7 @@ function ImportSection({ api, data, active, busy, refresh, mutate }: {
             <div className='pbs-admin-actions'>
               <a className='pbs-admin-button' href={bookHref(book.id)}>查看书籍资料与可读范围</a>
               {!book.enabled && <button type='button' className='pbs-admin-button primary' disabled={busy}
-                onClick={() => void mutate(() => api.adminUpdateBook(book.id, { enabled: true }), '书籍已启用。')}>启用这本书</button>}
+                onClick={() => void mutateBook(() => api.adminUpdateBook(book.id, { enabled: true }), '书籍已启用。')}>启用这本书</button>}
             </div>
           </>}
       </section>
@@ -151,92 +172,208 @@ function ImportSection({ api, data, active, busy, refresh, mutate }: {
 
 export default function AdminPage() {
   const [api, setApi] = useState<PrivateBookshelfApi | null>();
-  const [data, setData] = useState<AdminData | null>(null);
+  const [data, setData] = useState<Partial<AdminData>>({});
   const [sourceUrl, setSourceUrl] = useState<string | null>();
   const [error, setError] = useState<AdminError | null>(null);
   const [notice, setNotice] = useState('');
   const [loading, setLoading] = useState(true);
-  const [busy, setBusy] = useState(false);
+  const [writing, setWriting] = useState(false);
   const [route, setRoute] = useState('home');
   const [openedImport, setOpenedImport] = useState(false);
+  const [taskVersion, setTaskVersion] = useState(0);
+  const [sessionVersion, setSessionVersion] = useState(0);
   const bookFilters = useRef<BookFilters>({ query: '', status: '', category: '', age: '', format: '' });
+  const activeApi = useRef<PrivateBookshelfApi | null>(null);
+  const activeRoute = useRef({ name: 'home', controller: new AbortController() });
+  const denied = useRef(false);
+  const stale = useRef(new Set<AdminResource>());
+  const fresh = useRef(new Set<AdminResource>());
   const mutating = useRef(false);
   const refreshSequence = useRef(0);
 
+  const clearData = useCallback(() => {
+    ++refreshSequence.current;
+    activeRoute.current.controller.abort();
+    activeRoute.current.controller = new AbortController();
+    fresh.current.clear();
+    stale.current.clear();
+    setData({});
+    setNotice('');
+    setLoading(false);
+    setOpenedImport(false);
+    bookFilters.current = { query: '', status: '', category: '', age: '', format: '' };
+  }, []);
+
+  const deny = useCallback((status: number) => {
+    denied.current = true;
+    clearData();
+    setError(errorMessage(new ApiError(status, 'admin session rejected'), true));
+  }, [clearData]);
+
   useEffect(() => {
     const host = loadHostConfig();
-    setApi(host ? new PrivateBookshelfApi({ host, session: loadSession, onSessionRefreshed: saveSession }) : null);
+    let mounted = true;
+    if (host) void new PrivateBookshelfApi({ host, session: () => null }).capabilities()
+      .then((caps) => { if (mounted) setSourceUrl(caps.source_url); }).catch(() => undefined);
+    let identity: string | null | undefined;
+    const syncSession = () => {
+      const session = loadSession();
+      const id = sessionId(session);
+      if (id === identity) return;
+      identity = id;
+      activeApi.current = null;
+      clearData();
+      setSessionVersion((version) => version + 1);
+      denied.current = false;
+      mutating.current = false;
+      setWriting(false);
+      if (!host || !session) {
+        setApi(null);
+        setError({ message: host ? '请返回书架，用管理员账号登录后进入后台。' : '尚未配置后台地址。' });
+        return;
+      }
+      let boundId = id;
+      let renewedToken: string | undefined;
+      const readSignals = new WeakMap<Headers, AbortSignal>();
+      const getSession = () => {
+        const latest = loadSession();
+        return activeApi.current === client && sessionId(latest) === boundId ? latest : null;
+      };
+      const client = new PrivateBookshelfApi({ host, session: getSession, onSessionRefreshed: (latest) => {
+        if (!getSession()) return;
+        saveSession(latest);
+        identity = boundId = sessionId(latest);
+        renewedToken = latest.accessToken;
+      }, fetchImpl: async (input, init) => {
+        const path = new URL(String(input)).pathname;
+        const isAdmin = path.startsWith('/api/admin/') || path === '/api/tts/usage';
+        const isRenewal = path === '/api/auth/refresh';
+        if ((isAdmin || isRenewal) && (!getSession() || denied.current)) throw new DOMException('Session changed', 'AbortError');
+        if (isAdmin && (!init?.method || init.method === 'GET')) {
+          const headers = init?.headers as Headers;
+          const routeSignal = readSignals.get(headers) ?? activeRoute.current.controller.signal;
+          readSignals.set(headers, routeSignal);
+          const signal = init?.signal ? AbortSignal.any([routeSignal, init.signal]) : routeSignal;
+          init = { ...init, signal, cache: 'no-store' };
+        }
+        const response = await fetch(input, init);
+        init?.signal?.throwIfAborted();
+        if ((isAdmin || isRenewal) && !getSession()) throw new DOMException('Session changed', 'AbortError');
+        if (isRenewal && (response.status === 400 || response.status === 401 || response.status === 403)) deny(401);
+        if (isAdmin && response.status === 403) deny(403);
+        if (isAdmin && response.status === 401 && renewedToken &&
+            new Headers(init?.headers).get('authorization') === `Bearer ${renewedToken}`) deny(401);
+        if (isAdmin && response.ok) renewedToken = undefined;
+        return response;
+      } });
+      activeApi.current = client;
+      setApi(client);
+      setError(null);
+      setLoading(true);
+      if (activeRoute.current.name === 'upload') setOpenedImport(true);
+    };
     const syncRoute = () => {
+      syncSession();
       const hashRoute = window.location.hash.slice(1) || 'home';
       const next = hashRoute.replace(/^(books\/[^/]+)\/tts$/, '$1/cast');
       if (next !== hashRoute) window.history.replaceState(window.history.state, '', `#${next}`);
-      if (next === 'upload') setOpenedImport(true);
+      if (next === activeRoute.current.name) return;
+      activeRoute.current.controller.abort();
+      activeRoute.current = { name: next, controller: new AbortController() };
+      ++refreshSequence.current;
+      setError((current) => current?.read ? null : current);
+      if (next === 'upload' && activeApi.current && !denied.current) setOpenedImport(true);
       if (next.startsWith('books/')) setNotice('');
       setRoute(next);
     };
+    const events = ['storage', 'pbs:session', 'focus'] as const;
     syncRoute();
     window.addEventListener('hashchange', syncRoute);
-    return () => window.removeEventListener('hashchange', syncRoute);
-  }, []);
+    for (const event of events) window.addEventListener(event, syncSession);
+    return () => {
+      mounted = false;
+      activeApi.current = null;
+      activeRoute.current.controller.abort();
+      window.removeEventListener('hashchange', syncRoute);
+      for (const event of events) window.removeEventListener(event, syncSession);
+    };
+  }, [clearData, deny]);
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (force: AdminResource[] = []) => {
+    if (!api || api !== activeApi.current || denied.current) return false;
     const sequence = ++refreshSequence.current;
-    if (!api || !loadSession()) {
-      setData(null);
-      setError({ message: api ? '请返回书架，用管理员账号登录后进入后台。' : '尚未配置后台地址。' });
-      setLoading(false);
-      return false;
-    }
+    const needed = resources(activeRoute.current.name).filter((key) => force.includes(key) || !fresh.current.has(key));
+    setLoading(needed.length > 0);
+    if (!needed.length) return true;
+    for (const key of needed) fresh.current.delete(key);
+    const read = { books: () => api.adminBooks(), categories: () => api.adminCategories(),
+      groups: () => api.adminBookGroups(), users: () => api.adminUsers() };
     try {
-      const [books, categories, groups, users] = await Promise.all([
-        api.adminBooks(), api.adminCategories(), api.adminBookGroups(), api.adminUsers(),
-      ]);
+      const entries = await Promise.all(needed.map(async (key) => [key, await read[key]()] as const));
       if (sequence !== refreshSequence.current) return false;
-      setData({ books, categories, groups, users });
-      setError(null);
+      for (const key of needed) {
+        fresh.current.add(key);
+        stale.current.delete(key);
+      }
+      setData((current) => ({ ...current, ...Object.fromEntries(entries) }));
+      setError((current) => current?.read ? null : current);
       return true;
     } catch (failure) {
       if (sequence !== refreshSequence.current) return false;
       const nextError = errorMessage(failure, true);
-      if (nextError.switchAccount) setData(null);
-      setError(nextError);
+      if (nextError.switchAccount) deny((failure as ApiError).status);
+      else setError(nextError);
       return false;
     } finally {
       if (sequence === refreshSequence.current) setLoading(false);
     }
-  }, [api]);
+  }, [api, deny]);
 
-  useEffect(() => { if (api !== undefined) void refresh(); }, [api, refresh]);
-  useEffect(() => {
-    let active = true;
-    void api?.capabilities().then((caps) => { if (active) setSourceUrl(caps.source_url); }).catch(() => undefined);
-    return () => { active = false; };
-  }, [api]);
-  const ready = !!data;
+  useEffect(() => { void refresh(); }, [refresh, route]);
+  const ready = !!api && !error?.switchAccount;
   const pageRoute = /^playback-quality(?:\/|\?|$)/.test(route) ? route.split('?', 1)[0]! : route;
   const qualitySearch = route.includes('?') ? route.slice(route.indexOf('?') + 1) : undefined;
+  const required = resources(pageRoute);
+  const busy = writing || required.some((key) => stale.current.has(key));
 
-  const mutate: AdminMutation = async (work, success) => {
-    if (mutating.current) return false;
+  const invalidate = async (affected: AdminResource[], tasks = false) => {
+    if (api !== activeApi.current || denied.current) return false;
+    for (const key of affected) {
+      fresh.current.delete(key);
+      if (data[key] !== undefined) stale.current.add(key);
+    }
+    if (tasks) setTaskVersion((version) => version + 1);
+    return refresh();
+  };
+
+  const mutate = (affected: AdminResource[], tasks = false): AdminMutation => async (work, success) => {
+    if (mutating.current || busy || api !== activeApi.current || denied.current) return false;
     mutating.current = true;
-    setBusy(true);
+    setWriting(true);
     setError(null);
     setNotice('');
     try {
       await work();
+      if (api !== activeApi.current || denied.current) return false;
       setNotice(success);
-      await refresh();
-      return true;
+      await invalidate(affected, tasks);
+      return api === activeApi.current && !denied.current;
     } catch (failure) {
+      if (api !== activeApi.current || denied.current) return false;
       const nextError = errorMessage(failure, false);
-      if (nextError.switchAccount) setData(null);
-      setError(nextError);
+      if (failure instanceof ApiError && nextError.switchAccount) deny(failure.status);
+      else setError(nextError);
       return false;
     } finally {
-      mutating.current = false;
-      setBusy(false);
+      if (api === activeApi.current) {
+        mutating.current = false;
+        setWriting(false);
+      }
     }
   };
+  const mutateBook = mutate(['books']);
+  const mutateMember = mutate(['users']);
+  const refreshBookContent = () => invalidate(['books'], true);
 
   const [section, pathId, subpage, detailId] = pageRoute.split('/');
   const bookTab = subpage === 'versions' || subpage === 'characters' || subpage === 'cast' || subpage === 'audio'
@@ -251,13 +388,14 @@ export default function AdminPage() {
   const loadPlaybackQuality = useCallback((section: QualitySection, query?: QualityQuery, id?: string) =>
     api!.adminPlaybackQuality(section, query, id), [api]);
   let content: ReactNode;
-  if (api && data) {
-    const { books, categories, groups, users } = data;
+  const view = { ...emptyData, ...data };
+  if (api && ready && required.every((key) => data[key] !== undefined)) {
+    const { books, categories, groups, users } = view;
     const book = section === 'books' && pathId ? books.find(({ id }) => id === decodeId(pathId)) : undefined;
     const user = section === 'users' && pathId ? users.find(({ id }) => id === decodeId(pathId)) : undefined;
     const group = section === 'collections' && pathId === 'groups' ? groups.find(({ id }) => id === decodeId(subpage)) : undefined;
-    if (section === 'home') content = <AdminOverview data={data} />;
-    if (section === 'tasks' && !pathId) content = <AdminTasks load={loadTasks} loadBookTasks={loadTaskBooks} books={data.books} />;
+    if (section === 'home') content = <AdminOverview data={view} />;
+    if (section === 'tasks' && !pathId) content = <AdminTasks key={taskVersion} load={loadTasks} loadBookTasks={loadTaskBooks} books={books} />;
     if (section === 'ai-providers') content = <AdminAiProviders key={route} api={api} accountId={decodeId(pathId)} />;
     if (section === 'analysis-settings') content = <AdminAiSettings api={api} />;
     if (section === 'jobs') content = <AdminAiJobs key={route} api={api} books={books} jobId={decodeId(pathId)} />;
@@ -283,17 +421,17 @@ export default function AdminPage() {
     }
     if (section === 'books' && !pathId) content = <AdminBooks books={books} categories={categories}
       loadCover={coverLoad} initialFilters={bookFilters.current} onFiltersChange={(next) => { bookFilters.current = next; }} />;
-    if (book) content = <BookDetail key={book.id} book={book} categories={categories} groups={groups} busy={busy} mutate={mutate}
+    if (book) content = <BookDetail key={book.id} book={book} categories={categories} groups={groups} busy={busy} mutate={mutateBook}
       update={(id, fields) => api.adminUpdateBook(id, fields)}
       onDelete={async (input) => {
-        const removed = await mutate(async () => {
+        const removed = await mutate(['books', 'groups', 'users'], true)(async () => {
           try { await api.adminDeleteBookPermanently(book.id, input); }
           catch (failure) {
-            if (failure instanceof ApiError && (failure.status === 404 || failure.code === 'book_changed')) await refresh();
+            if (failure instanceof ApiError && (failure.status === 404 || failure.code === 'book_changed')) await refresh(['books']);
             throw failure;
           }
         }, '书籍已永久删除。');
-        if (removed) window.location.hash = 'books';
+        if (removed && activeRoute.current.name === route) window.location.hash = 'books';
         return removed;
       }}
       covers={{ load: coverLoad, upload: (id, file) => api.adminSetBookCover(id, file), remove: (id) => api.adminDeleteBookCover(id) }}
@@ -302,12 +440,15 @@ export default function AdminPage() {
       characters={<AdminAiBook key={book.id} api={api} book={book} jobId={decodeId(detailId)} />}
       cast={<AdminBookCast api={api} book={book} />}
       audio={<AdminBookAudio key={route} api={api} book={book} regenerateCharacter={regenerateCharacter} />}
-      versions={<AdminBookVersions api={api} book={book} active={bookTab === 'versions'} busy={busy} refreshAdmin={refresh} />} />;
+      versions={<AdminBookVersions api={api} book={book} active={bookTab === 'versions'} busy={busy} refreshAdmin={refreshBookContent} />} />;
     if (section === 'manual') content = <ManualBook busy={busy} create={async (input) => {
-      if (await mutate(() => api.adminCreateBook(input), '书籍已创建。')) window.location.hash = 'books';
+      if (await mutate(['books'], true)(() => api.adminCreateBook(input), '书籍已创建。') && activeRoute.current.name === route) {
+        window.location.hash = 'books';
+      }
     }} />;
     if (section === 'cleanup-profiles' && !pathId) content = <AdminCleanupProfiles api={api} />;
-    if (section === 'collections' && !pathId) content = <AdminCollections books={books} categories={categories} groups={groups} busy={busy} mutate={mutate}
+    if (section === 'collections' && !pathId) content = <AdminCollections books={books} categories={categories} groups={groups} busy={busy}
+      mutate={mutate(['books', 'categories'])}
       categoryActions={{ create: (input) => api.adminCreateCategory(input), update: (id, input) => api.adminUpdateCategory(id, input),
         remove: (id) => api.adminDeleteCategory(id) }} />;
     if (section === 'new-group' || group) content = <GroupDetail key={group?.id ?? 'new-group'} group={group} books={books} busy={busy}
@@ -316,26 +457,24 @@ export default function AdminPage() {
         return member.role === 'member' && access.access_scope === 'selected' && access.allowed_group_ids.includes(group.id);
       }).length : 0}
       save={async (input) => {
-        if (group) await mutate(() => api.adminUpdateBookGroup(group.id, input), '分组已保存。');
+        if (group) await mutate(['groups'])(() => api.adminUpdateBookGroup(group.id, input), '分组已保存。');
         else {
           let id = '';
-          if (await mutate(async () => { id = (await api.adminCreateBookGroup(input)).id; }, '分组已创建。')) {
-            window.location.hash = groupHref(id);
-          }
+          if (await mutate(['groups'])(async () => { id = (await api.adminCreateBookGroup(input)).id; }, '分组已创建。') &&
+              activeRoute.current.name === route) window.location.hash = groupHref(id);
         }
       }} remove={group ? async () => {
-        const removed = await mutate(() => api.adminDeleteBookGroup(group.id), '分组已删除。');
-        if (removed) window.location.hash = 'collections';
+        const removed = await mutate(['groups', 'users'])(() => api.adminDeleteBookGroup(group.id), '分组已删除。');
+        if (removed && activeRoute.current.name === route) window.location.hash = 'collections';
         return removed;
       } : undefined} />;
     if (section === 'users' && !pathId) content = <AdminMembers users={users} />;
     if (section === 'new-user' || user) content = <MemberDetail key={route} api={api} user={user} books={books} groups={groups}
       initialBookId={section === 'new-user' ? books.find(({ id }) => id === decodeId(pathId))?.id : undefined}
-      busy={busy} mutate={mutate} onCreate={async (input) => {
+      busy={busy} mutate={mutateMember} onCreate={async (input) => {
         let id = '';
-        if (await mutate(async () => { id = (await api.adminCreateUser(input)).id; }, '用户已创建。')) {
-          window.location.hash = memberHref(id);
-        }
+        if (await mutateMember(async () => { id = (await api.adminCreateUser(input)).id; }, '用户已创建。') &&
+            activeRoute.current.name === route) window.location.hash = memberHref(id);
       }} />;
     if (!content && section !== 'upload') content = <>
       <AdminTitle title='页面不可用' />
@@ -345,22 +484,27 @@ export default function AdminPage() {
 
   return <>
     <Head><title>后台管理 · 私有书架</title><meta name='viewport' content='width=device-width, initial-scale=1, viewport-fit=cover' /></Head>
-    <AdminLayout current={current} route={pageRoute} ready={ready} sourceUrl={sourceUrl}>
+    <AdminLayout key={sessionVersion} current={current} route={pageRoute} ready={ready} sourceUrl={sourceUrl}>
       {!ready && <AdminTitle title='后台管理' />}
       <div className='pbs-admin-feedback'>
         {error && <p role='alert' className='pbs-admin-message error'>{error.message}</p>}
         {notice && <p role='status' className='pbs-admin-message'>{notice}</p>}
         {error?.switchAccount && <button className='pbs-admin-button primary' type='button' onClick={async () => {
+          const id = sessionId(loadSession());
           try { await api?.logout(); }
-          finally { clearSession(); window.location.assign('/readest/'); }
+          finally {
+            if (sessionId(loadSession()) === id) clearSession();
+            window.location.assign('/readest/');
+          }
         }}>切换账号</button>}
-        {api && error && !error.switchAccount && loadSession() && <button className='pbs-admin-button' type='button' disabled={busy || loading}
-          onClick={() => { setLoading(true); void refresh(); }}>刷新管理数据</button>}
+        {api && error && !error.switchAccount && <button className='pbs-admin-button' type='button' disabled={writing || loading}
+          onClick={() => void refresh(error.read ? [] : required)}>刷新管理数据</button>}
         {loading && <p role='status'>正在读取管理数据…</p>}
       </div>
       {content}
-      {api && data && openedImport && <div hidden={section !== 'upload'}>
-        <ImportSection api={api} data={data} active={section === 'upload'} busy={busy} refresh={refresh} mutate={mutate} />
+      {api && ready && openedImport && data.books && data.categories && data.users && <div hidden={section !== 'upload'}>
+        <ImportSection api={api} data={view} active={section === 'upload'} busy={busy} onLibraryChanged={refreshBookContent}
+          mutateBook={mutateBook} mutateMember={mutateMember} />
       </div>}
     </AdminLayout>
   </>;

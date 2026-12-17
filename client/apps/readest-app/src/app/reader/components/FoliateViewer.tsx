@@ -5,6 +5,7 @@ import { useMediaQuery } from 'react-responsive';
 import { convertBlobUrlToDataUrl, BookDoc, getDirection } from '@/libs/document';
 import { BOOK_IDS_SEPARATOR } from '@/services/constants';
 import { isPrivateReader, privateReaderBooks } from '@/services/privateBookshelf/readerHost';
+import { isCompanion } from '@/services/privateBookshelf/playbackNavigation';
 import { getInitialReaderLocation } from '../utils/transientReader';
 import {
   captureMokeAnnotationNavigation,
@@ -678,11 +679,18 @@ const FoliateViewer: React.FC<{
     if (isViewCreated.current) return;
     isViewCreated.current = true;
 
+    const privateBook = privateReaderBooks.get(bookKey.split('-')[0]!);
+    if (isPrivateReader && !privateBook) return;
     setTimeout(() => setLoading(true), 200);
 
     const openBook = async () => {
       console.log('Opening book', bookKey);
       await import('foliate-js/view.js');
+      if (privateBook && !privateBook.active) return;
+      if (privateBook && !bookDoc.sections.length) {
+        void eventDispatcher.dispatch('private-reader-open-failed', { empty: true });
+        return;
+      }
       const view = wrappedFoliateView(document.createElement('foliate-view') as FoliateView);
       view.id = `foliate-view-${bookKey}`;
       containerRef.current?.appendChild(view);
@@ -706,18 +714,22 @@ const FoliateViewer: React.FC<{
       }
 
       await view.open(bookDoc);
+      if (privateBook && !privateBook.active) {
+        view.close();
+        view.remove();
+        return;
+      }
       // make sure we can listen renderer events after opening book
       viewRef.current = view;
       setFoliateView(bookKey, view);
 
       const { book } = view;
-      const privateBook = privateReaderBooks.get(bookKey.split('-')[0]!);
       if (privateBook) {
         view.addEventListener('external-link', (event) => event.preventDefault());
         view.renderer.addEventListener('relocate', (event) => {
           if (!getViewState(bookKey)?.inited) return;
           const { index, reason } = (event as CustomEvent<{ index: number; reason: string }>).detail;
-          privateBook.relocate(view.lastLocation?.cfi, index, reason);
+          privateBook.relocateView(view, index, reason);
         });
       }
 
@@ -822,25 +834,23 @@ const FoliateViewer: React.FC<{
         bookDoc.toc,
       );
       if (privateBook) {
-        let restored = false;
-        if (lastLocation) {
-          try {
-            const target = view.resolveNavigation(lastLocation);
-            if (target && target.index === privateBook.chapterStart(view)) {
-              await view.init({ lastLocation });
-              restored = Boolean(view.lastLocation?.cfi);
-            }
-          } catch {
-            // A changed EPUB may no longer contain the saved anchor.
+        const restored = await privateBook.restoreLocation(view, lastLocation);
+        if (!privateBook.active) return;
+        if (!restored) {
+          view.history.clear();
+          const chapter = privateBook.chapterStart(view);
+          await view.goTo(chapter);
+          if (!privateBook.active) return;
+          if (!view.lastLocation && chapter !== privateBook.firstChapter(view)) {
+            await view.goTo(privateBook.firstChapter(view));
           }
+          if (!privateBook.active) return;
+          if (!view.lastLocation && !view.isFixedLayout) throw new Error('Unreadable chapter');
         }
-        if (restored && lastLocation) {
-          // Foliate's visible-page CFI can start well before the restored sentence.
-          // Keep the validated anchor for the first explicit Read Aloud action.
-          setViewSettings(bookKey, { ...getViewSettings(bookKey)!, ttsLocation: lastLocation });
-        } else {
-          await view.goTo(privateBook.chapterStart(view));
-        }
+        // Keep the validated sentence for the first explicit Read Aloud action.
+        const currentSettings = { ...getViewSettings(bookKey)!, ttsLocation: restored ? lastLocation ?? '' : '' };
+        privateBook.baselinePreferences(currentSettings);
+        setViewSettings(bookKey, currentSettings);
       } else if (lastLocation) {
         await view.init({ lastLocation });
       } else {
@@ -866,7 +876,7 @@ const FoliateViewer: React.FC<{
 
     void openBook().catch((error) => {
       if (!isPrivateReader) throw error;
-      eventDispatcher.dispatch('private-reader-open-failed');
+      if (privateBook?.active) void eventDispatcher.dispatch('private-reader-open-failed');
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -891,9 +901,13 @@ const FoliateViewer: React.FC<{
     // full-width blank bar that steals space from the book text.
     const showBottomFooter = footerReservesBand(viewSettings) && !viewSettings.vertical;
     const moreTopInset = showTopHeader ? Math.max(0, 16 - insets.top) : 0;
-    const miniPlayerClearance = viewState?.ttsEnabled
+    // The outer player already has its own space. Inside the mobile frame,
+    // leave room for the reader controls even before their slide-in animation.
+    const toolbarHeight = isPrivateReader && isCompanion() && window.innerWidth < 640
+      ? document.querySelector<HTMLElement>('.pbs-reading-tools')?.offsetHeight || 64 : 0;
+    const miniPlayerClearance = Math.max(toolbarHeight, viewState?.ttsEnabled
       ? getTTSMiniPlayerClearance(viewSettings, gridInsets.bottom * 0.33, isPrivateReader, playerHeight)
-      : 0;
+      : 0);
     const moreBottomInset = showBottomFooter
       ? Math.max(0, Math.max(miniPlayerClearance, 16) - insets.bottom)
       : Math.max(0, miniPlayerClearance);

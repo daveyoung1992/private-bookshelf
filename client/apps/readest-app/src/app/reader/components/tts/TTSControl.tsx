@@ -1,7 +1,7 @@
 import clsx from 'clsx';
 import { createPortal } from 'react-dom';
 import { isPrivateReader } from '@/services/privateBookshelf/readerHost';
-import { PlaybackAway } from '@/services/privateBookshelf/playbackNavigation';
+import { PlaybackAway, playbackPortal } from '@/services/privateBookshelf/playbackNavigation';
 import { GlobalPlayback } from '@/components/privateBookshelf/GlobalPlayback';
 import React, { useEffect, useRef, useState } from 'react';
 import { useThemeStore } from '@/store/themeStore';
@@ -25,7 +25,7 @@ const TTSControl: React.FC<TTSControlProps> = ({ bookKey, gridInsets }) => {
   const _ = useTranslation();
   const away = React.useContext(PlaybackAway);
   const portal = (sheet: React.ReactNode) => isPrivateReader ? createPortal(
-    <div className='fixed inset-0 z-[200]' data-pbs-sheet=''>{sheet}</div>, document.body,
+    <div className='fixed inset-0 z-[200]' data-pbs-sheet=''>{sheet}</div>, playbackPortal(away),
   ) : sheet;
   const { safeAreaInsets } = useThemeStore();
   const { getViewSettings } = useReaderStore();

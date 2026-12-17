@@ -1,5 +1,7 @@
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
+import { constants as sqlite } from 'node:sqlite';
+import { createBook, updateBook } from '../src/admin.ts';
 import { auth, jsonBody, startTestServer, type TestApp } from "./helpers.ts";
 import { listBooks } from "../src/db.ts";
 import { listVisibleBooks } from "../src/acl.ts";
@@ -32,6 +34,7 @@ test("capabilities is public and advertises the AGPL §13 source entry", async (
   assert.equal(body.license, "AGPL-3.0-only");
   assert.ok(body.source_url.startsWith("https://"));
   assert.equal(body.capabilities.upstream_sources, false);
+  assert.equal(body.capabilities.reader_open_v1, true);
 });
 
 test("login rejects wrong password; protected routes require a bearer token", async () => {
@@ -82,10 +85,16 @@ test("book detail, chapters, chapter text, cover and analysis all share the ACL 
     assert.equal(res.status, 404, `${path} must be hidden from guest`);
   }
   const allowed = byTitle("儿童短篇");
-  const chapters = await app.request(`/api/books/${allowed}/chapters`, auth(guestToken));
-  assert.equal(chapters.status, 200);
-  const list = (await chapters.json()) as { chapters: Array<{ ordinal: number }> };
-  assert.ok(list.chapters.length >= 1);
+  const projection = app.db.prepare('SELECT id, ordinal, title, word_count FROM chapters WHERE book_id = ? ORDER BY ordinal');
+  app.db.setAuthorizer((action, table, column) => action === sqlite.SQLITE_READ && table === 'chapters' &&
+    column !== null && !['id', 'ordinal', 'title', 'word_count', 'book_id'].includes(column) ? sqlite.SQLITE_DENY : sqlite.SQLITE_OK);
+  try {
+    const chapters = await app.request(`/api/books/${allowed}/chapters`, auth(guestToken));
+    assert.equal(chapters.status, 200);
+    assert.deepEqual(await chapters.json(), { chapters: projection.all(allowed).map((row) => ({ ...row })) });
+  } finally {
+    app.db.setAuthorizer(null);
+  }
   const first = await app.request(`/api/books/${allowed}/chapters/1`, auth(guestToken));
   assert.equal(first.status, 200);
   const chapter = (await first.json()) as { chapter: { text: string } };
@@ -224,20 +233,31 @@ test('Reader EPUB and precise progress use the shared book ACL', async () => {
   assert.equal((await app.request(`/api/books/${forbidden}/file`, auth(guestToken))).status, 404);
 
   const path = `/api/me/books/${allowed}/progress`;
-  const location = { chapter: 1, position: 0.4, cfi: 'epubcfi(/6/2!/4/2:1)', revision: 0 };
+  const guest = findUserByUsername(app.db, 'guest')!;
+  app.db.prepare('UPDATE user_progress SET revision = 7, updated_at = ? WHERE user_id = ? AND book_id = ?')
+    .run('2000-01-01', guest.id, allowed);
+  const location = { chapter: 1, position: 12, cfi: 'epubcfi(/6/2!/4/2:1)', chapter_title: '第一章 · 小猫', book_fraction: 0.4 };
   const put = (body: object) => app.request(path, auth(guestToken, jsonBody(body, { method: 'PUT' })));
-  const saved = await put(location);
-  assert.equal(saved.status, 200);
-  assert.deepEqual(await saved.json(), { ok: true, revision: 1 });
-  assert.equal((await put(location)).status, 409);
-  assert.equal((await put({ chapter: 1, position: 0 })).status, 200);
+  for (const body of [location, { ...location, revision: 0, content_version: 'stale' }]) {
+    const saved = await put(body);
+    assert.equal(saved.status, 200);
+    assert.deepEqual(await saved.json(), { ok: true });
+  }
+  assert.deepEqual(await (await app.request(path, auth(guestToken))).json(), { progress: location });
+  assert.equal((await put({ chapter: 1.5, position: 0 })).status, 400);
+  const latest = await put({ chapter: 1, position: 0, cfi: 'broken', chapter_title: '字'.repeat(400), book_fraction: 2 });
+  assert.deepEqual(await latest.json(), { ok: true });
   const restored = await app.request(path, auth(guestToken));
-  assert.deepEqual(await restored.json(), { progress: { ...location, revision: 1 } });
+  assert.deepEqual(await restored.json(), { progress: { chapter: 1, position: 0, cfi: null, chapter_title: null, book_fraction: null } });
+  const stored = app.db.prepare('SELECT revision, updated_at FROM user_progress WHERE user_id = ? AND book_id = ?').get(guest.id, allowed);
+  assert.equal(stored?.revision, 7);
+  assert.ok(String(stored?.updated_at) > '2000-01-01');
   assert.deepEqual(await (await app.request(path, auth(kidToken))).json(), { progress: null });
   assert.equal((await app.request(`/api/me/books/${forbidden}/progress`, auth(guestToken))).status, 404);
+  assert.equal((await app.request(`/api/me/books/${forbidden}/progress`, auth(guestToken, jsonBody(location, { method: 'PUT' })))).status, 404);
 });
 
-test('stale reading files cannot produce a new progress write or synthesis request', async () => {
+test('stale reading files can save progress while synthesis still requires current content', async () => {
   const id = byTitle('儿童短篇');
   const prefix = `/api/books/${id}`;
   const progressPath = `/api/me/books/${id}/progress`;
@@ -249,13 +269,12 @@ test('stale reading files cannot produce a new progress write or synthesis reque
   const calls = () => app.db.prepare('SELECT COALESCE(SUM(requests), 0) AS count FROM tts_usage').get()?.count;
   setVersion.run('current-version', id);
   try {
-    const resume = await app.request(`${progressPath}?content_version=${encodeURIComponent(oldVersion)}`, auth(guestToken));
-    assert.equal(resume.status, 409);
-    assert.deepEqual(await resume.json(), { error: 'book content version changed' });
+    const progressRead = await app.request(`${progressPath}?content_version=${encodeURIComponent(oldVersion)}`, auth(guestToken));
+    assert.equal(progressRead.status, 200);
     const progress = await app.request(progressPath, auth(guestToken, jsonBody({
       chapter: 1, position: 0.5, revision: 1, cfi: 'epubcfi(/6/2!/4/2:1)', content_version: oldVersion,
     }, { method: 'PUT' })));
-    assert.equal(progress.status, 409);
+    assert.deepEqual(await progress.json(), { ok: true });
     const before = calls();
     const speech = (contentVersion?: string) => app.request('/api/tts/speak', auth(guestToken, jsonBody({
       text: '正文版本回归。', voice_id: 'zh-female-1', book_id: id, content_version: contentVersion,
@@ -276,9 +295,118 @@ test('stale reading files cannot produce a new progress write or synthesis reque
     const versionless = await app.request(progressPath, auth(kidToken, jsonBody({
       chapter: 1, position: 0, revision: 0, cfi: 'epubcfi(/6/2!/4/2:1)',
     }, { method: 'PUT' })));
-    assert.equal(versionless.status, 409, 'the first progress write also needs the current book version');
+    assert.deepEqual(await versionless.json(), { ok: true });
   } finally {
     app.db.prepare('UPDATE books SET content_hash = ?, content_version = 1 WHERE id = ?').run(oldVersion.slice(3), id);
+  }
+});
+
+test('open and resume share chapter resolution and leave saved positions untouched by reads and edits', async () => {
+  const chapter = (title: string) => ({ title, text: 'Test content' });
+  const initial = createBook(app.db, { title: 'Resume fixture', chapters: ['A', 'B', 'C', 'Move', 'D', 'E'].map(chapter) });
+  const path = `/api/me/books/${initial.id}`;
+  const get = async (tail: string) => {
+    const response = await app.request(`${path}/${tail}`, auth(adminToken));
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('cache-control'), 'no-store');
+    return response.json();
+  };
+  const put = (progress: object) => app.request(`${path}/progress`, auth(adminToken, jsonBody(progress, { method: 'PUT' })));
+  const { book } = await (await app.request(`/api/books/${initial.id}`, auth(adminToken))).json();
+  assert.deepEqual(await get('open'), {
+    book, content_version: `v1:${initial.contentHash}`, progress: null,
+    state: { preferences: {}, voice_id: null, bookmarks: [] }, state_available: true,
+  });
+  assert.deepEqual(await get('resume'), { chapter_count: 6, chapter: null, title: null });
+  const position = { chapter: 4, position: 22, cfi: 'epubcfi(/6/8!/4/2:1)', chapter_title: '\tMove　', book_fraction: 0.75 };
+  assert.deepEqual(await (await put(position)).json(), { ok: true });
+  const admin = findUserByUsername(app.db, 'admin')!;
+  const stored = () => app.db.prepare('SELECT * FROM user_progress WHERE user_id = ? AND book_id = ?').get(admin.id, initial.id);
+  const beforeEdit = stored();
+  const revised = updateBook(app.db, initial.id, { title: '', chapters: ['Move', 'B', 'C', 'D', '　Move ', 'E'].map(chapter) });
+  const resolved = { ...position, chapter: 5, chapter_title: 'Move', position: 0 };
+  const opened = await get('open');
+  assert.equal(opened.content_version, `v1:${revised.contentHash}`);
+  assert.deepEqual(opened.progress, resolved);
+  assert.deepEqual(await get('progress'), { progress: resolved });
+  assert.deepEqual(await get('resume'), { chapter_count: 6, chapter: 5, title: '　Move ' });
+  assert.deepEqual(stored(), beforeEdit);
+
+  const expectResume = async (expected: number, title: string) => {
+    assert.deepEqual(await get('resume'), { chapter_count: 3, chapter: expected, title });
+    assert.equal((await get('open')).progress.chapter, expected);
+  };
+  updateBook(app.db, initial.id, { title: '', chapters: ['First', 'Middle', 'Last'].map(chapter) });
+  await expectResume(3, 'Last');
+  const fraction = app.db.prepare('UPDATE user_progress SET book_fraction = ? WHERE user_id = ? AND book_id = ?');
+  fraction.run(0.5, admin.id, initial.id);
+  await expectResume(2, 'Middle');
+  fraction.run(null, admin.id, initial.id);
+  await expectResume(3, 'Last');
+  assert.deepEqual(await (await put({ chapter: 8, position: 22, book_fraction: 0 })).json(), { ok: true });
+  assert.deepEqual((await get('progress')).progress, { chapter: 1, position: 0, cfi: null, chapter_title: null, book_fraction: 0 });
+
+  app.db.prepare(`UPDATE user_progress SET chapter = 9223372036854775807 WHERE user_id = ? AND book_id = ?`).run(admin.id, initial.id);
+  assert.deepEqual(await get('progress'), { progress: null });
+  assert.deepEqual(await get('resume'), { chapter_count: 3, chapter: null, title: null });
+  const emptyBook = createBook(app.db, { title: 'Empty fixture' });
+  const emptyPath = `/api/me/books/${emptyBook.id}`;
+  assert.deepEqual(await (await app.request(`${emptyPath}/resume`, auth(adminToken))).json(), { chapter_count: 0, chapter: null, title: null });
+  assert.equal((await app.request(`${emptyPath}/progress`, auth(adminToken, jsonBody(position, { method: 'PUT' })))).status, 404);
+  assert.equal(app.db.prepare('SELECT 1 FROM user_progress WHERE book_id = ?').get(emptyBook.id), undefined);
+});
+
+test('reader preferences accept versionless and stale writes while bookmarks still require current content', async () => {
+  const id = createBook(app.db, { title: 'State fixture', chapters: [{ title: 'First', text: 'Text' }] }).id;
+  const path = `/api/me/books/${id}`;
+  const open = async () => (await app.request(`${path}/open`, auth(adminToken))).json();
+  const put = (patch: object) => app.request(`${path}/reader-state`, auth(adminToken, jsonBody(patch, { method: 'PUT' })));
+  const { content_version: oldVersion } = await open();
+  const bookmarks = { upsert: [{ id: 'first', chapter: 1, cfi: 'epubcfi(/6/2!/4/2:1)' }], remove: [] };
+  assert.equal((await put({ bookmarks })).status, 400);
+  assert.equal((await put({ content_version: oldVersion, bookmarks, voice_id: 'zh-neutral-1' })).status, 200);
+  app.db.prepare('UPDATE books SET content_version = content_version + 1 WHERE id = ?').run(id);
+  assert.equal((await put({ preferences: { defaultFontSize: 20 } })).status, 200);
+  assert.equal((await put({ content_version: oldVersion, preferences: { scrolled: true } })).status, 200);
+  assert.equal((await put({ content_version: oldVersion, preferences: { defaultFontSize: 25 }, bookmarks })).status, 409);
+  assert.equal((await put({ voice_id: 'unavailable-voice' })).status, 400);
+  const current = await open();
+  assert.deepEqual(current.state.preferences, { defaultFontSize: 20, scrolled: true });
+  assert.equal(current.state.voice_id, 'zh-neutral-1');
+  assert.deepEqual(current.state.bookmarks.map(({ cfi, status }: { cfi: string | null; status: string }) => ({ cfi, status })),
+    [{ cfi: null, status: 'chapter' }]);
+  assert.equal((await put({ content_version: current.content_version, bookmarks })).status, 200);
+});
+
+test('open degrades for local state read errors and preserves auth and database failures', async (t) => {
+  const id = byTitle('儿童短篇');
+  const path = `/api/me/books/${id}`;
+  const forbiddenPath = `/api/me/books/${byTitle('成人随笔')}`;
+  const open = () => app.request(`${path}/open`, auth(guestToken));
+  const baseline = await (await open()).json();
+  const deniedCount = () => Number(app.db.prepare(`SELECT COUNT(*) AS n FROM audit_log WHERE action = 'book.denied'`).get()?.n);
+  const before = deniedCount();
+  app.db.exec('ALTER TABLE reader_state RENAME TO saved_reader_state');
+  try {
+    const degraded = await open();
+    assert.equal(degraded.status, 200);
+    assert.deepEqual(await degraded.json(), { ...baseline, state: null, state_available: false });
+    assert.equal((await app.request(`${path}/open`)).status, 401);
+    assert.equal((await app.request(`${forbiddenPath}/open`, auth(guestToken))).status, 404);
+    assert.equal((await app.request(`${forbiddenPath}/resume`, auth(guestToken))).status, 404);
+    assert.equal(deniedCount(), before + 2);
+    assert.equal(app.db.isTransaction, false);
+  } finally {
+    app.db.exec('ALTER TABLE saved_reader_state RENAME TO reader_state');
+  }
+  assert.deepEqual(await (await open()).json(), baseline);
+  t.mock.method(console, 'error', () => {});
+  app.db.exec('ALTER TABLE user_progress RENAME TO saved_progress');
+  try {
+    assert.equal((await open()).status, 500);
+    assert.equal(app.db.isTransaction, false);
+  } finally {
+    app.db.exec('ALTER TABLE saved_progress RENAME TO user_progress');
   }
 });
 

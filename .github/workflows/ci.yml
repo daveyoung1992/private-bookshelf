@@ -146,6 +146,14 @@ jobs:
           node --experimental-transform-types tests/e2e/progressive-chapter.mjs
           node tests/e2e/tts-native-stream.mjs
           node tests/e2e/provider-config.mjs
+      - name: Verify continuous playback with WebKit
+        working-directory: client
+        env:
+          PBS_E2E_CHANNEL: webkit
+        run: |
+          corepack pnpm exec playwright install --with-deps webkit
+          node tests/e2e/continuous-listening.mjs
+          node --experimental-transform-types tests/e2e/continuous-cast.mjs
       - name: Stop local services
         if: always()
         run: |

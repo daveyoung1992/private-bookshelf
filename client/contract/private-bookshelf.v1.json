@@ -55,6 +55,8 @@
     "chapters": "GET /api/books/{id}/chapters",
     "chapterText": "GET /api/books/{id}/chapters/{n}",
     "readerFile": "GET /api/books/{id}/file",
+    "openBook": "GET /api/me/books/{id}/open",
+    "resumeBook": "GET /api/me/books/{id}/resume",
     "bookCover": "GET /api/books/{id}/cover",
     "voices": "GET /api/voices?lang=&gender=&provider=",
     "speak": "POST /api/tts/speak",
@@ -70,6 +72,7 @@
     "audit": "GET /api/admin/audit",
     "auditPagination": "Use paged=1 for {entries,next_cursor}; optional cursor, limit (1–100), category, outcome, query, from (inclusive UTC ISO date-time) and to (exclusive UTC ISO date-time). Each successful read is recorded and search includes only displayable metadata.",
     "adminBooks": "GET|POST /api/admin/books, PUT|DELETE /api/admin/books/{id}",
+    "adminGuard": "Disabling or demoting the last enabled administrator returns 409 last_admin.",
     "adminImports": "POST /api/admin/imports?filename=, GET /api/admin/imports/{id}?chapter=, DELETE /api/admin/imports/{id}, PUT /api/admin/imports/{id}/preview, POST /api/admin/imports/{id}/confirm",
     "adminUsers": "GET|POST /api/admin/users, PUT /api/admin/users/{id}",
     "adminCategories": "GET|POST /api/admin/categories, PUT|DELETE /api/admin/categories/{id}",
@@ -77,7 +80,7 @@
     "adminAccessPreview": "POST /api/admin/access-preview",
     "adminBookCover": "GET|PUT|DELETE /api/admin/books/{id}/cover",
     "adminDeleteBookPermanently": "POST /api/admin/books/{id}/delete-permanently accepts {title, expected_current_version, expected_content_hash}. Admin-only. Removes the book and its references; shared objects and existing backups remain. DELETE /api/admin/books/{id} still unpublishes.",
-    "adminBookVersions": "GET /api/admin/books/{id}/versions, POST /api/admin/books/{id}/versions begins a TXT revision. GET /api/admin/books/{id}/versions/{version}/file downloads the stored EPUB. POST /api/admin/books/{id}/versions/{version}/restore requires expected_current_version and verifiable TXT or EPUB history.",
+    "adminBookContent": "GET /api/admin/books/{id}/content, GET /api/admin/books/{id}/content/file, POST /api/admin/books/{id}/txt-revision",
     "adminEpubImports": "POST /api/admin/epub-imports?filename=, GET /api/admin/epub-imports/{id}?chapter=, GET /api/admin/epub-imports/{id}/cover, DELETE /api/admin/epub-imports/{id}, POST /api/admin/epub-imports/{id}/confirm. POST /api/admin/books/{id}/epub-revision starts cleanup of imported EPUB, PUT /api/admin/epub-imports/{id}/preview trials rules, and confirmation references the preview revision."
   },
   "admin": {
@@ -128,13 +131,15 @@
     "cleanup": "Ordered cleanup rules may change safely addressable text and chapter titles. Replacements crossing XHTML structure are blocked. Output retains chapter order, navigation anchors and supported resources.",
     "status": "201 created, 200 replayed, 422 invalid or unsupported document with safe reason code"
   },
-  "bookVersionApi": {
-    "history": "{can_revise, can_revise_epub, versions: [{version, content_hash, chapter_count, created_at, current, can_download, can_restore, restored_from?}]}",
-    "restore": "A successful TXT or EPUB restore publishes a new numbered version, preserves the existing history and uses the publication progress migration. The admin session and expected version are rechecked before commit. EPUB restores verify that replaying the historical rules reproduces the archived reading file.",
+  "bookContentApi": {
+    "current": "{content_version, chapter_count, can_download, can_revise_txt, can_revise_epub}. Publication keeps the original and replaces the current reading file without rewriting reader progress.",
     "revision": "existing TXT original opens in the regular import-preview flow with book_id, base_version and start_ordinal",
     "publication": "confirmation publishes the preview revision against its base version and retains the book ID and access rules",
     "readerFileVersionHeader": "X-PBS-Content-Version",
-    "readerGuard": "GET progress (query) accepts content_version. PUT progress and book-bound POST speak require it for republished books. Stale snapshots return HTTP 409."
+    "readerFileHashHeader": "X-PBS-File-SHA256 is the lowercase SHA-256 of the verified EPUB bytes. Detail and file expose the content version. Missing or damaged registered files return 422.",
+    "open": "Advertised as reader_open_v1. {book, content_version, progress, state, state_available}. Null progress is valid. Unavailable state must not cause default settings to be uploaded.",
+    "resume": "{chapter_count, chapter, title}. Location fields may be null.",
+    "readerGuard": "Book-bound POST speak preserves content checks. Progress is an approximate hint independent of content changes."
   },
   "acl": {
     "enforcedBy": "server",
@@ -146,13 +151,13 @@
     "analysisResultGloballyCachedButReadThroughAcl": true
   },
   "readerState": {
-    "endpoint": "GET|PUT /api/me/books/{id}/reader-state. The authenticated reader must have book access. Writes require the current content_version token.",
+    "endpoint": "GET|PUT /api/me/books/{id}/reader-state. The authenticated reader must have book access. Bookmark writes require the current content_version token. Preference and voice patches are independent of content changes.",
     "saved": "Per-account, per-book bookmarks, selected voice and allowlisted reading and playback preferences. Updates send changed preference keys and bookmark upserts or removals by ID.",
     "revision": "Bookmarks from another content version point to a matching chapter start when it can be identified. Unresolved bookmarks retain their saved information and report stale status."
   },
   "cleanupProfiles": {
     "administration": "GET|POST /api/admin/cleanup-profiles, GET|PUT /api/admin/cleanup-profiles/{id}, DELETE /api/admin/cleanup-profiles/{id}?revision=N. Admin only. Updates and deletions require the current profile revision.",
-    "publishing": "Copy an enabled profile's ordered whole-book rules into the TXT preview. Trial and publication save independent rule snapshots. Changes to a shared profile never rewrite saved book versions.",
+    "publishing": "Copy an enabled profile's ordered whole-book rules into the TXT preview. Trial and publication save independent rule snapshots. Changes to a shared profile never rewrite published books.",
     "exchange": "UTF-8 JSON with format private-bookshelf.cleanup-profile and version 1. Imports are reviewed and initially saved disabled."
   },
   "adminAi": {
@@ -167,6 +172,7 @@
     },
     "bookPolicy": "GET|PUT /api/admin/ai/books/{id}/policy",
     "jobs": "GET|POST /api/admin/ai/jobs, GET /api/admin/ai/jobs/{id}, POST /api/admin/ai/jobs/{id}/action, PUT /api/admin/ai/jobs/{id}/result",
+    "jobViews": "GET /api/admin/ai/jobs/{id}?view=status returns lightweight state, view=page returns a page of dialogue, view=review provides the full editing context.",
     "privacy": "Admin access only. The server keeps provider credentials private. A configured and enabled AI model can analyze a book without a second grant.",
     "jobsAndResults": "Jobs are pinned to the content publication. accountId and modelId report the last model used. Each call contributes to usage.recorded for the actual account_id and model_id. Only grounded chapter evidence is retained. Reviewed revisions are independent of the existing reader assignment workflow."
   },
@@ -176,7 +182,7 @@
     "next_audio": "GET /api/playback-sessions/{sid}/next-audio. Bearer-authenticated, no-store. 204 when unavailable, otherwise a complete WAV with X-Playback-Revision. Reuse only after the next chapter is authorized with matching media_revision.",
     "read": "GET /api/playback-sessions/{sid} and GET /api/playback-sessions/{sid}/timeline?cursor=0. Parts use UTF-16 [start,end) and 24 kHz [start_sample,end_sample), followed by next_cursor or null.",
     "audio": "GET or HEAD /api/playback-sessions/{sid}/audio. Canonical PCM WAV. A single byte Range returns 206 or 416, invalid/multipart ranges return 400. Same-origin Reader streams this through a network-only, client-bound Service Worker using Bearer authorization. No generation or provider calls.",
-    "activity": "POST /api/playback-sessions/{sid}/activity with sequence, state, position_sample, played_ms and intervals, plus optional rate. DELETE /api/playback-sessions/{sid} closes only that resource.",
+    "activity": "POST /api/playback-sessions/{sid}/activity with sequence, state, position_sample, played_ms and intervals, plus optional rate. Returns the acknowledged sequence, expires_at for renewals or completed for terminal reports. A missing receipt cannot confirm completion. Read X-Playback-Error on 409 and Retry-After on 429 without waiting for the response body. DELETE /api/playback-sessions/{sid} closes only that resource.",
     "process": "GET or DELETE /api/books/{id}/listening-processes/{playback_id}. DELETE requires If-Match with quoted process_generation (428 if absent, 412 if stale). The cast plan may pass listening_process_id on a new legacy lease for a mixed-mode handover.",
     "security": "Bearer authorization, login family, version and book ACL required on every media read. Neither session identifiers nor URL paths grant access. No offline cache."
   },
@@ -316,14 +322,9 @@
     "method": "PUT",
     "pathTemplate": "/api/me/books/{bookId}/progress",
     "body": { "chapter": "number", "position": "number" },
-    "preciseProgress": {
-      "writeFields": { "cfi": "string", "revision": "nonnegative integer" },
-      "writeResult": { "ok": true, "revision": "number" },
-      "readResult": "{ progress: null | { chapter, position, cfi, revision } }",
-      "initialRevision": 0,
-      "staleRevisionStatus": 409,
-      "legacyWrite": "Cannot overwrite a precise position."
-    },
+    "optionalHints": { "cfi": "string|null", "chapter_title": "string|null", "book_fraction": "0..1|null" },
+    "writeResult": { "ok": true },
+    "concurrency": "Last valid save wins. No revision or content_version required. Navigation never waits for a save.",
     "credentials": "omit",
     "transport": "browser fetch with Authorization header"
   },

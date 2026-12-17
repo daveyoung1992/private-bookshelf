@@ -5,7 +5,7 @@ import { readableBook } from '../acl.ts';
 import { bearerToken, type Sessions } from '../auth.ts';
 import { getChapter } from '../db.ts';
 import type { User } from '../types.ts';
-import type { BookCast } from './book-cast.ts';
+import { BookCastError, type BookCast } from './book-cast.ts';
 import { indexChapter, mergeIntervals, publicPart, type MediaPart } from './chapter-audio-index.ts';
 import { serveChapterAudio } from './chapter-audio-reader.ts';
 import { atomic, digest, PlanConflict, type Manifest, type ReadingPlanStore } from './reading-plan-store.ts';
@@ -308,6 +308,7 @@ export class PlaybackSessions {
     this.db.prepare('UPDATE book_cast_reader_leases SET expires_at=?,state=? WHERE book_id=? AND user_id=? AND playback_id=?').run(expires, state, ...args);
     this.plans.audio.touch(r.book_id, r.user_id, r.process_id, r.chapter_ordinal,
       { content_version: r.content_version, cast_revision_id: r.cast_revision_id }, state === 'paused');
+    return expires;
   }
 
   private activity(r: Resource, parts: MediaPart[], body: Input) {
@@ -319,7 +320,7 @@ export class PlaybackSessions {
         !Array.isArray(intervals) || intervals.length > 256 || intervals.some(i => !Array.isArray(i) || i.length !== 2 ||
           !i.every(Number.isSafeInteger) || i[0] < 0 || i[0] >= i[1] || i[1] > size) ||
         (state !== 'paused' && state !== 'playing' && state !== 'ended' && state !== 'completed')) throw invalid();
-    if (sequence <= r.sequence) return { ok: true };
+    if (sequence <= r.sequence) return { ok: true, sequence: r.sequence, expires_at: r.expires };
     const heard = mergeIntervals(JSON.parse(r.heard), intervals as Intervals);
     const elapsed = Date.now() - r.created;
     if (heard.length > 4096 || played_ms < r.played_ms || played_ms > elapsed + 1500 ||
@@ -340,13 +341,12 @@ export class PlaybackSessions {
       content_version: r.content_version, cast_revision_id: r.cast_revision_id }, keyOf(r.sid),
       state === 'completed' && !complete ? 'ended' : state, { sequence, rate: body.rate,
         remaining_ms: Math.ceil((size - position_sample) / 24), played_ms: played_ms - r.played_ms });
-    if (state === 'playing' || state === 'paused') this.renew(r, state, size);
-    else {
-      if (complete) this.db.prepare('INSERT OR IGNORE INTO tts_plan_finished VALUES(?,?,?,?)').run(r.book_id,r.user_id,r.process_id,r.manifest_id);
-      this.release(r, keyOf(r.sid));
-      return { ok: true, completed: complete };
+    if (state === 'playing' || state === 'paused') {
+      return { ok: true, sequence, expires_at: this.renew(r, state, size) };
     }
-    return { ok: true };
+    if (complete) this.db.prepare('INSERT OR IGNORE INTO tts_plan_finished VALUES(?,?,?,?)').run(r.book_id,r.user_id,r.process_id,r.manifest_id);
+    this.release(r, keyOf(r.sid));
+    return { ok: true, sequence, completed: complete };
   }
 
   private async nextAudio(req: IncomingMessage, res: ServerResponse, owner: Owner, r: Resource, current: Manifest) {
@@ -395,6 +395,25 @@ export class PlaybackSessions {
 
   async resource(req: IncomingMessage, res: ServerResponse, sid: string, action: string, url: URL, body: Input) {
     const owner = this.owner(req);
+    if (req.method === 'POST' && action === 'activity') return atomic(this.db, () => {
+      // Read the acknowledged sequence and cumulative counters under the same write lock.
+      const current = this.find(sid, owner);
+      if (!current) throw missing();
+      try {
+        this.check(req, current);
+      } catch (error) {
+        // The player must be able to classify a lease conflict from headers
+        // even when the error body is delayed past its reporting deadline.
+        if ((error instanceof PlanConflict || error instanceof BookCastError) && error.status === 409) {
+          res.setHeader('X-Playback-Error', error.code);
+          if (res.hasHeader('Access-Control-Allow-Origin')) {
+            res.appendHeader('Access-Control-Expose-Headers', 'X-Playback-Error');
+          }
+        }
+        throw error;
+      }
+      return this.activity(current, JSON.parse(current.parts), body);
+    });
     const r = this.find(sid, owner);
     if (!r) throw missing();
     if (!readableBook(this.db, owner.user, r.book_id)) throw missing();
@@ -405,7 +424,6 @@ export class PlaybackSessions {
     const manifest = this.check(req, r);
     if (req.method === 'GET' && action === 'next-audio') return this.nextAudio(req, res, owner, r, manifest);
     const parts: MediaPart[] = JSON.parse(r.parts);
-    if (req.method === 'POST' && action === 'activity') return atomic(this.db, () => this.activity(r, parts, body));
     if (req.method === 'GET' && !action) return publicBinding(r, parts);
     if (req.method === 'GET' && action === 'timeline') {
       const cursor = url.searchParams.get('cursor') ?? '0';

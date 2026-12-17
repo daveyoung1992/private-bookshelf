@@ -47,12 +47,10 @@ export class PrivateReaderAppService extends WebAppService {
     if (!entry) return config;
 
     config.location = entry.location ?? undefined;
-    if (entry.hasReaderState) {
-      const { themeColor, themeMode } = useThemeStore.getState();
-      config.viewSettings = { ...config.viewSettings, theme: readerTheme(themeColor, themeMode) };
-    }
+    const { themeColor, themeMode } = useThemeStore.getState();
+    config.viewSettings = { ...config.viewSettings, theme: readerTheme(themeColor, themeMode) };
     const readerConfig = entry.loadReaderConfig(config);
-    if (entry.hasReaderState && !this.boundBooks.has(entry)) {
+    if (!this.boundBooks.has(entry)) {
       this.boundBooks.add(entry);
       this.bindReaderState(entry);
     }
@@ -65,7 +63,7 @@ export class PrivateReaderAppService extends WebAppService {
 
   override async saveBookConfig(book: Book, config: BookConfig) {
     const entry = privateReaderBooks.get(book.hash);
-    if (!entry?.hasReaderState) return;
+    if (!entry) return;
     const current = useBookDataStore.getState().getConfig(book.hash);
     const view = useReaderStore.getState().getViewsById(book.hash).find(Boolean);
     // Delayed progress and annotation saves can pass an older config. Native
@@ -79,7 +77,7 @@ export class PrivateReaderAppService extends WebAppService {
     const writes = [super.saveSettings(settings)];
     for (const [hash, entry] of privateReaderBooks) {
       const config = useBookDataStore.getState().getConfig(hash);
-      if (config?.viewSettings && entry.hasReaderState) {
+      if (config?.viewSettings) {
         writes.push(entry.saveReaderConfig({ updatedAt: config.updatedAt, viewSettings: config.viewSettings }));
       }
     }
@@ -88,18 +86,24 @@ export class PrivateReaderAppService extends WebAppService {
 
   private bindReaderState(entry: PrivateReaderBook) {
     const { hash } = entry.book;
-    if (entry.hasBookmarksToRestore) {
-      const unsubscribe = useReaderStore.subscribe((reader) => {
-        const view = reader.getViewsById(hash).find(Boolean);
-        const store = useBookDataStore.getState();
-        const config = store.getConfig(hash);
-        if (!view || !config) return;
-        unsubscribe();
-        const notes = entry.takeRestoredBookmarks(view);
-        if (notes.length) store.setConfig(hash, { booknotes: [...(config.booknotes ?? []), ...notes] });
-      });
-      entry.onAbort(unsubscribe);
-    }
+    const restoreBookmarks = () => {
+      if (!entry.hasBookmarksToRestore) return;
+      const view = useReaderStore.getState().getViewsById(hash).find(Boolean);
+      const store = useBookDataStore.getState();
+      const config = store.getConfig(hash);
+      if (!view || !config) return;
+      const notes = entry.takeRestoredBookmarks(view);
+      if (notes.length) store.setConfig(hash, { booknotes: [...(config.booknotes ?? []), ...notes] });
+    };
+    entry.onAbort(useReaderStore.subscribe((reader, previous) => {
+      restoreBookmarks();
+      if (entry.hasReaderState) return;
+      const key = reader.bookKeys.find(key => key.startsWith(`${hash}-`) && reader.getViewState(key)?.isPrimary);
+      if (!key || !previous.viewStates[key]?.inited || previous.viewStates[key] === reader.viewStates[key]) return;
+      const settings = reader.getViewSettings(key);
+      if (settings) entry.saveVisiblePreferenceChange(settings);
+    }));
+    entry.onBookmarksAvailable(restoreBookmarks);
 
     const initialTheme = useThemeStore.getState();
     if (entry.readerTheme) restoreTheme(entry.readerTheme);
@@ -114,7 +118,7 @@ export class PrivateReaderAppService extends WebAppService {
       const liveSettings = key ? reader.getViewSettings(key) : null;
       if (key && liveSettings) reader.setViewSettings(key, { ...liveSettings, theme });
       else store.setConfig(hash, { viewSettings: { ...config.viewSettings, theme } });
-      void entry.saveReaderConfig({ updatedAt: config.updatedAt, viewSettings: { theme } });
+      void entry.saveReaderConfig({ updatedAt: config.updatedAt, viewSettings: { theme } }, undefined, true);
     });
     entry.onAbort(() => {
       unsubscribe();
