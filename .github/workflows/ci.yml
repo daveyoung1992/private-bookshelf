@@ -49,7 +49,9 @@ jobs:
         run: corepack pnpm setup:vendors
       - name: Typecheck
         working-directory: client
-        run: corepack pnpm typecheck
+        run: |
+          corepack pnpm --filter @readest/readest-app exec next typegen
+          corepack pnpm typecheck
       - name: Contract tests
         working-directory: client
         run: corepack pnpm test:contract
