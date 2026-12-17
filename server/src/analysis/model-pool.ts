@@ -40,16 +40,33 @@ function resolve(settings: AiJobSettings, entry: ModelEntry): RequestModel | nul
   return { selection, cooldown, model: { baseUrl: connection.baseUrl, apiKey: connection.apiKey, modelId: connection.modelId, accountId } };
 }
 
-/** If all candidates are cooling, bind the scheduler's wait to the earliest recovery. */
-export function nextModel(settings: AiJobSettings): RequestModel | null {
+/**
+ * If all candidates are cooling, bind the scheduler's wait to the earliest recovery.
+ * With a bookId, only accounts granted that book are candidates: an external
+ * account without a per-book grant must never receive the book's text, while
+ * local accounts need no grant (see AiSettings.checkBookAccess).
+ */
+export function nextModel(settings: AiJobSettings, bookId?: string): RequestModel | null {
   let earliest: RequestModel | null = null;
   for (const entry of entries(settings)) {
+    if (bookId !== undefined && !settings.checkBookAccess(bookId, entry.account_id)) continue;
     const candidate = resolve(settings, entry);
     if (!candidate) continue;
     if (!candidate.cooldown) return candidate;
     if (!earliest || candidate.cooldown.until < earliest.cooldown!.until) earliest = candidate;
   }
   return earliest;
+}
+
+/** True when usable models exist but none of their accounts is granted this book. */
+export function bookModelDenied(settings: AiJobSettings, bookId: string): boolean {
+  let usable = false;
+  for (const entry of entries(settings)) {
+    if (!resolve(settings, entry)) continue;
+    if (settings.checkBookAccess(bookId, entry.account_id)) return false;
+    usable = true;
+  }
+  return usable;
 }
 
 export function analysisModelStatus(settings: AiJobSettings) {

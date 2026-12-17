@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { nextModel } from './model-pool.ts';
+import { bookModelDenied, nextModel } from './model-pool.ts';
 import type { DatabaseSync } from 'node:sqlite';
 import { withImmediateTransaction } from '../db.ts';
 import type { AiJobAction, AiJobOptions, AiJobSettings, AiJobStatus, AiSelection, AiUsage } from './ai-jobs.ts';
@@ -80,8 +80,11 @@ export class ReadingJobs {
         .get(bookId) as { n: number; last: number | null };
       if (!n || end > last!) throw new AiJobError('invalid_range', 400);
       const selected = this.#settings.getDefault();
-      const model = nextModel(this.#settings);
-      if (!model) throw new AiJobError(selected ? 'model_unavailable' : 'not_configured');
+      const model = nextModel(this.#settings, bookId);
+      if (!model) {
+        throw bookModelDenied(this.#settings, bookId) ? new AiJobError('external_transfer_denied', 403)
+          : new AiJobError(selected ? 'model_unavailable' : 'not_configured');
+      }
       const total = this.#db.prepare('SELECT count(*) AS n FROM chapters WHERE book_id = ? AND ordinal BETWEEN ? AND ?')
         .get(bookId, start, end)!.n as number;
       const cursor: Cursor = { ordinal: start - 1, completed: 0, total };
@@ -278,7 +281,7 @@ export class ReadingJobs {
         const selection = this.#settings.getDefault();
         const target = attempt ?? { accountId: current.account_id ?? selection?.account_id ?? '',
           modelId: current.model_id ?? selection?.model_id ?? '', configId: current.config_id ?? '' };
-        const failure = requestFailure(error, target, this.#settings, current.retry_count, this.#options.retryBaseDelayMs ?? 1_000, !!attempt);
+        const failure = requestFailure(error, target, this.#settings, current.retry_count, this.#options.retryBaseDelayMs ?? 1_000, !!attempt, row.book_id);
         this.#setStatus(row.id, failure.status, failure.reason, failure.retryAt, failure.retryCount, failure.retryTarget, this.#owner);
       });
     } catch { /* Release or lease expiry makes the checkpoint recoverable. */ }
@@ -339,7 +342,7 @@ export class ReadingJobs {
       if (ready.has(input.digest) || readReadingCheckpoint(this.#db, 'supplement', row.id, chapter.id, input)) continue;
       const currentModel = () => {
         this.#guardChapter(row, chapter, signal);
-        const model = requestModel(this.#settings);
+        const model = requestModel(this.#settings, row.book_id);
         const bound = this.#row(row.id)!;
         if (bound.account_id === model.selection.accountId && bound.model_id === model.selection.modelId
             && bound.config_id !== model.selection.configId) throw new AiJobError('config_changed');
@@ -356,6 +359,9 @@ export class ReadingJobs {
           beforeRequest: (connection) => withImmediateTransaction(this.#db, () => {
             const current = currentModel();
             assertRequestModel(planned, current, connection);
+            if (!this.#settings.checkBookAccess(row.book_id, current.selection.accountId)) {
+              throw new AiJobError('external_transfer_denied', 403);
+            }
             this.#options.checkQuota?.(current.selection);
             this.#db.prepare('UPDATE tts_reading_jobs SET account_id = ?, model_id = ?, config_id = ? WHERE id = ?')
               .run(current.selection.accountId, current.selection.modelId, current.selection.configId, row.id);

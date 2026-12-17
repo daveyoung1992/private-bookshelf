@@ -17,6 +17,7 @@ function settingsFixture() {
   const state = { account: 'account', model: 'model', enabled: true, configured: true, targetHash: 'target-1' };
   const settings: AiJobSettings = {
     getDefault: () => state.configured ? { account_id: state.account, model_id: state.model } : null,
+    checkBookAccess: () => true,
     resolveModel: (account, modelId) => state.enabled ? {
       baseUrl: 'https://example.invalid/v1', apiKey: 'fixture-value',
       modelId, structured: true, connectionKey: `${account}:${state.targetHash}`,
@@ -534,7 +535,7 @@ test('disabling the current model suspends new requests until a default can be u
   assert.equal((await waitFor(jobs, job.id, 'ready')).modelId, 'replacement');
 });
 
-test('an enabled external model needs no book grant and jobs still pin the destination', async (t) => {
+test('an external model needs a book grant and jobs still pin the destination', async (t) => {
   const db = createDatabase(loadConfig({ PBS_DB_PATH: ':memory:' }));
   t.after(() => db.close());
   const book = listBooks(db)[0];
@@ -547,13 +548,22 @@ test('an enabled external model needs no book grant and jobs still pin the desti
   const initial = connect('original');
   const analyzeChapter = async () => assert.fail('pinned job must not send text to the new destination');
   initial.setDefault({ account_id: 'account', model_id: 'model' });
-  const worker = new AiJobs(db, initial, { analyzeChapter });
+  const worker = new AiJobs(db, initial, { analyzeChapter, autoStart: false });
   assert.equal(initial.checkBookAccess(book.id, 'account'), false);
+  assert.throws(() => worker.start(book.id, 'admin'), { code: 'external_transfer_denied', status: 403 });
+  initial.setBookPolicy(book.id, { allowed_account_ids: ['account'] });
   const job = worker.start(book.id, 'admin');
   worker.close();
   const changed = connect('changed');
   const restarted = new AiJobs(db, changed, { analyzeChapter });
   t.after(() => restarted.close());
+  // The destination change invalidates the grant, so the job waits unsent
+  // until the book is granted to the new destination, then pinning fences it.
+  await delay(30);
+  assert.equal(restarted.get(job.id)?.status, 'queued');
+  assert.equal(restarted.get(job.id)?.error, 'external_transfer_denied');
+  changed.setBookPolicy(book.id, { allowed_account_ids: ['account'] });
+  restarted.modelSelectionChanged();
   assert.equal((await waitFor(restarted, job.id, 'failed')).error, 'config_changed');
 });
 
@@ -565,6 +575,7 @@ test('a running job survives metadata edits and fences requests after an admin c
   const model = { id: 'model', label: 'Original', structured: true };
   const settings = new AiSettings(db, { PBS_AI_ACCOUNTS: JSON.stringify([{ ...account, models: [model] }]) }, store);
   settings.setDefault({ account_id: account.id, model_id: model.id });
+  settings.setBookPolicy(book.id, { allowed_account_ids: [account.id] });
   let requests = 0;
   const jobs = new AiJobs(db, settings, { async analyzeChapter(input) {
     input.beforeRequest();
@@ -579,7 +590,8 @@ test('a running job survives metadata edits and fences requests after an admin c
   } });
   t.after(() => { jobs.close(); db.close(); });
   const job = await waitFor(jobs, jobs.start(book.id, 'admin').id, 'failed');
-  assert.equal(job.error, 'config_changed');
+  // The target change invalidates the book grant bound to the old destination.
+  assert.equal(job.error, 'external_transfer_denied');
   assert.equal(requests, 2);
 });
 

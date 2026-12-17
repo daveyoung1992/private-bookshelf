@@ -11,6 +11,7 @@ const reasons: Readonly<Record<string, string>> = {
   configuration_changed: '绑定的部署端配置已变化。',
   config_changed: '绑定的部署端配置已变化。',
   not_configured: '尚未配置或启用分析模型。',
+  external_transfer_denied: '本书未授权向外部 AI 账号发送正文，未发送任何内容。请在本书分析页勾选允许的外部账号后重试。',
   quota_exceeded: '供应商额度已用完。',
   insufficient_quota: '供应商额度不足。',
   rate_limited: '供应商限制了请求频率。',

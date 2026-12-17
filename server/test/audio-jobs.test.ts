@@ -39,6 +39,7 @@ function open(dbPath: string, autoStartAnalysis = true) {
   });
   const analyses = new AiJobs(db, {
     getDefault: () => ({ account_id: 'fixture', model_id: 'model' }),
+    checkBookAccess: () => true,
     resolveModel: () => ({ baseUrl: 'http://localhost:1234', structured: true, modelId: 'model', connectionKey: 'fixture' }),
   }, { analyzeChapter: async () => ({ characters: [], dialogue: [] }), autoStart: autoStartAnalysis });
   const cast = new BookCast(db, analyses, settings);

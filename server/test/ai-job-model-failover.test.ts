@@ -31,6 +31,7 @@ function fixture(t: TestContext, models: Model[], respond: (request: RequestSegm
   const settings: AiJobSettings = {
     getModels: () => models,
     getDefault: () => models.find(({ enabled }) => enabled) ?? null,
+    checkBookAccess: () => true,
     resolveModel: (accountId, modelId) => models.some(({ account_id, model_id, enabled }) =>
       enabled && account_id === accountId && model_id === modelId)
       ? { baseUrl: `https://${accountId}.invalid/v1`, modelId, structured: true, connectionKey: accountId }

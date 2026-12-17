@@ -625,7 +625,10 @@ async function routeAiAdmin(ctx: Ctx, method: string, path: string) {
   }
   if (section === 'books' && id && action === 'policy' && parts.length === 3 && (method === 'GET' || method === 'PUT')) {
     const policy = method === 'GET' ? aiSettings.getBookPolicy(id) : aiSettings.setBookPolicy(id, objectBody(ctx));
-    if (method === 'PUT') audit('book.policy', id);
+    if (method === 'PUT') {
+      aiJobs.modelSelectionChanged();
+      audit('book.policy', id);
+    }
     json(res, 200, { policy });
     return;
   }

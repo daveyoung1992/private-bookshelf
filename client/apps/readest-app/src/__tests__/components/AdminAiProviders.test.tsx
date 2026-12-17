@@ -94,6 +94,9 @@ function setupApi(options: SetupOptions = {}) {
     adminAiCatalog: vi.fn(async (_signal?: AbortSignal) => directory),
     adminAiSettings: vi.fn(async () => current),
     adminAiJobs: vi.fn(async (): Promise<AiJob[]> => []),
+    adminBookAiPolicy: vi.fn(async (book_id: string) => ({ book_id, allowed_account_ids: [] as string[] })),
+    adminSaveBookAiPolicy: vi.fn(async (book_id: string, input: { allowed_account_ids: string[] }) =>
+      ({ book_id, allowed_account_ids: input.allowed_account_ids })),
     adminSaveAiSettings: vi.fn(async ({ models }: { models: AiModelInput[] }) => {
       const first = models.find((model) => model.enabled);
       current = settings(models.map((model) => state(model, { enabled: model.enabled, active: model === first })));
@@ -311,9 +314,21 @@ test('starts with a backup when the first enabled model is cooling and reports t
   const view = render(<AdminAiBook api={api} book={book} jobId='' />);
   await screen.findByText(/当前生效 remote \/ live-model/);
   expect(button('新建分析任务').disabled).toBe(false);
-  expect(methods.adminAiAccounts).not.toHaveBeenCalled();
   view.unmount();
   methods.adminAiJobs.mockResolvedValueOnce([{ id: 'job', bookId: 'book', accountId: 'remote', modelId: 'live-model', status: 'ready' } as AiJob]);
   render(<AdminAiJobs api={api} books={[book]} jobId='' />);
   expect((await screen.findByRole('link', { name: '最近使用 remote / live-model' })).getAttribute('href')).toBe('#ai-providers/remote');
+});
+
+test('book AI policy editor grants only the checked external accounts', async () => {
+  const { api, methods } = setupApi();
+  const book = { id: 'book', title: '示例' } as AdminBook;
+  render(<AdminAiBook api={api} book={book} jobId='' />);
+  const grant = await screen.findByRole('checkbox', { name: /云端供应商/ });
+  expect((grant as HTMLInputElement).checked).toBe(false);
+  expect(screen.queryByRole('checkbox', { name: /本地供应商/ })).toBeNull();
+  fireEvent.click(grant);
+  fireEvent.click(button('保存外送授权'));
+  await screen.findByText('外送授权已保存。');
+  expect(methods.adminSaveBookAiPolicy).toHaveBeenCalledWith('book', { allowed_account_ids: ['remote'] });
 });

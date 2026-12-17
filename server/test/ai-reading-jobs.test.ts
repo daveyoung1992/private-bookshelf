@@ -35,6 +35,7 @@ function models(account: string) {
   const selected = { account_id: account, model_id: 'model-1' };
   const settings: AiJobSettings = {
     getDefault: () => selected,
+    checkBookAccess: () => true,
     resolveModel: (accountId, modelId) => ({ baseUrl: 'https://fixture.invalid/v1', modelId, structured: true, connectionKey: accountId }),
   };
   return { settings, selected };

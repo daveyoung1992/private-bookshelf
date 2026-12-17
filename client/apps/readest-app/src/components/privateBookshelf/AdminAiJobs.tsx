@@ -28,12 +28,14 @@ function resultHref(job: Job, book?: AdminBook) {
 }
 
 function JobState({ job }: { job: Job }) {
-  const reason = job.error === 'book_not_authorized' || job.error === 'external_transfer_denied'
+  const reason = job.error === 'book_not_authorized'
     ? '任务在旧设置下中断，可手动重试。'
     : job.error && aiReason(job.error, '任务未能继续，请核对当前配置。');
   return <div>
     <AdminStatus active={job.status === 'ready' || job.status === 'running'}>
-      {job.status === 'queued' && job.error === 'not_configured' ? '等待配置分析模型' : statuses[job.status]}
+      {job.status === 'queued' && job.error === 'not_configured' ? '等待配置分析模型'
+        : job.status === 'queued' && job.error === 'external_transfer_denied' ? '等待书籍外送授权'
+        : statuses[job.status]}
     </AdminStatus>
     {reason && <><br /><small>{reason}</small></>}
     {!!job.retryCount && job.maxRetry !== undefined && <><br /><small>本段自动重试 {job.retryCount} / {job.maxRetry} 次</small></>}
@@ -207,6 +209,39 @@ function StartJob({ api, disabled, restart, start }: {
   </div>;
 }
 
+function BookAiPolicy({ api, bookId }: { api: PrivateBookshelfApi; bookId: string }) {
+  const load = useCallback(async () => {
+    const [accounts, policy] = await Promise.all([api.adminAiAccounts(), api.adminBookAiPolicy(bookId)]);
+    return { accounts: accounts.filter((account) => !account.local), allowed: policy.allowed_account_ids };
+  }, [api, bookId]);
+  const { data, error, loading, refresh } = useAiRead(load, '暂时无法读取本书的 AI 外送授权。');
+  const mutation = useAiMutation();
+  const [draft, setDraft] = useState<string[] | null>(null);
+  const allowed = draft ?? data?.allowed ?? [];
+  const dirty = !!data && JSON.stringify([...allowed].sort()) !== JSON.stringify([...data.allowed].sort());
+  return <div className='pbs-admin-inset pbs-admin-stack'>
+    <h3>外部 AI 外送授权</h3>
+    <p className='pbs-admin-caption'>只有勾选的外部 AI 账号可以收到本书正文（人物分析、补充朗读与角色推荐）。
+      未勾选时正文不会发送，分析任务会排队等待授权。本地账号不需要授权。</p>
+    <AiFeedback error={mutation.error || error} loading={loading} notice={mutation.notice}
+      retry={error ? () => void refresh() : undefined} />
+    {data && (data.accounts.length ? data.accounts.map((account) => <label className='pbs-admin-check' key={account.id}>
+      <input type='checkbox' checked={allowed.includes(account.id)} disabled={mutation.busy}
+        onChange={(event) => setDraft(event.target.checked
+          ? [...allowed, account.id] : allowed.filter((id) => id !== account.id))} />
+      <span>{account.label} <small>· {account.id}{account.enabled ? '' : ' · 已停用'}</small></span>
+    </label>) : <p className='pbs-admin-caption'>尚未配置外部 AI 账号。</p>)}
+    {data && data.accounts.length > 0 && <div className='pbs-admin-actions'>
+      <button type='button' className='pbs-admin-button primary' disabled={!dirty || mutation.busy}
+        onClick={() => void mutation.run(async () => {
+          await api.adminSaveBookAiPolicy(bookId, { allowed_account_ids: allowed });
+          setDraft(null);
+          await refresh();
+        }, '外送授权已保存。')}>保存外送授权</button>
+    </div>}
+  </div>;
+}
+
 export function AdminAiBook({ api, book, jobId }: { api: PrivateBookshelfApi; book: AdminBook; jobId: string }) {
   const load = useCallback(() => api.adminAiJobs(book.id), [api, book.id]);
   const { data, error, loading, refresh } = useAiRead(load, '暂时无法读取本书的分析任务。', pollBookJobs);
@@ -227,6 +262,7 @@ export function AdminAiBook({ api, book, jobId }: { api: PrivateBookshelfApi; bo
           onClick={() => void refresh()}>刷新任务</button>
       </div>
       <AiFeedback error={mutation.error || error} loading={loading} notice={mutation.notice} />
+      <BookAiPolicy api={api} bookId={book.id} />
       <StartJob api={api} disabled={loading || !!error || mutation.busy || !!active} restart={!!data?.length} start={() => {
         const sourceRoute = window.location.hash;
         void mutation.run(async () => {

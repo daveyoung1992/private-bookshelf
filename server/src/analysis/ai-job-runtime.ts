@@ -1,7 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { AiRequestDeferred, deferAiAccount, type AiConnection } from './ai-provider.ts';
 import type { AiJobSettings, AiSelection, AiJobStatus, AiJobAction } from './ai-jobs.ts';
-import { coolModel, nextModel, type RequestModel } from './model-pool.ts';
+import { bookModelDenied, coolModel, nextModel, type RequestModel } from './model-pool.ts';
 import type { BookVersion } from './reading-hints.ts';
 
 export const maxRetries = 10;
@@ -21,9 +21,14 @@ export class AiJobError extends Error {
 
 export class AiJobModelChanged extends Error {}
 
-export function requestModel(settings: AiJobSettings): RequestModel {
-  const current = nextModel(settings);
-  if (!current) throw new AiJobError(settings.getDefault() ? 'model_unavailable' : 'not_configured');
+export function requestModel(settings: AiJobSettings, bookId?: string): RequestModel {
+  const current = nextModel(settings, bookId);
+  if (!current) {
+    if (bookId !== undefined && bookModelDenied(settings, bookId)) {
+      throw new AiJobError('external_transfer_denied', 403);
+    }
+    throw new AiJobError(settings.getDefault() ? 'model_unavailable' : 'not_configured');
+  }
   if (current.cooldown) throw new ModelsCooling(current);
   return current;
 }
@@ -98,7 +103,7 @@ const accountErrors = new Set([...quotaReasons, 'auth', 'invalid_credentials', '
 const modelErrors = new Set([...transientReasons, ...accountErrors, 'unsupported_model', 'invalid_request', 'invalid_response']);
 
 export function requestFailure(error: unknown, target: AiSelection, settings: AiJobSettings,
-  retryCount: number, base: number, attempted: boolean): Failure {
+  retryCount: number, base: number, attempted: boolean, bookId?: string): Failure {
   if (error instanceof ModelsCooling) return waitForModel(error.candidate);
   if (error instanceof AiJobModelChanged) return { status: 'queued' };
   if (error instanceof AiRequestDeferred) {
@@ -120,7 +125,7 @@ export function requestFailure(error: unknown, target: AiSelection, settings: Ai
   if (settings.getModels) coolModel(settings, target, { until: due, reason, accountWide });
   // Switching does not reset the segment budget, even when a previous cooldown has expired.
   if (retryCount >= maxRetries) return { status: 'failed', reason };
-  const next = nextModel(settings);
+  const next = nextModel(settings, bookId);
   if (next && !next.cooldown && !sameModel(target, next.selection) && (!quota || target.accountId !== next.selection.accountId)) {
     // Give a healthy fallback time to run. Never extend a shared account deadline:
     // the scheduler may restore that deadline from a persisted quota wait after restart.

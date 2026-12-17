@@ -14,6 +14,7 @@ function fixture(): AiJobSettings {
   return {
     getModels: () => models,
     getDefault: () => models[0],
+    checkBookAccess: () => true,
     resolveModel: (id, modelId) => ({ baseUrl: 'https://example.invalid', apiKey: 'private',
       modelId, connectionKey: id, structured: true }),
   };

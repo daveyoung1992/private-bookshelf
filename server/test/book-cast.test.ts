@@ -36,6 +36,7 @@ function open(dbPath: string, now?: () => number, options: Partial<AiJobOptions>
   const settings = new ManagedTtsSettings(db, env);
   const jobs = new AiJobs(db, {
     getDefault: () => ({ account_id: 'account', model_id: 'model' }),
+    checkBookAccess: () => true,
     resolveModel: () => ({ baseUrl: 'https://example.invalid', modelId: 'model', structured: true, connectionKey: 'fixture' }),
   }, { analyzeChapter: async () => ({ characters: [], dialogue: [] }), ...options });
   return { db, settings, jobs, cast: new BookCast(db, jobs, settings, { now }), close() { jobs.close(); db.close(); } };

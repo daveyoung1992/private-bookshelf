@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { nextModel, type ModelEntry } from './model-pool.ts';
+import { bookModelDenied, nextModel, type ModelEntry } from './model-pool.ts';
 import type { DatabaseSync } from 'node:sqlite';
 import { withImmediateTransaction } from '../db.ts';
 import { deferAiAccount, getChapterResponseTimeoutMs, readingInputs, type AiChunkCandidate, type AiConnection } from './ai-provider.ts';
@@ -22,6 +22,8 @@ export type AiSelection = { accountId: string; modelId: string; configId: string
 export interface AiJobSettings {
   getModels?(): ModelEntry[];
   getDefault(): { account_id: string; model_id: string } | null;
+  /** Per-book disclosure grant: external accounts need one, local accounts do not. */
+  checkBookAccess(bookId: string, accountId: string): boolean;
   resolveModel(accountId: string, modelId: string): (AiConnection & {
     structured: boolean; connectionKey: string;
   }) | null;
@@ -344,15 +346,19 @@ export class AiJobs {
       const { n } = this.db.prepare('SELECT count(*) AS n FROM chapters WHERE book_id = ?').get(bookId) as { n: number };
       if (!n) throw new AiJobError('no_chapters');
       const configured = this.settings.getDefault();
-      const selected = nextModel(this.settings)?.selection;
-      if (!selected && !automatic) throw new AiJobError(configured ? 'model_unavailable' : 'not_configured');
+      const selected = nextModel(this.settings, bookId)?.selection;
+      const denied = !selected && bookModelDenied(this.settings, bookId);
+      if (!selected && !automatic) {
+        throw denied ? new AiJobError('external_transfer_denied', 403)
+          : new AiJobError(configured ? 'model_unavailable' : 'not_configured');
+      }
       const id = randomUUID();
       const now = new Date().toISOString();
       this.db.prepare(`INSERT INTO ai_analysis_jobs
         (id, book_id, content_hash, content_version, account_id, model_id, config_id, status, error, requested_by,
          created_at, updated_at, chapter_count) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?)`)
         .run(id, bookId, book.content_hash, book.content_version, selected?.accountId ?? '', selected?.modelId ?? '',
-          selected?.configId ?? '', selected ? null : 'not_configured', userId, now, now, n);
+          selected?.configId ?? '', selected ? null : denied ? 'external_transfer_denied' : 'not_configured', userId, now, now, n);
       this.db.prepare(`INSERT INTO ai_analysis_chapters (job_id, chapter_id, ordinal, content_hash)
         SELECT ?, id, ordinal, content_hash FROM chapters WHERE book_id = ?`).run(id, bookId);
       return publicJob(this.row(id)!);
@@ -573,7 +579,7 @@ export class AiJobs {
         owner = NULL, lease_until = NULL, updated_at = ? WHERE lease_until <= ?`).run(now, time);
       const selection = nextModel(this.settings)?.selection;
       // A delay may belong to a different model than the last request. A NULL retry model scopes it to the account.
-      const pending = this.db.prepare(`SELECT j.id, j.retry_at,
+      const candidates = this.db.prepare(`SELECT j.id, j.book_id, j.retry_at,
           CASE WHEN j.retry_account_id IS NOT NULL AND j.retry_model_id IS NULL THEN j.retry_account_id
             WHEN j.retry_account_id IS NULL AND (j.status = 'waiting_quota' OR j.error IS NULL) THEN j.account_id END AS deferred_account
         FROM ai_analysis_jobs j WHERE j.owner IS NULL AND NOT ${competingJob('tts_reading_jobs', 'j')}
@@ -586,9 +592,21 @@ export class AiJobs {
           OR coalesce(j.retry_account_id, j.account_id) <> ?
           OR (CASE WHEN j.retry_account_id IS NOT NULL THEN j.retry_model_id
             WHEN j.status = 'queued' AND j.error IS NOT NULL THEN j.model_id END) <> ?)
-        ORDER BY j.updated_at, j.rowid LIMIT 1`)
-        .get(Number(Boolean(selection)), now, selection?.accountId ?? null, selection?.modelId ?? null) as
-        { id: string; retry_at: string | null; deferred_account: string | null } | undefined;
+        ORDER BY j.updated_at, j.rowid LIMIT 50`)
+        .all(Number(Boolean(selection)), now, selection?.accountId ?? null, selection?.modelId ?? null) as
+        Array<{ id: string; book_id: string; retry_at: string | null; deferred_account: string | null }>;
+      // A job whose book is granted to no usable account waits in the queue
+      // (labelled, polled) instead of sending text or failing outright.
+      let pending: typeof candidates[number] | undefined;
+      for (const candidate of candidates) {
+        if (bookModelDenied(this.settings, candidate.book_id)) {
+          this.db.prepare(`UPDATE ai_analysis_jobs SET error = 'external_transfer_denied'
+            WHERE id = ? AND error IS NOT 'external_transfer_denied'`).run(candidate.id);
+          continue;
+        }
+        pending = candidate;
+        break;
+      }
       if (!pending) return;
       if (pending.deferred_account && pending.retry_at && pending.retry_at > now) {
         deferAiAccount(pending.deferred_account, Date.parse(pending.retry_at));
@@ -653,7 +671,7 @@ export class AiJobs {
         UNION ALL SELECT unixepoch(retry_at, 'subsec') * 1000 AS due FROM ai_analysis_jobs
         WHERE status IN ('queued', 'waiting_quota') AND owner IS NULL AND retry_at IS NOT NULL
         UNION ALL SELECT ? AS due FROM ai_analysis_jobs WHERE status = 'queued'
-          AND error IN ('not_configured', 'model_unavailable')
+          AND error IN ('not_configured', 'model_unavailable', 'external_transfer_denied')
         UNION ALL SELECT ? AS due FROM ai_analysis_deferred d JOIN books b ON b.id = d.book_id
           AND b.content_version = d.content_version AND b.content_hash = d.content_hash
         UNION ALL SELECT ? AS due FROM ai_analysis_jobs j WHERE j.status IN ('queued', 'waiting_quota')
@@ -672,7 +690,7 @@ export class AiJobs {
       const row = this.row(id);
       if (row?.owner !== this.owner || row.status !== 'running') return;
       const failure = requestFailure(error, attempt ?? selectionOf(row), this.settings,
-        row.retry_count, this.options.retryBaseDelayMs ?? 1_000, !!attempt);
+        row.retry_count, this.options.retryBaseDelayMs ?? 1_000, !!attempt, row.book_id);
       this.setStatus(id, failure.status, failure.reason, failure.retryAt, this.owner, failure.retryCount, failure.retryTarget);
     });
   }
@@ -718,7 +736,7 @@ export class AiJobs {
     let bound = selectionOf(job);
     const currentModel = () => {
       this.assertCurrent(job, signal);
-      const current = requestModel(this.settings);
+      const current = requestModel(this.settings, job.book_id);
       if (sameModel(bound, current.selection) && bound.configId !== current.selection.configId) {
         throw new AiJobError('config_changed');
       }
@@ -768,6 +786,9 @@ export class AiJobs {
           guardChapter();
           const current = currentModel();
           assertRequestModel(planned, current, connection);
+          if (!this.settings.checkBookAccess(job.book_id, current.selection.accountId)) {
+            throw new AiJobError('external_transfer_denied', 403);
+          }
           planned = current;
           this.options.checkQuota?.(current.selection);
           if (!this.bindRequest(job, current.selection)) throw new AiJobError('book_changed');

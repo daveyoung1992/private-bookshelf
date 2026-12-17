@@ -569,6 +569,7 @@ test("a resumed job keeps its checkpoint and uses the newly selected directory m
   t.mock.method(globalThis, "fetch", async () => Response.json({ data: [{ id: next.model_id }] }));
   settings.setDefault(cloudSelection);
   const [book] = listBooks(db);
+  settings.setBookPolicy(book.id, { allowed_account_ids: [cloudSelection.account_id] });
   const candidate = { characters: [], dialogue: [] };
   const usage = { input_tokens: 1, output_tokens: 1, total_tokens: 2, calls: 1 };
   let jobId: string;
