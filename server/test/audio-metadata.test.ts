@@ -277,3 +277,45 @@ test('an in-flight legacy index cannot describe a different object after a bindi
   assert.equal(leases(), 0);
   assert.deepEqual(await store.indexMedia(anchor), { hash: next, offset: 44, length: 2 });
 });
+
+test('chapter media reader renews its leases while a slow download is still serving', async (t) => {
+  const { db, store, put, leases, time } = setup(t);
+  const anchor = key('slow download');
+  const later = key('slow download', 3);
+  const hash = put(anchor, wav(Buffer.from([1, 2, 3, 4])));
+  const laterHash = put(later, wav(Buffer.from([5, 6])));
+  assert.ok(await store.indexMedia(anchor));
+  assert.ok(await store.indexMedia(later));
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  try {
+    await store.withMediaReader([anchor, later], [{ hash }, { hash: laterHash }], async (read) => {
+      assert.deepEqual(await read(0, 44, 46), Buffer.from([1, 2]));
+      // No reads for over three lease periods, including the untouched second part.
+      for (let i = 0; i < 10; i++) {
+        time.now += 34;
+        t.mock.timers.tick(34);
+      }
+      assert.equal(leases(), 2);
+      const expires = Number(db.prepare("SELECT min(expires) AS expires FROM shared_audio_leases WHERE kind = 'read'").get()?.expires);
+      assert.ok(expires > time.now, 'durable lease stays ahead of the stall');
+      assert.deepEqual(await read(0, 46, 48), Buffer.from([3, 4]));
+      assert.deepEqual(await read(1, 44, 46), Buffer.from([5, 6]));
+      // A download that keeps progressing slowly slides the lease too.
+      for (let i = 0; i < 3; i++) {
+        time.now += 60;
+        assert.deepEqual(await read(0, 44, 48), Buffer.from([1, 2, 3, 4]));
+      }
+    });
+    assert.equal(leases(), 0);
+
+    // Renewal must not resurrect a lease that already expired.
+    await assert.rejects(store.withMediaReader([anchor], [{ hash }], async (read) => {
+      time.now += 101;
+      t.mock.timers.tick(34);
+      await read(0, 44, 48);
+    }), corrupt);
+    assert.equal(leases(), 0);
+  } finally {
+    t.mock.timers.reset();
+  }
+});

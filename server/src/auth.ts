@@ -52,9 +52,10 @@ export class Sessions {
     this.prune();
   }
 
-  login(username: string, password: string): LoginSession | null {
+  async login(username: string, password: string): Promise<LoginSession | null> {
     const user = findUserByUsername(this.db, username);
-    if (!user || user.disabled || !verifyPassword(password, user.passwordHash)) return null;
+    const passwordOk = await verifyPassword(password, user?.passwordHash);
+    if (!user || user.disabled || !passwordOk) return null;
     return withImmediateTransaction(this.db, () => {
       const current = findUserById(this.db, user.id);
       if (!current || current.disabled || current.passwordHash !== user.passwordHash || current.username !== username) {
@@ -147,13 +148,23 @@ export class Sessions {
     });
   }
 
-  logout(accessToken: string | undefined): void {
-    if (!accessToken) return;
-    const tokenHash = hash(accessToken);
+  logout(accessToken: string | undefined, refreshToken?: string): void {
+    if (!accessToken && !refreshToken) return;
     inImmediateTransaction(this.db, () => {
-      const row = this.db.prepare("SELECT family FROM sessions WHERE token_hash = ?")
-        .get(tokenHash) as { family: string } | undefined;
-      if (row) this.revokeFamilyById(row.family);
+      // Preserve access-based logout even if the access token has expired.
+      const access = accessToken ? this.db.prepare("SELECT family FROM sessions WHERE token_hash = ?")
+        .get(hash(accessToken)) as { family: string } | undefined : undefined;
+      // Access rows may already have been pruned. A refresh token (including
+      // one consumed by a concurrent rotation) still identifies the login.
+      const refreshHash = refreshToken ? hash(refreshToken) : undefined;
+      const refresh = refreshHash ? this.db.prepare(`SELECT family FROM sessions WHERE token_hash = ? AND kind = 'refresh'
+        UNION ALL SELECT family FROM session_consumed_refresh WHERE token_hash = ?`)
+        .get(refreshHash, refreshHash) as { family: string } | undefined : undefined;
+      // Conflicting credentials must not revoke either family: retrying the
+      // same request after revoking one could otherwise revoke the other.
+      if (access && refresh && access.family !== refresh.family) return;
+      const family = access?.family ?? refresh?.family;
+      if (family) this.revokeFamilyById(family);
     });
   }
 

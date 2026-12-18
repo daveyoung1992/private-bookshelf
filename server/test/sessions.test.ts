@@ -1,5 +1,6 @@
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -85,6 +86,71 @@ test("logout revokes the access token", async () => {
   }
 });
 
+test("logout with a pruned access token revokes only its refresh family", async (t) => {
+  const app = await startTestServer();
+  t.after(() => app.close());
+  const login = async () => {
+    const response = await app.request("/api/auth/login", jsonBody({
+      username: app.config.adminUsername, password: app.config.adminPassword,
+    }));
+    assert.equal(response.status, 200);
+    return await response.json() as { access_token: string; refresh_token: string };
+  };
+  const first = await login();
+  const independent = await login();
+  const rotated = await app.request("/api/auth/refresh", jsonBody({ refresh_token: first.refresh_token }));
+  assert.equal(rotated.status, 200);
+  const current = await rotated.json() as typeof first;
+  // Mixed login credentials must be harmless, including on retry.
+  for (let i = 0; i < 2; i++) {
+    const response = await app.request("/api/auth/logout", auth(current.access_token, jsonBody({ refresh_token: independent.refresh_token })));
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), { ok: true });
+  }
+  assert.equal((await app.request("/api/books", auth(current.access_token))).status, 200);
+  assert.equal((await app.request("/api/books", auth(independent.access_token))).status, 200);
+  const accessHash = createHash("sha256").update(current.access_token).digest("hex");
+  const family = createHash("sha256").update(first.refresh_token).digest("hex");
+  app.db.prepare("UPDATE sessions SET expires_at = ? WHERE token_hash = ?").run(Date.now() - 1, accessHash);
+  assert.equal((await app.request("/api/books", auth(current.access_token))).status, 401);
+  assert.equal(app.db.prepare("SELECT 1 FROM sessions WHERE token_hash = ?").get(accessHash), undefined);
+  assert.ok(app.db.prepare("SELECT 1 FROM sessions WHERE family = ? AND kind = 'refresh'").get(family));
+
+  const logout = () => app.request("/api/auth/logout", auth(current.access_token, jsonBody({ refresh_token: current.refresh_token })));
+  for (let i = 0; i < 2; i++) {
+    const response = await logout();
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), { ok: true });
+  }
+  for (const table of ["sessions", "session_consumed_refresh", "session_families"]) {
+    assert.equal(app.db.prepare(`SELECT COUNT(*) AS n FROM ${table} WHERE family = ?`).get(family)?.n, 0);
+  }
+  assert.equal((await app.request("/api/books", auth(first.access_token))).status, 401);
+  assert.equal((await app.request("/api/auth/refresh", jsonBody({ refresh_token: current.refresh_token }))).status, 401);
+  assert.equal((await app.request("/api/books", auth(independent.access_token))).status, 200);
+  assert.equal((await app.request("/api/auth/refresh", jsonBody({ refresh_token: independent.refresh_token }))).status, 200);
+  const dump = JSON.stringify(["sessions", "session_consumed_refresh", "session_families", "audit_log"]
+    .map((table) => app.db.prepare(`SELECT * FROM ${table}`).all()));
+  for (const token of [first.access_token, first.refresh_token, current.access_token, current.refresh_token,
+    independent.access_token, independent.refresh_token]) {
+    assert.ok(!dump.includes(token), "logout must not persist plaintext tokens");
+  }
+});
+
+test("logout with an expired but still stored access token supports legacy callers", async (t) => {
+  const app = await startTestServer();
+  t.after(() => app.close());
+  const response = await app.request("/api/auth/login", jsonBody({
+    username: app.config.adminUsername, password: app.config.adminPassword,
+  }));
+  assert.equal(response.status, 200);
+  const session = await response.json() as { access_token: string; refresh_token: string };
+  app.db.prepare("UPDATE sessions SET expires_at = ? WHERE kind = 'access'").run(Date.now() - 1);
+  const logout = await app.request("/api/auth/logout", auth(session.access_token, { method: "POST" }));
+  assert.equal(logout.status, 200);
+  assert.equal((await app.request("/api/auth/refresh", jsonBody({ refresh_token: session.refresh_token }))).status, 401);
+});
+
 test("health probe is public and leaks no config or provider detail", async () => {
   const app = await startTestServer();
   try {
@@ -101,11 +167,11 @@ test("health probe is public and leaks no config or provider detail", async () =
   }
 });
 
-test("prune removes expired sessions", () => {
+test("prune removes expired sessions", async () => {
   const config = loadConfig({ PBS_DB_PATH: ":memory:" });
   const db = createDatabase(config);
   const sessions = new Sessions(db, -1, -1);
-  const issued = sessions.login("admin", config.adminPassword);
+  const issued = await sessions.login("admin", config.adminPassword);
   assert.ok(issued);
   assert.equal(sessions.authenticate(issued.accessToken), null, "expired immediately");
   assert.ok(sessions.prune() >= 0);

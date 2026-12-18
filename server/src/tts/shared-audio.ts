@@ -843,8 +843,8 @@ export class SharedAudio {
     return Boolean(stat?.isFile() && audioFileIdentity(stat) === row.file_identity);
   }
 
-  /** Reserve the physical objects together. One transaction per response rather than two per 64 KiB.
-   * Each individual read still checks the live binding, file identity and lease deadline. */
+  /** Acquire, renew and release the response's leases in batches. Each read still checks
+   * the live binding, file identity and lease deadline. */
   async withMediaReader<T>(keys: SharedAudioKey[], parts: { hash: string }[],
     serve: (read: (index: number, start: number, end: number) => Promise<Buffer>) => Promise<T>): Promise<T> {
     const now = this.#now();
@@ -857,9 +857,20 @@ export class SharedAudio {
       this.#mediaReaders.set(lease, { id, hash, expires: now + this.#readLeaseMs });
       return lease;
     }));
+    // Backpressure can stall all reads, including those of later parts of the chapter.
+    const renew = setInterval(() => {
+      const at = this.#now();
+      try {
+        const renewed = this.#writeTransaction(() => leases.filter(lease => lease.renew()));
+        // Only advance local deadlines after the transaction commits.
+        for (const lease of renewed) this.#mediaReaders.get(lease)!.expires = at + this.#readLeaseMs;
+      } catch { /* Keep the previous deadlines if SQLite is busy. */ }
+    }, Math.max(1, Math.floor(this.#readLeaseMs / 3)));
+    renew.unref();
     try {
       return await serve((index, start, end) => this.readMedia(keys[index]!, parts[index]!.hash, start, end, leases[index]));
     } finally {
+      clearInterval(renew);
       this.#writeTransaction(() => {
         for (const lease of leases) {
           this.#mediaReaders.delete(lease);
@@ -879,6 +890,11 @@ export class SharedAudio {
     const reservation = held && this.#mediaReaders.get(held);
     if (held && (!reservation || reservation.id !== id || reservation.hash !== hash || reservation.expires <= now)) {
       throw new Error('audio_corrupt');
+    }
+    // A delayed timer may miss a renewal while the download is still progressing.
+    if (held && reservation && reservation.expires - now <= this.#readLeaseMs / 2) {
+      if (!held.renew()) throw new Error('audio_corrupt');
+      reservation.expires = now + this.#readLeaseMs;
     }
     const acquire = () => {
       const row = this.#currentMedia(key, id, hash);

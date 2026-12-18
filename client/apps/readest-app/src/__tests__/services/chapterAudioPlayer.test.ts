@@ -133,6 +133,21 @@ afterEach(() => {
 });
 
 describe('ChapterAudioPlayer', () => {
+  it('does not start native playback when paused before chapter preparation finishes', async () => {
+    const { player, audio, activity } = setupPlayer();
+    const controller = new AbortController();
+    player.pause();
+    const running = player.run(controller.signal);
+    expect(audio.play).not.toHaveBeenCalled();
+    expect(activity).not.toHaveBeenCalled();
+    expect(await player.resume()).toBe(true);
+    expect(audio.play).toHaveBeenCalledOnce();
+    audio.emit('playing');
+    expect(activity).toHaveBeenCalledOnce();
+    controller.abort();
+    await expect(running).rejects.toBe(controller.signal.reason);
+  });
+
   it('batches a hidden chapter from timeupdate even when no interval runs', async () => {
     const report = vi.fn<(batch: QualityBatch) => Promise<void>>().mockRejectedValue(new Error('offline'));
     let now = 0;

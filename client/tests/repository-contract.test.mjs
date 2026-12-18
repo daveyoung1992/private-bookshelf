@@ -89,6 +89,7 @@ test('publishes the Private Bookshelf own-protocol contract', () => {
   assert.deepEqual(ownContract.readingPlan.errors['409'], ['plan_changed', 'layout_mismatch']);
   assert.match(ownContract.managedTts.attemptUsage, /uncertain.*result unknown/i);
   assert.match(ownContract.managedTts.recovery, /bounded automatic retries/i);
+  assert.match(ownContract.managedTts.recovery, /never automatically resend an uncertain attempt, including after restart/i);
   assert.doesNotMatch(JSON.stringify(ownContract), /reconcile|redispatch/i);
 });
 

@@ -2,7 +2,7 @@ import '@/utils/polyfill';
 import Head from 'next/head';
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import {
-  ApiError, PrivateBookshelfApi, clearSession, loadHostConfig, loadSession, saveSession,
+  ApiError, PrivateBookshelfApi, loadHostConfig, loadSession,
   type AdminBook, type AdminUser, type BookCategory, type BookGroup, type ImportedBook,
 } from '@/services/privateBookshelf';
 import { AdminBooks, BookDetail, BookStatus, ManualBook, bookHref, type BookFilters } from '@/components/privateBookshelf/AdminBooks';
@@ -48,7 +48,6 @@ const resources = (route: string): AdminResource[] => {
     default: return [];
   }
 };
-const sessionId = (session: ReturnType<typeof loadSession>) => session?.loginId ?? session?.refreshToken ?? null;
 
 function errorMessage(failure: unknown, loading: boolean): AdminError {
   const status = failure instanceof ApiError ? failure.status : 0;
@@ -217,8 +216,8 @@ export default function AdminPage() {
       .then((caps) => { if (mounted) setSourceUrl(caps.source_url); }).catch(() => undefined);
     let identity: string | null | undefined;
     const syncSession = () => {
-      const session = loadSession();
-      const id = sessionId(session);
+      const session = loadHostConfig()?.baseUrl === host?.baseUrl ? loadSession() : null;
+      const id = session?.loginId ?? null;
       if (id === identity) return;
       identity = id;
       activeApi.current = null;
@@ -232,18 +231,14 @@ export default function AdminPage() {
         setError({ message: host ? '请返回书架，用管理员账号登录后进入后台。' : '尚未配置后台地址。' });
         return;
       }
-      let boundId = id;
-      let renewedToken: string | undefined;
+      let renewed = false;
       const readSignals = new WeakMap<Headers, AbortSignal>();
       const getSession = () => {
         const latest = loadSession();
-        return activeApi.current === client && sessionId(latest) === boundId ? latest : null;
+        return activeApi.current === client && latest?.loginId === id ? latest : null;
       };
-      const client = new PrivateBookshelfApi({ host, session: getSession, onSessionRefreshed: (latest) => {
-        if (!getSession()) return;
-        saveSession(latest);
-        identity = boundId = sessionId(latest);
-        renewedToken = latest.accessToken;
+      const client = new PrivateBookshelfApi({ host, session: loadSession, onSessionRefreshed: () => {
+        renewed = true;
       }, fetchImpl: async (input, init) => {
         const path = new URL(String(input)).pathname;
         const isAdmin = path.startsWith('/api/admin/') || path === '/api/tts/usage';
@@ -261,9 +256,9 @@ export default function AdminPage() {
         if ((isAdmin || isRenewal) && !getSession()) throw new DOMException('Session changed', 'AbortError');
         if (isRenewal && (response.status === 400 || response.status === 401 || response.status === 403)) deny(401);
         if (isAdmin && response.status === 403) deny(403);
-        if (isAdmin && response.status === 401 && renewedToken &&
-            new Headers(init?.headers).get('authorization') === `Bearer ${renewedToken}`) deny(401);
-        if (isAdmin && response.ok) renewedToken = undefined;
+        if (isAdmin && response.status === 401 && renewed &&
+            new Headers(init?.headers).get('authorization') === `Bearer ${getSession()?.accessToken}`) deny(401);
+        if (isAdmin && response.ok) renewed = false;
         return response;
       } });
       activeApi.current = client;
@@ -490,12 +485,8 @@ export default function AdminPage() {
         {error && <p role='alert' className='pbs-admin-message error'>{error.message}</p>}
         {notice && <p role='status' className='pbs-admin-message'>{notice}</p>}
         {error?.switchAccount && <button className='pbs-admin-button primary' type='button' onClick={async () => {
-          const id = sessionId(loadSession());
           try { await api?.logout(); }
-          finally {
-            if (sessionId(loadSession()) === id) clearSession();
-            window.location.assign('/readest/');
-          }
+          finally { window.location.assign('/readest/'); }
         }}>切换账号</button>}
         {api && error && !error.switchAccount && <button className='pbs-admin-button' type='button' disabled={writing || loading}
           onClick={() => void refresh(error.read ? [] : required)}>刷新管理数据</button>}

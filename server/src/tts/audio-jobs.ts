@@ -327,6 +327,7 @@ export class AudioJobs {
   readonly #db: DatabaseSync;
   readonly #cast: AudioJobCast;
   readonly #options: AudioJobOptions;
+  readonly #hasAttemptHistory: boolean;
   #started = false;
   #closed = false;
   #timer?: ReturnType<typeof setTimeout>;
@@ -336,6 +337,9 @@ export class AudioJobs {
     this.#db = db;
     this.#cast = cast;
     this.#options = options;
+    // Managed routing migrates the ledger before the scheduler starts. Standalone queues may omit it.
+    this.#hasAttemptHistory = db.prepare(`SELECT count(*) AS n FROM pragma_table_info('managed_tts_attempts')
+      WHERE name IN ('job_id', 'work_key')`).get()?.n === 2;
     db.exec(`
       CREATE TABLE IF NOT EXISTS audio_jobs (
         id TEXT PRIMARY KEY,
@@ -399,6 +403,9 @@ export class AudioJobs {
       migrateAudioJobPlans(db);
       this.#retireLegacyJobs();
       this.#recoverJobs(Date.now());
+      // Reconcile retries left by older workers once, including those paused before the upgrade.
+      this.#stopUncertainJobs(`j.status IN ('waiting', 'paused') AND j.retry_at IS NOT NULL
+        AND NOT (${LEGACY_WHOLE_BOOK})`);
     });
     if (options.autoStart !== false) this.startScheduler();
   }
@@ -719,8 +726,7 @@ export class AudioJobs {
     const segments = this.#db.prepare(`SELECT count(*) AS segments_total, coalesce(sum(completed), 0) AS segments_completed
       FROM audio_job_segments WHERE job_id = ?`).get(id) as Pick<AudioJobDto['progress'], 'segments_total' | 'segments_completed'>;
     const replacement = this.#replacement(id) ?? this.#planReplacement(id);
-    const dispatchCount = row.dispatch_work_key &&
-      this.#db.prepare("SELECT 1 FROM pragma_table_info('managed_tts_attempts') WHERE name = 'job_id'").get()
+    const dispatchCount = row.dispatch_work_key && this.#hasAttemptHistory
       ? Number(this.#db.prepare(`SELECT count(*) AS count FROM managed_tts_attempts
         WHERE book_id = ? AND job_id = ? AND work_key = ? AND dispatched_at IS NOT NULL`)
         .get(book_id, id, row.dispatch_work_key)?.count ?? 0) : 0;
@@ -767,13 +773,25 @@ export class AudioJobs {
       AND coalesce(automatic, 0) = 0 AND error IN ('reconciliation_required', 'redispatch_required')`).run(updatedAt);
   }
 
+  /** Match the latest dispatch, not an older uncertainty superseded by a manual retry. */
+  #stopUncertainJobs(condition: string, ...params: string[]): boolean {
+    if (!this.#hasAttemptHistory) return false;
+    const rows = this.#db.prepare(`SELECT j.id, a.error FROM audio_jobs j JOIN managed_tts_attempts a
+      ON a.rowid = (SELECT rowid FROM managed_tts_attempts
+        WHERE work_key = coalesce(j.attempt_work_key, j.dispatch_work_key) AND job_id = j.id
+          AND dispatched_at IS NOT NULL ORDER BY rowid DESC LIMIT 1)
+      WHERE ${condition} AND a.status = 'uncertain'`).all(...params);
+    for (const { id, error } of rows) {
+      const code = typeof error === 'string' && PROVIDER_FAILURES.has(error) ? error as TtsFailure : 'attempt_interrupted';
+      this.#finish(String(id), 'failed', code);
+    }
+    return rows.length > 0;
+  }
+
   #claim(): JobRow | undefined {
     return withImmediateTransaction(this.#db, () => {
       const now = Date.now();
-      if (audioTableExists(this.#db, 'managed_tts_attempts') &&
-        this.#db.prepare("SELECT 1 FROM pragma_table_info('managed_tts_attempts') WHERE name = 'work_key'").get()) {
-        recoverTtsPlanWork(this.#db, now);
-      }
+      if (this.#hasAttemptHistory) recoverTtsPlanWork(this.#db, now);
       this.#recoverJobs(now);
       const slots = this.#db.prepare('SELECT count(*) AS count FROM audio_jobs WHERE owner IS NOT NULL').get();
       if (Number(slots?.count) >= MAX_WORKERS) return;
@@ -782,7 +800,8 @@ export class AudioJobs {
         AND NOT EXISTS (SELECT 1 FROM audio_jobs held WHERE held.book_id = j.book_id AND held.owner IS NOT NULL)
         ORDER BY updated_at, rowid LIMIT 1`).get(now) as { id: string } | undefined;
       const id = manual?.id ?? this.#claimInventory(now);
-      if (!id) return;
+      // A pending dispatch can expire after startup. Only check the selected retry. Explicit retries clear retry_at.
+      if (!id || this.#stopUncertainJobs('j.id = ? AND j.retry_at IS NOT NULL', id)) return;
       this.#db.prepare(`UPDATE audio_jobs SET status = 'running', owner = ?, lease_until = ?,
         error = NULL, retry_at = NULL, finished_at = NULL, updated_at = ? WHERE id = ?`)
         .run(randomUUID(), now + LEASE_MS, new Date(now).toISOString(), id);
@@ -1660,7 +1679,8 @@ export class AudioJobs {
   #finish(id: string, status: 'ready' | 'failed', error: AudioJobErrorCode | null = null): void {
     const now = new Date().toISOString();
     const job = this.#db.prepare(`UPDATE audio_jobs SET status = ?, error = ?, updated_at = ?, retry_at = NULL, finished_at = ?,
-      owner = NULL, lease_until = NULL WHERE id = ? RETURNING *`).get(status, error, now, now, id) as JobRow | undefined;
+      attempt_started = 0, attempt_work_key = NULL, owner = NULL, lease_until = NULL WHERE id = ? RETURNING *`)
+      .get(status, error, now, now, id) as JobRow | undefined;
     if (job?.automatic && this.#isCurrentInventoryJob(job)) {
       this.#options.inventory?.finish(job.book_id, job.chapter_start, status, inventoryClip(job));
     }
@@ -1679,6 +1699,12 @@ export class AudioJobs {
       if (['content_changed', 'analysis_changed', 'cast_changed', 'cast_not_published', 'analysis_not_published', 'plan_changed', 'diff_stale'].includes(code)) {
         this.#discardStaging(job);
       }
+      // An in-flight pause must not turn a possibly charged send into a resumable task.
+      if (error instanceof TtsProviderError && (error.uncertain || error.delivery === 'unknown')) {
+        this.#finish(id, 'failed', error.code);
+        return;
+      }
+      if (job.attempt_started && this.#stopUncertainJobs('j.id = ?', id)) return;
       this.#retryFailure(job, code, wait);
     });
   }
@@ -1817,6 +1843,9 @@ function jobActions(job: JobRow): readonly AudioJobAction[] {
 
 type RetryWait = { code: AudioJobErrorCode; kind: 'wait' | 'retry'; retryAt?: string };
 
+const PROVIDER_FAILURES = new Set<string>(['rate_limit', 'quota', 'auth', 'unavailable', 'timeout', 'invalid_output',
+  'pronunciation_unsupported', 'invalid_input', 'invalid_request', 'voice_unavailable', 'model_unavailable'] satisfies TtsFailure[]);
+
 function renderFailure(error: unknown, attempted: boolean): { code: AudioJobErrorCode; wait?: RetryWait } {
   if (error instanceof AudioJobWait) {
     const { code, retryAt } = error;
@@ -1825,7 +1854,7 @@ function renderFailure(error: unknown, attempted: boolean): { code: AudioJobErro
   if (error instanceof TtsProviderError) {
     const { code, retryAt, uncertain } = error;
     if (!uncertain && (code === 'quota' || code === 'rate_limit')) return { code, wait: { code, retryAt, kind: 'wait' } };
-    const retryable = uncertain || code === 'unavailable' || code === 'timeout';
+    const retryable = error.delivery === 'not_sent' && (code === 'unavailable' || code === 'timeout');
     return { code, wait: retryable ? { code, retryAt, kind: 'retry' } : undefined };
   }
   const reason = (error as { code?: unknown } | null)?.code;

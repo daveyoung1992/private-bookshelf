@@ -8,29 +8,13 @@ import { loadHostConfig } from '@/services/privateBookshelf/config';
 import { cancelPreview } from '@/services/privateBookshelf/previewAudio';
 import { usePreviewClip } from './AdminTtsUi';
 import { BOOK_CAST_VOICE } from '@/services/privateBookshelf/PrivateBookshelfTTSClient';
-import { loadSession, saveSession } from '@/services/privateBookshelf/session';
+import { loadSession } from '@/services/privateBookshelf/session';
 import type { TTSVoicesGroup } from '@/services/tts';
 
 // Keep the preview bound to the login that opened this catalog, including across token rotation.
 function previewApi() {
   const host = loadHostConfig();
-  let login = loadSession();
-  if (!host || !login) return null;
-  const session = () => {
-    if (!login || loadHostConfig()?.baseUrl !== host.baseUrl) return null;
-    const current = loadSession();
-    if (!current) return null;
-    return login.loginId ? (current.loginId === login.loginId ? current : null)
-      : (current.refreshToken === login.refreshToken ? current : null);
-  };
-  return new PrivateBookshelfApi({
-    host, session,
-    onSessionRefreshed(next) {
-      if (!session()) throw new Error('Session changed');
-      saveSession(next);
-      login = next;
-    },
-  });
+  return host && loadSession() ? new PrivateBookshelfApi({ host, session: loadSession }) : null;
 }
 
 type ReaderVoicePickerProps = {

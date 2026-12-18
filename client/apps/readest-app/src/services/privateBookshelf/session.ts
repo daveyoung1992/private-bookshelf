@@ -6,6 +6,9 @@
  * No third-party reader token is ever accepted or distributed here.
  */
 
+import { sha256 } from '@noble/hashes/sha256';
+import { bytesToHex } from '@noble/hashes/utils';
+import { loadHostConfig } from './config';
 import type { PublicUser } from './types';
 
 const ACCESS_KEY = 'private-bookshelf:access-token';
@@ -17,39 +20,51 @@ export type Session = {
   accessToken: string;
   refreshToken: string;
   loginId?: string;
+  baseUrl?: string;
   accessExpiresAt?: number;
 };
 
-export function loadSession(storage?: Pick<Storage, 'getItem'>): Session | null {
-  if (!storage) {
-    if (typeof window === 'undefined') return null;
-    storage = window.localStorage;
-  }
-  try {
-    const raw = storage.getItem(SESSION_INFO_KEY);
-    if (raw) {
-      const session = JSON.parse(raw);
-      if (typeof session?.accessToken === 'string' && typeof session?.refreshToken === 'string') {
-        return session as Session;
-      }
-    }
-  } catch { /* legacy cached credentials can still be renewed on demand */ }
-  const accessToken = storage.getItem(ACCESS_KEY);
-  const refreshToken = storage.getItem(REFRESH_KEY);
-  return accessToken && refreshToken ? { accessToken, refreshToken } : null;
+type StoredSession = Session & { loginId: string };
+type SessionStore = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
+
+function removeLegacyKeys(storage: Pick<Storage, 'removeItem'>) {
+  storage.removeItem(ACCESS_KEY);
+  storage.removeItem(REFRESH_KEY);
 }
 
-export function saveSession(
-  session: Session,
-  storage?: Pick<Storage, 'setItem'>,
-): void {
-  if (!storage) {
-    if (typeof window === 'undefined') throw new Error('no storage available');
-    storage = window.localStorage;
-  }
-  storage.setItem(ACCESS_KEY, session.accessToken);
-  storage.setItem(REFRESH_KEY, session.refreshToken);
-  storage.setItem(SESSION_INFO_KEY, JSON.stringify(session));
+export function loadSession(storage?: SessionStore): StoredSession | null {
+  if (!storage && typeof window === 'undefined') return null;
+  try {
+    const store = storage ?? window.localStorage;
+    const raw = store.getItem(SESSION_INFO_KEY);
+    // Never fall back to stale split credentials if the authoritative entry is corrupt.
+    const session = raw === null ? {
+      accessToken: store.getItem(ACCESS_KEY), refreshToken: store.getItem(REFRESH_KEY),
+    } : JSON.parse(raw);
+    if (typeof session?.accessToken !== 'string' || !session.accessToken ||
+        typeof session.refreshToken !== 'string' || !session.refreshToken) return null;
+    const baseUrl = loadHostConfig(storage)?.baseUrl;
+    if (session.baseUrl && session.baseUrl !== baseUrl) return null;
+    if (typeof session.loginId !== 'string' || !session.loginId || session.baseUrl !== baseUrl) {
+      return saveSession(session, storage);
+    }
+    if (store.getItem(ACCESS_KEY) !== null || store.getItem(REFRESH_KEY) !== null) removeLegacyKeys(store);
+    return session;
+  } catch { return null; }
+}
+
+export function saveSession(session: Session, storage?: SessionStore): StoredSession {
+  if (!session.accessToken || !session.refreshToken) throw new Error('incomplete session');
+  const store = storage ?? window.localStorage;
+  const baseUrl = loadHostConfig(storage)?.baseUrl;
+  if (session.baseUrl && session.baseUrl !== baseUrl) throw new Error('service changed');
+  // Concurrent migrations of one legacy login must agree on its Web Lock name.
+  const loginId = typeof session.loginId === 'string' && session.loginId
+    ? session.loginId : bytesToHex(sha256(`private-bookshelf:login:${session.refreshToken}`));
+  const saved = { ...session, loginId, baseUrl };
+  store.setItem(SESSION_INFO_KEY, JSON.stringify(saved));
+  removeLegacyKeys(store);
+  return saved;
 }
 
 export function clearSession(storage?: Pick<Storage, 'removeItem'>): void {
@@ -57,8 +72,7 @@ export function clearSession(storage?: Pick<Storage, 'removeItem'>): void {
     if (typeof window === 'undefined') return;
     storage = window.localStorage;
   }
-  storage.removeItem(ACCESS_KEY);
-  storage.removeItem(REFRESH_KEY);
+  removeLegacyKeys(storage);
   storage.removeItem(SESSION_INFO_KEY);
   storage.removeItem(USER_KEY);
   if (typeof window !== 'undefined' && storage === window.localStorage) window.dispatchEvent(new Event('pbs:session'));

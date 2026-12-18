@@ -16,7 +16,7 @@ import {
   unregisterPrivateBookshelfBookIdResolver, unregisterPrivateBookshelfTTSClient,
 } from '@/services/privateBookshelf/registerTTSClient';
 import { loadHostConfig } from '@/services/privateBookshelf/config';
-import { loadCurrentUser, loadSession, saveSession } from '@/services/privateBookshelf/session';
+import { loadCurrentUser, loadSession } from '@/services/privateBookshelf/session';
 import {
   isReaderAccessDenied, PrivateReaderBook, privateReaderBooks, privateShelfUrl,
 } from '@/services/privateBookshelf/readerHost';
@@ -81,8 +81,8 @@ export default function ReaderHost({ bookId }: { bookId?: string } = {}) {
     setHistoryStatus(null);
     const id = bookId ?? new URLSearchParams(window.location.search).get('book');
     const host = loadHostConfig();
-    let session = loadSession();
-    if (!id || !/^[A-Za-z0-9_-]{1,64}$/.test(id) || !host || !session) {
+    const loginId = loadSession()?.loginId;
+    if (!id || !/^[A-Za-z0-9_-]{1,64}$/.test(id) || !host || !loginId) {
       setError('请从书架登录并打开一本书。');
       return;
     }
@@ -97,16 +97,12 @@ export default function ReaderHost({ bookId }: { bookId?: string } = {}) {
     let historyCheck: AbortController | undefined;
     let historyHidden = false;
     const inertElements = new Set<HTMLElement>();
-    const hasSession = () => {
-      if (loadHostConfig()?.baseUrl !== host.baseUrl || (loadCurrentUser()?.id ?? null) !== accountId) return false;
+    const getSession = () => {
+      if (loadHostConfig()?.baseUrl !== host.baseUrl || (loadCurrentUser()?.id ?? null) !== accountId) return null;
       const current = loadSession();
-      if (!current || !session) return false;
-      const sameLogin = current.loginId || session.loginId
-        ? Boolean(current.loginId && current.loginId === session.loginId)
-        : current.refreshToken === session.refreshToken;
-      if (sameLogin) session = current;
-      return sameLogin;
+      return current?.loginId === loginId ? current : null;
     };
+    const hasSession = () => !!getSession();
     const entryKeys = () => useReaderStore.getState().bookKeys.filter(key => key.startsWith(`${entry?.book.hash}-`));
     const stopSpeech = () => {
       if (speech.signal.aborted) return;
@@ -148,12 +144,7 @@ export default function ReaderHost({ bookId }: { bookId?: string } = {}) {
     };
     const api = new PrivateBookshelfApi({
       host,
-      session: () => hasSession() ? session : null,
-      onSessionRefreshed: (updated) => {
-        if (signal.aborted || !hasSession()) throw new ApiError(401, 'session changed');
-        saveSession(updated);
-        session = updated;
-      },
+      session: getSession,
       fetchImpl: async (input, init) => {
         if (signal.aborted || !hasSession()) throw new ApiError(401, 'session changed');
         const path = new URL(String(input)).pathname;
@@ -170,7 +161,7 @@ export default function ReaderHost({ bookId }: { bookId?: string } = {}) {
       },
     });
 
-    const qualityApi = new PrivateBookshelfApi({ host, session: () => hasSession() ? session : null });
+    const qualityApi = new PrivateBookshelfApi({ host, session: getSession });
     registerPrivateBookshelfBookIdResolver((bookHash) => privateReaderBooks.get(bookHash)?.bookId);
     registerPrivateBookshelfTTSClient(async ({ bookHash, bookId, bookKey, signal: startup, qualityIntent }) => {
       if (startup?.aborted || signal.aborted || historyHidden || !hasSession() ||

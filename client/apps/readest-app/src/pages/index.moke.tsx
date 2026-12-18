@@ -11,7 +11,7 @@ import { ShelfAccountLinks, ShelfSettings } from '@/components/privateBookshelf/
 import s from '@/components/privateBookshelf/Shelf.module.css';
 import {
   PrivateBookshelfApi, ApiError, loadHostConfig, saveHostConfig, loadSession, saveSession,
-  clearSession, saveCurrentUser, loadCurrentUser, type Book, type Capabilities, type PublicUser, type Session,
+  clearSession, saveCurrentUser, loadCurrentUser, type Book, type Capabilities, type PublicUser,
 } from '@/services/privateBookshelf';
 import { nowPlaying as getNowPlaying, useNowPlaying } from '@/services/privateBookshelf/playbackNavigation';
 import { isPrivateReader, privateReaderUrl, privateShelfUrl } from '@/services/privateBookshelf/readerHost';
@@ -33,15 +33,6 @@ function bookFromHash(hash: string): string | null {
   catch { return null; }
 }
 
-function isCurrentShelfSession(baseUrl: string, shelfSession: Session) {
-  if (loadHostConfig()?.baseUrl !== baseUrl) return false;
-  const current = loadSession();
-  if (!current) return false;
-  return shelfSession.loginId
-    ? shelfSession.loginId === current.loginId
-    : shelfSession.refreshToken === current.refreshToken;
-}
-
 export default function PrivateBookshelfHome() {
   const router = useRouter();
   const [stage, setStage] = useState<Stage>('loading');
@@ -60,7 +51,7 @@ export default function PrivateBookshelfHome() {
   const [categoryFilter, setCategoryFilter] = useState('');
   const [search, setSearch] = useState('');
   const [detailId, setDetailId] = useState<string | null>(null);
-  const [booksSession, setBooksSession] = useState<Session | null>(null);
+  const [loginId, setLoginId] = useState<string>();
   const [booksLoading, setBooksLoading] = useState(true);
   const [booksError, setBooksError] = useState('');
   const [booksAttempt, setBooksAttempt] = useState(0);
@@ -69,28 +60,16 @@ export default function PrivateBookshelfHome() {
   const searchField = useRef<HTMLInputElement>(null);
   const settingsDialog = useRef<HTMLDialogElement>(null);
   const nowPlaying = useNowPlaying();
-  const loginId = booksSession?.loginId;
-  const legacyLogin = loginId ? undefined : booksSession?.refreshToken;
 
   const getShelfSession = useCallback(() => {
-    if (loadHostConfig()?.baseUrl !== baseUrl) return null;
+    if (!loginId || loadHostConfig()?.baseUrl !== baseUrl) return null;
     const current = loadSession();
-    if (!current) return null;
-    return (loginId ? current.loginId === loginId : current.refreshToken === legacyLogin) ? current : null;
-  }, [baseUrl, loginId, legacyLogin]);
+    return current?.loginId === loginId ? current : null;
+  }, [baseUrl, loginId]);
 
-  const api = useMemo(() => {
-    if (!baseUrl) return null;
-    return new PrivateBookshelfApi({
-      host: { baseUrl },
-      session: getShelfSession,
-      onSessionRefreshed: (session) => {
-        if (!getShelfSession()) return;
-        saveSession(session);
-        setBooksSession(session);
-      },
-    });
-  }, [baseUrl, getShelfSession]);
+  const api = useMemo(() => baseUrl
+    ? new PrivateBookshelfApi({ host: { baseUrl }, session: getShelfSession })
+    : null, [baseUrl, getShelfSession]);
 
   useEffect(() => {
     const host = loadHostConfig();
@@ -101,7 +80,7 @@ export default function PrivateBookshelfHome() {
     setBaseUrl(host.baseUrl);
     setBaseUrlInput(host.baseUrl);
     const session = loadSession();
-    setBooksSession(session);
+    setLoginId(session?.loginId);
     if (session) setUser(loadCurrentUser());
     setStage(session ? 'ready' : 'login');
   }, []);
@@ -146,7 +125,7 @@ export default function PrivateBookshelfHome() {
       if (error instanceof ApiError && error.status === 401) {
         const currentSession = getShelfSession();
         if (!currentSession) return;
-        if (currentSession && currentSession.refreshToken !== attemptedSession?.refreshToken) {
+        if (currentSession.refreshToken !== attemptedSession?.refreshToken) {
           setBooksAttempt((attempt) => attempt + 1);
           return;
         }
@@ -154,7 +133,7 @@ export default function PrivateBookshelfHome() {
         clearSession();
         setUser(null);
         setBooks([]);
-        setBooksSession(null);
+        setLoginId(undefined);
         setLoginError('登录已过期，请重新登录。');
         setStage('login');
         return;
@@ -175,19 +154,19 @@ export default function PrivateBookshelfHome() {
 
   const coverScope = JSON.stringify(books.filter(book => book.has_cover).map(book => book.id).sort());
   const loadCover = useMemo<ShelfCoverLoader | undefined>(() => {
-    if (!api || (!loginId && !legacyLogin)) return undefined;
+    if (!api || !loginId) return undefined;
     // The loader identity also changes when the authorized cover set changes.
     return scopeShelfCover(async (id, signal) => {
       if (!getShelfSession()) return null;
       const blob = await api.bookCover(id, signal);
       return getShelfSession() ? blob : null;
     }, baseUrl, loginId);
-  }, [api, baseUrl, getShelfSession, loginId, legacyLogin, coverScope]);
+  }, [api, baseUrl, getShelfSession, loginId, coverScope]);
 
   useEffect(() => {
-    if (!booksSession) return;
+    if (!loginId) return;
     const syncSession = () => {
-      if (isCurrentShelfSession(baseUrl, booksSession)) return;
+      if (getShelfSession()) return;
       const nextHost = loadHostConfig()?.baseUrl ?? '';
       const session = loadSession();
       settingsDialog.current?.close();
@@ -197,7 +176,8 @@ export default function PrivateBookshelfHome() {
       setCategoryFilter('');
       setSearch('');
       setUser(session ? loadCurrentUser() : null);
-      setBooksSession(session);
+      setLoginId(session?.loginId);
+      if (!session) setLoginError('登录已失效，请重新登录。');
       setBooksLoading(true);
       if (nextHost !== baseUrl) {
         setCapabilities(null);
@@ -214,7 +194,7 @@ export default function PrivateBookshelfHome() {
       window.removeEventListener('storage', syncSession);
       window.removeEventListener('pbs:session', syncSession);
     };
-  }, [baseUrl, booksSession]);
+  }, [baseUrl, getShelfSession, loginId]);
 
   const recentKey = isPrivateReader && user ? `private-bookshelf:recent:${JSON.stringify([baseUrl, user.id])}` : '';
   useEffect(() => {
@@ -225,14 +205,18 @@ export default function PrivateBookshelfHome() {
     }
   }, [recentKey]);
 
-  const onLogout = () => {
-    void api?.logout();
+  const resetLogin = () => {
     settingsDialog.current?.close();
-    clearSession();
     setUser(null);
     setBooks([]);
-    setBooksSession(null);
+    setLoginId(undefined);
+    setLoginError('');
     setStage('login');
+  };
+
+  const onLogout = () => {
+    void api?.logout();
+    resetLogin();
   };
 
   const onSaveBaseUrl = (event: FormEvent<HTMLFormElement>) => {
@@ -245,9 +229,9 @@ export default function PrivateBookshelfHome() {
         setConnectionCheck((attempt) => attempt + 1);
         return;
       }
-      onLogout();
+      clearSession();
+      resetLogin();
       setPassphrase('');
-      setLoginError('');
       setCapabilities(null);
       if (document.getElementById('private-reader-policy')) {
         window.location.replace(privateShelfUrl);
@@ -266,9 +250,18 @@ export default function PrivateBookshelfHome() {
     setLoggingIn(true);
     try {
       const result = await api.login(username, passphrase);
-      saveSession(result.session);
-      saveCurrentUser(result.user);
-      setBooksSession(result.session);
+      if (loadHostConfig()?.baseUrl !== baseUrl) return;
+      let savedId: string | undefined;
+      try {
+        savedId = saveSession(result.session).loginId;
+        saveCurrentUser(result.user);
+      } catch {
+        if (savedId && loadSession()?.loginId === savedId) clearSession();
+        setLoginError('无法保存登录信息，请检查浏览器存储权限和可用空间后重新登录。');
+        return;
+      }
+      window.dispatchEvent(new Event('pbs:session'));
+      setLoginId(savedId);
       setUser(result.user);
       setPassphrase('');
       setCategoryFilter('');
@@ -276,8 +269,10 @@ export default function PrivateBookshelfHome() {
       setBooksLoading(true);
       setBooksError('');
       setStage('ready');
-    } catch {
-      setLoginError('登录失败，请检查账号与后台地址。');
+    } catch (error) {
+      setLoginError(error instanceof ApiError && error.status === 429
+        ? '登录尝试过于频繁，请稍后再试。'
+        : '登录失败，请检查账号与后台地址。');
     } finally {
       setLoggingIn(false);
     }
@@ -394,7 +389,7 @@ export default function PrivateBookshelfHome() {
               </>}
             </section>
           )}
-          {ready && detailId && api && booksSession && (
+          {ready && detailId && api && loginId && (
             <ShelfBookDetail key={detailId}
               bookId={detailId} api={api} loadCover={loadCover} readerHref={bookUrl(detailId)} resumeAvailable={isPrivateReader}
               nowPlaying={nowPlaying?.bookId === detailId ? nowPlaying : null} isCurrent={getShelfSession}

@@ -130,7 +130,17 @@ try {
   await page.getByRole('heading', { name: featured.title, exact: true }).waitFor();
   const secondTab = await context.newPage();
   await secondTab.goto(shelf.href);
-  await secondTab.getByRole('button', { name: '退出登录', exact: true }).click();
+  // An idle tab can outlive its access token. Sign-out must also close the
+  // server login, even if the local shelf has already cleared its state.
+  db.prepare("UPDATE sessions SET expires_at = 0 WHERE user_id = ? AND kind = 'access'").run(user.id);
+  const refreshCount = () => db.prepare("SELECT count(*) AS n FROM sessions WHERE user_id = ? AND kind = 'refresh'").get(user.id).n;
+  assert.equal(refreshCount(), 1);
+  const [logout] = await Promise.all([
+    secondTab.waitForResponse(response => response.url() === `${api}/api/auth/logout` && response.request().method() === 'POST'),
+    secondTab.getByRole('button', { name: '退出登录', exact: true }).click(),
+  ]);
+  assert.equal(logout.status(), 200);
+  assert.equal(refreshCount(), 0);
   await page.getByRole('heading', { name: '登录', exact: true }).waitFor();
   assert.equal(await page.getByRole('heading', { name: featured.title, exact: true }).count(), 0);
   await secondTab.close();

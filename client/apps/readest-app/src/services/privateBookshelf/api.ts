@@ -12,7 +12,7 @@ import { apiUrl, type HostConfig } from './config';
 import type { QualityBatch, QualityQuery, QualityReport, QualitySection } from './qualityTypes';
 import { openProgressiveAudio } from './progressiveAudio';
 import { capturePlaybackDiagnosticEmitter } from './playbackQuality';
-import { loadSession, type Session } from './session';
+import { clearSession, loadSession, saveSession, type Session } from './session';
 import { isRetryableStatus, isSafeToRetry, withRetry } from './retry';
 import { PCM_STREAM_FORMAT } from './types';
 import type {
@@ -171,16 +171,39 @@ function sessionFromResponse(body: SessionResponse, loginId?: string): Session {
 
 export class PrivateBookshelfApi {
   private readonly host: HostConfig;
-  private readonly getSession: () => Session | null;
+  private readonly readSession: () => Session | null;
+  private loginId?: string;
+  private stored: boolean;
   private readonly onSessionRefreshed?: (session: Session) => void;
   private readonly fetchImpl: typeof fetch;
   private refreshInFlight?: Promise<Session | null>;
 
   constructor(options: ApiClientOptions) {
     this.host = options.host;
-    this.getSession = options.session;
+    this.readSession = options.session;
+    this.stored = options.session === loadSession;
+    this.getSession();
     this.onSessionRefreshed = options.onSessionRefreshed;
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
+  }
+
+  // Bind at construction or on the first login, never on subsequent account switches.
+  private getSession(): Session | null {
+    const own = this.readSession();
+    if (!own || (this.loginId && own.loginId !== this.loginId)) return null;
+    if (!this.loginId && own.loginId) {
+      this.loginId = own.loginId;
+      // A view may supply a snapshot. Once bound to storage, never fall back to it.
+      this.stored ||= !!own.baseUrl || !!loadSession();
+    }
+    if (own.baseUrl && own.baseUrl !== this.host.baseUrl) return null;
+    return this.stored && this.readSession !== loadSession ? this.storedSession() : own;
+  }
+
+  private storedSession() {
+    const current = loadSession();
+    return current && current.loginId === this.loginId &&
+      (!current.baseUrl || current.baseUrl === this.host.baseUrl) ? current : null;
   }
 
   /** Run playback work only when this login has a stable cross-tab lock identity. */
@@ -212,12 +235,16 @@ export class PrivateBookshelfApi {
     if (init.body !== undefined && !headers.has('content-type')) {
       headers.set('content-type', 'application/json');
     }
-    const session = authenticated ? this.getSession() : null;
-    if (authenticated && session) headers.set('authorization', `Bearer ${session.accessToken}`);
+    let session: Session | null = null;
     const url = apiUrl(this.host, path, query);
     // `withRetry` sees the status by translating a retryable response into a
     // temporary ApiError; non-retryable responses pass straight through.
     const send = async (): Promise<Response> => {
+      session = authenticated ? this.getSession() : null;
+      if (authenticated && !session && (this.loginId || this.stored)) {
+        throw new ApiError(401, '请重新登录');
+      }
+      if (session) headers.set('authorization', `Bearer ${session.accessToken}`);
       const attemptResponse = await this.fetchImpl(url, { ...init, headers });
       if (isRetryableStatus(attemptResponse.status) && isSafeToRetry(init.method, path)) {
         throw new ApiError(attemptResponse.status, 'retryable');
@@ -256,18 +283,9 @@ export class PrivateBookshelfApi {
     if (!this.refreshInFlight) {
       const renew = async () => {
         const latest = this.getSession();
-        if (!latest) return null;
-        if (latest.refreshToken !== session.refreshToken) {
-          return latest.loginId && latest.loginId === session.loginId ? latest : null;
-        }
-        if (session.loginId) {
-          const shared = loadSession();
-          if (shared?.loginId === session.loginId && shared.refreshToken !== session.refreshToken) {
-            this.onSessionRefreshed?.(shared);
-            return shared;
-          }
-        }
-        return this.rotate(session);
+        if (!latest || latest.loginId !== session.loginId) return null;
+        if (latest.refreshToken !== session.refreshToken) return latest.loginId ? latest : null;
+        return this.rotate(latest);
       };
       const locks = typeof navigator === 'undefined' ? undefined : navigator.locks;
       const pending = locks && session.loginId
@@ -277,7 +295,8 @@ export class PrivateBookshelfApi {
         this.refreshInFlight = undefined;
       });
     }
-    return this.refreshInFlight;
+    const renewed = await this.refreshInFlight;
+    return renewed && this.getSession()?.refreshToken === renewed.refreshToken ? renewed : null;
   }
 
   private async rotate(session: Session): Promise<Session | null> {
@@ -286,11 +305,27 @@ export class PrivateBookshelfApi {
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ refresh_token: session.refreshToken }),
     });
-    if (!response.ok) return null;
-    const body = (await response.json()) as SessionResponse;
-    if (this.getSession()?.refreshToken !== session.refreshToken) return null;
+    const body: SessionResponse | null = response.ok ? await response.json().catch(() => null) : null;
+    // The view may have closed during rotation. Only the original login and
+    // exact token generation may be replaced or cleared.
+    const current = this.stored ? this.storedSession() : this.getSession();
+    if (current?.refreshToken !== session.refreshToken || current.loginId !== session.loginId) return null;
+    if (typeof body?.access_token !== 'string' || !body.access_token ||
+        typeof body.refresh_token !== 'string' || !body.refresh_token) {
+      if (this.stored && (response.ok || response.status === 401 || response.status === 403)) clearSession();
+      return null;
+    }
     const updated = sessionFromResponse(body, session.loginId);
-    this.onSessionRefreshed?.(updated);
+    if (this.stored) {
+      try { saveSession({ ...updated, baseUrl: current.baseUrl }); }
+      catch {
+        // The old refresh token was consumed. Never retry it or retain a second copy.
+        if (this.storedSession()?.refreshToken === session.refreshToken) clearSession();
+        throw new ApiError(401, '登录已失效，请重新登录。');
+      }
+    }
+    try { this.onSessionRefreshed?.(updated); }
+    catch (error) { if (!this.stored) throw error; }
     return updated;
   }
 
@@ -302,10 +337,12 @@ export class PrivateBookshelfApi {
   async logout(): Promise<void> {
     const session = this.getSession();
     if (!session) return;
+    // Invalidate all local clients immediately, before a later login can take over.
+    if (this.stored) clearSession();
     await this.fetchImpl(apiUrl(this.host, '/api/auth/logout'), {
-      method: 'POST',
+      method: 'POST', redirect: 'error',
       headers: { 'content-type': 'application/json', authorization: `Bearer ${session.accessToken}` },
-      body: '{}',
+      body: JSON.stringify({ refresh_token: session.refreshToken }),
     }).catch(() => undefined);
   }
 
@@ -425,6 +462,10 @@ export class PrivateBookshelfApi {
     });
     if (!response.ok) {
       const error = await apiError(response, 'synthesis failed', path);
+      // Legacy sessions lack an expiry. Renew for the next manual attempt only.
+      if (response.status === 401 && this.stored && session.accessExpiresAt === undefined) {
+        await this.refresh(session).catch(() => null);
+      }
       error.deliveryId = response.headers.get('x-pbs-delivery-id') ?? undefined;
       const retryAfter = response.headers.get('retry-after');
       if (retryAfter && /^\d+$/.test(retryAfter) && Number.isSafeInteger(Number(retryAfter) * 1000)) {

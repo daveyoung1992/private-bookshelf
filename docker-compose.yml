@@ -20,6 +20,7 @@ services:
       # Mandatory: refuse to start with the PoC default password.
       PBS_ADMIN_PASSWORD: ${PBS_ADMIN_PASSWORD:?set PBS_ADMIN_PASSWORD in your environment}
       PBS_CORS_ORIGINS: ${PBS_CORS_ORIGINS:-http://127.0.0.1:3001}
+      PBS_TRUSTED_PROXIES: ${PBS_TRUSTED_PROXIES:-}
       PBS_SOURCE_URL: ${PBS_SOURCE_URL:-}
       PBS_TTS_PROVIDER: ${PBS_TTS_PROVIDER:-disabled}
       PBS_AZURE_SPEECH_KEY: ${PBS_AZURE_SPEECH_KEY:-}

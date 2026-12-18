@@ -204,6 +204,10 @@ export class ChapterAudioPlayer {
   pause() {
     this.quality?.pause();
     this.desired = false;
+    // Record the pause even before playback starts (no 'pause' event fires
+    // on an already-paused element), so a long preparation pause still
+    // takes the reopen path on resume instead of trusting a stale lease.
+    this.pausedAt ??= Date.now();
     this.reconnect?.abort();
     this.media.cancelPreparation?.();
     this.player.pause();
@@ -398,6 +402,9 @@ export class ChapterAudioPlayer {
           this.observe();
           if (this.intervals.length > 0) notify('playing');
         }, 30_000);
+        // The user may have paused while the chapter session was opening.
+        // Keep the listeners installed and let resume() start the first play.
+        if (!this.desired) return;
         void player.play().catch(error => {
           if (this.desired && !this.active && !signal.aborted) {
             if (error?.name === 'NotAllowedError') {

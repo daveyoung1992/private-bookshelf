@@ -3,6 +3,8 @@
 本仓整体采用 **AGPL-3.0-only**（全文见 `LICENSE`）。本文件记录第三方代码来源、
 许可证与版权声明；`README.md`、`CONTRIBUTING.md` 说明项目边界。
 
+本仓吸收并调整了 [youngwawapro 的同项目分支](https://github.com/youngwawapro/private-bookshelf) 中的贡献。© youngwawapro，AGPL-3.0-only。听书与音频任务对应 `1ade90a`、`401a775`、`3ab2508`、`90ae16a`，登录与会话部分参考或改编自 `91be83e`、`d8af3ea`、`4e94a20`。
+
 状态更新（2026-11-26）：**已集成少量自有服务端 PoC 代码、移植了 TTS core
 的少量功能性片段，并把 Reader-only fork 按固定 commit vendored 到 `client/`**。
 完整复制范围、locked submodule commit 与偏差清单见 `client/PROVENANCE.md`。以下逐项记录。

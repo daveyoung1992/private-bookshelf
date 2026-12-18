@@ -8,6 +8,8 @@ export const CLOCK_UPDATE_MS = 250;
 const START_LEAD_SECONDS = 0.04;
 export const CLOCK_STALL_MS = 8_000;
 export const PLAY_CONFIRMATION_MS = 750;
+/** Error paths drain buffered audio first, but a pause must not hide the error forever. */
+export const PAUSED_DRAIN_TIMEOUT_MS = 10_000;
 
 export class AudioRecoveryError extends Error {
   readonly code = 'audio_recovery_failed';
@@ -28,6 +30,8 @@ export type ContinuousPlaybackInfo = {
 export type ClipEvents = {
   mark?: string;
   playing(read: () => AudioReading, decodeMs: number, firstStart: boolean): void;
+  /** Report an audible clip missed by the last tick, without restarting playback. */
+  settleStart?(): void;
   advance(playedMs: number): void;
   sample(): void;
   ended(natural: boolean): void;
@@ -38,7 +42,8 @@ export interface ContinuousPlayback {
   info(): ContinuousPlaybackInfo | null;
   append(audio: ArrayBuffer, localRate: boolean, gap: number, events: ClipEvents): Promise<boolean>;
   waitForCapacity(): Promise<void>;
-  drain(): Promise<void>;
+  /** Resolves true once empty; with a timeout, resolves false after that much paused time. */
+  drain(pausedTimeoutMs?: number): Promise<boolean>;
   afterPlayed(callback: () => void): void;
   pause(): void;
   resume(): Promise<boolean>;
@@ -261,12 +266,27 @@ export class ContinuousAudio implements ContinuousPlayback {
     }
   };
 
-  private async waitWhile(blocked: () => boolean) {
+  private async waitWhile(blocked: () => boolean, pausedTimeoutMs?: number): Promise<boolean> {
+    let pausedSince: number | undefined;
     while (!this.fallback && blocked()) {
       this.signal.throwIfAborted();
-      await new Promise<void>(resolve => this.waiters.add(resolve));
+      let waitMs: number | undefined;
+      if (pausedTimeoutMs !== undefined && this.paused) {
+        pausedSince ??= performance.now();
+        waitMs = pausedTimeoutMs - (performance.now() - pausedSince);
+        if (waitMs <= 0) return false;
+      } else pausedSince = undefined;
+      await new Promise<void>(resolve => {
+        const wake = () => { clearTimeout(timer); resolve(); };
+        const timer = waitMs === undefined ? undefined : setTimeout(() => {
+          this.waiters.delete(wake);
+          resolve();
+        }, waitMs);
+        this.waiters.add(wake);
+      });
     }
     this.signal.throwIfAborted();
+    return true;
   }
 
   async waitForCapacity() {
@@ -275,9 +295,9 @@ export class ContinuousAudio implements ContinuousPlayback {
     return this.fallback?.waitForCapacity();
   }
 
-  async drain() {
-    await this.waitWhile(() => !this.empty || this.paused);
-    return this.fallback?.drain();
+  async drain(pausedTimeoutMs?: number): Promise<boolean> {
+    if (!await this.waitWhile(() => !this.empty || this.paused, pausedTimeoutMs)) return false;
+    return this.fallback?.drain(pausedTimeoutMs) ?? true;
   }
 
   afterPlayed(callback: () => void) {
@@ -336,6 +356,7 @@ export class ContinuousAudio implements ContinuousPlayback {
     this.update();
     if (this.paused || this.disposed) return;
     this.freeze(audioOutputTime(this.context));
+    this.wake();
     if (notify) this.onState?.('paused');
   }
 
@@ -396,10 +417,19 @@ export class ContinuousAudio implements ContinuousPlayback {
     this.detachClock();
     this.signal.removeEventListener('abort', this.dispose);
     if (this.fallback) this.fallback.dispose();
-    else this.measure();
+    // A delayed timer may leave several rendered clips in the queue. Settle
+    // only audible time, without firing start callbacks or prefetching on stop.
+    const now = audioOutputTime(this.context);
     for (const clip of this.clips.splice(0)) {
+      const position = this.position(clip, now);
+      if (!clip.heard && position > 0) clip.events.settleStart?.();
+      if (position > clip.measured) this.advance(clip, now);
       this.unschedule(clip, true);
-      if (clip.heard) clip.events.ended(false);
+      if (!clip.heard && position <= 0) continue;
+      if (clip.heard) clip.events.sample();
+      const complete = position >= clip.buffer.duration;
+      clip.events.ended(complete);
+      if (complete) clip.afterPlayed?.();
     }
     this.wake();
   };

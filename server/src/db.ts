@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
-import { scryptSync, timingSafeEqual } from "node:crypto";
+import { scrypt, scryptSync, timingSafeEqual } from "node:crypto";
+import { promisify } from "node:util";
 import type { Config } from "./config.ts";
 import type {
   AccessScope,
@@ -18,12 +19,17 @@ export function hashPassword(password: string, salt = randomBytesHex()): string 
   return `scrypt$${salt}$${scryptSync(password, salt, 64).toString("hex")}`;
 }
 
-export function verifyPassword(password: string, stored: string): boolean {
-  const parts = stored.split("$");
-  if (parts.length !== 3 || parts[0] !== "scrypt") return false;
-  const expected = Buffer.from(parts[2], "hex");
-  const actual = scryptSync(password, parts[1], expected.length);
-  return expected.length === actual.length && timingSafeEqual(expected, actual);
+const scryptAsync = promisify(scrypt);
+
+export async function verifyPassword(password: string, stored?: string): Promise<boolean> {
+  const parts = stored?.split("$") ?? [];
+  const valid = parts.length === 3 && parts[0] === "scrypt" &&
+    parts[1].length > 0 && parts[1].length <= 128 && /^[0-9a-f]{128}$/i.test(parts[2]);
+  // Unknown accounts and malformed hashes incur the same scrypt work.
+  const salt = valid ? parts[1] : "0".repeat(32);
+  const expected = valid ? Buffer.from(parts[2], "hex") : Buffer.alloc(64);
+  const actual = await scryptAsync(password, salt, 64);
+  return timingSafeEqual(expected, actual) && valid;
 }
 
 function randomBytesHex(): string {

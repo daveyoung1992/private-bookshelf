@@ -20,6 +20,7 @@ const first = '一盏灯照着空站台。';
 const second = '站长把信放在桌上。';
 const wave = buildSineWav({ sampleRate: 24_000, durationMs: 1_500, frequencyHz: 440 });
 const calls = [];
+const releaseHeading = Promise.withResolvers();
 const releaseDelayedAudio = Promise.withResolvers();
 const abandonedRequest = Promise.withResolvers();
 const firstRequested = Promise.withResolvers();
@@ -29,6 +30,7 @@ const upstream = createServer(async (request, response) => {
   for await (const chunk of request) body.push(chunk);
   const { text } = JSON.parse(Buffer.concat(body).toString('utf8'));
   calls.push(text);
+  if (text === heading) await releaseHeading.promise;
   if (text === first) firstRequested.resolve();
   if (text === second) {
     secondRequested.resolve();
@@ -103,8 +105,20 @@ try {
   await reader.mouse.move(450, 732);
   const synth = (text) => reader.waitForRequest((request) => request.url() === `${api}/api/tts/speak`
     && request.method() === 'POST' && readAnchoredSpeech(db, request.postDataJSON()) === text);
-  const nextWhileHeadingPlays = synth(first);
+  const preparing = synth(heading);
   await button('Speak').click();
+  await preparing;
+  await button('暂停朗读').click();
+  await button('继续朗读').waitFor();
+  const prepared = reader.waitForResponse(response => response.url() === `${api}/api/tts/speak`
+    && response.request().method() === 'POST');
+  releaseHeading.resolve();
+  const response = await prepared;
+  assert.equal(response.status(), 200);
+  assert.equal(await response.finished(), null);
+  assert.equal(await reader.evaluate(() => window.prefetchAudio.started), 0);
+  const nextWhileHeadingPlays = synth(first);
+  await button('继续朗读').click();
   await nextWhileHeadingPlays;
   await firstRequested.promise;
   assert.deepEqual(await reader.evaluate(() => window.prefetchAudio), { started: 1, ended: 0, playing: 1 });
@@ -155,8 +169,9 @@ try {
     assert.notEqual(planRequests.at(-1).playback_id, planRequests[0].playback_id);
     assert.equal(Object.hasOwn(planRequests.at(-1), 'plan_revision_id'), false);
   }
-  console.log('[prefetch] PASS: one next block starts during playback, is used once, cancels on stop, and the reader can restart');
+  console.log('[prefetch] PASS: pause during preparation, resume without resynthesis, single lookahead, stop and restart');
 } finally {
+  releaseHeading.resolve();
   releaseDelayedAudio.resolve();
   await browser.close();
   await Promise.all([server, upstream].map((listener) => new Promise((resolve) => listener.close(resolve))));

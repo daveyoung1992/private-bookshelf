@@ -85,6 +85,7 @@ test('explains why the inventory is empty before the first publication', async (
 });
 
 test.each([
+  ['timeout', /重试前请核对供应商用量，避免重复扣费/],
   ['invalid_input', /合成的输入无效/],
   ['invalid_request', /供应商拒绝了合成请求/],
   ['voice_unavailable', /当前配音音色不可用/],

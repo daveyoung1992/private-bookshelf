@@ -18,7 +18,7 @@
 import type { TTSClient } from '../tts/TTSClient';
 import { PrivateBookshelfApi } from './api';
 import { loadHostConfig } from './config';
-import { loadSession, saveSession } from './session';
+import { loadSession } from './session';
 import { PrivateBookshelfTTSClient, type PlaybackQualityIntent } from './PrivateBookshelfTTSClient';
 
 export type PrivateBookshelfTTSBook = {
@@ -143,28 +143,8 @@ export function useDefaultPrivateBookshelfTTSClient(
   if (resolver) registerPrivateBookshelfBookIdResolver(resolver);
   registerPrivateBookshelfTTSClient(async (options) => {
     const host = loadHostConfig();
-    const initialSession = loadSession();
-    if (!host || !initialSession || !options.bookId) return null;
-
-    // Bind this client to the login it was created for instead of re-reading
-    // global storage on every request. An old view must never borrow a newer
-    // account's session (or write its refreshed tokens over that account).
-    let session = initialSession;
-    const api = new PrivateBookshelfApi({
-      host,
-      session: () => session,
-      onSessionRefreshed: (next) => {
-        const current = loadSession();
-        if (
-          current &&
-          current.accessToken === session.accessToken &&
-          current.refreshToken === session.refreshToken
-        ) {
-          saveSession(next);
-        }
-        session = next;
-      },
-    });
+    if (!host || !options.bookId || !loadSession()) return null;
+    const api = new PrivateBookshelfApi({ host, session: loadSession });
     const client = new PrivateBookshelfTTSClient(api, {
       bookId: options.bookId, contentVersion: options.contentVersion, qualityIntent: options.qualityIntent,
     });

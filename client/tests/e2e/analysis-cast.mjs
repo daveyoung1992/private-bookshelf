@@ -32,15 +32,16 @@ assert.ok(bookId);
 console.log('[p3] book', bookId);
 
 // 1) analysis worker: ensure -> ready, characters exist, cached for second user.
+const accessToken = () => page.evaluate(() => JSON.parse(localStorage.getItem('private-bookshelf:session-info')).accessToken);
 const ensure1 = await page.request.post(`http://127.0.0.1:8787/api/books/${bookId}/analysis:ensure`, {
-  headers: { authorization: `Bearer ${await page.evaluate(() => localStorage.getItem('private-bookshelf:access-token'))}` },
+  headers: { authorization: `Bearer ${await accessToken()}` },
   data: {},
 });
 const a = await ensure1.json();
 console.log('[p3] ensure', a.status, a.job_id, a.analyzer_version);
 assert.equal(a.status, 'ready');
 const analysisRes = await page.request.get(`http://127.0.0.1:8787/api/books/${bookId}/analysis`, {
-  headers: { authorization: `Bearer ${await page.evaluate(() => localStorage.getItem('private-bookshelf:access-token'))}` },
+  headers: { authorization: `Bearer ${await accessToken()}` },
 });
 const analysis = await analysisRes.json();
 assert.ok(analysis.characters.length >= 1);

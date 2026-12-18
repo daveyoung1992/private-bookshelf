@@ -41,6 +41,7 @@ import type { SharedAudio, SharedAudioKey } from './tts/shared-audio.ts';
 import type { ManagedSpeakRequest } from './tts/managed-router.ts';
 import { listTtsAttemptUsage, trackUnmanagedTtsAttempt, TtsUsageError, usageReport, usageSummary } from "./tts/usage.ts";
 import { AUDIT_ACTIONS, auditPage, auditReport, AuditQueryError, recordAudit } from "./audit.ts";
+import { attemptedUsernameFingerprint, clientIp, LoginGuard } from "./login-guard.ts";
 import { routeAdminTasks } from './admin-tasks.ts';
 import { routeAdminBookTasks } from './admin-book-tasks.ts';
 import { ReadingPlanError, type ReadingRange } from './tts/reading-plan.ts';
@@ -118,6 +119,7 @@ type Ctx = {
   url: URL;
   user: User | null;
   body: unknown;
+  loginGuard: LoginGuard;
 };
 
 /**
@@ -297,7 +299,8 @@ function withReaderBook<T>(ctx: Ctx, bookId: string, transaction: typeof withRea
   }
 }
 
-export function createHandler(ctxBase: Omit<Ctx, "req" | "res" | "url" | "user" | "body">) {
+export function createHandler(ctxBase: Omit<Ctx, "req" | "res" | "url" | "user" | "body" | "loginGuard">) {
+  const loginGuard = new LoginGuard();
   return async function handler(req: IncomingMessage, res: ServerResponse): Promise<void> {
     applyCors(req, res, ctxBase.config.corsOrigins);
     if (req.method === "OPTIONS") {
@@ -307,8 +310,11 @@ export function createHandler(ctxBase: Omit<Ctx, "req" | "res" | "url" | "user" 
     }
     try {
       const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
-      const user = ctxBase.sessions.authenticate(bearerToken(req.headers.authorization));
-      const ctx: Ctx = { ...ctxBase, req, res, url, user, body: {} };
+      // Logout only revokes a login family. Normal authentication would
+      // delete an expired access row before that family could be identified.
+      const isLogout = req.method === "POST" && url.pathname === "/api/auth/logout";
+      const user = isLogout ? null : ctxBase.sessions.authenticate(bearerToken(req.headers.authorization));
+      const ctx: Ctx = { ...ctxBase, req, res, url, user, body: {}, loginGuard };
       const importPath = /^\/api\/admin\/imports(?:\/([^/]+)(?:\/(preview|confirm))?)?$/.exec(url.pathname);
       if (importPath) {
         await routeImport(ctx, importPath[1], importPath[2]);
@@ -326,7 +332,7 @@ export function createHandler(ctxBase: Omit<Ctx, "req" | "res" | "url" | "user" 
       }
       if (req.method === "POST" || req.method === "PUT") {
         ctx.body = await readBody(req);
-        ctx.user = ctx.sessions.authenticate(bearerToken(req.headers.authorization));
+        if (!isLogout) ctx.user = ctx.sessions.authenticate(bearerToken(req.headers.authorization));
       }
       await route(ctx);
     } catch (error) {
@@ -1200,12 +1206,17 @@ async function route(ctx: Ctx): Promise<void> {
     const body = objectBody(ctx);
     const username = typeof body.username === "string" ? body.username : "";
     const password = typeof body.password === "string" ? body.password : "";
-    const result = ctx.sessions.login(username, password);
+    const ip = clientIp(req.socket.remoteAddress, req.headers, ctx.config.trustedProxies);
+    const attempt = await ctx.loginGuard.attempt(ip, username, () => ctx.sessions.login(username, password));
+    if ("retryAfter" in attempt) {
+      res.setHeader("Retry-After", attempt.retryAfter);
+      throw new HttpError(429, "too many login attempts");
+    }
+    const { result } = attempt;
     if (!result) {
-      const account = ctx.db.prepare('SELECT id, username FROM users WHERE username = ? COLLATE NOCASE')
-        .get(username) as { id: string; username: string } | undefined;
       recordAudit(ctx.db, {
-        actor_id: account?.id, actor_username: account?.username, action: AUDIT_ACTIONS.login, outcome: "failure",
+        action: AUDIT_ACTIONS.login, outcome: "failure",
+        detail: `attempted_username_sha256=${attemptedUsernameFingerprint(username).slice(0, 16)}`,
       });
       throw new HttpError(401, "invalid credentials");
     }
@@ -1225,7 +1236,10 @@ async function route(ctx: Ctx): Promise<void> {
   }
 
   if (path === "/api/auth/logout" && method === "POST") {
-    ctx.sessions.logout(bearerToken(req.headers.authorization));
+    const body = ctx.body;
+    const refreshToken = body && typeof body === "object" && "refresh_token" in body && typeof body.refresh_token === "string"
+      ? body.refresh_token : undefined;
+    ctx.sessions.logout(bearerToken(req.headers.authorization), refreshToken);
     json(res, 200, { ok: true });
     return;
   }

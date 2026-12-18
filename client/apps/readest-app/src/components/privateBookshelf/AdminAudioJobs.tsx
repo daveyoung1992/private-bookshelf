@@ -83,6 +83,8 @@ function JobState({ job }: { job: Job }) {
     </AdminStatus>
     {job.replacement && <><br /><small>目录第 {job.replacement.chapter_ordinal} 项换声重做 · {job.replacement.completed_segments} / {job.replacement.total_segments} 段</small></>}
     {reason && <><br /><small>{Object.hasOwn(reasons, reason) ? reasons[reason] : '任务暂时无法继续。'}</small></>}
+    {status === 'failed' && reason && ['timeout', 'unavailable', 'invalid_output', 'attempt_interrupted'].includes(reason) &&
+      <><br /><small>重试前请核对供应商用量，避免重复扣费。</small></>}
     {retries != null && <><br /><small>自动重试 {retries}{maxRetries != null ? ` / ${maxRetries}` : ''} 次</small></>}
     {retries == null && maxRetries != null && <><br /><small>最多自动重试 {maxRetries} 次</small></>}
     {job.dispatch_count != null && <><br /><small>实际派发 {job.dispatch_count} 次</small></>}

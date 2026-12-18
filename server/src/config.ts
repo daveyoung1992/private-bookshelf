@@ -1,3 +1,5 @@
+import { isIP, SocketAddress } from "node:net";
+
 /** Server configuration. Credentials only ever enter here, never in responses. */
 export type Config = {
   host: string;
@@ -16,6 +18,8 @@ export type Config = {
   analyzerVersion: string;
   /** Explicit allowlist of browser origins allowed to call this API. */
   corsOrigins: string[];
+  /** Direct proxy peers allowed to supply a reader IP for login throttling. */
+  trustedProxies: string[];
 };
 
 const num = (name: string, fallback: number): number => {
@@ -54,6 +58,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     ttsMonthlyCharLimit: num("PBS_TTS_MONTHLY_CHAR_LIMIT", 0),
     analyzerVersion: env.PBS_ANALYZER_VERSION?.trim() || "rules-1",
     corsOrigins,
+    trustedProxies: (env.PBS_TRUSTED_PROXIES ?? "").split(",").map((value) => value.trim()).filter(Boolean).map((value) => {
+      const ip = normalizeIp(value);
+      if (!ip) throw new Error("PBS_TRUSTED_PROXIES entries must be literal IP addresses");
+      return ip;
+    }),
   };
   if (provider === "azure" && (!config.azureSpeechKey || !config.azureSpeechRegion)) {
     throw new Error(
@@ -89,4 +98,12 @@ function parseOrigins(raw: string | undefined): string[] {
     }
   }
   return entries;
+}
+
+/** Canonicalize IPv6 and IPv4-mapped peers before comparing addresses. */
+export function normalizeIp(value: string | undefined): string | undefined {
+  const ip = value?.trim();
+  if (!ip || ip.includes("%") || !isIP(ip)) return undefined;
+  const address = new SocketAddress({ address: ip, family: isIP(ip) === 4 ? "ipv4" : "ipv6" }).address;
+  return address.startsWith("::ffff:") ? address.slice(7) : address;
 }

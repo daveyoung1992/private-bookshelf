@@ -44,6 +44,8 @@
       "refresh": "POST /api/auth/refresh",
       "logout": "POST /api/auth/logout"
     },
+    "logoutBody": "Optional JSON {refresh_token} for revoking the current login when its access token has expired. Never put credentials in URLs.",
+    "loginThrottle": "HTTP 429 with Retry-After in seconds. Wait before another login attempt.",
     "credentialsInLaunchUrl": false,
     "readerTokenDistribution": false
   },
@@ -239,7 +241,7 @@
     "singleVoice": "When capabilities.anchor_speech is true, the private Reader uses chapter_ordinal, source (text or heading), UTF-16 start and end, book_id and current content_version. The server resolves the text. Managed book playback does not accept client-provided text.",
     "nativeStream": "Enabled public Azure standalone voices may advertise stream_format pcm_s16le_24000_mono. POST /api/tts/stream requires the same chapter anchor, accepts at most 240 code points, and returns raw 24 kHz mono signed 16-bit little-endian PCM with X-PBS-Audio-Format. A manual restart begins at the failed sentence. No automatic retry.",
     "previews": "fixed server sentence; administrators may preview enabled group-only voices or hidden groups",
-    "recovery": "Uncertain attempts retain status uncertain (result unknown). The server recovers eligible work with bounded automatic retries."
+    "recovery": "Uncertain attempts retain status uncertain (result unknown). Never automatically resend an uncertain attempt, including after restart. The server may check inventory and use bounded automatic retries for eligible failures without an uncertain charge."
   },
   "readingPlan": {
     "capability": "capabilities.reading_plan_v1",

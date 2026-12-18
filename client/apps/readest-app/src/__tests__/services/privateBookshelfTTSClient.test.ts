@@ -16,7 +16,7 @@ import {
   useDefaultPrivateBookshelfTTSClient,
 } from '@/services/privateBookshelf/registerTTSClient';
 import { saveHostConfig } from '@/services/privateBookshelf/config';
-import { loadSession, saveSession } from '@/services/privateBookshelf/session';
+import { clearSession, loadSession, saveSession } from '@/services/privateBookshelf/session';
 import { TTSController } from '@/services/tts/TTSController';
 import type { TTSClient } from '@/services/tts/TTSClient';
 import { ApiError, PrivateBookshelfApi } from '@/services/privateBookshelf/api';
@@ -631,6 +631,120 @@ describe('PrivateBookshelfTTSClient', () => {
     expect(await client.resume()).toBe(true);
     await client.stop();
     expect(await client.pause()).toBe(false);
+  });
+
+  it('keeps speech paused during synthesis and plays the prepared audio on resume', async () => {
+    const ready = Promise.withResolvers<void>();
+    api.speak.mockImplementationOnce(async () => {
+      await ready.promise;
+      return { audio: wavBytes(), contentType: 'audio/x-wav' };
+    });
+    const client = makeClient();
+    await client.init();
+    const pending = client.speak('准备中暂停。', new AbortController().signal).next();
+    await vi.waitFor(() => expect(api.speak).toHaveBeenCalledOnce());
+    expect(await client.pause()).toBe(true);
+    ready.resolve();
+    await vi.waitFor(() => expect(createAudio).toHaveBeenCalledOnce());
+    expect(fakeAudio.play).not.toHaveBeenCalled();
+    expect(await client.resume()).toBe(true);
+    expect(fakeAudio.play).toHaveBeenCalledOnce();
+    fakeAudio.finish();
+    expect((await pending).value?.code).toBe('end');
+    // Resume replays the prepared audio; it never re-synthesizes (no double billing).
+    expect(api.speak).toHaveBeenCalledOnce();
+  });
+
+  it('sounds prepared speech when resumed before synthesis finishes', async () => {
+    const ready = Promise.withResolvers<void>();
+    api.speak.mockImplementationOnce(async () => {
+      await ready.promise;
+      return { audio: wavBytes(), contentType: 'audio/x-wav' };
+    });
+    const client = makeClient();
+    await client.init();
+    const pending = client.speak('准备中恢复。', new AbortController().signal).next();
+    await vi.waitFor(() => expect(api.speak).toHaveBeenCalledOnce());
+    expect(await client.pause()).toBe(true);
+    expect(await client.resume()).toBe(true);
+    ready.resolve();
+    await vi.waitFor(() => expect(fakeAudio.play).toHaveBeenCalledOnce());
+    fakeAudio.finish();
+    expect((await pending).value?.code).toBe('end');
+    expect(api.speak).toHaveBeenCalledOnce();
+  });
+
+  it('surfaces a synthesis error that lands while paused during preparation', async () => {
+    const ready = Promise.withResolvers<void>();
+    api.speak.mockImplementationOnce(async () => {
+      await ready.promise;
+      throw new Error('synthesis failed');
+    });
+    const client = makeClient();
+    await client.init();
+    const pending = client.speak('准备中出错。', new AbortController().signal).next();
+    await vi.waitFor(() => expect(api.speak).toHaveBeenCalledOnce());
+    expect(await client.pause()).toBe(true);
+    ready.resolve();
+    expect((await pending).value?.code).toBe('error');
+    expect(api.speak).toHaveBeenCalledOnce();
+    expect(await client.pause()).toBe(false);
+  });
+
+  it('never sounds the previous book after a switch stops preparation-paused speech', async () => {
+    const ready = Promise.withResolvers<void>();
+    api.speak.mockImplementationOnce(async () => {
+      await ready.promise;
+      return { audio: wavBytes(), contentType: 'audio/x-wav' };
+    });
+    const client = makeClient('book-1');
+    await client.init();
+    const pending = client.speak('旧书准备中。', new AbortController().signal).next();
+    await vi.waitFor(() => expect(api.speak).toHaveBeenCalledOnce());
+    expect(await client.pause()).toBe(true);
+    // Switching books stops speech on the old client first.
+    await client.stop();
+    ready.resolve();
+    await pending;
+    expect(fakeAudio.play).not.toHaveBeenCalled();
+    // A stray resume after the switch must not resurrect the old book's audio.
+    expect(await client.resume()).toBe(false);
+    expect(fakeAudio.play).not.toHaveBeenCalled();
+    // The new book/chapter takes over cleanly and sounds immediately.
+    const next = client.speak('新书第一句。', new AbortController().signal).next();
+    await vi.waitFor(() => expect(fakeAudio.play).toHaveBeenCalledOnce());
+    fakeAudio.finish();
+    expect((await next).value?.code).toBe('end');
+  });
+
+  it('a long preparation pause does not block the next chapter from taking over', async () => {
+    const ready = Promise.withResolvers<void>();
+    api.speak.mockImplementationOnce(async () => {
+      await ready.promise;
+      return { audio: wavBytes(), contentType: 'audio/x-wav' };
+    });
+    const client = makeClient('book-1');
+    await client.init();
+    const pending = client.speak('长暂停准备中。', new AbortController().signal).next();
+    await vi.waitFor(() => expect(api.speak).toHaveBeenCalledOnce());
+    expect(await client.pause()).toBe(true);
+    const now = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now + 10 * 60_000);
+    try {
+      ready.resolve();
+      await vi.waitFor(() => expect(createAudio).toHaveBeenCalledOnce());
+      expect(fakeAudio.play).not.toHaveBeenCalled();
+      // Abandon the long-paused sentence; the next chapter must sound at once,
+      // unaffected by the stale pause intent.
+      await client.stop();
+      await pending;
+      const next = client.speak('新章第一句。', new AbortController().signal).next();
+      await vi.waitFor(() => expect(fakeAudio.play).toHaveBeenCalledOnce());
+      fakeAudio.finish();
+      expect((await next).value?.code).toBe('end');
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   it('plays the same response through WebAudio when the media element is blocked', async () => {
@@ -1526,6 +1640,29 @@ describe('PrivateBookshelfTTSClient', () => {
     expect(createAudio).not.toHaveBeenCalled();
   });
 
+  it('reports the rendered last clip before completion when stop precedes the clock callback', async () => {
+    vi.useFakeTimers();
+    const { context } = mockBufferedContext();
+    context.decodeAudioData.mockResolvedValue({ duration: 1 });
+    const { client, castApi, castMark, onAudioStarted } = await makeCastClient(true);
+    castApi.speakBookCast.mockResolvedValueOnce({ audio: wavBytes(), contentType: 'audio/wav', cacheHit: true })
+      .mockResolvedValueOnce({ audio: wavBytes(), contentType: 'audio/wav', cacheHit: false });
+    const pending = client.speakBookCast([castMark(1), castMark(1, 1)], new AbortController().signal, vi.fn()).next();
+    await vi.advanceTimersByTimeAsync(0);
+    context.currentTime = 0.54;
+    await vi.advanceTimersByTimeAsync(540);
+    context.currentTime = 2.05;
+    await client.stop();
+    await pending;
+    await vi.advanceTimersByTimeAsync(0);
+    const reports = castApi.updateBookCastActivity.mock.calls.map(([, payload]) => payload);
+    expect(reports.filter(report => report.clip).map(report => report.cache_hit)).toEqual([true, false]);
+    expect(reports.at(-1)).toMatchObject({ state: 'completed', played_ms: 1000, cache_hit: false });
+    expect(reports.reduce((total, report) => total + report.played_ms, 0)).toBe(2000);
+    expect(onAudioStarted).toHaveBeenCalledOnce();
+    expect(castApi.speakBookCast).toHaveBeenCalledTimes(2);
+  });
+
   it('prefetches one cast clip on playing and counts it only when it starts', async () => {
     const { client, castApi, castMark, onAudioStarted } = await makeCastClient();
     const firstPlay = Promise.withResolvers<void>();
@@ -2032,9 +2169,9 @@ describe('Reader book hash -> server book id resolver', () => {
     expect(factory).not.toHaveBeenCalled();
   });
 
-  it('binds the default client to the session active at creation, not a later account', async () => {
+  it.each(['rotate', 'switch', 'logout', 'host'])('checks the default client login before speech (%s)', async (change) => {
     saveHostConfig('https://shelf.example');
-    saveSession({ accessToken: 'token-a', refreshToken: 'refresh-a' });
+    const initial = saveSession({ accessToken: 'token-a', refreshToken: 'refresh-a' });
     const contentVersion = 'a'.repeat(64);
     const calls: { url: string; auth: string | null; body?: BodyInit | null }[] = [];
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -2062,8 +2199,11 @@ describe('Reader book hash -> server book id resolver', () => {
     expect(client).not.toBeNull();
     expect(calls[0]?.auth).toBe('Bearer token-a');
 
-    // Another account logs in after this view created its client.
-    saveSession({ accessToken: 'token-b', refreshToken: 'refresh-b' });
+    if (change === 'logout') clearSession();
+    else if (change === 'host') saveHostConfig('https://other.example');
+    else saveSession({ accessToken: 'token-b', refreshToken: 'refresh-b',
+      loginId: change === 'rotate' ? initial.loginId : 'other' });
+    const before = calls.length;
     const codes: string[] = [];
     for await (const event of client!.speak(
       '<speak>旧视图测试</speak>',
@@ -2072,11 +2212,16 @@ describe('Reader book hash -> server book id resolver', () => {
     )) {
       codes.push(event.code);
     }
-    expect(codes).toEqual(['end']);
-    const speakCall = calls.find((call) => call.url.endsWith('/api/tts/speak'));
-    expect(speakCall?.auth).toBe('Bearer token-a');
-    expect(JSON.parse(speakCall?.body as string)).toMatchObject({ content_version: contentVersion });
-    expect(loadSession()?.accessToken).toBe('token-b');
+    if (change === 'rotate') {
+      expect(codes).toEqual(['end']);
+      const speakCall = calls.find((call) => call.url.endsWith('/api/tts/speak'));
+      expect(speakCall?.auth).toBe('Bearer token-b');
+      expect(JSON.parse(speakCall?.body as string)).toMatchObject({ content_version: contentVersion });
+    } else {
+      expect(codes).toEqual(['error']);
+      expect(calls).toHaveLength(before);
+    }
+    if (change === 'switch') expect(loadSession()?.accessToken).toBe('token-b');
   });
 });
 
