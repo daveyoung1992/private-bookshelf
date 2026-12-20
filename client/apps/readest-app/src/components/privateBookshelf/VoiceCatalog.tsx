@@ -81,7 +81,7 @@ const providerNames = new Map([
   ['mock', 'Mock'],
 ]);
 
-function languageName(language: string) {
+export function languageName(language: string) {
   if (!language) return '';
   const code = language.replaceAll('_', '-');
   if (/^(zh(-hans)?(-cn)?|cmn(-cn)?)$/i.test(code)) return '普通话';
@@ -435,22 +435,29 @@ export function VoiceCatalog({
             筛选
           </Button>
         </div>}
-        {rolePicker && mode === 'book' && <div className='vc-fields vc-role-fields'>
-          {fields.map((key, index) => (
-            <Select
-              key={key}
-              aria-label={filters[key]}
-              value={selected[key]}
-              onChange={(event) => {
-                onFilterChange?.();
-                setSelected((previous) => ({ ...previous, [key]: event.target.value }));
-              }}
-            >
-              <option value=''>全部{filters[key]}</option>
-              {filterOptions[index]?.map((label) => <option key={label} value={label}>{label}</option>)}
-            </Select>
-          ))}
-        </div>}
+        {rolePicker && mode === 'book' && <>
+          <div className='vc-tools vc-role-tools'>
+            <Button type='button' aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+              <LuSlidersHorizontal size={16} aria-hidden='true' />筛选
+            </Button>
+          </div>
+          {expanded && <div className='vc-fields vc-role-fields'>
+            {fields.map((key, index) => (
+              <Select
+                key={key}
+                aria-label={filters[key]}
+                value={selected[key]}
+                onChange={(event) => {
+                  onFilterChange?.();
+                  setSelected((previous) => ({ ...previous, [key]: event.target.value }));
+                }}
+              >
+                <option value=''>全部{filters[key]}</option>
+                {filterOptions[index]?.map((label) => <option key={label} value={label}>{label}</option>)}
+              </Select>
+            ))}
+          </div>}
+        </>}
         {expanded && (
           <div className='vc-fields'>
             {fields.map((key, index) => (

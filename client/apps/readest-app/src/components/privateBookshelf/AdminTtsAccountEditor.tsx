@@ -9,6 +9,7 @@ import { ProviderFlag, ProviderRefresh } from './AdminProviderUi';
 import { ttsGenders, ttsVisibility } from './AdminTtsGroupEditor';
 import { AdminTtsFeedback, AdminTtsPreviewButton, TtsDialog, TtsLink, TtsPreviewVoice, TtsProgress, TtsRows, TtsSearch, ttsAccountHref, ttsBillingLabel, ttsGroupHref, useTtsListPosition, useTtsSearch, type PreviewStatus } from './AdminTtsUi';
 import { AdminVoiceTags } from './AdminVoiceTags';
+import { languageName } from './VoiceCatalog';
 
 const providerLabels = {
   azure: 'Azure Speech', qwen: 'Qwen TTS', fish: 'Fish Audio', speechify: 'Speechify', mock: 'Mock',
@@ -323,7 +324,7 @@ export function AdminTtsVoiceCatalog({ api, voices, accounts, disabled, activePr
       <section className='pbs-admin-panel pbs-admin-stack'>
         <div className='pbs-tts-spread'><strong>{selected.label}</strong><AdminStatus active={selected.available}>{selected.status}</AdminStatus></div>
         {selected.account && <TtsLink title='来自合成账号' sub={selected.account.label} href={ttsAccountHref(selected.account.id)} />}
-        <small>{selected.language} · {ttsGenders[selected.gender]} · {selected.formats.join('、')}</small>
+        <small>{languageName(selected.language)} · {ttsGenders[selected.gender]} · {selected.formats.join('、')}</small>
         {visibility(selected)}
         <small>停用或限制使用前会先核对影响，已有录音不变。</small>
       </section>
@@ -344,7 +345,7 @@ export function AdminTtsVoiceCatalog({ api, voices, accounts, disabled, activePr
       </TtsSearch>
       {filters && <DisclosurePanel className='pbs-admin-toolbar'>
         <Select aria-label='筛选语言' value={language} onChange={(event) => { onStop?.(); filter({ language: event.target.value }); }}>
-          <option value=''>全部语言</option>{languages.map((item) => <option key={item}>{item}</option>)}
+          <option value=''>全部语言</option>{languages.map((item) => <option key={item} value={item}>{languageName(item)}</option>)}
         </Select>
         <Select aria-label='筛选供应商' value={provider} onChange={(event) => { onStop?.(); filter({ provider: event.target.value }); }}>
           <option value=''>全部供应商</option>{providers.map((item) => <option key={item}>{ttsProviderLabel(item)}</option>)}
