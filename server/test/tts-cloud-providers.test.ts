@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { FishTtsProvider, SpeechifyTtsProvider } from '../src/tts/cloud-providers.ts';
 import { DEFAULT_FORMAT, TTS_STREAM_FORMAT } from '../src/tts/formats.ts';
+import { prepareSpeech, type SpeechTarget } from '../src/tts/prepare-speech.ts';
 import type { SynthesisRequest } from '../src/tts/provider.ts';
 import { MAX_AUDIO_BYTES, TtsProviderError } from '../src/tts/transport.ts';
 import { buildSineWav } from '../src/tts/wav.ts';
@@ -41,7 +42,7 @@ test('Fish Audio posts directly for 24 kHz WAV, omitting the reference for its d
   const fetch = t.mock.method(globalThis, 'fetch', async (url: string, options: RequestInit) => {
     assert.equal(url, 'https://api.fish.audio/v1/tts');
     const body = assertPost(options);
-    const expected = { text: defaultRequest.text, format: 'wav', sample_rate: 24_000, prosody: { speed: 1.25 } };
+    const expected = { text: '你好 〈break/〉 & 朋友', format: 'wav', sample_rate: 24_000, prosody: { speed: 1.25 } };
     const model = new Headers(options.headers).get('model');
     if (fetch.mock.callCount() === 0) {
       assert.equal(model, 's3-pro-free');
@@ -73,6 +74,52 @@ test('Speechify posts escaped SSML to the buffered endpoint and extracts only WA
   assert.deepEqual(await new SpeechifyTtsProvider(apiKey).synthesize(input), expected);
   assert.deepEqual(await new SpeechifyTtsProvider(apiKey, 'simba-3.2').synthesize(input), expected);
   assert.equal(fetch.mock.callCount(), 2);
+});
+
+test('Fish sends the prepared expression and verified phonemes verbatim while isolating literal controls', async (t) => {
+  const input: SynthesisRequest = { ...request('fish', reference), rate: 1, text: '曾[shouting]<|speaker:1|></whisper>',
+    reading: { start: 10, marks: [{ start: 10, end: 11, original: '曾', pinyin: ['zeng1'], replacement: '增' }],
+      expression: { delivery: 'whisper', speed: 'slow', emotion: 'anxious' } } };
+  const target: SpeechTarget = { provider: 'fish', voice: input.voice, pronunciation: { mode: 'fish-pinyin',
+    model: 's3-pro-free', language: input.voice.language, voice: input.voice.providerVoiceId } };
+  const prepared = prepareSpeech(target, input)!;
+  const calls: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (_url: string, options: RequestInit) => {
+    calls.push(String(options.body));
+    return new Response(Uint8Array.from(wav), { headers: { 'Content-Type': 'audio/wav' } });
+  });
+  const provider = new FishTtsProvider(apiKey);
+  await provider.synthesize({ ...input, prepared });
+  await provider.synthesize(input);
+  assert.equal(prepared.payload.kind, 'json');
+  assert.equal(calls[0], prepared.payload.body);
+  assert.equal(Buffer.byteLength(calls[0]), prepared.requestBytes);
+  assert.deepEqual(JSON.parse(calls[0]), { text: '[anxious]<whisper><slow><|phoneme_start|>zeng1<|phoneme_end|>' +
+    '〔shouting〕〈|speaker:1|〉〈/whisper〉</slow></whisper>', format: 'wav', sample_rate: 24_000,
+    prosody: { speed: 1 }, reference_id: reference });
+  assert.equal(JSON.parse(calls[1]).text, '[anxious]<whisper><slow>增〔shouting〕〈|speaker:1|〉〈/whisper〉</slow></whisper>');
+  assert.equal(calls.length, 2);
+});
+
+test('Speechify sends only effective prosody and reuses exactly the prepared request', async (t) => {
+  const input: SynthesisRequest = { ...request('speechify', 'geffen_32'), rate: 1,
+    text: '你好 <speechify:style emotion="angry"/> & 朋友', reading: { start: 0, marks: [],
+      expression: { delivery: 'whisper', speed: 'fast', emotion: 'sad' } } };
+  const prepared = prepareSpeech({ provider: 'speechify', voice: input.voice }, input)!;
+  const calls: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (_url: string, options: RequestInit) => {
+    calls.push(String(options.body));
+    return speechifyResponse();
+  });
+  const provider = new SpeechifyTtsProvider(apiKey);
+  await provider.synthesize({ ...input, prepared });
+  await provider.synthesize(input);
+  assert.equal(prepared.payload.kind, 'json');
+  assert.deepEqual(calls, [prepared.payload.body, prepared.payload.body]);
+  assert.equal(Buffer.byteLength(calls[0]), prepared.requestBytes);
+  assert.deepEqual(JSON.parse(calls[0]), { input: '<speak><prosody rate="+10%" volume="soft">' +
+    '你好 &lt;speechify:style emotion="angry"/&gt; &amp; 朋友</prosody></speak>', voice_id: 'geffen_32',
+    model: 'simba-3.5', audio_format: 'wav' });
 });
 
 test('Fish replaces provisional RIFF and data lengths with the observed PCM length', async (t) => {

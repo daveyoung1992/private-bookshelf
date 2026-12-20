@@ -1,22 +1,26 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import type { AiChapter } from './ai-provider.ts';
+import { dialogueTargets, parseDialogueTags } from './dialogue-cues.ts';
+import { normalizeExpression, type ExpressionRange } from '../tts/expression.ts';
 
-export const readingStructureVersion = 1;
+export const readingStructureVersion = 2;
+export const legacyReadingStructureVersion = 1;
 export type ReadingSource = 'heading' | 'text';
 export type ReadingBreak = { source: ReadingSource; offset: number; kind: 'pause' | 'sentence' };
 export type ReadingPronunciation = {
   source: ReadingSource; start: number; end: number; original: string;
   pinyin: string[]; replacement: string | null; origin?: string;
 };
-export type ReadingHints = { breaks: ReadingBreak[]; pronunciations: ReadingPronunciation[]; status: string };
+export type ReadingHints = { breaks: ReadingBreak[]; pronunciations: ReadingPronunciation[]; expressions?: ExpressionRange[]; legacyReady?: boolean; status: string };
 export type ReadingPassage = { id: number; start: number; text: string; before: string; after: string };
-export type ReadingInput = { index: number; digest: string; sourceDigest: string; heading: string | null; passages: ReadingPassage[] };
+export type ReadingInput = { dialogueSlices?: import('./dialogue-cues.ts').DialogueSlice[]; index: number; digest: string; sourceDigest: string; heading: string | null; passages: ReadingPassage[] };
 export type ReadingChunk = {
   index: number; digest: string; sourceDigest: string;
   ranges: Array<{ source: ReadingSource; start: number; end: number }>;
   breaks: Array<ReadingBreak & { start: number; quote: string }>;
   pronunciations: ReadingPronunciation[];
+  expressions?: ExpressionRange[];
   status: 'ready' | 'pending';
   diagnostics: { missing: number; invalid: number; rejected: number; unverifiedReplacements: number };
 };
@@ -66,9 +70,21 @@ export function readingSourceDigest(chapter: AiChapter): string {
   return readingDigest([chapter.title, chapter.text]);
 }
 
+export function readingContext(text: string, offset: number, direction: -1 | 1): string {
+  let edge = offset;
+  for (let n = 0; n < 80 && edge + (direction === -1 ? -1 : 0) >= 0 && edge < text.length + (direction === -1 ? 1 : 0); n++) {
+    const unit = text.charCodeAt(edge + (direction === -1 ? -1 : 0));
+    const paired = direction === -1
+      ? unit >= 0xdc00 && unit <= 0xdfff && text.charCodeAt(edge - 2) >= 0xd800 && text.charCodeAt(edge - 2) <= 0xdbff
+      : (text.codePointAt(edge) ?? 0) > 0xffff;
+    edge += direction * (paired ? 2 : 1);
+  }
+  return direction === -1 ? text.slice(edge, offset) : text.slice(offset, edge);
+}
+
 const segmenter = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
 function boundaries(text: string, start: number, end: number, segments = segmenter.segment(text)): boolean {
-  return start >= 0 && end <= text.length && start < end && text.slice(start, end).isWellFormed()
+  return Number.isSafeInteger(start) && Number.isSafeInteger(end) && start >= 0 && end <= text.length && start < end && text.slice(start, end).isWellFormed()
     && segments.containing(start)?.index === start && (end === text.length || segments.containing(end)?.index === end);
 }
 
@@ -76,10 +92,50 @@ function object(value: unknown): Record<string, unknown> | null {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null;
 }
 
-export function parseReading(value: unknown, chapter: AiChapter, input: ReadingInput): ReadingChunk {
-  const reading = object(value);
+function inputRanges(input: ReadingInput): ReadingChunk['ranges'] {
   const ranges: ReadingChunk['ranges'] = input.passages.map((p) => ({ source: 'text', start: p.start, end: p.start + p.text.length }));
   if (input.heading) ranges.unshift({ source: 'heading', start: 0, end: input.heading.length });
+  return ranges;
+}
+
+// Identical anchors can contribute complementary dimensions and multiple descriptions. Conflicting
+// dimensions and ambiguous overlapping anchors have no reliable single interpretation.
+function mergeExpressions(items: ExpressionRange[]): ExpressionRange[] {
+  const groups = new Map<string, ExpressionRange[]>();
+  for (const item of items) {
+    const key = `${item.start}:${item.end}`;
+    const group = groups.get(key) ?? [];
+    group.push(item);
+    groups.set(key, group);
+  }
+  const merged = [...groups.values()].flatMap((group): ExpressionRange[] => {
+    const { start, end } = group[0];
+    const fields = new Map<string, Set<unknown>>();
+    for (const item of group) {
+      for (const [key, value] of Object.entries(item.expression)) {
+        const values = fields.get(key) ?? new Set();
+        values.add(value);
+        fields.set(key, values);
+      }
+    }
+    const expression = normalizeExpression(Object.fromEntries([...fields].flatMap(([key, values]) =>
+      values.size === 1 ? [[key, [...values][0]]] : [])));
+    if (!expression) return [];
+    const evidence = [...new Map(group.flatMap((item) => item.evidence ?? []).map((span) => [`${span.start}:${span.end}`, span])).values()]
+      .sort((a, b) => a.start - b.start || a.end - b.end);
+    return [{ start, end, expression, ...(evidence.length ? { evidence } : {}), origin: group[0].origin }];
+  }).sort((a, b) => a.start - b.start || a.end - b.end);
+  let previousEnd = -1;
+  return merged.filter((item, i) => {
+    const overlaps = previousEnd > item.start || (merged[i + 1]?.start ?? Infinity) < item.end;
+    previousEnd = Math.max(previousEnd, item.end);
+    return !overlaps;
+  });
+}
+
+export function parseReading(value: unknown, chapter: AiChapter, input: ReadingInput): ReadingChunk {
+  const reading = object(value);
+  const ranges = inputRanges(input);
   const diagnostics = { missing: Number(value === undefined), invalid: 0, rejected: 0, unverifiedReplacements: 0 };
   const result: ReadingChunk = { index: input.index, digest: input.digest, sourceDigest: input.sourceDigest,
     ranges, breaks: [], pronunciations: [], status: 'pending', diagnostics };
@@ -87,20 +143,24 @@ export function parseReading(value: unknown, chapter: AiChapter, input: ReadingI
   const bodySegments = segmenter.segment(chapter.text);
   const headingSegments = segmenter.segment(chapter.title);
   const passages = new Map(input.passages.map((passage) => [passage.id, passage]));
-  const locate = (entry: Record<string, unknown>, cross: boolean) => {
+  const locate = (entry: Record<string, unknown>, cross: boolean, evidence = false) => {
     const { source, passage, quote, occurrence } = entry;
     if ((source !== 'heading' && source !== 'text') || typeof quote !== 'string' || !quote || !quote.trim()
       || quote.length > 500 || /[\p{Cc}\p{Cf}]/u.test(quote) || !Number.isSafeInteger(occurrence) || (occurrence as number) < 1) return null;
-    const part = source === 'heading' ? (passage === 0 && input.heading ? { start: 0, text: input.heading, after: '' } : null)
+    const part = source === 'heading' ? (passage === 0 && input.heading ? { start: 0, text: input.heading, before: '', after: '' } : null)
       : passages.get(passage as number);
     if (!part) return null;
-    const text = part.text + (cross ? part.after : '');
+    const region = evidence ? entry.region ?? 'text' : 'text';
+    if (region !== 'before' && region !== 'text' && region !== 'after') return null;
+    const anchor = part[region];
+    const text = region === 'before' ? part.before + part.text + part.after
+      : region === 'after' ? part.after : part.text + (cross ? part.after : '');
     let offset = -1;
     for (let n = 0; n < (occurrence as number); n++) {
       offset = text.indexOf(quote, offset + 1);
-      if (offset < 0 || offset >= part.text.length) return null;
+      if (offset < 0 || offset >= anchor.length) return null;
     }
-    const start = part.start + offset;
+    const start = part.start + (region === 'before' ? -part.before.length : region === 'after' ? part.text.length : 0) + offset;
     const end = start + quote.length;
     const original = source === 'heading' ? chapter.title : chapter.text;
     if (original.slice(start, end) !== quote || !boundaries(original, start, end, source === 'heading' ? headingSegments : bodySegments)) return null;
@@ -139,7 +199,38 @@ export function parseReading(value: unknown, chapter: AiChapter, input: ReadingI
       pinyin: entry.pinyin.map(normalizePinyin), replacement: null, origin: 'ai' });
     return true;
   });
-  if (!diagnostics.invalid && !diagnostics.rejected) result.status = 'ready';
+  if (Array.isArray(reading?.expressions)) {
+    const expressions: ExpressionRange[] = [];
+    const targets = dialogueTargets(input);
+    parseEach(reading.expressions, (entry) => {
+      if (Object.hasOwn(entry, 'id') || Object.hasOwn(entry, 'tags')) {
+        if (typeof entry.id !== 'number' || !Number.isSafeInteger(entry.id)) return false;
+        const target = targets[entry.id - 1];
+        const tagged = parseDialogueTags(entry.tags);
+        if (!target || !tagged) return false;
+        const { start, end } = target;
+        if (!boundaries(chapter.text, start, end, bodySegments) || chapter.text.slice(start, end) !== target.text) return false;
+        if (!Object.keys(tagged).length) return true;
+        expressions.push({ start, end, expression: tagged, evidence: [{ start, end }], origin: 'ai' });
+        return true;
+      }
+      const span = locate(entry, false);
+      const expression = normalizeExpression(entry.expression);
+      if (!span || span.source !== 'text' || (entry.region !== undefined && entry.region !== 'text')
+        || !expression || !Array.isArray(entry.evidence)
+        || !entry.evidence.length || entry.evidence.length > 12) return false;
+      const evidence = entry.evidence.map((value: unknown) => {
+        const anchor = object(value);
+        return anchor && anchor.source === 'text' ? locate(anchor, true, true) : null;
+      });
+      if (evidence.some((item) => !item)) return false;
+      expressions.push({ start: span.start, end: span.end, expression,
+        evidence: evidence.map((item) => ({ start: item!.start, end: item!.end })), origin: 'ai' });
+      return true;
+    });
+    result.expressions = mergeExpressions(expressions);
+  } else if (reading?.expressions !== undefined) diagnostics.invalid++;
+  if (!diagnostics.invalid && !diagnostics.rejected && result.expressions !== undefined) result.status = 'ready';
   return result;
 }
 
@@ -147,7 +238,8 @@ export type BookVersion = { book_id: string; content_version: number; content_ha
 export type ReadingProducer = BookVersion & { id: string; base_analysis_id: string | null };
 export type ReadingTaskKind = 'analysis' | 'supplement';
 export type ReadingChapter = AiChapter & { content_hash: string };
-export type ReadingHintRow = { id: string; chunk_index: number; hints_json: string; status: string };
+export type ReadingHintRow = { id: string; chunk_index: number; hints_json: string; status: string; structure_version: number;
+  task_kind: ReadingTaskKind; job_id: string; provenance_json: string };
 
 /** A generated reader file adds a heading. Native EPUB already carries its visible title in text. */
 export function withReadingHeading<T extends AiChapter>(db: DatabaseSync, book: BookVersion, chapter: T): T {
@@ -184,38 +276,71 @@ export function initReadingHints(db: DatabaseSync): void {
 }
 
 export function saveReadingCheckpoint(db: DatabaseSync, kind: ReadingTaskKind, task: ReadingProducer,
-  chapterId: string, chunk: ReadingChunk, accountId: string, modelId: string): void {
-  db.prepare(`INSERT INTO tts_reading_checkpoints (task_kind, task_id, chapter_id, chunk_index, input_digest,
-    structure_version, book_id, result_json, account_id, model_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+  chapterId: string, chunk: ReadingChunk, accountId: string, modelId: string): boolean {
+  return Boolean(db.prepare(`INSERT INTO tts_reading_checkpoints (task_kind, task_id, chapter_id, chunk_index, input_digest,
+    structure_version, book_id, result_json, account_id, model_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(task_kind, task_id, chapter_id, chunk_index, input_digest, structure_version) DO UPDATE SET
+      result_json = excluded.result_json, account_id = excluded.account_id, model_id = excluded.model_id
+    WHERE json_extract(tts_reading_checkpoints.result_json, '$.index') IS NOT excluded.chunk_index
+      OR json_extract(tts_reading_checkpoints.result_json, '$.digest') IS NOT excluded.input_digest
+      OR json_extract(tts_reading_checkpoints.result_json, '$.sourceDigest') IS NOT json_extract(excluded.result_json, '$.sourceDigest')
+      OR json_extract(tts_reading_checkpoints.result_json, '$.ranges') IS NOT json_extract(excluded.result_json, '$.ranges')`)
     .run(kind, task.id, chapterId, chunk.index, chunk.digest, readingStructureVersion,
-      task.book_id, JSON.stringify(chunk), accountId, modelId);
+      task.book_id, JSON.stringify(chunk), accountId, modelId).changes);
+}
+
+export function matchesReadingInput(chunk: ReadingChunk, input: ReadingInput): boolean {
+  return chunk.index === input.index && chunk.digest === input.digest && chunk.sourceDigest === input.sourceDigest
+    && JSON.stringify(chunk.ranges) === JSON.stringify(inputRanges(input));
 }
 
 export function readReadingCheckpoint(db: DatabaseSync, kind: ReadingTaskKind, taskId: string, chapterId: string,
-  input: Pick<ReadingInput, 'index' | 'digest'>) {
+  input: ReadingInput) {
   const row = db.prepare(`SELECT result_json, account_id, model_id FROM tts_reading_checkpoints
     WHERE task_kind = ? AND task_id = ? AND chapter_id = ? AND chunk_index = ? AND input_digest = ? AND structure_version = ?`)
     .get(kind, taskId, chapterId, input.index, input.digest, readingStructureVersion) as
     { result_json: string; account_id: string; model_id: string } | undefined;
-  return row && { chunk: JSON.parse(row.result_json) as ReadingChunk, accountId: row.account_id, modelId: row.model_id };
+  if (!row) return;
+  const chunk = JSON.parse(row.result_json) as ReadingChunk;
+  if (matchesReadingInput(chunk, input)) return { chunk, accountId: row.account_id, modelId: row.model_id };
+}
+
+// A v1 result can establish reading marks by its original text and owned ranges.
+// Expression coverage requires the current structure and input identity.
+export function readLegacyReadingCheckpoint(db: DatabaseSync, kind: ReadingTaskKind, taskId: string, chapter: ReadingChapter, input: ReadingInput) {
+  const rows = db.prepare(`SELECT result_json, account_id, model_id FROM tts_reading_checkpoints WHERE task_kind = ? AND task_id = ?
+    AND chapter_id = ? AND chunk_index = ? AND structure_version = ? ORDER BY rowid DESC`)
+    .all(kind, taskId, chapter.id, input.index, legacyReadingStructureVersion);
+  for (const row of rows) {
+    const chunk = JSON.parse(row.result_json as string) as ReadingChunk;
+    if (!matchesReadingInput({ ...chunk, digest: input.digest }, input)) continue;
+    const { breaks, pronunciations } = readVerifiedHints(chapter, { ...chunk, expressions: undefined });
+    return { chunk: { ...chunk, digest: input.digest, breaks, pronunciations, expressions: undefined, status: 'pending' as const },
+      accountId: row.account_id as string, modelId: row.model_id as string };
+  }
 }
 
 export function saveReadingHint(db: DatabaseSync, kind: ReadingTaskKind, task: ReadingProducer,
-  chapter: ReadingChapter, chunk: ReadingChunk, provenance: object): void {
+  chapter: ReadingChapter, chunk: ReadingChunk, provenance: object, structureVersion = readingStructureVersion): void {
+  if (structureVersion === readingStructureVersion && Array.isArray(chunk.expressions)) {
+    const expressions = readVerifiedHints(chapter, chunk).expressions!;
+    chunk = { ...chunk, expressions: mergeExpressions(expressions),
+      status: expressions.length === chunk.expressions.length ? chunk.status : 'pending' };
+  }
   db.prepare(`INSERT OR IGNORE INTO tts_reading_hints (id, book_id, content_version, content_hash, chapter_ordinal,
     base_analysis_id, task_kind, job_id, chapter_hash, chunk_index, input_digest, structure_version,
     hints_json, provenance_json, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
     .run(randomUUID(), task.book_id, task.content_version, task.content_hash, chapter.ordinal, task.base_analysis_id,
-      kind, task.id, chapter.content_hash, chunk.index, chunk.digest, readingStructureVersion,
+      kind, task.id, chapter.content_hash, chunk.index, chunk.digest, structureVersion,
       JSON.stringify(chunk), JSON.stringify(provenance), chunk.status);
 }
 
 export function readingHintRows(db: DatabaseSync, book: BookVersion, chapter: ReadingChapter, analysisId: string | null): ReadingHintRow[] {
-  return db.prepare(`SELECT id, chunk_index, hints_json, status FROM tts_reading_hints
+  return db.prepare(`SELECT id, chunk_index, hints_json, status, structure_version, task_kind, job_id, provenance_json FROM tts_reading_hints
     WHERE book_id = ? AND content_version = ? AND content_hash = ? AND chapter_ordinal = ? AND chapter_hash = ?
-      AND base_analysis_id IS ? AND structure_version = ? ORDER BY rowid`)
+      AND base_analysis_id IS ? AND structure_version IN (?, ?) ORDER BY rowid`)
     .all(book.book_id, book.content_version, book.content_hash, chapter.ordinal, chapter.content_hash,
-      analysisId, readingStructureVersion) as ReadingHintRow[];
+      analysisId, legacyReadingStructureVersion, readingStructureVersion) as ReadingHintRow[];
 }
 
 /** Revision IDs are valid only for a completed chapter of their originating job and book version. */
@@ -231,12 +356,27 @@ export function hasReadingAnalysisChapter(db: DatabaseSync, book: BookVersion, c
 export function readVerifiedHints(chapter: ReadingChapter, chunk: ReadingChunk) {
   const text = (source: ReadingSource) => source === 'heading' ? chapter.title : chapter.text;
   const validSource = (source: ReadingSource) => source === 'text' || (source === 'heading' && chapter.independentHeading !== false);
+  const bodySegments = segmenter.segment(chapter.text);
+  const owned = chunk.ranges.filter((range) => range.source === 'text' && Number.isSafeInteger(range.start)
+    && Number.isSafeInteger(range.end) && range.start >= 0 && range.end <= chapter.text.length && range.start < range.end);
+  const contextRanges = owned.map(({ start, end }) => ({ start: start - readingContext(chapter.text, start, -1).length,
+    end: end + readingContext(chapter.text, end, 1).length }));
   return {
     breaks: chunk.breaks.filter((item) => validSource(item.source)
       && boundaries(text(item.source), item.start, item.offset) && text(item.source).slice(item.start, item.offset) === item.quote),
     pronunciations: chunk.pronunciations.filter((item) => validSource(item.source)
       && boundaries(text(item.source), item.start, item.end) && text(item.source).slice(item.start, item.end) === item.original
       && validateReading(item.original, item.pinyin, item.replacement)),
+    expressions: Array.isArray(chunk.expressions) ? chunk.expressions.flatMap((item): ExpressionRange[] => {
+      const expression = normalizeExpression(item?.expression);
+      if (!expression || !boundaries(chapter.text, item.start, item.end, bodySegments)
+        || !owned.some((range) => range.start <= item.start && range.end >= item.end)
+        || !Array.isArray(item.evidence) || !item.evidence.length || !item.evidence.every((span) =>
+          span && boundaries(chapter.text, span.start, span.end, bodySegments)
+          && contextRanges.some((range) => range.start <= span.start && range.end >= span.end))) return [];
+      return [{ start: item.start, end: item.end, expression, evidence: item.evidence.map(({ start, end }) => ({ start, end })),
+        origin: 'ai' }];
+    }) : undefined,
   };
 }
 
@@ -257,22 +397,36 @@ export function getReadingHints(db: DatabaseSync, bookId: string, ordinal: numbe
   if (!hasReadingAnalysisChapter(db, book, chapter, analysisId)) return empty;
   withReadingHeading(db, book, chapter);
   const digest = readingSourceDigest(chapter);
-  const chunks = readingHintRows(db, book, chapter, analysisId).map((row) => JSON.parse(row.hints_json) as ReadingChunk)
-    .filter((chunk) => chunk.sourceDigest === digest);
+  const chunks = readingHintRows(db, book, chapter, analysisId).map((row) => {
+    const chunk = JSON.parse(row.hints_json) as ReadingChunk;
+    const current = row.structure_version === readingStructureVersion;
+    return { current, legacyReady: !current && chunk.status === 'ready', chunk: current ? chunk : { ...chunk, expressions: undefined, status: 'pending' as const } };
+  }).filter(({ chunk }) => chunk.sourceDigest === digest);
   if (!chunks.length) return empty;
   const breaks = new Map<string, ReadingBreak>();
   const pronunciations = new Map<string, ReadingPronunciation>();
-  const completed = new Set(chunks.filter((chunk) => chunk.status === 'ready').map((chunk) => chunk.digest));
-  for (const chunk of chunks) {
+  const activeChunks = new Map<number, { current: boolean; chunk: ReadingChunk }>();
+  for (const { current, chunk } of chunks) {
     const verified = readVerifiedHints(chapter, chunk);
     for (const { source, offset, kind } of verified.breaks) breaks.set(JSON.stringify([source, offset, kind]), { source, offset, kind });
     for (const item of verified.pronunciations) pronunciations.set(JSON.stringify([item.source, item.start, item.end, item.pinyin]), item);
+    const previous = activeChunks.get(chunk.index);
+    // Prefer the current structure and input. Once an input is complete, an incomplete attempt of
+    // that same input cannot replace it. Retain the old pronunciation and break suggestions above.
+    if ((!current && previous?.current) || (previous?.current === current && previous.chunk.digest === chunk.digest
+      && previous.chunk.status === 'ready' && chunk.status !== 'ready')) continue;
+    activeChunks.set(chunk.index, { current, chunk: { ...chunk, expressions: verified.expressions } });
   }
+  const active = [...activeChunks.values()].map(({ chunk }) => chunk);
+  const expressionChunks = active.filter((chunk) => chunk.expressions !== undefined);
   // Resolve overlaps with the manual and dictionary candidates together, so that a lower-priority
   // suggestion cannot remove a candidate that would survive after applying the overrides.
   return {
     breaks: [...breaks.values()].sort((a, b) => a.source.localeCompare(b.source) || a.offset - b.offset),
     pronunciations: [...pronunciations.values()].sort((a, b) => a.source.localeCompare(b.source) || a.start - b.start || a.end - b.end),
-    status: chunks.some((chunk) => !completed.has(chunk.digest)) ? 'partial' : 'ready',
+    ...(expressionChunks.length ? { expressions: mergeExpressions(expressionChunks.flatMap((chunk) => chunk.expressions!)) } : {}),
+    // A v1 plan can be complete for pronunciation while awaiting optional expression analysis.
+    ...(chunks.every(item => item.legacyReady) && { legacyReady: true }),
+    status: active.some((chunk) => chunk.status !== 'ready') ? 'partial' : 'ready',
   };
 }

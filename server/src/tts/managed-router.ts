@@ -18,6 +18,8 @@ import {
 import { prepareSpeech, type Prepared, type PronunciationCapability, type SpeechMeter, type SpeechReading } from './prepare-speech.ts';
 import { ttsModelBilling } from './managed-settings.ts';
 
+import { expressionReasons } from './expression.ts';
+
 export { ManagedTtsRoutingError } from './plan-work.ts';
 
 export type ManagedRoutingStrategy = 'order' | 'smart' | 'rotate' | 'usage' | 'pace' | 'weight' | 'fast' | 'manual' | 'free';
@@ -76,6 +78,7 @@ export type ManagedSpeakRequest = Omit<SynthesisRequest, 'voice' | 'prepared'> &
   admin?: boolean;
   /** Only server-resolved book assignments can select a hidden group. */
   castAssigned?: boolean;
+  castTarget?: { publicationId: string; characterId: string };
   preferredVoiceId?: string;
   keepVoice?: boolean;
   excludedVoiceId?: string;
@@ -96,6 +99,8 @@ export type ManagedRouterOptions<Account extends ManagedRoutingAccount = Managed
   synthesize(account: Account, request: SynthesisRequest, signal?: AbortSignal): Promise<SynthesisResult>;
   synthesizeStream?(account: Account, request: SynthesisRequest, signal: AbortSignal): Promise<SynthesisStreamResult>;
   now?: () => number;
+  memberFilter?: (publicationId: string, characterId: string, targetId: string) =>
+    ((voice: ManagedRoutingVoice, free: boolean) => boolean) | undefined;
   officialQuota?: ConstructorParameters<typeof TtsQuota>[1];
   /** Grace after an immediate dispatch before background may take a single-slot shared account. */
   immediateGraceMs?: number;
@@ -103,6 +108,9 @@ export type ManagedRouterOptions<Account extends ManagedRoutingAccount = Managed
 
 export type ManagedSynthesisResult = SynthesisResult & {
   actualVoiceId: string; accountId: string; storageAllowed: boolean;
+  actualVoiceLabel?: string;
+  appliedExpression?: Prepared['appliedExpression'];
+  expressionReasons?: string[];
   recoveredFromInventory?: true;
   source?: TtsAttemptSource; budget?: TtsAttemptBudget;
   renderDigest?: string; appliedDigest?: string; unresolvedCount?: number; modelKey?: string; attemptId?: string;
@@ -422,7 +430,12 @@ export class ManagedTtsRouter<Account extends ManagedRoutingAccount = ManagedRou
       const { renderDigest, appliedDigest, modelKey, unresolved } = candidate.prepared;
       return {
         ...result, actualVoiceId: candidate.voice.id, accountId: candidate.account.id,
+        ...(request.preview && { actualVoiceLabel: candidate.voice.label }),
         storageAllowed, source, budget, renderDigest, appliedDigest, modelKey,
+        ...(candidate.prepared.appliedExpression && { appliedExpression: candidate.prepared.appliedExpression }),
+        ...(request.preview && request.reading?.expression && { expressionReasons: expressionReasons(
+          candidate.prepared.provider, candidate.prepared.model, request.reading.expression, candidate.prepared.appliedExpression,
+        ) }),
         unresolvedCount: unresolved.length, attemptId: candidate.attemptId,
       };
     }
@@ -550,11 +563,13 @@ export class ManagedTtsRouter<Account extends ManagedRoutingAccount = ManagedRou
         }
       }
       const accounts = new Map(this.#settings.listRoutingAccounts().map((account) => [account.id, account]));
+      const allowed = this.#memberFilter(request);
       const prepare = (voiceId: string) => {
         const voice = this.#settings.getRoutingVoice(voiceId);
         if (!voice?.enabled || voice.visibility === 'disabled' || !voice.formats.includes(request.format)) return;
         const account = accounts.get(voice.accountId);
         if (!account?.enabled || account.allowStorage !== true || !this.#settings.canSendBook(request.bookId!, account.id)) return;
+        if (allowed && !allowed(voice, account)) return;
         if (account.free && ttsModelBilling(voice.provider, account.connection?.model) === 'paid') return;
         const prepared = this.#prepare(account, voice, request);
         if (prepared) return { account, prepared };
@@ -602,12 +617,27 @@ export class ManagedTtsRouter<Account extends ManagedRoutingAccount = ManagedRou
       (bookId === null || this.#settings.canSendBook(bookId, account.id));
   }
 
+  #memberFilter(request: ManagedSpeakRequest) {
+    const target = request.castTarget;
+    if (!target) return;
+    const check = this.#options.memberFilter?.(target.publicationId, target.characterId, request.voiceId);
+    if (!check) return;
+    return (voice: ManagedRoutingVoice, account: Account) => check(voice, account.local ||
+      !!account.free || ttsModelBilling(voice.provider, account.connection?.model) === 'free');
+  }
+
   #preflight(request: ManagedSpeakRequest, candidate: Selection<Account>): void {
     const dispatch = () => {
       request.beforeAttempt?.();
       request.signal?.throwIfAborted();
       const current = this.#settings.listRoutingAccounts().find((account) => account.id === candidate.account.id);
       if (!current?.enabled) throw routingError('no_candidate');
+      const allowed = this.#memberFilter(request);
+      if (allowed) {
+        const voice = this.#settings.getRoutingVoice(candidate.voice.id);
+        if (!voice?.enabled || voice.accountId !== current.id || voice.providerVoiceId !== candidate.voice.providerVoiceId ||
+            !allowed(voice, current)) throw routingError('no_candidate');
+      }
       if (request.bookId !== null && !this.#settings.canSendBook(request.bookId, current.id)) {
         throw routingError('no_candidate');
       }
@@ -738,6 +768,7 @@ export class ManagedTtsRouter<Account extends ManagedRoutingAccount = ManagedRou
       const accounts = new Map(this.#settings.listRoutingAccounts().map((account) => [account.id, account]));
       const snapshots = new Map<string, AccountSnapshot>();
       const candidates: Candidate<Account>[] = [];
+      const allowed = this.#memberFilter(request);
       const blocked: Block[] = [];
       let foundVoice = false;
       let foundFormat = false;
@@ -756,6 +787,7 @@ export class ManagedTtsRouter<Account extends ManagedRoutingAccount = ManagedRou
         if (!account?.enabled || (streaming && account.connection?.provider !== 'azure') ||
             attempted.has(account.id) ||
             (request.bookId !== null && !this.#settings.canSendBook(request.bookId, account.id))) continue;
+        if (allowed && !allowed(voice, account)) continue;
         if (account.free && ttsModelBilling(voice.provider, account.connection?.model) === 'paid') continue;
         if (this.#requiresStorage(request) && account.allowStorage !== true) {
           storageForbidden = true;

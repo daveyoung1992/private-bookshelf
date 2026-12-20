@@ -37,7 +37,9 @@ function clip(part: ReadingPart, r: ReadingRange, text: string): ReadingPart | u
   if (start === part.start && end === part.end) return part;
   const marks = part.pronunciations.filter((m) => m.start < end && m.end > start);
   if (marks.some((m) => m.start < start || m.end > end)) throw invalid();
-  return { ...part, start, end, pronunciations: marks };
+  const clipped = { ...part, start, end, pronunciations: marks };
+  if (end !== part.end) delete clipped.pause_after_ms;
+  return clipped;
 }
 function validText(chapter: Chapter, r: ReadingRange) {
   const text = sourceText(chapter, r.source);

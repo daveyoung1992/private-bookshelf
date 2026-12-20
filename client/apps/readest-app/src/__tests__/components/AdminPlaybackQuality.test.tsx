@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, expect, test, vi } from 'vitest';
 import { AdminPlaybackQuality } from '@/components/privateBookshelf/AdminPlaybackQuality';
+import { QualityIncidentDetail } from '@/components/privateBookshelf/AdminPlaybackQualityViews';
 import type {
   QualityIncident, QualityQuery, QualityReport, QualitySection, QualitySession, QualityStats,
 } from '@/services/privateBookshelf/qualityTypes';
@@ -22,7 +23,7 @@ const session: QualitySession = {
 };
 const incident: QualityIncident = {
   event_id: 'event/one', session_id: session.id, book_id: session.book_id, book_title: session.book_title,
-  username: session.username, chapter_ordinal: 3, at: metadata.as_of, mode: 'chapter', source: 'live',
+  username: session.username, chapter_ordinal: 3, chapter_title: session.chapter_title, at: metadata.as_of, mode: 'chapter', source: 'live',
   kind: 'handover', confidence: 'inferred', reason: 'capacity', recovered: false, duration_ms: 2170,
   request_ms: 5170, server_ms: 5100, queue_ms: 3000, synthesis_ms: 2000, decode_ms: 70,
   local_buffer_ms: 0, offset_ms: 12000, attempt_ids: ['attempt-1'], account_id: 'account/a',
@@ -56,6 +57,7 @@ afterEach(() => {
   cleanup();
   vi.useRealTimers();
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
   window.history.replaceState(null, '', '/');
 });
 
@@ -88,6 +90,8 @@ test('applies custom session filters, resets pagination, and restores the origin
   await screen.findByRole('link', { name: '下一页' });
   navigate('下一页');
   await waitFor(() => expect(load).toHaveBeenLastCalledWith('sessions', expect.objectContaining({ cursor: 'page / 2' }), undefined));
+  expect(screen.getByText('高级筛选').closest('details')?.open).toBe(false);
+  fireEvent.click(screen.getByText('高级筛选'));
   fireEvent.change(screen.getByLabelText('书籍'), { target: { value: session.book_id } });
   fireEvent.change(screen.getByLabelText('读者'), { target: { value: session.user_id } });
   fireEvent.change(screen.getByLabelText('播放模式'), { target: { value: 'chapter' } });
@@ -100,9 +104,9 @@ test('applies custom session filters, resets pagination, and restores the origin
   await screen.findByRole('link', { name: '下一页' });
   navigate('下一页');
   await screen.findByRole('link', { name: '上一页' });
-  navigate(session.book_title);
+  navigate(`${session.username} · ${session.book_title}`);
   expect(await screen.findByRole('heading', { name: '会话时间线' })).toBeTruthy();
-  expect(screen.getByRole('cell', { name: '片段交接' })).toBeTruthy();
+  expect(screen.getByText(/· 片段交接$/)).toBeTruthy();
   expect(load).toHaveBeenLastCalledWith('sessions', { limit: 25, cursor: undefined }, session.id);
   navigate('下一页');
   await waitFor(() => expect(load).toHaveBeenLastCalledWith('sessions', { limit: 25, cursor: 'event cursor' }, session.id));
@@ -116,7 +120,8 @@ test('filters incidents by evidence category and non-recovery and renders author
     incidents: id ? undefined : [incident], incident: id ? incident : undefined, next_cursor: id && !query?.cursor ? 'detail-next' : null,
   }));
   mount('#playback-quality/incidents?from=2026-12-01&to=2026-12-04', load);
-  await screen.findByRole('cell', { name: '推测' });
+  await screen.findByText(/推测 · 未恢复/);
+  fireEvent.click(screen.getByText('高级筛选'));
   fireEvent.change(screen.getByLabelText('卡顿阶段'), { target: { value: 'handover' } });
   fireEvent.change(screen.getByLabelText('最短时长（ms）'), { target: { value: '1000' } });
   fireEvent.change(screen.getByLabelText('原因'), { target: { value: 'capacity' } });
@@ -125,11 +130,13 @@ test('filters incidents by evidence category and non-recovery and renders author
   await waitFor(() => expect(load).toHaveBeenLastCalledWith('incidents', expect.objectContaining({
     kind: 'handover', min_ms: 1000, reason: 'capacity', recovered: false,
   }), undefined));
-  await screen.findByRole('link', { name: session.book_title });
-  navigate(session.book_title);
+  await screen.findByRole('link', { name: `片段交接 · ${session.book_title}` });
+  navigate(`片段交接 · ${session.book_title}`);
+  await screen.findByText('关联管理记录');
+  fireEvent.click(screen.getByText('关联管理记录'));
   expect(await screen.findByText('attempt-1')).toBeTruthy();
   expect(screen.getByText(/阶段起点未知/)).toBeTruthy();
-  expect(screen.getByRole('cell', { name: '5,170 ms' })).toBeTruthy();
+  expect(screen.getByText('5,170 ms')).toBeTruthy();
   expect(screen.getByRole('link', { name: '查看音频库存' }).getAttribute('href')).toBe('#audio-jobs/book%2Fone');
   expect(screen.getByRole('link', { name: '查看 TTS 用量' }).getAttribute('href')).toBe('#tts-usage/book%2Fone');
   expect(screen.getByRole('link', { name: '查看供应商详情' }).getAttribute('href')).toBe('#speech/account/account%2Fa');
@@ -139,9 +146,9 @@ test('filters incidents by evidence category and non-recovery and renders author
 });
 
 test('links to diagnostics from the session timeline and offers an incident filter', async () => {
-  const { event_id, session_id, book_id, book_title, username, chapter_ordinal, at, mode, source, offset_ms } = incident;
+  const { event_id, session_id, book_id, book_title, username, chapter_ordinal, chapter_title, at, mode, source, offset_ms } = incident;
   const diagnostic: QualityIncident = {
-    event_id, session_id, book_id, book_title, username, chapter_ordinal, at, mode, source, offset_ms,
+    event_id, session_id, book_id, book_title, username, chapter_ordinal, chapter_title, at, mode, source, offset_ms,
     kind: 'prefetch_failure', duration_ms: 0, confidence: 'observed',
   };
   const load = vi.fn<Load>(async (section, _query, id) => ({ ...metadata,
@@ -151,12 +158,12 @@ test('links to diagnostics from the session timeline and offers an incident filt
     incidents: section === 'incidents' && !id ? [diagnostic] : undefined,
   }));
   mount('#playback-quality/sessions/session%2Fone', load);
-  expect(await screen.findByRole('cell', { name: '进入后台' })).toBeTruthy();
+  expect(await screen.findByText(/· 进入后台$/)).toBeTruthy();
   expect(screen.getAllByRole('link', { name: '查看诊断详情' })).toHaveLength(1);
   navigate('查看诊断详情');
   expect(await screen.findByText(/客户端检测到预取失败/)).toBeTruthy();
   expect(screen.queryByRole('heading', { name: '请求阶段耗时' })).toBeNull();
-  navigate('返回卡顿分析');
+  navigate('返回卡顿诊断');
   expect(await screen.findByRole('option', { name: '音频预取失败' })).toHaveProperty('value', 'prefetch_failure');
 });
 
@@ -170,7 +177,8 @@ test('polls live only while visible, marks stale reports, and retains recent buf
   mount('#playback-quality/live', load);
   await act(async () => {});
   expect(screen.getByText('上报延迟')).toBeTruthy();
-  expect(screen.getByRole('cell', { name: /正文的原书标题/ })).toBeTruthy();
+  expect(screen.getByText(/正文的原书标题 ·/)).toBeTruthy();
+  expect(screen.getByRole('link', { name: /查看保护范围/ }).getAttribute('href')).toBe('#storage/protect');
   expect(load).toHaveBeenCalledTimes(1);
   await act(async () => { await vi.advanceTimersByTimeAsync(9999); });
   expect(load).toHaveBeenCalledTimes(1);
@@ -186,6 +194,59 @@ test('polls live only while visible, marks stale reports, and retains recent buf
   hidden = false;
   await act(async () => { fireEvent(document, new Event('visibilitychange')); });
   expect(load).toHaveBeenCalledTimes(3);
+});
+
+test('exports a normal listening session summary and omits diagnostic links when there were no incidents', async () => {
+  const normal = { ...session, state: 'ended' as const, reason: 'user', stalls: 0, waiting_ms: 0, dropped: 0 };
+  const load = vi.fn<Load>().mockResolvedValue({ ...metadata, session: normal, events: [{ ...incident,
+    kind: 'end', duration_ms: 0, reason: 'user', event_id: 'end', recovered: undefined }] });
+  const blobs: Blob[] = [];
+  vi.stubGlobal('URL', class extends URL {
+    static override createObjectURL = (value: Blob) => { blobs.push(value); return 'blob:session'; };
+    static override revokeObjectURL = vi.fn();
+  });
+  const downloads: string[] = [];
+  vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) { downloads.push(this.download); });
+  mount('#playback-quality/sessions/session%2Fone', load);
+  await screen.findByRole('heading', { name: '会话时间线' });
+  expect(screen.queryByRole('link', { name: /查看卡顿详情|查看诊断详情/ })).toBeNull();
+  expect(screen.getByText('主动结束')).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: '导出会话摘要' }));
+  expect(downloads).toEqual(['listening-session.json']);
+  expect(screen.getByText('已导出会话摘要。')).toBeTruthy();
+  const json = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result));
+    reader.onerror = reject;
+    reader.readAsText(blobs[0]!);
+  });
+  expect(JSON.parse(json)).toMatchObject({ book_id: session.book_id, username: session.username,
+    first_audio_ms: session.first_audio_ms, stalls: 0, waiting_ms: 0, reason: 'user' });
+  expect(JSON.parse(json)).not.toHaveProperty('events');
+});
+
+test('marks a diagnostic as reviewed and keeps the state visible', async () => {
+  const markReviewed = vi.fn().mockResolvedValue('2026-12-04T01:03:04.000Z');
+  render(<QualityIncidentDetail incident={incident} markReviewed={markReviewed}
+    sessionHref={(id) => `#session/${id}`} bookAvailable={() => true} />);
+  expect(screen.getByText('待阅')).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: '标记已阅' }));
+  await waitFor(() => expect(markReviewed).toHaveBeenCalledWith(incident.event_id));
+  expect(await screen.findByText(/已阅 ·/)).toBeTruthy();
+  expect(screen.queryByRole('button', { name: '标记已阅' })).toBeNull();
+});
+
+test('manually refreshes a mobile live snapshot and removes sessions missing from the new response', async () => {
+  const media = window.matchMedia;
+  vi.spyOn(window, 'matchMedia').mockImplementation((query) => ({ ...media(query), matches: true }));
+  let rows = [session];
+  const load = vi.fn<Load>(async () => ({ ...metadata, sessions: rows }));
+  mount('#playback-quality/live', load);
+  await screen.findByRole('heading', { name: `${session.username} · ${session.book_title}` });
+  rows = [];
+  fireEvent.click(screen.getByRole('button', { name: '刷新' }));
+  expect(await screen.findByText('暂无近期上报的播放会话。')).toBeTruthy();
+  expect(screen.queryByRole('heading', { name: `${session.username} · ${session.book_title}` })).toBeNull();
 });
 
 test('uses UTC day shortcuts and ignores a report that arrives after navigating away', async () => {
@@ -213,4 +274,44 @@ test('shows loading failures and retries into a no-sample overview', async () =>
   expect(await screen.findByText('无待分析批次')).toBeTruthy();
   expect(within(screen.getByRole('region', { name: '收听时长' })).getByText('暂无数据')).toBeTruthy();
   expect(screen.queryByRole('alert')).toBeNull();
+});
+
+test('mobile sessions load near the end, show only real chapter titles and restore the loaded position', async () => {
+  const media = window.matchMedia;
+  vi.spyOn(window, 'matchMedia').mockImplementation((query) => ({ ...media(query), matches: true }));
+  const rows = Array.from({ length: 26 }, (_, index) => ({
+    ...session, id: `session/${index + 1}`, book_title: `长篇测试书 ${index + 1}`,
+    chapter_ordinal: index + 1, chapter_title: `正文的原书标题 ${index + 1}`,
+  }));
+  const load = vi.fn<Load>(async (_section, query, id) => {
+    if (id) return { ...metadata, session: rows.find((row) => row.id === id), events: [], next_cursor: null };
+    const second = query?.cursor === 'page-2';
+    return { ...metadata, sessions: second ? rows.slice(25) : rows.slice(0, 25), next_cursor: second ? null : 'page-2' };
+  });
+  mount('#playback-quality/sessions?from=2026-12-01&to=2026-12-04', load);
+  const list = await screen.findByRole('list', { name: '收听记录列表' });
+  expect(screen.queryByRole('link', { name: '下一页' })).toBeNull();
+  expect(screen.queryByText(/第\s*\d+\s*项/)).toBeNull();
+  const viewport = list.firstElementChild as HTMLElement;
+  const inner = viewport.firstElementChild as HTMLElement;
+  Object.defineProperties(viewport, {
+    clientHeight: { value: Number.parseFloat(viewport.style.height) },
+    scrollHeight: { get: () => Number.parseFloat(inner.style.height) },
+  });
+  fireEvent.scroll(viewport, { target: { scrollTop: 20 * 120 } });
+  const last = await screen.findByRole('link', { name: '读者甲 · 长篇测试书 26' });
+  expect(screen.getByText(/正文的原书标题 26 ·/)).toBeTruthy();
+  expect(load).toHaveBeenCalledWith('sessions', expect.objectContaining({ cursor: 'page-2' }), undefined);
+  const beforeDetail = load.mock.calls.length;
+
+  fireEvent.click(last);
+  window.location.hash = last.getAttribute('href')!;
+  fireEvent(window, new Event('hashchange'));
+  expect(await screen.findByRole('heading', { name: '会话时间线' })).toBeTruthy();
+  expect(screen.getByText('正文的原书标题 26')).toBeTruthy();
+  expect(screen.queryByText(/第\s*\d+\s*项/)).toBeNull();
+  navigate('返回收听记录');
+  expect(await screen.findByRole('link', { name: '读者甲 · 长篇测试书 26' })).toBeTruthy();
+  expect(screen.queryByRole('link', { name: '读者甲 · 长篇测试书 1' })).toBeNull();
+  expect(load).toHaveBeenCalledTimes(beforeDetail + 1);
 });

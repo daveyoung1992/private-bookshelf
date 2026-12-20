@@ -10,6 +10,7 @@ import { createApp } from '../../../server/src/app.ts';
 import { readEpubZip } from '../../../server/src/epub-zip.ts';
 import { epubFixture } from '../../../server/test/epub-fixture.ts';
 import { launchBrowser } from './_launch.mjs';
+import { openBookAction, openBookImport } from './_admin-navigation.mjs';
 
 const shelf = new URL('/readest/', process.env.PBS_READER_ORIGIN || 'http://127.0.0.1:3001');
 const directory = await mkdtemp(join(tmpdir(), 'pbs-epub-e2e-'));
@@ -48,37 +49,41 @@ async function login(username, passphrase, viewport, locale) {
 try {
   const admin = await login('admin', 'dev-admin-change-me', { width: 390, height: 844 }, 'zh-CN');
   await admin.getByRole('link', { name: '后台管理（书籍 / 用户）' }).click();
-  const nav = admin.getByRole('navigation', { name: '后台导航' });
-  await nav.getByRole('link', { name: '导入', exact: true }).click();
-  const form = admin.getByRole('region', { name: '批量导入' });
+  await openBookImport(admin);
+  const form = admin.getByRole('region', { name: '批量导入', exact: true });
+  const item = (name) => form.getByRole('region', { name, exact: true });
+  const epub = item('morning-station.epub');
   const putFile = (buffer) => form.getByLabel('书籍文件').setInputFiles({
     name: 'morning-station.epub', mimeType: 'application/epub+zip', buffer,
   });
   const upload = () => form.getByRole('button', { name: '上传并预览' }).click();
   await putFile(epubFixture({ fixedLayout: true }));
   await upload();
-  await form.getByRole('alert').filter({ hasText: '固定版式' }).waitFor();
+  await epub.getByRole('alert').filter({ hasText: '固定版式' }).waitFor();
+  await epub.getByRole('button', { name: '移除文件', exact: true }).click();
+  await epub.waitFor({ state: 'detached' });
   await putFile(epubFixture());
   await upload();
-  await form.getByRole('img', { name: 'EPUB 内嵌封面预览' }).waitFor();
-  assert.equal(await form.getByLabel('导入书名').inputValue(), '晨雾站台');
-  assert.equal(await form.getByLabel('导入作者').inputValue(), '沈青');
-  await form.getByLabel('目录与正文预览').selectOption('2');
-  await form.getByRole('region', { name: '章节正文预览' }).getByText(/他把信交给站长/).waitFor();
+  await epub.getByRole('img', { name: 'EPUB 内嵌封面预览' }).waitFor();
+  assert.equal(await epub.getByLabel('导入书名').inputValue(), '晨雾站台');
+  assert.equal(await epub.getByLabel('导入作者').inputValue(), '沈青');
+  await epub.getByLabel('目录与正文预览').selectOption('2');
+  await epub.getByRole('region', { name: '章节正文预览' }).getByText(/他把信交给站长/).waitFor();
   assert.equal(await admin.evaluate(() => document.documentElement.scrollWidth), 390);
   await admin.screenshot({ path: '/tmp/pbs-epub-preview.png', fullPage: true });
-  await form.getByLabel('导入书名').fill(bookTitle);
-  await form.getByRole('button', { name: '确认入库' }).click();
+  await epub.getByLabel('导入书名').fill(bookTitle);
+  await epub.getByRole('button', { name: '确认入库', exact: true }).click();
   await admin.getByText(`《${bookTitle}》已入库`, { exact: true }).waitFor();
   await admin.getByRole('link', { name: '为这本书新建指定书单用户' }).click();
-  await admin.getByLabel('用户名', { exact: true }).fill(readerName);
-  await admin.getByLabel('密码', { exact: true }).fill(readerSecret);
-  await admin.getByRole('button', { name: '创建用户', exact: true }).click();
+  await admin.getByLabel('账号名称', { exact: true }).fill(readerName);
+  await admin.getByLabel('初始口令（至少 8 字符）', { exact: true }).fill(readerSecret);
+  await admin.getByRole('button', { name: '保存成员', exact: true }).click();
   await admin.getByText('用户已创建。', { exact: true }).waitFor();
+  await admin.getByRole('heading', { name: '编辑成员', exact: true }).waitFor();
 
   const reader = await login(readerName, readerSecret, { width: 850, height: 680 }, 'en-US');
   await reader.getByText('暂无可读书籍。', { exact: true }).waitFor();
-  await nav.getByRole('link', { name: '导入', exact: true }).click();
+  await openBookImport(admin);
   await admin.getByRole('button', { name: '启用这本书', exact: true }).click();
   await admin.getByText('书籍已启用。', { exact: true }).waitFor();
   await reader.reload();
@@ -122,18 +127,16 @@ try {
     return zip.get('EPUB/chapter-1.xhtml').toString('utf8');
   }
   const visibleField = (name) => admin.getByLabel(name).filter({ visible: true });
-  await nav.getByRole('link', { name: '书库', exact: true }).click();
-  await admin.getByRole('link', { name: `管理《${bookTitle}》`, exact: true }).click();
-  await admin.getByRole('link', { name: '正文', exact: true }).click();
-  await adminButton('重新清理').click();
+  await openBookAction(admin, bookTitle, '更新正文');
+  await adminButton('预览章节').click();
   await adminButton('新增规则').click();
   await visibleField('规则名称').last().fill('改写开头');
   await visibleField('查找文本').last().fill('站台\n清晨');
   await visibleField('替换文本').last().fill('晨雾');
   await visibleField('跨行匹配').last().check();
   await adminButton('试跑并更新对照').click();
-  await admin.getByTestId('epub-revision-cleanup-error').filter({ hasText: /不支持跨段落或标记替换/ }).waitFor();
-  assert.ok(await adminButton('发布新正文').isDisabled());
+  await admin.getByRole('alert').filter({ hasText: /替换不能跨段落、链接或排版标记/ }).waitFor();
+  assert.ok(await adminButton('替换正文').isDisabled());
   await visibleField('跨行匹配').last().uncheck();
   await visibleField('查找文本').last().fill('雾还没有散');
   await visibleField('替换文本').last().fill('雾已经散了');
@@ -158,7 +161,7 @@ try {
   await admin.getByRole('region', { name: '清理后正文' }).getByText(/清晨的雾已经散了/).waitFor();
   await admin.screenshot({ path: '/tmp/pbs-epub-cleanup-preview.png', fullPage: true });
   const progressPath = '**/api/me/books/*/progress';
-  // Isolate writes by publication from follow-up relocate events in the reader.
+  // Isolate writes by the content replacement from follow-up relocate events in the reader.
   await reader.route(progressPath, async (route) => {
     if (route.request().method() === 'PUT') await route.abort();
     else await route.continue();
@@ -166,20 +169,25 @@ try {
   const savedProgress = progress();
   const confirmPath = '**/api/admin/epub-imports/*/confirm';
   let committedStatus;
+  let confirmationRequests = 0;
+  admin.on('request', (request) => {
+    if (request.method() === 'POST' && /\/api\/admin\/epub-imports\/[^/]+\/confirm$/.test(new URL(request.url()).pathname)) confirmationRequests++;
+  });
   await admin.route(confirmPath, async (route) => {
     const response = await route.fetch();
     committedStatus = response.status();
     await route.abort('failed');
   }, { times: 1 });
-  await adminButton('发布新正文').click();
-  await adminButton('确认发布').click();
-  await admin.getByTestId('epub-revision-error').getByText(/暂未确认发布结果/).waitFor();
+  await adminButton('替换正文').click();
+  await adminButton('确认替换正文').click();
+  await admin.getByRole('alert').filter({ hasText: /尚未确认替换结果/ }).waitFor();
   assert.equal(committedStatus, 200);
+  assert.ok(await adminButton('确认替换正文').isDisabled());
   assert.match(await downloadCurrent(), /雾已经散了/u);
-  await adminButton('确认发布').click();
-  await admin.getByText('新版正文已发布。', { exact: true }).waitFor();
+  await openBookAction(admin, bookTitle, '更新正文');
+  assert.match(await downloadCurrent(), /雾已经散了/u);
+  assert.equal(confirmationRequests, 1, 'an unknown replacement result must not be resubmitted');
   assert.equal(db.prepare('SELECT content_version FROM books WHERE title = ?').get(bookTitle).content_version, 2);
-  assert.equal(await adminButton('回退此版本').count(), 0);
   assert.deepEqual(progress(), savedProgress);
   await reader.unroute(progressPath);
 
@@ -218,14 +226,13 @@ try {
   await reader.locator('foliate-view').evaluate((view) => view.goTo(1));
   assert.equal(Object.hasOwn((await v2Progress).request().postDataJSON(), 'content_version'), false);
   // One mixed selection, including a server rejection between two valid previews.
-  await nav.getByRole('link', { name: '导入', exact: true }).click();
+  await openBookImport(admin);
   await form.getByLabel('书籍文件').setInputFiles([
     { name: '混合导入.TXT', mimeType: 'text/plain', buffer: Buffer.from('第一章 启程\n清晨，列车出发了。') },
     { name: '无效文档.epub', mimeType: 'application/epub+zip', buffer: epubFixture({ fixedLayout: true }) },
     { name: '混合导入.Markdown', mimeType: 'text/markdown', buffer: Buffer.from('# 归途\n\n傍晚，列车回到了站台。') },
   ]);
   await upload();
-  const item = (name) => form.getByRole('region', { name, exact: true });
   const txt = item('混合导入.TXT');
   const markdown = item('混合导入.Markdown');
   await item('无效文档.epub').getByRole('alert').filter({ hasText: '固定版式' }).waitFor();
@@ -247,7 +254,7 @@ try {
   assert.equal(imported()[1].author, '林舟');
   assert.deepEqual([...origins].sort(), [api, shelf.origin].sort());
   assert.deepEqual(errors.filter((message) => !message.startsWith('Transition was aborted')), []);
-  console.log('[epub] PASS: EPUB cleanup, current downloads, publication replay, preserved reading progress and anchored speech');
+  console.log('[epub] PASS: EPUB cleanup, current downloads, uncertain replacement recovery, preserved reading progress and anchored speech');
 } finally {
   await browser.close();
   await new Promise((resolve) => server.close(resolve));

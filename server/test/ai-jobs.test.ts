@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
-import { AiJobs, type AiChapterInput, type AiJobOptions, type AiJobSettings, type AiJobStatus } from '../src/analysis/ai-jobs.ts';
+import { AiJobError, AiJobs, type AiChapterInput, type AiJobOptions, type AiJobSettings, type AiJobStatus } from '../src/analysis/ai-jobs.ts';
 import { AiSettings } from '../src/analysis/ai-settings.ts';
 import { AiProviderError, analyzeChapter, deferAiAccount } from '../src/analysis/ai-provider.ts';
 import { RulesAnalyzer, analysisResult } from '../src/analysis/analyzer.ts';
@@ -12,6 +12,7 @@ import { AnalysisWorker } from '../src/analysis/worker.ts';
 import { loadConfig } from '../src/config.ts';
 import { createDatabase, listBooks } from '../src/db.ts';
 import { ProviderConfigStore } from '../src/provider-config-store.ts';
+import { BookCast } from '../src/tts/book-cast.ts';
 
 function settingsFixture() {
   const state = { account: 'account', model: 'model', enabled: true, configured: true, targetHash: 'target-1' };
@@ -718,6 +719,70 @@ test('merge aliases, verify offsets, preserve evidence, and publish immutable re
   const newJob = jobs.start(book.id, 'admin');
   await waitFor(jobs, newJob.id, 'ready');
   assert.equal(jobs.result(newJob.id)?.revision, null);
+});
+
+test('role edits work at a partial checkpoint and keep the ID through continuation', async (t) => {
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let failSecond = true;
+  const f = fixture({ autoStart: true, async analyzeChapter(input) {
+    if (input.chapter.ordinal === 2) {
+      entered.resolve();
+      await release.promise;
+      if (failSecond) throw new AiJobError('timeout');
+    }
+    if (input.chapter.ordinal === 1) {
+      const result = grounded(input, '林青');
+      const evidence = result.characters[0]!.evidence[0]!;
+      result.characters.push({ name: '小青', aliases: [], gender: null, age: null, personality: [], confidence: null, evidence: [evidence] });
+      result.dialogue.push({ ...evidence, character_name: '小青' });
+      return result;
+    }
+    return grounded(input, '小青');
+  }});
+  t.after(f.close);
+  const cast = new BookCast(f.db, f.jobs, {
+    getRoutingGroup: () => undefined, getRoutingVoice: (id: string) => ['narrator', 'role-voice'].includes(id) ? { enabled: true, visibility: 'standalone' } : undefined,
+    resolveTarget: () => ({ candidates: [{ account: { id: 'local' }, maxTextCodepoints: 240 }] }),
+    canSendBook: () => true, publicVoices: () => [{ id: 'narrator', label: '旁白', kind: 'voice', language: 'zh-CN', provider: 'local' },
+      { id: 'role-voice', label: '角色音色', kind: 'voice', language: 'zh-CN', provider: 'local' }],
+    listGroups: () => [],
+  } as any);
+  const job = f.jobs.start(f.book.id, 'admin');
+  await entered.promise;
+  await waitFor(f.jobs, job.id, 'running');
+  assert.equal(f.jobs.get(job.id)?.completedChapters, 1);
+  const progressive = `progressive:${job.id}`;
+  const initial = cast.saveDraft(f.book.id, { content_version: f.book.contentVersion ?? 1,
+    analysis_revision_id: progressive, narration_voice_id: 'narrator', assignments: [], fallback: 'sentence' }, { publish: true });
+  const characterId = initial.characters.find((role) => role.name === '林青')!.id;
+  const sourceId = initial.characters.find((role) => role.name === '小青')!.id;
+  const edited = f.jobs.saveRevision(job.id, { userId: 'admin', baseRevisionId: null, publish: true,
+    expectedCastRevisionId: initial.published!.id, expectedCompletedChapters: 1,
+    patch: { characters: [{ id: characterId, aliases: ['阿青'] }], dialogue: [] } })!;
+  assert.equal(edited.characters.find((role) => role.id === characterId)!.id, characterId);
+  const bound = cast.saveBinding(f.book.id, { content_version: f.book.contentVersion ?? 1, analysis_revision_id: progressive,
+    expected_revision_id: initial.published!.id, character_id: characterId, voice_id: 'role-voice' });
+  const merged = f.jobs.saveRevision(job.id, { userId: 'admin', baseRevisionId: edited.id, publish: true,
+    expectedCastRevisionId: bound.published!.id, expectedCompletedChapters: 1,
+    patch: { characters: [{ id: sourceId, mergeInto: characterId }], dialogue: [] } })!;
+  assert.equal(merged.characters.length, 1);
+  assert.equal(merged.characters[0]!.id, characterId);
+  assert.deepEqual(cast.getAdmin(f.book.id).published?.assignments, [{ character_id: characterId, voice_id: 'role-voice' }]);
+  assert.equal(cast.getAdmin(f.book.id).analysis_revision_id, merged.id);
+  release.resolve();
+  for (let attempts = 0; attempts < 400; attempts++) {
+    const current = f.jobs.get(job.id);
+    if (current?.status === 'queued' && current.error === 'timeout') break;
+    await delay(5);
+  }
+  failSecond = false;
+  await waitFor(f.jobs, job.id, 'ready');
+  const continued = f.jobs.getCastAnalysis(f.book.id)!.read();
+  assert.equal(continued.characters.length, 1);
+  assert.equal(continued.characters[0]!.id, characterId);
+  assert.ok(continued.characters[0]!.evidence.length >= 2);
+  assert.equal(continued.dialogue.at(-1)!.characterId, characterId);
 });
 
 test('an unlisted book supports deferred scheduling and publication through a small review patch', async (t) => {

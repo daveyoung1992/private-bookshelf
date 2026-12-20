@@ -22,7 +22,7 @@
 
 import type { TTSClient, TTSCapabilities, TTSMessageEvent } from '../tts/TTSClient';
 import type { TTSGranularity, TTSMediaMark, TTSVoice, TTSVoicesGroup } from '../tts/types';
-import { ApiError, type PrivateBookshelfApi } from './api';
+import { abortableDelay, ApiError, type PrivateBookshelfApi } from './api';
 import { PCM_STREAM_FORMAT, type BookCastActivity, type BookCastPlan, type BookCastPlaybackBinding, type Chapter, type SpeakOptions, type SpeechAnchor, type SpeechPlan, type SpeechPlanInput, type Voice } from './types';
 import { ChapterAudioPlayer, type ChapterEnd } from './chapterAudioPlayer';
 import { PlaybackSession } from './playbackSession';
@@ -61,7 +61,7 @@ type PrivateBookshelfTTSOptions = {
 export type CastMark = { chapter: number; mark: string; range?: Range; allowLookahead?: boolean; gapBeforeSec?: number };
 type CastAnchor = { chapter: Chapter; locate: ReturnType<typeof createCastAnchor> };
 type AnchoredSentence = { bounds: CastRange; text: string };
-type SpeechPart = { start: number; end: number };
+type SpeechPart = { start: number; end: number; pause_after_ms?: number };
 type PlanCursor = { offset: number; parts?: SpeechPart[]; nextOffset?: number | null };
 type CastClip = { binding: CastBinding; part: SpeechPart; next: PlanCursor | null; audio: AudioResult };
 type CastContext = { bookId: string; version: number; playbackId: string };
@@ -69,10 +69,20 @@ type CastBinding = BookCastPlaybackBinding;
 type CastPlayback = { id: string; abort: AbortController; activityRequest: Promise<void>; sequence: number; planChanged?: boolean };
 type CastClock = { binding: CastBinding; playedMs: number; reportedMs: number; paused: boolean; cacheHit?: boolean };
 type SinglePlayback = { id: string; chapter?: { ordinal: number; revision?: string } };
-type SingleClip = { anchor: SpeechAnchor; audio?: AudioResult; next: PlanCursor | null };
+type SingleClip = { anchor: SpeechAnchor; audio?: AudioResult; pause_after_ms?: number; next: PlanCursor | null };
 
 // A rejected plan query can be renewed without resending a synthesis request.
 class PlanQueryChanged extends ApiError {}
+class CastPreparationRequired extends ApiError {}
+
+function castNeedsPreparation(reason?: string | null): boolean {
+  return reason === 'chapter_analysis_pending' || reason === 'chapter_cast_pending' ||
+    reason === 'analysis_not_published' || reason === 'cast_not_published';
+}
+
+function isCastPreparationError(error: unknown): error is ApiError {
+  return error instanceof ApiError && error.status === 409 && castNeedsPreparation(error.code);
+}
 
 async function queryPlan<T>(request: Promise<T>): Promise<T> {
   try {
@@ -97,9 +107,12 @@ function playbackErrorMessage(error: unknown): string {
     switch (error.code) {
       case 'plan_changed': return '朗读计划已更新。请再按播放，从当前句重试。';
       case 'cast_changed':
-      case 'analysis_changed':
+      case 'analysis_changed': return '本书配音已更新。请再按播放，或选择单音色继续。';
+      case 'chapter_analysis_pending':
+      case 'chapter_cast_pending':
       case 'cast_not_published':
-      case 'analysis_not_published': return '本书配音已更新。请再按播放，或选择单音色继续。';
+      case 'analysis_not_published': return '当前章的分角色配音尚未就绪。请再按播放，或选择单音色继续。';
+      case 'cast_preparation_unavailable': return '当前章暂时无法准备分角色配音。请联系管理员，或选择单音色继续。';
       case 'invalid_anchor':
       case 'layout_mismatch': return ANCHOR_MISMATCH;
       case 'speech_too_long':
@@ -156,6 +169,8 @@ export const BOOK_CAST_VOICE = '@private-bookshelf/book-cast';
 const AUDIBLE_TEXT = /[\p{L}\p{N}\p{S}]/u;
 const HEARTBEAT_MS = 30_000;
 const PREPARATION_NOTICE_MS = 2_000;
+const CAST_PREPARATION_POLL_MS = 2_000;
+const CAST_PREPARATION_REQUEST_MS = 30_000;
 const MEDIA_PROGRESS_INTERVAL_MS = 1_000;
 const ACTIVITY_TIMEOUT_MS = 5_000;
 const CONTINUOUS_CONTEXT_WAIT_MS = 1_200;
@@ -260,6 +275,10 @@ export class PrivateBookshelfTTSClient implements TTSClient {
   private castLogin?: string | null;
   onVirtualState?: (playing: boolean) => void;
   onContinuousState?: (state: ContinuousState) => void;
+  onCastPreparationState?: () => void;
+  private castPreparation?: { message: string; range: Range };
+  get castPreparationStatus() { return this.castPreparation?.message ?? ''; }
+  get castPreparationRange() { return this.castPreparation?.range; }
 
   getContinuousPlaybackInfo(): ContinuousPlaybackInfo | null {
     return this.currentBuffered ? null : this.currentContinuous?.info() ?? null;
@@ -285,6 +304,7 @@ export class PrivateBookshelfTTSClient implements TTSClient {
   private clearPreparation?: () => void;
   private readonly singleLookahead: SpeechLookahead<AudioResult>;
   private readonly plannedSingleLookahead: SpeechLookahead<SingleClip | null>;
+  private plannedGap = 0;
   private readonly castLookahead: SpeechLookahead<CastClip | null>;
   private currentBuffered?: BufferedPlayback;
   private currentContinuous?: ContinuousPlayback;
@@ -360,6 +380,7 @@ export class PrivateBookshelfTTSClient implements TTSClient {
       ]), signal);
       signal.throwIfAborted();
       const catalog = [...voices];
+      let castReady = false;
       if (this.enableBookCast && this.bookId && this.contentVersion) {
         const login = this.castLogin = this.api.playbackLoginId?.();
         this.initialCast = undefined;
@@ -368,7 +389,8 @@ export class PrivateBookshelfTTSClient implements TTSClient {
             cast.cast_revision_id && this.contentVersion.startsWith(`v${cast.content_version}:`)) {
           this.initialCast = { login, revision: cast.cast_revision_id, until: Date.now() + 30_000 };
         }
-        if (cast?.ready) catalog.push({ id: BOOK_CAST_VOICE, label: '分角色朗读（书籍配音）',
+        castReady = cast?.ready === true;
+        if (castReady || castNeedsPreparation(cast?.reason)) catalog.push({ id: BOOK_CAST_VOICE, label: '分角色朗读（书籍配音）',
           language: this.primaryLang, gender: 'unknown', provider: 'book-cast', formats: [], enabled: true });
       }
       if (signal.aborted) return false;
@@ -379,8 +401,8 @@ export class PrivateBookshelfTTSClient implements TTSClient {
         !!this.api.playbackLoginId() && typeof navigator !== 'undefined' && typeof navigator.locks?.request === 'function';
       const enabled = catalog.filter((voice) => voice.enabled);
       const selected = enabled.find((voice) => voice.id === this.preferredVoiceId)
-        ?? enabled.find((voice) => voice.id === BOOK_CAST_VOICE)
-        ?? enabled.find((voice) => voice.language.startsWith(this.primaryLang))
+        ?? enabled.find((voice) => castReady && voice.id === BOOK_CAST_VOICE)
+        ?? enabled.find((voice) => voice.id !== BOOK_CAST_VOICE && voice.language.startsWith(this.primaryLang))
         ?? enabled[0];
       this.voiceId = selected?.id ?? '';
       this.initialized = !!selected;
@@ -908,6 +930,8 @@ export class PrivateBookshelfTTSClient implements TTSClient {
     queue?: ContinuousPlayback, gap = 0, batchEnd = true,
   ): Promise<void> {
     const { chapter, start } = sentence.bounds;
+    gap = Math.max(gap, this.plannedGap);
+    this.plannedGap = 0;
     let playback = this.singlePlayback ??= { id: crypto.randomUUID() };
     if (playback.chapter?.ordinal !== chapter) {
       this.plannedSingleLookahead.clear();
@@ -963,7 +987,8 @@ export class PrivateBookshelfTTSClient implements TTSClient {
         if (gap) await this.playGap(gap, signal);
         await this.playPcm(anchor, context, signal, started);
       }
-      gap = 0;
+      gap = clip.pause_after_ms ? clip.pause_after_ms / 1000 : 0;
+      this.plannedGap = gap;
       nativeStart = !queue && nativeStart;
       signal.throwIfAborted();
       resumeAt = anchor.end;
@@ -1017,11 +1042,58 @@ export class PrivateBookshelfTTSClient implements TTSClient {
       if (!part) continue;
       if (!binding.revision) throw new Error(ANCHOR_MISMATCH);
       const anchor = { ...scope, start: part.start, end: part.end, plan_revision_id: binding.revision };
-      if (mode !== 'buffered') return { anchor, next };
+      if (mode !== 'buffered') return { anchor, pause_after_ms: part.pause_after_ms, next };
       const audio = await this.fetchAudio(anchor, signal, voiceId, rate, markSent);
-      return { anchor, audio, next };
+      return { anchor, audio, pause_after_ms: part.pause_after_ms, next };
     }
     return null;
+  }
+
+  private async prepareCastChapter(ordinal: number, range: Range, signal: AbortSignal, prepareRequested: boolean): Promise<void> {
+    if (this.pauseIntent) throw new ApiError(409, 'cast preparation paused', 'chapter_analysis_pending');
+    const check = () => {
+      signal.throwIfAborted();
+      if (this.castLogin && this.castLogin !== this.api.playbackLoginId()) throw new ApiError(401, 'login changed');
+    };
+    const request = () => AbortSignal.any([signal, AbortSignal.timeout(CAST_PREPARATION_REQUEST_MS)]);
+    check();
+    this.clearPreparation?.();
+    const message = `正在准备第 ${ordinal} 章的人物分析与配音，准备好后会继续播放。`;
+    this.castPreparation = { message, range };
+    this.onCastPreparationState?.();
+    this.onPlaybackStatus?.(message);
+    const clear = () => {
+      this.castPreparation = undefined;
+      this.onCastPreparationState?.();
+      this.resetPlaybackStatus();
+    };
+    signal.addEventListener('abort', clear, { once: true });
+    try {
+      const initialSignal = request();
+      // Only explicit Play or navigation can register new demand. A natural
+      // chapter transition may wait for the existing listening window.
+      let status = await waitForSpeech(prepareRequested
+        ? this.api.prepareBookCast(this.bookId!, ordinal, initialSignal)
+        : this.api.bookCastPreparationStatus(this.bookId!, ordinal, initialSignal), initialSignal);
+      check();
+      // Match the server's pending-start lifetime. Unavailable models or a stalled
+      // queue must not leave the reader polling after the intent has expired.
+      const expiresAt = Date.now() + 5 * 60_000;
+      while (status.state === 'preparing' && Date.now() < expiresAt) {
+        await abortableDelay(CAST_PREPARATION_POLL_MS, signal);
+        check();
+        const readSignal = request();
+        status = await waitForSpeech(this.api.bookCastPreparationStatus(this.bookId!, ordinal, readSignal), readSignal);
+        check();
+      }
+      if (status.state !== 'ready' || !status.ready) {
+        throw new ApiError(409, 'cast preparation unavailable', 'cast_preparation_unavailable');
+      }
+    } finally {
+      // Abort clears the status immediately, even if a response arrives late.
+      if (!signal.aborted) clear();
+      signal.removeEventListener('abort', clear);
+    }
   }
 
   private async openChapter(session: PlaybackSession, ordinal: number, source: 'text' | 'heading', start: number,
@@ -1071,7 +1143,7 @@ export class PrivateBookshelfTTSClient implements TTSClient {
   async *speakBookCast(
     marks: CastMark[], playbackSignal: AbortSignal, onMark: (mark: string) => void, lookahead?: CastMark,
     onVirtualMark?: (range: Range, mark: TTSMediaMark) => void, onVirtualEnded?: (end: ChapterEnd) => void,
-    canAdvance?: () => boolean, handoff?: ChapterHandoff,
+    canAdvance?: () => boolean, handoff?: ChapterHandoff, prepareRequested = !handoff,
   ): AsyncGenerator<TTSMessageEvent> {
     const { bookId, contentVersion } = this;
     const version = Number(/^v(\d+):/.exec(contentVersion ?? '')?.[1]);
@@ -1098,6 +1170,7 @@ export class PrivateBookshelfTTSClient implements TTSClient {
     const nativeMedia = prefersNativeContinuousAudio();
     let audioContext: AudioContext | undefined;
     let contextChecked = false;
+    let preparationStarted = false;
     let activeMark: string | undefined;
     let event: TTSMessageEvent = { code: 'end' };
     let completed = false;
@@ -1144,7 +1217,12 @@ export class PrivateBookshelfTTSClient implements TTSClient {
           this.attemptedChapter = ordinal;
           const session = this.mediaSession ??= new PlaybackSession(this.api, bookId, contentVersion);
           try {
-            const media = await this.openChapter(session, ordinal, source, start, version, signal, handoff);
+            const media = await this.openChapter(session, ordinal, source, start, version, signal, handoff).catch(error => {
+              // Missing analysis cannot have yielded playable recorded audio.
+              // The live plan below may prepare it, after the handoff gate.
+              if (isCastPreparationError(error)) return null;
+              throw error;
+            });
             signal.throwIfAborted();
             if (session.disabled) {
               this.virtualEnabled = false;
@@ -1226,7 +1304,8 @@ export class PrivateBookshelfTTSClient implements TTSClient {
         let cursor: PlanCursor | null = { offset: start };
         let submittedAudio = false;
         let heardAudio = false;
-        let gap = Math.max(0, gapBeforeSec || 0);
+        let gap = Math.max(0, gapBeforeSec || 0, this.plannedGap);
+        this.plannedGap = 0;
         let resumeAt = start;
         let renewed = false;
         while (cursor) {
@@ -1240,14 +1319,27 @@ export class PrivateBookshelfTTSClient implements TTSClient {
             const prefetched = this.castLookahead.take(this.castKey(context, sentence, cursor, this.castActivity), clipSignal);
             clip = await (prefetched ?? waitForSpeech(this.fetchCastClip(context, sentence, cursor, clipSignal), clipSignal));
           } catch (error) {
-            if (!(error instanceof PlanQueryChanged) || renewed || signal.aborted) throw error;
-            renewed = true;
+            if (signal.aborted) throw error;
+            const needsPreparation = error instanceof CastPreparationRequired;
+            if (needsPreparation) {
+              if (ordinal !== marks[0]?.chapter || preparationStarted || this.castActivity) throw error;
+              preparationStarted = true;
+            } else {
+              if (!(error instanceof PlanQueryChanged) || renewed) throw error;
+              renewed = true;
+            }
             await queue?.drain();
+            signal.throwIfAborted();
             this.releaseContinuous(queue);
+            queue = undefined;
+            // Discard any narration-only lease before waiting, so even a
+            // canceled preparation can restart with a current chapter plan.
             this.resetCastPlayback();
             playback = this.getCastPlayback();
             context = { bookId, version, playbackId: playback.id };
             signal = AbortSignal.any([speech.signal, playback.abort.signal]);
+            if (needsPreparation) await this.prepareCastChapter(ordinal, range!, signal, prepareRequested);
+            signal.throwIfAborted();
             queue = nativeMedia || audioContext?.state === 'running' ? this.createContinuous(signal, audioContext) : undefined;
             cursor = { offset: resumeAt };
             continue;
@@ -1290,7 +1382,8 @@ export class PrivateBookshelfTTSClient implements TTSClient {
           signal.throwIfAborted();
           if (source === 'text' && queue instanceof NativeContinuousAudio) queue.releaseTitle();
           submittedAudio = true;
-          gap = 0;
+          gap = clip.part.pause_after_ms ? clip.part.pause_after_ms / 1000 : 0;
+          this.plannedGap = gap;
           resumeAt = clip.part.end;
           cursor = clip.next;
         }
@@ -1394,10 +1487,16 @@ export class PrivateBookshelfTTSClient implements TTSClient {
           ...scope, ...binding, cast_revision_id: binding?.cast_revision_id, source, start: offset, end,
           ...(!binding && this.mediaSession && { listening_process_id: this.mediaSession.processId }),
           ...(this.readingPlan ? { plan_protocol: 1 } : {}),
-        }, signal));
+        }, signal)).catch(error => {
+          if (isCastPreparationError(error)) throw new CastPreparationRequired(error.status, error.message, error.code);
+          throw error;
+        });
         signal.throwIfAborted();
         const revision = this.castPlanRevision(plan, bookId, chapter, version, source, binding);
         if (!speculativeBinding && plan.process_generation) this.mediaSession?.noteGeneration(plan.process_generation);
+        // A legacy reader plan may succeed with only narration for a chapter
+        // whose analysis is missing. Do not synthesize that fallback in cast mode.
+        if (plan.cacheable === false) throw new CastPreparationRequired(409, 'chapter analysis pending', 'chapter_analysis_pending');
         if (!binding || binding.cast_revision_id !== plan.cast_revision_id) {
           binding = { ...scope, cast_revision_id: plan.cast_revision_id, ...revision };
         }
@@ -1892,6 +1991,12 @@ export class PrivateBookshelfTTSClient implements TTSClient {
     }
     this.quality?.pause();
     this.clearPreparation?.();
+    if (this.castPreparationStatus) {
+      // The controller's pause fallback stops the waiter and lets Play start
+      // again at the same position. No synthesis is in flight yet.
+      this.pauseIntent = true;
+      return false;
+    }
     const playback = this.currentBuffered;
     const pcm = this.currentPcm;
     playback?.pause();

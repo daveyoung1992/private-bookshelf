@@ -1,135 +1,89 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, expect, test, vi } from 'vitest';
-import {
-  AdminCastRegeneration,
-  type CastRegenerationQueueInput,
-} from '@/components/privateBookshelf/AdminCastRegeneration';
-import {
-  ApiError,
-  type BookCastAdmin,
-  type PrivateBookshelfApi,
-} from '@/services/privateBookshelf';
-
-const characters: BookCastAdmin['characters'] = [
-  { id: 'hero', name: '林舟', aliases: [], gender: 'male', age: null, personality: [] },
-  { id: 'qiu', name: '小秋', aliases: [], gender: 'female', age: null, personality: [] },
-];
-
-function setupApi(
-  queue = vi.fn(async (_bookId: string, _input: CastRegenerationQueueInput) => ({
-    job_id: 'job-1',
-  })),
-) {
-  return {
-    queue,
-    api: { adminQueueBookCastRegeneration: queue } as unknown as PrivateBookshelfApi,
-  };
-}
+import { AdminCastRegeneration } from '@/components/privateBookshelf/AdminCastRegeneration';
+import { ApiError, type PrivateBookshelfApi } from '@/services/privateBookshelf';
+import type { RoleRecordingsRequest, RoleRecordingsPreview } from '@/services/privateBookshelf/adminRoleRecordings';
 
 afterEach(cleanup);
-
-test('fills 1–1000 from 全部章节, keeps a character boundary, and reports the queued job', async () => {
-  const { queue, api } = setupApi();
-  const onClose = vi.fn();
+function setup(overrides: Partial<RoleRecordingsPreview> = {}) {
+  const preview = vi.fn(async (_book: string, input: RoleRecordingsRequest) => ({
+    diff_id: `diff-${input.scope}`, expires_at: Date.now() + 60000,
+    chapter_count: input.scope === 'chapter' ? 1 : 2, segment_count: input.scope === 'chapter' ? 2 : 5,
+    estimated_chars: 100, estimates: [{ unit: '字', min: 100, max: 100, incomplete: false }], unknown_estimates: 0,
+    same_voice_count: 0, ...overrides,
+  }));
+  const execute = vi.fn(async () => ({ job_id: 'job-1', cast_revision_id: 'cast-2', binding_saved: true }));
+  const api = { adminRoleRecordings: { preview, execute } } as unknown as PrivateBookshelfApi;
+  const onFuture = vi.fn(async () => {});
   const onQueued = vi.fn();
-  render(
-    <AdminCastRegeneration
-      api={api}
-      bookId='book-1'
-      open
-      onClose={onClose}
-      totalChapters={1000}
-      castRevisionId='cast-1'
-      characters={characters}
-      onQueued={onQueued}
-    />,
-  );
+  const onClose = vi.fn();
+  return { api, preview, execute, onFuture, onQueued, onClose };
+}
+const props = { bookId: 'book-1', characterId: 'hero', name: '林舟', castRevisionId: 'cast-1', currentLabel: '闻舟', nextLabel: '长河', voiceId: 'v2' };
 
-  const dialog = await screen.findByTestId('admin-cast-regeneration-dialog');
-  expect(screen.getByRole('dialog', { name: '重新生成音频' })).toBeTruthy();
-  const form = within(dialog);
-  fireEvent.click(form.getByRole('button', { name: '全部章节' }));
-  expect((form.getByLabelText('起始章') as HTMLInputElement).value).toBe('1');
-  expect((form.getByLabelText('结束章') as HTMLInputElement).value).toBe('1000');
-  fireEvent.change(form.getByLabelText('发声对象'), { target: { value: 'character:qiu' } });
-  expect(form.getByTestId('admin-cast-regeneration-summary').textContent).toContain(
-    '角色「小秋」的音频',
-  );
-
-  fireEvent.click(form.getByRole('button', { name: '确认重生成' }));
-  await waitFor(() =>
-    expect(queue).toHaveBeenCalledWith('book-1', {
-      start: 1,
-      end: 1000,
-      character_id: 'qiu',
-      expected_cast_revision_id: 'cast-1',
-      confirm: true,
-    }),
-  );
-  expect(onQueued).toHaveBeenCalledWith('job-1');
-  expect(onClose).toHaveBeenCalled();
+test('previews the open chapter and the sparse all-recordings selection, saves future only without executing', async () => {
+  const state = setup();
+  render(<AdminCastRegeneration {...state} {...props} chapterOrdinal={100} />);
+  await screen.findByText('共 2 章');
+  expect(state.preview.mock.calls.map(([, input]) => input)).toEqual([
+    { expected_cast_revision_id: 'cast-1', character_id: 'hero', voice_id: 'v2', scope: 'chapter', chapter_ordinal: 100 },
+    { expected_cast_revision_id: 'cast-1', character_id: 'hero', voice_id: 'v2', scope: 'all' },
+  ]);
+  fireEvent.click(screen.getByRole('button', { name: '保存配音，不重录' }));
+  await waitFor(() => expect(state.onFuture).toHaveBeenCalledTimes(1));
+  expect(state.execute).not.toHaveBeenCalled();
 });
 
-test('locks a narration-scoped dialog and sends null for the character boundary', async () => {
-  const { queue, api } = setupApi();
-  render(
-    <AdminCastRegeneration
-      api={api}
-      bookId='book-1'
-      open
-      onClose={() => {}}
-      totalChapters={12}
-      castRevisionId='cast-1'
-      characters={characters}
-      initialTarget={null}
-    />,
-  );
-
-  const dialog = await screen.findByTestId('admin-cast-regeneration-dialog');
-  const form = within(dialog);
-  expect((form.getByLabelText('发声对象') as HTMLSelectElement).value).toBe('narration');
-  expect((form.getByLabelText('发声对象') as HTMLSelectElement).disabled).toBe(true);
-  expect(form.getByTestId('admin-cast-regeneration-locked').textContent).toContain('旁白音频');
-  fireEvent.click(form.getByRole('button', { name: '确认重生成' }));
-  await waitFor(() =>
-    expect(queue).toHaveBeenCalledWith(
-      'book-1',
-      expect.objectContaining({
-        character_id: null,
-        expected_cast_revision_id: 'cast-1',
-      }),
-    ),
-  );
+test('uses the current listening chapter at the full-book entry and executes only the confirmed diff', async () => {
+  const state = setup();
+  render(<AdminCastRegeneration {...state} {...props} />);
+  await screen.findByText('共 1 章');
+  expect(state.preview.mock.calls[0]?.[1]).toEqual({ expected_cast_revision_id: 'cast-1', character_id: 'hero', voice_id: 'v2', scope: 'chapter' });
+  fireEvent.click(screen.getByRole('radio', { name: '该角色的全部已有录音' }));
+  fireEvent.click(screen.getByRole('button', { name: '确认换声重录 2 章' }));
+  await waitFor(() => expect(state.execute).toHaveBeenCalledWith('book-1', { diff_id: 'diff-all', confirm: true }));
+  expect(state.onQueued).toHaveBeenCalledWith({ job_id: 'job-1', cast_revision_id: 'cast-2', binding_saved: true });
+  expect(state.onFuture).not.toHaveBeenCalled();
 });
 
-test('shows conflict guidance and asks the page to refresh the latest revision', async () => {
-  const queue = vi.fn(async () => {
-    throw new ApiError(409, 'conflict', 'cast_changed');
-  });
-  const { api } = setupApi(queue);
-  const onConflict = vi.fn();
-  render(
-    <AdminCastRegeneration
-      api={api}
-      bookId='book-1'
-      open
-      onClose={() => {}}
-      totalChapters={12}
-      castRevisionId='cast-1'
-      characters={characters}
-      onConflict={onConflict}
-    />,
-  );
+test('disables zero targets and prevents submitting a repeated voice until explicitly confirmed', async () => {
+  const state = setup({ same_voice_count: 2 });
+  state.preview.mockImplementationOnce(async () => ({ diff_id: 'none', expires_at: Date.now() + 60000, chapter_count: 0, segment_count: 0,
+    same_voice_count: 0, estimated_chars: 0, estimates: [], unknown_estimates: 0 }));
+  render(<AdminCastRegeneration {...state} {...props} onFuture={undefined} voiceId={undefined} characterId={null} />);
+  await screen.findByText('共 0 章');
+  expect(screen.getByRole('radio', { name: '仅重录当前收听章' }).getAttribute('aria-disabled')).toBe('true');
+  const button = screen.getByRole('button', { name: '确认换声重录 2 章' }) as HTMLButtonElement;
+  expect(button.disabled).toBe(true);
+  fireEvent.click(screen.getByRole('checkbox', { name: '我仍要用相同音色重新录制并消耗合成额度' }));
+  fireEvent.click(button);
+  await waitFor(() => expect(state.execute).toHaveBeenCalledWith('book-1', { diff_id: 'diff-all', confirm: true, confirm_same_voice: true }));
+  expect(state.preview.mock.calls[1]?.[1]).toEqual({ expected_cast_revision_id: 'cast-1', character_id: null, scope: 'all' });
+});
 
-  const dialog = await screen.findByTestId('admin-cast-regeneration-dialog');
-  const form = within(dialog);
-  fireEvent.click(form.getByRole('button', { name: '确认重生成' }));
-  expect((await form.findByTestId('admin-cast-regeneration-error')).textContent).toContain(
-    '配音修订已变化',
-  );
-  expect(onConflict).toHaveBeenCalledTimes(1);
-  expect(screen.getByTestId('admin-cast-regeneration-dialog')).toBeTruthy();
-  expect((form.getByRole('button', { name: '确认重生成' }) as HTMLButtonElement).disabled).toBe(
-    false,
-  );
+test('on stale confirmation reads fresh previews and requires another explicit submit', async () => {
+  const state = setup();
+  state.execute.mockRejectedValueOnce(new ApiError(409, 'conflict', 'diff_stale'));
+  render(<AdminCastRegeneration {...state} {...props} onFuture={undefined} />);
+  await screen.findByText('共 2 章');
+  fireEvent.click(screen.getByRole('button', { name: '确认换声重录 2 章' }));
+  expect((await screen.findByRole('alert')).textContent).toContain('重新确认');
+  await waitFor(() => expect(state.preview).toHaveBeenCalledTimes(4));
+  expect(state.execute).toHaveBeenCalledTimes(1);
+  expect(state.onQueued).not.toHaveBeenCalled();
+});
+
+test('uncertain execution keeps the same confirmation id and never automatically resubmits', async () => {
+  const state = setup();
+  state.execute.mockRejectedValueOnce(new Error('connection lost'));
+  render(<AdminCastRegeneration {...state} {...props} onFuture={undefined} />);
+  const dialog = within(await screen.findByRole('dialog'));
+  await dialog.findByText('共 2 章');
+  fireEvent.click(dialog.getByRole('button', { name: '确认换声重录 2 章' }));
+  const verify = await dialog.findByRole('button', { name: '核实本次提交' });
+  expect(state.execute).toHaveBeenCalledTimes(1);
+  expect(state.preview).toHaveBeenCalledTimes(2);
+  fireEvent.click(verify);
+  await waitFor(() => expect(state.execute).toHaveBeenCalledTimes(2));
+  expect(state.execute.mock.calls[0]).toEqual(state.execute.mock.calls[1]);
 });

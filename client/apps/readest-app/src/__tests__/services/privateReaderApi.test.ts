@@ -7,6 +7,52 @@ function client(fetchImpl: typeof fetch, baseUrl = 'https://reader.example.org')
   return new PrivateBookshelfApi({ host: { baseUrl }, session: () => null, fetchImpl });
 }
 
+it('parses the administrator preview member label from both preview routes', async () => {
+  const fetchImpl = vi.fn<typeof fetch>()
+    .mockResolvedValueOnce(new Response('voice-audio', {
+      headers: { 'content-type': 'audio/wav', 'X-PBS-Preview-Voice-Label': encodeURIComponent('替补女声') },
+    }))
+    .mockResolvedValueOnce(new Response('cast-audio', {
+      headers: { 'content-type': 'audio/wav', 'X-PBS-Preview-Voice-Label': encodeURIComponent('暖声成员') },
+    }));
+  const api = new PrivateBookshelfApi({ host: { baseUrl: 'https://reader.example.org' }, fetchImpl,
+    session: () => ({ accessToken: 'access', refreshToken: 'refresh' }) });
+  const voice = await api.adminTtsPreview('group-1', signal);
+  const cast = await api.adminPreviewBookCast('book-1', { voice_id: 'group-1' }, signal);
+  expect(voice.type).toBe('audio/wav');
+  expect(voice.actualVoiceLabel).toBe('替补女声');
+  expect(cast.actualVoiceLabel).toBe('暖声成员');
+  expect(fetchImpl).toHaveBeenCalledTimes(2);
+});
+
+it('posts the chapter once and reads its preparation status from the same path', async () => {
+  const fetchImpl = vi.fn<typeof fetch>()
+    .mockResolvedValueOnce(Response.json({ ready: false, state: 'preparing' }))
+    .mockResolvedValueOnce(Response.json({ ready: true, state: 'ready' }));
+  const api = new PrivateBookshelfApi({ host: { baseUrl: 'https://reader.example.org' }, fetchImpl,
+    session: () => ({ accessToken: 'access', refreshToken: 'refresh' }) });
+  await expect(api.prepareBookCast('book/id', 42, signal)).resolves.toEqual({ ready: false, state: 'preparing' });
+  await expect(api.bookCastPreparationStatus('book/id', 42, signal)).resolves.toEqual({ ready: true, state: 'ready' });
+  const [postUrl, post] = fetchImpl.mock.calls[0]!;
+  const [getUrl, get] = fetchImpl.mock.calls[1]!;
+  expect(String(postUrl)).toBe('https://reader.example.org/api/books/book%2Fid/cast/prepare');
+  expect(post).toMatchObject({ method: 'POST', body: '{"chapter_ordinal":42}', cache: 'no-store', redirect: 'error', signal });
+  expect(String(getUrl)).toBe(`${postUrl}?chapter_ordinal=42`);
+  expect(get).toMatchObject({ method: 'GET', cache: 'no-store', redirect: 'error', signal });
+  expect(get?.body).toBeUndefined();
+});
+
+it.each([401, 429, 503, 'network'] as const)('does not resend a preparation POST after %s', async (failure) => {
+  const fetchImpl = vi.fn<typeof fetch>(async () => {
+    if (failure === 'network') throw new TypeError('failed to fetch');
+    return new Response(null, { status: failure });
+  });
+  const api = new PrivateBookshelfApi({ host: { baseUrl: 'https://reader.example.org' }, fetchImpl,
+    session: () => ({ accessToken: 'access', refreshToken: 'refresh' }) });
+  await expect(api.prepareBookCast('book', 1, signal)).rejects.toThrow();
+  expect(fetchImpl).toHaveBeenCalledOnce();
+});
+
 it('accepts only a complete file and a trusted, well-formed digest from the file response', async () => {
   const get = (hash: string, length = '4', baseUrl?: string) => client(async () => new Response('epub', {
     headers: { 'Content-Length': length, 'X-PBS-File-SHA256': hash, 'X-PBS-Content-Version': 'v1:file' },

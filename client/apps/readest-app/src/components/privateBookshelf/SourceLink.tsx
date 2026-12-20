@@ -5,7 +5,7 @@
  */
 import React from 'react';
 
-export function SourceLink({ url }: { url: string | null }) {
+export function SourceLink({ url, compact = false }: { url: string | null; compact?: boolean }) {
   if (!url) {
     return (
       <span style={{ color: '#b45309', fontSize: 13 }}>
@@ -24,7 +24,7 @@ export function SourceLink({ url }: { url: string | null }) {
   return (
     <a href={safe} target='_blank' rel='noopener noreferrer'
       style={{ color: 'var(--pbs-source-link, #2563eb)', fontSize: 13 }}>
-      Source（本实例源码 · AGPL-3.0-only）
+      {compact ? 'Source · 源码' : 'Source（本实例源码 · AGPL-3.0-only）'}
     </a>
   );
 }

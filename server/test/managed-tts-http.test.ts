@@ -46,6 +46,7 @@ test('managed catalog, quota and fallback are wired through the authenticated sp
   const memberPassword = 'managed-member-test-pass';
   const app = await startTestServer({
     PBS_ADMIN_PASSWORD: adminPassword,
+    PBS_CORS_ORIGINS: 'https://admin.example.test',
     PBS_TTS_ACCOUNTS: JSON.stringify([
       { ...makeAccount('primary', 'warm-1', 'group'), billing: 'plan', quota_file: quotaPath },
       { ...makeAccount('backup', 'warm-2', 'public'), billing: 'payg' },
@@ -84,23 +85,26 @@ test('managed catalog, quota and fallback are wired through the authenticated sp
   const capabilities = await (await app.request('/api/capabilities')).json();
   assert.equal(capabilities.capabilities.anchor_speech, true);
   assert.equal((await request({ voice_id: 'warm-1', text: preview })).status, 400);
-  assert.equal((await request({ voice_id: group.id, text: '任意试听文本' })).status, 400);
-  assert.equal((await request({ voice_id: group.id, text: '任意带书文本', book_id: book.id })).status, 400);
+  assert.equal((await request({ voice_id: group.id, text: '任意试听文本' })).status, 200);
+  assert.equal((await request({ voice_id: group.id, text: '任意带书文本', book_id: book.id })).status, 200);
   assert.equal((await request({ ...anchor, text: '混合文本' })).status, 400);
   assert.equal((await request({ ...anchor, content_version: 'v0:stale' })).status, 409);
   assert.equal((await request({ ...anchor, book_id: hiddenBook.id,
     content_version: `v${hiddenBook.contentVersion}:${hiddenBook.contentHash}` })).status, 404);
-  assert.deepEqual(calls, []);
+  assert.ok(calls.length >= 2);
 
   const first = await request(anchor);
   assert.equal(first.status, 200, await first.clone().text());
+  assert.equal(first.headers.get('x-pbs-preview-voice-label'), null, 'reader speech must not expose the actual member');
   assert.deepEqual(Buffer.from(await first.arrayBuffer()), wave);
-  assert.deepEqual(calls.map(({ path, text }) => [path, text]), [['/backup/api/synthesis', ' 先看这本书。 ']]);
+  assert.deepEqual(calls.map(({ path, text }) => [path, text]), [
+    ['/backup/api/synthesis', '任意试听文本'], ['/backup/api/synthesis', '任意带书文本'], ['/backup/api/synthesis', ' 先看这本书。 '],
+  ]);
   await writeQuota(0);
   const second = await request({ ...anchor, source: 'heading', start: 2, end: 6 });
   assert.equal(second.status, 200, await second.clone().text());
   await second.arrayBuffer();
-  assert.deepEqual(calls.slice(1).map(({ path, text }) => [path, text]), [
+  assert.deepEqual(calls.slice(3).map(({ path, text }) => [path, text]), [
     ['/primary/api/synthesis', '第二句。'], ['/backup/api/synthesis', '第二句。'],
   ]);
 
@@ -109,20 +113,32 @@ test('managed catalog, quota and fallback are wired through the authenticated sp
     attempts: { account_id: string; status: string; group_id: string }[];
   };
   assert.ok(report.accounts.some((account) => account.account_id === 'primary' && account.windows[0]?.period === '5h'));
-  assert.deepEqual(report.attempts.filter(({ status }) => status === 'succeeded').map(({ account_id }) => account_id), ['backup', 'backup']);
+  assert.deepEqual(report.attempts.filter(({ status }) => status === 'succeeded').map(({ account_id }) => account_id), ['backup', 'backup', 'backup', 'backup']);
   assert.ok(report.attempts.every(({ group_id }) => group_id === group.id));
   await app.request(`/api/admin/tts/groups/${encodeURIComponent(group.id)}`, auth(admin, jsonBody({ listed: false }, { method: 'PUT' })));
   assert.equal((await request({ voice_id: group.id, text: preview })).status, 400, 'a hidden group is no longer directly selectable');
   const publicPreview = await request({ voice_id: 'warm-2', text: preview });
   assert.equal(publicPreview.status, 200);
   await publicPreview.arrayBuffer();
-  const adminPreview = await app.request('/api/admin/tts/preview', auth(admin, jsonBody({ voice_id: 'warm-2' })));
+  const adminPreview = await app.request('/api/admin/tts/preview', auth(admin, jsonBody({ voice_id: group.id }, {
+    headers: { Origin: 'https://admin.example.test' },
+  })));
   assert.equal(adminPreview.status, 200);
+  assert.equal(decodeURIComponent(adminPreview.headers.get('x-pbs-preview-voice-label') ?? ''), 'warm-2');
+  assert.match(adminPreview.headers.get('access-control-expose-headers') ?? '', /X-PBS-Preview-Voice-Label/);
   await adminPreview.arrayBuffer();
+  const cors = await app.request('/api/admin/tts/preview', {
+    method: 'OPTIONS', headers: { Origin: 'https://admin.example.test', 'Access-Control-Request-Headers': 'authorization,content-type' },
+  });
+  assert.equal(cors.status, 204);
+  assert.equal(cors.headers.get('access-control-allow-origin'), 'https://admin.example.test');
+  assert.match(cors.headers.get('access-control-expose-headers') ?? '', /X-PBS-Preview-Voice-Label/);
   assert.deepEqual(calls.slice(-2).map(({ text }) => text), [preview, preview]);
 
   const castPreviewPath = `/api/admin/tts/books/${hiddenBook.id}/cast/preview`;
-  const previewCast = (token: string, body: Record<string, unknown>) => app.request(castPreviewPath, auth(token, jsonBody(body)));
+  const previewCast = (token: string, body: Record<string, unknown>) => app.request(castPreviewPath, auth(token, jsonBody(body, {
+    headers: { Origin: 'https://admin.example.test' },
+  })));
   assert.equal((await app.request(castPreviewPath, auth(member))).status, 403);
   assert.equal((await previewCast(member, { voice_id: 'warm-2', text: '不应发送。' })).status, 403);
   assert.equal((await previewCast(admin, { voice_id: 'warm-1' })).status, 400);
@@ -132,6 +148,8 @@ test('managed catalog, quota and fallback are wired through the authenticated sp
   for (const text of [undefined, '请慢些说。']) {
     const audition = await previewCast(admin, { voice_id: group.id, text });
     assert.equal(audition.status, 200, await audition.clone().text().then((body) => audition.ok ? '' : body));
+    assert.equal(decodeURIComponent(audition.headers.get('x-pbs-preview-voice-label') ?? ''), 'warm-2');
+    assert.match(audition.headers.get('access-control-expose-headers') ?? '', /X-PBS-Preview-Voice-Label/);
     assert.deepEqual(Buffer.from(await audition.arrayBuffer()), wave);
   }
   assert.deepEqual(calls.slice(-2).map(({ text }) => text), ['不可读正文。', '请慢些说。']);

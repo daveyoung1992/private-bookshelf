@@ -19,7 +19,7 @@ const BYTES_PER_MS = 48;
 
 type Activity = Parameters<AudioInventory['activity']>[0];
 
-function fixture(t: TestContext, { catalog = false, onDisk = false } = {}) {
+function fixture(t: TestContext, { catalog = false, onDisk = false, realAudio = false } = {}) {
   const directory = onDisk ? mkdtempSync(join(tmpdir(), 'audio-inventory-')) : undefined;
   const path = directory ? join(directory, 'test.sqlite') : ':memory:';
   let db = catalog ? createDatabase(loadConfig({ PBS_DB_PATH: path, PBS_DEMO_MODE: '1' })) : new DatabaseSync(path);
@@ -29,12 +29,18 @@ function fixture(t: TestContext, { catalog = false, onDisk = false } = {}) {
   const reads: string[] = [];
   const store = {
     inventoryBudget: () => budget,
+    isReclaimed: (chapter: SharedAudioChapter) => stocked.get(chapterId(chapter))?.status === 'reclaimed',
     chapterUsage(chapter: SharedAudioChapter): SharedAudioChapterUsage {
       reads.push(chapter.book_id);
       return stocked.get(chapterId(chapter)) ?? { ...chapter, status: 'empty', bytes: 0, segments: 0, expected_segments: null };
     },
   } as SharedAudio;
-  const makeInventory = () => new AudioInventory(db, store, () => now);
+  const makeStore = () => realAudio ? new SharedAudio(db, path, {
+    capacityBytes: 64_000_000, minimumFreeBytes: 100, now: () => now,
+    diskSpace: () => ({ capacityBytes: 100_000_000, freeBytes: Math.min(100_000_000, budget) }),
+  }) : store;
+  let audio = makeStore();
+  const makeInventory = () => new AudioInventory(db, audio, () => now);
   let inventory = makeInventory();
   t.after(() => {
     db.close();
@@ -65,7 +71,7 @@ function fixture(t: TestContext, { catalog = false, onDisk = false } = {}) {
       new Date(now - elapsed).toISOString(), state === 'ready' ? new Date(now).toISOString() : null, 0);
   }
   return {
-    get db() { return db; }, get inventory() { return inventory; }, target, event, ready, job, reads,
+    get db() { return db; }, get inventory() { return inventory; }, get audio() { return audio; }, target, event, ready, job, reads,
     row: (bookId: string) => inventory.list().find(book => book.book_id === bookId)!,
     stored: (bookId: string) => db.prepare('SELECT * FROM audio_inventory_books WHERE book_id=?').get(bookId)!,
     protected: (bookId: string) => db.prepare('SELECT ordinal FROM audio_inventory_protected WHERE book_id=? ORDER BY ordinal')
@@ -76,6 +82,7 @@ function fixture(t: TestContext, { catalog = false, onDisk = false } = {}) {
       assert.ok(onDisk);
       db.close();
       db = new DatabaseSync(path);
+      audio = makeStore();
       inventory = makeInventory();
     },
   };
@@ -95,6 +102,118 @@ test('first chapter is the only initial target and registration is idempotent', 
   assert.equal(f.inventory.next(), null);
   assert.equal(f.row('book').continuous_ready, 1);
   assert.equal(f.row('book').target, 1);
+});
+
+test('only real reclamation suppresses a cold first chapter across recovery, restart and cast inheritance', t => {
+  const f = fixture(t, { onDisk: true, realAudio: true });
+  const book = f.target('book');
+  const first = { ...book, chapter_ordinal: 1, source: 'text' as const, start: 0, end: 5 };
+  const input = { audio: buildSineWav({ sampleRate: 24_000, durationMs: 50, frequencyHz: 440 }), contentType: 'audio/wav' };
+  f.inventory.register(book);
+  f.setBudget(0);
+  assert.equal(f.inventory.next(), null);
+  assert.ok(f.inventory.wanted('book', 1));
+  f.setBudget(Infinity);
+  assert.equal(f.inventory.next()?.ordinal, 1, 'an initial capacity wait is recoverable');
+  assert.ok(f.audio.put(first, input));
+  assert.ok(f.audio.markComplete(first, [first]));
+  f.inventory.finish('book', 1, 'ready');
+  f.setBudget(0);
+  assert.equal(f.inventory.next(), null);
+  assert.deepEqual(f.protected('book'), []);
+  assert.equal(f.stored('book').desired_json, '[1]');
+  assert.equal(f.audio.cleanup().reclaimed.length, 1);
+  assert.equal(f.inventory.wanted('book', 1), false, 'recheck even a fresh allocation snapshot');
+  f.setBudget(Infinity);
+  for (let cycle = 0; cycle < 3; cycle++) {
+    f.advance(MINUTE);
+    f.inventory.register(book);
+    assert.equal(f.inventory.next(), null);
+    assert.equal(f.row('book').reason, null);
+    assert.equal(f.row('book').target, 0);
+    assert.deepEqual(f.protected('book'), []);
+    assert.deepEqual(f.inventory.analysisWindow('book'), { active: false, current: [], audio: [], analysis: [1, 2, 3, 4] });
+    f.restart();
+  }
+  const revised = { ...first, cast_revision_id: 'new-cast' };
+  assert.equal(f.audio.inheritRevision(revised, [book.cast_revision_id]), 0);
+  f.inventory.register(revised);
+  assert.equal(f.inventory.next(), null);
+  assert.equal(f.inventory.wanted('book', 1), false);
+  assert.ok(f.audio.put(revised, input), 'manual recording can restore the chapter');
+  assert.ok(f.audio.markComplete(revised, [revised]));
+  f.restart();
+  const hash = f.db.prepare('SELECT hash FROM shared_audio_segments').get()!.hash;
+  unlinkSync(join(`${f.db.location()}.audio`, String(hash)));
+  assert.equal(f.inventory.next()?.ordinal, 1, 'a later accidental loss still needs repair');
+  f.inventory.register(f.target('book', 20, 2));
+  assert.equal(f.inventory.next()?.content_version, 2);
+});
+
+test('a reclaimed dormant successor stays cold until covered by an active window', t => {
+  const f = fixture(t, { onDisk: true, realAudio: true });
+  const book = f.target('book');
+  const key = { ...book, chapter_ordinal: 5, source: 'text' as const, start: 0, end: 5 };
+  f.inventory.register(book);
+  f.event('book', 4);
+  assert.ok(f.audio.put(key, { audio: buildSineWav({ sampleRate: 24_000, durationMs: 50, frequencyHz: 440 }), contentType: 'audio/wav' }));
+  assert.ok(f.audio.markComplete(key, [key]));
+  f.advance(7 * MINUTE);
+  assert.ok(f.inventory.wanted('book', 5));
+  f.setBudget(0);
+  assert.equal(f.audio.cleanup().reclaimed[0]?.chapter_ordinal, 5);
+  assert.equal(f.inventory.wanted('book', 5), false, 'cached segment checks must see cleanup');
+  f.setBudget(Infinity);
+  f.restart();
+  assert.equal(f.inventory.next(), null);
+  assert.deepEqual(f.inventory.analysisWindow('book'), { active: false, current: [], audio: [], analysis: [] });
+  f.event('book', 14, { sequence: 2 });
+  assert.equal(f.inventory.next()?.ordinal, 15);
+  assert.equal(f.inventory.wanted('book', 5), false);
+  f.event('book', 4, { sequence: 3 });
+  assert.equal(f.inventory.next()?.ordinal, 5);
+  assert.ok(f.inventory.wanted('book', 5));
+  f.advance(7 * MINUTE);
+  assert.equal(f.inventory.wanted('book', 5), false);
+  assert.equal(f.inventory.next(), null);
+});
+
+test('analysis windows are bounded, read-only and follow actual sessions through pause and dormancy', t => {
+  const f = fixture(t, { onDisk: true });
+  assert.equal(f.inventory.analysisWindow('book'), null);
+  for (const end of [1, 2, 100]) {
+    f.inventory.register(f.target('book', end));
+    assert.deepEqual(f.inventory.analysisWindow('book'), {
+      active: false, current: [], audio: [1], analysis: [1, 2, 3, 4].slice(0, end),
+    });
+  }
+  f.inventory.register(f.target('other'));
+  f.event('book', 4);
+  f.event('book', 5, { user_id: 'second' });
+  f.event('book', 98, { user_id: 'third' });
+  f.reads.length = 0;
+  f.setBudget(0);
+  const before = f.stored('book');
+  const merged = { active: true, current: [4, 5, 98], audio: [6, 7, 99, 100], analysis: [4, 5, 6, 7, 8, 9, 10, 98, 99, 100] };
+  assert.deepEqual(f.inventory.analysisWindow('book'), merged);
+  assert.deepEqual(f.stored('book'), before);
+  assert.deepEqual(f.protected('book'), [4, 5, 98]);
+  assert.deepEqual(f.reads, [], 'heat-only windows require no audio scans');
+  f.inventory.setPaused('book', true);
+  assert.deepEqual(f.inventory.analysisWindow('book'), { active: false, current: [], audio: [], analysis: [] });
+  f.inventory.setPaused('book', false);
+  f.restart();
+  assert.deepEqual(f.inventory.analysisWindow('book'), merged);
+  f.event('book', 50, { session_id: 'new' });
+  f.event('book', 50, { session_id: 'new', sequence: 2, state: 'paused' });
+  f.advance(5 * MINUTE - 1);
+  assert.deepEqual(f.inventory.analysisWindow('book')?.current, [5, 50, 98]);
+  f.advance(1);
+  assert.deepEqual(f.inventory.analysisWindow('book')?.current, [5, 98]);
+  f.advance(MINUTE);
+  assert.deepEqual(f.inventory.analysisWindow('book'), { active: false, current: [], audio: [51], analysis: [] });
+  f.event('book', 100, { session_id: 'new', sequence: 3 });
+  assert.deepEqual(f.inventory.analysisWindow('book'), { active: true, current: [100], audio: [], analysis: [100] });
 });
 
 test('real play time and repeated shortage events are durable and deduplicated across restart', t => {
@@ -290,6 +409,12 @@ test('verified playable time uses the playback rate and a time target can exceed
   assert.equal(f.row('book').continuous_ready, 1);
   assert.equal(f.stored('book').priority, 1);
   assert.equal(f.inventory.next()?.ordinal, 8, 'chapter ordinals are taken from the actual catalog');
+  f.event('book', 4, { user_id: 'second', rate: 2, remaining_ms: 40_000 });
+  f.reads.length = 0;
+  assert.deepEqual(f.inventory.analysisWindow('book'), {
+    active: true, current: [4], audio: [5, 8, 10], analysis: [4, 5, 8, 10, 12, 15, 20],
+  });
+  assert.equal(f.reads.length, 4, 'overlapping sessions share duration checks and never scan the extra analysis chapters');
 });
 
 test('activity assesses only its own book and list leaves scheduling unchanged', t => {
@@ -321,6 +446,29 @@ test('activity assesses only its own book and list leaves scheduling unchanged',
     assert.equal(f.inventory.next(), null);
   }
   assert.deepEqual(f.reads, [], 'idle queue ticks reuse a bounded snapshot');
+});
+
+test('reading a time-based window rolls back physical repairs even inside a caller transaction', t => {
+  const f = fixture(t, { onDisk: true, realAudio: true });
+  const book = f.target('book');
+  const key = { ...book, chapter_ordinal: 2, source: 'text' as const, start: 0, end: 5 };
+  f.inventory.register(book);
+  for (let sample = 0; sample < 3; sample++) f.job('book', 1, { state: 'ready', elapsed: 120_000 });
+  assert.ok(f.audio.put(key, { audio: buildSineWav({ sampleRate: 24_000, durationMs: 50, frequencyHz: 440 }), contentType: 'audio/wav' }));
+  assert.ok(f.audio.markComplete(key, [key]));
+  f.event('book', 1, { remaining_ms: 0 });
+  const hash = f.db.prepare('SELECT hash FROM shared_audio_segments').get()!.hash;
+  unlinkSync(join(`${f.db.location()}.audio`, String(hash)));
+  f.db.exec('BEGIN IMMEDIATE');
+  assert.deepEqual(f.inventory.analysisWindow('book'), { active: true, current: [1], audio: [2], analysis: [1, 2, 3, 4, 5] });
+  f.db.exec('COMMIT');
+  assert.equal(f.db.prepare('SELECT hash FROM shared_audio_segments').get()?.hash, hash);
+  f.setBudget(0);
+  f.audio.cleanup();
+  assert.equal(f.audio.isReclaimed(key), false, 'cleanup of an already absent file is not a real reclaim');
+  f.setBudget(Infinity);
+  f.advance(7 * MINUTE);
+  assert.equal(f.inventory.next()?.ordinal, 2);
 });
 
 test('a listing sees a missing physical object without committing storage repairs', t => {

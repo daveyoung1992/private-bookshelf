@@ -1,104 +1,108 @@
-import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, expect, test, vi } from 'vitest';
 import { AdminAudioJobs } from '@/components/privateBookshelf/AdminAudioJobs';
-import { PrivateBookshelfApi, type AdminBook, type AudioInventoryItem, type AudioJob } from '@/services/privateBookshelf';
+import { ApiError, type AdminBook, type PrivateBookshelfApi } from '@/services/privateBookshelf';
 
-const book = { id: 'book/1', title: '雾港来信', enabled: true } as AdminBook;
-
+const book = { id: 'book/1', title: '雾港来信', enabled: true, content_version: 1 } as AdminBook;
+const directory = {
+  content_version: 1, cast_revision_id: 'cast', total_chapters: 5, per_page: 32,
+  chapters: ['序幕', '来信', '旧港', '风暴', '归来'].map((title, index) => ({ title, chapter_ordinal: index + 1 })),
+};
+const audioJob = {
+  book_id: book.id, id: 'job/1', content_version: 1, status: 'failed', error: 'timeout', actions: ['retry', 'cancel'],
+  chapter_start: 1, chapter_end: 4, selection: { kind: 'range', start: 1, end: 4 }, regeneration: {},
+  progress: { chapters_total: 4, chapters_completed: 1, current_chapter_ordinal: 3, segments_total: 7, segments_completed: 3 },
+};
+function detail(job = {}, extra = {}) {
+  const adminAudioJob = vi.fn(async () => ({ ...audioJob, ...job }));
+  const adminAudioJobAction = vi.fn(async () => audioJob);
+  const list = vi.fn(async () => directory);
+  const api = { adminAudioJob, adminAudioJobAction, adminChapterMedia: { list }, ...extra } as unknown as PrivateBookshelfApi;
+  render(<AdminAudioJobs api={api} books={[book]} initialBookId={book.id} jobId={audioJob.id} />);
+  return { adminAudioJob, adminAudioJobAction, list };
+}
 afterEach(cleanup);
 
-test('shows actual inventory with catalog ordinals, original titles, and the focus-relative continuous end', async () => {
-  const stock: AudioInventoryItem = {
-    book_id: book.id, priority: 4, positions: [12, 348], focus_ordinal: 348,
-    continuous_ready: 2, continuous_end: 350,
-    target: 3, allocated: 2, playable_ms: 62000, next_ordinal: 351, paused: false, reason: 'storage_full',
-    chapter_titles: {
-      '12': '第5章 旧站台',
-      '348': '第341章 远航日',
-      '350': '第343章 古庙',
-      '351': '第344章 选择',
-    },
-  };
-  const fetchImpl = vi.fn<typeof fetch>(async (input, init) => {
-    const { pathname } = new URL(String(input));
-    if (pathname === '/api/admin/tts/audio-jobs') return Response.json({ jobs: [] });
-    if (pathname === '/api/admin/tasks/books') {
-      return Response.json({ books: [], next_offset: null, checked_at: '2026-06-01T00:00:00.000Z' });
-    }
-    if (pathname === '/api/admin/tts/inventory' && !init?.method) {
-      return Response.json({ inventory: [stock] });
-    }
-    if (init?.method === 'POST' && pathname.startsWith('/api/admin/tts/inventory/book%2F1/')) {
-      stock.paused = pathname.endsWith('/pause');
-      return Response.json({ inventory: [stock] });
-    }
-    throw new Error(`Unexpected request ${pathname}`);
-  });
-  const api = new PrivateBookshelfApi({ host: { baseUrl: 'https://books.example' }, session: () => null, fetchImpl });
-  render(<AdminAudioJobs api={api} books={[book]} />);
-  const row = await within(screen.getByRole('region', { name: '按书库存' })).findByRole('row', { name: /雾港来信/ });
-  const cells = within(row);
-  expect(cells.getByText('目录第 12 项 · 第5章 旧站台')).toBeTruthy();
-  expect(cells.getByText('目录第 348 项 · 第341章 远航日').parentElement?.textContent).toContain('最近实播');
-  expect(cells.getByText(/从最近收听位置可连续播放至目录第 350 项 · 第343章 古庙/)).toBeTruthy();
-  expect(cells.getByText('62 秒')).toBeTruthy();
-  expect(cells.getByText('目标 3 章')).toBeTruthy();
-  expect(cells.getByText('已分配 2 章')).toBeTruthy();
-  expect(cells.getByText('目录第 351 项 · 第344章 选择')).toBeTruthy();
-  expect(cells.getByText('共享音频存储空间不足。')).toBeTruthy();
-  expect(screen.queryByRole('progressbar')).toBeNull();
-  expect(screen.getByRole('region', { name: '按书统一任务' })).toBeTruthy();
-
-  fireEvent.click(cells.getByRole('button', { name: '暂停补货' }));
-  fireEvent.click(await cells.findByRole('button', { name: '恢复补货' }));
-  expect(await cells.findByRole('button', { name: '暂停补货' })).toBeTruthy();
-  expect(fetchImpl.mock.calls.filter(([, init]) => init?.method === 'POST').map(([url]) => new URL(String(url)).pathname))
-    .toEqual(['/api/admin/tts/inventory/book%2F1/pause', '/api/admin/tts/inventory/book%2F1/resume']);
+test('detail resolves real titles, follows the current chapter and confirms uncertain retries', async () => {
+  const { adminAudioJob, adminAudioJobAction } = detail({ dispatch_count: 7, max_dispatches_per_segment: 11, retry_count: 0 });
+  expect(await screen.findByRole('link', { name: /查看源章节.*旧港/ })).toHaveProperty('hash', '#books/book%2F1/chapters/3/audio');
+  expect(screen.getByRole('link', { name: '查看章节分析' })).toHaveProperty('hash', '#books/book%2F1/chapters/3/analysis');
+  const region = screen.getByRole('region', { name: '任务详情' });
+  expect(region.textContent).toContain('序幕 至 风暴 · 共 4 章');
+  expect(region.textContent).not.toMatch(/派发|重试 0|job\/1|book\/1|供应商返回代码/);
+  expect(screen.getByText('25%')).toBeTruthy();
+  expect(screen.getByText('需处理')).toBeTruthy();
+  expect(screen.queryByRole('button', { name: '暂停任务' })).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: '重试任务' }));
+  expect(adminAudioJobAction).not.toHaveBeenCalled();
+  const dialog = within(await screen.findByRole('dialog'));
+  expect(dialog.getByText(/重复扣费/)).toBeTruthy();
+  fireEvent.click(dialog.getByRole('button', { name: '确认重试' }));
+  await waitFor(() => expect(adminAudioJob).toHaveBeenCalledTimes(2));
+  expect(adminAudioJobAction).toHaveBeenCalledExactlyOnceWith(audioJob.id, 'retry');
 });
 
-test('shows the first-chapter inventory title and explains when no playback data exists yet', async () => {
-  const stock: AudioInventoryItem = {
-    book_id: book.id, priority: 0, positions: [], focus_ordinal: null,
-    continuous_ready: 1, continuous_end: 1, target: 1, allocated: 1,
-    playable_ms: null, next_ordinal: null, paused: false, reason: null,
-    chapter_titles: { '1': '第一章 远航日' },
-  };
-  const api = {
-    adminAudioJobs: async () => [],
-    adminAudioInventory: async () => [stock],
-  } as unknown as PrivateBookshelfApi;
-  render(<AdminAudioJobs api={api} books={[book]} />);
-  const row = await within(screen.getByRole('region', { name: '按书库存' })).findByRole('row', { name: /雾港来信/ });
-  const cells = within(row);
-  expect(cells.getByText('尚无实播记录')).toBeTruthy();
-  expect(cells.getByText(/首次只准备目录第 1 项/)).toBeTruthy();
-  expect(cells.getByText(/首章库存连续至 目录第 1 项 · 第一章 远航日/)).toBeTruthy();
+test.each([[5, '自动重试 2 / 5 次'], [undefined, '已重试 2 次']] as const)('shows only the known retry information for limit %s', async (max_retries, message) => {
+  detail({ retry_count: 2, max_retries, error: 'attempt_interrupted' });
+  expect(await screen.findByText(message)).toBeTruthy();
+  expect(screen.getByText('上次生成中断。')).toBeTruthy();
 });
 
-test('explains why the inventory is empty before the first publication', async () => {
-  const api = {
-    adminAudioJobs: async () => [],
-    adminAudioInventory: async () => [],
-  } as unknown as PrivateBookshelfApi;
-  render(<AdminAudioJobs api={api} books={[book]} />);
-  expect(await screen.findByText(/暂无音频库存记录。发布角色配音后会自动登记首章库存/)).toBeTruthy();
+test('cancel requires a scoped confirmation and dismissing does not write', async () => {
+  const { adminAudioJobAction } = detail();
+  await screen.findByText('序幕 至 风暴 · 共 4 章');
+  fireEvent.click(screen.getByRole('button', { name: '取消任务' }));
+  const panel = within(await screen.findByRole('dialog', { name: '取消任务' }));
+  expect(panel.getByText('重新生成音频 · 雾港来信')).toBeTruthy();
+  expect(panel.getByText('序幕 至 风暴 · 共 4 章')).toBeTruthy();
+  expect(panel.getByText(/保留已完成的分析和录音/)).toBeTruthy();
+  fireEvent.click(panel.getByRole('button', { name: '返回详情' }));
+  expect(adminAudioJobAction).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole('button', { name: '取消任务' }));
+  fireEvent.click(screen.getByRole('button', { name: '确认取消任务' }));
+  await waitFor(() => expect(adminAudioJobAction).toHaveBeenCalledExactlyOnceWith(audioJob.id, 'cancel'));
+});
+
+test('sparse re-recordings show counts only and superseded history cannot be resubmitted', async () => {
+  const { list } = detail({ status: 'superseded', error: 'cast_superseded', selection: { kind: 'recordings', count: 2 },
+    chapter_start: undefined, chapter_end: undefined, progress: { ...audioJob.progress, chapters_total: 2 } });
+  expect(await screen.findByText('已有录音 · 共 2 章')).toBeTruthy();
+  expect(screen.queryByRole('link', { name: /源章节/ })).toBeNull();
+  expect(screen.getByRole('link', { name: '人物与配音' })).toHaveProperty('hash', '#books/book%2F1/cast/tasks');
+  expect(screen.queryByRole('button', { name: /重试|取消任务/ })).toBeNull();
+  expect(document.body.textContent).not.toContain('段');
+  expect(list).not.toHaveBeenCalled();
+});
+
+test('a mismatched task never exposes actions or chapter navigation', async () => {
+  const { list } = detail({ book_id: 'another-book' });
+  await screen.findByRole('alert');
+  expect(screen.queryByRole('button', { name: '取消任务' })).toBeNull();
+  expect(list).not.toHaveBeenCalled();
+});
+
+test('reading analysis links recover by book and job ID, honor server actions and avoid a fabricated chapter', async () => {
+  const readingPlanAdmin = vi.fn(async () => ({ id: audioJob.id, book_id: book.id, status: 'paused', completed: 1, total: 3,
+    model_id: 'private-model', retry_count: 0, actions: ['resume'] }));
+  detail({}, { adminAudioJob: async () => { throw new ApiError(404, 'not found'); }, readingPlanAdmin });
+  expect(await screen.findByRole('button', { name: '恢复任务' })).toBeTruthy();
+  expect(screen.queryByRole('button', { name: '取消任务' })).toBeNull();
+  expect(screen.getByRole('link', { name: /查看书籍章节/ })).toHaveProperty('hash', '#books/book%2F1/chapters');
+  expect(document.body.textContent).not.toMatch(/private-model|朗读补分析|已重试 0/);
+  expect(readingPlanAdmin).toHaveBeenCalledWith(book.id, '/jobs/job%2F1', { cache: 'no-store' });
 });
 
 test.each([
   ['timeout', /重试前请核对供应商用量，避免重复扣费/],
-  ['invalid_input', /合成的输入无效/],
-  ['invalid_request', /供应商拒绝了合成请求/],
+  ['invalid_input', /无法朗读所选内容/],
+  ['invalid_request', /合成服务未接受本次请求/],
   ['voice_unavailable', /当前配音音色不可用/],
   ['model_unavailable', /当前合成模型不可用/],
-  ['dispatch_limit', /已达到实际派发次数上限/],
-])('shows a specific explanation for %s in the task details', async (error, message) => {
-  const job = {
-    id: 'job-1', book_id: book.id, status: 'failed', error, actions: [],
-    progress: { chapters_completed: 0, segments_total: 0 },
-  } as unknown as AudioJob;
-  const api = {
-    adminAudioJob: async () => job,
-  } as unknown as PrivateBookshelfApi;
-  render(<AdminAudioJobs api={api} books={[book]} jobId={job.id} />);
+  ['dispatch_limit', /已达到生成次数上限/],
+  ['private-provider-error', /任务暂时无法继续/],
+])('explains %s without displaying raw codes or zero counters', async (error, message) => {
+  detail({ error, actions: [], progress: { chapters_completed: 0, chapters_total: 0, segments_completed: 0, segments_total: 0 } });
   expect(await screen.findByText(message)).toBeTruthy();
+  expect(screen.getByRole('region', { name: '任务详情' }).textContent).not.toMatch(/0 章|0 段|0%|private-provider-error/);
+  expect(screen.queryByRole('progressbar')).toBeNull();
 });

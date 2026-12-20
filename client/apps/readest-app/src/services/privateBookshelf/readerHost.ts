@@ -75,6 +75,15 @@ export class PrivateReaderBook {
   private playbackNavigation = 0;
   private readerStateLoaded = false;
   private savedVoiceId: string | null = null;
+  private requestedChapter?: number;
+  private sessionVoice?: string;
+
+  // A listening link takes precedence over a saved CFI only on the first open.
+  requestListeningChapter(raw: string | null, voiceId: string) {
+    if (!this.contentFeaturesAvailable || !raw || !/^[1-9]\d{0,6}$/.test(raw)) return;
+    this.requestedChapter = Number(raw);
+    this.sessionVoice = voiceId;
+  }
   private restoredTheme?: string;
   private observedPreferences: ReaderPreferences = {};
   private configLoaded = false;
@@ -126,7 +135,7 @@ export class PrivateReaderBook {
 
   get location() { return cfiOrNull(this.progress?.cfi); }
   get readingPosition() { return this.latestPosition ?? this.progress; }
-  get voiceId() { return this.savedVoiceId; }
+  get voiceId() { return this.sessionVoice ?? this.savedVoiceId; }
   get readerTheme() { return this.restoredTheme; }
   get hasReaderState() { return this.readerStateLoaded; }
   get hasBookmarksToRestore() { return this.bookmarksToRestore.length > 0; }
@@ -227,6 +236,7 @@ export class PrivateReaderBook {
   }
 
   saveVoice(voiceId: string | null): Promise<void> {
+    this.sessionVoice = undefined;
     if (!this.active || voiceId === this.savedVoiceId) return this.preferenceWrites;
     this.savedVoiceId = voiceId;
     return this.queueReaderState({ voice_id: voiceId }, false);
@@ -275,6 +285,11 @@ export class PrivateReaderBook {
   }
 
   chapterStart(view: FoliateView): number {
+    if (this.requestedChapter !== undefined) {
+      const index = this.requestedChapter - 1;
+      this.requestedChapter = undefined;
+      if (view.book.sections[index]) return index;
+    }
     const matches: number[] = [];
     const title = this.progress?.chapter_title?.trim();
     const count = view.book.sections.length;
@@ -305,6 +320,11 @@ export class PrivateReaderBook {
   }
 
   async restoreLocation(view: FoliateView, cfi: string | null | undefined): Promise<boolean> {
+    if (this.requestedChapter !== undefined) {
+      if (view.book.sections[this.requestedChapter - 1]) return false;
+      this.requestedChapter = undefined;
+      this.sessionVoice = undefined;
+    }
     const anchor = cfiOrNull(cfi);
     if (!anchor || !this.active) return false;
     try {

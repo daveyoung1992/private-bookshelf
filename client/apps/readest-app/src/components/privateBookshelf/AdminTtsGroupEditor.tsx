@@ -1,19 +1,21 @@
+import { Button, Disclosure, DisclosureButton, DisclosurePanel, Input, Select } from '@headlessui/react';
+import { ArrowDown, ArrowUp, ChevronDown } from 'lucide-react';
 import { useEffect, useState } from 'react';
-import type { TtsRouting, TtsVisibility, TtsVoiceGroupDraft, Voice } from '@/services/privateBookshelf';
-import { VoiceCatalog } from './VoiceCatalog';
-import { AdminTtsPreviewButton, type PreviewStatus } from './AdminTtsUi';
-import { AdminEmpty, AdminStatus, AdminTable } from './AdminUi';
+import { AdminVoiceTags } from './AdminVoiceTags';
+import type { PrivateBookshelfApi, TtsRouting, TtsVisibility, TtsVoiceGroupDraft, Voice } from '@/services/privateBookshelf';
+import { AdminTtsPreviewButton, TtsPreviewVoice, TtsProgress, TtsRows, TtsSearch, useTtsSearch, type PreviewStatus } from './AdminTtsUi';
+import { AdminEmpty } from './AdminUi';
 
 export const ttsRoutes = {
-  smart: ['额度优先', '优先考虑仍有额度且较早重置的订阅候选。'],
-  order: ['按顺序', '按照候选顺序选择首个可用音色。'],
-  rotate: ['轮流', '在可用候选间轮流选择。'],
-  usage: ['用量少的优先', '优先选择用量较少的候选。'],
-  pace: ['到期前用完', '按剩余额度和距离重置的时间选择候选。'],
-  weight: ['按权重', '在可用候选间按设定的权重选择。'],
-  fast: ['速度优先', '优先选择近期响应较快的候选。'],
-  manual: ['手动', '只使用指定的候选音色。'],
-  free: ['免费优先', '优先选择目录标记为免费的候选。'],
+  order: ['按顺序自动替补', '按下方顺序尝试可用音色。置顶即可更换首选。'],
+  manual: ['手动指定', '只使用指定成员，不自动替补。'],
+  smart: ['额度优先', '优先考虑仍有额度且较早重置的订阅成员。'],
+  rotate: ['轮流', '在可用成员间轮流选择。'],
+  usage: ['用量少的优先', '优先选择用量较少的成员。'],
+  pace: ['到期前用完', '按剩余额度和距离重置的时间选择成员。'],
+  weight: ['按权重', '在可用成员间按设定的权重选择。'],
+  fast: ['速度优先', '优先选择近期响应较快的成员。'],
+  free: ['免费优先', '优先选择目录标记为免费的成员。'],
 } as const satisfies Record<TtsRouting, readonly [string, string]>;
 
 export const ttsGenders = { male: '男声', female: '女声', neutral: '中性', unknown: '未指定' } as const;
@@ -34,170 +36,220 @@ function validWeight(weight: string) {
   return Number(weight) > 0 && Number(weight) <= Number.MAX_SAFE_INTEGER;
 }
 
+// Read only selected members. A failed lookup must not be mistaken for an empty intersection.
+function useCommonTags(api: PrivateBookshelfApi | undefined, ids: string[]) {
+  const [profiles, setProfiles] = useState(new Map<string, Map<string, string>>());
+  const [failed, setFailed] = useState(false);
+  const missing = JSON.stringify(ids.filter((id) => !profiles.has(id)));
+  useEffect(() => {
+    setFailed(false);
+    if (!api || missing === '[]') return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const queue = JSON.parse(missing) as string[];
+    const loaded = new Map<string, Map<string, string>>();
+    async function worker(service: PrivateBookshelfApi) {
+      while (queue.length && !signal.aborted) {
+        const id = queue.shift()!;
+        const { effective, tags } = await service.adminVoiceTags({ kind: 'voice', id }, signal);
+        const active = new Set(effective);
+        loaded.set(id, new Map(tags.filter((tag) => active.has(tag.id)).map((tag) => [tag.id, tag.name])));
+      }
+    }
+    const timer = window.setTimeout(() => {
+      void Promise.all([worker(api), worker(api), worker(api)]).then(() => {
+        if (!signal.aborted) setProfiles((current) => new Map([...current, ...loaded]));
+      }).catch(() => {
+        if (!signal.aborted) setFailed(true);
+        controller.abort();
+      });
+    }, 180);
+    return () => { window.clearTimeout(timer); controller.abort(); };
+  }, [api, missing]);
+  if (!ids.length) return '暂无';
+  if (failed || !api) return '暂时无法读取';
+  if (missing !== '[]') return '读取中…';
+  const first = profiles.get(ids[0]!)!;
+  return [...first].filter(([id]) => ids.every((voice) => profiles.get(voice)?.has(id))).map(([, name]) => name).join('、') || '暂无';
+}
+
 const newGroup: TtsVoiceGroupDraft = {
-  label: '', language: '', gender: 'unknown', enabled: true, listed: true, routing: 'smart', manual_voice_id: null, members: [],
+  label: '', language: '', gender: 'unknown', enabled: true, listed: true, routing: 'order', manual_voice_id: null, members: [],
 };
 
-export function AdminTtsGroupEditor({ group, candidates, disabled, preview, onPreviewVoice, onPreviewGroup, onSave, onDelete }: {
-  group?: TtsVoiceGroupDraft;
+export function AdminTtsGroupEditor({ api, group, otherNames, candidates, disabled, preview, onPreviewVoice, onPreviewGroup, onSave, onDelete, onStop }: {
+  api?: PrivateBookshelfApi;
+  group?: TtsVoiceGroupDraft & { id?: string };
+  otherNames?: string[];
   candidates: TtsCandidate[];
   disabled: boolean;
   preview?: PreviewStatus;
   onPreviewVoice: (voice: TtsCandidate) => void;
   onPreviewGroup?: { id: string; toggle: () => void };
-  onSave: (draft: TtsVoiceGroupDraft) => void;
+  onSave: (draft: TtsVoiceGroupDraft, tags?: string) => void;
   onDelete?: () => void;
+  onStop?: () => void;
 }) {
   const initial = group ?? newGroup;
+  const groupPreview = preview?.id === onPreviewGroup?.id ? preview : undefined;
   const [draft, setDraft] = useState(initial);
   const [members, setMembers] = useState(() => initial.members.map((member) => ({ ...member, weight: String(member.weight) })));
   const [manual, setManual] = useState(initial.manual_voice_id ?? '');
-  const [addKey, setAddKey] = useState('');
-  const [submitted, setSubmitted] = useState(false);
-  const saving = submitted && disabled;
-  useEffect(() => {
-    if (submitted && !disabled) setSubmitted(false);
-  }, [submitted, disabled]);
+  const [query, setQuery] = useState('');
+  const [tags, setTags] = useState('');
+  const [tagBusy, setTagBusy] = useState(false);
+  const duplicate = draft.label.trim() !== group?.label && otherNames?.includes(draft.label.trim());
   const choices = new Map(candidates.map((voice) => [voice.voice_id, voice]));
   const memberIds = new Set(members.map(({ voice_id }) => voice_id));
-  const unselected = candidates.filter((voice) => voice.visibility !== 'off' && !memberIds.has(voice.voice_id));
+  const changedMembers = !group || group.members.length !== members.length || group.members.some((member) => !memberIds.has(member.voice_id));
+  const common = useCommonTags(api, changedMembers ? [...memberIds].filter((id) => choices.get(id)?.available).sort() : []);
+  const unselected = candidates.filter((voice) => voice.visibility !== 'off' && !memberIds.has(voice.voice_id))
+    .map((voice) => ({ ...voice, id: voice.voice_id }));
+  const search = useTtsSearch(api, 'voice', unselected, query, (v) => [v.label, v.account, v.language, ttsGenders[v.gender]].join(' '));
   const memberLabel = (id: string) => {
     const voice = choices.get(id);
-    return voice ? `${voice.label} · ${voice.account}` : `${id}（已移除）`;
+    return voice ? `${voice.label} · ${voice.account}` : '已移除的音色';
   };
-  const selected = unselected.find((voice) => voice.voice_id === addKey);
-  const canSave = draft.label.trim() && draft.language.trim()
+  // Keep existing smaller groups editable, including when disabling them.
+  const tooFew = members.length < (group ? Math.min(2, group.members.length) : 2);
+  const canSave = !tagBusy && !duplicate && !tooFew && draft.label.trim() && draft.language.trim()
     && (draft.routing !== 'weight' || members.every(({ weight }) => validWeight(weight)))
     && (draft.routing !== 'manual' || memberIds.has(manual));
 
-  function move(index: number, step: number) {
-    setMembers((current) => {
-      const next = [...current];
-      const target = index + step;
-      [next[index], next[target]] = [next[target]!, next[index]!];
-      return next;
-    });
+  function move(index: number, target: number) {
+    const reordered = members.slice();
+    reordered.splice(target, 0, ...reordered.splice(index, 1));
+    setMembers(reordered);
   }
 
-  return <>
-    <form className='pbs-admin-stack' onSubmit={(event) => {
-      event.preventDefault();
-      if (!canSave || disabled || submitted) return;
-      setSubmitted(true);
-      onSave({
-        label: draft.label.trim(),
-        language: draft.language.trim(),
-        gender: draft.gender,
-        enabled: draft.enabled,
-        listed: draft.listed,
-        routing: draft.routing,
-        members: members.map(({ voice_id, weight }) => ({
-          voice_id,
-          weight: validWeight(weight) ? Number(weight) : initial.members.find((member) => member.voice_id === voice_id)?.weight ?? 1,
-        })),
-        manual_voice_id: memberIds.has(manual) ? manual : null,
-      });
-    }}>
-      <section className='pbs-admin-panel pbs-admin-stack'>
-        <h2>组设置</h2>
-        <fieldset className='pbs-admin-stack' disabled={disabled}>
-          <div className='pbs-admin-form-grid'>
-            <label className='pbs-admin-field'>组名<input required value={draft.label}
-              onChange={(event) => setDraft({ ...draft, label: event.target.value })} /></label>
-            <label className='pbs-admin-field'>语言<input required value={draft.language} placeholder='zh-CN'
-              onChange={(event) => setDraft({ ...draft, language: event.target.value })} /></label>
-            <label className='pbs-admin-field'>性别<select value={draft.gender}
-              onChange={(event) => setDraft({ ...draft, gender: event.target.value as Voice['gender'] })}>
-              {Object.entries(ttsGenders).map(([id, title]) => <option key={id} value={id}>{title}</option>)}
-            </select></label>
-            <label className='pbs-admin-field'>分组路由<select value={draft.routing} aria-describedby='tts-routing-help'
-              onChange={(event) => setDraft({ ...draft, routing: event.target.value as TtsRouting })}>
-              {(Object.keys(ttsRoutes) as TtsRouting[]).map((route) => <option key={route} value={route}>{ttsRoutes[route][0]}</option>)}
-            </select></label>
-          </div>
-          <p id='tts-routing-help' className='pbs-admin-caption'>{ttsRoutes[draft.routing][1]}</p>
-          <div className='pbs-admin-actions'>
-            <label className='pbs-admin-check'><input type='checkbox' checked={draft.enabled}
-              onChange={(event) => setDraft({ ...draft, enabled: event.target.checked })} />启用音色组</label>
-            <label className='pbs-admin-check'><input type='checkbox' checked={draft.listed}
-              onChange={(event) => setDraft({ ...draft, listed: event.target.checked })} />在读者音色列表显示</label>
-          </div>
-        </fieldset>
-      </section>
-      <section className='pbs-admin-panel pbs-admin-stack'>
-        <div className='pbs-admin-actions'>
-          <h2>候选优先级与试听</h2>
-          {onPreviewGroup && <AdminTtsPreviewButton label={group?.label ?? '已保存的组'} idle='试听已保存的组'
-            phase={preview?.id === onPreviewGroup.id ? preview.phase : undefined}
-            disabled={disabled} onClick={onPreviewGroup.toggle} />}
+  function audition(id: string) {
+    const voice = choices.get(id);
+    const status = preview?.id === id ? preview : undefined;
+    return <>
+      <AdminTtsPreviewButton label={memberLabel(id)} phase={status?.phase} disabled={disabled || !voice?.available}
+        onClick={() => { if (voice?.available) onPreviewVoice(voice); }} />
+      {status?.actualVoiceLabel && <TtsPreviewVoice label={status.actualVoiceLabel} />}
+      <TtsProgress status={status} />
+    </>;
+  }
+
+  return <form className='pbs-admin-stack' onSubmit={(event) => {
+    event.preventDefault();
+    if (!canSave || disabled) return;
+    onSave({
+      label: draft.label.trim(), language: draft.language.trim(), gender: draft.gender,
+      enabled: draft.enabled, listed: draft.listed, routing: draft.routing,
+      members: members.map(({ voice_id, weight }) => ({
+        voice_id,
+        weight: validWeight(weight) ? Number(weight) : initial.members.find((member) => member.voice_id === voice_id)?.weight ?? 1,
+      })),
+      manual_voice_id: memberIds.has(manual) ? manual : null,
+    }, tags.trim());
+  }}>
+    <section className='pbs-admin-panel pbs-admin-stack pbs-tts-group'>
+      <h2 className='pbs-tts-sr'>{group?.label ?? '组设置'}</h2>
+      <fieldset className='pbs-admin-stack' disabled={disabled}>
+        <div className='pbs-admin-form-grid'>
+          <label className='pbs-admin-field'>组名<Input required value={draft.label}
+            onChange={(event) => setDraft({ ...draft, label: event.target.value })} /></label>
+          {duplicate && <small role='alert'>组名重复</small>}
+          <label className='pbs-admin-field'>使用方式<Select value={draft.routing} aria-label='分组路由' aria-describedby='tts-routing-help'
+            onChange={(event) => setDraft({ ...draft, routing: event.target.value as TtsRouting })}>
+            {(Object.keys(ttsRoutes) as TtsRouting[]).map((route) => <option key={route} value={route}>{ttsRoutes[route][0]}</option>)}
+          </Select></label>
         </div>
-        <fieldset className='pbs-admin-stack' disabled={disabled}>
-          {members.length ? <AdminTable headings={[
-            '音色 / 账号', '语言 / 性别', '目录状态', ...(draft.routing === 'weight' ? ['权重'] : []), '优先级与操作',
-          ]}>
-            {members.map((member, index) => {
-              const key = member.voice_id;
-              const voice = choices.get(key);
-              const label = memberLabel(key);
-              return <tr key={key}>
-                <th scope='row'>{label}</th>
-                <td>{voice ? `${voice.language} · ${ttsGenders[voice.gender]}` : '—'}</td>
-                <td><AdminStatus active={!!voice?.available}>{voice ? voice.status : '已从部署目录移除'}</AdminStatus>
-                  {voice && <><br /><small>{ttsVisibility[voice.visibility]}</small></>}</td>
-                {draft.routing === 'weight' && <td><input type='number' max={Number.MAX_SAFE_INTEGER} step='any' required
-                  aria-label={`${label}的权重`} value={member.weight} onChange={(event) => {
-                    const weight = event.target.value;
-                    event.target.setCustomValidity(validWeight(weight) ? '' : '请输入大于 0 的有效权重。');
-                    setMembers((current) => current.map((item) => item.voice_id === key ? { ...item, weight } : item));
-                  }} /></td>}
-                <td><div className='pbs-admin-actions'>
-                  <span>{index + 1}</span>
-                  <button type='button' className='pbs-admin-button' disabled={index === 0}
-                    aria-label={`上移 ${label}`} onClick={() => move(index, -1)}>上移</button>
-                  <button type='button' className='pbs-admin-button' disabled={index === members.length - 1}
-                    aria-label={`下移 ${label}`} onClick={() => move(index, 1)}>下移</button>
-                  <AdminTtsPreviewButton label={label} phase={preview?.id === key ? preview.phase : undefined}
-                    disabled={!voice?.available} onClick={() => { if (voice) onPreviewVoice(voice); }} />
-                  <button type='button' className='pbs-admin-button danger' aria-label={`移除 ${label}`} onClick={() => {
-                    setMembers((current) => current.filter((item) => item.voice_id !== key));
-                    if (manual === key) setManual('');
-                  }}>移除</button>
-                </div></td>
-              </tr>;
-            })}
-          </AdminTable> : <AdminEmpty>暂无候选音色。添加候选后，该组才能参与合成。</AdminEmpty>}
-          {unselected.length ? <div className='pbs-admin-stack'>
-            <h3>添加候选音色</h3>
-            <div style={{ display: 'flex', height: 'clamp(290px, 48dvh, 500px)' }}>
-              <VoiceCatalog mode='group' current='' value={addKey} searchLabel='添加候选音色' autoFocus={false}
-                voices={unselected.map(v => ({ id: v.voice_id, label: v.label, language: v.language,
-                  provider: v.account, gender: v.gender, disabled: !v.available }))}
-                onSelect={setAddKey} previewBusy={disabled}
-                loadingId={preview?.phase === 'loading' ? preview.id : undefined}
-                playingId={preview?.phase === 'playing' ? preview.id : undefined}
-                onPreview={id => { const voice = choices.get(id); if (voice?.available) onPreviewVoice(voice); }} />
-            </div>
-            <button type='button' className='pbs-admin-button' disabled={!selected} onClick={() => {
-              if (!selected) return;
-              setMembers((current) => [...current, { voice_id: selected.voice_id, weight: '1' }]);
-              setAddKey('');
-            }}>添加候选</button>
-          </div> : <p className='pbs-admin-caption'>目录中暂无其他可添加的候选音色。</p>}
-          {draft.routing === 'manual' && <label className='pbs-admin-field'>指定候选音色
-            <select required value={manual} onChange={(event) => setManual(event.target.value)}>
-              <option value=''>选择手动路由的成员</option>
-              {members.map(({ voice_id }) => <option key={voice_id} value={voice_id}>{memberLabel(voice_id)}</option>)}
-            </select>
-          </label>}
-        </fieldset>
-      </section>
-      <button type='submit' className='pbs-admin-button primary' aria-busy={saving || undefined} disabled={!canSave || disabled || submitted}>
-        {saving ? '正在保存…' : '保存音色组'}
-      </button>
-    </form>
-    {onDelete && <section className='pbs-admin-panel'>
-      <button type='button' className='pbs-admin-button danger' disabled={disabled}
-        onClick={onDelete}>删除音色组</button>
-    </section>}
-  </>;
+        {group?.id && api ? <fieldset aria-label={`${group.label}的标签`} className='pbs-admin-stack'>
+          <AdminVoiceTags api={api} target={{ kind: 'group', id: group.id }} onBusyChange={setTagBusy} />
+        </fieldset> : <label className='pbs-admin-field'>组标签<Input value={tags} placeholder='输入标签，用空格分隔'
+          onChange={(event) => setTags(event.target.value)} /></label>}
+        {changedMembers && <small>成员共有特征 · {common}</small>}
+        {tags.trim() && <small>新词可能交给 AI 归类，仅发送词名。</small>}
+        <div className='pbs-admin-form-grid'>
+          <label className='pbs-admin-field'>语言<Input required value={draft.language} placeholder='随首个成员填写'
+            onChange={(event) => setDraft({ ...draft, language: event.target.value })} /></label>
+          <label className='pbs-admin-field'>性别<Select value={draft.gender}
+            onChange={(event) => setDraft({ ...draft, gender: event.target.value as Voice['gender'] })}>
+            {Object.entries(ttsGenders).map(([id, title]) => <option key={id} value={id}>{title}</option>)}
+          </Select></label>
+        </div>
+        <small id='tts-routing-help'>{ttsRoutes[draft.routing][1]}</small>
+        {draft.routing === 'manual' && <label className='pbs-admin-field'>指定候选音色
+          <Select required value={manual} onChange={(event) => setManual(event.target.value)}>
+            <option value=''>选择固定使用的成员</option>
+            {members.map(({ voice_id }) => <option key={voice_id} value={voice_id}>{memberLabel(voice_id)}</option>)}
+          </Select>
+        </label>}
+        <div className='pbs-admin-actions'>
+          <label className='pbs-admin-check'><Input type='checkbox' checked={draft.enabled}
+            onChange={(event) => setDraft({ ...draft, enabled: event.target.checked })} />启用音色组</label>
+          <label className='pbs-admin-check'><Input type='checkbox' checked={draft.listed}
+            onChange={(event) => setDraft({ ...draft, listed: event.target.checked })} />在读者音色列表显示</label>
+        </div>
+      </fieldset>
+      {(members.length > 0 || onPreviewGroup) && <div className='pbs-tts-member pbs-tts-spread pbs-tts-group-audition'>
+        <span><strong>组成员 · {members.length}</strong>
+          {onPreviewGroup && (groupPreview?.actualVoiceLabel ? <TtsPreviewVoice label={groupPreview.actualVoiceLabel} />
+            : <small className='pbs-tts-preview-voice' aria-hidden />)}
+        </span>
+        {onPreviewGroup && <>
+          <AdminTtsPreviewButton label={group?.label ?? '已保存的组'} idle='试听已保存的组'
+            phase={groupPreview?.phase} disabled={disabled} onClick={onPreviewGroup.toggle} />
+          <TtsProgress status={groupPreview} />
+        </>}
+      </div>}
+      <fieldset className='pbs-admin-stack' disabled={disabled}>
+        {members.map(({ voice_id: id, weight }, index) => {
+          const voice = choices.get(id);
+          const label = memberLabel(id);
+          const rank = draft.routing === 'order' ? index ? `替补 ${index}` : '首选' : draft.routing === 'manual' && manual === id ? '固定' : `成员 ${index + 1}`;
+          return <Disclosure as='div' key={id} className='pbs-tts-member pbs-tts-rank'>
+            <DisclosureButton type='button' className='pbs-tts-rank-name' aria-label={`成员详情 ${label}`}
+              onClick={() => { if (preview?.id === id) onStop?.(); }}>
+              <strong>{rank} · {voice?.label ?? '已移除的音色'}</strong><ChevronDown size={15} aria-hidden />
+            </DisclosureButton>
+            <Button className='pbs-admin-button' disabled={!index} aria-label={`置顶 ${label}`} onClick={() => move(index, 0)}>置顶</Button>
+            <Button className='pbs-admin-button danger' aria-label={`移除 ${label}`} onClick={() => {
+              if (preview?.id === id) onStop?.();
+              setMembers(members.filter((item) => item.voice_id !== id));
+              if (manual === id) setManual('');
+            }}>移除</Button>
+            {draft.routing === 'weight' && <label className='pbs-admin-field'>权重<Input type='number' max={Number.MAX_SAFE_INTEGER}
+              step='any' required aria-label={`${label}的权重`} value={weight} onChange={(event) => {
+                const next = event.target.value;
+                setMembers(members.map((item) => item.voice_id === id ? { ...item, weight: next } : item));
+              }} /></label>}
+            {!voice?.available && <small>{voice?.status ?? '音色已移除'}</small>}
+            <DisclosurePanel className='pbs-admin-actions'>
+              {voice && <small>{voice.account} · {voice.language} · {ttsGenders[voice.gender]} · {ttsVisibility[voice.visibility]}</small>}
+              {audition(id)}
+              <Button className='pbs-admin-button' disabled={!index} aria-label={`上移 ${label}`} onClick={() => move(index, index - 1)}><ArrowUp size={16} />上移</Button>
+              <Button className='pbs-admin-button' disabled={index === members.length - 1} aria-label={`下移 ${label}`} onClick={() => move(index, index + 1)}><ArrowDown size={16} />下移</Button>
+            </DisclosurePanel>
+          </Disclosure>;
+        })}
+        <Button type='submit' className='pbs-admin-button primary pbs-tts-wide' aria-label='保存音色组' disabled={!canSave || disabled}>
+          {tooFew ? '至少选择两个音色' : '保存音色组'}
+        </Button>
+      </fieldset>
+    </section>
+    {onDelete && <Button className='pbs-admin-button danger pbs-tts-text' aria-label='删除音色组' disabled={disabled || tagBusy} onClick={onDelete}>解散此组</Button>}
+    <section className='pbs-admin-stack'>
+      <h2>添加成员</h2>
+      <TtsSearch label='搜索音色或标签' query={query} loading={search.loading} count={search.visible.length}
+        change={(value) => { onStop?.(); setQuery(value); }} />
+      {search.feedback}
+      {search.visible.length ? <TtsRows items={search.visible} key={query} onPageChange={onStop}>{(voice) => <>
+        <div className='pbs-tts-entry'><strong title={voice.label}>{voice.label}</strong>
+          <small>{!voice.available && `${voice.status} · `}{voice.account} · {voice.language} · {search.tags(voice.id) || ttsGenders[voice.gender]}</small>
+        </div>
+        {audition(voice.id)}
+        <Button className='pbs-admin-button' disabled={disabled || !voice.available} aria-label={`加入 ${memberLabel(voice.id)}`}
+          onClick={() => {
+            if (preview?.id === voice.id) onStop?.();
+            if (!draft.language) setDraft({ ...draft, language: voice.language });
+            setMembers([...members, { voice_id: voice.id, weight: '1' }]);
+          }}>加入</Button>
+      </>}</TtsRows> : !search.loading && <AdminEmpty>{query ? '没有匹配的音色。' : '暂无其他可添加的音色。'}</AdminEmpty>}
+    </section>
+  </form>;
 }

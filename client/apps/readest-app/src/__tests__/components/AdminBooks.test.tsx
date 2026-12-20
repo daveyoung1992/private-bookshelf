@@ -1,17 +1,18 @@
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import type { ComponentProps } from 'react';
-import { afterEach, expect, test, vi } from 'vitest';
-import { AdminBooks, BookDetail } from '@/components/privateBookshelf/AdminBooks';
+import { afterEach, beforeEach, expect, test, vi } from 'vitest';
+import { AdminBooks, BookDetail, ManualBook } from '@/components/privateBookshelf/AdminBooks';
 import type { AdminBook } from '@/services/privateBookshelf';
 
 type BookDetailProps = ComponentProps<typeof BookDetail>;
-
 const book: AdminBook = {
-  id: 'book-1', title: '雾港来信', author: '林舟', summary: '港口的故事', language: 'zh-CN',
+  id: '书/1 #+', title: '雾港来信', author: '林舟', summary: '港口的故事', language: 'zh-CN',
   tags: ['冒险'], age_min: 12, has_cover: false, category_id: 'fiction', format: 'TXT',
   created_at: '', updated_at: '', enabled: true, content_version: 2, content_hash: 'version-hash',
 };
-
+const base = `#books/${encodeURIComponent(book.id)}`;
+const books = Array.from({ length: 150 }, (_, i) => ({ ...book, id: String(i), title: '书目' + i }));
+const filters = { query: '', status: '', category: '', age: '', format: '' };
 function props(overrides: Partial<BookDetailProps> = {}): BookDetailProps {
   return {
     book, busy: false, categories: [{ id: 'fiction', name: '小说' }],
@@ -25,40 +26,258 @@ function props(overrides: Partial<BookDetailProps> = {}): BookDetailProps {
       load: vi.fn(async () => new Blob()), upload: vi.fn(async () => undefined), remove: vi.fn(async () => undefined),
     },
     access: <label>选择成员<select><option value='reader'>示例成员</option></select></label>,
-    versions: null, characters: null, cast: null, audio: null,
     ...overrides,
   };
 }
 
-const button = (name: string) => screen.getByRole('button', { name });
+const button = (name: string) => screen.getByRole<HTMLButtonElement>('button', { name });
+const link = (name: string) => screen.getByRole('link', { name }).getAttribute('href');
+const fill = (name: string, value: string) => fireEvent.change(screen.getByLabelText(name), { target: { value } });
 
-afterEach(cleanup);
-
-test('bounds the library rows and resets pagination on filter changes', async () => {
-  const books = Array.from({ length: 65 }, (_, i) => ({ ...book, id: String(i), title: '书目' + i }));
-  render(<AdminBooks books={books} categories={[]} />);
-  expect(screen.getAllByRole('row')).toHaveLength(31);
-  fireEvent.click(button('下一页'));
-  expect(screen.getByRole('link', { name: '书目30' })).toBeTruthy();
-  fireEvent.change(screen.getByRole('searchbox'), { target: { value: '书目0' } });
-  expect(await screen.findByRole('link', { name: '书目0' })).toBeTruthy();
-  expect(screen.queryByText('下一页')).toBeNull();
+beforeEach(() => {
+  vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
+  window.history.replaceState(null, '', '#books');
+});
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
 });
 
-test('shows the summary by default and keeps edited fields through a failed save and retry', async () => {
-  const update = vi.fn<BookDetailProps['update']>().mockRejectedValueOnce(new Error('save failed'));
-  const initial = props({ update });
-  const view = render(<BookDetail {...initial} />);
-  expect(screen.getByText('港口的故事')).toBeTruthy();
-  expect(screen.getByText('12 岁及以上')).toBeTruthy();
-  expect(screen.getByText('林舟 · TXT · 正文 v2')).toBeTruthy();
-  expect(screen.queryByRole('textbox', { name: '书名' })).toBeNull();
+test('opens chapters from the card and offers direct info and content actions without nesting links', async () => {
+  render(<AdminBooks books={[book]} categories={[]} />);
+  expect(link('添加书籍')).toBe('#upload');
+  expect(link('分类与分组')).toBe('#collections');
+  expect(link(book.title)).toBe(`${base}/chapters`);
+  const more = button('《雾港来信》更多操作');
+  expect(more.closest('a')).toBeNull();
+  fireEvent.click(more);
+  const menu = within(await screen.findByRole('dialog', { name: book.title }));
+  for (const [name, action] of Object.entries({ 编辑资料: 'edit', 下架: 'listing', 读者权限: 'access', 永久删除: 'delete' })) {
+    expect(menu.getByRole('link', { name }).getAttribute('href')).toBe(`${base}/info/${action}`);
+  }
+  expect(link('下载当前 EPUB')).toBe(`${base}/versions/download`);
+  expect(menu.getByRole('link', { name: '更新正文' }).getAttribute('href')).toBe(`${base}/versions`);
+  fireEvent.click(menu.getByRole('link', { name: '读者权限' }));
+  expect(window.location.hash).toBe(`${base}/info/access`);
+  expect(screen.queryByRole('dialog')).toBeNull();
+  render(<BookDetail {...props()} />);
+  expect(screen.getByRole('combobox', { name: '选择成员' })).toBeTruthy();
+});
 
-  fireEvent.click(button('编辑资料'));
+test('system back closes the sheet without opening a book', async () => {
+  render(<AdminBooks books={[{ ...book, enabled: false }]} categories={[]} />);
+  fireEvent.click(button('《雾港来信》更多操作'));
+  expect(link('上架')).toBe(`${base}/info/listing`);
+  window.history.back();
+  await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+  expect(window.location.hash).toBe('#books');
+});
+
+test('deletion drills into the same dialog, clears confirmation on cancel and reloads the filtered page once', async () => {
+  const loadPage = vi.fn<PageLoader>().mockResolvedValueOnce(remotePage(1, [book])).mockResolvedValueOnce(remotePage(1, []));
+  const onDelete = vi.fn(async () => true);
+  render(<AdminBooks categories={[]} loadPage={loadPage} initialFilters={{ ...filters, query: '雾港' }} onDelete={onDelete} />);
+  fireEvent.click(await screen.findByRole('button', { name: '《雾港来信》更多操作' }));
+  const sheet = screen.getByRole('dialog');
+  fireEvent.click(screen.getByRole('link', { name: '永久删除' }));
+  expect(screen.getByRole('dialog', { name: '永久删除' })).toBe(sheet);
+  expect(window.location.hash).toBe('#books');
+  fill('输入完整书名以确认', book.title);
+  fireEvent.click(button('取消'));
+  expect(onDelete).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole('link', { name: '永久删除' }));
+  expect(button('确认永久删除').disabled).toBe(true);
+  fill('输入完整书名以确认', book.title);
+  fireEvent.click(button('确认永久删除'));
+  await screen.findByText('没有符合条件的书籍。');
+  expect(onDelete).toHaveBeenCalledWith(book, { title: book.title, expected_current_version: 2, expected_content_hash: book.content_hash });
+  expect(loadPage.mock.calls.map(([query]) => query['q'])).toEqual(['雾港', '雾港']);
+});
+
+test('bounds desktop rows, restores the page, and resets pagination on a new filter', async () => {
+  const initialFilters = { ...filters };
+  const onFiltersChange = vi.fn();
+  const view = () => render(<AdminBooks books={books} categories={[]} initialFilters={initialFilters} onFiltersChange={onFiltersChange} />);
+  const first = view();
+  expect(screen.getAllByRole('listitem').length).toBeLessThan(20);
+  fireEvent.click(button('下一页'));
+  expect(link('书目32')).toBe('#books/32/chapters');
+  first.unmount();
+  view();
+  expect(link('书目32')).toBe('#books/32/chapters');
+  fireEvent.change(screen.getByRole('searchbox'), { target: { value: '书目149' } });
+  expect(await screen.findByRole('link', { name: '书目149' })).toBeTruthy();
+  expect(onFiltersChange).toHaveBeenCalledWith({ ...filters, query: '书目149' });
+  expect(screen.queryByText('下一页')).toBeNull();
+  fireEvent.click(button('筛选'));
+  fill('上架状态', 'unlisted');
+  expect(await screen.findByText('没有符合条件的书籍。')).toBeTruthy();
+  fireEvent.click(button('重置筛选'));
+  expect(await screen.findByRole('link', { name: '书目149' })).toBeTruthy();
+});
+
+test('mobile scrolling grows the virtual list in batches, restores position and searches all books', async () => {
+  vi.stubGlobal('matchMedia', () => ({ matches: true, addEventListener() {}, removeEventListener() {} }));
+  const initialFilters = { ...filters };
+  const view = () => render(<AdminBooks books={books} categories={[]} initialFilters={initialFilters} />);
+  const first = view();
+  expect(screen.queryByText('下一页')).toBeNull();
+  const viewport = screen.getByRole('list').firstElementChild as HTMLElement;
+  const inner = viewport.firstElementChild as HTMLElement;
+  Object.defineProperties(viewport, {
+    clientHeight: { value: Number.parseFloat(viewport.style.height) },
+    scrollHeight: { get: () => Number.parseFloat(inner.style.height) },
+  });
+  expect(inner.style.height).toBe(`${32 * 116}px`);
+  for (const i of [28, 60, 92]) fireEvent.scroll(viewport, { target: { scrollTop: i * 116 } });
+  expect(inner.style.height).toBe(`${128 * 116}px`);
+  expect(screen.getAllByRole('listitem').length).toBeLessThan(20);
+  expect(screen.queryByRole('link', { name: '书目0' })).toBeNull();
+  expect(link('书目92')).toBe('#books/92/chapters');
+  first.unmount();
+  view();
+  expect(link('书目92')).toBe('#books/92/chapters');
+  fireEvent.change(screen.getByRole('searchbox'), { target: { value: '书目149' } });
+  expect(await screen.findByRole('link', { name: '书目149' })).toBeTruthy();
+  expect(screen.queryByRole('link', { name: '书目92' })).toBeNull();
+});
+
+type PageLoader = NonNullable<ComponentProps<typeof AdminBooks>['loadPage']>;
+function remotePage(page: number, source = books, perPage = 32) {
+  return { page, per_page: perPage, total: source.length, books: source.slice((page - 1) * perPage, page * perPage) };
+}
+
+test('the paged library ignores the supplied shelf, uses server totals and opens actions for fetched rows', async () => {
+  const loadPage = vi.fn<PageLoader>(async ({ page }) => remotePage(Number(page)));
+  const initialFilters = { ...filters };
+  const view = () => render(<AdminBooks books={[book]} categories={[]} initialFilters={initialFilters} loadPage={loadPage} />);
+  const first = view();
+  await screen.findByRole('link', { name: '书目0' });
+  expect(screen.getByText('150 本书')).toBeTruthy();
+  expect(screen.queryByRole('link', { name: book.title })).toBeNull();
+  expect(loadPage.mock.calls.map(([query]) => query)).toEqual([{ page: '1', per_page: '32' }]);
+  fireEvent.click(button('下一页'));
+  await screen.findByRole('link', { name: '书目32' });
+  expect(screen.queryByRole('link', { name: '书目0' })).toBeNull();
+  first.unmount();
+  view();
+  await screen.findByRole('link', { name: '书目32' });
+  expect(loadPage.mock.calls.map(([{ page }]) => page)).toEqual(['1', '2', '2']);
+  fireEvent.click(button('《书目32》更多操作'));
+  expect(link('更新正文')).toBe('#books/32/versions');
+});
+
+test('forwards all filters, resets to page one, and ignores a late response after the request was aborted', async () => {
+  let finish!: (value: ReturnType<typeof remotePage>) => void;
+  const loadPage = vi.fn<PageLoader>(async ({ page, q }) => {
+    if (q === '旧') return new Promise((resolve) => { finish = resolve; });
+    return q ? remotePage(1, [books[149]!]) : remotePage(Number(page));
+  });
+  const onFiltersChange = vi.fn();
+  render(<AdminBooks categories={[{ id: 'fiction', name: '小说' }]} loadPage={loadPage} onFiltersChange={onFiltersChange} />);
+  fireEvent.click(await screen.findByRole('button', { name: '下一页' }));
+  await screen.findByRole('link', { name: '书目32' });
+  fireEvent.change(screen.getByRole('searchbox'), { target: { value: '旧' } });
+  expect(screen.queryByRole('link', { name: '书目32' })).toBeNull();
+  const signal = loadPage.mock.calls.at(-1)![1];
+  fireEvent.change(screen.getByRole('searchbox'), { target: { value: ' 林舟 ' } });
+  expect(signal.aborted).toBe(true);
+  await screen.findByRole('link', { name: '书目149' });
+  fireEvent.click(button('筛选'));
+  fill('上架状态', 'unlisted');
+  fill('筛选分类', 'fiction');
+  fill('筛选适龄', 'unknown');
+  fill('筛选格式', 'EPUB');
+  expect(loadPage.mock.calls.at(-1)![0]).toEqual({
+    q: '林舟', status: 'unlisted', category: 'fiction', age: 'unknown', format: 'EPUB', page: '1', per_page: '32',
+  });
+  expect(onFiltersChange).toHaveBeenLastCalledWith({
+    query: ' 林舟 ', status: 'unlisted', category: 'fiction', age: 'unknown', format: 'EPUB',
+  });
+  await act(async () => { finish(remotePage(1)); });
+  expect(screen.getByText('1 本书')).toBeTruthy();
+  expect(link('书目149')).toBe('#books/149/chapters');
+  expect(screen.queryByRole('link', { name: '书目0' })).toBeNull();
+});
+
+test('mobile loads only nearby pages, retries a failed append in place and restores the visible page first', async () => {
+  vi.stubGlobal('matchMedia', () => ({ matches: true, addEventListener() {}, removeEventListener() {} }));
+  const initialFilters = { ...filters, status: 'listed' };
+  const source = Array.from({ length: 2000 }, (_, index) => ({ ...book, id: String(index), title: `书目${index}` }));
+  let fail = true;
+  const loadPage = vi.fn<PageLoader>(async ({ page }) => {
+    if (page === '2' && fail) { fail = false; throw new Error('private upstream detail'); }
+    return remotePage(Number(page), source);
+  });
+  const view = () => render(<AdminBooks categories={[]} initialFilters={initialFilters} loadPage={loadPage} />);
+  const first = view();
+  await screen.findByRole('link', { name: '书目0' });
+  expect(screen.queryByText('下一页')).toBeNull();
+  const viewport = screen.getByRole('list').firstElementChild as HTMLElement;
+  const inner = viewport.firstElementChild as HTMLElement;
+  Object.defineProperties(viewport, {
+    clientHeight: { value: Number.parseFloat(viewport.style.height) },
+    scrollHeight: { get: () => Number.parseFloat(inner.style.height) },
+  });
+  const scroll = (i: number) => fireEvent.scroll(viewport, { target: { scrollTop: i * 116 } });
+  scroll(26);
+  expect((await screen.findByRole('alert')).textContent).not.toContain('private');
+  expect(link('书目26')).toBe('#books/26/chapters');
+  expect(loadPage).toHaveBeenCalledTimes(2);
+  fireEvent.click(button('重试'));
+  await waitFor(() => expect(inner.style.height).toBe(`${64 * 116}px`));
+  for (const page of [3, 4, 5, 6, 7]) {
+    scroll((page - 1) * 32 - 6);
+    await waitFor(() => expect(inner.style.height).toBe(`${page * 32 * 116}px`));
+  }
+  scroll(203);
+  expect(link('书目203')).toBe('#books/203/chapters');
+  expect(screen.getAllByRole('listitem').length).toBeLessThan(20);
+  first.unmount();
+  view();
+  await screen.findByRole('link', { name: '书目203' });
+  expect(loadPage.mock.calls.map(([{ page }]) => page)).toEqual(['1', '2', '2', '3', '4', '5', '6', '7', '7']);
+  expect(loadPage.mock.calls.at(-1)![0]['status']).toBe('listed');
+  const restored = screen.getByRole('list').firstElementChild as HTMLElement;
+  expect(restored.scrollTop).toBe(203 * 116);
+  Object.defineProperties(restored, { clientHeight: { value: 460 }, scrollHeight: { value: 224 * 116 } });
+  fireEvent.scroll(restored, { target: { scrollTop: 170 * 116 } });
+  await screen.findByRole('link', { name: '书目170' });
+  expect(loadPage.mock.calls.at(-1)![0]['page']).toBe('6');
+});
+
+test('reports initial read errors separately from empty results and recovers a removed last page', async () => {
+  const initialFilters = { ...filters };
+  const loadPage = vi.fn<PageLoader>().mockRejectedValueOnce(new Error('private detail'))
+    .mockResolvedValueOnce(remotePage(1)).mockResolvedValueOnce(remotePage(2))
+    .mockResolvedValueOnce(remotePage(2, [book])).mockResolvedValueOnce(remotePage(1, [book]))
+    .mockResolvedValueOnce(remotePage(1, []));
+  const view = () => render(<AdminBooks categories={[]} loadPage={loadPage} initialFilters={initialFilters} />);
+  const first = view();
+  expect((await screen.findByRole('alert')).textContent).not.toContain('private');
+  expect(screen.queryByText(/书库暂无/)).toBeNull();
+  fireEvent.click(button('重试'));
+  fireEvent.click(await screen.findByRole('button', { name: '下一页' }));
+  await screen.findByRole('link', { name: '书目32' });
+  first.unmount();
+  view();
+  await screen.findByRole('link', { name: book.title });
+  expect(loadPage.mock.calls.map(([{ page }]) => page)).toEqual(['1', '1', '2', '2', '1']);
+  fireEvent.change(screen.getByRole('searchbox'), { target: { value: '不存在' } });
+  expect(await screen.findByText('没有符合条件的书籍。')).toBeTruthy();
+});
+
+test('info directly edits metadata, retains collapsed fields and keeps a failed save for retry', async () => {
+  const update = vi.fn<BookDetailProps['update']>().mockRejectedValueOnce(new Error('save failed'));
+  render(<BookDetail {...props({ update })} />);
+  expect(screen.queryByRole('navigation', { name: '书籍管理' })).toBeNull();
+  expect(screen.queryByText(/正文 v|版本|人物分析结果/)).toBeNull();
   const title = screen.getByRole<HTMLInputElement>('textbox', { name: '书名' });
-  expect(document.activeElement).toBe(title);
   fireEvent.change(title, { target: { value: ' 雾港新信 ' } });
-  fireEvent.change(screen.getByRole('textbox', { name: '标签' }), { target: { value: '冒险，海港,冒险' } });
+  fireEvent.click(button('封面与其他资料'));
+  fill('标签', '冒险，海港,冒险');
+  fireEvent.click(button('封面与其他资料'));
   fireEvent.click(button('保存资料'));
   expect(await screen.findByRole('alert')).toHaveProperty('textContent', '资料未保存，修改已保留，可重试。');
   expect(title.value).toBe(' 雾港新信 ');
@@ -66,28 +285,44 @@ test('shows the summary by default and keeps edited fields through a failed save
     title: '雾港新信', author: book.author, category_id: 'fiction', age_min: 12,
     language: 'zh-CN', summary: '港口的故事', tags: ['冒险', '海港'],
   });
-
-  update.mockImplementationOnce(async (id, fields) => {
-    view.rerender(<BookDetail {...initial} book={{ ...book, id, ...fields }} />);
-  });
   fireEvent.click(button('保存资料'));
-  await waitFor(() => expect(screen.queryByRole('textbox', { name: '书名' })).toBeNull());
-  expect(screen.getByRole('heading', { name: '雾港新信' })).toBeTruthy();
+  await waitFor(() => expect(button('保存资料').disabled).toBe(false));
+  expect(update).toHaveBeenCalledTimes(2);
+  expect(screen.queryByRole('alert')).toBeNull();
 });
 
-test('keeps an in-flight save and the new editor scoped to their books', async () => {
+test('checks the cover, stages it until save, explains partial failure and releases the preview', async () => {
+  const initial = props();
+  initial.covers.upload = vi.fn().mockRejectedValueOnce(new Error('upload failed'));
+  const release = vi.fn();
+  vi.stubGlobal('URL', class extends URL { static override createObjectURL = () => 'blob:cover'; static override revokeObjectURL = release; });
+  render(<BookDetail {...initial} />);
+  fireEvent.click(button('封面与其他资料'));
+  const choose = (file: File) => fireEvent.change(screen.getByLabelText('选择封面图片'), { target: { files: [file] } });
+  choose(new File(['bad'], 'bad.png', { type: 'image/svg+xml' }));
+  expect(screen.getByRole('alert').textContent).toContain('2 MiB');
+  const file = new File(['image'], 'cover.png', { type: 'image/png' });
+  choose(file);
+  expect(await screen.findByAltText('待上传封面')).toBeTruthy();
+  expect(initial.covers.upload).not.toHaveBeenCalled();
+  fireEvent.click(button('保存资料'));
+  expect(await screen.findByRole('alert')).toHaveProperty('textContent', '资料已保存，封面未确认保存，请核对后重试。');
+  expect(initial.covers.upload).toHaveBeenCalledWith(book.id, file);
+  fireEvent.click(button('撤销封面修改'));
+  expect(release).toHaveBeenCalledWith('blob:cover');
+});
+
+test('keeps an in-flight save scoped to the book and guards duplicate submission', async () => {
   let finish!: () => void;
   const update = vi.fn(() => new Promise<void>((resolve) => { finish = resolve; }));
   const initial = props({ update });
   const view = render(<BookDetail {...initial} />);
-  fireEvent.click(button('编辑资料'));
-  fireEvent.change(screen.getByRole('textbox', { name: '书名' }), { target: { value: '第一本草稿' } });
+  fill('书名', '第一本草稿');
   fireEvent.click(button('保存资料'));
+  fireEvent.submit(screen.getByRole('form'));
+  expect(update).toHaveBeenCalledTimes(1);
   expect(update).toHaveBeenCalledWith(book.id, expect.objectContaining({ title: '第一本草稿' }));
-
   view.rerender(<BookDetail {...initial} book={{ ...book, id: 'book-2', title: '山路小记' }} />);
-  expect(screen.queryByRole('textbox', { name: '书名' })).toBeNull();
-  fireEvent.click(button('编辑资料'));
   const title = screen.getByRole<HTMLInputElement>('textbox', { name: '书名' });
   expect(title.value).toBe('山路小记');
   await act(async () => { finish(); });
@@ -95,42 +330,71 @@ test('keeps an in-flight save and the new editor scoped to their books', async (
   expect(title.value).toBe('山路小记');
 });
 
-test('switching tabs removes old analysis panels but keeps the metadata draft', () => {
-  const initial = props({
-    characters: <form key={book.id} aria-label='人物复核' />,
-    cast: <div>配音工作区</div>, audio: <div>章节音频列表</div>, versions: <input aria-label='正文草稿' />,
-  });
-  const view = render(<BookDetail {...initial} />);
-  fireEvent.click(button('编辑资料'));
-  const title = screen.getByRole<HTMLInputElement>('textbox', { name: '书名' });
-  fireEvent.change(title, { target: { value: '未保存的书名' } });
-  for (let cycle = 0; cycle < 4; cycle++) {
-    for (const tab of ['characters', 'cast', 'audio', 'versions', undefined] as const) {
-      view.rerender(<BookDetail {...initial} tab={tab} />);
-      expect(screen.queryAllByLabelText('人物复核')).toHaveLength(tab === 'characters' ? 1 : 0);
-      expect(screen.queryAllByText('配音工作区')).toHaveLength(tab === 'cast' ? 1 : 0);
-      expect(screen.queryAllByText('章节音频列表')).toHaveLength(tab === 'audio' ? 1 : 0);
-    }
-    expect(screen.getByRole('textbox', { name: '书名' })).toBe(title);
-    expect(title.value).toBe('未保存的书名');
-  }
-});
-
-test('keeps the cover, permissions, listing and deletion actions discoverable', async () => {
+test('protects access, listing and permanent deletion with explicit confirmation and stale checks', async () => {
   const initial = props();
-  render(<BookDetail {...initial} />);
-  expect(screen.queryByLabelText('选择封面图片')).toBeNull();
-  expect(screen.queryByRole('combobox', { name: '选择成员' })).toBeNull();
-  expect(screen.getByRole('link', { name: '家庭共读' }).getAttribute('href')).toBe('#collections/groups/group-1');
-
-  fireEvent.click(button('编辑封面'));
-  expect(screen.getByLabelText('选择封面图片')).toBeTruthy();
-  fireEvent.click(button('查看可读成员'));
+  window.history.replaceState(null, '', `${base}/info/access`);
+  const view = render(<BookDetail {...initial} />);
+  expect(screen.queryByRole('form', { name: '编辑书籍资料' })).toBeNull();
+  expect(link('家庭共读')).toBe('#collections/groups/group-1');
   expect(screen.getByRole('combobox', { name: '选择成员' })).toBeTruthy();
-
+  window.history.replaceState(null, '', `${base}/info/listing`);
+  view.rerender(<BookDetail {...initial} />);
+  expect(screen.queryByRole('combobox', { name: '选择成员' })).toBeNull();
   fireEvent.click(button('下架书籍'));
+  expect(initial.update).not.toHaveBeenCalled();
   fireEvent.click(button('确认下架'));
   await waitFor(() => expect(initial.update).toHaveBeenCalledWith(book.id, { enabled: false }));
-  fireEvent.click(button('永久删除书籍'));
-  expect(screen.getByRole('textbox', { name: '输入完整书名以确认' })).toBeTruthy();
+  window.history.replaceState(null, '', `${base}/info/delete`);
+  view.rerender(<BookDetail {...initial} />);
+  expect(screen.queryByRole('button', { name: '下架书籍' })).toBeNull();
+  fill('输入完整书名以确认', ` ${book.title}`);
+  expect(button('确认永久删除').disabled).toBe(true);
+  fill('输入完整书名以确认', book.title);
+  view.rerender(<BookDetail {...initial} book={{ ...book, content_version: 3 }} />);
+  expect(button('确认永久删除').disabled).toBe(true);
+  expect(initial.onDelete).not.toHaveBeenCalled();
+  fireEvent.click(button('取消'));
+  expect(window.location.hash).toBe('#books');
+  view.unmount();
+  window.history.replaceState(null, '', `${base}/info/delete`);
+  render(<BookDetail {...initial} book={{ ...book, content_version: 3 }} />);
+  fill('输入完整书名以确认', book.title);
+  fireEvent.click(button('确认永久删除'));
+  await waitFor(() => expect(initial.onDelete).toHaveBeenCalledWith({ title: book.title, expected_current_version: 3, expected_content_hash: book.content_hash }));
+});
+
+test('manual paste splits headings and confirms only the selected chapters and listing state', () => {
+  const create = vi.fn();
+  render(<ManualBook busy={false} create={create} />);
+  expect(link('返回添加书籍')).toBe('#upload');
+  fill('章节正文', '第一章 晨雾\n雾起\n第二章 暮色\n归来');
+  fireEvent.click(button('预览章节'));
+  expect(screen.getByText('预计入库 · 2 章')).toBeTruthy();
+  fireEvent.click(button('入库范围'));
+  fill('从哪一章开始入库', '1');
+  fireEvent.change(screen.getByRole('textbox', { name: '章节标题' }), { target: { value: '返航' } });
+  fill('书名', '小船');
+  fireEvent.click(screen.getByRole('checkbox', { name: '入库后上架' }));
+  fireEvent.click(button('创建书籍'));
+  expect(create).toHaveBeenCalledWith({ title: '小船', author: '', age_min: null, enabled: false, chapters: [{ title: '返航', text: '归来' }] });
+});
+
+test('manual entry previews multiple chapters and preserves edits until confirmation', () => {
+  const create = vi.fn();
+  render(<ManualBook busy={false} create={create} />);
+  fireEvent.click(button('单章录入'));
+  fill('章节标题', '初晴');
+  fill('章节正文', '山间清晨');
+  fireEvent.click(button('添加章节'));
+  fireEvent.change(screen.getAllByLabelText('章节正文')[1]!, { target: { value: '海边黄昏' } });
+  fireEvent.click(button('预览章节'));
+  expect(create).not.toHaveBeenCalled();
+  fill('书名', '山路');
+  fireEvent.click(button('返回修改'));
+  expect(screen.getByDisplayValue('海边黄昏')).toBeTruthy();
+  fireEvent.click(button('预览章节'));
+  fireEvent.click(button('创建书籍'));
+  expect(create).toHaveBeenCalledWith({ title: '山路', author: '', age_min: null, chapters: [
+    { title: '初晴', text: '山间清晨' }, { title: '第 2 章', text: '海边黄昏' },
+  ] });
 });

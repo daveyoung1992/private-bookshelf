@@ -4,8 +4,9 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { AdminBookCast } from '@/components/privateBookshelf/AdminBookCast';
 import { CastVoicePicker } from '@/components/privateBookshelf/AdminCastVoice';
+import { AdminTtsGroups, AdminTtsProviders } from '@/components/privateBookshelf/AdminTts';
 import { VoiceCatalog } from '@/components/privateBookshelf/VoiceCatalog';
-import type { AdminBook, PrivateBookshelfApi } from '@/services/privateBookshelf';
+import type { AdminBook, PrivateBookshelfApi, TtsAccount, TtsTagBindings, TtsVoiceGroup } from '@/services/privateBookshelf';
 
 let root: Root;
 const voices = [
@@ -53,6 +54,79 @@ afterEach(() => {
   document.body.innerHTML = '';
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+});
+
+function ttsTagApi() {
+  const account: TtsAccount = {
+    id: 'account-1', label: '合成账号', provider: 'mock', local: true, enabled: true, max_parallel: 1, free: true,
+    voices: [
+      { ...voices[0]!, formats: ['wav'], enabled: true, visibility: 'public' },
+      { ...voices[1]!, formats: ['wav'], enabled: false, visibility: 'off' },
+    ],
+  };
+  const group: TtsVoiceGroup = {
+    id: 'group-1', label: '旁白组', language: 'zh-CN', gender: 'female', enabled: true, listed: true,
+    routing: 'order', members: [{ voice_id: account.voices[0]!.id, weight: 1 }], manual_voice_id: null,
+  };
+  const tagBindings: TtsTagBindings = {
+    tags: [{ id: 'warm', name: '温暖', category: '音质', required: false, aliases: [], builtin: true }],
+    effective: [], inherited: [], added: [], removed: [], revision: 'tag-1',
+  };
+  const api = {
+    adminTtsAccounts: vi.fn(async () => ({ managed: true, accounts: [account] })),
+    adminVoiceGroups: vi.fn(async () => [group]),
+    adminVoiceTags: vi.fn(async () => tagBindings),
+    adminSaveVoiceTagBindings: vi.fn(async () => ({ ...tagBindings, effective: ['warm'], added: ['warm'], revision: 'tag-2' })),
+  } as unknown as PrivateBookshelfApi;
+  return { api, account, group };
+}
+
+test('loads saved supplier account and concrete voice tags only when opened, including disabled voices', async () => {
+  const { api, account } = ttsTagApi();
+  flushSync(() => root.render(<AdminTtsProviders api={api} accountId='' />));
+  const accountEntry = within(await screen.findByRole('group', { name: '合成账号的标签' }));
+  expect(api.adminVoiceTags).not.toHaveBeenCalled();
+  fireEvent.click(accountEntry.getByRole('button', { name: '标签' }));
+  await accountEntry.findByRole('searchbox', { name: '搜索标签' });
+  expect(api.adminVoiceTags).toHaveBeenCalledWith({ kind: 'account', id: account.id }, expect.any(AbortSignal));
+  fireEvent.click(button('新增 TTS 账号'));
+  expect(within(await screen.findByRole('form', { name: '新增 TTS 账号' })).queryByRole('button', { name: '标签' })).toBeNull();
+  flushSync(() => root.render(<AdminTtsProviders key='detail' api={api} accountId={account.id} />));
+  const voiceEntry = within(await screen.findByRole('group', { name: '云舒1的标签' }));
+  expect(api.adminVoiceTags).toHaveBeenCalledTimes(1);
+  fireEvent.click(voiceEntry.getByRole('button', { name: '标签' }));
+  await voiceEntry.findByRole('searchbox', { name: '搜索标签' });
+  expect(api.adminVoiceTags).toHaveBeenCalledWith({ kind: 'voice', id: 'v1' }, expect.any(AbortSignal));
+  expect(api.adminVoiceTags).toHaveBeenCalledTimes(2);
+});
+
+test('opens group tags for a saved group and keeps its unsaved settings while editing tags', async () => {
+  const { api, group } = ttsTagApi();
+  flushSync(() => root.render(<AdminTtsGroups api={api} groupId='' creating={false} />));
+  const voiceEntry = within(await screen.findByRole('group', { name: '云舒0的标签' }));
+  expect(api.adminVoiceTags).not.toHaveBeenCalled();
+  fireEvent.click(voiceEntry.getByRole('button', { name: '标签' }));
+  await voiceEntry.findByRole('searchbox', { name: '搜索标签' });
+  expect(api.adminVoiceTags).toHaveBeenCalledWith({ kind: 'voice', id: 'v0' }, expect.any(AbortSignal));
+  flushSync(() => root.render(<AdminTtsGroups key='detail' api={api} groupId={group.id} creating={false} />));
+  const groupEntry = within(await screen.findByRole('group', { name: '旁白组的标签' }));
+  const label = screen.getByRole('textbox', { name: '组名' });
+  fireEvent.change(label, { target: { value: '新旁白组名' } });
+  expect(api.adminVoiceTags).toHaveBeenCalledTimes(1);
+  fireEvent.click(groupEntry.getByRole('button', { name: '标签' }));
+  await groupEntry.findByRole('button', { name: '关联 温暖' });
+  await waitFor(() => expect(groupEntry.queryByRole('status')).toBeNull());
+  fireEvent.click(groupEntry.getByRole('button', { name: '关联 温暖' }));
+  await groupEntry.findByRole('button', { name: '移除 温暖' });
+  expect(api.adminVoiceTags).toHaveBeenCalledWith({ kind: 'group', id: group.id }, expect.any(AbortSignal));
+  expect(api.adminSaveVoiceTagBindings).toHaveBeenCalledWith({
+    target: { kind: 'group', id: group.id }, added: ['warm'], removed: [], revision: 'tag-1',
+  }, expect.any(AbortSignal));
+  expect(label).toHaveProperty('value', '新旁白组名');
+  flushSync(() => root.render(<AdminTtsGroups key='new' api={api} groupId='' creating />));
+  await screen.findByRole('heading', { name: '组设置' });
+  expect(screen.queryByRole('button', { name: '标签' })).toBeNull();
+  expect(api.adminVoiceTags).toHaveBeenCalledTimes(2);
 });
 
 test('keeps the entire authorized catalog, pins current, and isolates recent, extra actions and audition', async () => {
@@ -136,7 +210,7 @@ test('cancelling a mobile choice restores the row and unavailable narration cann
       content_version: 1,
       analysis_revision_id: 'a',
       voice_options: voices,
-      characters: [{ id: 'q', name: '小秋', aliases: ['秋秋'], age: '16', gender: 'female' }],
+      characters: [{ id: 'q', name: '小秋', aliases: ['秋秋'], age: '16', gender: 'female', personality: [] }],
       published: {
         id: 'r',
         stale_reason: null,
@@ -149,18 +223,21 @@ test('cancelling a mobile choice restores the row and unavailable narration cann
     adminSaveBookCastBinding: vi.fn(),
   } as unknown as PrivateBookshelfApi;
   flushSync(() => root.render(<AdminBookCast api={api} book={{ id: 'b' } as AdminBook} />));
-  const trigger = await screen.findByRole('button', { name: '小秋的音色' });
+  const trigger = await screen.findByRole('button', { name: '为小秋换声' });
   trigger.focus();
   fireEvent.click(trigger);
   const panel = within(await screen.findByRole('dialog', { name: '为小秋选择音色' }));
   expect((panel.getByRole('button', { name: /使用旁白/ }) as HTMLButtonElement).disabled).toBe(
     true,
   );
-  expect(document.activeElement).not.toBe(panel.getByRole('combobox'));
-  fireEvent.mouseDown(panel.getByRole('option', { name: /海棠/ }));
-  await waitFor(() => expect(trigger.textContent).toContain('海棠'));
-  fireEvent.click(panel.getByRole('button', { name: '取消' }));
-  await waitFor(() => expect(trigger.textContent).toContain('云舒0'));
+  expect(document.activeElement).not.toBe(panel.getByRole('combobox', { name: '搜索小秋的音色' }));
+  fireEvent.click(panel.getByRole('button', { name: '绑定音色组' }));
+  fireEvent.mouseDown(await panel.findByRole('option', { name: /海棠/ }));
+  const confirmation = within(await screen.findByRole('dialog', { name: '小秋换声' }));
+  fireEvent.click(confirmation.getByRole('button', { name: '重新选声' }));
+  const restored = await screen.findByRole('dialog', { name: '为小秋选择音色' });
+  fireEvent.click(within(restored).getByRole('button', { name: '取消' }));
+  await waitFor(() => expect(screen.getByRole('group', { name: '小秋' }).textContent).toContain('云舒0'));
   await waitFor(() => expect(document.activeElement).toBe(trigger));
   expect(api.adminSaveBookCastBinding).not.toHaveBeenCalled();
 });
@@ -208,35 +285,29 @@ test('keeps one editable sample across voices, cancels stale responses and stops
         options={voices}
         recent={[]}
         current='v2'
-        value='v2'
         narration='v0'
-        details=''
-        hint=''
-        busy={false}
-        dirty={false}
-        canSave={false}
-        onChange={onChange}
+        onSelect={onChange}
         onClose={vi.fn()}
-        onSave={vi.fn()}
-        onKeep={vi.fn()}
       />,
     ),
   );
-  fireEvent.click(button('试听候选 · 云舒1'));
+  fireEvent.click(button('编辑试听文本'));
   const text = await screen.findByRole('textbox', { name: '试听文本' });
   await waitFor(() => expect((text as HTMLTextAreaElement).value).toBe('同一句台词'));
   fireEvent.change(text, { target: { value: '😀'.repeat(121) } });
-  await waitFor(() => expect((button('试听') as HTMLButtonElement).disabled).toBe(true));
+  await waitFor(() => expect((button('试听候选 · 云舒1') as HTMLButtonElement).disabled).toBe(true));
   fireEvent.change(text, { target: { value: '修改后的台词' } });
-  await waitFor(() => expect((button('试听') as HTMLButtonElement).disabled).toBe(false));
-  fireEvent.click(button('试听'));
-  await screen.findByRole('button', { name: '停止' });
+  await waitFor(() => expect((button('试听候选 · 云舒1') as HTMLButtonElement).disabled).toBe(false));
+  fireEvent.click(button('试听候选 · 云舒1'));
+  await waitFor(() => expect(button('试听候选 · 云舒1').getAttribute('aria-busy')).toBe('true'));
   fireEvent.click(button('试听候选 · 云舒3'));
   expect(requests[0]?.signal.aborted).toBe(true);
   requests[1]?.resolve(new Blob(['new']));
   requests[0]?.resolve(new Blob(['late']));
   await waitFor(() => expect(play).toHaveBeenCalledTimes(1));
-  fireEvent.click(button('试听候选 · 海棠'));
+  fireEvent.click(button('绑定音色组'));
+  await waitFor(() => expect(button('绑定音色组').getAttribute('aria-pressed')).toBe('true'));
+  fireEvent.click(await screen.findByRole('button', { name: '试听候选 · 海棠' }));
   expect(pause).toHaveBeenCalled();
   await waitFor(() => expect(revoke).toHaveBeenCalledWith('blob:sample'));
   expect(requests.map(({ id, text }) => [id, text])).toEqual(
@@ -244,6 +315,8 @@ test('keeps one editable sample across voices, cancels stale responses and stops
   );
   expect(onChange).not.toHaveBeenCalled();
   expect(sample).toHaveBeenCalledTimes(1);
-  fireEvent.click(button('停止'));
+  fireEvent.click(button('绑定音色组'));
+  await waitFor(() => expect(button('绑定音色组').getAttribute('aria-pressed')).toBe('true'));
+  fireEvent.click(await screen.findByRole('button', { name: '试听候选 · 海棠' }));
   expect(requests[2]?.signal.aborted).toBe(true);
 });

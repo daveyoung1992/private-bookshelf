@@ -4,7 +4,7 @@ import { findUserById, getAdminBook } from '../db.ts';
 import type { Book } from '../types.ts';
 import { activeAudioChapterId, audioTableExists, chapterId } from './audio-identity.ts';
 import { atomic } from './reading-plan-store.ts';
-import type { SharedAudio, SharedAudioChapterUsage } from './shared-audio.ts';
+import type { AudioChapterScope, SharedAudio, SharedAudioChapterUsage } from './shared-audio.ts';
 
 const MINUTE = 60_000;
 const HALF_LIFE = 24 * 60 * MINUTE;
@@ -13,6 +13,7 @@ const PAUSE_GRACE = 5 * MINUTE;
 const WARNING_INTERVAL = 5 * MINUTE;
 const CHECK_INTERVAL = 15_000;
 const MAX_WINDOW = 6;
+const ANALYSIS_LEAD = 3;
 // Standard 24 kHz mono PCM16, with a conservative estimate for unseen text.
 const BYTES_PER_MS = 48;
 const MS_PER_WORD = 300;
@@ -62,10 +63,12 @@ type Footprint = { bytes: number; objects?: Map<string, number> };
 type Supply = Footprint & {
   complete: boolean; empty: boolean; segments: number; expected: number | null; duration: number | null; manifest: string | null;
 };
-type Window = {
+type WindowTarget = {
   kind: 'active' | 'dormant' | 'first'; position?: Position; chapters: Chapter[];
-  continuous: number; playable: number | null; risk: boolean;
+  future: Chapter[]; lead: number | null;
 };
+type Window = WindowTarget & { continuous: number; playable: number | null; risk: boolean };
+type AnalysisWindow = { active: boolean; current: number[]; audio: number[]; analysis: number[] };
 type Plan = {
   book: Demand; heat: number; windows: Window[]; current: Set<number>; jobs: Job[];
   lookahead: Lookahead[]; focus: Position | undefined;
@@ -238,7 +241,8 @@ export class AudioInventory {
       let warning = false;
       if (check) {
         const supply = this.#supplies(book);
-        const window = this.#window(book, session, 'active', heatOf(heat), supply, this.#leadTime(book));
+        const future = this.#chapters(book, session.ordinal, MAX_WINDOW);
+        const window = this.#window(this.#activeTarget(session, future, heatOf(heat), supply, this.#leadTime(book)), supply);
         const current = supply(ordinal);
         const lookahead = !current.complete ? this.#lookahead(book, [session], now) : [];
         const nearGap = lookahead.some(window => this.#firstClipGap(book, lookahead, window));
@@ -298,6 +302,33 @@ export class AudioInventory {
     });
   }
 
+  /** Read just this book's targets, independent of allocations, queue state and completed analysis. */
+  analysisWindow(bookId: string): AnalysisWindow | null {
+    return this.#readOnly(() => {
+      const book = this.#book(bookId);
+      if (!book || !this.#current(book)) return null;
+      if (book.paused) return { active: false, current: [], audio: [], analysis: [] };
+      const targets = this.#targets(book, this.#positions(book).valid, this.#now(), this.#supplies(book), ANALYSIS_LEAD);
+      const current = new Set<number>();
+      const audio = new Set<number>();
+      const analysis = new Set<number>();
+      for (const { kind, position, chapters, future } of targets) {
+        for (const chapter of chapters) audio.add(chapter.ordinal);
+        if (kind === 'dormant') continue;
+        if (position) {
+          current.add(position.ordinal);
+          analysis.add(position.ordinal);
+        }
+        // Reclaiming a first chapter does not change the initial analysis horizon.
+        const count = kind === 'first' ? 1 : chapters.length;
+        for (const chapter of future.slice(0, count + ANALYSIS_LEAD)) analysis.add(chapter.ordinal);
+      }
+      for (const ordinal of current) audio.delete(ordinal);
+      const sorted = (values: Set<number>) => [...values].sort((a, b) => a - b);
+      return { active: current.size > 0, current: sorted(current), audio: sorted(audio), analysis: sorted(analysis) };
+    });
+  }
+
   wanted(bookId: string, ordinal: number): boolean {
     return atomic(this.#db, () => {
       const now = this.#now();
@@ -307,17 +338,33 @@ export class AudioInventory {
       // Temporary capacity loss does not obsolete a queued or waiting job. Only a fresh claim needs an allocation.
       const { valid, invalid } = this.#positions(book);
       if (this.#lookahead(book, valid.filter(p => p.ordinal === ordinal), now).length) return false;
-      if (book.evaluate_at > now && invalid.length === 0) return (JSON.parse(book.desired_json) as number[]).includes(ordinal);
+      // Cleanup can run after allocation, even while a cached check is still fresh.
+      const stillWanted = () => valid.some(p => isActive(p, now)) || !this.#store.isReclaimed({ ...book, chapter_ordinal: ordinal });
+      if (book.evaluate_at > now && invalid.length === 0) return (JSON.parse(book.desired_json) as number[]).includes(ordinal) && stillWanted();
       const fingerprint = JSON.stringify([book.content_version, book.cast_revision_id, book.chapter_end, book.priority,
         valid.map(p => [p.user_id, p.session_id, p.ordinal, p.rate, p.state, isActive(p, now)])]);
       const cached = this.#checkedWindows.get(bookId);
-      if (cached && cached.until > now && cached.fingerprint === fingerprint) return cached.ordinals.has(ordinal);
+      if (cached && cached.until > now && cached.fingerprint === fingerprint) return cached.ordinals.has(ordinal) && stillWanted();
       // Several segment boundaries can pass before the scheduler refreshes a changed book.
-      const windows = this.#windows(book, valid, now, this.#supplies(book));
+      const windows = this.#targets(book, valid, now, this.#supplies(book));
       const ordinals = new Set(windows.flatMap(window => window.chapters.map(ch => ch.ordinal)));
       if (this.#checkedWindows.size >= 16) this.#checkedWindows.clear();
       this.#checkedWindows.set(bookId, { fingerprint, until: now + CHECK_INTERVAL, ordinals });
-      return ordinals.has(ordinal);
+      return ordinals.has(ordinal) && stillWanted();
+    });
+  }
+
+  /** Explicit deletion has already persisted its reclaim marker in SharedAudio.
+   * Drop stale allocation/failure state so a cold book stays dormant across polls and restarts. */
+  chapterReclaimed(chapter: AudioChapterScope): void {
+    atomic(this.#db, () => {
+      const book = this.#book(chapter.book_id);
+      if (!book || book.content_version !== chapter.content_version) return;
+      this.#db.prepare('DELETE FROM audio_inventory_failures WHERE book_id=? AND ordinal=?')
+        .run(chapter.book_id, chapter.chapter_ordinal);
+      this.#db.prepare('DELETE FROM audio_inventory_protected WHERE book_id=? AND content_version=? AND ordinal=?')
+        .run(chapter.book_id, chapter.content_version, chapter.chapter_ordinal);
+      this.#invalidate(chapter.book_id);
     });
   }
 
@@ -359,7 +406,7 @@ export class AudioInventory {
       this.#invalidate(bookId);
       const sequence = this.#sequence();
       db.prepare('UPDATE audio_inventory_books SET turn_seq=? WHERE book_id=?').run(sequence, bookId);
-      for (const { position, chapters } of this.#windows(book, this.#positions(book).valid, this.#now(), supply)) {
+      for (const { position, chapters } of this.#targets(book, this.#positions(book).valid, this.#now(), supply)) {
         if (position && (clip ? position.ordinal === ordinal : chapters.some(chapter => chapter.ordinal === ordinal))) db.prepare(`UPDATE audio_inventory_positions
           SET served_seq=? WHERE book_id=? AND user_id=? AND session_id=?`).run(sequence, bookId, position.user_id, position.session_id);
       }
@@ -376,10 +423,18 @@ export class AudioInventory {
     });
   }
 
-  list(): InventoryRow[] {
-    // Storage can repair stale metadata while checking chapter availability. Keep the listing read-only even then.
-    this.#db.exec('SAVEPOINT list_audio_inventory');
+  #readOnly<T>(read: () => T): T {
+    // Checking durations or availability can repair stale storage metadata.
+    this.#db.exec('SAVEPOINT read_audio_inventory');
     try {
+      return read();
+    } finally {
+      this.#db.exec('ROLLBACK TO read_audio_inventory; RELEASE read_audio_inventory');
+    }
+  }
+
+  list(): InventoryRow[] {
+    return this.#readOnly(() => {
       return this.#plans(this.#now(), this.#store.inventoryBudget(), this.#jobs(), false).map(plan => {
         const { book, windows, blocked, candidate, focus } = plan;
         const playable = windows.flatMap(window => window.playable ?? []);
@@ -396,9 +451,7 @@ export class AudioInventory {
           next_ordinal: candidate?.ordinal ?? null, paused: Boolean(book.paused), reason,
         };
       });
-    } finally {
-      this.#db.exec('ROLLBACK TO list_audio_inventory; RELEASE list_audio_inventory');
-    }
+    });
   }
 
   #invalidate(bookId: string) {
@@ -601,17 +654,29 @@ export class AudioInventory {
     return samples.length >= 3 ? samples[Math.ceil(samples.length * 0.9) - 1]! + 30_000 : null;
   }
 
-  #window(book: Demand, position: Position | undefined, kind: Window['kind'], heat: number,
-    supply: Plan['supply'], lead: number | null): Window {
-    const future = this.#chapters(book, position?.ordinal ?? 0, kind === 'active' ? MAX_WINDOW : 1);
-    if (position?.state === 'completed' && position.ordinal === book.chapter_end) return { kind, position, chapters: [], continuous: 0, playable: 0, risk: false };
+  #activeTarget(position: Position, future: Chapter[], heat: number, supply: Plan['supply'], lead: number | null): WindowTarget {
+    let count = this.#heatTarget(heat);
+    if (lead !== null && position.remaining_ms !== null) {
+      let estimate = Math.min(position.remaining_ms, supply(position.ordinal).duration ?? Infinity);
+      let needed = 0;
+      for (const chapter of future) {
+        if (needed >= MAX_WINDOW || estimate / position.rate >= lead) break;
+        estimate += supply(chapter.ordinal).duration ?? (chapter.words ? chapter.words * MS_PER_WORD : DEFAULT_CHAPTER_MS);
+        needed++;
+      }
+      count = Math.max(count, needed);
+    }
+    return { kind: 'active', position, chapters: future.slice(0, count), future, lead };
+  }
+
+  #window(target: WindowTarget, supply: Plan['supply']): Window {
+    const { kind, position, future, lead } = target;
     let continuous = 0;
     for (const chapter of future) {
       if (!supply(chapter.ordinal).complete) break;
       continuous++;
     }
-    let playable: number | null = null;
-    let target = kind === 'active' ? this.#heatTarget(heat) : 1;
+    let playable: number | null = position?.state === 'completed' && !future.length ? 0 : null;
     if (position && kind === 'active') {
       const current = supply(position.ordinal);
       const remaining = position.remaining_ms === null ? null : Math.min(position.remaining_ms, current.duration ?? Infinity);
@@ -624,18 +689,8 @@ export class AudioInventory {
         }
       }
       playable = verified === null ? null : verified / position.rate;
-      if (lead !== null && remaining !== null) {
-        let estimate = remaining;
-        let count = 0;
-        for (const chapter of future) {
-          if (estimate / position.rate >= lead) break;
-          estimate += supply(chapter.ordinal).duration ?? (chapter.words ? chapter.words * MS_PER_WORD : DEFAULT_CHAPTER_MS);
-          count++;
-        }
-        target = Math.max(target, count);
-      }
     }
-    return { kind, position, chapters: future.slice(0, target), continuous, playable,
+    return { ...target, continuous, playable,
       risk: lead !== null && playable !== null && playable <= lead && continuous < future.length };
   }
 
@@ -650,12 +705,26 @@ export class AudioInventory {
       .all() as unknown as Job[];
   }
 
-  #windows(book: Demand, positions: Position[], now: number, supply: Plan['supply']): Window[] {
+  #targets(book: Demand, positions: Position[], now: number, supply: Plan['supply'], ahead = 0): WindowTarget[] {
     const active = positions.filter(position => isActive(position, now));
-    if (!active.length) return [this.#window(book, positions[0], positions.length ? 'dormant' : 'first', 0, supply, null)];
+    if (!active.length) {
+      const position = positions[0];
+      const future = this.#chapters(book, position?.ordinal ?? 0, position ? 1 : 1 + ahead);
+      const first = future[0];
+      const chapters = first && !this.#store.isReclaimed({ ...book, chapter_ordinal: first.ordinal }) ? [first] : [];
+      return [{ kind: position ? 'dormant' : 'first', position, chapters, future, lead: null }];
+    }
     const heat = heatOf(heatAt(book, now));
-    const lead = this.#leadTime(book);
-    return active.map(position => this.#window(book, position, 'active', heat, supply, lead));
+    const lead = ahead && active.every(p => p.remaining_ms === null) ? null : this.#leadTime(book);
+    const catalog = new Map<number, Chapter[]>();
+    return active.map(position => {
+      let future = catalog.get(position.ordinal);
+      if (!future) {
+        future = this.#chapters(book, position.ordinal, MAX_WINDOW + ahead);
+        catalog.set(position.ordinal, future);
+      }
+      return this.#activeTarget(position, future, heat, supply, lead);
+    });
   }
 
   #plans(now: number, budget: number, jobRows: Job[], commit: boolean): Plan[] {
@@ -676,7 +745,7 @@ export class AudioInventory {
       const active = valid.filter(position => isActive(position, now));
       const supply = this.#supplies(book);
       const heat = heatOf(heatAt(book, now));
-      const windows = this.#windows(book, valid, now, supply);
+      const windows = this.#targets(book, valid, now, supply).map(target => this.#window(target, supply));
       const desired = new Set(windows.flatMap(window => window.chapters.map(chapter => chapter.ordinal)));
       const lookahead = this.#lookahead(book, active.filter(p => p.clip_json && !supply(p.ordinal).complete), now);
       const complete = [...desired].every(ordinal => supply(ordinal).complete) &&

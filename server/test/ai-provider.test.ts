@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { createServer, type ServerResponse } from 'node:http';
 import { test } from 'node:test';
-import { AiRequestDeferred, analyzeChapter, completeAiJson, getChapterResponseTimeoutMs, testAiConnection, type AiChunkCandidate } from '../src/analysis/ai-provider.ts';
+import { AiRequestDeferred, analyzeChapter, analyzeReadingChunk, readingInputs, completeAiJson, getChapterResponseTimeoutMs, testAiConnection, type AiChunkCandidate } from '../src/analysis/ai-provider.ts';
 
 const usage = { prompt_tokens: 132, completion_tokens: 41, total_tokens: 173 };
 function writeCompletion(response: ServerResponse, output: unknown) {
@@ -140,11 +140,40 @@ test('short chunks preserve legacy and short checkpoint coverage and keep the ch
     const messages = body.messages as { content: string }[];
     const passages = JSON.parse(messages[1].content).passages as { id: number; text: string }[];
     assert.ok(passages.reduce((total, { text }) => total + text.length, 0) <= 1_000);
-    assert.equal(body.max_tokens, 8192);
+    assert.equal('max_tokens' in body, false);
+    assert.equal('max_completion_tokens' in body, false);
+    assert.equal('reasoning_effort' in body, false);
+    assert.match(messages[1].content, /\bJSON\b/i);
     assert.deepEqual(body.response_format, { type: 'json_object' });
     requestPassages.push(passages.map(({ id }) => id));
     writeCompletion(response, { characters: [], dialogue: [] });
   });
+});
+
+test('supplement puts JSON in user input and delegates the output budget, even after a reasoning-only response', async (t) => {
+  const chapter = { id: 'c', ordinal: 1, title: '站台', text: '灯灭了！' };
+  const input = readingInputs(chapter)[0]!;
+  let calls = 0;
+  t.mock.method(globalThis, 'fetch', async (_url: string, options: RequestInit) => {
+    const body = JSON.parse(String(options.body));
+    assert.match(body.messages[1].content, /\bJSON\b/);
+    assert.equal('max_tokens' in body || 'max_completion_tokens' in body, false);
+    assert.equal(body.reasoning_effort, 'low');
+    calls++;
+    if (calls === 1) return Response.json({ error: { message: 'empty reply: the whole output spent on reasoning' } }, { status: 502 });
+    if (calls === 2) return Response.json({ choices: [{ finish_reason: 'length', message: { content: '{}' } }] });
+    return Response.json({ choices: [{ finish_reason: 'stop', message: { content: JSON.stringify({
+      reading: { breaks: [], pronunciations: [], expressions: [] },
+    }) } }], usage: { completion_tokens: 9200 } });
+  });
+  const run = () => analyzeReadingChunk({ model: { modelId: 'fixture', baseUrl: 'https://test.invalid/v1', lowEffort: true },
+    chapter, signal: new AbortController().signal }, input);
+  await assert.rejects(run, { code: 'output_limit' });
+  await assert.rejects(run, { code: 'output_limit' });
+  const response = await run();
+  assert.equal(response.result.status, 'ready');
+  assert.equal(response.usage.output_tokens, 9200);
+  assert.equal(calls, 3);
 });
 
 test('a pre-request check can stop further chunks and a probe uses only fixed text', async () => {
@@ -161,7 +190,7 @@ test('a pre-request check can stop further chunks and a probe uses only fixed te
     if (sent === 1) writeCompletion(response, { characters: [], dialogue: [] });
     else {
       assert.doesNotMatch(JSON.stringify(body), /假设书籍内容|站台/);
-      assert.equal(body.max_tokens, 4096);
+      assert.equal('max_tokens' in body, false);
       writeCompletion(response, { ok: true });
     }
   });

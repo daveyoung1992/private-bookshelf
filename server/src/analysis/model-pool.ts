@@ -4,6 +4,8 @@ import type { AiConnection } from './ai-provider.ts';
 export type ModelEntry = { account_id: string; model_id: string; enabled: boolean };
 export type Cooldown = { until: number; reason: string; accountWide: boolean };
 export type RequestModel = { model: AiConnection; selection: AiSelection; cooldown?: Cooldown };
+// Failed attempts for one unfinished segment, oldest first. The caller resets this on success.
+export type ModelHistory = readonly (Pick<AiSelection, 'accountId' | 'modelId'> & { configId?: string })[];
 
 // Shared by the analysis and reading workers of one application. Never retain credentials.
 const cooldowns = new WeakMap<AiJobSettings, Map<string, Cooldown>>();
@@ -37,19 +39,32 @@ function resolve(settings: AiJobSettings, entry: ModelEntry): RequestModel | nul
     if (item.until <= Date.now()) map.delete(id);
     else if (!cooldown || item.until > cooldown.until) cooldown = item;
   }
-  return { selection, cooldown, model: { baseUrl: connection.baseUrl, apiKey: connection.apiKey, modelId: connection.modelId, accountId } };
+  return { selection, cooldown, model: { baseUrl: connection.baseUrl, apiKey: connection.apiKey, modelId: connection.modelId, accountId,
+    ...(connection.lowEffort && { lowEffort: true }) } };
 }
 
-/** If all candidates are cooling, bind the scheduler's wait to the earliest recovery. */
-export function nextModel(settings: AiJobSettings): RequestModel | null {
+/** Prefer untried models, then the least recently tried. Only wait if all are cooling. */
+export function nextModel(settings: AiJobSettings, history: ModelHistory = []): RequestModel | null {
   let earliest: RequestModel | null = null;
+  let fallback: RequestModel | null = null;
+  let oldest = history.length;
   for (const entry of entries(settings)) {
     const candidate = resolve(settings, entry);
     if (!candidate) continue;
-    if (!candidate.cooldown) return candidate;
-    if (!earliest || candidate.cooldown.until < earliest.cooldown!.until) earliest = candidate;
+    if (candidate.cooldown) {
+      if (!earliest || candidate.cooldown.until < earliest.cooldown!.until) earliest = candidate;
+      continue;
+    }
+    const { accountId, modelId, configId } = candidate.selection;
+    const last = history.findLastIndex((attempt) => attempt.accountId === accountId && attempt.modelId === modelId
+      && (attempt.configId === undefined || attempt.configId === configId));
+    if (last < 0) return candidate;
+    if (last < oldest) {
+      oldest = last;
+      fallback = candidate;
+    }
   }
-  return earliest;
+  return fallback ?? earliest;
 }
 
 export function analysisModelStatus(settings: AiJobSettings) {

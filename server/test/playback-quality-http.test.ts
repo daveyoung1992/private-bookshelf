@@ -75,6 +75,20 @@ test('quality reports require ACL and admin, handle real delivery IDs, and never
   const { incident } = await get('incidents/' + incidents[0].event_id);
   assert.equal(incident.duration_ms, 1200);
   assert.equal(typeof incident.server_ms, 'number');
+  assert.equal(incident.reviewed_at, null);
+  const reviewed = await app.request(`/api/admin/playback-quality/incidents/${encodeURIComponent(incident.event_id)}`,
+    auth(admin, jsonBody({ reviewed: true }, { method: 'PUT' })));
+  assert.equal(reviewed.status, 200);
+  const reviewedBody = await reviewed.json() as { reviewed_at: string };
+  assert.ok(reviewedBody.reviewed_at);
+  const repeated = await app.request(`/api/admin/playback-quality/incidents/${encodeURIComponent(incident.event_id)}`,
+    auth(admin, jsonBody({ reviewed: true }, { method: 'PUT' })));
+  assert.deepEqual(await repeated.json(), reviewedBody);
+  assert.equal((await app.request(`/api/admin/playback-quality/incidents/${encodeURIComponent(incident.event_id)}`,
+    auth(reader, jsonBody({ reviewed: true }, { method: 'PUT' })))).status, 403);
+  assert.equal((await app.request(`/api/admin/playback-quality/incidents/${encodeURIComponent(incident.event_id)}`,
+    auth(admin, jsonBody({ reviewed: false }, { method: 'PUT' })))).status, 400);
+  assert.equal((await get('incidents/' + incident.event_id)).incident.reviewed_at, reviewedBody.reviewed_at);
   assert.deepEqual(stock(), previous);
   assert.equal(calls.length, dispatched);
   assert.equal(app.db.prepare('SELECT count(*) AS n FROM listening_progress').get()?.n, 0);

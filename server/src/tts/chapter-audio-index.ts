@@ -7,14 +7,14 @@ import { compileChapterPlan, ReadingPlanError, type ReadingRange } from './readi
 
 export type MediaPart = ReadingRange & {
   index: number; sentence_start: number; start_sample: number; end_sample: number;
-  offset: number; length: number; hash: string;
+  offset: number; length: number; hash: string; pause_after_ms?: number;
 };
 
 const audible = /[\p{L}\p{N}\p{S}]/u;
 const lowSurrogate = /[\uDC00-\uDFFF]/u;
 
 type IndexedPart = Omit<MediaPart, 'start_sample' | 'end_sample'>;
-type IndexPart = ReadingRange & { sentence_start: number; expected_hash?: string };
+type IndexPart = ReadingRange & { sentence_start: number; expected_hash?: string; pause_after_ms?: number };
 type LegacyPart = IndexPart & { character_id: string | null; expected_hash: string; voice_key: string | null };
 
 // indexMedia admits only 24 kHz mono PCM16 for virtual playback.
@@ -210,7 +210,8 @@ export async function indexChapter(store: ReadingPlanStore, manifest: Manifest, 
     if (indexed.length % 32 === 0) check();
     const media = await store.audio.indexMedia(store.key(manifest, part));
     if (!media || !media.length || (expected_hash !== undefined && expected_hash !== media.hash)) return null;
-    indexed.push({ index: indexed.length, source, start, end, sentence_start, ...media });
+    indexed.push({ index: indexed.length, source, start, end, sentence_start, ...media,
+      ...(part.pause_after_ms && { pause_after_ms: part.pause_after_ms }) });
   }
   if (recorded) {
     await adjustLegacyParts(store, manifest, chapter, recorded, indexed, check);
@@ -220,7 +221,7 @@ export async function indexChapter(store: ReadingPlanStore, manifest: Manifest, 
   const parts: MediaPart[] = [];
   let samples = 0;
   for (const part of indexed) {
-    const next = samples + part.length / 2;
+    const next = samples + part.length / 2 + (part.pause_after_ms ?? 0) * BYTES_PER_MS / 2;
     if (next * 2 + 36 > 0xffffffff) return null;
     parts.push({ ...part, start_sample: samples, end_sample: next });
     samples = next;

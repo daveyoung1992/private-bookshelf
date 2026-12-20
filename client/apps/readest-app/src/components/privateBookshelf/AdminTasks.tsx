@@ -1,170 +1,252 @@
-import { Button } from '@headlessui/react';
-import type { AdminBook } from '@/services/privateBookshelf';
-import { ListFilter, RefreshCw } from 'lucide-react';
-import { useCallback, useRef, useState } from 'react';
-import type {
-  AdminBookTaskPage, AdminBookTaskQuery, AdminTask, AdminTaskCategory, AdminTaskPage, AdminTaskQuery, AdminTaskStatus,
-} from '@/services/privateBookshelf/adminTasks';
-import { aiReason, AiTime, useAiRead } from './AdminAiState';
-import { AdminBookTaskBoard } from './AdminBookTaskBoard';
-import { AudioProgress, AudioVersionLabel, audioFailureLabels, audioJobsHref, readingPlanHref } from './AdminAudioUi';
-import { bookHref } from './AdminBooks';
-import { AdminEmpty, AdminStatus, AdminTable, AdminTitle } from './AdminUi';
+import { Button, Select } from '@headlessui/react';
+import { Headphones, ListChecks, ScanText } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import type { AdminBook, PrivateBookshelfApi } from '@/services/privateBookshelf';
+import type { AdminTask, AdminTaskCategory, AdminTaskPage, AdminTaskQuery, AdminTaskStatus } from '@/services/privateBookshelf/adminTasks';
+import { AiTime, useAiRead } from './AdminAiState';
+import { AdminAudioForm, wholeBookRange } from './AdminAudioForm';
+import { AdminAudioJobs, audioJobName, useAudioRange } from './AdminAudioJobs';
+import { AudioProgress, audioJobsHref, bookHref, TaskDestination, taskHref, TaskLink, TaskPage, taskReason, TaskRows, useTaskMobile } from './AdminAudioUi';
+import { AnalysisDetail, needsAttention, TaskDetail, TaskFeedback, taskStatuses } from './AdminTaskDetail';
+import { AdminEmpty, AdminTitle } from './AdminUi';
 
 const PAGE_SIZE = 30;
 const categories = {
-  import: '导入', cleanup: '正文清理', ai: '人物分析', audio: '音频任务', reclaim: '文件回收',
+  audio: '语音', ai: '分析', import: '导入', cleanup: '正文清理', reclaim: '文件回收',
 } satisfies Record<AdminTaskCategory, string>;
-const statuses = {
-  queued: '排队中', running: '进行中', awaiting_confirmation: '待确认', paused: '已暂停', waiting: '等待资源',
-  ready: '已完成', failed: '失败', partial: '部分完成', canceled: '已取消', superseded: '已替换',
-} satisfies Record<AdminTaskStatus, string>;
 const operations = {
-  previewing: '正在试跑预览', publishing: '正在保存正文', invalid_preview: '预览未通过',
-  awaiting_confirmation: '预览已就绪', imported: '确认入库', revision: '发布正文修订', restore: '恢复历史正文',
-  analysis: '人物分析', reading_analysis: '朗读补分析', audio: '音频任务',
-  reading_reclaim: '阅读文件回收', audio_reclaim: '共享音频回收',
-} satisfies Record<Task['operation'], string>;
-type Task = AdminTask;
-const audioReasons: Readonly<Record<string, string>> = {
-  ...audioFailureLabels,
-  capacity: '等待合成并发位。', no_candidate: '没有可用的可保存共享音频的音色。', storage_full: '共享音频空间不足。',
-  storage_disabled: '共享音频存储未启用。', storage_incomplete: '部分共享音频缺失。',
-  chapter_analysis_pending: '等待章节分析。', chapter_cast_pending: '等待章节配音。',
-  cast_changed: '绑定的配音版本已变化。', cast_superseded: '任务已由新版配音替换。',
-  content_changed: '绑定的正文版本已变化。', analysis_changed: '绑定的人物分析已变化。',
-  voice_storage_disabled: '供应商未启用共享音频保存。',
-  attempt_interrupted: '上次生成中断。',
-};
-
+  previewing: '生成预览', publishing: '保存正文', invalid_preview: '检查预览', awaiting_confirmation: '确认预览',
+  imported: '导入书籍', revision: '更新正文', restore: '恢复正文', analysis: '分析章节', reading_analysis: '分析章节',
+  audio: '生成音频', reading_reclaim: '回收阅读文件', audio_reclaim: '回收录音',
+} satisfies Record<AdminTask['operation'], string>;
 const pollFirstPage = () => true;
 const quantities = new Intl.NumberFormat('zh-CN');
 
-function TaskLink({ task }: { task: Task }) {
-  const { category, book_id: bookId, job_id: jobId, operation } = task;
-  if (operation === 'reading_analysis' && bookId) {
-    return <a href={readingPlanHref(bookId, jobId ?? undefined)}>查看朗读补分析</a>;
-  }
-  if (category === 'ai' && jobId) {
-    return <a href={bookId ? `${bookHref(bookId, 'characters')}/${encodeURIComponent(jobId)}` : `#jobs/${encodeURIComponent(jobId)}`}>查看分析任务</a>;
-  }
-  if (category === 'audio') {
-    const href = bookId ? `${audioJobsHref(bookId)}${jobId ? `/${encodeURIComponent(jobId)}` : ''}` : '#audio-jobs';
-    return <a href={href}>{jobId ? '查看音频任务' : '查看音频库存'}</a>;
-  }
-  if (operation === 'audio_reclaim') return <a href='#storage'>查看音频存储与回收</a>;
-  if (operation === 'reading_reclaim' || (!bookId && task.status === 'ready')) return <a href='#audit'>查看操作记录</a>;
-  if (category === 'cleanup' && bookId) return <a href={bookHref(bookId, 'versions')}>前往正文</a>;
-  if (bookId) return <a href={bookHref(bookId)}>查看书籍</a>;
-  return <a href='#upload'>前往导入页</a>;
-}
-
-function TaskResult({ task }: { task: AdminTask }) {
-  const result = task.reclaim;
-  if (result && 'bytes' in result) return <>
-    已释放 {quantities.format(result.bytes)} 字节 · 已移除 {quantities.format(result.chapters)} 章音频引用
-    {result.remaining_bytes > 0 && <><br />距离本次回收目标还差 {quantities.format(result.remaining_bytes)} 字节</>}
-  </>;
-  if (result) return <>
-    已处理 {result.removed} 个无引用对象 · 保留 {result.referenced} 个有引用对象
-    {result.retrying > 0 && <><br />{result.retrying} 个对象将重试</>}
-  </>;
-  if (task.progress && task.progress.total > 0) {
-    return task.category === 'audio' ? <>已完成 {task.progress.completed} 章</>
-      : <AudioProgress {...task.progress} label='章已完成' />;
-  }
-  return null;
-}
-
-function TaskState({ task }: { task: AdminTask }) {
-  const reason = task.reason && (Object.hasOwn(audioReasons, task.reason) ? audioReasons[task.reason]
-    : aiReason(task.reason, '请到任务详情查看原因。'));
-  return <>
-    <AdminStatus active={task.status === 'running' || task.status === 'ready'}
-      warning={task.status === 'failed' || task.status === 'partial' || task.status === 'awaiting_confirmation'}>
-      {statuses[task.status]}
-    </AdminStatus>
-    {task.operation === 'invalid_preview' && <><br /><small>请返回原预览页检查拆章或清理规则。</small></>}
-    {task.category === 'reclaim' && task.status === 'failed' && !task.reclaim && <><br /><small>本次回收执行出错。</small></>}
-    {reason && <><br /><small>{reason}</small></>}
-    {task.retry_at && <><br /><small>预计重试 <AiTime value={task.retry_at} /></small></>}
-  </>;
-}
-
-export function AdminTasks({ load, loadBookTasks, books = [] }: {
-  books?: Pick<AdminBook, 'id' | 'format'>[];
+type Props = {
+  api: PrivateBookshelfApi; books: AdminBook[]; route?: string;
   load: (query: AdminTaskQuery) => Promise<AdminTaskPage>;
-  loadBookTasks?: (query: AdminBookTaskQuery) => Promise<AdminBookTaskPage>;
-}) {
-  const filters = useRef<HTMLSelectElement>(null);
-  const [category, setCategory] = useState<AdminTaskCategory>();
-  const [status, setStatus] = useState<AdminTaskStatus>();
-  const [offset, setOffset] = useState(0);
-  const loadPage = useCallback(() => load({ category, status, limit: PAGE_SIZE, offset }), [load, category, status, offset]);
-  const { data, error, loading, refresh } = useAiRead(loadPage, '暂时无法读取任务，请刷新重试。', offset === 0 ? pollFirstPage : undefined);
-  const formats = new Map(books.map((book) => [book.id, book.format]));
-  const queue = data?.reading_file_queue;
-  const nextOffset = data?.next_offset ?? null;
+};
+type Filters = { category?: AdminTaskCategory; status?: AdminTaskStatus | 'attention'; bookId: string };
+// Keep navigation state only. Returning to the list always reads fresh data.
+const locations = new WeakMap<Props['load'], { filters: Filters; offsets: number[]; top: number; append: boolean }>();
 
+function taskTitle(task: AdminTask) {
+  return task.book_title || (task.category === 'reclaim' ? '' : task.status === 'ready' ? '书籍已不可用' : '待导入书籍');
+}
+function reasonFor(task: AdminTask) {
+  if (task.operation === 'invalid_preview') return '请返回预览页检查拆章或清理规则。';
+  if (task.category === 'reclaim' && task.status === 'failed' && !task.reclaim) return '本次回收未完成。';
+  return taskReason(task.reason, task.category === 'audio');
+}
+function resultOf(task: AdminTask) {
+  const result = task.reclaim;
+  if (!result) return '';
+  const lines = 'bytes' in result ? [result.bytes > 0 && `已释放 ${quantities.format(result.bytes)} 字节`,
+    result.chapters > 0 && `已回收 ${result.chapters} 章录音`, result.remaining_bytes > 0 && `距离目标还差 ${quantities.format(result.remaining_bytes)} 字节`]
+    : [result.removed > 0 && `已移除 ${result.removed} 个文件`, result.referenced > 0 && `保留 ${result.referenced} 个在用文件`,
+      result.retrying > 0 && `${result.retrying} 个文件将重试`];
+  return lines.filter(Boolean).join(' · ');
+}
+function formatOf(task: AdminTask, book?: AdminBook) {
+  return task.format ? task.format === 'txt' ? 'TXT' : book?.format || '电子书' : '';
+}
+
+type RecordProps = { task: AdminTask; book?: AdminBook; api: PrivateBookshelfApi };
+function RecordRow({ task, book, name, scope, completed }: RecordProps & { name?: string; scope?: string; completed?: number }) {
+  const partial = task.operation === 'analysis' && task.status === 'ready' && task.progress && task.progress.completed < task.progress.total;
+  const progress = task.progress ?? (completed ? { completed, total: completed } : undefined);
+  const summary = scope || resultOf(task) || formatOf(task, book) || (progress && progress.total > 0 ? `共 ${progress.total} 章` : '');
+  const href = (task.category === 'audio' || task.operation === 'reading_analysis') && task.book_id && task.job_id
+    ? audioJobsHref(task.book_id, task.job_id) : taskHref('detail', task.operation === 'analysis' && task.job_id ? `ai:${task.job_id}` : task.id);
+  const reason = reasonFor(task);
+  return <TaskLink href={href} name={name ?? operations[task.operation]} title={taskTitle(task)}
+    status={partial ? '已按需准备' : taskStatuses[task.status]} active={task.status === 'ready'}
+    warning={needsAttention(task.status, task.reason)} summary={summary || (!task.book_title && <AiTime value={task.updated_at} />)}>
+    {progress && <AudioProgress {...progress} compact />}
+    {reason && <small className='pbs-task-alert truncate' title={reason}>{reason}</small>}
+    {task.retry_at && <small>预计重试 <AiTime value={task.retry_at} /></small>}
+  </TaskLink>;
+}
+
+// Only enrich mounted rows. The aggregate response has counts but no selection or chapter titles.
+function AudioRecord(props: RecordProps) {
+  const { api, task, book } = props;
+  const load = useCallback(async () => {
+    const job = await api.adminAudioJob(task.job_id!);
+    return job.id === task.job_id && job.book_id === task.book_id ? job : undefined;
+  }, [api, task.job_id, task.book_id]);
+  const { data } = useAiRead(load, '暂时无法读取任务范围。');
+  const { range } = useAudioRange(api, book, data);
+  return <RecordRow {...props} name={data && audioJobName(data)} scope={range} />;
+}
+function useImportedRange({ api, book, task }: RecordProps) {
+  const load = useCallback((signal: AbortSignal) => {
+    if (!book || task.status !== 'ready' || !['import', 'cleanup'].includes(task.category) ||
+        (book.content_version != null && task.content_version != null && book.content_version !== task.content_version)) return Promise.resolve(null);
+    return wholeBookRange(api, book.id, signal, task.content_version);
+  }, [api, book, task.status, task.category, task.content_version]);
+  return useAiRead(load, '无法核对导入章节。').data;
+}
+function ImportRecord(props: RecordProps) {
+  const range = useImportedRange(props);
+  return <RecordRow {...props} completed={range?.count} scope={range ? `${range.title} · 共 ${range.count} 章` : undefined} />;
+}
+function TaskRecord(props: RecordProps) {
+  if (props.task.category === 'audio' && props.task.job_id) return <AudioRecord {...props} />;
+  if (props.task.category === 'import' || props.task.category === 'cleanup') return <ImportRecord {...props} />;
+  return <RecordRow {...props} />;
+}
+
+function RecordDetail(props: RecordProps) {
+  const { task, book } = props;
+  const range = useImportedRange(props);
+  const preview = ['previewing', 'publishing', 'invalid_preview', 'awaiting_confirmation'].includes(task.operation);
+  const reclaim = task.category === 'reclaim';
+  const href = reclaim ? task.operation === 'audio_reclaim' ? '#storage' : '#audit' : preview
+    ? task.category === 'cleanup' && book ? `#books/${encodeURIComponent(book.id)}/versions` : '#upload'
+    : book ? bookHref(book.id) : undefined;
+  const source = reclaim ? task.operation === 'audio_reclaim' ? '存储空间' : '操作记录' : preview ? '返回预览' : task.category === 'import' ? '查看导入书籍' : '查看书籍';
+  const format = formatOf(task, book);
+  return <TaskDetail name={operations[task.operation]} title={taskTitle(task) || categories[task.category]} kind={categories[task.category]}
+    status={task.status} reason={reasonFor(task)} retryAt={task.retry_at} note={resultOf(task) || undefined}
+    range={range ? `${range.title} · 共 ${range.count} 章` : undefined}
+    progress={task.progress ?? (range ? { completed: range.count, total: range.count } : undefined)}
+    source={href && <TaskDestination href={href} name={source} icon={<ListChecks size={16} />}>
+      {[book?.title, range?.first].filter(Boolean).join(' · ')}
+    </TaskDestination>}>
+    {format && <><dt>文件格式</dt><dd>{format}</dd></>}
+    <dt>更新时间</dt><dd><AiTime value={task.updated_at} /></dd>
+  </TaskDetail>;
+}
+
+// Imports, cleanups and reclaim records have no single-record endpoint. Resolve by stable ID, never by row index.
+function HistoryDetail({ api, load, books, id }: Props & { id: string }) {
+  const lookup = useCallback(async (signal: AbortSignal) => {
+    let offset = 0;
+    for (;;) {
+      const page = await load({ offset, limit: PAGE_SIZE });
+      signal.throwIfAborted();
+      const match = page.tasks.find((entry) => entry.id === id);
+      if (match || page.next_offset == null || page.next_offset <= offset) return match ?? null;
+      offset = page.next_offset;
+    }
+  }, [load, id]);
+  const read = useAiRead(lookup, '无法读取任务详情。', pollPreview);
+  const task = read.data;
+  if (!task) return <TaskPage><AdminTitle title='任务详情' /><TaskFeedback {...read} />
+    {task === null && <AdminEmpty>任务不存在或预览已结束。</AdminEmpty>}<a href='#tasks'>返回任务列表</a></TaskPage>;
+  if (task.job_id && task.book_id && (task.category === 'audio' || task.operation === 'reading_analysis')) {
+    return <AdminAudioJobs api={api} books={books} initialBookId={task.book_id} jobId={task.job_id} />;
+  }
+  if (task.job_id && task.operation === 'analysis') return <AnalysisDetail api={api} books={books} jobId={task.job_id} />;
+  return <><TaskFeedback {...read} /><RecordDetail api={api} book={books.find((entry) => entry.id === task.book_id)} task={task} /></>;
+}
+const pollPreview = (task: AdminTask | null) => task?.status === 'running' && !task.job_id;
+
+function TaskHistory({ api, load, books, category, status, bookId, clear }: Props & Filters & { clear: () => void }) {
+  const mobile = useTaskMobile();
+  const position = useMemo(() => {
+    const saved = locations.get(load);
+    const filters = { category, status, bookId };
+    if (saved && saved.filters.category === category && saved.filters.status === status && saved.filters.bookId === bookId) return saved;
+    return { filters, offsets: [0], top: 0, append: false };
+  }, [load, category, status, bookId]);
+  const [offsets, setOffsets] = useState(position.offsets);
+  const [restoreTo] = useState(position.append ? position.offsets.at(-1) : undefined);
+  const [previous, setPrevious] = useState<AdminTask[]>([]);
+  const offset = offsets.at(-1)!;
+  useEffect(() => {
+    position.offsets = offsets;
+    position.append = mobile;
+    locations.set(load, position);
+  }, [position, offsets, mobile, load]);
+  const loadPage = useCallback(async (signal: AbortSignal) => {
+    const tasks: AdminTask[] = [];
+    let cursor = restoreTo === offset ? 0 : offset;
+    for (;;) {
+      const page = await load({ category, status: status === 'attention' ? undefined : status, limit: PAGE_SIZE, offset: cursor });
+      signal.throwIfAborted();
+      tasks.push(...page.tasks.filter((task) => (!bookId || task.book_id === bookId) && (status !== 'attention' || needsAttention(task.status, task.reason))));
+      if ((tasks.length && cursor >= offset) || page.next_offset == null || page.next_offset <= cursor) return { ...page, tasks, offset };
+      cursor = page.next_offset;
+    }
+  }, [load, category, status, bookId, offset, restoreTo]);
+  const read = useAiRead(loadPage, '暂时无法读取任务。', !offset && !bookId && status !== 'attention' ? pollFirstPage : undefined);
+  const data = read.data?.offset === offset ? read.data : undefined;
+  const byId = new Map(books.map((book) => [book.id, book]));
+  const queue = data?.reading_file_queue;
+  const next = data?.next_offset;
+  const tasks = Array.from(new Map([...previous, ...(data?.tasks ?? [])].map((task) => [task.id, task])).values());
+  function advance(append: boolean) {
+    if (read.loading || read.error || next == null || next <= offset) return;
+    if (!append) position.top = 0;
+    setPrevious(append ? tasks : []);
+    setOffsets([...offsets, next]);
+  }
   return <>
-    <AdminTitle title='任务中心' actions={<>
-      {loadBookTasks && <Button className='pbs-admin-button' onClick={() => {
-        filters.current?.focus({ preventScroll: true });
-        filters.current?.scrollIntoView({ block: 'center' });
-      }}><ListFilter size={16} aria-hidden />筛选后台任务</Button>}
-      <Button className='pbs-admin-button' disabled={loading} onClick={() => void refresh()}>
-        <RefreshCw size={16} aria-hidden />刷新任务
-      </Button>
-    </>} />
-    {loadBookTasks && <AdminBookTaskBoard load={loadBookTasks} />}
-    <section className='pbs-admin-panel pbs-admin-stack' aria-label='后台任务' aria-busy={loading}>
-      <h2>后台任务</h2>
-      <div className='pbs-admin-toolbar'>
-        <select ref={filters} aria-label='任务分类' value={category ?? ''} onChange={(event) => {
-          setCategory((event.target.value || undefined) as AdminTaskCategory | undefined);
-          setOffset(0);
-        }}>
-          <option value=''>全部分类</option>
-          {Object.entries(categories).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
-        </select>
-        <select aria-label='任务状态' value={status ?? ''} onChange={(event) => {
-          setStatus((event.target.value || undefined) as AdminTaskStatus | undefined);
-          setOffset(0);
-        }}>
-          <option value=''>全部状态</option>
-          {Object.entries(statuses).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
-        </select>
-      </div>
-      {(!category || category === 'import' || category === 'cleanup') && <p className='pbs-admin-caption'>
-        临时记录显示当前账号在本次服务运行中已经生成的预览。上传、初次解析和恢复待提交时，请在发起页查看进度。草稿被放弃、过期或服务重启后会从列表消失。
-      </p>}
-      {error && <p role='alert' className='pbs-admin-message error'>{error}</p>}
-      {loading && <p role='status'>正在读取任务…</p>}
-      {!loading && queue && (!category || category === 'reclaim') && <p className='pbs-admin-caption'>
-        阅读文件回收队列中有 {queue.pending} 个对象，{queue.due} 个已达到回收检查时间。
-        {queue.next_eligible_at && !queue.due && <> 最早可检查 <AiTime value={queue.next_eligible_at} />。</>}
-      </p>}
-      {!loading && data && (data.tasks.length > 0 ? <AdminTable headings={['分类 / 任务', '书籍 / 正文版本', '状态', '进度与结果', '最近更新', '入口']}>
-        {data.tasks.map((task) => <tr key={task.id}>
-          <td><strong>{categories[task.category]}{task.format && ` · ${task.format === 'txt' ? 'TXT' : formats.get(task.book_id ?? '') ?? '电子书'}`}</strong>
-            {operations[task.operation] !== categories[task.category] && <><br /><small>{operations[task.operation]}</small></>}</td>
-          <td>{task.book_title ?? (task.category === 'reclaim' ? '—' : task.status === 'ready' ? '书籍已不可用' : '待入库')}
-            {task.content_version !== null && <><br /><small>{task.cast_revision_id
-              ? <AudioVersionLabel version={{ content_version: task.content_version, cast_revision_id: task.cast_revision_id }} />
-              : `正文 v${task.content_version}`}</small></>}</td>
-          <td><TaskState task={task} /></td>
-          <td><TaskResult task={task} /></td>
-          <td><AiTime value={task.updated_at} /></td>
-          <td><TaskLink task={task} /></td>
-        </tr>)}
-      </AdminTable> : <AdminEmpty>暂无符合条件的任务。</AdminEmpty>)}
-      {(offset > 0 || nextOffset !== null) && <div className='pbs-admin-actions' role='group' aria-label='任务分页'>
-        <button type='button' className='pbs-admin-button' disabled={loading || offset === 0}
-          onClick={() => setOffset(Math.max(0, offset - PAGE_SIZE))}>上一页</button>
-        <span>第 {offset / PAGE_SIZE + 1} 页</span>
-        <button type='button' className='pbs-admin-button' disabled={loading || nextOffset === null}
-          onClick={() => { if (nextOffset !== null) setOffset(nextOffset); }}>下一页</button>
-      </div>}
-    </section>
+    <TaskFeedback {...read} />
+    {!!tasks.length && <TaskRows items={tasks} keyOf={(task) => task.id} position={position} more={mobile ? () => advance(true) : undefined}
+      fit paginated={!mobile && (offset > 0 || next != null)} estimate={148}
+      render={(task) => <TaskRecord task={task} api={api} book={byId.get(task.book_id ?? '')} />} />}
+    {data && !tasks.length && (category || status || bookId ? <Button className='pbs-admin-button' onClick={clear}>没有匹配任务 · 清除筛选</Button>
+      : <AdminEmpty>暂无任务记录。</AdminEmpty>)}
+    {(offset > 0 || next != null) && !mobile && <div className='pbs-admin-actions' role='group' aria-label='任务分页'>
+      <Button className='pbs-admin-button' disabled={read.loading || !offset}
+        onClick={() => { position.top = 0; setPrevious([]); setOffsets(offsets.slice(0, -1)); }}>上一页</Button>
+      <span>第 {offsets.length} 页</span>
+      <Button className='pbs-admin-button' disabled={read.loading || next == null} onClick={() => advance(false)}>下一页</Button>
+    </div>}
+    {!bookId && (!category || category === 'reclaim') && queue && queue.pending > 0 && <small>
+      {queue.pending} 个阅读文件待回收{queue.due > 0 ? `，其中 ${queue.due} 个已到检查时间` : queue.next_eligible_at && <>，最早检查时间 <AiTime value={queue.next_eligible_at} /></>}
+    </small>}
   </>;
+}
+
+function TaskList(props: Props) {
+  const { books, load } = props;
+  const saved = locations.get(load)?.filters;
+  const [filters, setFilters] = useState<Filters>(saved ?? { bookId: '' });
+  const { category, status, bookId } = filters;
+  const selected = books.find((book) => book.id === bookId) ?? books.find((book) => book.enabled);
+  const change = (next: Filters) => { locations.delete(load); setFilters(next); };
+  return <TaskPage>
+    <AdminTitle title='任务' />
+    <TaskDestination href='#audio-jobs' name='自动准备' icon={<Headphones aria-hidden size={16} />}>音频与分析库存</TaskDestination>
+    <section className='pbs-admin-panel pbs-admin-stack' aria-label='任务记录'>
+      <div className='pbs-admin-actions'><h2>任务记录</h2>
+        {selected ? <a href={taskHref('analysis', selected.id)}><ScanText aria-hidden size={16} />全书分析</a> : <Button disabled>全书分析</Button>}
+      </div>
+      <div className='pbs-task-filters'>
+        <Select aria-label='任务状态' value={status ?? ''} onChange={(event) => change({ ...filters, status: (event.target.value || undefined) as Filters['status'] })}>
+          <option value=''>全部状态</option><option value='attention'>需处理</option>
+          {Object.entries(taskStatuses).map(([key, label]) => <option key={key} value={key}>{key === 'failed' ? '未成功' : label}</option>)}
+        </Select>
+        <Select aria-label='按类型筛选' value={category ?? ''} onChange={(event) => change({ ...filters, category: (event.target.value || undefined) as Filters['category'] })}>
+          <option value=''>全部类型</option>
+          {Object.entries(categories).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+        </Select>
+        <Select aria-label='按书筛选' value={bookId} onChange={(event) => change({ ...filters, bookId: event.target.value })}>
+          <option value=''>全部书籍</option>
+          {books.map((book) => <option key={book.id} value={book.id}>{book.title}</option>)}
+        </Select>
+      </div>
+      <TaskHistory key={JSON.stringify(filters)} {...props} {...filters} clear={() => change({ bookId: '' })} />
+    </section>
+  </TaskPage>;
+}
+
+export function AdminTasks(props: Props) {
+  const { api, books, load, route = 'tasks' } = props;
+  const [, page, arg] = route.split('/');
+  let id = '';
+  try { id = decodeURIComponent(arg ?? ''); } catch { /* malformed link */ }
+  if (!page) return <TaskList {...props} />;
+  if (page === 'analysis' || page === 'fill') return <AdminAudioForm key={route} api={api} books={books} mode={page} initialBookId={id}
+    onSubmitted={(bookId) => {
+      locations.set(load, { filters: { bookId }, offsets: [0], top: 0, append: false });
+      window.location.hash = '#tasks';
+    }} />;
+  if (page === 'detail' && id.startsWith('ai:')) return <AnalysisDetail key={id} api={api} books={books} jobId={id.slice(3)} />;
+  if (page === 'detail' && id) return <HistoryDetail key={id} {...props} id={id} />;
+  return <TaskPage><AdminEmpty>任务不存在。</AdminEmpty><a href='#tasks'>返回任务列表</a></TaskPage>;
 }

@@ -1,264 +1,302 @@
-import { useCallback, useDeferredValue, useMemo, useState } from 'react';
-import type { PrivateBookshelfApi, TtsAccount, TtsVoiceGroup } from '@/services/privateBookshelf';
+import { Button, Tab, TabGroup, TabList, TabPanel, TabPanels } from '@headlessui/react';
+import { ChevronRight, Mic2, Plus, Tags, Users } from 'lucide-react';
+import { useCallback, useMemo, useState } from 'react';
+import type { PrivateBookshelfApi, TtsAccount, TtsVisibility, TtsVoiceGroup } from '@/services/privateBookshelf';
 import { useAiMutation, useAiRead } from './AdminAiState';
-import { AdminEmpty, AdminStatus, AdminTable, AdminTitle, matchesSearch, useAdminPage } from './AdminUi';
-import { AdminConfigDisclosure } from './AdminProviderConfig';
+import { AdminEmpty, AdminTitle, matchesSearch } from './AdminUi';
 import { AdminProviderUsageConfig } from './AdminProviderUsage';
+import { ProviderPage, ProviderPanel, ProviderRow, usageHref } from './AdminProviderUi';
 import { AdminTtsAccountConfigEditor, AdminTtsAccountForm, AdminTtsAccountSettings, AdminTtsVoiceCatalog, ttsProviderLabel } from './AdminTtsAccountEditor';
 import { AdminTtsGroupEditor, ttsGenders, ttsRoutes, type TtsCandidate } from './AdminTtsGroupEditor';
 import { AdminTtsImpactDialog, type AdminTtsChange } from './AdminTtsImpact';
-import { AdminTtsFeedback, AdminTtsPreviewButton, AdminTtsPreviewPlayer, AdminTtsTabs, ttsAccountHref, ttsBillingLabel, ttsGroupHref, type PreviewStatus } from './AdminTtsUi';
+import { AdminTtsFeedback, AdminTtsPreviewButton, AdminTtsPreviewPlayer, AdminTtsStyles, TtsDialog, TtsLink, TtsPreviewVoice, TtsProgress, TtsRows, TtsSearch,
+  ttsAccountHref, ttsBillingLabel, ttsGroupHref, useTtsListPosition, useTtsSearch, type PreviewStatus } from './AdminTtsUi';
+import { AdminVoiceTags, saveTtsTags } from './AdminVoiceTags';
 
 export { ttsProviderLabel } from './AdminTtsAccountEditor';
 
 export function AdminTtsCatalogEmpty({ managed }: { managed: boolean }) {
-  return <AdminEmpty>{managed ? '部署端尚未配置 TTS 供应商账号。' : '尚未配置多供应商 TTS。现有听书仍使用原有合成服务。'}</AdminEmpty>;
+  return <AdminEmpty>{managed ? '尚未配置合成账号。' : '尚未配置多供应商合成。现有听书仍使用原有合成服务。'}</AdminEmpty>;
 }
 
-function voiceStatus(voice: TtsAccount['voices'][number], account: TtsAccount) {
-  if (voice.visibility === 'off') return '音色已关闭';
-  return voice.enabled && account.enabled ? '已启用' : '账号已停用';
+function catalogVoices(accounts: TtsAccount[], groups: TtsVoiceGroup[]) {
+  const labels = new Map(accounts.flatMap((a) => a.voices.map((v) => [v.id, v.label] as const)));
+  const membership = new Map<string, { id: string; label: string; order: string }[]>();
+  for (const { id, label, members } of groups) {
+    const order = members.map(({ voice_id }) => labels.get(voice_id) ?? '已移除').join(' → ');
+    for (const { voice_id } of members) {
+      const list = membership.get(voice_id) ?? [];
+      list.push({ id, label, order });
+      membership.set(voice_id, list);
+    }
+  }
+  return accounts.flatMap((account) => account.voices.map((voice) => ({
+    ...voice, account, groups: membership.get(voice.id) ?? [],
+    available: account.enabled && voice.enabled && voice.visibility !== 'off',
+    status: voice.visibility === 'off' ? '音色已停用' : !account.enabled ? '账号已停用' : voice.enabled ? '已启用' : '音色不可用',
+  })));
 }
 
-function groupCanRoute(group: TtsVoiceGroup, candidates: TtsCandidate[]) {
-  return group.enabled && group.members.some(({ voice_id }) =>
-    (group.routing !== 'manual' || voice_id === group.manual_voice_id) &&
-    candidates.some((voice) => voice.voice_id === voice_id && voice.available));
-}
-
-function GroupStatus({ group, canRoute }: { group: TtsVoiceGroup; canRoute: boolean }) {
-  return <AdminStatus active={canRoute}>{!group.enabled ? '已停用' : canRoute ? '有启用候选' : '暂无可用候选'}</AdminStatus>;
-}
-
-export function AdminTtsProviders({ api, accountId }: { api: PrivateBookshelfApi; accountId: string }) {
+function useTtsAdmin(api: PrivateBookshelfApi, includeGroups: boolean) {
   const [change, setChange] = useState<AdminTtsChange>();
+  const [tagWarning, warn] = useState('');
   const load = useCallback(async () => {
     const catalog = await api.adminTtsAccounts();
-    const groups = accountId && catalog.managed ? await api.adminVoiceGroups() : [];
+    const groups = includeGroups && catalog.managed ? await api.adminVoiceGroups() : [];
     return { ...catalog, groups };
-  }, [api, accountId]);
-  const { data, loading, error, refresh } = useAiRead(load, '暂时无法读取 TTS 供应商。');
+  }, [api, includeGroups]);
+  const { data, loading, error, refresh } = useAiRead(load, '暂时无法读取合成账号和音色目录。');
   const mutation = useAiMutation();
   const disabled = loading || mutation.busy || !!error;
-  const account = data?.accounts.find(({ id }) => id === accountId);
+  const voices = useMemo(() => data && includeGroups ? catalogVoices(data.accounts, data.groups) : [], [data, includeGroups]);
 
   function apply(work: () => Promise<unknown>, notice: string) {
+    warn('');
     return mutation.run(async () => {
       await work();
       await refresh();
     }, notice);
   }
 
-  return <>
-    <AdminTitle title={accountId ? account?.label ?? 'TTS 供应商账号' : 'TTS 供应商'}
-      description={account ? ttsProviderLabel(account.provider) : '管理合成账号与各账号的音色目录。'}
-      actions={accountId ? <a className='pbs-admin-button' href='#speech'>返回供应商列表</a>
-        : <a className='pbs-admin-button primary' href='#voice-groups'>打开统一音色列表</a>} />
-    <AdminTtsTabs current='speech' />
-    <AdminTtsFeedback error={mutation.error || error} notice={mutation.notice} loading={loading} disabled={mutation.busy}
+  function visibility(id: string, visibility: TtsVisibility) {
+    const voice = voices.find((item) => item.id === id);
+    if (!voice || disabled || visibility === voice.visibility) return;
+    const save = () => apply(() => api.adminSetTtsVoice(id, { visibility }), '音色可见性已保存。');
+    if (visibility === 'off' || (visibility === 'group' && voice.visibility === 'public')) {
+      setChange({ input: { kind: 'voice', id, visibility }, label: voice.label,
+        action: visibility === 'off' ? '关闭音色' : '限制音色为组内使用', apply: save });
+    } else void save();
+  }
+
+  const feedback = <>
+    <AdminTtsStyles />
+    <AdminTtsFeedback error={mutation.error || error || tagWarning} notice={mutation.notice} loading={loading} disabled={mutation.busy}
       retry={error ? () => void refresh() : undefined} />
-    {data && (account ? <AdminTtsPreviewPlayer>{(preview, activePreview) => <>
-      <div className='pbs-admin-grid'>
-        <AdminTtsAccountSettings key={`${account.enabled}:${account.max_parallel}`} enabled={account.enabled}
-          concurrency={account.max_parallel} disabled={disabled}
-          onSave={(enabled) => {
+    {change && <AdminTtsImpactDialog api={api} change={change} onClose={() => setChange(undefined)} />}
+  </>;
+
+  function catalog(account?: TtsAccount, onGroups?: () => void) {
+    return <AdminTtsPreviewPlayer>{(preview, active, stop) => <AdminTtsVoiceCatalog api={api} disabled={disabled}
+      voices={account ? voices.filter((voice) => voice.account.id === account.id) : voices}
+      accounts={account ? undefined : data?.accounts} activePreview={active} onStop={stop} onSave={visibility} onGroups={onGroups}
+      onCreateVoice={(input, id, tags) => {
+        const owner = account?.id ?? id;
+        if (!owner) return Promise.resolve(false);
+        return apply(async () => {
+          const created = await api.adminCreateTtsVoice(owner, input);
+          if (tags) try {
+            await saveTtsTags(api, { kind: 'voice', id: created.id }, tags);
+          } catch {
+            warn(`「${input.label}」已创建，初始标签未能确认。请打开音色标签核对。`);
+          }
+        }, '音色已创建。');
+      }}
+      onEditVoice={(id, input) => {
+        const owner = voices.find((voice) => voice.id === id)?.account;
+        if (!owner) return Promise.resolve(false);
+        return apply(() => api.adminSaveTtsVoiceConfig(owner.id, id, input), '音色已保存。');
+      }}
+      onPreview={(id, label) => preview(id, label, (signal) => api.adminTtsPreview(id, signal))} />}</AdminTtsPreviewPlayer>;
+  }
+  return { data, disabled, voices, mutation, apply, setChange, feedback, catalog };
+}
+
+export function AdminTtsProviders({ api, accountId }: { api: PrivateBookshelfApi; accountId: string }) {
+  const { data, disabled, mutation, apply, setChange, feedback, catalog } = useTtsAdmin(api, !!accountId);
+  const account = data?.accounts.find(({ id }) => id === accountId);
+  const { query, filter, offset, onScroll } = useTtsListPosition(api, 'providers');
+  const [panel, setPanel] = useState<'add' | 'edit' | 'auth' | 'tags'>();
+  const [tagAccount, setTagAccount] = useState<string>();
+  const [tagBusy, setTagBusy] = useState(false);
+  const [revision, setRevision] = useState(0);
+  const accounts = data?.accounts.filter((entry) => matchesSearch(query, entry.label, ttsProviderLabel(entry.provider), entry.model_label));
+  const close = () => setPanel(undefined);
+  const titles = { add: '新增合成账号', edit: '编辑账号', auth: '账号授权', tags: '账号通用标签' };
+  return <div className='pbs-tts-root pbs-tts-provider'>
+    <ProviderPage title={accountId ? account?.label ?? '合成账号' : '合成供应商'} back={accountId ? '#speech' : undefined}
+      actions={!accountId && <Button className='pbs-admin-button primary' aria-label='新增 TTS 账号' disabled={disabled}
+        onClick={() => { setTagAccount(undefined); setPanel('add'); }}><Plus size={16} />新增</Button>}>
+    {feedback}
+    {panel && <TtsDialog page title={titles[panel]} busy={mutation.busy || tagBusy} onClose={close}>
+      <section className='pbs-admin-panel pbs-admin-stack'>
+        {panel === 'add' ? <AdminTtsAccountForm disabled={disabled} close={close} save={(id, input) => mutation.run(async () => {
+          const created = await api.adminCreateTtsAccount({ ...input, id });
+          window.location.replace(ttsAccountHref(created.id));
+        }, '合成账号已创建。')} /> : account && (panel === 'tags' ? <>
+          <h2>{account.label}</h2>
+          <AdminVoiceTags api={api} target={{ kind: 'account', id: account.id }} defaultOpen onBusyChange={setTagBusy}
+            onSaved={() => setRevision((value) => value + 1)} />
+        </> : <AdminTtsAccountConfigEditor api={api} id={account.id} disabled={disabled} close={close} authorization={panel === 'auth'}
+          save={(id, input) => apply(async () => {
+            await api.adminSaveTtsAccountConfig(id, input);
+            setRevision((value) => value + 1);
+          }, panel === 'auth' ? '账号授权已保存。' : 'TTS 账号配置已保存。')} />)}
+      </section>
+    </TtsDialog>}
+    {data && !panel && (account ? <div className='pbs-admin-stack'>
+      <div className='pbs-admin-stack pbs-tts-base'>
+        <AdminTtsAccountSettings key={`${account.id}:${account.enabled}:${revision}`} api={api} account={account}
+          disabled={disabled} onSave={(enabled) => {
             const save = () => apply(() => api.adminUpdateTtsAccount(account.id, { enabled }), '账号设置已保存。');
             if (enabled) void save();
             else setChange({ input: { kind: 'account', id: account.id, enabled }, label: account.label, action: '停用账号', apply: save });
           }} />
-        <section className='pbs-admin-panel pbs-admin-stack'>
-          <h2>模型与用量</h2>
-          <p>{ttsProviderLabel(account.provider)} · {account.local ? '本地合成' : '外部合成'}</p>
-          <p className='pbs-admin-caption'>账号提供 {account.voices.length} 个音色。模型 {account.model_label || '未标注'}。</p>
-          <p className='pbs-admin-caption'>共享音频保存 {account.allow_storage ? '已启用' : '未启用'}</p>
-          <a className='pbs-admin-button' href='#tts-usage'>查看供应商用量</a>
-          {account.provider === 'azure' && <AdminProviderUsageConfig api={api} kind='tts' id={account.id}
-            disabled={disabled} />}
+        <section className='pbs-admin-panel'>
+          <TtsLink title='账号配置' label='编辑 TTS 账号' sub={account.model_label || ttsProviderLabel(account.provider)} disabled={disabled} onClick={() => setPanel('edit')} />
+          {account.provider !== 'mock' && <TtsLink title='账号授权' sub='查看凭据状态或替换密钥' disabled={disabled} onClick={() => setPanel('auth')} />}
+          <TtsLink title='音色列表' sub={`${account.voices.length} 个音色 · 浏览、试听及管理`} onClick={() => {
+            const list = document.getElementById('pbs-tts-catalog');
+            list?.focus({ preventScroll: true });
+            list?.scrollIntoView?.({ block: 'start' });
+          }} />
+          <TtsLink title='账号通用标签' sub='由此账号的音色继承' disabled={disabled} onClick={() => setPanel('tags')} />
+          <TtsLink title='用量与额度' href={usageHref('tts', account.id)} sub={account.free ? '免费' : account.billing ? ttsBillingLabel[account.billing] : '查看账期与调用明细'} />
+          {account.provider === 'azure' && <AdminProviderUsageConfig api={api} kind='tts' id={account.id} disabled={disabled} />}
         </section>
       </div>
-      <section className='pbs-admin-panel' style={{ marginTop: 16 }}>
-        <AdminConfigDisclosure title='编辑 TTS 账号' disabled={disabled}>{(close) => <AdminTtsAccountConfigEditor
-          api={api} id={account.id} disabled={disabled} close={close}
-          save={(id, input) => apply(() => api.adminSaveTtsAccountConfig(id, input), 'TTS 账号配置已保存。')} />}
-        </AdminConfigDisclosure>
+      {catalog(account, returnToGroups)}
+    </div> : accountId ? <AdminEmpty>该供应商账号已不可用。</AdminEmpty> : <div className='pbs-admin-stack'>
+      <ProviderPanel><ProviderRow title='统一音色列表' sub='浏览、试听及管理音色' href='#voice-groups' /></ProviderPanel>
+      <section className='pbs-admin-panel pbs-admin-stack'>
+        <h2>供应商账号</h2>
+        {(data.accounts.length > 6 || query) && <TtsSearch label='搜索供应商或账号' query={query} change={(value) => filter({ query: value })} count={accounts?.length ?? 0} />}
+        {accounts?.length ? <TtsRows key={query} items={accounts} height={68} offset={offset} onScroll={onScroll}>{(entry) => <>
+          <a className='pbs-tts-entry' href={ttsAccountHref(entry.id)} aria-label={`管理 ${entry.label}`}>
+            <strong>{entry.label}</strong>
+            <small>{ttsProviderLabel(entry.provider)} · {entry.enabled ? '启用' : '停用'} · {entry.voices.length} 个音色</small>
+          </a>
+          <fieldset aria-label={`${entry.label}的标签`}>
+            <Button className='pbs-admin-button pbs-tts-tags' aria-label='标签' title='账号通用标签' disabled={disabled}
+              onClick={() => setTagAccount(entry.id)}><Tags size={16} /></Button>
+            {tagAccount === entry.id && <TtsDialog title={`${entry.label} · 账号通用标签`} busy={tagBusy} onClose={() => setTagAccount(undefined)}>
+              <AdminVoiceTags api={api} target={{ kind: 'account', id: entry.id }} defaultOpen onBusyChange={setTagBusy} />
+            </TtsDialog>}
+          </fieldset>
+          <ChevronRight size={16} aria-hidden />
+        </>}</TtsRows> : <AdminEmpty>{query ? '没有匹配的合成账号。' : '暂无合成账号。'}</AdminEmpty>}
       </section>
-      <div style={{ marginTop: 16 }}>
-        <AdminTtsVoiceCatalog disabled={disabled} activePreview={activePreview} voices={account.voices.map((voice) => ({
-          ...voice, available: account.enabled && voice.enabled, status: voiceStatus(voice, account),
-          groups: data.groups.filter(({ members }) => members.some(({ voice_id }) => voice_id === voice.id)),
-        }))} onSave={(id, visibility) => {
-          const voice = account.voices.find((item) => item.id === id);
-          if (!voice) return;
-          const save = () => apply(() => api.adminSetTtsVoice(id, { visibility }), '音色可见性已保存。');
-          if (visibility === 'off' || (visibility === 'group' && voice.visibility === 'public')) {
-            setChange({ input: { kind: 'voice', id, visibility }, label: voice.label,
-              action: visibility === 'off' ? '关闭音色' : '限制音色为组内使用', apply: save });
-          } else {
-            void save();
-          }
-        }}
-          onCreateVoice={(input) => apply(() => api.adminCreateTtsVoice(account.id, input), '音色已创建。')}
-          onEditVoice={(id, input) => apply(() => api.adminSaveTtsVoiceConfig(account.id, id, input), '音色已保存。')}
-          onPreview={(id, label) => preview(id, label, (signal) => api.adminTtsPreview(id, signal))} />
-      </div>
-    </>}</AdminTtsPreviewPlayer> : <section className='pbs-admin-panel pbs-admin-stack'>
-      <h2>供应商账号</h2>
-      {!accountId && <AdminConfigDisclosure title='新增 TTS 账号' disabled={disabled}>{(close) => <AdminTtsAccountForm
-        disabled={disabled} close={close} save={(id, input) => mutation.run(async () => {
-          const created = await api.adminCreateTtsAccount({ ...input, id });
-          window.location.hash = ttsAccountHref(created.id);
-        }, 'TTS 账号已创建。')} />}</AdminConfigDisclosure>}
-      {accountId ? <AdminEmpty>该供应商账号已不可用。</AdminEmpty> : data.accounts.length ? <AdminTable headings={['供应商 / 账号', '合成位置', '账号状态', '计费方式', '并发上限', '音色数', '操作']}>
-          {data.accounts.map((entry) => <tr key={entry.id}>
-            <td><strong>{entry.label}</strong><br /><small>{ttsProviderLabel(entry.provider)}</small></td>
-            <td>{entry.local ? '本地' : '外部'}</td>
-            <td><AdminStatus active={entry.enabled}>{entry.enabled ? '已启用' : '已停用'}</AdminStatus></td>
-            <td>{entry.billing ? ttsBillingLabel[entry.billing] : '未知'}</td>
-            <td>{entry.max_parallel}</td><td>{entry.voices.length}</td>
-            <td><a className='pbs-admin-button' href={ttsAccountHref(entry.id)} aria-label={`管理 ${entry.label}`}>管理账号</a></td>
-          </tr>)}
-        </AdminTable> : <AdminEmpty>暂无 TTS 供应商账号。</AdminEmpty>}
-    </section>)}
-    {change && <AdminTtsImpactDialog api={api} change={change} onClose={() => setChange(undefined)} />}
-  </>;
+      <a className='pbs-admin-button pbs-tts-text' href='#tts-usage'>用量与额度</a>
+    </div>)}
+    </ProviderPage>
+  </div>;
 }
 
-function UnifiedVoices({ accounts, groups, candidates, disabled, activePreview, preview }: {
-  accounts: TtsAccount[];
-  groups: TtsVoiceGroup[];
-  candidates: TtsCandidate[];
-  disabled: boolean;
-  activePreview?: PreviewStatus;
-  preview: (id: string, label: string) => void;
+function GroupList({ api, groups, candidates, disabled, active, preview, stop }: {
+  api: PrivateBookshelfApi; groups: TtsVoiceGroup[]; candidates: Map<string, TtsCandidate>;
+  disabled: boolean; active?: PreviewStatus; preview: (group: TtsVoiceGroup) => void; stop: () => void;
 }) {
-  const [query, setQuery] = useState('');
-  const [kind, setKind] = useState('');
-  const [language, setLanguage] = useState('');
-  const rows = useMemo(() => [
-    ...groups.filter(({ enabled, listed }) => enabled && listed).map((group) => {
+  const { query, filter, offset, onScroll } = useTtsListPosition(api, 'groups');
+  const members = (group: TtsVoiceGroup) => group.members.map(({ voice_id }) => candidates.get(voice_id)?.label ?? '已移除').join(' → ');
+  const search = useTtsSearch(api, 'group', groups, query, (g) => [g.label, g.language, ttsGenders[g.gender], ttsRoutes[g.routing][0], members(g)].join(' '));
+  return <section className='pbs-admin-stack'>
+    <a className='pbs-admin-button primary pbs-tts-wide' href='#voice-groups/new'><Plus size={18} />新建音色组</a>
+    <TtsSearch label='搜索音色组、成员或标签' query={query} count={search.visible.length} loading={search.loading}
+      change={(value) => { stop(); filter({ query: value }); }} />
+    {search.feedback}
+    {search.visible.length ? <TtsRows key={query} items={search.visible} offset={offset} onScroll={onScroll} onPageChange={stop}>{(group) => {
       const available = groupCanRoute(group, candidates);
-      return { ...group, kind: 'group', account: '', href: ttsGroupHref(group.id), available };
-    }),
-    ...accounts.filter(({ enabled }) => enabled).flatMap((account) => account.voices.filter(({ visibility }) => visibility === 'public')
-      .map((voice) => ({ ...voice, kind: 'voice', account: account.label, href: ttsAccountHref(account.id), available: account.enabled && voice.enabled }))),
-  ], [accounts, groups, candidates]);
-  const languages = useMemo(() => [...new Set(rows.map((row) => row.language))].sort(), [rows]);
-  const filters = useMemo(() => ({ kind, language, query }), [kind, language, query]);
-  const deferred = useDeferredValue(filters);
-  const applied = rows.length > 30 ? deferred : filters;
-  const visible = useMemo(() => rows.filter((row) => (!applied.kind || row.kind === applied.kind)
-    && (!applied.language || row.language === applied.language)
-    && matchesSearch(applied.query, row.label, row.account, row.language, ttsGenders[row.gender])), [rows, applied]);
-  const { pageRows, pagination } = useAdminPage(visible, JSON.stringify(applied));
-
-  return <section className='pbs-admin-panel pbs-admin-stack'>
-    <h2>统一音色选择器</h2>
-    {rows.length > 0 && <div className='pbs-admin-toolbar'>
-      <input type='search' aria-label='搜索公开音色' placeholder='搜索音色、组名或语言'
-        value={query} onChange={(event) => setQuery(event.target.value)} />
-      <select aria-label='筛选音色类型' value={kind} onChange={(event) => setKind(event.target.value)}>
-        <option value=''>全部类型</option><option value='voice'>独立音色</option><option value='group'>音色组</option>
-      </select>
-      {languages.length > 1 && <select aria-label='筛选语言' value={language} onChange={(event) => setLanguage(event.target.value)}>
-        <option value=''>全部语言</option>{languages.map((item) => <option key={item}>{item}</option>)}
-      </select>}
-    </div>}
-    {applied !== filters ? <p role='status'>正在筛选音色…</p> : visible.length ? <AdminTable headings={['名称', '类型', '语言 / 性别', '目录状态', '操作']}>
-      {pageRows.map((row) => <tr key={row.id}>
-        <td><strong>{row.label}</strong>{row.account && <><br /><small>{row.account}</small></>}</td>
-        <td>{row.kind === 'group' ? '音色组' : '独立音色'}</td><td>{row.language} · {ttsGenders[row.gender]}</td>
-        <td><AdminStatus active={row.available}>{row.available ? '已启用' : '暂无可用候选'}</AdminStatus></td>
-        <td><div className='pbs-admin-actions'>
-          <AdminTtsPreviewButton label={row.label} phase={activePreview?.id === row.id ? activePreview.phase : undefined}
-            disabled={disabled || !row.available} onClick={() => preview(row.id, row.label)} />
-          <a className='pbs-admin-button' href={row.href} aria-label={`查看 ${row.label}`}>{row.kind === 'group' ? '查看组' : '查看账号'}</a>
-        </div></td>
-      </tr>)}
-    </AdminTable> : <AdminEmpty>{rows.length ? '没有符合条件的音色。' : '暂无公开的独立音色或音色组。'}</AdminEmpty>}
-    {applied === filters && pagination}
+      const status = active?.id === group.id ? active : undefined;
+      const order = group.routing === 'manual' ? `固定使用 · ${candidates.get(group.manual_voice_id ?? '')?.label ?? '暂无成员'}` : members(group);
+      return <>
+        <Users size={18} aria-hidden />
+        <a className='pbs-tts-entry' href={ttsGroupHref(group.id)} aria-label={`编辑 ${group.label}`}>
+          <strong>{group.label}</strong>
+          {status?.actualVoiceLabel ? <TtsPreviewVoice label={status.actualVoiceLabel} />
+            : <small title={order}>{order || '暂无成员'}</small>}
+          {(!available || !group.listed || group.routing !== 'order' || search.tags(group.id)) && <small>
+            {!group.enabled ? '已停用 · ' : !available ? '暂无可用成员 · ' : !group.listed ? '仅后台 · ' : ''}
+            {ttsRoutes[group.routing][0]} {search.tags(group.id)}</small>}
+        </a>
+        <ChevronRight className='pbs-tts-arrow' size={16} aria-hidden />
+        <AdminTtsPreviewButton label={group.label} phase={status?.phase} disabled={disabled || !available} onClick={() => preview(group)} />
+        <TtsProgress status={status} />
+      </>;
+    }}</TtsRows> : !search.loading && <AdminEmpty>{groups.length ? '没有匹配的音色组。' : '暂无音色组。'}</AdminEmpty>}
   </section>;
 }
 
+function groupCanRoute(group: TtsVoiceGroup, candidates: Map<string, TtsCandidate>) {
+  return group.enabled && group.members.some(({ voice_id }) =>
+    (group.routing !== 'manual' || voice_id === group.manual_voice_id) && candidates.get(voice_id)?.available);
+}
+
+function returnToGroups() {
+  window.location.hash = 'voice-groups';
+  window.history.replaceState({ ...window.history.state, ttsGroups: true }, '');
+}
+
 export function AdminTtsGroups({ api, groupId, creating }: { api: PrivateBookshelfApi; groupId: string; creating: boolean }) {
-  const [change, setChange] = useState<AdminTtsChange>();
-  const load = useCallback(async () => {
-    const catalog = await api.adminTtsAccounts();
-    const groups = catalog.managed ? await api.adminVoiceGroups() : [];
-    return { ...catalog, groups };
-  }, [api]);
-  const { data, loading, error, refresh } = useAiRead(load, '暂时无法读取音色组。');
-  const mutation = useAiMutation();
+  const { data, disabled, voices, mutation, apply, setChange, feedback, catalog } = useTtsAdmin(api, true);
   const group = data?.groups.find(({ id }) => id === groupId);
-  const disabled = loading || mutation.busy || !!error;
   const editing = !!groupId || creating;
-  const candidates: TtsCandidate[] = data?.accounts.flatMap((account) => account.voices.map((voice) => ({
-    voice_id: voice.id, label: voice.label, account: account.label, language: voice.language, gender: voice.gender,
-    visibility: voice.visibility, available: account.enabled && voice.enabled, status: voiceStatus(voice, account),
-  }))) ?? [];
-  return <>
-    {change && <AdminTtsImpactDialog api={api} change={change} onClose={() => setChange(undefined)} />}
-    <AdminTitle title={creating ? '新建音色组' : groupId ? group?.label ?? '音色组详情' : '音色与音色组'}
-      actions={editing ? <a className='pbs-admin-button' href='#voice-groups'>返回音色组列表</a>
-        : <a className='pbs-admin-button' href='#speech'>管理供应商</a>} />
-    <AdminTtsTabs current='voice-groups' />
-    <AdminTtsFeedback error={mutation.error || error} notice={mutation.notice} loading={loading} disabled={mutation.busy}
-      retry={error ? () => void refresh() : undefined} />
-    {data && (!data.managed || (!data.accounts.length && !data.groups.length) ? <section className='pbs-admin-panel'>
-      <AdminTtsCatalogEmpty managed={data.managed} />
-    </section> : <AdminTtsPreviewPlayer>{(preview, activePreview) => editing ? (
-      creating || group ? <AdminTtsGroupEditor key={JSON.stringify(group)} group={group} candidates={candidates}
-        disabled={disabled} preview={activePreview}
+  const candidates = useMemo(() => new Map(voices.map((voice) => [voice.id, {
+    voice_id: voice.id, label: voice.label, account: voice.account.label, language: voice.language, gender: voice.gender,
+    visibility: voice.visibility, available: voice.available, status: voice.status,
+  }])), [voices]);
+  const [tab, setTab] = useState(() => typeof window !== 'undefined' && window.history.state?.ttsGroups ? 1 : 0);
+  function selectTab(next: number) {
+    setTab(next);
+    window.history.replaceState({ ...window.history.state, ttsGroups: next === 1 }, '');
+  }
+  return <div className='pbs-tts-root pbs-tts-library'>
+    <AdminTitle title={creating ? '新建音色组' : groupId ? '编辑音色组' : '音色库'}
+      actions={editing ? <Button className='pbs-admin-button pbs-tts-text' onClick={returnToGroups}>返回音色组列表</Button>
+        : <a className='pbs-admin-button pbs-tts-text' href='#speech'><Mic2 size={17} />合成供应商</a>} />
+    {feedback}
+    {!editing ? <TabGroup selectedIndex={tab} onChange={selectTab} className='pbs-admin-stack'>
+      <TabList aria-label='音色库' className='pbs-tts-tabs'><Tab>音色</Tab><Tab>音色组</Tab></TabList>
+      <TabPanels>
+        <TabPanel>{data && (data.managed && data.accounts.length ? catalog(undefined, () => selectTab(1)) : <AdminTtsCatalogEmpty managed={data.managed} />)}</TabPanel>
+        <TabPanel>{data && (data.managed ? <AdminTtsPreviewPlayer>{(preview, active, stop) =>
+          <GroupList api={api} groups={data.groups} disabled={disabled} candidates={candidates} active={active} stop={stop}
+            preview={(entry) => preview(entry.id, entry.label, (signal) => api.adminTtsPreview(entry.id, signal))} />}
+        </AdminTtsPreviewPlayer> : <AdminTtsCatalogEmpty managed={false} />)}</TabPanel>
+      </TabPanels>
+    </TabGroup> : data && (!data.managed ? <AdminTtsCatalogEmpty managed={false} /> : !creating && !group ?
+      <AdminEmpty>该音色组已不可用。</AdminEmpty> : <div className='pbs-admin-stack'>
+      {group && window.history.state?.ttsTagFailure === group.id && <p role='alert'>音色组已创建，组标签未能确认。请打开标签核对。</p>}
+      <AdminTtsPreviewPlayer>{(preview, activePreview, stop) => <AdminTtsGroupEditor key={JSON.stringify(group)} group={group} api={api}
+        otherNames={data.groups.filter((entry) => entry.id !== groupId).map((entry) => entry.label)}
+        candidates={Array.from(candidates.values())} disabled={disabled} preview={activePreview} onStop={stop}
         onPreviewVoice={(voice) => preview(voice.voice_id, voice.label, (signal) => api.adminTtsPreview(voice.voice_id, signal))}
         onPreviewGroup={group && groupCanRoute(group, candidates) ? {
           id: group.id, toggle: () => preview(group.id, group.label, (signal) => api.adminTtsPreview(group.id, signal)),
         } : undefined}
-        onSave={(draft) => {
+        onSave={(draft, tags) => {
+          stop();
           if (!group) {
             void mutation.run(async () => {
               const created = await api.adminCreateVoiceGroup(draft);
+              let failed = false;
+              if (tags) try {
+                await saveTtsTags(api, { kind: 'group', id: created.id }, tags);
+              } catch { failed = true; }
               window.location.hash = ttsGroupHref(created.id);
+              if (failed) window.history.replaceState({ ...window.history.state, ttsTagFailure: created.id }, '');
             }, '音色组已创建。');
             return;
           }
-          const save = () => mutation.run(async () => {
-            await api.adminUpdateVoiceGroup(group.id, draft);
-            await refresh();
-          }, '音色组已保存。');
+          const save = () => apply(() => api.adminUpdateVoiceGroup(group.id, draft), '音色组已保存。');
           const { enabled, listed, routing, members, manual_voice_id } = draft;
           const disabling = group.enabled && !enabled;
           const hiding = group.enabled && group.listed && !listed;
           const routingChanged = group.routing !== routing || group.manual_voice_id !== manual_voice_id ||
-            JSON.stringify(group.members.map(({ voice_id, weight }) => [voice_id, weight])) !==
-            JSON.stringify(members.map(({ voice_id, weight }) => [voice_id, weight]));
+            group.members.length !== members.length || members.some(({ voice_id, weight }, index) =>
+              group.members[index]?.voice_id !== voice_id || group.members[index]?.weight !== weight);
           if (disabling || hiding || routingChanged) {
             setChange({ input: { kind: 'group', id: group.id, enabled, listed, routing, members, manual_voice_id }, label: group.label,
               action: disabling ? '停用音色组' : hiding ? '隐藏音色组' : '更新音色组路由', apply: save });
-          } else {
-            void save();
-          }
+          } else void save();
         }}
-        onDelete={group ? () => setChange({ input: { kind: 'group', id: group.id, delete: true }, label: group.label,
-          action: '删除音色组', apply: async () => {
-            const deleted = await mutation.run(() => api.adminDeleteVoiceGroup(group.id), '音色组已删除。');
-            if (deleted) window.location.hash = 'voice-groups';
-            return deleted;
-          } }) : undefined} /> : <section className='pbs-admin-panel'><AdminEmpty>该音色组已不可用。</AdminEmpty></section>
-    ) : <>
-      <UnifiedVoices accounts={data.accounts} groups={data.groups} candidates={candidates} disabled={disabled}
-        activePreview={activePreview} preview={(id, label) => preview(id, label, (signal) => api.adminTtsPreview(id, signal))} />
-      <section className='pbs-admin-panel pbs-admin-stack'>
-        <div className='pbs-admin-actions'><h2>音色组管理</h2>
-          <a className='pbs-admin-button primary' href='#voice-groups/new'>新建音色组</a></div>
-        {data.groups.length ? <AdminTable headings={['组名', '语言 / 性别', '候选数', '分组路由', '可见性', '状态', '操作']}>
-          {data.groups.map((entry) => <tr key={entry.id}>
-            <td><strong>{entry.label}</strong></td><td>{entry.language} · {ttsGenders[entry.gender]}</td>
-            <td>{entry.members.length}</td><td>{ttsRoutes[entry.routing][0]}</td>
-            <td>{entry.enabled ? entry.listed ? '读者可见' : '仅后台可用' : '停用期间隐藏'}</td>
-            <td><GroupStatus group={entry} canRoute={groupCanRoute(entry, candidates)} /></td>
-            <td><a className='pbs-admin-button' href={ttsGroupHref(entry.id)} aria-label={`编辑 ${entry.label}`}>编辑组</a></td>
-          </tr>)}
-        </AdminTable> : <AdminEmpty>暂无音色组。</AdminEmpty>}
-      </section>
-    </>}</AdminTtsPreviewPlayer>)}
-  </>;
+        onDelete={group ? () => {
+          stop();
+          setChange({ input: { kind: 'group', id: group.id, delete: true }, label: group.label,
+            action: '删除音色组', apply: async () => {
+              const deleted = await mutation.run(() => api.adminDeleteVoiceGroup(group.id), '音色组已删除。');
+              if (deleted) returnToGroups();
+              return deleted;
+            } });
+        } : undefined} />}</AdminTtsPreviewPlayer>
+    </div>)}
+  </div>;
 }

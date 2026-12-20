@@ -51,6 +51,11 @@ export type VoiceCatalogProps = {
   searchLabel?: string;
   mode?: 'book' | 'audition' | 'group' | 'plan';
   previewBusy?: boolean;
+  rolePicker?: boolean;
+  progress?: number;
+  actualVoiceLabel?: string;
+  previewId?: string;
+  onFilterChange?: () => void;
   children?: ReactNode;
 };
 
@@ -191,13 +196,14 @@ export function VoiceCatalog({
   recent = emptyRecent,
   autoFocus,
   mode = 'book',
-  previewBusy,
+  previewBusy, rolePicker, progress, actualVoiceLabel, previewId, onFilterChange,
   searchLabel = '搜索音色、语言或供应商',
   children,
 }: VoiceCatalogProps) {
   const [query, setQuery] = useState('');
   const [scope, setScope] = useState<'all' | 'recent' | 'group'>('all');
   const [expanded, setExpanded] = useState(false);
+  useEffect(() => { if (rolePicker) onFilterChange?.(); }, [rolePicker, onFilterChange, query, scope]);
   const [navigating, setNavigating] = useState(false);
   const [selected, setSelected] = useState(emptyFilters);
   const input = useRef<HTMLInputElement>(null);
@@ -283,6 +289,7 @@ export function VoiceCatalog({
     const busy = loadingId === voice.id;
     const playing = playingId === voice.id;
     const Icon = busy ? LuLoaderCircle : playing ? LuPause : LuPlay;
+    const actual = rolePicker && actualVoiceLabel && voice.id === previewId;
     return (
       <ComboboxOption
         as={CatalogOption}
@@ -316,13 +323,13 @@ export function VoiceCatalog({
               mousePreview.current = undefined;
             }}
           >
-            <Icon size={17} aria-hidden='true' />
+            <Icon size={17} aria-hidden='true' />{rolePicker && (playing ? '停止' : busy ? '加载' : '试听')}
           </Button>
         )}
       >
         <span className='vc-summary'>
           <strong>{voice.label}</strong>
-          {voice.id === current && <em>当前</em>}
+          {!rolePicker && voice.id === current && <em>当前</em>}
           {voice.disabled ? (
             <em>不可用</em>
           ) : busy ? (
@@ -330,10 +337,11 @@ export function VoiceCatalog({
           ) : playing ? (
             <em>试听中</em>
           ) : null}
-          <small>{detail}</small>
+          <small>{actual ? `实际发声 · ${actualVoiceLabel}` : detail}</small>
+          {rolePicker && playing && <progress aria-label='试听进度' max={1} value={progress ?? 0} />}
         </span>
         {mode !== 'audition' && (
-          <span className='vc-mark'>
+          rolePicker ? <span className='vc-select'>{voice.id === current ? '当前' : voice.kind === 'group' ? '选用此组' : '选用'}</span> : <span className='vc-mark'>
             {voice.id === value && <LuCheck size={14} aria-hidden='true' />}
           </span>
         )}
@@ -358,7 +366,7 @@ export function VoiceCatalog({
             as={CatalogInput}
             ref={input}
             aria-label={searchLabel}
-            placeholder='搜索音色、语言或供应商'
+            placeholder={rolePicker ? '搜索音色名称' : '搜索音色、语言或供应商'}
             data-autofocus={focusSearch || undefined}
             autoComplete='off'
             spellCheck={false}
@@ -396,7 +404,7 @@ export function VoiceCatalog({
             </Button>
           )}
         </div>
-        <div className='vc-tools'>
+        {!rolePicker && <div className='vc-tools'>
           <Button
             type='button'
             aria-pressed={scope === 'all'}
@@ -426,7 +434,12 @@ export function VoiceCatalog({
             <LuSlidersHorizontal size={16} aria-hidden='true' />
             筛选
           </Button>
-        </div>
+        </div>}
+        {rolePicker && mode === 'book' && <select className='vc-gender' aria-label='音色性别' value={selected.gender}
+          onChange={(event) => { onFilterChange?.(); setSelected({ ...selected, gender: event.target.value }); }}>
+          <option value=''>全部音色</option>
+          {filterOptions[fields.indexOf('gender')]?.map((item) => <option key={item}>{item}</option>)}
+        </select>}
         {expanded && (
           <div className='vc-fields'>
             {fields.map((key, index) => (

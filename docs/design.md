@@ -4,7 +4,17 @@
 状态：部署与验收步骤见 `deployment.md` 与 `RELEASE_CHECKLIST.md`。
 工作区：`private-bookshelf`
 
+## 管理后台 V5
+
+[实施方案与验收清单](admin-ui-remediation.md)覆盖四个一级入口、章节三标签、角色换声及已有录音处理。[交互原型](admin-prototype-v5/README.md)只用于设计验证。
+
+## 多人听书的对白表达与配音规划
+
+[对白表达、自动配音与人物形态](tts-dialogue-expression.md)汇总六方评审、供应商能力和首轮人工试听。第一阶段已把对白表达接入章节分析、朗读计划、分角色合成和库存差异。人工修正与同句试听见[朗读计划使用说明](tts-reading-plan-operations.md)。后续再改进音色组匹配、新增人物配音及同章不同形态。
+
 ## 音频库存与按需生产
+
+按需调度见[按需人物分析、音频库存与章节重建](tts-analysis-inventory.md)。新书预生成首章音频，分析目标提前数章，建议初值为前 4 章。实际收听后按位置补充两层库存。本地实现支持已分析章节按单章或范围修正人物归属和差量重录，部署前需核对旧任务来源。
 
 [库存设计](tts-audio-inventory.md)以首声和连续收听为首要目标，采用新书首章、按需补货和独立即时通道，取消自动全书预生成。[审查清单](tts-synthesis-review.md)记录现有实现的风险、复现证据和整改验收条件。运行方式见[部署说明](deployment.md)。
 

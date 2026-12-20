@@ -390,11 +390,11 @@ test('newly analyzed roles use the narrator while existing live reader leases ke
   const [character] = review.characters;
   assert.deepEqual(character.evidence.map(({ chapterId, quote }) => [chapterId, quote]), [[firstChapter.id, '序🦉']]);
   const draft = { ...input(analysisId), assignments: [{ character_id: character.id, voice_id: group.id }] };
-  assert.deepEqual(cast.getAdmin(book.id, { suggested: draft }).suggested, draft);
-  assert.equal(cast.getAdmin(book.id).suggested, undefined);
+  const preview = cast.suggest(book.id, review);
+  assert.equal(preview.suggested, undefined, 'preview-only voices do not qualify for automatic storage');
+  assert.equal(preview.match_notes[0].character_id, character.id);
   assert.equal(cast.getAdmin(book.id).published, undefined);
   const invalid = { ...draft, assignments: [{ character_id: 'missing', voice_id: group.id }] };
-  assert.equal(cast.getAdmin(book.id, { suggested: invalid }).suggested, undefined);
   assert.throws(() => cast.saveDraft(book.id, invalid), error('invalid_character', 400));
   const confirmed = cast.saveDraft(book.id, draft, { publish: true });
   assert.equal(confirmed.chapter_results[0].ready, true);
@@ -439,7 +439,7 @@ test('newly analyzed roles use the narrator while existing live reader leases ke
 
   const secondCharacter = complete.characters.find(({ name }) => name === '乙')!;
   const updated = { ...draft, assignments: [...draft.assignments, { character_id: secondCharacter.id, voice_id: null }] };
-  assert.equal(cast.getAdmin(book.id, { suggested: updated }).published?.id, token.cast_revision_id);
+  assert.equal(cast.getAdmin(book.id).published?.id, token.cast_revision_id);
   const rowSaved = cast.saveBinding(book.id, { content_version: 1, analysis_revision_id: analysisId,
     expected_revision_id: token.cast_revision_id, character_id: secondCharacter.id, voice_id: null });
   assert.deepEqual(rowSaved.published?.assignments, updated.assignments);

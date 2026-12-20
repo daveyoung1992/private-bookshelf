@@ -39,7 +39,7 @@ export function deleteBookPermanently(
     )`).run(bookId, bookId);
     // These legacy and derived tables predate book foreign keys.
     for (const table of ['allowed_books', 'user_progress', 'user_cast', 'analysis_segments',
-      'analysis_characters', 'analysis_jobs', 'ai_cast_suggestions']) {
+      'analysis_characters', 'analysis_jobs']) {
       db.prepare(`DELETE FROM ${table} WHERE book_id = ?`).run(bookId);
     }
     db.prepare('DELETE FROM books WHERE id = ?').run(bookId);

@@ -1,19 +1,17 @@
 import type { DatabaseSync } from 'node:sqlite';
 import type { AiJobs } from '../analysis/ai-jobs.ts';
-import { metadataCast } from '../analysis/cast-suggestions.ts';
 import { recordAudit } from '../audit.ts';
 import { findUserById, withImmediateTransaction } from '../db.ts';
 import type { AudioJobs } from './audio-jobs.ts';
 import type { BookCast } from './book-cast.ts';
-import { DEFAULT_FORMAT } from './formats.ts';
-import { ttsModelBilling, type ManagedTtsSettings } from './managed-settings.ts';
+import type { ManagedTtsSettings } from './managed-settings.ts';
 
 export class DefaultBookCast {
   private readonly db: DatabaseSync;
   private readonly cast: BookCast;
   private readonly settings: ManagedTtsSettings;
   private readonly jobs: AudioJobs;
-  private readonly analysis: AiJobs;
+  private readonly analysis: Pick<AiJobs, 'enqueueAutomatic' | 'getCastAnalysisId' | 'getCastAnalysis'>;
 
   constructor(db: DatabaseSync, cast: BookCast, settings: ManagedTtsSettings, jobs: AudioJobs, analysis: AiJobs) {
     this.db = db;
@@ -58,6 +56,32 @@ export class DefaultBookCast {
     } catch { console.warn('[private-bookshelf] default book cast reconciliation could not complete'); }
   }
 
+  /** Never revise a chapter retroactively. An unassigned speaker remains eligible for admin suggestions. */
+  extend(bookId: string, jobId: string, chapterId: string): void {
+    if (!this.db.isTransaction) throw new Error('cast extension must precede chapter visibility');
+    const progress = this.db.prepare('SELECT * FROM automatic_cast_progress WHERE book_id=? AND job_id=?').get(bookId, jobId);
+    if (!progress) return;
+    this.db.exec('SAVEPOINT extend_cast');
+    try {
+      const admin = findUserById(this.db, String(progress.requested_by));
+      const current = this.db.prepare("SELECT id FROM book_cast_revisions WHERE book_id=? AND state='published'").get(bookId);
+      if (!admin || admin.disabled || admin.role !== 'admin' || current?.id !== progress.publication_id ||
+          this.analysis.getCastAnalysis(bookId)?.roleSource?.jobId !== jobId) {
+        this.db.prepare('DELETE FROM automatic_cast_progress WHERE book_id=?').run(bookId);
+      } else if (this.settings.managed) {
+        const counts = this.cast.extendAutomatic(bookId, String(progress.publication_id), chapterId);
+        if (counts) recordAudit(this.db, { actor_id: admin.id, actor_username: admin.username,
+          action: 'tts.cast.auto_extend', target: bookId, outcome: 'success',
+          detail: 'added=' + counts.added + ',pending=' + counts.pending });
+      }
+    } catch {
+      this.db.exec('ROLLBACK TO extend_cast');
+      console.warn('[private-bookshelf] automatic cast extension skipped, review the pending roles');
+    } finally {
+      this.db.exec('RELEASE extend_cast');
+    }
+  }
+
   private publish(bookId: string): string | undefined {
     return withImmediateTransaction(this.db, () => {
       const pending = this.db.prepare(`SELECT p.content_version,p.requested_by,b.language,b.content_version AS current_version,
@@ -79,21 +103,15 @@ export class DefaultBookCast {
       if (!this.settings.managed) return;
       const cast = this.cast.getAdmin(bookId);
       if (cast.analyzed_chapters.length === 0) return;
-      const language = String(pending.language).toLowerCase().split('-')[0];
-      const voices = cast.voice_options.flatMap(voice => {
-        if (voice.language.toLowerCase().split('-')[0] !== language) return [];
-        const candidates = this.settings.resolveTarget(voice.id, { admin: true, format: DEFAULT_FORMAT })?.candidates
-          .filter(({ account, voice }) => account.allowStorage && this.settings.canSendBook(bookId, account.id) &&
-            (!account.free || ttsModelBilling(voice.provider, account.connection?.model) !== 'paid')) ?? [];
-        if (!candidates.length) return [];
-        const free = candidates.some(({ account, voice }) => account.local || account.free ||
-          ttsModelBilling(voice.provider, account.connection?.model) === 'free');
-        return [{ voice, free }];
-      }).sort((a, b) => Number(b.free) - Number(a.free) || a.voice.id.localeCompare(b.voice.id))
-        .map(({ voice }) => voice);
-      const draft = metadataCast(cast, voices);
+      const { suggested: draft } = this.cast.suggest(bookId, cast);
       if (!draft) return;
-      this.cast.saveDraft(bookId, draft, { publish: true });
+      const publication = this.cast.saveDraft(bookId, draft, { publish: true }).published!;
+      this.cast.captureAutomatic(cast, publication.id, publication.assignments);
+      if (publication.analysis_revision_id.startsWith('progressive:')) {
+        this.db.prepare(`INSERT OR REPLACE INTO automatic_cast_progress
+          (book_id,publication_id,job_id,requested_by) VALUES(?,?,?,?)`).run(
+          bookId, publication.id, publication.analysis_revision_id.slice('progressive:'.length), admin.id);
+      }
       this.jobs.ensureAutomatic(admin, bookId);
       recordAudit(this.db, { actor_id: admin.id, actor_username: admin.username,
         action: 'tts.cast.auto_publish', target: bookId, outcome: 'success' });

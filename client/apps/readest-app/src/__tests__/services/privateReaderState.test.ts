@@ -260,6 +260,14 @@ it('accepts a resolved precise anchor in a different chapter and falls back to t
   expect(init).toHaveBeenCalledExactlyOnceWith({ lastLocation: cfi });
   expect(await entry.restoreLocation(current, oldCfi)).toBe(false);
   expect(entry.chapterStart(current)).toBe(3);
+  entry.requestListeningChapter('60', 'cast');
+  expect(await entry.restoreLocation(current, cfi)).toBe(true);
+  expect(entry.voiceId).not.toBe('cast');
+  entry.requestListeningChapter('2', 'cast');
+  expect(await entry.restoreLocation(current, cfi)).toBe(false);
+  expect(entry.chapterStart(current)).toBe(1);
+  expect(entry.voiceId).toBe('cast');
+  expect(await entry.restoreLocation(current, cfi)).toBe(true);
 });
 
 it('uses a legal chapter before the fraction and clamps an obsolete chapter or unavailable hint', () => {

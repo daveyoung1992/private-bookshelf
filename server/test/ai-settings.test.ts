@@ -187,6 +187,28 @@ test("the previous singleton migrates once, including when the list is later cle
   assert.equal(settings.getDefault(), null);
 });
 
+test('reasoning effort is negotiated from the selected catalog, persists and follows refresh', async t => {
+  using db = fixtureDb();
+  const env = fixtureEnv();
+  const settings = new AiSettings(db, env);
+  let low = true;
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ data: [
+    { id: 'a', reasoning_levels: low ? ['low', 'high'] : ['high'] },
+    { id: 'b', supported_reasoning_levels: [{ effort: 'low' }] },
+    { id: 'c', reasoning: false, reasoning_levels: ['low'] },
+  ] }));
+  const models = ['a', 'b', 'c'].map(model_id => ({ account_id: 'cloud', model_id, enabled: true }));
+  await settings.selectCatalogModels({ models });
+  const reopened = new AiSettings(db, env);
+  assert.equal(reopened.resolveModel('cloud', 'a')?.lowEffort, true);
+  assert.equal(reopened.resolveModel('cloud', 'b')?.lowEffort, true);
+  assert.equal(reopened.resolveModel('cloud', 'c')?.lowEffort, undefined);
+  low = false;
+  await reopened.availableModels('cloud');
+  assert.equal(reopened.resolveModel('cloud', 'a')?.lowEffort, undefined);
+  assert.deepEqual(reopened.getModels(), models);
+});
+
 test("ordered models share account lookups and retain every configured catalog entry offline", async (t) => {
   using db = fixtureDb();
   const env = fixtureEnv();

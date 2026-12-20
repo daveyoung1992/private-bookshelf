@@ -9,7 +9,7 @@ type AudioRange =
   | { status: 200 | 206; start: number; end: number }
   | { status: 400 | 416 };
 
-function selectRange(header: string | undefined, length: number): AudioRange {
+export function selectRange(header: string | undefined, length: number): AudioRange {
   if (header === undefined) return { status: 200, start: 0, end: length };
 
   const match = /^bytes=(\d*)-(\d*)$/i.exec(header);

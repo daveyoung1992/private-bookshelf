@@ -1,10 +1,28 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { AiRequestDeferred, deferAiAccount, type AiConnection } from './ai-provider.ts';
 import type { AiJobSettings, AiSelection, AiJobStatus, AiJobAction } from './ai-jobs.ts';
-import { coolModel, nextModel, type RequestModel } from './model-pool.ts';
+import { coolModel, nextModel, type ModelHistory, type RequestModel } from './model-pool.ts';
 import type { BookVersion } from './reading-hints.ts';
 
 export const maxRetries = 10;
+
+// The retry budget and model order belong to the unfinished chunk, including after restart.
+export function initRetryHistory(db: DatabaseSync, table: 'ai_analysis_jobs' | 'tts_reading_jobs') {
+  if (!db.prepare(`SELECT 1 FROM pragma_table_info('${table}') WHERE name='retry_history'`).get()) {
+    db.exec(`ALTER TABLE ${table} ADD COLUMN retry_history TEXT NOT NULL DEFAULT '[]'`);
+  }
+}
+
+export function retryHistory(row: { retry_count: number; retry_history: string }): AiSelection[] {
+  return row.retry_count > 0 ? JSON.parse(row.retry_history) : [];
+}
+
+export function rememberFailure(db: DatabaseSync, table: 'ai_analysis_jobs' | 'tts_reading_jobs', id: string,
+  history: ModelHistory, attempt: AiSelection) {
+  const { accountId, modelId, configId } = attempt;
+  db.prepare(`UPDATE ${table} SET retry_history=? WHERE id=?`)
+    .run(JSON.stringify([...history, { accountId, modelId, configId }].slice(-maxRetries)), id);
+}
 export const leaseDuration = 30_000;
 export const modelPollInterval = 1_000;
 
@@ -21,8 +39,8 @@ export class AiJobError extends Error {
 
 export class AiJobModelChanged extends Error {}
 
-export function requestModel(settings: AiJobSettings): RequestModel {
-  const current = nextModel(settings);
+export function requestModel(settings: AiJobSettings, history?: ModelHistory): RequestModel {
+  const current = nextModel(settings, history);
   if (!current) throw new AiJobError(settings.getDefault() ? 'model_unavailable' : 'not_configured');
   if (current.cooldown) throw new ModelsCooling(current);
   return current;
@@ -77,12 +95,12 @@ const knownReasons = new Set([
   'book_not_found', 'book_changed', 'book_not_authorized', 'model_not_authorized', 'model_unavailable',
   'config_changed', 'configuration_changed', 'account_disabled', 'model_disabled', 'external_transfer_denied',
   'book_ai_disabled', 'not_configured', 'quota_exceeded', 'insufficient_quota', 'rate_limited',
-  'timeout', 'provider_unavailable', 'provider_error', 'invalid_response', 'invalid_output',
+  'timeout', 'provider_unavailable', 'provider_error', 'invalid_response', 'invalid_output', 'output_limit',
   'invalid_credentials', 'unauthorized', 'unsupported_model', 'network_error', 'invalid_request',
   'auth', 'quota', 'rate_limit', 'unavailable', 'chapter_too_large', 'revision_conflict',
 ]);
 const quotaReasons = new Set(['quota', 'rate_limit', 'quota_exceeded', 'insufficient_quota', 'rate_limited']);
-const transientReasons = new Set([...quotaReasons, 'timeout', 'provider_unavailable', 'unavailable', 'network_error', 'invalid_output']);
+const transientReasons = new Set([...quotaReasons, 'timeout', 'provider_unavailable', 'unavailable', 'network_error', 'invalid_output', 'output_limit']);
 
 type RetryTarget = { accountId: string; modelId?: string };
 type Failure = { status: AiJobStatus; reason?: string; retryAt?: string; retryCount?: number; retryTarget?: RetryTarget };
@@ -98,7 +116,7 @@ const accountErrors = new Set([...quotaReasons, 'auth', 'invalid_credentials', '
 const modelErrors = new Set([...transientReasons, ...accountErrors, 'unsupported_model', 'invalid_request', 'invalid_response']);
 
 export function requestFailure(error: unknown, target: AiSelection, settings: AiJobSettings,
-  retryCount: number, base: number, attempted: boolean): Failure {
+  retryCount: number, base: number, attempted: boolean, history?: ModelHistory): Failure {
   if (error instanceof ModelsCooling) return waitForModel(error.candidate);
   if (error instanceof AiJobModelChanged) return { status: 'queued' };
   if (error instanceof AiRequestDeferred) {
@@ -108,6 +126,11 @@ export function requestFailure(error: unknown, target: AiSelection, settings: Ai
   const reason = typeof code === 'string' && knownReasons.has(code) ? code : 'provider_error';
   if (error instanceof AiJobError && (reason === 'not_configured' || reason === 'model_unavailable')) {
     return { status: 'queued', reason };
+  }
+  if (!attempted && quotaReasons.has(reason)) {
+    // A local quota guard is a wait, not a failed upstream request.
+    return { status: 'waiting_quota', reason, retryAt: new Date(Date.now() + Math.max(base, 1000)).toISOString(),
+      retryTarget: { accountId: target.accountId } };
   }
   if (!attempted || !modelErrors.has(reason)) return { status: 'failed', reason };
   const raw = (error as { retryAt?: unknown } | null)?.retryAt;
@@ -120,11 +143,10 @@ export function requestFailure(error: unknown, target: AiSelection, settings: Ai
   if (settings.getModels) coolModel(settings, target, { until: due, reason, accountWide });
   // Switching does not reset the segment budget, even when a previous cooldown has expired.
   if (retryCount >= maxRetries) return { status: 'failed', reason };
-  const next = nextModel(settings);
+  const next = nextModel(settings, history && [...history, target]);
   if (next && !next.cooldown && !sameModel(target, next.selection) && (!quota || target.accountId !== next.selection.accountId)) {
-    // Give a healthy fallback time to run. Never extend a shared account deadline:
-    // the scheduler may restore that deadline from a persisted quota wait after restart.
-    if (!accountWide && settings.getModels) {
+    // A segment with its own history needs no extra shared cooldown to keep its fallback selected.
+    if (!history && !accountWide && settings.getModels) {
       coolModel(settings, target, { until: Date.now() + 30_000, reason, accountWide });
     }
     return { status: 'queued', reason, retryCount: retryCount + 1 };

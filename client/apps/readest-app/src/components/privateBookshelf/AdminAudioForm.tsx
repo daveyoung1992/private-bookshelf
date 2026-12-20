@@ -1,98 +1,203 @@
-import { useCallback, useState, type FormEvent } from 'react';
-import type { AdminBook, BookCastAvailability, PrivateBookshelfApi } from '@/services/privateBookshelf';
-import { bookHref } from './AdminBooks';
-import { useAiRead } from './AdminAiState';
-import { AudioVersionLabel } from './AdminAudioUi';
+import { Button, Select } from '@headlessui/react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { ApiError, type AdminBook, type BookAudioPage, type PrivateBookshelfApi } from '@/services/privateBookshelf';
+import { AiTime, useAiMutation, useAiRead } from './AdminAiState';
+import { AdminChapterRange, type ChapterRange, useAdminChapterTitles } from './AdminChapterRange';
+import { AudioFeedback, audioFailureLabels, audioJobsHref, castHref, chapterHref, TaskPage, taskHref, taskReason } from './AdminAudioUi';
+import { TaskFeedback } from './AdminTaskDetail';
+import { AdminEmpty, AdminTitle } from './AdminUi';
 
-type AudioScope = Parameters<PrivateBookshelfApi['adminStartAudioJob']>[1];
-
-const castReasons: Partial<Record<NonNullable<BookCastAvailability['reason']>, string>> = {
-  content_changed: '正文已更新，请发布适用当前正文的角色配音。',
-  analysis_changed: '人物分析已更新，请重新发布角色配音。',
-  analysis_not_published: '正在等待首批章节分析结果。',
-  chapter_analysis_pending: '正在等待所选章节完成分析。',
-  cast_not_published: '请先发布本书的角色配音。',
-  voice_unavailable: '当前配音的音色不可用，请检查角色配音和音色设置。',
+type Props = {
+  api: PrivateBookshelfApi; books: AdminBook[]; initialBookId: string; mode: 'fill' | 'analysis';
+  onSubmitted: (bookId: string) => void;
 };
+type Fields = Pick<Props, 'api' | 'onSubmitted'> & { book: AdminBook; busy: boolean; submit: (work: () => Promise<void>) => void };
 
-function AudioScopeFields({ api, book, busy, start }: {
-  api: PrivateBookshelfApi;
-  book: AdminBook;
-  busy: boolean;
-  start: (bookId: string, scope: AudioScope) => void;
-}) {
-  const load = useCallback(async () => {
-    const [cast, content] = await Promise.all([api.adminBookCast(book.id), api.adminBookContent(book.id)]);
-    return { cast, content: content.content_version === cast.content_version ? content : null };
-  }, [api, book.id]);
-  const { data, error, loading, refresh } = useAiRead(load, '暂时无法读取本书的发布版本及章节数。');
-  const [validation, setValidation] = useState('');
-  const chapters = data?.content?.chapter_count;
-  const reason = data?.cast.reason;
-  const blocked = !book.enabled ? '请先上架本书。'
-    : reason && reason !== 'voice_unavailable' && castReasons[reason] ? castReasons[reason]
-    : data && !data.content ? '无法匹配当前正文版本，请刷新版本。'
-    : chapters === 0 ? '当前正文没有章节。' : '';
-  const disabled = busy || loading || !!error || !!blocked || chapters === undefined;
-
-  function submit(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (disabled || chapters === undefined) return;
-    const fields = new FormData(event.currentTarget);
-    const startOrdinal = Number(fields.get('start'));
-    const end = Number(fields.get('end'));
-    const inRange = (value: number) => Number.isSafeInteger(value) && value >= 1 && value <= chapters;
-    if (!inRange(startOrdinal) || !inRange(end) || end < startOrdinal) {
-      setValidation(`请输入第 1 至 ${chapters} 章之间的连续范围，结束章不能早于起始章。`);
-      return;
-    }
-    setValidation('');
-    start(book.id, { start: startOrdinal, end });
-  }
-
-  return <form className='pbs-admin-stack' onSubmit={submit} onChange={() => setValidation('')}>
-    {loading && <p role='status' className='pbs-admin-caption'>正在核对发布版本…</p>}
-    {error && <p role='alert' className='pbs-admin-message error'>{error}</p>}
-    {data && <p className='pbs-admin-caption'>
-      {data.cast.published && !data.cast.published.stale_reason
-        ? <AudioVersionLabel version={{ content_version: data.cast.content_version, cast_revision_id: data.cast.published.id }} />
-        : `正文 v${data.cast.content_version}`}
-      {chapters === undefined ? '' : ` · 共 ${chapters} 章`}
-    </p>}
-    {reason === 'voice_unavailable' && <p className='pbs-admin-caption'>{castReasons.voice_unavailable}</p>}
-    {blocked && <p className='pbs-admin-caption'>{blocked}</p>}
-    <div className='pbs-admin-actions'>
-      <a href={bookHref(book.id, 'cast')}>查看本书配音</a>
-      <button className='pbs-admin-button' type='button' disabled={busy || loading} onClick={() => void refresh()}>刷新版本</button>
-    </div>
-    <fieldset key={data?.content?.content_version} className='pbs-admin-stack' disabled={disabled}>
-      <div className='pbs-admin-form-grid'>
-        <label className='pbs-admin-field'>起始章<input name='start' type='number' min={1} max={chapters} required /></label>
-        <label className='pbs-admin-field'>结束章<input name='end' type='number' min={1} max={chapters} required /></label>
-      </div>
-      {validation && <p role='alert' className='pbs-admin-message error'>{validation}</p>}
-      <button className='pbs-admin-button primary' type='submit'>创建定向补齐任务</button>
-    </fieldset>
-  </form>;
+// Never continue submitting ranges after leaving the confirmation page.
+function useCurrentPage() {
+  const ref = useRef(false);
+  useEffect(() => {
+    ref.current = true;
+    return () => { ref.current = false; };
+  }, []);
+  return () => ref.current;
 }
 
-export function AdminAudioForm({ api, books, initialBookId, busy, start }: {
-  api: PrivateBookshelfApi;
-  books: AdminBook[];
-  initialBookId?: string;
-  busy: boolean;
-  start: (bookId: string, scope: AudioScope) => void;
-}) {
-  const [bookId, setBookId] = useState(initialBookId ?? '');
+export async function wholeBookRange(api: PrivateBookshelfApi, bookId: string, signal: AbortSignal, version?: number | null) {
+  const first = await api.adminChapterMedia.list(bookId, { page: 1, signal });
+  const count = first.total_chapters;
+  if (!count || (version != null && first.content_version !== version)) return null;
+  const page = Math.ceil(count / first.per_page);
+  const last = page > 1 ? await api.adminChapterMedia.list(bookId, { page, per_page: first.per_page, signal }) : first;
+  const start = first.chapters[0], end = last.chapters.at(-1);
+  if (first.content_version !== last.content_version || count !== last.total_chapters || start?.chapter_ordinal !== 1 || end?.chapter_ordinal !== count ||
+      !start.title.trim() || !end.title.trim()) throw new Error('Directory changed');
+  return { count, title: count === 1 ? start.title : `${start.title} 至 ${end.title}`, first: start.title };
+}
+
+function WholeBook({ api, book, busy, submit, onSubmitted }: Fields) {
+  const current = useCurrentPage();
+  const load = useCallback(async (signal: AbortSignal) => {
+    const [scope, jobs, settings] = await Promise.all([
+      wholeBookRange(api, book.id, signal, book.content_version), api.adminAiJobs(book.id, signal), api.adminAiSettings(),
+    ]);
+    const conflict = jobs.find((job) => job.current && job.bookId === book.id && ['queued', 'running', 'paused', 'waiting_quota'].includes(job.status));
+    const enabled = settings.models.filter((model) => model.enabled);
+    const active = enabled.some((model) => model.active);
+    const recovery = active ? undefined : enabled.flatMap((model) => model.cooldown_until ? [model.cooldown_until] : []).sort()[0];
+    return { scope, conflict, recovery, available: active || !!recovery };
+  }, [api, book.id, book.content_version]);
+  const read = useAiRead(load, '无法核对全书范围和分析服务。');
+  const data = read.data;
+  const [unknown, setUnknown] = useState(false);
+  return <>
+    <TaskFeedback {...read} />
+    {data && (data.conflict ? <a href={taskHref('detail', `ai:${data.conflict.id}`)}>已有未完成的分析任务，查看任务</a>
+      : !data.scope ? <AdminEmpty>没有可分析的章节，请核对当前书籍。</AdminEmpty> : <>
+        <div className='pbs-admin-inset'><strong>共 {data.scope.count} 章</strong><p>{data.scope.title}</p></div>
+        <p>分析全书人物、对白和语气，保留现有录音，可能消耗分析额度。</p>
+        {!data.available && <p role='alert'>暂无可用的分析服务。 <a href='#analysis-settings'>检查分析设置</a></p>}
+        {data.recovery && <p>可提交任务排队。预计最早恢复时间 <AiTime value={data.recovery} /></p>}
+        {unknown ? <a href='#tasks'>提交结果尚未确认，请先查看任务记录</a> : <Button className='pbs-admin-button primary pbs-task-submit'
+          disabled={busy || read.loading || !!read.error || !data.available} onClick={() => submit(async () => {
+            const source = window.location.hash;
+            try { await api.adminStartAiJob(book.id); }
+            catch (error) {
+              if (!(error instanceof ApiError && error.status >= 400 && error.status < 500)) setUnknown(true);
+              await read.refresh();
+              throw error;
+            }
+            if (current() && window.location.hash === source) onSubmitted(book.id);
+          })}>确认全书分析</Button>}
+      </>)}
+  </>;
+}
+
+// Each write accepts one continuous range. Never bridge a gap of complete recordings.
+async function missingRanges(api: PrivateBookshelfApi, bookId: string, first: BookAudioPage, range: ChapterRange, signal: AbortSignal) {
+  const runs: ChapterRange[] = [];
+  const { start, end } = range;
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 1 || end > first.total_chapters || end < start || !(first.per_page > 0)) {
+    throw new Error('Invalid scope');
+  }
+  let expected = start;
+  for (let page = Math.ceil(start / first.per_page); page <= Math.ceil(end / first.per_page); page++) {
+    signal.throwIfAborted();
+    const data = await api.adminChapterMedia.list(bookId, { page, per_page: first.per_page, signal });
+    if (data.content_version !== first.content_version || data.cast_revision_id !== first.cast_revision_id ||
+        data.total_chapters !== first.total_chapters || data.per_page !== first.per_page) throw new Error('Directory changed');
+    for (const { chapter_ordinal: ordinal, title, status } of data.chapters) {
+      if (ordinal < start || ordinal > end) continue;
+      if (ordinal !== expected++ || !title.trim()) throw new Error('Incomplete directory');
+      if (status === 'complete') continue;
+      const last = runs.at(-1);
+      if (last && last.end + 1 === ordinal) last.end = ordinal;
+      else runs.push({ start: ordinal, end: ordinal });
+    }
+  }
+  if (expected !== end + 1) throw new Error('Incomplete range');
+  return { runs, count: runs.reduce((total, run) => total + run.end - run.start + 1, 0) };
+}
+
+function FillPreview({ api, book, first, range, busy, submit, onSubmitted }: Fields & { first: BookAudioPage; range: ChapterRange }) {
+  const current = useCurrentPage();
+  const { start, end } = range;
+  const load = useCallback(async (signal: AbortSignal) => {
+    const [{ runs, count }, jobs] = await Promise.all([
+      missingRanges(api, book.id, first, { start, end }, signal), api.adminAudioJobs(book.id),
+    ]);
+    const conflict = jobs.find((job) => job.book_id === book.id && job.content_version === first.content_version &&
+      ['queued', 'running', 'waiting', 'paused'].includes(job.status) && runs.some(({ start, end }) =>
+        job.chapter_start != null && job.chapter_end != null && job.chapter_start <= end && job.chapter_end >= start));
+    return { runs, count, conflict };
+  }, [api, book.id, first, start, end]);
+  const read = useAiRead(load, '无法核对录音缺口，章节或配音可能已变化。');
+  const data = read.data;
+  const playable = data ? end - start + 1 - data.count : 0;
+  const [failure, setFailure] = useState<{ message: string; firstId?: string }>();
+  async function create(runs: ChapterRange[]) {
+    const source = window.location.hash;
+    const submitted: string[] = [];
+    try {
+      for (const run of runs) {
+        if (!current() || window.location.hash !== source) return;
+        submitted.push((await api.adminStartAudioJob(book.id, run)).id);
+      }
+      if (current() && window.location.hash === source) onSubmitted(book.id);
+    } catch (error) {
+      const reason = error instanceof ApiError && error.code && Object.hasOwn(audioFailureLabels, error.code)
+        ? taskReason(error.code, true) : '提交结果尚未确认，请先核对任务记录和用量。';
+      const created = submitted.length ? `已确认创建 ${submitted.length} 个任务。` : '';
+      setFailure({ message: `${created}${reason}已停止后续提交。`, firstId: submitted[0] });
+      await read.refresh();
+    }
+  }
+  if (failure) return <>
+    <p role='alert' className='pbs-admin-message error'>{failure.message}</p>
+    {failure.firstId && <a href={audioJobsHref(book.id, failure.firstId)}>查看已提交的任务</a>}
+    {data?.conflict && data.conflict.id !== failure.firstId && <a href={audioJobsHref(book.id, data.conflict.id)}>查看范围内的任务</a>}
+    <a href='#tasks'>查看任务记录</a>
+  </>;
+  return <>
+    <TaskFeedback {...read} />
+    {data && (data.count === 0 ? <p>所选章节均已完整可播，无需补齐。</p> : <>
+      <div className='pbs-admin-inset'><strong>需补齐 {data.count} 章</strong>{playable > 0 && <p>已可播 {playable} 章</p>}</div>
+      {data.conflict ? <a href={audioJobsHref(book.id, data.conflict.id)}>范围内已有未完成的语音任务，查看任务</a> : <>
+        <p>{data.runs.length > 1 && `分为 ${data.runs.length} 个任务。`}仅处理缺失录音，必要时先分析。可能消耗分析及合成额度。</p>
+        <Button className='pbs-admin-button primary pbs-task-submit' disabled={busy || read.loading || !!read.error}
+          onClick={() => submit(() => create(data.runs))}>确认补齐 {data.count} 章</Button>
+      </>}
+    </>)}
+  </>;
+}
+
+function FillFields(props: Fields) {
+  const { api, book, busy } = props;
+  const load = useCallback(async (signal: AbortSignal) => {
+    const [cast, first, stock] = await Promise.all([api.adminBookCast(book.id, signal), api.adminChapterMedia.list(book.id, { page: 1, signal }), api.adminAudioInventory()]);
+    return { cast, first, focus: stock.find((entry) => entry.book_id === book.id)?.focus_ordinal ?? 1 };
+  }, [api, book.id]);
+  const read = useAiRead(load, '暂时无法读取本书的配音和章节。');
+  const data = read.data;
+  const [selection, setSelection] = useState<ChapterRange>();
+  const total = data?.first.total_chapters ?? 0;
+  const focus = Math.min(Math.max(data?.focus ?? 1, 1), Math.max(1, total));
+  const range = selection ?? { start: focus, end: Math.min(total, focus + 4) };
+  const blocked = !data ? '' : !total ? '当前正文没有章节。' : data.cast.reason ? taskReason(data.cast.reason, true)
+    : data.cast.content_version !== data.first.content_version || data.cast.cast_revision_id !== data.first.cast_revision_id
+      ? '章节或配音已变化，请刷新章节。' : !data.cast.ready ? '请先设置本书的角色配音。' : '';
+  const labels = useAdminChapterTitles(api, book.id, data && !blocked ? [range.start, range.end] : []);
+  return <>
+    <TaskFeedback {...read} />
+    {blocked && <><p role='alert'>{blocked}</p><div className='pbs-admin-actions'>
+      <a href={castHref(book.id, 'tasks')}>查看本书配音</a><a href={chapterHref(book.id, focus, 'analysis')}>查看章节分析</a>
+      <Button className='pbs-admin-button' disabled={busy || read.loading} onClick={() => void read.refresh()}>刷新章节</Button>
+    </div></>}
+    {data && !blocked && !read.error && <>
+      <AdminChapterRange api={api} bookId={book.id} total={total} initialOrdinal={focus} value={range} onChange={setSelection} disabled={busy} titleLookup={labels} />
+      <FillPreview key={`${range.start}-${range.end}`} {...props} busy={busy || labels.loading || !!labels.error} first={data.first} range={range} />
+    </>}
+  </>;
+}
+
+export function AdminAudioForm({ api, books, initialBookId, mode, onSubmitted }: Props) {
+  const [bookId, setBookId] = useState(initialBookId);
   const book = books.find((entry) => entry.id === bookId);
-  return <section className='pbs-admin-panel pbs-admin-stack'>
-    <h2>按章节范围补齐</h2>
-    <label className='pbs-admin-field'>书籍
-      <select aria-label='选择补齐书籍' value={book ? bookId : ''} disabled={busy} onChange={(event) => setBookId(event.target.value)}>
-        <option value=''>选择书籍</option>
-        {books.map((entry) => <option key={entry.id} value={entry.id}>{entry.title}{entry.enabled ? '' : ' · 未上架'}</option>)}
-      </select>
-    </label>
-    {book && <AudioScopeFields key={book.id} api={api} book={book} busy={busy} start={start} />}
-  </section>;
+  const mutation = useAiMutation();
+  const [submittedBook, setSubmittedBook] = useState('');
+  const Fields = mode === 'analysis' ? WholeBook : FillFields;
+  return <TaskPage>
+    <AdminTitle title={mode === 'analysis' ? '全书分析' : '范围定向补齐'} actions={mode === 'fill' ? <a href='#audio-jobs'>返回自动准备</a> : <a href='#tasks'>返回任务列表</a>} />
+    <section className='pbs-admin-panel pbs-admin-stack'>
+      <label className='pbs-admin-field'>选择书籍
+        <Select value={book ? bookId : ''} disabled={mutation.busy} onChange={(event) => setBookId(event.target.value)}>
+          {!book && <option value=''>请选择书籍</option>}
+          {books.map((entry) => <option key={entry.id} value={entry.id}>{entry.title}{entry.enabled ? '' : ' · 已下架'}</option>)}
+        </Select>
+      </label>
+      {book && (book.enabled ? <Fields key={book.id} api={api} book={book} busy={mutation.busy} onSubmitted={onSubmitted}
+        submit={(work) => { setSubmittedBook(book.id); void mutation.run(work, ''); }} /> : <p role='alert'>请先上架本书。 <a href='#books'>返回书库</a></p>)}
+      {submittedBook === bookId && <AudioFeedback error={mutation.error} />}
+    </section>
+  </TaskPage>;
 }

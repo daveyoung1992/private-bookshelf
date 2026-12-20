@@ -6,6 +6,7 @@ import type { AudioJobs } from './audio-jobs.ts';
 import type { ReadingPlanDiffs } from './reading-plan-diff.ts';
 import { atomic, digest, PlanConflict, sourceText } from './reading-plan-store.ts';
 import { DEFAULT_FORMAT } from './formats.ts';
+import { withPlaybackPause } from './virtual-wav.ts';
 import type { ManagedTtsRouter } from './managed-router.ts';
 
 const common = [
@@ -100,12 +101,23 @@ export function handleReadingAdmin(
       text: sourceText(chapter, p.source).slice(p.start, p.end),
       character_id: p.character_id,
       pronunciations: p.pronunciations,
+      pause_after_ms: p.pause_after_ms,
+      pauses: plan.pauses?.filter(rule => rule.source === p.source && rule.end > p.start && rule.end <= p.end),
+      expression: p.expression,
+      ...(p.source === 'text' && plan.expressionConflicts?.some(offset => offset >= p.start && offset < p.end)
+        && { expressionBoundaryConflict: true }),
+      expressionOrigin: p.expressionOrigin,
+      expressionEvidence: p.expressionEvidence,
+      expressionEvidenceText: p.expressionEvidence?.map(({ start, end }) => chapter.text.slice(start, end)),
       unresolved_count: matchesActive ? (unresolved.get(p.position) ?? 0) : 0,
     }));
-    const status = store.drafts.input(bookId, ordinal, plan.analysis_revision_id, current.draft_id).status;
+    const latestRevision = store.latestRevisionId(base, plan.analysis_revision_id);
+    const status = plan.hintStatus ?? store.drafts.input(bookId, ordinal, plan.analysis_revision_id, current.draft_id).status;
     return ok({
       ...visible,
       chapter_ordinal: ordinal,
+      review_digest: plan.input_digest,
+      analysis_pending_audio: Boolean(latestRevision && latestRevision !== store.revisionId(active?.plan_id)),
       chapter_count: Number(db.prepare('SELECT count(*) n FROM chapters WHERE book_id=?').get(bookId)?.n),
       generation: head?.generation ?? 0,
       plan_revision_id: active?.plan_id ?? head?.plan_id ?? null,
@@ -133,6 +145,18 @@ export function handleReadingAdmin(
     checkFields(body, [...common, 'expected_draft_id', 'operations']);
     return atomic(db, () => {
       checkBase();
+      if (Array.isArray(body.operations)) {
+        const reviews = new Map<number, ReturnType<typeof diffs.review>>();
+        for (const edit of body.operations) {
+          if (edit?.scope !== 'expression') continue;
+          const ordinal = int(edit.chapter_ordinal);
+          const plan = reviews.get(ordinal) ?? diffs.review(bookId, ordinal, current);
+          reviews.set(ordinal, plan);
+          if (!plan.parts.some(p => p.source === 'text' && p.character_id && p.start === edit.start && p.end === edit.end)) {
+            throw new PlanConflict('invalid_anchor', 400);
+          }
+        }
+      }
       const result = store.drafts.save(bookId, admin.id, nullableId(body.expected_draft_id), body.operations);
       audit();
       return ok(result);
@@ -219,26 +243,30 @@ export async function auditionReadingPlan(
   authorize: () => void,
   monthlyLimit: number,
 ) {
-  checkFields(body, [...common, 'draft_id', 'chapter_ordinal', 'position', 'voice_id']);
+  checkFields(body, [...common, 'draft_id', 'chapter_ordinal', 'position', 'voice_id', 'natural', 'review_digest']);
+  if (body.natural !== undefined && typeof body.natural !== 'boolean') invalid();
   const { db } = diffs;
   const baseline = diffs.snapshot(bookId);
+  const ordinal = int(body.chapter_ordinal);
   const beforeAttempt = () => {
     authorize();
     const current = diffs.snapshot(bookId);
     if (
       current.config !== baseline.config ||
       current.draft_id !== body.draft_id ||
-      common.some((k) => body[k] !== current[k])
+      common.some((k) => body[k] !== current[k]) ||
+      // Supplemental analysis can change part positions without changing the draft ID.
+      (body.review_digest !== undefined && diffs.review(bookId, ordinal, current).input_digest !== body.review_digest)
     )
       throw new PlanConflict('diff_stale');
   };
   beforeAttempt();
-  const ordinal = int(body.chapter_ordinal);
   const plan = diffs.review(bookId, ordinal, baseline);
   const part = plan.parts[int(body.position, 0)];
   if (!part) invalid();
   const cast = diffs.cast.getAdmin(bookId);
-  const published = cast.published;
+  const active = cast.published && diffs.store.active(plan, cast.published.id);
+  const published = (active && diffs.cast.manifestCast(active.id)) ?? cast.published;
   const voiceId =
     body.voice_id === undefined
       ? (published?.assignments?.find((a) => a.character_id === part.character_id)?.voice_id ??
@@ -255,18 +283,24 @@ export async function auditionReadingPlan(
     rate: 1,
     format: DEFAULT_FORMAT,
     castAssigned: true,
-    reading: { start: part.start, marks: part.pronunciations },
+    reading: { start: part.start, marks: part.pronunciations,
+      ...(!body.natural && part.expression && { expression: part.expression, softenExclamations: part.softenExclamations }) },
     signal,
     beforeAttempt,
   });
-  recordAudit(db, {
-    actor_id: admin.id,
-    actor_username: admin.username,
-    action: 'admin.tts.reading_plan.audition',
-    target: bookId,
-    outcome: 'success',
-    detail: `chars=${chars}`,
-  });
-  beforeAttempt();
-  return audio;
+  let delivered = false;
+  try {
+    beforeAttempt();
+    delivered = true;
+  } finally {
+    recordAudit(db, {
+      actor_id: admin.id,
+      actor_username: admin.username,
+      action: 'admin.tts.reading_plan.audition',
+      target: bookId,
+      outcome: delivered ? 'success' : 'failure',
+      detail: `chars=${chars}`,
+    });
+  }
+  return { ...audio, audio: withPlaybackPause(audio.audio, part.pause_after_ms) };
 }

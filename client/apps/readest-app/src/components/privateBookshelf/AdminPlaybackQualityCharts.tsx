@@ -63,12 +63,13 @@ export function QualityTimings({ stages }: { stages: { label: string; durationMs
   const maximum = Math.max(1, ...stages.map(({ durationMs }) => durationMs ?? 0));
   return <>
     <p className='pbs-admin-caption'>阶段起点未知，各时间条按各自起点对齐。阶段可能并行，等待时长以事件记录为准。</p>
-    <AdminTable headings={['请求阶段', '耗时', '时间条']}>
-      {stages.map(({ label, durationMs }) => <tr key={label}>
-        <td>{label}</td><td>{qualityValue(durationMs, ' ms')}</td>
-        <td>{durationMs == null ? '未知' : <meter value={durationMs} max={maximum} aria-hidden='true'
-          style={{ width: '100%', minWidth: 80 }} />}</td>
-      </tr>)}
-    </AdminTable>
+    <div role='list' aria-label='请求阶段耗时' className='pbs-admin-stack' style={{ gap: 10 }}>
+      {stages.map(({ label, durationMs }) => <div key={label} role='listitem'>
+        <div className='pbs-admin-actions' style={{ justifyContent: 'space-between' }}>
+          <span className='pbs-admin-caption'>{label}</span><strong>{qualityValue(durationMs, ' ms')}</strong>
+        </div>
+        {durationMs != null && <meter value={durationMs} max={maximum} aria-hidden='true' style={{ width: '100%' }} />}
+      </div>)}
+    </div>
   </>;
 }

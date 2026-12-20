@@ -182,6 +182,17 @@ export class Sessions {
     return removedSessions;
   }
 
+  /** Count each login once while it can still authenticate or refresh. */
+  activeSessionCounts(now = Date.now()): Map<string, number> {
+    const rows = this.db.prepare(`SELECT f.user_id, COUNT(*) AS count
+      FROM session_families f JOIN users u ON u.id = f.user_id AND u.disabled = 0
+      WHERE EXISTS (
+        SELECT 1 FROM sessions s WHERE s.family = f.family AND s.user_id = f.user_id
+          AND s.kind IN ('access', 'refresh') AND s.expires_at > ?
+      ) GROUP BY f.user_id`).all(now) as Array<{ user_id: string; count: number }>;
+    return new Map(rows.map(({ user_id, count }) => [user_id, count]));
+  }
+
   /** Removes expired rows and families that can no longer authenticate. */
   prune(now = Date.now()): number {
     return inImmediateTransaction(this.db, () => {

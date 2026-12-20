@@ -62,9 +62,8 @@
 ## B. 必须由维护者 / 外部提供（agent 无法代办）
 
 1. **真实 TTS 供应商凭据**
-   - `PBS_TTS_PROVIDER=azure` 时，需在部署机的 `.env`（gitignored）中设置
-     `PBS_AZURE_SPEECH_KEY` 与 `PBS_AZURE_SPEECH_REGION`。
-   - 默认值 `mock` 只返回可解码 WAV 正弦波，用于协议/ACL 验证，不是语音服务。
+   - 托管 TTS 账号目录和凭据文件只存在于部署机的 gitignored 路径。
+   - 账号目录统一提供多供应商路由、音色目录和共享音频保存权限。
    - 验证步骤：用普通读者登录，从书架打开书，在原 Reader 朗读当前句。
      听清原句并核对供应商和用量；检查响应体与响应头只包含公开字段和音频。
    - 凭据**绝不**写入 `.env.example`、CI、Dockerfile、compose 或任何提交物。

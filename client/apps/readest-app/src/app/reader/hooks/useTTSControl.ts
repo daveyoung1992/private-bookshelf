@@ -93,6 +93,7 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
   const playbackStateRef = useRef<'playing' | 'paused' | 'stopped'>('stopped');
   const [ttsController, setTtsController] = useState<TTSController | null>(null);
   const [playbackFailure, setPlaybackFailure] = useState<string>();
+  const [castPreparationStatus, setCastPreparationStatus] = useState('');
   useEffect(() => {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const update = () => {
@@ -639,6 +640,7 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
     };
 
     const handlePlaybackInfoChange = () => {
+      setCastPreparationStatus(ttsController.castPreparationStatus);
       setSupportsPlaybackInfo(ttsController.supportsPlaybackInfo());
       void eventDispatcher.dispatch('tts-playback-info-change', { bookKey });
     };
@@ -1306,7 +1308,7 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
       if (previous === voice) {
         // Confirm the current default without resetting playback or its cast binding.
         await privateClient.setVoice(voice);
-        if (resume && isCurrent(controller)) await controller.start();
+        if (resume && isCurrent(controller)) await controller.start(false);
         return;
       }
       try {
@@ -1389,6 +1391,7 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
     isPlaying,
     isPaused,
     playbackFailure,
+    castPreparationStatus: ttsController ? castPreparationStatus : '',
     isWaiting: isWaiting && ttsController !== null,
     ttsLang,
     ttsClientsInited,

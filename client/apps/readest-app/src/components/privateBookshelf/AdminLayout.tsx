@@ -1,125 +1,127 @@
-import { Button } from '@headlessui/react';
 import {
-  Activity, ArrowLeft, ArrowUpRight, AudioLines, BookOpen, Boxes, ChartColumn, CircuitBoard,
-  Files, FolderTree, HardDrive, Headphones, History, LayoutDashboard, LibraryBig, ListChecks,
-  Menu, ScanText, Users, Upload,
+  Activity, ChevronLeft, AudioLines, BookOpen, ChevronRight, Cloud,
+  Files, HardDrive, MicVocal, LibraryBig, ListChecks, SlidersHorizontal, Users,
 } from 'lucide-react';
-import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { AdminStyles } from './AdminUi';
+import { useLayoutEffect, useRef, useEffect, useState, type ReactNode } from 'react';
+import { AdminStyles, AdminTitle } from './AdminUi';
+import type { PrivateBookshelfApi } from '@/services/privateBookshelf';
+import type { QualityReport } from '@/services/privateBookshelf/qualityTypes';
 import { SourceLink } from './SourceLink';
 
-const groups = [
-  { title: '日常管理', items: [
-    { route: 'home', label: '概览', icon: LayoutDashboard },
-    { route: 'books', label: '书库', icon: LibraryBig },
-    { route: 'collections', label: '分类与分组', icon: FolderTree },
-    { route: 'users', label: '成员与权限', icon: Users },
-  ] },
-  { title: '内容制作', items: [
-    { route: 'upload', label: '导入', icon: Upload },
-    { route: 'cleanup-profiles', label: '清理规则组', icon: Files },
-    { route: 'tasks', label: '任务中心', icon: ListChecks },
-    { route: 'jobs', label: '人物分析任务', icon: ScanText },
-  ] },
-  { title: '听书与配音', items: [
-    { route: 'speech', label: 'TTS 供应商', icon: Headphones },
-    { route: 'voice-groups', label: '音色与分组', icon: AudioLines },
-    { route: 'audio-jobs', label: '音频库存', icon: Boxes },
-    { route: 'tts-usage', label: 'TTS 用量', icon: ChartColumn },
-  ] },
-  { title: '服务与监测', items: [
-    { route: 'ai-providers', label: 'AI 供应商', icon: CircuitBoard },
-    { route: 'playback-quality', label: '播放体验', icon: Activity },
-    { route: 'storage', label: '音频存储与回收', icon: HardDrive },
-    { route: 'audit', label: '操作记录', icon: History },
-  ] },
+const sections = [
+  { id: 'books', label: '书库', icon: LibraryBig, routes: ['books', 'upload', 'collections', 'new-group', 'manual'] },
+  { id: 'tasks', label: '任务', icon: ListChecks, routes: ['tasks', 'jobs', 'audio-jobs'] },
+  { id: 'voice-groups', label: '音色库', icon: AudioLines, routes: ['voice-groups'] },
+  { id: 'settings', label: '设置', icon: SlidersHorizontal, routes: [] },
 ];
-const navigation = groups.flatMap(({ items }) => items);
-const shortcuts = ['home', 'books', 'tasks', 'voice-groups'].map((route) =>
-  navigation.find((item) => item.route === route)!);
 const shelf = '/readest/index.html';
+const settings = [
+  ['读者与内容', [
+    ['users', '成员与权限', Users, '书籍分组与权限试算'], ['cleanup-profiles', '清理规则', Files, '导入与维护'],
+  ]],
+  ['服务与用量', [
+    ['ai-providers', '分析服务', Cloud, '模型顺序、连接和额度'],
+    ['speech', '合成供应商', MicVocal, '供应商账号、音色列表和保存许可'],
+    ['tts-usage', '用量与额度', SlidersHorizontal, '分析和语音的调用明细与账期'],
+  ]],
+  ['维护', [
+    ['storage', '存储空间', HardDrive, '回收与保护'], ['logs', '运行记录', Activity, '播放体验、卡顿诊断、操作审计'],
+  ]],
+] as const;
+
+export function AdminSettings() {
+  return <div className='pbs-settings'>
+    <AdminTitle title='设置' />
+    {settings.map(([title, links]) => <section className='pbs-admin-panel' key={title}>
+      <h2>{title}</h2>
+      {links.map(([id, label, Icon, note]) => <a key={id} aria-label={label} href={`#${id}`}>
+        <Icon size={19} aria-hidden /><span>{label}<small>{note}</small></span><ChevronRight size={17} aria-hidden /></a>)}
+    </section>)}
+  </div>;
+}
+
+export function AdminLogs({api}: {api: PrivateBookshelfApi}) {
+  const [report, setReport] = useState<QualityReport | null>();
+  useEffect(() => {
+    const day = new Date().toISOString().slice(0,10);
+    let active = true;
+    void api.adminPlaybackQuality('overview', { from: day, to: day }).then(value => {
+      if (active) setReport(value);
+    }, () => { if (active) setReport(null); });
+    return () => { active = false; };
+  }, [api]);
+  const s = report?.totals;
+  const hours = (s?.observed_ms ?? 0) / 3600000;
+  const values = [s?.played_ms ? Math.round(s.played_ms/600)/100 + ' 分钟' : '—',
+    s?.first_audio_p95_ms != null ? s.first_audio_p95_ms / 1000 + ' 秒' : '—',
+    hours && s ? +(s.stalls/hours).toFixed(2) + ' 次/小时' : '—',
+    hours && s ? +(s.waiting_ms/1000/hours).toFixed(2) + ' 秒/小时' : '—'];
+  return <div className='pbs-settings'>
+    <AdminTitle title='运行记录' />
+    <section className='pbs-admin-panel'>
+      <h2><a className='pbs-today' href='#playback-quality'>今日播放体验<ChevronRight size={17} /></a></h2>
+      <small>UTC · {report === null ? '暂时无法读取统计' : !report ? '读取中…' : !s?.played_ms ? '暂无播放数据' : '覆盖率 ' + Math.round(s.observed_ms/s.played_ms*100) + '%'}</small>
+      <div className='pbs-today-stats'>{['实播','首声 P95','卡顿','等待'].map((label,i)=><div key={label}><strong>{values[i]}</strong><small>{label}</small></div>)}</div>
+      {([['live','实时播放','最近会话快照 · 缓冲与库存'],['sessions','收听记录','起播与会话时间线'],['incidents','卡顿诊断','卡顿与异常中断']] as const).map(([id,label,note]) =>
+        <a key={id} aria-label={label} className='pbs-log-link' href={`#playback-quality/${id}`}><span>{label}<small>{note}</small></span><ChevronRight size={17} /></a>)}
+    </section>
+    <section className='pbs-admin-panel'><a className='pbs-log-link' aria-label='操作审计' href='#audit'><span>操作审计<small>账号、规则与回收</small></span><ChevronRight size={17} /></a></section>
+  </div>;
+}
 
 export function AdminLayout({ route, current, ready, sourceUrl, children }: {
   route: string; current?: string; ready: boolean; sourceUrl?: string | null; children: ReactNode;
 }) {
-  const [more, setMore] = useState(false);
   const main = useRef<HTMLElement>(null);
-  const moreTitle = useRef<HTMLHeadingElement>(null);
-  const toggle = useRef<HTMLButtonElement>(null);
-  const bookPosition = useRef(0);
-  const crumb = navigation.find((item) => item.route === current)?.label;
-  const source = sourceUrl !== undefined && <SourceLink url={sourceUrl} />;
-  const active = (target: string) => target === current ? route === target ? 'page' : 'location' : undefined;
-
-  useEffect(() => {
-    setMore(false);
-    const container = main.current;
-    if (!container) return;
-    container.querySelector<HTMLElement>('h1')?.focus({ preventScroll: true });
-    container.scrollTop = route === 'books' ? bookPosition.current : 0;
-  }, [route, ready]);
-
-  useEffect(() => {
-    if (!more) return;
-    moreTitle.current?.focus();
-    const desktop = window.matchMedia('(max-width: 800px)');
-    const close = () => setMore(false);
-    desktop.addEventListener('change', close);
-    return () => desktop.removeEventListener('change', close);
-  }, [more]);
-
-  const menu = groups.map(({ title, items }) => <div className='pbs-admin-nav-group' key={title}>
-    <h2>{title}</h2>
-    {items.map(({ route: target, label, icon: Icon }) => <a key={target} href={`#${target}`}
-      aria-current={active(target)} onClick={() => setMore(false)}>
-      <Icon size={18} aria-hidden />{label}
-    </a>)}
-  </div>);
-
+  const positions = useRef(new Map<string, number>());
+  const section = sections.find((item) => item.routes.includes(current ?? '')) ?? sections[3]!;
+  const nestedSettings = section.id === 'settings' && route !== 'settings';
+  const fromLogs = current === 'audit' || current === 'playback-quality';
+  const lastRoute = useRef(route);
+  const selected = sections.indexOf(section);
+  const links = sections.map(({ id, label, icon: Icon }) => <a href={`#${id}`} key={id}
+    aria-current={id === section.id ? route === id ? 'page' : 'location' : undefined}>
+    <span><Icon size={20} aria-hidden /></span>{label}
+  </a>);
+  useLayoutEffect(() => {
+    const element = main.current;
+    if (!element) return;
+    const prev = lastRoute.current;
+    lastRoute.current = route;
+    const body = element.querySelector<HTMLElement>('.pbs-admin-content');
+    const motion = window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches;
+    if (body?.animate && prev !== route && !motion && !(prev.includes('/chapters/') && route.includes('/chapters/'))) {
+      const x = route.includes('/') || prev.includes('/') || nestedSettings || prev === 'logs' ?
+        (prev.startsWith(route + '/') || route === 'settings' || fromLogs && prev.includes('/') ? -16 : 16) : 0;
+      body.animate([{opacity:0.52,transform:'translateX('+x+'px)'},{opacity:1,transform:'none'}],
+        {duration:x ? 230 : 165, easing:'cubic-bezier(.22,.75,.28,1)'});
+    }
+    const saved = positions.current.get(route) ?? 0;
+    element.scrollTop = saved;
+    element.querySelector<HTMLElement>('h1')?.focus({ preventScroll: true });
+    const remember = () => positions.current.set(route, element.scrollTop);
+    element.addEventListener('scroll', remember);
+    return () => element.removeEventListener('scroll', remember);
+  }, [route, ready, nestedSettings, fromLogs]);
   return <div className='pbs-admin pbs-admin-shell' lang='zh-CN' data-ready={ready}>
     <aside className='pbs-admin-sidebar'>
       <div className='pbs-admin-brand'><BookOpen aria-hidden size={28} />
         <div><strong>私有书架</strong><small>管理后台</small></div>
       </div>
-      {ready && <nav className='pbs-admin-nav' aria-label='后台导航'>{menu}</nav>}
-      <a className='pbs-admin-back' href={shelf}><ArrowLeft size={18} aria-hidden />返回书架</a>
+      {ready && <nav className='pbs-admin-nav' aria-label='后台导航'>{links}</nav>}
+      <a className='pbs-admin-back' href={shelf}><ChevronLeft size={18} aria-hidden />返回书架</a>
     </aside>
-    <main className='pbs-admin-main' ref={main} inert={more} aria-hidden={more || undefined} tabIndex={-1}
-      onScroll={(event) => { if (route === 'books') bookPosition.current = event.currentTarget.scrollTop; }}>
+    <main className='pbs-admin-main' ref={main} tabIndex={-1}>
       <div className='pbs-admin-top'>
-        <span>{ready && crumb ? crumb : '管理后台'}</span>
-        <div className='pbs-admin-actions'>{source}
-          {ready ? <span className='pbs-admin-status active'>管理员</span> : <a href={shelf}>返回书架</a>}
+        {ready && route === 'upload' ? <a href='#books'><ChevronLeft size={16} aria-hidden />返回</a> : ready && nestedSettings ? <a aria-label={fromLogs ? '返回运行记录' : '返回设置'} href={fromLogs ? '#logs' : '#settings'}><ChevronLeft size={16} aria-hidden />{fromLogs ? '运行记录' : '设置'}</a>
+          : <a href={shelf}><BookOpen size={18} aria-hidden />返回书架</a>}
+        <div className='pbs-admin-actions'>
+          {sourceUrl !== undefined && <SourceLink url={sourceUrl} compact />}
         </div>
       </div>
       <div className='pbs-admin-content'>{children}</div>
-      {ready && <nav className='pbs-admin-mobile-links' aria-label='后台导航 · 快捷链接'>
-        <a href={shelf}>返回书架</a>
-        {route !== 'upload' && <a href='#upload'>导入</a>}
-        {source}
-      </nav>}
     </main>
-    {ready && <div className='pbs-admin-mobile' onKeyDown={(event) => {
-      if (more && event.key === 'Escape') { setMore(false); toggle.current?.focus(); }
-    }}>
-      {more && <div className='pbs-admin-more' id='pbs-admin-more'>
-        <header><h1 ref={moreTitle} tabIndex={-1}>全部功能</h1>
-          <a href={shelf}>返回书架 <ArrowUpRight aria-hidden size={18} /></a>
-        </header>
-        <nav aria-label='后台导航'>{menu}</nav>
-        {source}
-      </div>}
-      <nav className='pbs-admin-bottom' aria-label={more ? '常用功能' : '后台导航'}>
-        {shortcuts.map(({ label, route: target, icon: Icon }) => <a href={`#${target}`} key={target}
-          aria-label={label} aria-current={more ? undefined : active(target)} onClick={() => setMore(false)}>
-          <Icon size={21} aria-hidden />{target === 'tasks' ? '任务' : target === 'voice-groups' ? '音色' : label}
-        </a>)}
-        <Button ref={toggle} type='button' aria-expanded={more} aria-controls={more ? 'pbs-admin-more' : undefined}
-          data-active={more || !shortcuts.some((item) => item.route === current)} onClick={() => setMore(!more)}>
-          <Menu size={21} aria-hidden />更多
-        </Button>
-      </nav>
-    </div>}
+    {ready && <nav className='pbs-admin-bottom' data-index={selected} aria-label='后台导航'>{links}</nav>}
     <AdminStyles />
   </div>;
 }

@@ -2,6 +2,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { getReadingHints, validateReading } from '../analysis/reading-hints.ts';
 import { withImmediateTransaction } from '../db.ts';
+import { isPauseDuration, type ReadingPause } from './reading-plan.ts';
+import { expressionValues, normalizeExpression, type Expression, type ExpressionRange } from './expression.ts';
 
 const errorStatuses = { invalid_annotation: 400, invalid_anchor: 400, book_not_found: 404, diff_stale: 409 } as const;
 
@@ -29,11 +31,18 @@ type DictionaryEntry = Pick<Pronunciation, 'original' | 'pinyin' | 'replacement'
   evidence: LocatedRange;
   context: ReadingContext | null;
 };
+type PauseEntry = Pick<ReadingPause, 'original' | 'pause_after_ms'> & { evidence: LocatedRange };
+type PauseEdit = LocatedRange & Pick<ReadingPause, 'pause_after_ms'> & { original_hash: string; chapter_hash: string };
+type PauseOperation = LocatedRange & Pick<ReadingPause, 'original' | 'pause_after_ms'> & {
+  scope: 'pause'; apply_to: ReadingPause['apply_to']; op: 'set' | 'remove';
+};
 type Draft = BookVersion & {
   id: string;
   dictionary_revision_id: string | null;
   base_dictionary_revision_id: string | null;
   edit_ids_json: string;
+  expressions_json: string;
+  pauses_json: string;
 };
 type Edit = LocatedRange & {
   id: string;
@@ -52,6 +61,7 @@ type Operation = LocatedRange & Pick<Pronunciation, 'original' | 'pinyin' | 'rep
 export type ReadingDraftInput = Hints & {
   dictionary_revision_id: string | null;
   protected_ranges: Range[];
+  pauses?: ReadingPause[];
 };
 
 const sources: readonly Source[] = ['heading', 'text'];
@@ -78,14 +88,40 @@ function completeWord(text: string, start: number, end: number, context: Reading
       && text.startsWith(context.before, start - context.before.length) && text.startsWith(context.after, end)));
 }
 
-function parseOperation(value: unknown): Operation {
+type ExpressionEdit = LocatedRange & { expression: Expression; chapter_hash: string };
+type ExpressionOperation = LocatedRange & {
+  scope: 'expression'; op: 'set' | 'remove'; original: string; expression: Expression;
+};
+
+function parseOperation(value: unknown): Operation | ExpressionOperation | PauseOperation {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new ReadingDraftError('invalid_annotation');
   const { op, scope, chapter_ordinal, source, start, end, original, pinyin, replacement, context } = value as Record<string, unknown>;
-  if ((op !== 'set' && op !== 'remove') || (scope !== 'occurrence' && scope !== 'book')
+  if (scope === 'expression') {
+    const { expression } = value as Record<string, unknown>;
+    if ((op !== 'set' && op !== 'remove') || source !== 'text' || typeof original !== 'string' || !original.trim()
+      || typeof chapter_ordinal !== 'number' || !Number.isSafeInteger(chapter_ordinal) || chapter_ordinal < 1
+      || typeof start !== 'number' || !Number.isSafeInteger(start) || typeof end !== 'number' || !Number.isSafeInteger(end)
+      || (op === 'set' && (!expression || typeof expression !== 'object' || Array.isArray(expression)
+        || Object.entries(expression).some(([key, item]) => !Object.hasOwn(expressionValues, key)
+          || !(expressionValues[key as keyof Expression] as readonly string[]).includes(item))))) {
+      throw new ReadingDraftError('invalid_annotation');
+    }
+    return { op, scope, source, original, chapter_ordinal, start, end, expression: normalizeExpression(expression) ?? {} };
+  }
+  if ((op !== 'set' && op !== 'remove') || (scope !== 'occurrence' && scope !== 'book' && scope !== 'pause')
     || typeof original !== 'string' || !original.length || typeof chapter_ordinal !== 'number'
     || !Number.isSafeInteger(chapter_ordinal) || chapter_ordinal < 1 || (source !== 'heading' && source !== 'text')
     || typeof start !== 'number' || typeof end !== 'number' || !Number.isSafeInteger(start) || !Number.isSafeInteger(end)
-    || !Array.isArray(pinyin) || !pinyin.every((item) => typeof item === 'string')
+  ) throw new ReadingDraftError('invalid_annotation');
+  if (scope === 'pause') {
+    const { apply_to, pause_after_ms } = value as Record<string, unknown>;
+    if ((apply_to !== 'occurrence' && apply_to !== 'book') || !/^\p{Unified_Ideograph}+$/u.test(original)
+      || [...original].length > 240 || (op === 'set' ? !isPauseDuration(pause_after_ms) : pause_after_ms !== undefined)
+      || pinyin !== undefined || replacement !== undefined || context !== undefined) throw new ReadingDraftError('invalid_annotation');
+    return { op, scope, chapter_ordinal, source, start, end, original, apply_to,
+      pause_after_ms: isPauseDuration(pause_after_ms) ? pause_after_ms : null };
+  }
+  if (!Array.isArray(pinyin) || !pinyin.every((item) => typeof item === 'string')
     || (replacement !== null && typeof replacement !== 'string')) throw new ReadingDraftError('invalid_annotation');
   let wordContext: ReadingContext | null = null;
   if (context !== undefined && context !== null) {
@@ -98,6 +134,34 @@ function parseOperation(value: unknown): Operation {
   return { op, scope, chapter_ordinal, source, start, end, original,
     pinyin: pinyin.map((item: string) => item.replaceAll('ü', 'v')),
     replacement: typeof replacement === 'string' ? replacement : null, context: wordContext };
+}
+
+function pauseCandidates(chapter: Chapter, entries: PauseEntry[], edits: PauseEdit[]): ReadingPause[] {
+  // Rules target a word end. A local override wins even when the book rule matches a longer phrase.
+  const selected = new Map<string, ReadingPause>();
+  for (const source of sources) {
+    const text = sourceText(chapter, source);
+    const segments = words.segment(text);
+    const clusters = graphemes.segment(text);
+    for (const { original, pause_after_ms } of entries) {
+      for (let start = text.indexOf(original); start !== -1; start = text.indexOf(original, start + 1)) {
+        const end = start + original.length;
+        const key = `${source}:${end}`;
+        if ((selected.get(key)?.start ?? Infinity) <= start || !completeWord(text, start, end, null, segments)
+          || !isBoundary(clusters, start, text.length) || !isBoundary(clusters, end, text.length)) continue;
+        selected.set(key, { source, start, end, original, pause_after_ms, apply_to: 'book' });
+      }
+    }
+  }
+  for (const edit of edits) {
+    if (edit.chapter_ordinal !== chapter.ordinal || edit.chapter_hash !== chapter.content_hash) continue;
+    const { source, start, end, pause_after_ms } = edit;
+    const text = sourceText(chapter, source);
+    const original = text.slice(start, end);
+    if (edit.original_hash !== hash(original) || !hasOriginal(text, edit, original) || !completeWord(text, start, end, null)) continue;
+    selected.set(`${source}:${end}`, { source, start, end, original, pause_after_ms, apply_to: 'occurrence' });
+  }
+  return [...selected.values()].sort((a, b) => a.source.localeCompare(b.source) || a.end - b.end);
 }
 
 function dictionaryCandidates(chapter: Chapter, entries: DictionaryEntry[]): Candidate[] {
@@ -208,6 +272,12 @@ export class ReadingDrafts {
       );
       CREATE INDEX IF NOT EXISTS tts_reading_chapter_publications_draft ON tts_reading_chapter_publications(draft_id);
     `);
+    if (!db.prepare('PRAGMA table_info(tts_reading_drafts)').all().some(c => c.name === 'expressions_json')) {
+      db.exec("ALTER TABLE tts_reading_drafts ADD COLUMN expressions_json TEXT NOT NULL DEFAULT '[]'");
+    }
+    if (!db.prepare('PRAGMA table_info(tts_reading_drafts)').all().some(c => c.name === 'pauses_json')) {
+      db.exec("ALTER TABLE tts_reading_drafts ADD COLUMN pauses_json TEXT NOT NULL DEFAULT '[]'");
+    }
   }
 
   heads(bookId: string): { draft_id: string | null; dictionary_revision_id: string | null } {
@@ -226,8 +296,12 @@ export class ReadingDrafts {
       const parent = heads.draft_id === null ? null : this.#draft(bookId, book, heads.draft_id);
       const baseDictionaryId = heads.dictionary_revision_id;
       const previousDictionaryId = parent ? parent.dictionary_revision_id : baseDictionaryId;
-      const previousEntries = this.#dictionary(bookId, previousDictionaryId);
+      const { readings: previousEntries, pauses: previousPauses } = this.#dictionary(bookId, previousDictionaryId);
       const entries = new Map(previousEntries.map((entry) => [entryKey(entry), entry]));
+      const bookPauses = new Map(previousPauses.map(entry => [entry.original, entry]));
+      const localPauses: PauseEdit[] = parent ? JSON.parse(parent.pauses_json) : [];
+      const pauseKey = (r: LocatedRange) => `${r.chapter_ordinal}:${r.source}:${r.end}`;
+      const pauses = new Map(localPauses.map(edit => [pauseKey(edit), edit]));
       const previousEdits = parent ? this.#edits(bookId, parent) : [];
       const edits = new Map(previousEdits.map((edit) => [editKey(edit), edit]));
       const draftId = randomUUID();
@@ -241,10 +315,50 @@ export class ReadingDrafts {
         return chapters.get(ordinal);
       };
 
+      const affected = new Set<number>();
+      let expressions: ExpressionEdit[] = parent ? JSON.parse(parent.expressions_json) : [];
       for (const operation of parsed) {
-        const { chapter_ordinal, source, start, end, original, pinyin, replacement, op, scope, context } = operation;
+        const { chapter_ordinal, source, start, end, original, op, scope } = operation;
         const chapter = chapterFor(chapter_ordinal);
         if (!chapter || !hasOriginal(sourceText(chapter, source), operation, original)) throw new ReadingDraftError('invalid_anchor');
+        if (scope === 'expression') {
+          // A newly split sentence may cover only part of a previous manual edit.
+          expressions = expressions.flatMap(edit => {
+            if (edit.chapter_ordinal !== chapter_ordinal || edit.end <= start || edit.start >= end) return [edit];
+            return [...(edit.start < start ? [{ ...edit, end: start }] : []),
+              ...(edit.end > end ? [{ ...edit, start: end }] : [])];
+          });
+          if (op === 'set') expressions.push({ chapter_ordinal, source, start, end,
+            chapter_hash: chapter.content_hash, expression: operation.expression });
+          affected.add(chapter_ordinal);
+          continue;
+        }
+        if (scope === 'pause') {
+          const { apply_to, pause_after_ms } = operation;
+          if (apply_to === 'book') {
+            if ([...original].length < 2 || !completeWord(sourceText(chapter, source), start, end, null))
+              throw new ReadingDraftError('invalid_annotation');
+            if (op === 'remove') bookPauses.delete(original);
+            else if (bookPauses.get(original)?.pause_after_ms !== pause_after_ms)
+              bookPauses.set(original, { original, pause_after_ms, evidence: { chapter_ordinal, source, start, end } });
+          } else {
+            if (!completeWord(sourceText(chapter, source), start, end, null))
+              throw new ReadingDraftError('invalid_annotation');
+            const key = pauseKey(operation);
+            const prior = pauses.get(key);
+            if (op === 'remove') {
+              if (prior?.start !== start) continue;
+              pauses.delete(key);
+            } else {
+              if (prior?.start === start && prior.pause_after_ms === pause_after_ms) continue;
+              pauses.set(key, { chapter_ordinal, source, start, end, pause_after_ms,
+                chapter_hash: chapter.content_hash, original_hash: hash(original) });
+            }
+            affected.add(chapter_ordinal);
+          }
+          continue;
+        }
+        const { pinyin, replacement, context } = operation;
         if (op === 'set' && !validateReading(original, pinyin, replacement)) throw new ReadingDraftError('invalid_annotation');
         if (scope === 'book') {
           if ([...original].length < 2 || !completeWord(sourceText(chapter, source), start, end, context)) {
@@ -272,15 +386,15 @@ export class ReadingDrafts {
         }
       }
 
-      const affected = new Set<number>();
       const nextEntries = [...entries.values()];
       const now = Date.now();
       let dictionaryId = previousDictionaryId;
-      if (JSON.stringify(previousEntries) !== JSON.stringify(nextEntries)) {
+      const nextPauses = [...bookPauses.values()];
+      if (JSON.stringify(previousEntries) !== JSON.stringify(nextEntries) || JSON.stringify(previousPauses) !== JSON.stringify(nextPauses)) {
         dictionaryId = randomUUID();
         this.#db.prepare(`INSERT INTO tts_dictionary_revisions (id, book_id, parent_id, entries_json, created_by, created_at)
-          VALUES (?, ?, ?, ?, ?, ?)`).run(dictionaryId, bookId, previousDictionaryId, JSON.stringify(nextEntries), actorId, now);
-        for (const chapter of this.#dictionaryChanges(bookId, previousEntries, nextEntries)) affected.add(chapter);
+          VALUES (?, ?, ?, ?, ?, ?)`).run(dictionaryId, bookId, previousDictionaryId, JSON.stringify([...nextEntries, ...nextPauses]), actorId, now);
+        for (const chapter of this.#dictionaryChanges(bookId, previousEntries, nextEntries, previousPauses, nextPauses)) affected.add(chapter);
       }
       for (const edit of previousEdits) {
         if (edits.get(editKey(edit))?.id !== edit.id) affected.add(edit.chapter_ordinal);
@@ -288,9 +402,10 @@ export class ReadingDrafts {
       for (const edit of newEdits.values()) affected.add(edit.chapter_ordinal);
 
       this.#db.prepare(`INSERT INTO tts_reading_drafts (id, book_id, content_version, content_hash, parent_id,
-        dictionary_revision_id, base_dictionary_revision_id, hint_ids_json, edit_ids_json, created_by, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, '[]', ?, ?, ?)`).run(draftId, bookId, book.content_version, book.content_hash,
-        heads.draft_id, dictionaryId, baseDictionaryId, JSON.stringify([...edits.values()].map(({ id }) => id)), actorId, now);
+        dictionary_revision_id, base_dictionary_revision_id, hint_ids_json, edit_ids_json, expressions_json, pauses_json, created_by, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, '[]', ?, ?, ?, ?, ?)`).run(draftId, bookId, book.content_version, book.content_hash,
+        heads.draft_id, dictionaryId, baseDictionaryId, JSON.stringify([...edits.values()].map(({ id }) => id)),
+        JSON.stringify(expressions), JSON.stringify([...pauses.values()]), actorId, now);
       const insertEdit = this.#db.prepare(`INSERT INTO tts_pronunciation_edits (id, book_id, content_version, content_hash,
         chapter_ordinal, chapter_hash, source, start, end, original_hash, pinyin_json, replacement, revision, created_by)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
@@ -315,7 +430,9 @@ export class ReadingDrafts {
         .get(bookId, book.content_version, book.content_hash, ordinal)?.draft_id as string | undefined);
       const draft = snapshotId === undefined ? null : this.#draft(bookId, book, snapshotId);
       const dictionaryId = draft?.dictionary_revision_id ?? null;
-      const entries = this.#verifiedDictionary(bookId, this.#dictionary(bookId, dictionaryId));
+      const rules = this.#dictionary(bookId, dictionaryId);
+      const entries = this.#verifiedDictionary(bookId, rules.readings);
+      const pauses = pauseCandidates(chapter, this.#verifiedDictionary(bookId, rules.pauses), draft ? JSON.parse(draft.pauses_json) : []);
       const dictionary = dictionaryCandidates(chapter, entries);
       const occurrence: Candidate[] = [];
       for (const edit of draft ? this.#edits(bookId, draft, ordinal) : []) {
@@ -329,7 +446,11 @@ export class ReadingDrafts {
       }
       const hints = getReadingHints(this.#db, bookId, ordinal, analysisId);
       const ai = hints.pronunciations.map((mark) => ({ mark, priority: 0, specificity: 0 }));
-      return { ...hints, dictionary_revision_id: dictionaryId, pronunciations: selectPronunciations([...occurrence, ...dictionary, ...ai]),
+      const manual: ExpressionRange[] = draft ? (JSON.parse(draft.expressions_json) as ExpressionEdit[])
+        .filter(edit => edit.chapter_ordinal === ordinal && edit.chapter_hash === chapter.content_hash)
+        .map(({ start, end, expression }) => ({ start, end, expression, origin: 'manual' })) : [];
+      return { ...hints, ...(pauses.length && { pauses }), ...(manual.length && { expressions: [...(hints.expressions ?? []), ...manual] }),
+        dictionary_revision_id: dictionaryId, pronunciations: selectPronunciations([...occurrence, ...dictionary, ...ai]),
         protected_ranges: selectPronunciations(dictionary).map(({ source, start, end }) => ({ source, start, end })) };
     });
   }
@@ -385,7 +506,7 @@ export class ReadingDrafts {
 
   #draft(bookId: string, book: BookVersion, id: string): Draft {
     const draft = this.#db.prepare(`SELECT id, content_version, content_hash, dictionary_revision_id, base_dictionary_revision_id,
-      edit_ids_json FROM tts_reading_drafts WHERE id = ? AND book_id = ? AND content_version = ? AND content_hash = ?`)
+      edit_ids_json, expressions_json, pauses_json FROM tts_reading_drafts WHERE id = ? AND book_id = ? AND content_version = ? AND content_hash = ?`)
       .get(id, bookId, book.content_version, book.content_hash) as Draft | undefined;
     if (!draft) throw new ReadingDraftError('diff_stale');
     return draft;
@@ -398,26 +519,28 @@ export class ReadingDrafts {
       ORDER BY j.key`).all(draft.edit_ids_json, bookId, draft.content_version, draft.content_hash, ordinal, ordinal) as Edit[];
   }
 
-  #dictionary(bookId: string, id: string | null): DictionaryEntry[] {
-    if (id === null) return [];
+  #dictionary(bookId: string, id: string | null): { readings: DictionaryEntry[]; pauses: PauseEntry[] } {
+    if (id === null) return { readings: [], pauses: [] };
     const row = this.#db.prepare('SELECT entries_json FROM tts_dictionary_revisions WHERE id = ? AND book_id = ?').get(id, bookId);
     if (!row) throw new ReadingDraftError('diff_stale');
-    return JSON.parse(String(row.entries_json)) as DictionaryEntry[];
+    const entries = JSON.parse(String(row.entries_json)) as (DictionaryEntry | PauseEntry)[];
+    return { readings: entries.filter(entry => 'pinyin' in entry), pauses: entries.filter(entry => 'pause_after_ms' in entry) };
   }
 
-  #verifiedDictionary(bookId: string, entries: DictionaryEntry[]): DictionaryEntry[] {
+  #verifiedDictionary<T extends DictionaryEntry | PauseEntry>(bookId: string, entries: T[]): T[] {
     const chapters = new Map<number, Chapter | undefined>();
-    return entries.filter(({ evidence, original, context, pinyin, replacement }) => {
+    return entries.filter(entry => {
+      const { evidence, original } = entry;
       if (!chapters.has(evidence.chapter_ordinal)) chapters.set(evidence.chapter_ordinal, this.#chapter(bookId, evidence.chapter_ordinal));
       const chapter = chapters.get(evidence.chapter_ordinal);
       if (!chapter) return false;
       const text = sourceText(chapter, evidence.source);
-      return hasOriginal(text, evidence, original) && completeWord(text, evidence.start, evidence.end, context)
-        && validateReading(original, pinyin, replacement);
+      return hasOriginal(text, evidence, original) && completeWord(text, evidence.start, evidence.end, 'context' in entry ? entry.context : null)
+        && ('pinyin' in entry ? validateReading(original, entry.pinyin, entry.replacement) : isPauseDuration(entry.pause_after_ms));
     });
   }
 
-  #dictionaryChanges(bookId: string, previous: DictionaryEntry[], next: DictionaryEntry[]): number[] {
+  #dictionaryChanges(bookId: string, previous: DictionaryEntry[], next: DictionaryEntry[], before: PauseEntry[], after: PauseEntry[]): number[] {
     const oldEntries = this.#verifiedDictionary(bookId, previous);
     const newEntries = this.#verifiedDictionary(bookId, next);
     const readingKey = (entry: DictionaryEntry) => JSON.stringify([entryKey(entry), entry.pinyin, entry.replacement]);
@@ -425,12 +548,17 @@ export class ReadingDrafts {
     const newKeys = new Set(newEntries.map(readingKey));
     const changed = [...oldEntries.filter((entry) => !newKeys.has(readingKey(entry))),
       ...newEntries.filter((entry) => !oldKeys.has(readingKey(entry)))];
-    if (!changed.length) return [];
+    const oldPauses = this.#verifiedDictionary(bookId, before);
+    const newPauses = this.#verifiedDictionary(bookId, after);
+    const checkPauses = JSON.stringify(oldPauses) !== JSON.stringify(newPauses);
+    if (!changed.length && !checkPauses) return [];
     const affected: number[] = [];
     const chapters = this.#db.prepare('SELECT ordinal, title, text, content_hash FROM chapters WHERE book_id = ? ORDER BY ordinal');
     for (const row of chapters.iterate(bookId)) {
       const chapter = row as Chapter;
-      if (dictionaryCandidates(chapter, changed).length) affected.push(chapter.ordinal);
+      if (dictionaryCandidates(chapter, changed).length || (checkPauses &&
+        JSON.stringify(pauseCandidates(chapter, oldPauses, [])) !== JSON.stringify(pauseCandidates(chapter, newPauses, []))))
+        affected.push(chapter.ordinal);
     }
     return affected;
   }

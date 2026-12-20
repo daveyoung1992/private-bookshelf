@@ -101,6 +101,22 @@ test('two readers share a missing segment, cached audio survives disabled suppli
   }
   assert.equal(result.job.status, 'ready');
   const { revision } = await object(await post(`/api/admin/ai/jobs/${job.id}/result`, admin, { publish: true, patch: {} }, 'PUT'));
+  const castPath = `/api/admin/tts/books/${book.id}/cast`;
+  assert.equal((await app.request(castPath)).status, 401);
+  assert.equal((await app.request(castPath, auth(first))).status, 403);
+  assert.equal((await app.request('/api/admin/tts/books/missing/cast', auth(admin))).status, 404);
+  assert.equal((await post(`${castPath}/suggest`, first, {})).status, 403);
+  assert.equal((await post(`${castPath}/suggest`, admin, {})).status, 404);
+  const savedCasts = app.db.prepare('SELECT * FROM book_cast_revisions').all();
+  const castData = await object(await app.request(castPath, auth(admin)));
+  assert.equal(castData.book_id, book.id);
+  assert.ok(Object.hasOwn(castData, 'suggested'));
+  assert.ok(Object.hasOwn(castData, 'match_notes'));
+  assert.deepEqual({ suggested: castData.suggested, match_notes: castData.match_notes },
+    app.bookCast.suggest(book.id, app.bookCast.getAdmin(book.id)));
+  assert.ok(!Object.hasOwn(castData, 'suggestion_pending'));
+  assert.ok(!Object.hasOwn(castData, 'suggestion_source'));
+  assert.deepEqual(app.db.prepare('SELECT * FROM book_cast_revisions').all(), savedCasts);
   // Isolate the foreground single-flight from the automatic generation task.
   const cast = app.bookCast.saveDraft(book.id, {
     content_version: 1, analysis_revision_id: revision.id, narration_voice_id: 'narrator', fallback: 'sentence',
@@ -120,6 +136,30 @@ test('two readers share a missing segment, cached audio survives disabled suppli
   for (const response of both) assert.deepEqual(Buffer.from(await response.arrayBuffer()), wave);
   assert.equal(synthesisCount, 1);
   assert.equal(app.db.prepare('SELECT SUM(requests) AS total FROM tts_usage').get()?.total, 1);
+
+  // Admin review serves only saved bytes, and never creates listening demand.
+  const mediaPath = `/api/admin/tts/books/${book.id}/audio/1`;
+  const previewPath = castPath + '/regeneration/preview';
+  const input = { expected_cast_revision_id: cast.cast_revision_id, character_id: null, scope: 'all' };
+  assert.equal((await app.request(mediaPath, auth(first))).status, 403);
+  assert.equal((await post(previewPath, first, input)).status, 403);
+  const media = await object(await app.request(mediaPath, auth(admin)));
+  const audioPath = media.clips.find((clip: { ready: boolean }) => clip.ready).audio_path;
+  assert.ok(audioPath.startsWith(mediaPath + '/clips/'));
+  assert.equal((await app.request(audioPath, auth(first))).status, 403);
+  const stream = (range: string) => app.request(audioPath, auth(admin, { headers: { range } }));
+  const sample = await stream('bytes=2-15');
+  assert.equal(sample.status, 206);
+  assert.equal(sample.headers.get('content-range'), `bytes 2-15/${wave.length}`);
+  assert.deepEqual(Buffer.from(await sample.arrayBuffer()), wave.subarray(2, 16));
+  assert.equal((await stream(`bytes=${wave.length}-`)).status, 416);
+  const removal = { confirm: true, media_revision: '0'.repeat(64) };
+  assert.equal((await post(mediaPath, first, removal, 'DELETE')).status, 403);
+  assert.equal((await post(mediaPath, admin, removal, 'DELETE')).status, 409);
+  const counts = await object(await post(previewPath, admin, input));
+  assert.equal(counts.chapter_count, 1);
+  assert.equal(counts.segment_count, 1);
+  assert.equal(synthesisCount, 1);
 
   const disable = { kind: 'account', id: 'audio', enabled: false };
   const impactPath = '/api/admin/tts/impact';

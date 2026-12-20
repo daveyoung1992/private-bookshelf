@@ -112,7 +112,8 @@ set -euo pipefail
 docker exec -i private-bookshelf-api node --no-warnings --input-type=module <<'NODE'
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
-const db = new DatabaseSync(process.env.PBS_DB_PATH, { readOnly: true });
+// Allow a short concurrent write to finish. A persistent lock still stops deployment.
+const db = new DatabaseSync(process.env.PBS_DB_PATH, { readOnly: true, timeout: 10000 });
 const exists = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?");
 const checks = [
   ['media_processes', 'closed=0 AND touched > ?'],

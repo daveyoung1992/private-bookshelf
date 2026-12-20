@@ -10,7 +10,7 @@ import { useBookDataStore } from '@/store/bookDataStore';
 import { useLibraryStore } from '@/store/libraryStore';
 import { useReaderStore } from '@/store/readerStore';
 import { ApiError, PrivateBookshelfApi } from '@/services/privateBookshelf/api';
-import { PrivateBookshelfTTSClient } from '@/services/privateBookshelf/PrivateBookshelfTTSClient';
+import { BOOK_CAST_VOICE, PrivateBookshelfTTSClient } from '@/services/privateBookshelf/PrivateBookshelfTTSClient';
 import {
   registerPrivateBookshelfBookIdResolver, registerPrivateBookshelfTTSClient,
   unregisterPrivateBookshelfBookIdResolver, unregisterPrivateBookshelfTTSClient,
@@ -232,6 +232,10 @@ export default function ReaderHost({ bookId }: { bookId?: string } = {}) {
         signal, report, reportContentVersionConflict, snapshot.book.has_cover, matched,
       );
       opened.restoreReaderState(snapshot.state_available ? snapshot.state : null);
+      const route = new URLSearchParams(window.location.search);
+      if (matched && route.get('book') === id && route.has('listenChapter')) {
+        opened.requestListeningChapter(route.get('listenChapter'), BOOK_CAST_VOICE);
+      }
       if (!snapshot.state_available) report(stateUnavailable);
       privateReaderBooks.set(readerHash, opened);
       const library = useLibraryStore.getState();

@@ -45,6 +45,7 @@ export type AiAccountDto = {
 
 /** Server-only connection settings. Send no redirects and report only sanitized failures. */
 export type ResolvedAiModel = {
+  lowEffort?: boolean;
   accountId: string;
   modelId: string;
   baseUrl: string;
@@ -69,7 +70,7 @@ type AccountOverlay = { account?: AccountConnection; models?: ModelConfig[] };
 type StoredAccount = NonNullable<ReturnType<ProviderConfigStore["get"]>>;
 type ValidationError = (field: string, requirement: string) => never;
 
-type SavedCatalogModel = { id: string; label: string; structured: number | null; target_hash: string };
+type SavedCatalogModel = { low_effort?: number; id: string; label: string; structured: number | null; target_hash: string };
 type CachedCatalog = {
   connection: string;
   expiresAt: number;
@@ -78,8 +79,8 @@ type CachedCatalog = {
 
 const CATALOG_CACHE_MS = 30_000;
 
-function catalogEntry({ id, label, structured }: SavedCatalogModel): AiModelCatalogEntry {
-  return { id, label, ...(structured === null ? {} : { structured: structured === 1 }) };
+function catalogEntry({ id, label, structured, low_effort }: SavedCatalogModel): AiModelCatalogEntry {
+  return { id, label, ...(low_effort === 1 && { lowEffort: true }), ...(structured === null ? {} : { structured: structured === 1 }) };
 }
 
 function readSelection(body: unknown): AiModelSelection {
@@ -301,6 +302,9 @@ export class AiSettings {
       );
     `);
     withImmediateTransaction(db, () => {
+      if (!db.prepare("SELECT 1 FROM pragma_table_info('ai_catalog_models') WHERE name='low_effort'").get()) {
+        db.exec('ALTER TABLE ai_catalog_models ADD COLUMN low_effort INTEGER NOT NULL DEFAULT 0');
+      }
       db.exec(`CREATE TABLE IF NOT EXISTS ai_analysis_models (
         position INTEGER PRIMARY KEY,
         account_id TEXT NOT NULL,
@@ -488,10 +492,11 @@ export class AiSettings {
       signal?.throwIfAborted();
       // A concurrent edit can turn a retained entry into an unverified addition or reactivation.
       if (!sameModels(previous, this.getModels())) throw new AdminInputError("analysis model settings changed");
-      const save = this.#db.prepare(`INSERT INTO ai_catalog_models (account_id, model_id, label, structured, target_hash)
-        VALUES (?, ?, ?, ?, ?) ON CONFLICT (account_id, model_id) DO UPDATE SET
-        label = excluded.label, structured = excluded.structured, target_hash = excluded.target_hash
-        WHERE label IS NOT excluded.label OR structured IS NOT excluded.structured OR target_hash IS NOT excluded.target_hash`);
+      const save = this.#db.prepare(`INSERT INTO ai_catalog_models (account_id, model_id, label, structured, target_hash, low_effort)
+        VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (account_id, model_id) DO UPDATE SET
+        label = excluded.label, structured = excluded.structured, target_hash = excluded.target_hash, low_effort = excluded.low_effort
+        WHERE label IS NOT excluded.label OR structured IS NOT excluded.structured OR target_hash IS NOT excluded.target_hash
+          OR low_effort IS NOT excluded.low_effort`);
       let catalogChanged = false;
       for (const { id, connection, candidates } of catalogs) {
         const current = this.#requireAccount(id);
@@ -500,7 +505,7 @@ export class AiSettings {
         for (const { model, verified } of candidates) {
           if (verified) {
             const structured = model.structured === undefined ? null : Number(model.structured);
-            if (save.run(id, model.id, model.label, structured, current.targetHash).changes) catalogChanged = true;
+            if (save.run(id, model.id, model.label, structured, current.targetHash, Number('lowEffort' in model && model.lowEffort === true)).changes) catalogChanged = true;
           } else if (!current.models.get(model.id)?.structured || !this.#modelEnabled(id, model.id)) {
             throw new AdminInputError("analysis model must be enabled and support structured output");
           }
@@ -557,7 +562,7 @@ export class AiSettings {
     if (!model || !enabled || (account.apiKeyEnv !== undefined && !apiKey)) return null;
     return {
       accountId, modelId, baseUrl: account.baseUrl, apiKey, connectionKey: account.targetHash,
-      local: account.local, structured: model.structured !== false,
+      local: account.local, structured: model.structured !== false, ...(saved?.lowEffort && { lowEffort: true }),
     };
   }
 
@@ -606,7 +611,16 @@ export class AiSettings {
     }
     signal?.throwIfAborted();
     if (this.#catalogConnection(this.#requireAccount(account.id)) !== connection) throw new AiModelCatalogError("unavailable");
+    // Refresh capability bits only for saved models at the verified destination.
+    // Catalog refresh never changes model priority or enables a disabled account.
     const models = new Map(entries.map((entry) => [entry.id, entry]));
+    const saved = this.#db.prepare('SELECT model_id,low_effort FROM ai_catalog_models WHERE account_id=? AND target_hash=?')
+      .all(account.id, account.targetHash);
+    const update = this.#db.prepare('UPDATE ai_catalog_models SET low_effort=? WHERE account_id=? AND model_id=? AND target_hash=?');
+    for (const row of saved) {
+      const entry = models.get(String(row.model_id));
+      if (entry && Number(!!entry.lowEffort) !== row.low_effort) update.run(Number(!!entry.lowEffort), account.id, entry.id, account.targetHash);
+    }
     this.#catalogCache.set(account.id, { connection, models, expiresAt: Date.now() + CATALOG_CACHE_MS });
     return models;
   }
@@ -643,7 +657,7 @@ export class AiSettings {
   }
 
   #savedCatalogModel(account: EffectiveAccount, id: string): AiModelCatalogEntry | undefined {
-    const row = this.#db.prepare(`SELECT model_id AS id, label, structured, target_hash FROM ai_catalog_models
+    const row = this.#db.prepare(`SELECT model_id AS id, label, structured, target_hash, low_effort FROM ai_catalog_models
       WHERE account_id = ? AND model_id = ? AND target_hash = ?`).get(account.id, id, account.targetHash) as SavedCatalogModel | undefined;
     return row && catalogEntry(row);
   }

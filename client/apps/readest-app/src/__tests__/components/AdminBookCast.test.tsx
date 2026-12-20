@@ -1,523 +1,432 @@
-import {
-  fireEvent,
-  getByRole,
-  findByRole,
-  findByText,
-  queryByRole,
-  screen,
-  waitFor,
-  within,
-} from '@testing-library/dom';
-import { flushSync } from 'react-dom';
-import { createRoot, type Root } from 'react-dom/client';
-import { afterEach, describe, expect, test, vi } from 'vitest';
-
-if (typeof globalThis.ResizeObserver === 'undefined') {
-  globalThis.ResizeObserver = class {
-    observe() {}
-    unobserve() {}
-    disconnect() {}
-  } as unknown as typeof ResizeObserver;
-}
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { AdminBookCast } from '@/components/privateBookshelf/AdminBookCast';
-import {
-  ApiError,
-  type AdminBook,
-  type BookCastAdmin,
-  type BookCastBindingInput,
-  type PrivateBookshelfApi,
-} from '@/services/privateBookshelf';
+import { ApiError, type AdminBook, type BookCastAdmin, type BookCastBindingInput, type PrivateBookshelfApi } from '@/services/privateBookshelf';
+import type { RoleRecordingsRequest } from '@/services/privateBookshelf/adminRoleRecordings';
+import type { ChapterMedia } from '@/services/privateBookshelf/adminChapterMedia';
 
-const book = {
-  id: 'book/1',
-  title: '雾港来信',
-  author: '林舟',
-  summary: '',
-  language: 'zh-CN',
-  tags: [],
-  age_min: null,
-  has_cover: false,
-  created_at: '2026-05-01T00:00:00.000Z',
-  updated_at: '2026-05-01T00:00:00.000Z',
-  enabled: true,
-} satisfies AdminBook;
-
-const voices = [
-  { id: 'v-narr', label: '青原', language: 'zh-CN', kind: 'voice' as const, provider: 'qwen' },
-  { id: 'v-lin', label: '闻舟', language: 'zh-CN', kind: 'voice' as const, provider: 'fish' },
-  { id: 'v-long', label: '长河', language: 'zh-CN', kind: 'voice' as const, provider: 'speechify' },
-  { id: 'v-qiu', label: '晚晴', language: 'zh-CN', kind: 'voice' as const, provider: 'azure' },
-  {
-    id: 'g-story',
-    label: '雾港旁白组',
-    language: 'zh-CN',
-    kind: 'group' as const,
-    provider: 'group',
-  },
-];
-
+const book = { id: 'book/1', title: '雾港来信' } as AdminBook;
 const characters: BookCastAdmin['characters'] = [
-  { id: 'lin', name: '林舟', aliases: ['阿舟'], gender: 'male', age: null, personality: ['谨慎'] },
-  { id: 'qiu', name: '小秋', aliases: [], gender: 'female', age: '16', personality: [] },
+  { id: 'lin', name: '林舟', aliases: ['阿舟', 'Lin Zhou'], age: null, gender: 'male', personality: ['谨慎'] },
+  { id: 'qiu', name: '小秋', aliases: ['秋秋'], age: '16', gender: 'female', personality: [] },
 ];
-
-const chapterResults = Array.from({ length: 6 }, (_, index) => ({
-  chapter_ordinal: index + 1,
-  analysis_ready: index < 3,
-  ready: index < 3,
-  reason: index < 3 ? null : ('chapter_analysis_pending' as const),
-}));
-
+const voices = [
+  { id: 'narr', label: '青原', language: 'zh-CN', kind: 'voice' as const, provider: 'qwen' },
+  { id: 'lin-v', label: '闻舟', language: 'zh-CN', kind: 'voice' as const, provider: 'fish' },
+  { id: 'new', label: '长河', language: 'zh-CN', kind: 'voice' as const, provider: 'azure' },
+  { id: 'group', label: '海棠', language: 'zh-CN', kind: 'group' as const, provider: 'group' },
+];
 function cast(overrides: Partial<BookCastAdmin> = {}): BookCastAdmin {
   return {
-    book_id: book.id,
-    content_version: 3,
-    analysis_revision_id: 'analysis-1',
-    cast_revision_id: 'cast-1',
-    ready: true,
-    reason: null,
-    characters,
-    voice_options: voices,
-    analyzed_chapters: [1, 2, 3],
-    chapter_results: chapterResults,
-    published: {
-      id: 'cast-1',
-      content_version: 3,
-      analysis_revision_id: 'analysis-1',
-      narration_voice_id: 'v-narr',
-      assignments: [
-        { character_id: 'lin', voice_id: 'v-lin' },
-        { character_id: 'qiu', voice_id: null },
-      ],
-      fallback: 'sentence',
-      updated_at: '2026-05-01T00:00:00.000Z',
-      stale_reason: null,
-    },
-    outdated_voice_roles: ['lin'],
-    ...overrides,
+    book_id: book.id, content_version: 3, analysis_revision_id: 'analysis-1', cast_revision_id: 'cast-1',
+    ready: true, reason: null, characters, voice_options: voices, outdated_voice_roles: ['lin'],
+    published: { id: 'cast-1', content_version: 3, analysis_revision_id: 'analysis-1', narration_voice_id: 'narr',
+      assignments: [{ character_id: 'lin', voice_id: 'lin-v' }, { character_id: 'qiu', voice_id: null }],
+      fallback: 'sentence', updated_at: '', stale_reason: null }, ...overrides,
   };
 }
-
-function applyBinding(
-  current: BookCastAdmin,
-  input: BookCastBindingInput,
-  revisionId: string,
-): BookCastAdmin {
-  const base = current.published ?? current.draft;
-  if (!base) {
-    if (input.character_id !== null) throw new ApiError(409, 'conflict', 'narrator_required');
-    return {
-      ...current,
-      cast_revision_id: null,
-      draft: {
-        id: revisionId,
-        content_version: current.content_version,
-        analysis_revision_id: input.analysis_revision_id,
-        narration_voice_id: input.voice_id!,
-        assignments: [],
-        fallback: 'sentence',
-        updated_at: '2026-05-01T00:00:01.000Z',
-        stale_reason: null,
-      },
-    };
-  }
-  const assignments = base.assignments.map((assignment) => ({ ...assignment }));
-  if (input.character_id === null) {
-    base.narration_voice_id = input.voice_id!;
-  } else {
-    const assignment = assignments.find(({ character_id }) => character_id === input.character_id);
-    if (assignment) assignment.voice_id = input.voice_id;
-    else assignments.push({ character_id: input.character_id, voice_id: input.voice_id });
-  }
-  const revision = { ...base, assignments, id: revisionId, updated_at: '2026-05-01T00:00:01.000Z' };
-  return current.published
-    ? { ...current, published: revision, cast_revision_id: revision.id }
-    : { ...current, draft: revision };
-}
-
-function makeApi(
-  initial: BookCastAdmin,
-  options: {
-    onBinding?: (input: BookCastBindingInput, current: BookCastAdmin) => Promise<BookCastAdmin>;
-    onPublish?: (draftId: string, current: BookCastAdmin) => Promise<BookCastAdmin>;
-  } = {},
-) {
+function setup(initial = cast()) {
   let current = structuredClone(initial);
-  let serial = 0;
-  const adminSaveBookCastBinding = vi.fn(async (_bookId: string, input: BookCastBindingInput) => {
-    current = options.onBinding
-      ? await options.onBinding(input, current)
-      : applyBinding(current, input, `revision-${++serial}`);
+  const adminBookCast = vi.fn(async () => structuredClone(current));
+  const binding = vi.fn(async (_book: string, input: BookCastBindingInput) => {
+    const base = current.published ?? current.draft;
+    const assignments = [...(base?.assignments ?? [])].filter(({ character_id }) => character_id !== input.character_id);
+    if (input.character_id !== null) assignments.push({ character_id: input.character_id, voice_id: input.voice_id });
+    const next = { id: 'cast-2', content_version: 3, analysis_revision_id: 'analysis-1',
+      narration_voice_id: input.character_id === null ? input.voice_id! : base!.narration_voice_id,
+      assignments, fallback: 'sentence' as const, updated_at: '', stale_reason: null };
+    current = current.published ? { ...current, published: next, cast_revision_id: next.id } : { ...current, draft: next };
     return structuredClone(current);
   });
-  const adminSaveBookCastFallback = vi.fn(
-    async (_bookId: string, input: { fallback: 'sentence' | 'hold' }) => {
-      current = current.published
-        ? { ...current, published: { ...current.published, fallback: input.fallback } }
-        : { ...current };
-      return structuredClone(current);
-    },
-  );
-  const adminPublishBookCast = vi.fn(async (_bookId: string, draftId: string) => {
-    if (options.onPublish) {
-      current = await options.onPublish(draftId, current);
-      return structuredClone(current);
-    }
-    const draft = current.draft;
-    if (!draft) throw new ApiError(409, 'conflict', 'draft_changed');
-    const published = { ...draft, id: `published-${++serial}`, stale_reason: null as null };
-    current = {
-      ...current,
-      published,
-      draft: undefined,
-      cast_revision_id: published.id,
-      ready: true,
-      reason: null,
-      outdated_voice_roles: [],
-    };
-    return structuredClone(current);
-  });
+  const preview = vi.fn(async (_book: string, request: RoleRecordingsRequest) => ({ diff_id: request.scope, expires_at: Date.now() + 60000,
+    chapter_count: request.scope === 'chapter' ? 1 : 2, segment_count: 4, estimated_chars: 100, estimates: [], unknown_estimates: 0, same_voice_count: 0 }));
+  const execute = vi.fn(async () => ({ job_id: 'job/1', cast_revision_id: 'cast-2', binding_saved: true }));
   const api = {
-    adminBookCast: vi.fn(async () => structuredClone(current)),
-    adminSuggestBookCast: vi.fn(async () => ({
-      suggested: null,
-      pending: false,
-      source: 'metadata' as const,
-    })),
-    adminBookCastPreviewSample: vi.fn(async () => ({
-      text: '傍晚之前，我会把这封信送到灯塔。',
-      source: 'dialogue' as const,
-    })),
+    adminBookCast, adminSaveBookCastBinding: binding,
+    adminBookCastPreviewSample: vi.fn(async () => ({ text: '同一句台词', source: 'dialogue' })),
     adminPreviewBookCast: vi.fn(async () => new Blob(['preview'], { type: 'audio/mpeg' })),
-    adminSaveBookCastBinding,
-    adminSaveBookCastFallback,
-    adminPublishBookCast,
-    adminSaveBookCast: vi.fn(async () => structuredClone(current)),
-    voices: vi.fn(async () => voices),
+    adminRoleRecordings: { preview, execute },
+    adminAudioJob: vi.fn(async () => ({ status: 'queued' })),
+    adminAiJobs: vi.fn(async () => [{ id: 'analysis-job', current: true, contentVersion: 3, status: 'ready', completedChapters: 3, totalChapters: 3 }]),
+    adminAiJobStatus: vi.fn(async () => ({ latestRevisionId: 'analysis-1', publishedRevisionId: 'analysis-1' })),
+    adminSaveAiResult: vi.fn(async (_id: string, input: { patch: { characters: { id: string; aliases?: string[]; mergeInto?: string }[] } }) => {
+      const patch = input.patch.characters[0]!;
+      current = { ...current, analysis_revision_id: 'analysis-2', characters: current.characters.flatMap((role) =>
+        role.id !== patch.id ? [role] : patch.mergeInto ? [] : [{ ...role, aliases: patch.aliases! }]) };
+      return { characters: current.characters };
+    }),
+    adminPublishBookCast: vi.fn(async () => {
+      current = { ...current, draft: undefined, published: current.draft, cast_revision_id: current.draft!.id, ready: true };
+      return structuredClone(current);
+    }),
+    adminVoiceTags: vi.fn(async () => ({ tags: [], effective: [], inherited: [], added: [], removed: [], revision: 'tags' })),
+    adminVoiceGroups: vi.fn(async () => [{ id: 'group', members: [{ voice_id: 'new' }] }]),
+    adminChapterMedia: { detail: vi.fn(async () => ({ roles: [{ character_id: 'lin', actual_voice_ids: ['lin-v'] }], clips: [] })) },
   } as unknown as PrivateBookshelfApi;
-  const setCurrent = (next: BookCastAdmin) => {
-    current = structuredClone(next);
-  };
-  return {
-    api,
-    adminSaveBookCastBinding,
-    adminSaveBookCastFallback,
-    adminPublishBookCast,
-    setCurrent,
-  };
+  return { api, binding, preview, execute, adminBookCast };
 }
+beforeEach(() => {
+  vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
+});
+afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals(); window.history.replaceState(null, '', '/'); });
 
-const roots: Array<{ root: Root; container: HTMLElement }> = [];
-
-async function renderCast(
-  api: PrivateBookshelfApi,
-  onRegenerate?: (characterId: string | null) => void,
-) {
-  const container = document.createElement('div');
-  document.body.append(container);
-  const root = createRoot(container);
-  roots.push({ root, container });
-  flushSync(() => root.render(<AdminBookCast api={api} book={book} onRegenerate={onRegenerate} />));
-  await findByRole(container, 'heading', { name: '角色配音' });
-  return { container, row: getByRole(container, 'group', { name: '林舟' }) };
-}
-
-async function chooseVoice(
-  container: HTMLElement,
-  role: string,
-  query: string,
-  optionName: RegExp,
-  expected: string,
-) {
-  fireEvent.click(getByRole(container, 'button', { name: `${role}的音色` }));
-  const input = await findByRole(document.body, 'combobox', { name: `搜索${role}的音色` });
-  fireEvent.change(input, { target: { value: query } });
-  const option = await findByRole(document.body, 'option', { name: optionName });
-  fireEvent.mouseDown(option);
-  await waitFor(() =>
-    expect(getByRole(container, 'button', { name: `${role}的音色` }).textContent).toContain(
-      expected,
-    ),
-  );
-}
-
-afterEach(() => {
-  for (const { root, container } of roots.splice(0)) {
-    flushSync(() => root.unmount());
-    container.remove();
+async function selectVoice(group = false) {
+  const picker = within(await screen.findByRole('dialog', { name: '为林舟选择音色' }));
+  if (group) {
+    expect(picker.queryByRole('option', { name: /海棠/ })).toBeNull();
+    fireEvent.click(picker.getByRole('button', { name: '绑定音色组' }));
   }
-  document.body.innerHTML = '';
+  fireEvent.mouseDown(await picker.findByRole('option', { name: group ? /海棠/ : /长河/ }));
+  return within(await screen.findByRole('dialog', { name: '林舟换声' }));
+}
+
+test('stock return target survives a trip through narration detail and ignores the current hash', async () => {
+  const { api } = setup();
+  window.history.replaceState(null, '', '#books/book%2F1/cast/tasks');
+  render(<AdminBookCast api={api} book={book} returnTo='stock' />);
+  expect(screen.getByRole('link', { name: '返回自动准备' })).toHaveProperty('hash', '#audio-jobs');
+  fireEvent.click(await screen.findByRole('button', { name: '旁白详情' }));
+  expect(screen.getByRole('heading', { name: '旁白' })).toBeTruthy();
+  expect(screen.queryByRole('button', { name: '别名与合并' })).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: '全部人物与配音' }));
+  expect(await screen.findByRole('link', { name: '返回自动准备' })).toHaveProperty('hash', '#audio-jobs');
 });
 
-describe('AdminBookCast row workflow', () => {
-  test('paginates roles after searching them and keeps narration on every page', async () => {
-    const extra = Array.from({ length: 32 }, (_, index) => ({
-      ...characters[1]!, id: `role-${index + 1}`, name: `船员${index + 1}`, aliases: [`编号${index + 1}`],
-    }));
-    const { api } = makeApi(cast({ characters: [...characters, ...extra] }));
-    const { container } = await renderCast(api);
-    const list = within(container);
-    expect(list.getByRole('group', { name: '旁白' })).toBeTruthy();
-    expect(list.queryByRole('group', { name: '船员32' })).toBeNull();
-    fireEvent.click(list.getByRole('button', { name: '下一页' }));
-    expect(await list.findByRole('group', { name: '船员32' })).toBeTruthy();
-    expect(list.queryByRole('group', { name: '林舟' })).toBeNull();
-    expect(list.getByRole('group', { name: '旁白' })).toBeTruthy();
-    const search = list.getByRole('searchbox', { name: '搜索角色' });
-    fireEvent.change(search, { target: { value: '编号32' } });
-    await waitFor(() => expect(list.queryByRole('button', { name: '下一页' })).toBeNull());
-    expect(list.getByRole('group', { name: '船员32' })).toBeTruthy();
-    fireEvent.change(search, { target: { value: '' } });
-    expect(await list.findByRole('group', { name: '林舟' })).toBeTruthy();
+test('chapter list deduplicates stable IDs in first appearance order, excludes narration, and opens shared detail', async () => {
+  const { api } = setup();
+  render(<AdminBookCast api={api} book={book} chapterOrdinal={1} chapterCharacters={['qiu', 'lin', 'qiu', 'missing', 'lin']} />);
+  await screen.findByRole('group', { name: '林舟' });
+  const rows = screen.getAllByRole('group');
+  expect(rows.map((row) => row.getAttribute('aria-label'))).toEqual(['小秋', '林舟']);
+  expect(screen.queryByRole('group', { name: '旁白' })).toBeNull();
+  expect(screen.getByRole('link', { name: '全书人物与配音' })).toHaveProperty('hash', '#books/book%2F1/cast/1');
+  expect(screen.queryByRole('searchbox', { name: '搜索角色' })).toBeNull();
+  expect(screen.queryByRole('button', { name: '刷新' })).toBeNull();
+  expect(screen.getByRole('heading', { name: '本章角色' }).closest('section')?.classList.contains('pbs-admin-panel')).toBe(false);
+  const trigger = screen.getByRole('button', { name: '林舟详情' });
+  trigger.focus(); fireEvent.click(trigger);
+  const detail = within(await screen.findByRole('region', { name: '林舟' }));
+  expect(screen.queryByRole('dialog')).toBeNull();
+  expect(screen.queryByRole('group', { name: '小秋' })).toBeNull();
+  await detail.findByText('本章已录音色 闻舟');
+  expect(detail.getByText('其他章节仍使用旧配音')).toBeTruthy();
+  expect(detail.queryByRole('button', { name: '更新已有录音' })).toBeNull();
+  expect(detail.getByRole('button', { name: '人物标签' })).toBeTruthy();
+  fireEvent.click(detail.getByRole('button', { name: '返回本章角色' }));
+  await waitFor(() => expect(document.activeElement).toBe(screen.getByRole('button', { name: '林舟详情' })));
+  expect(api.adminPreviewBookCast).not.toHaveBeenCalled();
+});
+
+test('only the chapter with a different recording shows the old voice, including mixed recordings and narration fallback', async () => {
+  const { api } = setup();
+  vi.mocked(api.adminChapterMedia.detail).mockImplementation(async (_, ordinal) => ({
+    content_version: 3, chapter_ordinal: ordinal, roles: [
+      { character_id: 'lin', name: '林舟', voice_id: 'lin-v', actual_voice_ids: ordinal === 1 ? ['lin-v'] : ['lin-v', 'new'] },
+      { character_id: 'qiu', name: '小秋', voice_id: 'narr', actual_voice_ids: ['narr'] },
+    ],
+  } as ChapterMedia));
+  const chapter = (ordinal: number) => <AdminBookCast api={api} book={book} chapterOrdinal={ordinal} chapterCharacters={['lin', 'qiu']} />;
+  const view = render(chapter(1));
+  await screen.findByText('本章已用闻舟');
+  expect(screen.queryByText(/录音待更新|录音仍用/)).toBeNull();
+  view.rerender(chapter(2));
+  expect(await screen.findByText('录音仍用长河')).toBeTruthy();
+  expect(within(screen.getByRole('group', { name: '小秋' })).queryByText(/录音仍用/)).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: '林舟详情' }));
+  expect(screen.getByText('本章已录音色 闻舟、长河')).toBeTruthy();
+  expect(screen.getByText('录音仍用长河')).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: '更新已有录音' }));
+  await screen.findByRole('dialog', { name: '林舟 · 换声后更新录音' });
+  expect(screen.queryByText(/所选录音已使用当前音色/)).toBeNull();
+  expect(api.adminChapterMedia.detail).toHaveBeenCalledTimes(2);
+});
+
+test('a routed group member is valid even when another chapter has old recordings', async () => {
+  const { api } = setup(cast({ published: { ...cast().published!, assignments: [{ character_id: 'lin', voice_id: 'group' }] } }));
+  vi.mocked(api.adminChapterMedia.detail).mockResolvedValue({ roles: [
+    { character_id: 'lin', name: '林舟', voice_id: 'group', actual_voice_ids: ['new'] },
+  ] } as ChapterMedia);
+  render(<AdminBookCast api={api} book={book} chapterOrdinal={1} chapterCharacters={['lin']} />);
+  fireEvent.click(await screen.findByRole('button', { name: '林舟详情' }));
+  expect(await screen.findByText('本章已录音色 长河')).toBeTruthy();
+  expect(screen.getByText('海棠（音色组）')).toBeTruthy();
+  expect(screen.queryByText(/录音仍用/)).toBeNull();
+  expect(screen.queryByRole('button', { name: '更新已有录音' })).toBeNull();
+});
+
+test('unavailable chapter media never falls back to a book-wide stale flag', async () => {
+  const { api } = setup();
+  vi.mocked(api.adminChapterMedia.detail).mockRejectedValueOnce(new Error('offline'));
+  render(<AdminBookCast api={api} book={book} chapterOrdinal={1} chapterCharacters={['lin']} />);
+  fireEvent.click(await screen.findByRole('button', { name: '林舟详情' }));
+  await screen.findByText('本章录音暂时无法读取');
+  expect(screen.queryByText(/录音仍用|录音待更新|其他章节仍使用/)).toBeNull();
+});
+
+test('longer chapter lists retain search and refresh controls', async () => {
+  const roles = Array.from({ length: 7 }, (_, index) => ({ ...characters[0]!, id: `role-${index}`, name: `船员${index}` }));
+  const { api } = setup(cast({ characters: roles }));
+  render(<AdminBookCast api={api} book={book} chapterOrdinal={1} chapterCharacters={roles.map(({ id }) => id)} />);
+  await screen.findByRole('group', { name: '船员6' });
+  expect(screen.getByRole('button', { name: '刷新' })).toBeTruthy();
+  expect(screen.getByRole('link', { name: '全书人物与配音' })).toHaveProperty('hash', '#books/book%2F1/cast/1');
+  fireEvent.change(screen.getByRole('searchbox', { name: '搜索角色' }), { target: { value: '船员6' } });
+  expect(screen.getAllByRole('group')).toHaveLength(1);
+});
+
+test('a stale chapter cast links to the full book with its chapter source', async () => {
+  const { api } = setup(cast({ published: { ...cast().published!, stale_reason: 'analysis_changed' } }));
+  render(<AdminBookCast api={api} book={book} chapterOrdinal={2} chapterCharacters={['lin']} />);
+  expect(await screen.findByText(/正文或人物分析已更新/)).toBeTruthy();
+  expect(screen.getByRole('link', { name: '全书人物与配音' })).toHaveProperty('hash', '#books/book%2F1/cast/2');
+});
+
+test('row audition stays in place and switching roles aborts the previous request', async () => {
+  const state = setup();
+  const requests: AbortSignal[] = [];
+  vi.mocked(state.api.adminPreviewBookCast).mockImplementation(async (_book, _input, signal) => {
+    requests.push(signal!);
+    return new Promise<Blob>(() => {});
   });
+  render(<AdminBookCast api={state.api} book={book} chapterOrdinal={1} chapterCharacters={['lin', 'qiu']} />);
+  fireEvent.click(await screen.findByRole('button', { name: '试听林舟' }));
+  await waitFor(() => expect(requests).toHaveLength(1));
+  expect(screen.queryByRole('dialog')).toBeNull();
+  expect(within(screen.getByRole('group', { name: '林舟' })).getByRole('button', { name: '停止试听林舟' })).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: '试听小秋' }));
+  await waitFor(() => expect(requests).toHaveLength(2));
+  expect(requests[0]?.aborted).toBe(true);
+  fireEvent.click(screen.getByRole('button', { name: '停止试听小秋' }));
+  expect(requests[1]?.aborted).toBe(true);
+  expect(state.binding).not.toHaveBeenCalled();
+});
 
-  test('displays saving inside the picker, guards repeated clicks and keeps the selected voice on failure', async () => {
-    const pending = Promise.withResolvers<BookCastAdmin>();
-    const { api, adminSaveBookCastBinding } = makeApi(cast(), { onBinding: () => pending.promise });
-    const { container, row } = await renderCast(api);
-    await chooseVoice(container, '林舟', '长河', /长河/, '长河');
-    const picker = within(screen.getByRole('region', { name: '为林舟选择音色' }));
-    const save = picker.getByRole('button', { name: '保存给林舟' });
-    flushSync(() => {
-      fireEvent.click(save);
-      fireEvent.click(save);
-    });
-    const saving = picker.getByRole('button', { name: '正在保存…' });
-    expect(saving).toHaveProperty('disabled', true);
-    expect(saving.getAttribute('aria-busy')).toBe('true');
-    expect(adminSaveBookCastBinding).toHaveBeenCalledTimes(1);
-    pending.reject(new Error('network failure'));
-    expect((await picker.findByRole('alert')).textContent).toContain('保存配音未完成');
-    expect(picker.getByRole('button', { name: '保存给林舟' })).toHaveProperty('disabled', false);
-    expect(within(row).getByRole('button', { name: '林舟的音色' }).textContent).toContain('长河');
-  });
+test('distinguishes missing analysis from an analyzed chapter with no speakers', async () => {
+  const { api } = setup();
+  const view = render(<AdminBookCast api={api} book={book} chapterOrdinal={1} />);
+  expect(await screen.findByText(/本章尚无可用的人物分析/)).toBeTruthy();
+  view.rerender(<AdminBookCast api={api} book={book} chapterOrdinal={2} chapterCharacters={[]} />);
+  expect(await screen.findByText('本章已分析，暂无人物发言。')).toBeTruthy();
+  expect(api.adminPreviewBookCast).not.toHaveBeenCalled();
+});
 
-  test('keeps long alias lists out of the row and still searches every alias', async () => {
-    const data = cast();
-    const aliases = Array.from({ length: 55 }, (_, i) => '曾用名' + (i + 1));
-    data.characters = characters.map((role) => role.id === 'lin' ? { ...role, aliases } : role);
-    const { api } = makeApi(data);
-    const { row, container } = await renderCast(api);
-    expect(row.textContent).toContain('55 个别名');
-    expect(row.textContent).not.toContain('曾用名');
-    fireEvent.change(getByRole(container, 'searchbox', { name: '搜索角色' }), { target: { value: '曾用名55' } });
-    expect(getByRole(container, 'group', { name: '林舟' })).toBe(row);
-    expect(within(container).queryByRole('group', { name: '小秋' })).toBeNull();
-    fireEvent.click(within(row).getByRole('button', { name: '林舟的音色' }));
-    const expand = await findByRole(document.body, 'button', { name: '查看全部 55 个别名' });
-    expect(within(document.body).queryByText('曾用名55')).toBeNull();
-    fireEvent.click(expand);
-    expect((await findByRole(document.body, 'list', { name: '全部别名' })).children).toHaveLength(55);
-    fireEvent.click(expand);
-    await waitFor(() => expect(within(document.body).queryByText('曾用名55')).toBeNull());
-  });
+test('full book searches hidden aliases and cancellation makes no binding or recording writes', async () => {
+  const state = setup();
+  render(<AdminBookCast api={state.api} book={book} />);
+  await screen.findByRole('group', { name: '旁白' });
+  fireEvent.change(screen.getByRole('searchbox', { name: '搜索角色' }), { target: { value: 'Lin Zhou' } });
+  const row = within(screen.getByRole('group', { name: '林舟' }));
+  expect(row.getByText(/Lin Zhou 等 2 个别名/)).toBeTruthy();
+  expect(screen.queryByRole('group', { name: '小秋' })).toBeNull();
+  fireEvent.click(row.getByRole('button', { name: '为林舟换声' }));
+  const confirm = await selectVoice();
+  fireEvent.click(confirm.getByRole('button', { name: '重新选声' }));
+  const picker = within(await screen.findByRole('dialog', { name: '为林舟选择音色' }));
+  fireEvent.click(picker.getByRole('button', { name: '取消' }));
+  expect(state.binding).not.toHaveBeenCalled();
+  expect(state.execute).not.toHaveBeenCalled();
+  expect(screen.getByRole('searchbox', { name: '搜索角色' })).toHaveProperty('value', 'Lin Zhou');
+  expect(row.getByText(/闻舟/)).toBeTruthy();
+});
 
-  test('searches voices and auditions a sibling button without selecting it', async () => {
-    const { api, adminSaveBookCastBinding } = makeApi(cast());
-    const { row } = await renderCast(api);
-    fireEvent.click(within(row).getByRole('button', { name: '林舟的音色' }));
-    const input = await findByRole(document.body, 'combobox', { name: '搜索林舟的音色' });
-    fireEvent.change(input, { target: { value: '长河' } });
-    const option = await findByRole(document.body, 'option', { name: /长河/ });
-    fireEvent.pointerMove(option);
-    fireEvent.pointerEnter(option);
-    expect(within(row).getByRole('button', { name: '林舟的音色' }).textContent).toContain('闻舟');
-    expect(within(row).queryByRole('button', { name: '保存林舟的配音' })).toBeNull();
+test('search combines voice, character traits and effective tag synonyms, then restores the query after editing', async () => {
+  const { api } = setup();
+  const tags = [
+    { id: 'soft', name: '温柔', aliases: ['柔和'], category: '风格', builtin: true, required: false },
+    { id: 'bright', name: '明快', aliases: [], category: '风格', builtin: true, required: false },
+  ];
+  const snapshot = { tags, effective: ['soft'], inherited: ['soft'], added: [], removed: [], revision: 'tags' };
+  vi.mocked(api.adminVoiceTags).mockImplementation(async (target) => target.id === 'qiu' ? snapshot : { ...snapshot, effective: [], inherited: [] });
+  api.adminSaveVoiceTagBindings = vi.fn(async () => ({ ...snapshot, effective: ['bright'], added: ['bright'], removed: ['soft'] }));
+  render(<AdminBookCast api={api} book={book} />);
+  await screen.findByRole('group', { name: '旁白' });
+  const search = screen.getByPlaceholderText('搜索人物、别名、音色或标签');
+  fireEvent.change(search, { target: { value: '闻舟 谨慎' } });
+  expect(screen.getAllByRole('group')).toHaveLength(1);
+  expect(screen.getByRole('group', { name: '林舟' })).toBeTruthy();
+  fireEvent.change(search, { target: { value: '青原 柔和' } });
+  await screen.findByRole('group', { name: '小秋' });
+  expect(screen.getAllByRole('group')).toHaveLength(1);
+  fireEvent.click(screen.getByRole('button', { name: '小秋详情' }));
+  fireEvent.click(screen.getByRole('button', { name: '人物标签' }));
+  expect(screen.getByRole('heading', { name: '小秋的人物标签' })).toBeTruthy();
+  fireEvent.click(await screen.findByRole('button', { name: '温柔', pressed: true }));
+  fireEvent.click(screen.getByRole('button', { name: '明快' }));
+  expect(api.adminSaveVoiceTagBindings).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole('button', { name: '保存人物标签' }));
+  await screen.findByRole('heading', { name: '小秋' });
+  expect(api.adminSaveVoiceTagBindings).toHaveBeenCalledWith({ target: { kind: 'character', id: 'qiu', book_id: book.id, analysis_revision_id: 'analysis-1' },
+    added: ['bright'], removed: ['soft'], revision: 'tags' });
+  expect(screen.getByText('明快')).toBeTruthy();
+  window.history.back();
+  expect(await screen.findByRole('searchbox', { name: '搜索角色' })).toHaveProperty('value', '青原 柔和');
+  expect(screen.queryByRole('group', { name: '小秋' })).toBeNull();
+});
 
-    fireEvent.pointerDown(getByRole(document.body, 'button', { name: '试听候选 · 长河' }));
-    await findByRole(document.body, 'heading', { name: '试听 · 林舟' });
-    expect(api.adminBookCastPreviewSample).toHaveBeenCalledWith(
-      book.id,
-      'lin',
-      expect.any(AbortSignal),
-    );
-    expect(api.adminPreviewBookCast).not.toHaveBeenCalled();
-    expect(within(row).getByRole('button', { name: '林舟的音色' }).textContent).toContain('闻舟');
-    expect(adminSaveBookCastBinding).not.toHaveBeenCalled();
+test('automatic matching shows a searchable comparison without narrowing the set of saved assignments', async () => {
+  const { api, binding } = setup(cast({ published: { ...cast().published!, assignments: [] }, suggested: {
+    ...cast().published!, assignments: [{ character_id: 'lin', voice_id: 'lin-v' }, { character_id: 'qiu', voice_id: 'new' }],
+  } }));
+  render(<AdminBookCast api={api} book={book} />);
+  fireEvent.click(await screen.findByRole('button', { name: '自动匹配' }));
+  expect(screen.getByRole('heading', { name: '自动匹配' })).toBeTruthy();
+  fireEvent.change(screen.getByRole('searchbox'), { target: { value: '长河' } });
+  expect(screen.getByText(/→ 长河/)).toBeTruthy();
+  expect(screen.queryByRole('group', { name: '林舟' })).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: '确认全书配音' }));
+  await screen.findByRole('heading', { name: '人物与配音' });
+  expect(binding.mock.calls.map(([, input]) => input.character_id)).toEqual(['lin', 'qiu']);
+});
 
-    const preview = getByRole(document.body, 'button', { name: '试听' }) as HTMLButtonElement;
-    await waitFor(() => expect(preview.disabled).toBe(false));
-    fireEvent.click(preview);
-    await waitFor(() =>
-      expect(api.adminPreviewBookCast).toHaveBeenCalledWith(
-        book.id,
-        {
-          voice_id: 'v-long',
-          character_id: 'lin',
-          text: '傍晚之前，我会把这封信送到灯塔。',
-        },
-        expect.any(AbortSignal),
-      ),
-    );
-    fireEvent.click(getByRole(document.body, 'button', { name: '关闭' }));
-    await waitFor(() =>
-      expect(queryByRole(document.body, 'heading', { name: '试听 · 林舟' })).toBeNull(),
-    );
-  });
+test('browser back closes the confirmation and then the picker without leaving the role page', async () => {
+  const state = setup();
+  const route = window.location.href;
+  render(<AdminBookCast api={state.api} book={book} chapterOrdinal={1} chapterCharacters={['lin']} />);
+  fireEvent.click(await screen.findByRole('button', { name: '为林舟换声' }));
+  await selectVoice();
+  window.history.back();
+  await screen.findByRole('dialog', { name: '为林舟选择音色' });
+  expect(window.location.href).toBe(route);
+  window.history.back();
+  await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+  expect(window.location.href).toBe(route);
+  expect(state.binding).not.toHaveBeenCalled();
+  expect(state.execute).not.toHaveBeenCalled();
+});
 
-  test('selects a voice with search and keyboard, then saves only that row', async () => {
-    const { api, adminSaveBookCastBinding } = makeApi(cast());
-    const { container, row } = await renderCast(api);
-    expect(within(row).getByRole('link', { name: '重生成林舟的音频' })).toBeTruthy();
+test('future only saves the selected assignment, returns to the original chapter and shows the difference', async () => {
+  const state = setup();
+  render(<AdminBookCast api={state.api} book={book} chapterOrdinal={1} chapterCharacters={['lin']} />);
+  fireEvent.click(await screen.findByRole('button', { name: '为林舟换声' }));
+  const confirm = await selectVoice(true);
+  expect(confirm.getByText(/闻舟 → 海棠/)).toBeTruthy();
+  fireEvent.click(confirm.getByRole('button', { name: '保存配音，不重录' }));
+  await screen.findByText(/林舟的配音已保存/);
+  expect(state.binding).toHaveBeenCalledWith(book.id, { content_version: 3, analysis_revision_id: 'analysis-1', expected_revision_id: 'cast-1', character_id: 'lin', voice_id: 'group' });
+  expect(state.execute).not.toHaveBeenCalled();
+  expect(screen.queryByRole('dialog')).toBeNull();
+  expect(screen.getByText('海棠（音色组）')).toBeTruthy();
+  expect(await screen.findByText('录音仍用闻舟')).toBeTruthy();
+});
 
-    fireEvent.click(within(row).getByRole('button', { name: '林舟的音色' }));
-    const input = await findByRole(document.body, 'combobox', { name: '搜索林舟的音色' });
-    fireEvent.change(input, { target: { value: '长河' } });
-    await findByRole(document.body, 'option', { name: /长河/ });
-    fireEvent.keyDown(input, { key: 'ArrowDown' });
-    fireEvent.keyDown(input, { key: 'Enter' });
+test('confirmed role recording executes once and never separately saves a binding', async () => {
+  const state = setup();
+  render(<AdminBookCast api={state.api} book={book} chapterOrdinal={100} chapterCharacters={['lin']} />);
+  fireEvent.click(await screen.findByRole('button', { name: '林舟详情' }));
+  fireEvent.click(await screen.findByRole('button', { name: '换声试听' }));
+  const confirm = await selectVoice();
+  await confirm.findByText('共 1 章');
+  fireEvent.click(confirm.getByRole('radio', { name: '仅重录本章' }));
+  fireEvent.click(confirm.getByRole('button', { name: '确认换声重录 1 章' }));
+  await screen.findByText(/重录任务已提交/);
+  expect(state.execute).toHaveBeenCalledWith(book.id, { diff_id: 'chapter', confirm: true });
+  expect(state.binding).not.toHaveBeenCalled();
+  expect(state.preview.mock.calls[0]?.[1]).toMatchObject({ chapter_ordinal: 100, character_id: 'lin', voice_id: 'new' });
+  await screen.findByRole('group', { name: '林舟' });
+  expect(screen.getByRole('link', { name: /林舟 · 录音更新/ }).getAttribute('href')).toContain('job%2F1');
+  expect(screen.queryByRole('dialog')).toBeNull();
+});
 
-    await waitFor(() =>
-      expect(within(row).getByRole('button', { name: '保存林舟的配音' })).toBeTruthy(),
-    );
-    const qiu = getByRole(container, 'group', { name: '小秋' });
-    expect(within(qiu).queryByRole('button', { name: /保存/ })).toBeNull();
-    expect(within(row).queryByRole('link', { name: '重生成林舟的音频' })).toBeNull();
-    expect(within(row).getByRole('button', { name: '林舟的音色' }).textContent).toContain('长河');
+test('detail-origin full book changes return to detail, same-voice recording is in more actions', async () => {
+  const state = setup(cast({ outdated_voice_roles: [] }));
+  render(<AdminBookCast api={state.api} book={book} />);
+  fireEvent.click(await screen.findByRole('button', { name: '林舟详情' }));
+  const detail = within(await screen.findByRole('region', { name: '林舟' }));
+  fireEvent.click(detail.getByRole('button', { name: '换声试听' }));
+  const confirm = await selectVoice();
+  fireEvent.click(confirm.getByRole('button', { name: '保存配音，不重录' }));
+  await detail.findByText('长河');
+  expect(detail.queryByRole('button', { name: '用当前配音重录' })).toBeNull();
+  fireEvent.click(detail.getByRole('button', { name: '更多操作' }));
+  fireEvent.click(await detail.findByRole('button', { name: '用当前配音重录' }));
+  await screen.findByRole('dialog', { name: '林舟 · 用相同音色重录' });
+  await waitFor(() => expect(state.preview).toHaveBeenLastCalledWith(book.id, { expected_cast_revision_id: 'cast-2', character_id: 'lin', scope: 'all' }, expect.any(AbortSignal)));
+});
 
-    fireEvent.click(within(row).getByRole('button', { name: '保存林舟的配音' }));
-    await waitFor(() =>
-      expect(adminSaveBookCastBinding).toHaveBeenCalledWith(book.id, {
-        content_version: 3,
-        analysis_revision_id: 'analysis-1',
-        expected_revision_id: 'cast-1',
-        character_id: 'lin',
-        voice_id: 'v-long',
-      }),
-    );
-    await waitFor(() =>
-      expect(within(row).queryByRole('button', { name: '保存林舟的配音' })).toBeNull(),
-    );
-    expect(within(row).getByRole('link', { name: '重生成林舟的音频' })).toBeTruthy();
-    expect(screen.getByText(/林舟的配音已保存/)).toBeTruthy();
-  });
+test('partial on-demand analysis can save an identity change without waiting for the whole book', async () => {
+  const { api } = setup();
+  vi.mocked(api.adminAiJobs).mockResolvedValueOnce([{ id: 'analysis-job', current: true, contentVersion: 3,
+    status: 'ready', completedChapters: 4, totalChapters: 500 } as Awaited<ReturnType<typeof api.adminAiJobs>>[number]]);
+  render(<AdminBookCast api={api} book={book} />);
+  fireEvent.click(await screen.findByRole('button', { name: '林舟详情' }));
+  fireEvent.click(await screen.findByRole('button', { name: '别名与合并' }));
+  const input = await screen.findByRole('textbox', { name: '添加或修改别名' });
+  fireEvent.change(input, { target: { value: '临时别名' } });
+  const save = screen.getByRole('button', { name: '保存别名' });
+  await waitFor(() => expect(save).toHaveProperty('disabled', false));
+  fireEvent.click(save);
+  await screen.findByText('别名已保存。');
+});
 
-  test('keeps other unsaved rows and this row edit on a revision conflict', async () => {
-    const apiState = makeApi(cast(), {
-      onBinding: async () => {
-        throw new ApiError(409, 'conflict', 'cast_changed');
-      },
-    });
-    const { container, row } = await renderCast(apiState.api);
-    await chooseVoice(container, '林舟', '长河', /长河/, '长河');
-    await chooseVoice(container, '小秋', '晚晴', /晚晴/, '晚晴');
-    const qiu = getByRole(container, 'group', { name: '小秋' });
-    expect(within(qiu).getByRole('button', { name: '小秋的音色' }).textContent).toContain('晚晴');
-    expect(within(qiu).getByRole('button', { name: '保存小秋的配音' })).toBeTruthy();
+test('searches one hundred aliases, edits one, removes one and returns through detail without losing the list', async () => {
+  const aliases = Array.from({ length: 100 }, (_, n) => `青舟${n}`);
+  const { api } = setup(cast({ characters: [{ ...characters[0]!, aliases }, characters[1]!] }));
+  window.history.replaceState(null, '', '#books/book%2F1/cast');
+  render(<AdminBookCast api={api} book={book} />);
+  fireEvent.change(await screen.findByRole('searchbox', { name: '搜索角色' }), { target: { value: '林舟' } });
+  fireEvent.click(screen.getByRole('button', { name: '林舟详情' }));
+  fireEvent.click(screen.getByRole('button', { name: '别名与合并' }));
+  fireEvent.change(screen.getByRole('searchbox', { name: '搜索别名' }), { target: { value: '青舟97' } });
+  fireEvent.click(screen.getByRole('button', { name: '编辑别名青舟97' }));
+  const input = screen.getByRole('textbox', { name: '添加或修改别名' });
+  expect(input).toHaveProperty('value', '青舟97');
+  fireEvent.change(input, { target: { value: 'Old Friend, old friend\nAnother Name' } });
+  fireEvent.click(screen.getByRole('button', { name: '移除别名青舟0' }));
+  const save = screen.getByRole('button', { name: '保存别名' });
+  await waitFor(() => expect(save).toHaveProperty('disabled', false));
+  fireEvent.click(save);
+  await screen.findByRole('tab', { name: '别名' });
+  expect(api.adminSaveAiResult).toHaveBeenCalledWith('analysis-job', { baseRevisionId: 'analysis-1', publish: true,
+    expectedCastRevisionId: 'cast-1', expectedDraftRevisionId: null, expectedCompletedChapters: 0,
+    patch: { characters: [{ id: 'lin', aliases: [...aliases.slice(1, 97), 'Old Friend', 'Another Name', ...aliases.slice(98)] }], dialogue: [] } });
+  fireEvent.click(screen.getByRole('tab', { name: '角色合并' }));
+  window.history.back();
+  expect(api.adminSaveAiResult).toHaveBeenCalled();
+});
 
-    fireEvent.click(within(row).getByRole('button', { name: '保存林舟的配音' }));
-    expect((await within(row).findByRole('alert')).textContent).toMatch(/其他管理员更新/);
-    expect(within(row).getByRole('button', { name: '保存林舟的配音' })).toBeTruthy();
-    expect(within(row).getByRole('button', { name: '林舟的音色' }).textContent).toContain('长河');
-    expect(within(qiu).getByRole('button', { name: '小秋的音色' }).textContent).toContain('晚晴');
-    expect(within(qiu).getByRole('button', { name: '保存小秋的配音' })).toBeTruthy();
-    expect(apiState.adminSaveBookCastBinding).toHaveBeenCalledTimes(1);
-  });
+test('alias tabs keep unsaved input, prevent conflicts and merge only after explicit confirmation', async () => {
+  const state = setup();
+  render(<AdminBookCast api={state.api} book={book} chapterOrdinal={1} chapterCharacters={['lin', 'qiu', 'lin']} />);
+  fireEvent.click(await screen.findByRole('button', { name: '林舟详情' }));
+  fireEvent.click(await screen.findByRole('button', { name: '别名与合并' }));
+  const aliasDialog = within(await screen.findByRole('region', { name: '林舟' }));
+  expect(screen.queryByRole('dialog')).toBeNull();
+  const input = aliasDialog.getByRole('textbox', { name: '添加或修改别名' });
+  expect(input).toHaveProperty('value', '');
+  fireEvent.change(input, { target: { value: 'Lin Zhou, Lin Zhou\n秋秋' } });
+  expect(aliasDialog.getByRole('button', { name: '保存别名' })).toHaveProperty('disabled', true);
+  fireEvent.click(aliasDialog.getByRole('tab', { name: '角色合并' }));
+  expect(aliasDialog.getByRole('button', { name: '确认合并人物' })).toHaveProperty('disabled', true);
+  fireEvent.click(aliasDialog.getByRole('tab', { name: /^别名$/ }));
+  expect(aliasDialog.getByRole('textbox', { name: '添加或修改别名' })).toHaveProperty('value', 'Lin Zhou, Lin Zhou\n秋秋');
+  fireEvent.change(aliasDialog.getByRole('textbox', { name: '添加或修改别名' }), { target: { value: '' } });
+  // Headless UI ignores duplicate click events until its focus update completes.
+  await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  fireEvent.click(aliasDialog.getByRole('tab', { name: '角色合并' }));
+  fireEvent.change(await aliasDialog.findByRole('searchbox', { name: '搜索要保留的人物或别名' }), { target: { value: '秋秋' } });
+  fireEvent.click(aliasDialog.getByRole('button', { name: /小秋.*青原/ }));
+  expect(aliasDialog.getByText(/林舟和已保存的别名将归入小秋/)).toBeTruthy();
+  fireEvent.click(aliasDialog.getByRole('button', { name: '确认合并人物' }));
+  const confirm = within(await screen.findByRole('dialog', { name: '确认角色合并' }));
+  expect(confirm.getByText(/保留 小秋 的配音/)).toBeTruthy();
+  expect(state.api.adminSaveAiResult).not.toHaveBeenCalled();
+  fireEvent.click(confirm.getByRole('button', { name: '确认合并' }));
+  await screen.findByRole('group', { name: '小秋' });
+  expect(state.api.adminSaveAiResult).toHaveBeenCalledWith('analysis-job', { baseRevisionId: 'analysis-1', publish: true,
+    expectedCastRevisionId: 'cast-1', expectedDraftRevisionId: null, expectedCompletedChapters: 0,
+    patch: { characters: [{ id: 'lin', mergeInto: 'qiu' }], dialogue: [] } });
+  await waitFor(() => expect(screen.queryByRole('group', { name: '林舟' })).toBeNull());
+  expect(screen.getAllByRole('group', { name: '小秋' })).toHaveLength(1);
+});
 
-  test('saves the first narration as a draft and publishes it with the enable confirmation', async () => {
-    const initial = cast({
-      cast_revision_id: null,
-      ready: false,
-      reason: 'cast_not_published',
-      published: undefined,
-      draft: undefined,
-      outdated_voice_roles: [],
-    });
-    const state = makeApi(initial);
-    const { container } = await renderCast(state.api);
-    await chooseVoice(container, '旁白', '青原', /青原/, '青原');
-    const save = await findByRole(container, 'button', { name: '保存旁白的配音' });
-    fireEvent.click(save);
-    await waitFor(() =>
-      expect(state.adminSaveBookCastBinding).toHaveBeenCalledWith(book.id, {
-        content_version: 3,
-        analysis_revision_id: 'analysis-1',
-        expected_revision_id: null,
-        character_id: null,
-        voice_id: 'v-narr',
-      }),
-    );
-    const enable = await findByRole(container, 'button', { name: '启用分角色朗读' });
-    await waitFor(() => expect((enable as HTMLButtonElement).disabled).toBe(false));
-    fireEvent.click(enable);
-    await findByRole(document.body, 'heading', { name: '启用分角色朗读' });
-    fireEvent.click(getByRole(document.body, 'button', { name: '确认启用' }));
-    await waitFor(() =>
-      expect(state.adminPublishBookCast).toHaveBeenCalledWith(book.id, 'revision-1'),
-    );
-    await findByText(container, /分角色朗读已启用/);
-  });
-
-  test('refreshes the expected revision after conflict and keeps both row edits', async () => {
-    let calls = 0;
-    const initial = cast();
-    const state = makeApi(initial, {
-      onBinding: async (input, current) => {
-        calls += 1;
-        if (calls === 1) throw new ApiError(409, 'conflict', 'cast_changed');
-        return applyBinding(current, input, 'revision-2');
-      },
-    });
-    const { container, row } = await renderCast(state.api);
-    await chooseVoice(container, '林舟', '长河', /长河/, '长河');
-    await chooseVoice(container, '小秋', '晚晴', /晚晴/, '晚晴');
-    state.setCurrent(
-      cast({
-        cast_revision_id: 'cast-2',
-        published: { ...initial.published!, id: 'cast-2' },
-      }),
-    );
-
-    fireEvent.click(within(row).getByRole('button', { name: '保存林舟的配音' }));
-    expect((await within(row).findByRole('alert')).textContent).toMatch(/已读取最新绑定/);
-    expect(state.adminSaveBookCastBinding).toHaveBeenCalledTimes(1);
-    expect(within(row).getByRole('button', { name: '保存林舟的配音' })).toBeTruthy();
-    expect(
-      within(screen.getByRole('group', { name: '小秋' })).getByRole('button', {
-        name: '保存小秋的配音',
-      }),
-    ).toBeTruthy();
-
-    fireEvent.click(within(row).getByRole('button', { name: '保存林舟的配音' }));
-    await waitFor(() =>
-      expect(state.adminSaveBookCastBinding).toHaveBeenLastCalledWith(book.id, {
-        content_version: 3,
-        analysis_revision_id: 'analysis-1',
-        expected_revision_id: 'cast-2',
-        character_id: 'lin',
-        voice_id: 'v-long',
-      }),
-    );
-    expect(state.adminSaveBookCastBinding).toHaveBeenCalledTimes(2);
-  });
-
-  test('saves fallback through the dedicated method without clearing dirty rows', async () => {
-    const state = makeApi(cast());
-    const { container, row } = await renderCast(state.api);
-    await chooseVoice(container, '林舟', '长河', /长河/, '长河');
-    const summary = container.querySelectorAll('summary')[0];
-    expect(summary).toBeTruthy();
-    fireEvent.click(summary!);
-    fireEvent.click(getByRole(container, 'radio', { name: /保持原声/ }));
-    fireEvent.click(await findByRole(container, 'button', { name: '保存换声设置' }));
-    await waitFor(() =>
-      expect(state.adminSaveBookCastFallback).toHaveBeenCalledWith(book.id, {
-        content_version: 3,
-        analysis_revision_id: 'analysis-1',
-        expected_revision_id: 'cast-1',
-        fallback: 'hold',
-      }),
-    );
-    expect(within(row).getByRole('button', { name: '保存林舟的配音' })).toBeTruthy();
-  });
-
-  test('calls the regenerate route target only from the outdated action', async () => {
-    const onRegenerate = vi.fn();
-    const { api } = makeApi(cast({ outdated_voice_roles: [null, 'lin'] }));
-    const { container } = await renderCast(api, onRegenerate);
-    fireEvent.click(await findByRole(container, 'button', { name: '重生成林舟的音频' }));
-    expect(onRegenerate).toHaveBeenCalledWith('lin');
-    fireEvent.click(getByRole(container, 'button', { name: '重生成旁白的音频' }));
-    expect(onRegenerate).toHaveBeenLastCalledWith(null);
-  });
+test('does not silently retry a conflicting binding', async () => {
+  const state = setup();
+  state.binding.mockRejectedValueOnce(new ApiError(409, 'conflict', 'cast_changed'));
+  render(<AdminBookCast api={state.api} book={book} />);
+  fireEvent.click(await screen.findByRole('button', { name: '为林舟换声' }));
+  const confirm = await selectVoice();
+  fireEvent.click(confirm.getByRole('button', { name: '保存配音，不重录' }));
+  await confirm.findByRole('alert');
+  expect(state.binding).toHaveBeenCalledTimes(1);
+  expect(state.execute).not.toHaveBeenCalled();
 });

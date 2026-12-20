@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { backup, DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { createBook, createUser, parseUserInput, updateBook } from '../src/admin.ts';
 import { ReadingFileGc } from '../src/reading-file-gc.ts';
@@ -8,6 +12,54 @@ import { hasReadingFile, saveReadingFile } from '../src/reading-files.ts';
 import { auth, jsonBody, startTestServer } from './helpers.ts';
 
 const rejectionField = ['pass', 'word'].join('');
+
+test('startup removes both legacy cast suggestion cache schemas and preserves book and business data', async (t) => {
+  const app = await startTestServer();
+  t.after(() => app.close());
+  const directory = mkdtempSync(join(tmpdir(), 'pbs-retired-cast-cache-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const { db } = app;
+  assert.equal(db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'ai_cast_suggestions'").get(), undefined);
+  const book = createBook(db, { title: '保留的书籍', chapters: [{ title: '开头', text: '灯亮了。' }] });
+  const reader = createUser(db, parseUserInput({ username: 'migration-reader', [rejectionField]: 'local-migration-reader',
+    access_scope: 'selected', allowed_book_ids: [book.id] }, true));
+  const now = new Date().toISOString();
+  db.prepare('INSERT INTO user_progress (user_id, book_id, chapter, position, updated_at) VALUES (?, ?, 1, 0, ?)')
+    .run(reader.id, book.id, now);
+  db.prepare('INSERT INTO user_cast VALUES (?, ?, ?, ?, 1)').run(reader.id, book.id, 'character', 'voice');
+  db.prepare('INSERT INTO analysis_characters VALUES (?, ?, ?, ?, ?, ?)').run(book.id, 'character', '船长', '[]', 'male', '');
+  db.prepare(`INSERT INTO book_cast_revisions (book_id, state, id, content_hash, content_version, analysis_revision_id,
+    narration_voice_id, assignments_json, fallback, updated_at) VALUES (?, 'published', 'cast', ?, 1, 'analysis', 'voice', '[]', 'sentence', ?)`)
+    .run(book.id, book.contentHash, now);
+  db.prepare('INSERT INTO ai_usage VALUES (?, ?, ?, 10, 5, 15, 1)').run('account', 'model', now.slice(0, 7));
+  const tables = ['books', 'chapters', 'allowed_books', 'user_progress', 'user_cast', 'analysis_characters', 'book_cast_revisions', 'ai_usage'];
+  const snapshot = (database: DatabaseSync) => tables.map(table => database.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all());
+  const expected = snapshot(db);
+
+  for (const withBookId of [false, true]) {
+    await t.test(withBookId ? 'cache with book_id' : 'cache before book_id migration', async (sub) => {
+      const file = join(directory, withBookId ? 'indexed.db' : 'legacy.db');
+      await backup(db, file);
+      const previous = new DatabaseSync(file);
+      try {
+        previous.exec(`CREATE TABLE ai_cast_suggestions (key TEXT PRIMARY KEY, state TEXT NOT NULL,
+          attempts INTEGER NOT NULL, next_at INTEGER NOT NULL, result TEXT, updated_at INTEGER NOT NULL);
+          INSERT INTO ai_cast_suggestions VALUES ('old-ready', 'ready', 1, 0, '[]', 0), ('old-waiting', 'waiting', 2, 0, NULL, 0)`);
+        if (withBookId) {
+          previous.exec('ALTER TABLE ai_cast_suggestions ADD COLUMN book_id TEXT; CREATE INDEX ai_cast_suggestions_book_idx ON ai_cast_suggestions(book_id)');
+          previous.prepare("UPDATE ai_cast_suggestions SET book_id = ? WHERE key = 'old-ready'").run(book.id);
+        }
+      } finally {
+        previous.close();
+      }
+      const upgraded = await startTestServer({ PBS_DB_PATH: file });
+      sub.after(() => upgraded.close());
+      assert.deepEqual(upgraded.db.prepare("SELECT name FROM sqlite_schema WHERE tbl_name = 'ai_cast_suggestions'").all(), []);
+      assert.deepEqual(snapshot(upgraded.db), expected);
+      assert.deepEqual(upgraded.db.prepare('PRAGMA foreign_key_check').all(), []);
+    });
+  }
+});
 
 test('permanent removal checks permission and current identity, then removes only the selected book and releases unshared files', async (t) => {
   const app = await startTestServer();
@@ -36,8 +88,6 @@ test('permanent removal checks permission and current identity, then removes onl
   progress.run(reader.id, survivor.id, new Date().toISOString());
   db.prepare('INSERT INTO user_cast VALUES (?, ?, ?, ?, 1)').run(reader.id, book.id, 'character', 'voice');
   db.prepare('INSERT INTO analysis_characters VALUES (?, ?, ?, ?, ?, ?)').run(book.id, 'character', '船长', '[]', 'male', '');
-  db.prepare(`INSERT INTO ai_cast_suggestions (key, state, attempts, next_at, result, updated_at, book_id)
-    VALUES ('book-suggestion', 'ready', 1, 0, '[]', 0, ?)`).run(book.id);
   const path = `/api/admin/books/${book.id}/delete-permanently`;
   const payload = { title: book.title, expected_current_version: 2, expected_content_hash: book.contentHash };
   const remove = (token: string, body = payload) => app.request(path, auth(token, jsonBody(body)));
@@ -52,7 +102,7 @@ test('permanent removal checks permission and current identity, then removes onl
   assert.deepEqual(await (await remove(admin)).json(), { ok: true });
   assert.equal((await remove(admin)).status, 404);
   for (const table of ['chapters', 'reading_files', 'txt_book_versions', 'allowed_books', 'book_group_memberships',
-    'user_progress', 'user_cast', 'analysis_characters', 'ai_cast_suggestions']) {
+    'user_progress', 'user_cast', 'analysis_characters']) {
     assert.equal(db.prepare(`SELECT 1 FROM ${table} WHERE book_id = ?`).get(book.id), undefined, table);
   }
   assert.ok(db.prepare("SELECT 1 FROM audit_log WHERE target = ? AND action = 'admin.book.delete_permanent'").get(book.id));

@@ -9,6 +9,7 @@ import { writeEpubZip } from '../src/epub-zip.ts';
 import { readerEpub } from '../src/reader-epub.ts';
 import { saveReadingFile } from '../src/reading-files.ts';
 import { compileChapterPlan, hasGeneratedHeading, pageParts, resolveExactPart } from '../src/tts/reading-plan.ts';
+import type { ExpressionRange } from '../src/tts/expression.ts';
 import type { ReadingPart } from '../src/tts/reading-plan.ts';
 
 const sentence = '我看到你说的那个广告牌了。';
@@ -196,6 +197,309 @@ const pronunciation = (
   origin?: string,
   replacement: string | null = null,
 ) => ({ source, start, end: start + original.length, original, pinyin, origin, replacement });
+
+const soft = { volume: 'soft' } as const;
+const shout = { delivery: 'shout' } as const;
+const line = (start: number, end: number, characterId: string | null = 'a') => ({ start, end, characterId });
+
+test('dialogue expression preserves UTF-16 evidence before and after speech, never on the heading or narrator', () => {
+  const text = '𠀀悄声问：“暗号呢？”“灯灭了！”她压低声音。';
+  const question = text.indexOf('“');
+  const answer = text.indexOf('“灯');
+  const after = text.indexOf('她');
+  const beforeEvidence = { start: 2, end: 5 };
+  const afterEvidence = { start: after + 1, end: after + 5 };
+  const { parts } = compileChapterPlan({
+    title: text,
+    heading: true,
+    text,
+    dialogue: [line(question, answer), line(answer, after, 'b')],
+    expressions: [
+      { start: 0, end: question, expression: shout },
+      { start: question + 1, end: answer - 1, expression: { delivery: 'whisper' }, evidence: [beforeEvidence] },
+      {
+        start: answer + 1,
+        end: after - 1,
+        expression: { volume: 'soft', delivery: 'shout' },
+        evidence: [afterEvidence, { start: 1, end: 2 }, afterEvidence, { start: 0, end: text.length + 1 }],
+      },
+      { start: after, end: text.length, expression: shout },
+    ],
+  });
+  const body = parts.filter((p) => p.source === 'text');
+  assertCoverage(text, body);
+  assert.deepEqual(slices(text, body), ['𠀀悄声问：', '“暗号呢？”', '“灯灭了！”', '她压低声音。']);
+  assert.deepEqual(
+    body.map((p) => p.character_id),
+    [null, 'a', 'b', null],
+  );
+  assert.deepEqual(
+    body.map((p) => p.expression),
+    [undefined, { delivery: 'whisper' }, soft, undefined],
+  );
+  assert.deepEqual(
+    body.map((p) => p.expressionEvidence),
+    [undefined, [beforeEvidence], [afterEvidence], undefined],
+  );
+  for (const part of parts) {
+    if (part.character_id) assert.equal(part.expressionOrigin, 'ai');
+    else assert.ok(!('expression' in part || 'expressionEvidence' in part || 'expressionOrigin' in part));
+  }
+});
+
+test('dialogue expression tolerates quotes on either range and keeps punctuation with adjacent same-role lines', () => {
+  for (const [left, right] of [
+    ['“', '”'],
+    ['「『', '』」'],
+    ['"', '"'],
+    ['“ ', ' ”'],
+    ['“……', '”'],
+  ]) {
+    const text = `${left}别动${right}${left}快走${right}`;
+    const mid = text.length / 2;
+    const inner = [line(left.length, mid - right.length), line(mid + left.length, text.length - right.length)];
+    const outer = [line(0, mid), line(mid, text.length)];
+    for (const [dialogue, ranges] of [
+      [outer, inner],
+      [inner, outer],
+    ]) {
+      const plan = compileChapterPlan({
+        title: '',
+        text,
+        dialogue,
+        expressions: ranges.map(({ start, end }, i) => ({ start, end, expression: i ? shout : soft })),
+      });
+      assertCoverage(text, plan.parts);
+      assert.deepEqual(
+        slices(text, plan.parts),
+        dialogue.map(({ start, end }) => text.slice(start, end)),
+      );
+      assert.deepEqual(
+        plan.parts.map((p) => p.expression),
+        [soft, shout],
+      );
+    }
+  }
+  const text = '“灯灭了！”';
+  const { parts } = compileChapterPlan({
+    title: '',
+    text,
+    dialogue: [line(0, text.length)],
+    expressions: [{ start: 1, end: 4, expression: soft }],
+  });
+  assert.deepEqual(slices(text, parts), [text]);
+  assert.deepEqual(parts[0].expression, soft);
+});
+
+test('dialogue expression rejects a whole range crossing speakers, narration, unknown or conflicting attribution', () => {
+  const text = '甲乙丙丁戊己';
+  for (const dialogue of [
+    [],
+    [line(0, 6, null)],
+    [line(0, 3), line(3, 6, 'b')],
+    [line(0, 2), line(4, 6)],
+    [line(0, 6), line(2, 4, 'b')],
+    [line(0, 6), line(2, 4, null)],
+  ]) {
+    const input = { title: '', text, dialogue };
+    const expressions: ExpressionRange[] = [
+      { start: 0, end: 6, expression: soft },
+      { start: 1, end: 5, expression: shout, origin: 'manual' },
+      { start: 2, end: 4, expression: soft },
+    ];
+    assert.deepEqual(compileChapterPlan({ ...input, expressions }), compileChapterPlan(input));
+  }
+});
+
+test('manual overrides, explicit clears and equal-priority conflicts are local and order independent', () => {
+  const text = '甲乙丙丁戊己庚辛壬癸';
+  const evidence = [{ start: 0, end: 1 }];
+  const expressions: ExpressionRange[] = [
+    { start: 0, end: 9, expression: soft, evidence },
+    { start: 1, end: 4, expression: shout, origin: 'ai' },
+    { start: 2, end: 5, expression: { speed: 'slow' }, origin: 'manual' },
+    { start: 6, end: 7, expression: {}, origin: 'manual' },
+    { start: 7, end: 8, expression: { volume: 'invalid' } as never, origin: 'manual' },
+    { start: 8, end: 9, expression: {} },
+  ];
+  const input = { title: '', text, dialogue: [line(0, 10)] };
+  const plan = compileChapterPlan({ ...input, expressions });
+  assert.deepEqual(compileChapterPlan({ ...input, expressions: [...expressions].reverse() }), plan);
+  assertCoverage(text, plan.parts);
+  assert.deepEqual(slices(text, plan.parts), ['甲', '乙', '丙丁戊', '己', '庚', '辛壬', '癸']);
+  assert.deepEqual(
+    plan.parts.map((p) => p.expression),
+    [soft, { emotion: 'calm' }, { speed: 'slow' }, soft, undefined, soft, { emotion: 'calm' }],
+  );
+  assert.equal(plan.parts[2].expressionOrigin, 'manual');
+  for (const part of plan.parts) {
+    assert.deepEqual(part.expressionEvidence, part.expression?.volume === 'soft' ? evidence : undefined);
+    assert.equal(part.sentence_start, 0);
+  }
+});
+
+test('manual natural keeps its exact editable range between unmarked lines and restores AI on removal', () => {
+  const text = '“等我”“别动”“再走”';
+  const input = { title: '', text, dialogue: [line(0, 4), line(4, 8), line(8, 12)] };
+  const ai: ExpressionRange = { start: 5, end: 7, expression: soft, evidence: [{ start: 1, end: 3 }] };
+  const clear: ExpressionRange = { start: 4, end: 8, expression: {}, origin: 'manual' };
+  for (const expressions of [[clear], [ai, clear], [clear, ai]]) {
+    const plan = compileChapterPlan({ ...input, expressions });
+    assert.deepEqual(slices(text, plan.parts), ['“等我”', '“别动”', '“再走”']);
+    assert.deepEqual(
+      plan.parts.map((p) => p.expressionOrigin),
+      ['default', 'manual', 'default'],
+    );
+    const edited = resolveExactPart(plan, textRange(clear.start, clear.end))!;
+    assert.equal(edited.expression, undefined);
+    assert.equal(edited.expressionEvidence, undefined);
+    assert.equal(edited.sentence_start, 0);
+  }
+  const restored = compileChapterPlan({ ...input, expressions: [ai] });
+  const part = resolveExactPart(restored, textRange(clear.start, clear.end))!;
+  assert.equal(part.expressionOrigin, 'ai');
+  assert.deepEqual(part.expression, soft);
+  assert.deepEqual(part.expressionEvidence, ai.evidence);
+});
+
+test('manual edits stay independently removable when the adjacent AI value sounds identical', () => {
+  const text = '甲乙丙丁戊己';
+  const evidence = [{ start: 1, end: 2 }];
+  const { parts } = compileChapterPlan({
+    title: '',
+    text,
+    dialogue: [line(0, 6)],
+    expressions: [
+      { start: 0, end: 6, expression: soft, evidence },
+      { start: 2, end: 4, expression: soft, origin: 'manual' },
+    ],
+  });
+  assert.deepEqual(slices(text, parts), ['甲乙', '丙丁', '戊己']);
+  assert.deepEqual(
+    parts.map((p) => p.expressionOrigin),
+    ['ai', 'manual', 'ai'],
+  );
+  assert.deepEqual(
+    parts.map((p) => p.expressionEvidence),
+    [evidence, undefined, evidence],
+  );
+});
+
+test('compatible expressions merge without moving sentence, role or evidence boundaries', () => {
+  const text = '甲乙丙丁。戊己庚辛';
+  const first = { start: 0, end: 1 };
+  const second = { start: 2, end: 3 };
+  const third = { start: 5, end: 6 };
+  const { parts } = compileChapterPlan({
+    title: '',
+    text,
+    dialogue: [line(0, 2), line(2, 7), line(7, 9, 'b')],
+    expressions: [
+      { start: 2, end: 5, expression: soft, evidence: [second] },
+      { start: 0, end: 2, expression: { ...soft, emotion: 'neutral' }, evidence: [first] },
+      { start: 1, end: 3, expression: soft, evidence: [second, first] },
+      { start: 5, end: 7, expression: soft, evidence: [third] },
+      { start: 7, end: 9, expression: soft },
+    ],
+  });
+  assert.deepEqual(slices(text, parts), ['甲乙丙丁。', '戊己', '庚辛']);
+  assert.deepEqual(
+    parts.map((p) => p.expressionEvidence),
+    [[first, second], [third], undefined],
+  );
+  assert.deepEqual(
+    parts.map((p) => p.sentence_start),
+    [0, 5, 5],
+  );
+  assert.deepEqual(
+    parts.map((p) => p.character_id),
+    ['a', 'a', 'b'],
+  );
+  assert.ok(parts.every((p) => p.expression?.volume === 'soft'));
+});
+
+test('invalid expression edges never split a grapheme, displace a pronunciation or break a protected name', () => {
+  const text = '甲𠀀👩🏽‍🚀e\u0301曾牛张三丰乙';
+  const name = text.indexOf('曾');
+  const mark = pronunciation('text', name, '曾牛', ['zeng1', 'niu2'], 'manual');
+  const input = {
+    title: '',
+    text,
+    dialogue: [line(0, text.length)],
+    pronunciations: [mark],
+    protected_ranges: [textRange(name + 2, name + 5)],
+  };
+  const baseline = compileChapterPlan(input);
+  assert.deepEqual(baseline.parts[0].pronunciations, [mark]);
+  for (const edge of [-1, 0.5, 2, 5, name - 1, name + 1, name + 3, text.length + 1]) {
+    const expressions = [
+      { start: 0, end: edge, expression: soft },
+      { start: edge, end: text.length, expression: shout },
+    ];
+    const actual = compileChapterPlan({ ...input, expressions });
+    assert.deepEqual(actual.parts, baseline.parts);
+    if (edge === name + 1 || edge === name + 3) {
+      assert.ok(actual.diagnostics.some(d => d.code === 'expression_boundary_conflict'));
+    } else assert.deepEqual(actual.diagnostics, baseline.diagnostics);
+  }
+  const expressions = [{ start: name, end: name + 5, expression: soft }];
+  const { parts } = compileChapterPlan({ ...input, expressions });
+  assertCoverage(text, parts);
+  assert.deepEqual(slices(text, parts), [text.slice(0, name), '曾牛张三丰', '乙']);
+  assert.deepEqual(parts[1].pronunciations, [mark]);
+  assert.deepEqual(parts[1].expression, soft);
+});
+
+test('long dialogue inherits expression through code-point and fits splits, then resets before the next clip', () => {
+  const text = '前文。' + '甲'.repeat(238) + '𠀀曾牛乙，' + '丙'.repeat(260) + '尾声。';
+  const start = 3;
+  const end = text.indexOf('尾声');
+  const evidence = [{ start: end, end: end + 2 }];
+  const mark = pronunciation('text', text.indexOf('曾'), '曾牛', ['zeng1', 'niu2'], 'manual');
+  const input = {
+    title: '',
+    text,
+    dialogue: [line(start, text.length)],
+    pronunciations: [mark],
+    expressions: [{ start, end, expression: soft, evidence }],
+  };
+  let rejected = 0;
+  const plan = compileChapterPlan({
+    ...input,
+    fits(part, value) {
+      assert.equal(value, text.slice(part.start, part.end));
+      if (part.start < start || part.start >= end) {
+        assert.deepEqual(part.expression, part.start < start ? undefined : { emotion: 'calm' });
+        return true;
+      }
+      assert.ok(part.end <= end);
+      assert.deepEqual(part.expression, soft);
+      assert.equal(part.expressionOrigin, 'ai');
+      assert.deepEqual(part.expressionEvidence, evidence);
+      assert.ok(part.end !== mark.end - 1 && part.start !== mark.start + 1);
+      if ([...value].length <= 100) return true;
+      rejected++;
+      return false;
+    },
+  });
+  assert.ok(rejected > 0);
+  assertCoverage(text, plan.parts, 100);
+  assert.deepEqual(
+    plan.parts.flatMap((p) => p.pronunciations),
+    [mark],
+  );
+  assert.equal(plan.parts.at(-1)!.start, end);
+  for (const part of plan.parts.slice(1, -1)) {
+    assert.equal(part.sentence_start, start);
+    assert.deepEqual(part.expression, soft);
+    assert.deepEqual(part.expressionEvidence, evidence);
+    assert.equal(resolveExactPart(plan, part), part);
+  }
+  assert.deepEqual(pageParts(plan, textRange(start, end)).parts, plan.parts.slice(1, -1));
+  assert.throws(() => compileChapterPlan({ ...input, fits: (p) => !p.pronunciations.length }), {
+    code: 'unsplittable',
+  });
+});
 
 test('A2/A3 keeps positional annotations independent and rejects unsafe substitutions', () => {
   const text = '曾牛曾经来过这里，望着眼前的重重迷雾。';

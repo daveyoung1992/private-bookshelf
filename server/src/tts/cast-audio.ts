@@ -46,6 +46,14 @@ export class CastAudio {
     this.#router = router;
   }
 
+  #previousVoiceId(key: SharedAudioKey, roleKey: string, request: ManagedSpeakRequest): string | undefined {
+    // Exclusions belong to replacement jobs. Leave their member selection to the router.
+    if (!request.voiceId.startsWith('group:') || request.bookId !== key.book_id || request.keepVoice || request.excludedVoiceId) {
+      return undefined;
+    }
+    return this.#store.previousChapterVoiceId(key, roleKey);
+  }
+
   async renderJob(request: AudioJobRenderRequest): Promise<AudioJobRenderResult> {
     if (request.replacement) return this.#renderReplacement(request, request.replacement);
     const { anchor, role, signal, beforeAttempt, beforeCommit } = request;
@@ -73,6 +81,8 @@ export class CastAudio {
       } };
     let audio: ManagedSynthesisResult | undefined;
     try {
+      // Only a current pin can constrain a racing commit or trigger a chapter replacement.
+      if (!pinned && !request.voiceIndependent) routing.preferredVoiceId = this.#previousVoiceId(anchor, roleKey, request);
       audio = await this.#router.speak(routing);
       signal.throwIfAborted();
       const actualVoiceId = audio.actualVoiceId;
@@ -169,7 +179,7 @@ export class CastAudio {
         finally { ready.release(); }
       }
       const pinned = this.#store.chapterVoice(key, roleKey)?.actual_voice_id;
-      const preferredVoiceId = pinned ?? request.preferredVoiceId;
+      const preferredVoiceId = pinned ?? request.preferredVoiceId ?? this.#previousVoiceId(key, roleKey, request);
       const keepVoice = !!pinned || !!request.keepVoice;
       let beforeAttemptSeen = false;
       const routing: ManagedSpeakRequest = {

@@ -11,6 +11,7 @@ import { createUser, parseUserInput } from '../../../server/src/admin.ts';
 import { buildSineWav } from '../../../server/src/tts/wav.ts';
 import { finishTtsAttempt, insertTtsAttempt } from '../../../server/src/tts/tts-quota.ts';
 import { launchBrowser } from './_launch.mjs';
+import { openAdminSetting, openVoiceGroups } from './_admin-navigation.mjs';
 
 const shelf = new URL('/readest/', process.env.PBS_READER_ORIGIN || 'http://127.0.0.1:3001');
 const directory = await mkdtemp(join(tmpdir(), 'pbs-tts-browser-'));
@@ -66,8 +67,7 @@ async function login(username, passphrase, viewport, locale) {
 try {
   const admin = await login('admin', 'dev-admin-change-me', { width: 1180, height: 900 }, 'zh-CN');
   await admin.getByRole('link', { name: '后台管理（书籍 / 用户）' }).click();
-  const sidebar = admin.getByRole('navigation', { name: '后台导航' });
-  const go = (name) => sidebar.getByRole('link', { name, exact: true }).click();
+  const setting = (name) => openAdminSetting(admin, name);
   const link = (name) => admin.getByRole('link', { name, exact: true });
   const button = (name) => admin.getByRole('button', { name, exact: true });
   const hideDirect = async (label) => {
@@ -77,33 +77,40 @@ try {
     await button('确认限制音色为组内使用').click();
     await admin.getByText('音色可见性已保存。', { exact: true }).waitFor();
   };
-  await go('TTS 供应商');
+  await setting('合成供应商');
   await link('管理 主供应商').click();
   await hideDirect('主音色');
-  await go('音色与分组');
+  await openVoiceGroups(admin);
   await link('新建音色组').click();
   await admin.getByLabel('组名', { exact: true }).fill('暖声组合');
   await admin.getByLabel('语言', { exact: true }).fill('zh-CN');
   await admin.getByRole('combobox', { name: /分组路由/ }).selectOption('order');
-  await admin.getByRole('option', { name: /主音色/ }).click();
-  await button('添加候选').click();
-  await admin.getByRole('option', { name: /备用音色/ }).click();
-  await button('添加候选').click();
+  await button('加入 主音色 · 主供应商').click();
+  await button('加入 备用音色 · 备用供应商').click();
   const [create] = await Promise.all([
     admin.waitForResponse((response) => response.url() === `${api}/api/admin/tts/groups` && response.request().method() === 'POST'),
     button('保存音色组').click(),
   ]);
   assert.equal(create.status(), 201);
   const { group } = await create.json();
+  await button('返回音色组列表').click();
+  await link('编辑 暖声组合').waitFor();
   const preview = admin.waitForResponse(response => response.url() === `${api}/api/admin/tts/preview` && response.request().method() === 'POST');
   await button('试听 暖声组合').click();
   assert.equal((await preview).status(), 200);
   assert.equal(await admin.locator('audio[controls]').count(), 0);
   assert.deepEqual(upstreamPaths, ['/primary/api/synthesis', '/backup/api/synthesis']);
-  await go('TTS 用量');
+  await setting('语音用量与额度');
+  await link('主供应商').click();
   await admin.getByText(/5 小时/).first().waitFor();
-
-  await admin.getByRole('row', { name: /备用供应商.*暖声组合.*成功/ }).first().waitFor();
+  await link('返回').click();
+  await link('调用明细').click();
+  await link('备用音色 · 成功').click();
+  const detail = (name, value) => admin.locator('dt').filter({ hasText: new RegExp(`^${name}$`) })
+    .locator('xpath=following-sibling::dd').filter({ hasText: new RegExp(`^${value}$`) });
+  await detail('实际账号', '备用供应商').waitFor();
+  await detail('音色组', '暖声组合').waitFor();
+  await admin.getByText('成功', { exact: true }).waitFor();
   await admin.screenshot({ path: '/tmp/pbs-managed-tts-usage.png', fullPage: true });
 
   const reader = await login('voice-reader', readerPassword, { width: 850, height: 680 }, 'en-US');
@@ -113,7 +120,7 @@ try {
   await settings.getByRole('button', { name: '试听 备用音色', exact: true }).waitFor();
   assert.equal(await settings.getByRole('button', { name: '试听 主音色', exact: true }).count(), 0);
   await settings.getByRole('button', { name: '关闭', exact: true }).click();
-  await go('TTS 供应商');
+  await setting('合成供应商');
   await link('管理 备用供应商').click();
   await hideDirect('备用音色');
   await reader.getByRole('link', { name: /^示例 · 小王子风格短章/ }).click();
@@ -139,14 +146,23 @@ try {
   insertTtsAttempt(db, { id: attemptId, accountId: 'backup', voiceId: 'backup-voice', groupId: group.id,
     bookId, provider: 'qwen', userId, chars: 17 }, now, true);
   finishTtsAttempt(db, attemptId, 'uncertain', 'timeout', now + 1);
-  await go('TTS 用量');
+  await setting('语音用量与额度');
+  await link('调用明细').click();
   await admin.getByRole('combobox', { name: /^书籍/ }).selectOption(`value:${bookId}`);
-  const unknown = admin.getByRole('row', { name: /17.*结果未知/ });
-  await unknown.waitFor();
+  const unknown = admin.getByRole('link', { name: '备用音色 · 结果未知', exact: true })
+    .and(admin.locator(`a[href$="/${attemptId}"]`));
+  await unknown.getByText(/17 字符/).waitFor();
   assert.equal(await unknown.getByRole('button', { name: '结清', exact: true }).count(), 0);
   assert.equal(await unknown.getByRole('button', { name: '批准重发', exact: true }).count(), 0);
   assert.equal(await admin.getByRole('combobox', { name: /^对账状态/ }).count(), 0);
   assert.equal(await admin.getByRole('columnheader', { name: '对账', exact: true }).count(), 0);
+  await unknown.click();
+  await admin.getByRole('heading', { name: '调用详情', level: 1, exact: true }).waitFor();
+  await detail('请求编号', attemptId).waitFor();
+  await detail('请求字符', '17').waitFor();
+  await admin.getByText('结果未知', { exact: true }).waitFor();
+  assert.equal(await button('结清').count(), 0);
+  assert.equal(await button('批准重发').count(), 0);
   assert.deepEqual([...origins].sort(), [api, shelf.origin].sort());
   assert.deepEqual(errors.filter((message) => !message.startsWith('Transition was aborted')), []);
   console.log('[tts] PASS: visibility, group setup, quota window, fallback, account attribution, uncertain status and Reader speech');

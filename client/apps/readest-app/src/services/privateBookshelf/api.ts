@@ -18,13 +18,13 @@ import { PCM_STREAM_FORMAT } from './types';
 import type {
   AnalysisResult, Book, Capabilities, CastBinding, Chapter, ChapterRef,
   AccessPreview, AccessSettings, AdminBook, AdminBookContent, AdminUser, BookCategory, BookDeletionInput, BookGroup, CleanupProfile, CleanupProfileInput,
-  AiAccount, AiAccountConfig, AiAccountConfigInput, AiBookPolicy, AiCatalogAccount, AiJob, AiJobAction, AiJobDetail, AiModel, AiModelInput, AiProbe, AiRevision, AiSettings,
+  AiAccount, AiAccountConfig, AiAccountConfigInput, AiBookPolicy, AiCatalogAccount, AiJob, AiJobAction, AiJobDetail, AiModel, AiModelInput, AiProbe, AiRevision, AiSettings, AiUsageCall, AiUsageCallsPage,
   AudioCleanupResult, AudioInventoryItem, AudioJob, AudioJobAction, AudioJobScope, AudioStorage, AuditFilters, AuditPage,
   BookAudioPage, BookCastActivity, BookCastAdmin, BookCastAvailability, BookCastBindingInput, BookCastDraftInput, BookCastPlan, BookCastPlanInput, BookCastRangeInput, BookCastRegeneration,
   EpubImportPreview, ImportedBook, ProviderUsageConfig, ProviderUsageConfigInput, ProviderUsageSnapshot,
   PublicUser, ReaderStatePatch, ReaderStateSnapshot, SpeakOptions, SpeechPlan, SpeechPlanInput, TxtCleanupRule, TxtImportPreview, TxtPreviewSettings, Voice,
   TtsAccount, TtsAccountConfig, TtsAccountConfigInput, TtsManagedUsage, TtsVisibility, TtsVoiceConfigInput, TtsVoiceCreate, TtsVoiceGroup, TtsVoiceGroupDraft,
-  VirtualPart,
+  TtsTag, TtsTagBindings, TtsTagBindingsInput, TtsTagTarget, VirtualPart,
 } from './types';
 
 export type ReadingProgress = {
@@ -55,13 +55,28 @@ export class ApiError extends Error {
   }
 }
 
-function abortableDelay(ms: number, signal: AbortSignal): Promise<void> {
+export function abortableDelay(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
     signal.throwIfAborted();
     const onAbort = () => { clearTimeout(timer); reject(signal.reason); };
     const timer = setTimeout(() => { signal.removeEventListener('abort', onAbort); resolve(); }, ms);
     signal.addEventListener('abort', onAbort, { once: true });
   });
+}
+
+export type AdminPreviewAudio = Blob & { actualVoiceLabel?: string };
+
+async function readAdminPreviewAudio(response: Response): Promise<AdminPreviewAudio> {
+  const audio = await response.blob();
+  const header = response.headers.get('X-PBS-Preview-Voice-Label');
+  if (!header) return audio;
+  try {
+    const actualVoiceLabel = decodeURIComponent(header).trim();
+    return actualVoiceLabel ? Object.assign(audio, { actualVoiceLabel }) : audio;
+  } catch (error) {
+    if (error instanceof URIError) return audio;
+    throw error;
+  }
 }
 
 const PCM_STREAM_PATH = '/api/tts/stream';
@@ -109,6 +124,16 @@ export type PlaybackSessionCreateResponse = {
   plan_revision_id?: string; manifest_id?: string;
 };
 export type PlaybackProcessState = { state: string; process_generation: string };
+export type BookCastPreparation = { ready: boolean; state: 'ready' | 'preparing' | 'unavailable' };
+
+async function readBookCastPreparation(response: Response): Promise<BookCastPreparation> {
+  const result: BookCastPreparation | null = await response.json().catch(() => null);
+  if (!result || !['ready', 'preparing', 'unavailable'].includes(result.state) ||
+      result.ready !== (result.state === 'ready')) {
+    throw new ApiError(502, 'invalid cast preparation response');
+  }
+  return result;
+}
 
 function speechBody(options: SpeakOptions): Record<string, unknown> {
   const body: Record<string, unknown> = {
@@ -135,7 +160,7 @@ async function apiError(response: Response, operation: string, path = ''): Promi
   const readerState = /^\/api\/me\/books\/[^/]+\/reader-state$/u.test(path);
   const codeResponse = path.includes('/playback-sessions') || path.includes('/listening-processes/') || path.startsWith('/api/admin/ai/') || path.startsWith('/api/admin/tts/') || readerState ||
     path === '/api/tts/speak' || path === PCM_STREAM_PATH || /\/book-cast(?:\/|$)/.test(path) ||
-    /^\/api\/books\/[^/]+\/speech-plan$/u.test(path);
+    /^\/api\/books\/[^/]+\/(?:speech-plan|cast\/prepare)$/u.test(path);
   const epubUpload = path === '/api/admin/epub-imports' && response.status === 422;
   const missingBook = response.status === 404 && (path.startsWith('/api/books/') || path.startsWith('/api/me/books/'));
   if (response.status === 409 || missingBook || epubUpload || codeResponse) {
@@ -169,7 +194,18 @@ function sessionFromResponse(body: SessionResponse, loginId?: string): Session {
   };
 }
 
+type ChapterReprocessStatus = {
+  chapters?: { ordinal: number; changes: { added?: number; reassigned?: number; unresolved?: number;
+    reuse?: number; replace?: number; missing?: number } | null }[];
+  id: string; status: string; start: number; end: number; mode: string; completed: number; error: string | null;
+};
+
+import { createAdminChapterMedia } from './adminChapterMedia';
+import { createAdminRoleRecordings } from './adminRoleRecordings';
+
 export class PrivateBookshelfApi {
+  readonly adminChapterMedia = createAdminChapterMedia(this.request.bind(this));
+  readonly adminRoleRecordings = createAdminRoleRecordings(this.request.bind(this));
   private readonly host: HostConfig;
   private readonly readSession: () => Session | null;
   private loginId?: string;
@@ -241,7 +277,8 @@ export class PrivateBookshelfApi {
     // temporary ApiError; non-retryable responses pass straight through.
     const send = async (): Promise<Response> => {
       session = authenticated ? this.getSession() : null;
-      if (authenticated && !session && (this.loginId || this.stored)) {
+      if (authenticated && !session && (this.loginId || this.stored ||
+        path === '/api/admin/tts/tags' || path === '/api/admin/tts/tags/bindings')) {
         throw new ApiError(401, '请重新登录');
       }
       if (session) headers.set('authorization', `Bearer ${session.accessToken}`);
@@ -365,6 +402,12 @@ export class PrivateBookshelfApi {
       .map(([key, value]) => [key, String(value)]));
     const suffix = id ? '/' + encodeURIComponent(id) : '';
     return this.request(`/api/admin/playback-quality/${section}${suffix}`, { cache: 'no-store' }, true, false, params);
+  }
+
+  adminMarkPlaybackIncidentReviewed(id: string): Promise<{ reviewed_at: string }> {
+    return this.request(`/api/admin/playback-quality/incidents/${encodeURIComponent(id)}`, {
+      method: 'PUT', cache: 'no-store', redirect: 'error', body: JSON.stringify({ reviewed: true }),
+    });
   }
 
   capabilities(): Promise<Capabilities> {
@@ -666,6 +709,17 @@ export class PrivateBookshelfApi {
     return (await this.request<{ accounts: AiAccount[] }>('/api/admin/ai/accounts')).accounts;
   }
 
+  async adminAiUsageCalls(filters = new URLSearchParams()): Promise<AiUsageCallsPage> {
+    const query = filters.toString();
+    return this.request<AiUsageCallsPage>(`/api/admin/ai/usage/calls${query ? `?${query}` : ''}`, { cache: 'no-store' });
+  }
+
+  async adminAiUsageCall(id: string): Promise<AiUsageCall> {
+    return (await this.request<{ call: AiUsageCall }>(`/api/admin/ai/usage/calls/${encodeURIComponent(id)}`, {
+      cache: 'no-store',
+    })).call;
+  }
+
   async adminCreateAiAccount(input: AiAccountConfigInput & { id: string }): Promise<AiAccountConfig> {
     return (await this.request<{ config: AiAccountConfig }>('/api/admin/ai/accounts', {
       method: 'POST', body: JSON.stringify(input), redirect: 'error',
@@ -796,6 +850,27 @@ export class PrivateBookshelfApi {
 
   bookCast(bookId: string, signal?: AbortSignal): Promise<BookCastAvailability> {
     return this.request(`/api/books/${encodeURIComponent(bookId)}/book-cast`, { signal, cache: 'no-store' });
+  }
+
+  async prepareBookCast(bookId: string, chapter: number, signal: AbortSignal): Promise<BookCastPreparation> {
+    // Renew before dispatch if needed. An ambiguous POST must never be resent,
+    // including after an authentication error.
+    signal.throwIfAborted();
+    let session = this.getSession();
+    if (session?.accessExpiresAt && session.accessExpiresAt - Date.now() < 5000) session = await this.refresh(session);
+    if (!session) throw new ApiError(401, 'authentication required');
+    signal.throwIfAborted();
+    return this.request(`/api/books/${encodeURIComponent(bookId)}/cast/prepare`, {
+      method: 'POST', body: JSON.stringify({ chapter_ordinal: chapter }), signal, cache: 'no-store', redirect: 'error',
+    }, true, true, {}, readBookCastPreparation);
+  }
+
+  async bookCastPreparationStatus(bookId: string, chapter: number, signal: AbortSignal): Promise<BookCastPreparation> {
+    signal.throwIfAborted();
+    if (!this.getSession()) throw new ApiError(401, 'authentication required');
+    return this.request(`/api/books/${encodeURIComponent(bookId)}/cast/prepare`, {
+      method: 'GET', signal, cache: 'no-store', redirect: 'error',
+    }, true, false, { chapter_ordinal: String(chapter) }, readBookCastPreparation);
   }
 
   planBookCast(bookId: string, input: BookCastPlanInput, signal: AbortSignal): Promise<BookCastPlan> {
@@ -992,15 +1067,12 @@ export class PrivateBookshelfApi {
     return this.request(`/api/admin/tts/books/${encodeURIComponent(bookId)}/reading-plan${tail}`, init, true, false, query);
   }
 
-  async readingPlanAudition(bookId: string, body: Record<string, unknown>, signal?: AbortSignal): Promise<Blob> {
-    const response = await this.synthesisResponse(`/api/admin/tts/books/${encodeURIComponent(bookId)}/reading-plan/audition`, body, signal);
-    return response.blob();
-  }
-
-  adminSuggestBookCast(bookId: string, signal?: AbortSignal): Promise<{
-    suggested: BookCastDraftInput | null; pending: boolean; source: 'metadata' | 'ai';
+  async readingPlanAudition(bookId: string, body: Record<string, unknown>, signal?: AbortSignal): Promise<{
+    audio: Blob; expressionHeader: string | null; expressionReasonHeader: string | null;
   }> {
-    return this.request(`/api/admin/tts/books/${encodeURIComponent(bookId)}/cast/suggest`, { method: 'POST', signal });
+    const response = await this.synthesisResponse(`/api/admin/tts/books/${encodeURIComponent(bookId)}/reading-plan/audition`, body, signal);
+    return { audio: await response.blob(), expressionHeader: response.headers.get('X-PBS-Expression'),
+      expressionReasonHeader: response.headers.get('X-PBS-Expression-Reason') };
   }
 
   adminBookCastPreviewSample(bookId: string, characterId: string | null, signal?: AbortSignal): Promise<{
@@ -1010,14 +1082,14 @@ export class PrivateBookshelfApi {
       { character_id: characterId ?? undefined });
   }
 
-  adminPreviewBookCast(bookId: string, input: { voice_id: string; character_id?: string; text?: string }, signal?: AbortSignal): Promise<Blob> {
+  adminPreviewBookCast(bookId: string, input: { voice_id: string; character_id?: string; text?: string }, signal?: AbortSignal): Promise<AdminPreviewAudio> {
     return this.request(`/api/admin/tts/books/${encodeURIComponent(bookId)}/cast/preview`, {
       method: 'POST', body: JSON.stringify(input), signal, redirect: 'error',
-    }, true, false, {}, (response) => response.blob());
+    }, true, false, {}, readAdminPreviewAudio);
   }
 
-  adminBookCast(bookId: string): Promise<BookCastAdmin> {
-    return this.request(`/api/admin/tts/books/${encodeURIComponent(bookId)}/cast`, { cache: 'no-store' });
+  adminBookCast(bookId: string, signal?: AbortSignal): Promise<BookCastAdmin> {
+    return this.request(`/api/admin/tts/books/${encodeURIComponent(bookId)}/cast`, { cache: 'no-store', signal });
   }
 
   adminSaveBookCastBinding(bookId: string, input: BookCastBindingInput): Promise<BookCastAdmin> {
@@ -1096,12 +1168,26 @@ export class PrivateBookshelfApi {
     })).job;
   }
 
-  adminAudioStorage(): Promise<AudioStorage> {
-    return this.request('/api/admin/tts/audio-storage', { cache: 'no-store' });
+  adminAudioStorage(options: { selection?: boolean; signal?: AbortSignal } = {}):
+    Promise<import('./audioStorageAdmin').AudioStorageDetails & AudioStorage> {
+    const path = '/api/admin/tts/audio-storage';
+    return this.request(options.selection ? `${path}?mode=selection` : path, { cache: 'no-store', signal: options.signal });
   }
 
-  adminAudioCleanup(): Promise<AudioCleanupResult> {
-    return this.request('/api/admin/tts/audio-storage/cleanup', { method: 'POST' });
+  adminSaveAudioWatermarks(policy: import('./audioStorageAdmin').AudioWatermarks): ReturnType<PrivateBookshelfApi['adminAudioStorage']> {
+    return this.request('/api/admin/tts/audio-storage/policy', { method: 'PUT', body: JSON.stringify(policy), redirect: 'error' });
+  }
+
+  adminPreviewAudioCleanup(recordingIds: string[]): Promise<import('./audioStorageAdmin').AudioSelectionPreview> {
+    return this.request('/api/admin/tts/audio-storage/cleanup/preview', {
+      method: 'POST', body: JSON.stringify({ recording_ids: recordingIds }), redirect: 'error',
+    });
+  }
+
+  adminAudioCleanup(previewId?: string): Promise<AudioCleanupResult> {
+    return this.request('/api/admin/tts/audio-storage/cleanup', {
+      method: 'POST', body: previewId === undefined ? undefined : JSON.stringify({ preview_id: previewId }), redirect: 'error',
+    });
   }
 
   async adminCreateTtsAccount(input: TtsAccountConfigInput & { id: string }): Promise<TtsAccountConfig> {
@@ -1169,10 +1255,33 @@ export class PrivateBookshelfApi {
     await this.request(`/api/admin/tts/groups/${encodeURIComponent(id)}`, { method: 'DELETE' });
   }
 
-  adminTtsPreview(voiceId: string, signal?: AbortSignal): Promise<Blob> {
+  adminVoiceTags({ kind, id, book_id, analysis_revision_id }: TtsTagTarget, signal?: AbortSignal): Promise<TtsTagBindings> {
+    return this.request('/api/admin/tts/tags', { cache: 'no-store', signal, redirect: 'error' }, true, false,
+      { kind, id, book_id, analysis_revision_id });
+  }
+
+  adminCreateVoiceTag(name: string, signal?: AbortSignal): Promise<TtsTag> {
+    return this.request('/api/admin/tts/tags', {
+      method: 'POST', body: JSON.stringify({ name }), signal, redirect: 'error',
+    });
+  }
+
+  adminUpdateVoiceTag(id: string, required: boolean, signal?: AbortSignal): Promise<TtsTag> {
+    return this.request('/api/admin/tts/tags', {
+      method: 'PUT', body: JSON.stringify({ id, required }), signal, redirect: 'error',
+    });
+  }
+
+  adminSaveVoiceTagBindings(input: TtsTagBindingsInput, signal?: AbortSignal): Promise<TtsTagBindings> {
+    return this.request('/api/admin/tts/tags/bindings', {
+      method: 'PUT', body: JSON.stringify(input), signal, redirect: 'error',
+    });
+  }
+
+  adminTtsPreview(voiceId: string, signal?: AbortSignal): Promise<AdminPreviewAudio> {
     return this.request('/api/admin/tts/preview', {
       method: 'POST', body: JSON.stringify({ voice_id: voiceId }), signal, redirect: 'error',
-    }, true, false, {}, (response) => response.blob());
+    }, true, false, {}, readAdminPreviewAudio);
   }
 
   adminTtsImpact(input: import('./ttsImpact').AdminTtsImpactInput): Promise<import('./ttsImpact').AdminTtsImpact> {
@@ -1182,6 +1291,30 @@ export class PrivateBookshelfApi {
   adminTasks({ limit, offset, category, status }: import('./adminTasks').AdminTaskQuery = {}): Promise<import('./adminTasks').AdminTaskPage> {
     return this.request('/api/admin/tasks', { cache: 'no-store', redirect: 'error' }, true, false, {
       category, status, limit: limit === undefined ? undefined : String(limit), offset: offset === undefined ? undefined : String(offset),
+    });
+  }
+
+  getAnalysisInventory(bookId: string): Promise<{ active: boolean; current: number[]; audio: number[]; analysis: number[]; ready: number[] }> {
+    return this.request(`/api/admin/books/${encodeURIComponent(bookId)}/analysis-inventory`, { cache: 'no-store' });
+  }
+
+  getChapterReprocess(bookId: string): Promise<ChapterReprocessStatus | null> {
+    return this.request(`/api/admin/books/${encodeURIComponent(bookId)}/reprocess`, { cache: 'no-store' });
+  }
+
+  previewChapterReprocess(bookId: string, input: {
+    start: number; end: number; mode: 'update' | 'analysis' | 'audio'; force: boolean;
+  }): Promise<{ chapters: { ordinal: number; ai_chars: number; conflict: boolean; chars?: number }[]; missing: number[]; unknown_usage: boolean; expires_at?: number }> {
+    return this.request(`/api/admin/books/${encodeURIComponent(bookId)}/reprocess`, {
+      method: 'POST', body: JSON.stringify({ ...input, confirm: false }), redirect: 'error',
+    });
+  }
+
+  startChapterReprocess(bookId: string, input: {
+    start: number; end: number; mode: 'update' | 'analysis' | 'audio'; force: boolean; confirm: true;
+  }): Promise<ChapterReprocessStatus> {
+    return this.request(`/api/admin/books/${encodeURIComponent(bookId)}/reprocess`, {
+      method: 'POST', body: JSON.stringify(input), redirect: 'error',
     });
   }
 
@@ -1223,6 +1356,11 @@ export class PrivateBookshelfApi {
     return this.request('/api/admin/audit', { signal, cache: 'no-store', redirect: 'error' }, true, false, {
       ...filters, paged: '1', limit: limit === undefined ? undefined : String(limit),
     });
+  }
+
+  adminLibrary(query: Record<string, string | undefined>, signal?: AbortSignal) {
+    return this.request<{ books: AdminBook[]; page: number; per_page: number; total: number }>(
+      '/api/admin/books', { signal, cache: 'no-store' }, true, false, { ...query, page: query['page'] ?? '1' });
   }
 
   async adminBooks(): Promise<AdminBook[]> {
@@ -1316,8 +1454,8 @@ export class PrivateBookshelfApi {
     await this.request(`/api/admin/books/${encodeURIComponent(id)}`, { method: 'DELETE' });
   }
 
-  async adminUsers(): Promise<AdminUser[]> {
-    return (await this.request<{ users: AdminUser[] }>('/api/admin/users')).users;
+  async adminUsers(signal?: AbortSignal): Promise<AdminUser[]> {
+    return (await this.request<{ users: AdminUser[] }>('/api/admin/users', { cache: 'no-store', signal })).users;
   }
 
   async adminCreateUser(input: Record<string, unknown>): Promise<{ id: string }> {

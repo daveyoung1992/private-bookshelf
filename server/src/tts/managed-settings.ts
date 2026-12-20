@@ -485,8 +485,8 @@ function loadAccounts(env: NodeJS.ProcessEnv, store?: ProviderConfigStore): Map<
 export class ManagedTtsSettings implements ManagedRoutingSettings<TtsRouterAccount> {
   readonly #db: DatabaseSync;
   readonly #store?: ProviderConfigStore;
-  readonly #legacyConfigured: boolean;
-  readonly #legacyAccounts: Map<string, ConfiguredAccount>;
+  readonly #catalogConfigured: boolean;
+  readonly #catalogAccounts: Map<string, ConfiguredAccount>;
   #accounts = new Map<string, ConfiguredAccount>();
   #voices = new Map<string, VoiceEntry>();
   #accountOverlays = new Map<string, AccountOverlay>();
@@ -496,15 +496,15 @@ export class ManagedTtsSettings implements ManagedRoutingSettings<TtsRouterAccou
   constructor(db: DatabaseSync, env: NodeJS.ProcessEnv = process.env, store?: ProviderConfigStore) {
     this.#db = db;
     this.#store = store;
-    this.#legacyConfigured = env.PBS_TTS_ACCOUNTS_FILE !== undefined || env.PBS_TTS_ACCOUNTS !== undefined;
-    this.#legacyAccounts = loadAccounts(env, store);
-    if (this.#legacyConfigured) this.#ensureSchema();
+    this.#catalogConfigured = env.PBS_TTS_ACCOUNTS_FILE !== undefined || env.PBS_TTS_ACCOUNTS !== undefined;
+    this.#catalogAccounts = loadAccounts(env, store);
+    if (this.#catalogConfigured) this.#ensureSchema();
     this.#syncCatalog();
   }
 
   get managed(): boolean {
     this.#syncCatalog();
-    return this.#legacyConfigured || this.#accounts.size > 0;
+    return this.#catalogConfigured || this.#accounts.size > 0;
   }
 
   #ensureSchema(): void {
@@ -763,7 +763,7 @@ export class ManagedTtsSettings implements ManagedRoutingSettings<TtsRouterAccou
     const revision = (this.#readRevision?.get()?.revision as number | undefined) ?? null;
     if (revision === this.#revision) return;
 
-    const accounts = new Map(this.#legacyAccounts);
+    const accounts = new Map(this.#catalogAccounts);
     const overlays = new Map<string, AccountOverlay>();
     for (const { id, config, credential } of this.#store?.list("tts") ?? []) {
       const path = "account overlay";
@@ -772,21 +772,21 @@ export class ManagedTtsSettings implements ManagedRoutingSettings<TtsRouterAccou
       const provider = choice(value.provider, MANAGED_TTS_PROVIDERS, `${path}.provider`, storedConfigError);
       const patch = fields(value.patch, ACCOUNT_FIELDS, `${path}.patch`, storedConfigError);
       overlays.set(id, { created, provider, patch });
-      const legacy = this.#legacyAccounts.get(id);
-      if (!created && !legacy) continue;
-      if ((created && legacy) || (legacy && legacy.account.provider !== provider)) {
+      const catalogAccount = this.#catalogAccounts.get(id);
+      if (!created && !catalogAccount) continue;
+      if ((created && catalogAccount) || (catalogAccount && catalogAccount.account.provider !== provider)) {
         storedConfigError("account overlay conflicts with the deployment catalog");
       }
-      const legacyCredential = credential === undefined && legacy !== undefined;
-      const account = parseAccount(id, provider, { ...(legacy && accountFields(legacy)), ...patch }, path, storedConfigError, {
-        key: legacyCredential ? apiKey(legacy.connection) : credential ?? undefined,
-        reference: legacyCredential ? legacy.credentialReference : typeof credential === "string" ? `stored:${id}` : undefined,
+      const catalogCredential = credential === undefined && catalogAccount !== undefined;
+      const account = parseAccount(id, provider, { ...(catalogAccount && accountFields(catalogAccount)), ...patch }, path, storedConfigError, {
+        key: catalogCredential ? apiKey(catalogAccount!.connection) : credential ?? undefined,
+        reference: catalogCredential ? catalogAccount!.credentialReference : typeof credential === "string" ? `stored:${id}` : undefined,
         field: "api_key",
-      }, legacy?.account.quotaFile);
-      if (legacyCredential && connectionTarget(account.connection) !== connectionTarget(legacy.connection)) {
+      }, catalogAccount?.account.quotaFile);
+      if (catalogCredential && connectionTarget(account.connection) !== connectionTarget(catalogAccount!.connection)) {
         storedConfigError("a deployment credential cannot be used for an overridden connection target");
       }
-      if (legacy) account.voices = legacy.voices;
+      if (catalogAccount) account.voices = catalogAccount.voices;
       accounts.set(id, account);
     }
 
@@ -803,9 +803,9 @@ export class ManagedTtsSettings implements ManagedRoutingSettings<TtsRouterAccou
       if (owner !== undefined && (created || owner !== account_id)) {
         storedConfigError("voice overlay conflicts with the deployment catalog");
       }
-      const legacy = account.voices.get(voice_id);
-      if (!created && !legacy) continue;
-      const voice = parseVoice(voice_id, account.account.provider, { ...(legacy && voiceFields(legacy)), ...JSON.parse(patch) },
+      const catalogVoice = account.voices.get(voice_id);
+      if (!created && !catalogVoice) continue;
+      const voice = parseVoice(voice_id, account.account.provider, { ...(catalogVoice && voiceFields(catalogVoice)), ...JSON.parse(patch) },
         "voice overlay", storedConfigError);
       if (!patchedAccounts.has(account_id)) {
         accounts.set(account_id, { ...account, voices: new Map(account.voices) });

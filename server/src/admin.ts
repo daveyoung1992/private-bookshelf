@@ -87,7 +87,7 @@ function parseChapters(value: unknown): Array<{ title: string; text: string }> |
   return value.map((entry, index) => {
     if (typeof entry !== "object" || entry === null) throw new AdminInputError("invalid chapter");
     const item = entry as Record<string, unknown>;
-    const title = str(item.title, `chapters[${index}].title`, 300, true);
+    const title = str(item.title, `chapters[${index}].title`, 300) || `第 ${index + 1} 章`;
     const text = str(item.text, `chapters[${index}].text`, 100_000, true);
     return { title, text };
   });

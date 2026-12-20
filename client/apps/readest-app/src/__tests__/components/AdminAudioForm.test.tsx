@@ -1,0 +1,122 @@
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { afterEach, expect, test, vi } from 'vitest';
+import { AdminAudioForm } from '@/components/privateBookshelf/AdminAudioForm';
+import { AdminTasks } from '@/components/privateBookshelf/AdminTasks';
+import type { AdminBook, PrivateBookshelfApi } from '@/services/privateBookshelf';
+
+const book = { id: 'book/1', title: '雾港来信', enabled: true, content_version: 1 } as AdminBook;
+const directory = {
+  content_version: 1, cast_revision_id: 'cast', total_chapters: 5, per_page: 32,
+  chapters: ['序幕', '来信', '旧港', '风暴', '归来'].map((title, index) => ({
+    title, chapter_ordinal: index + 1, status: index % 2 ? 'complete' : 'partial',
+  })),
+};
+function setup(mode: 'fill' | 'analysis', extra = {}) {
+  const onSubmitted = vi.fn();
+  const adminStartAudioJob = vi.fn(async () => ({ id: 'job/1' }));
+  const adminStartAiJob = vi.fn(async () => ({ id: 'analysis/1' }));
+  const api = {
+    adminChapterMedia: { list: async () => directory }, adminStartAudioJob,
+    adminBookCast: async () => ({ content_version: 1, cast_revision_id: 'cast', ready: true }),
+    adminAudioInventory: async () => [], adminAudioJobs: async () => [],
+    adminAiSettings: async () => ({ models: [{ enabled: true, active: true, account_id: 'secret-account', model_id: 'secret-model' }] }),
+    adminAiJobs: async () => [], adminStartAiJob, ...extra,
+  } as unknown as PrivateBookshelfApi;
+  const props = { api, mode, books: [book, { ...book, id: 'book2', title: '雪山' }], initialBookId: book.id, onSubmitted };
+  const view = render(<AdminAudioForm {...props} />);
+  return { onSubmitted, adminStartAudioJob, adminStartAiJob, api, view };
+}
+afterEach(cleanup);
+
+test('only missing runs are submitted and a lost response stops subsequent submissions', async () => {
+  const { adminStartAudioJob, onSubmitted } = setup('fill');
+  adminStartAudioJob.mockResolvedValueOnce({ id: 'job/1' }).mockRejectedValueOnce(new Error('private network error'));
+  expect(await screen.findByText('需补齐 3 章')).toBeTruthy();
+  expect(screen.getByText('已可播 2 章')).toBeTruthy();
+  expect(screen.getByText(/可能消耗分析及合成额度/)).toBeTruthy();
+  expect(adminStartAudioJob).not.toHaveBeenCalled();
+  const submit = screen.getByRole('button', { name: '确认补齐 3 章' });
+  fireEvent.click(submit);
+  fireEvent.click(submit);
+  expect((await screen.findByRole('alert')).textContent).toContain('已确认创建 1 个任务');
+  expect(adminStartAudioJob.mock.calls).toEqual([[book.id, { start: 1, end: 1 }], [book.id, { start: 3, end: 3 }]]);
+  expect(screen.queryByText(/private network error/)).toBeNull();
+  expect(screen.getByRole('link', { name: '查看已提交的任务' })).toHaveProperty('hash', '#audio-jobs/book%2F1/job%2F1');
+  expect(onSubmitted).not.toHaveBeenCalled();
+});
+
+test('a fill starts at the listening position and excludes complete chapters', async () => {
+  const { adminStartAudioJob, onSubmitted } = setup('fill', { adminAudioInventory: async () => [{ book_id: book.id, focus_ordinal: 3 }] });
+  expect(await screen.findByRole('button', { name: /选择起始章节.*旧港/ })).toBeTruthy();
+  expect(screen.queryByRole('spinbutton')).toBeNull();
+  fireEvent.click(await screen.findByRole('button', { name: '确认补齐 2 章' }));
+  await waitFor(() => expect(onSubmitted).toHaveBeenCalledExactlyOnceWith(book.id));
+  expect(adminStartAudioJob.mock.calls).toEqual([[book.id, { start: 3, end: 3 }], [book.id, { start: 5, end: 5 }]]);
+});
+
+test('leaving while a fill request is in flight stops the remaining writes and navigation', async () => {
+  const pending = Promise.withResolvers<{ id: string }>();
+  const { adminStartAudioJob, onSubmitted, view } = setup('fill');
+  adminStartAudioJob.mockReturnValueOnce(pending.promise);
+  fireEvent.click(await screen.findByRole('button', { name: '确认补齐 3 章' }));
+  expect(adminStartAudioJob).toHaveBeenCalledTimes(1);
+  view.unmount();
+  pending.resolve({ id: 'first' });
+  await pending.promise;
+  expect(adminStartAudioJob).toHaveBeenCalledTimes(1);
+  expect(onSubmitted).not.toHaveBeenCalled();
+});
+
+test('overlapping work prevents duplicate fills and links to the existing task', async () => {
+  const { adminStartAudioJob } = setup('fill', { adminAudioJobs: async () => [{ book_id: book.id, id: 'job/1', status: 'paused',
+    content_version: 1, chapter_start: 3, chapter_end: 4 }] });
+  expect(await screen.findByRole('link', { name: /范围内已有未完成/ })).toHaveProperty('hash', '#audio-jobs/book%2F1/job%2F1');
+  expect(screen.queryByRole('button', { name: /确认补齐/ })).toBeNull();
+  expect(adminStartAudioJob).not.toHaveBeenCalled();
+});
+
+test('a complete range has no zero count or confirmation', async () => {
+  setup('fill', { adminChapterMedia: { list: async () => ({ ...directory, chapters: directory.chapters.map((chapter) => ({ ...chapter, status: 'complete' })) }) } });
+  expect(await screen.findByText(/无需补齐/)).toBeTruthy();
+  expect(screen.queryByText(/补齐 0 章|确认补齐/)).toBeNull();
+});
+
+test('missing cast directs the administrator back to the task context', async () => {
+  setup('fill', { adminBookCast: async () => ({ ready: false, reason: 'cast_not_published' }) });
+  expect(await screen.findByRole('link', { name: '查看本书配音' })).toHaveProperty('hash', '#books/book%2F1/cast/tasks');
+  expect(screen.queryByText(/确认补齐/)).toBeNull();
+});
+
+test('whole-book analysis confirms the selected title range and budget without revealing service identifiers', async () => {
+  const { adminStartAiJob, onSubmitted } = setup('analysis');
+  fireEvent.change(screen.getByLabelText('选择书籍'), { target: { value: 'book2' } });
+  expect(await screen.findByText('序幕 至 归来')).toBeTruthy();
+  expect(screen.getByText('共 5 章')).toBeTruthy();
+  expect(screen.getByText(/保留现有录音，可能消耗分析额度/)).toBeTruthy();
+  expect(document.body.textContent).not.toMatch(/secret-account|secret-model/);
+  expect(adminStartAiJob).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole('button', { name: '确认全书分析' }));
+  await waitFor(() => expect(onSubmitted).toHaveBeenCalledExactlyOnceWith('book2'));
+  expect(adminStartAiJob).toHaveBeenCalledExactlyOnceWith('book2');
+});
+
+test('a paused analysis opens its actual task instead of creating another', async () => {
+  const { adminStartAiJob } = setup('analysis', { adminAiJobs: async () => [{ current: true, bookId: book.id, id: 'ai/1', status: 'paused' }] });
+  expect(await screen.findByRole('link', { name: /已有未完成的分析/ })).toHaveProperty('hash', '#tasks/detail/ai%3Aai%2F1');
+  expect(screen.queryByRole('button', { name: '确认全书分析' })).toBeNull();
+  expect(adminStartAiJob).not.toHaveBeenCalled();
+});
+
+test('submission via the parent route returns to one task list filtered by the submitted book', async () => {
+  const { api, view } = setup('analysis');
+  view.unmount();
+  const props = { api, books: [book], load: async () => ({ tasks: [], reading_file_queue: null, next_offset: null }) };
+  const route = 'tasks/analysis/book%2F1';
+  window.history.replaceState(null, '', `#${route}`);
+  const { rerender } = render(<AdminTasks {...props} route={route} />);
+  fireEvent.click(await screen.findByRole('button', { name: '确认全书分析' }));
+  await waitFor(() => expect(window.location.hash).toBe('#tasks'));
+  rerender(<AdminTasks {...props} route='tasks' />);
+  expect(screen.getByLabelText('按书筛选')).toHaveProperty('value', book.id);
+  expect(await screen.findByRole('button', { name: /清除筛选/ })).toBeTruthy();
+});

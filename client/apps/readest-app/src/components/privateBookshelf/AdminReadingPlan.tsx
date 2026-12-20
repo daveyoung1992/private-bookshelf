@@ -1,197 +1,92 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Button, Disclosure, DisclosureButton, DisclosurePanel } from '@headlessui/react';
-import { VoiceCatalog } from './VoiceCatalog';
-import { usePreviewClip } from './AdminTtsUi';
+import { useCallback, useMemo, useRef, useState } from 'react';
 import { ApiError, type BookCastAdmin, type PrivateBookshelfApi } from '@/services/privateBookshelf';
 import {
   readingPlanAdmin,
-  readingPlanBase,
-  type ReadingPlanAnalysisAction,
-  type ReadingPlanAnalysisJob,
   type ReadingPlanAnnotation,
   type ReadingPlanDiff,
-  type ReadingPlanDiffInput,
-  type ReadingPlanPage,
   type ReadingPlanPart,
   type ReadingPlanPronunciation,
+  type ReadingPlanPauseAnnotation,
 } from '@/services/privateBookshelf/readingPlanAdmin';
-import { aiError, aiReason, useAiMutation, useAiRead } from './AdminAiState';
-import { audioJobsHref, AudioFeedback, AudioProgress } from './AdminAudioUi';
+import { aiError, useAiRead } from './AdminAiState';
+import { audioJobsHref, chapterHref } from './AdminAudioUi';
+import { AdminChapterRange, useAdminChapterTitles } from './AdminChapterRange';
 import { ReadingPlanAnnotationEditor, ReadingPlanDiffReview } from './AdminReadingPlanReview';
-import { AdminEmpty, AdminStatus, AdminTable, ConfirmAction } from './AdminUi';
+import { AdminEmpty } from './AdminUi';
 
-const statusLabels: Readonly<Record<string, string>> = {
-  queued: '排队中', running: '进行中', waiting: '等待资源', waiting_quota: '等待额度', paused: '已暂停',
-  ready: '已完成', completed: '已完成', failed: '失败', canceled: '已取消', superseded: '已替换',
-  active: '已生效', published: '已发布', legacy: '旧版计划', pending: '待补齐', missing: '待补齐',
-  partial: '部分完成', complete: '完整可播',
-};
-const actionLabels: Record<ReadingPlanAnalysisAction, string> = {
-  pause: '暂停', resume: '恢复', cancel: '取消补分析', retry: '重试',
-};
-const originLabels: Readonly<Record<string, string>> = {
-  ai: '分析建议', occurrence: '本处标音', book: '全书词条', dictionary: '词典', manual: '人工标音',
-};
-const pollAnalysis = ({ status }: ReadingPlanAnalysisJob) =>
-  ['queued', 'running', 'waiting', 'waiting_quota'].includes(status);
-
-function PlanAnalysisJob({ client, id, refreshPlan }: {
-  client: ReturnType<typeof readingPlanAdmin>;
-  id: string;
-  refreshPlan: () => Promise<void>;
-}) {
-  const load = useCallback(() => client.job(id), [client, id]);
-  const { data, error, loading, refresh } = useAiRead(load, '暂时无法读取朗读补分析任务。', pollAnalysis);
-  const mutation = useAiMutation();
-  const status = data?.status;
-  useEffect(() => {
-    if (status === 'ready' || status === 'completed') void refreshPlan();
-  }, [status, refreshPlan]);
-  const disabled = loading || !!error || mutation.busy;
-  function act(action: ReadingPlanAnalysisAction) {
-    return mutation.run(async () => {
-      try { await client.jobAction(id, action); }
-      finally { await Promise.all([refresh(), refreshPlan()]); }
-    }, '补分析任务已更新。');
-  }
-  return <section className='pbs-admin-inset pbs-admin-stack' aria-label='朗读补分析任务'>
-    <div className='pbs-admin-toolbar'>
-      <h3>朗读补分析</h3>
-      <button type='button' className='pbs-admin-button' disabled={loading} onClick={() => void refresh()}>刷新补分析</button>
-    </div>
-    <AudioFeedback loading={loading} error={mutation.error || error} notice={mutation.notice} />
-    {data && <>
-      <AdminStatus active={data.status === 'running' || data.status === 'ready'}>
-        {statusLabels[data.status] ?? data.status}
-      </AdminStatus>
-      <AudioProgress completed={data.completed} total={data.total} label='章已分析' />
-      {data.error && <p>{aiReason(data.error, '补分析任务暂时无法继续。')}</p>}
-      <div className='pbs-admin-actions'>
-        {data.actions.filter((action) => Object.hasOwn(actionLabels, action)).map((action) => action === 'cancel'
-          ? <ConfirmAction key={action} label={actionLabels.cancel} confirm='确认取消补分析' disabled={disabled}
-            onConfirm={() => act(action)}>取消后停止调度新的分析章节。</ConfirmAction>
-          : <button key={action} type='button' className='pbs-admin-button' disabled={disabled}
-            onClick={() => void act(action)}>{actionLabels[action]}</button>)}
-      </div>
-    </>}
-  </section>;
-}
-
-function PlanScope({ page, characters, disabled, onAnalyze, onDiff }: {
-  page: ReadingPlanPage;
-  characters: BookCastAdmin['characters'];
-  disabled: boolean;
-  onAnalyze: (range: { start: number; end: number }) => Promise<boolean>;
-  onDiff: (input: ReadingPlanDiffInput) => Promise<boolean>;
-}) {
-  const [start, setStart] = useState(String(page.chapter_ordinal));
-  const [end, setEnd] = useState(String(page.chapter_ordinal));
-  const [purpose, setPurpose] = useState<ReadingPlanDiffInput['purpose']>('migrate');
-  const [character, setCharacter] = useState('all');
-  const range = { start: Number(start), end: Number(end) };
-  const valid = Number.isSafeInteger(range.start) && Number.isSafeInteger(range.end) &&
-    range.start >= 1 && range.start <= range.end && range.end <= page.chapter_count;
-  return <fieldset className='pbs-admin-inset pbs-admin-stack' disabled={disabled}>
-    <legend>补分析与计划差异</legend>
-    <div className='pbs-admin-toolbar'>
-      <label className='pbs-admin-field'>起始章
-        <input type='number' min={1} max={page.chapter_count} value={start} onChange={(event) => setStart(event.target.value)} />
-      </label>
-      <label className='pbs-admin-field'>结束章
-        <input type='number' min={1} max={page.chapter_count} value={end} onChange={(event) => setEnd(event.target.value)} />
-      </label>
-      <button type='button' className='pbs-admin-button' disabled={!valid} onClick={() => void onAnalyze(range)}>提交补分析</button>
-    </div>
-    <div className='pbs-admin-toolbar'>
-      <label className='pbs-admin-field'>差异用途
-        <select value={purpose} onChange={(event) => setPurpose(event.target.value === 'regenerate' ? 'regenerate' : 'migrate')}>
-          <option value='migrate'>迁移朗读计划</option><option value='regenerate'>按计划重新生成</option>
-        </select>
-      </label>
-      <label className='pbs-admin-field'>发声对象
-        <select value={character} onChange={(event) => setCharacter(event.target.value)}>
-          <option value='all'>全部发声对象</option><option value='narration'>旁白</option>
-          {characters.map(({ id, name }) => <option key={id} value={`character:${id}`}>{name}</option>)}
-        </select>
-      </label>
-      <button type='button' className='pbs-admin-button' disabled={!valid} onClick={() => void onDiff({
-        ...range, purpose,
-        ...(character === 'all' ? {} : { character_id: character === 'narration' ? null : character.slice('character:'.length) }),
-      })}>预览差异</button>
-    </div>
-    {!valid && <small>请填写第 1 至 {page.chapter_count} 章之间的有效范围。</small>}
-    <p className='pbs-admin-caption'>补分析可能产生 AI 用量。差异预览免费，应用时另行确认。</p>
-  </fieldset>;
-}
-
-type Editing = { page: ReadingPlanPage; part: ReadingPlanPart; pronunciation?: ReadingPlanPronunciation };
-
-export function AdminReadingPlan({ api, bookId, cast, initialJobId, onAudioChange }: {
+type Props = {
   api: PrivateBookshelfApi;
   bookId: string;
+  chapterOrdinal?: number;
+  chapterTitle?: string;
   cast?: BookCastAdmin;
-  initialJobId?: string;
-  onAudioChange: () => Promise<void>;
-}) {
+};
+
+type Editor = { part: ReadingPlanPart; pronunciation?: ReadingPlanPronunciation; pause?: NonNullable<ReadingPlanPart['pauses']>[number]; joinAt?: number };
+const origins: Readonly<Record<string, string>> = {
+  ai: '分析建议', dictionary: '内置词典', fixed: '按上下文匹配', manual: '本处标音', occurrence: '本处标音',
+  confirmed: '全书同词', book: '全书同词',
+};
+
+// Only contiguous text from the same speaker can contain a word split by the clip length limit.
+function canJoin(part: ReadingPlanPart, next: ReadingPlanPart) {
+  return part.source === next.source && part.character_id === next.character_id && part.end === next.start &&
+    /\p{Unified_Ideograph}$/u.test(part.text) && /^\p{Unified_Ideograph}/u.test(next.text);
+}
+
+export function AdminReadingPlan({ chapterOrdinal = 1, ...props }: Props) {
+  return <ChapterCorrections key={`${props.bookId}:${chapterOrdinal}`} {...props} chapterOrdinal={chapterOrdinal} />;
+}
+
+function ChapterCorrections({ api, bookId, chapterOrdinal: ordinal, chapterTitle, cast }:
+  Props & { chapterOrdinal: number }) {
   const client = useMemo(() => readingPlanAdmin(api, bookId), [api, bookId]);
-  const [chapter, setChapter] = useState(1);
-  const [chapterInput, setChapterInput] = useState('1');
   const [offset, setOffset] = useState(0);
-  const [analysisJobId, setAnalysisJobId] = useState(initialJobId);
-  const [editing, setEditing] = useState<Editing>();
+  const [range, setRange] = useState({ start: ordinal, end: ordinal });
+  const [editing, setEditing] = useState<Editor>();
   const [preview, setPreview] = useState<{ diff: ReadingPlanDiff; requestId: string }>();
-  const [voice, setVoice] = useState('');
-  const audition = usePreviewClip();
-  const stopAudition = audition.stop;
-  const [busy, setBusy] = useState(false);
+  const [audioJob, setAudioJob] = useState<string>();
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
-  const [audioJobId, setAudioJobId] = useState<string>();
-  const pageRequest = useRef<AbortController | undefined>(undefined);
+  const [busy, setBusy] = useState(false);
   const operating = useRef(false);
-  const requestIds = useRef(new Map<string, { key: string; id: string }>());
-  const load = useCallback(() => {
-    pageRequest.current?.abort();
-    const controller = new AbortController();
-    pageRequest.current = controller;
-    return client.chapter(chapter, offset, controller.signal);
-  }, [client, chapter, offset]);
-  useEffect(() => {
-    stopAudition();
-    return () => pageRequest.current?.abort();
-  }, [client, stopAudition]);
-  const { data, error: loadError, loading, refresh } = useAiRead(load, '暂时无法读取朗读计划。');
-  const page = data?.chapter_ordinal === chapter && data.offset === offset ? data : undefined;
+  const load = useCallback((signal: AbortSignal) => client.chapter(ordinal, offset, signal), [client, ordinal, offset]);
+  const { data, error: loadError, loading, refresh } = useAiRead(load, '暂时无法读取断句和标音，请重试。');
+  const page = data?.chapter_ordinal === ordinal && data.offset === offset ? data : undefined;
+  const directory = useAdminChapterTitles(api, bookId, chapterTitle ? [] : [ordinal]);
+  const title = chapterTitle || directory.titles.get(ordinal);
   const disabled = busy || loading || !!loadError || !page;
-  const characters = cast?.characters ?? [];
-  const voiceId = cast?.voice_options.some(({ id }) => id === voice) ? voice : '';
+  const needsCast = !cast && !!page?.parts.some(part => part.character_id);
+  const loadCast = useCallback(async (signal: AbortSignal) => needsCast ? api.adminBookCast(bookId, signal) : null,
+    [api, bookId, needsCast]);
+  const speakers = useAiRead(loadCast, '暂时无法读取人物名称。');
+  const names = new Map((cast ?? speakers.data)?.characters.map(({ id, name }) => [id, name]));
 
-  function requestId(operation: string, input: unknown) {
-    const key = JSON.stringify(input);
-    const cached = requestIds.current.get(operation);
-    if (cached?.key === key) return cached.id;
-    const id = crypto.randomUUID();
-    requestIds.current.set(operation, { key, id });
-    return id;
+  function close() {
+    setError('');
+    setEditing(undefined);
+    setPreview(undefined);
   }
 
-  async function run(work: () => Promise<string | void>, fallback: string, refreshAfter = true) {
-    if (operating.current) return false;
+  async function run(work: () => Promise<void>, fallback: string) {
+    if (operating.current || disabled) return false;
     operating.current = true;
     setBusy(true);
     setError('');
     setNotice('');
     try {
-      setNotice(await work() || '');
-      if (refreshAfter) await refresh();
+      await work();
       return true;
     } catch (failure) {
-      if (failure instanceof ApiError && failure.status === 409) {
-        setEditing(undefined);
-        setPreview(undefined);
-        stopAudition();
-        setError('朗读计划、草稿或任务状态有冲突。请核对刷新后的数据再操作。');
+      if (failure instanceof ApiError && (failure.status === 409 || failure.code === 'confirmation_required')) {
+        close();
+        setError(failure.code === 'regeneration_overlap' ? '已有录音任务在处理这些章节，请等待任务结束后重新预览。' :
+          failure.code === 'chapter_analysis_pending' ? '请先在分析页完成章节分析，再重新预览。' :
+            '章节或读音规则已变化，请核对最新内容后重新操作。');
         await refresh();
+      } else if (failure instanceof ApiError && failure.code === 'invalid_annotation') {
+        setError('请核对每个字的读音和同音替换。全书规则需要选择完整词，部分读音暂不支持。');
       } else {
         setError(aiError(failure, fallback));
       }
@@ -202,162 +97,116 @@ export function AdminReadingPlan({ api, bookId, cast, initialJobId, onAudioChang
     }
   }
 
-  function move(nextChapter: number, nextOffset: number) {
-    setChapter(nextChapter);
-    setChapterInput(String(nextChapter));
-    setOffset(nextOffset);
-    stopAudition();
-    setError('');
-    setNotice('');
-  }
-
-  function save(page: ReadingPlanPage, operation: ReadingPlanAnnotation) {
+  function save(operation: ReadingPlanAnnotation | ReadingPlanPauseAnnotation |
+    Array<ReadingPlanAnnotation | ReadingPlanPauseAnnotation>) {
     return run(async () => {
-      const result = await client.annotations(page, [operation]);
-      setEditing(undefined);
-      stopAudition();
-      return `已保存标音草稿，影响 ${result.affected_chapters.length} 章。`;
-    }, '标音草稿未保存，请核对原文、拼音及修订。');
+      const operations = Array.isArray(operation) ? operation : [operation];
+      const result = await client.annotations(page!, operations);
+      close();
+      const change = operations.some(item => item.op === 'remove') ? '已恢复默认' : '已保存调整';
+      setNotice(`${change}，影响 ${result.affected_chapters.length} 章。预览并应用后生效。`);
+      await refresh();
+    }, '保存结果未确认，请刷新后核对标音。');
   }
 
-  function startAudition(page: ReadingPlanPage, position: number) {
-    audition.toggle(String(position), async (signal) => {
-      try {
-        return await client.audition(page, position, voiceId, signal);
-      } catch (failure) {
-        if (!signal.aborted && failure instanceof ApiError && failure.status === 409) await refresh();
-        throw failure;
-      }
-    }, {
-      requestError: (failure) => aiError(failure, '试听请求未完成。再次发起前请核对用量。'),
-    });
-    return Promise.resolve(true);
+  function apply() {
+    return run(async () => {
+      const result = await client.apply(preview!.diff.diff_id, preview!.requestId);
+      close();
+      setAudioJob(result.job_id ?? undefined);
+      setNotice(result.job_id ? '已提交差量录音任务。' : '已应用断句与纠音。');
+      await refresh();
+    }, '应用结果未确认，请先核对任务状态。再次确认将沿用同一请求。');
   }
 
-  const wantedChapter = Number(chapterInput);
-  const validChapter = Number.isSafeInteger(wantedChapter) && wantedChapter >= 1 && wantedChapter <= (page?.chapter_count ?? 0);
-  return <section className='pbs-admin-panel pbs-admin-stack' aria-label='朗读计划' aria-busy={loading || busy}>
-    <h2>朗读计划</h2>
-    <form className='pbs-admin-toolbar' onSubmit={(event) => {
-      event.preventDefault();
-      if (!disabled && validChapter) move(wantedChapter, 0);
-    }}>
-      <label className='pbs-admin-field'>章节（共 {page?.chapter_count ?? '—'} 章）
-        <input type='number' min={1} max={page?.chapter_count} value={chapterInput} disabled={disabled}
-          onChange={(event) => setChapterInput(event.target.value)} />
-      </label>
-      <button type='submit' className='pbs-admin-button' disabled={disabled || !validChapter}>查看章节</button>
-      <button type='button' className='pbs-admin-button' disabled={busy || loading} onClick={() => {
-        stopAudition();
+  function move(to: number) {
+    setError('');
+    setOffset(to);
+  }
+
+  return <section className='pbs-admin-panel pbs-admin-stack' aria-label='断句与纠音' aria-busy={loading || busy}>
+    <div className='pbs-admin-toolbar'>
+      <h2>断句与纠音</h2>
+      <a href={chapterHref(bookId, ordinal, 'analysis')}>返回分析</a>
+      <Button className='pbs-admin-button' disabled={busy || loading} onClick={() => {
+        setError('');
         void refresh();
-      }}>刷新朗读计划</button>
-    </form>
-    <AudioFeedback loading={loading} error={loadError || (!editing && !preview ? error : '')} notice={notice} />
-    {audition.error && <p role='alert' className='pbs-admin-message error'>{audition.error}</p>}
-    {audioJobId && <a href={`${audioJobsHref(bookId)}/${encodeURIComponent(audioJobId)}`}>查看计划音频任务</a>}
-    {analysisJobId && <PlanAnalysisJob key={analysisJobId} client={client} id={analysisJobId} refreshPlan={refresh} />}
+        void directory.refresh();
+        if (needsCast) void speakers.refresh();
+      }}>刷新</Button>
+    </div>
+    {title && <h3>{title}</h3>}
+    {loading && <p role='status'>正在读取断句和标音…</p>}
+    {directory.error && <p role='alert'>{directory.error}</p>}
+    {needsCast && speakers.error && <p role='alert'>{speakers.error}</p>}
+    {(loadError || (!editing && !preview && error)) && <p role='alert' className='pbs-admin-message error'>{loadError || error}</p>}
+    {notice && <p role='status' className='pbs-admin-message'>{notice}</p>}
+    {audioJob && <a href={audioJobsHref(bookId, audioJob)}>查看录音任务</a>}
     {page && <>
-      <div className='pbs-admin-toolbar'>
-        <AdminStatus active={!!page.plan_revision_id}>{statusLabels[page.status] ?? page.status}</AdminStatus>
-        <span>正文 v{page.content_version} · {page.plan_revision_id ? `计划 ${page.plan_revision_id.slice(0, 8)}` : '未发布计划'}</span>
-        {page.manifest_id && <span>清单 {page.manifest_id.slice(0, 8)}</span>}
-        {page.draft_id && <span>草稿 {page.draft_id.slice(0, 8)}</span>}
-      </div>
-      <PlanScope key={chapter} page={page} characters={characters} disabled={disabled}
-        onAnalyze={(range) => run(async () => {
-          const result = await client.analyze(page, range, requestId('analyze', [readingPlanBase(page), range]));
-          requestIds.current.delete('analyze');
-          setAnalysisJobId(result.job_id);
-          return '已提交朗读补分析。';
-        }, '补分析提交未完成，请核对任务状态。')}
-        onDiff={(input) => run(async () => {
-          const diff = await client.diff(page, input);
-          setPreview({ diff, requestId: crypto.randomUUID() });
-        }, '暂时无法预览朗读计划差异。', false)} />
-      {!!page.parts.length && <Disclosure as='div' className='pbs-admin-stack'>
+      <p className='pbs-admin-caption'>每段按实际断句显示。为连续的字标音可让词内不断开，原文保持不变。</p>
+      {page.analysis_pending_audio && <p className='pbs-admin-message'>分析已更新，录音尚未更新。</p>}
+      {page.chapter_count > 1 && <Disclosure as='div' className='pbs-admin-stack'>
         <DisclosureButton className='pbs-admin-button' disabled={disabled}>
-          试听音色 · {cast?.voice_options.find(item => item.id === voiceId)?.label ?? '当前配音或默认音色'}
+          应用范围 · {range.start === ordinal && range.end === ordinal ? '本章' : `已选 ${range.end - range.start + 1} 章`}
         </DisclosureButton>
         <DisclosurePanel>
-          {({ close }) => <div style={{ display: 'flex', height: 'clamp(290px, 48dvh, 500px)' }}>
-            <VoiceCatalog voices={cast?.voice_options ?? []} mode='plan' current={voiceId} value={voiceId}
-              onSelect={id => { stopAudition(); setVoice(id); close(); }}>
-              <button type='button' className='pbs-admin-button' onClick={() => {
-                stopAudition(); setVoice(''); close();
-              }}>当前配音或默认音色</button>
-            </VoiceCatalog>
-          </div>}
+          <AdminChapterRange api={api} bookId={bookId} initialOrdinal={ordinal} total={page.chapter_count}
+            value={range} onChange={setRange} disabled={disabled} />
         </DisclosurePanel>
       </Disclosure>}
-      {page.parts.length ? <AdminTable headings={['片段与角色', '原文', '标音', '操作']}>
-        {page.parts.map((part) => <tr key={`${page.content_hash}:${page.chapter_ordinal}:${page.generation}:${page.draft_id}:${part.position}`}>
-          <td>片段 {part.position + 1}<br />{part.source === 'heading' ? '标题' : '正文'} [{part.start}, {part.end})<br />
-            {part.character_id === null ? '旁白' : characters.find(({ id }) => id === part.character_id)?.name ?? part.character_id}</td>
-          <td className='whitespace-pre-wrap break-words'>{part.text}</td>
-          <td>
-            {part.pronunciations.map((mark) => <div key={`${mark.start}:${mark.end}`}>
-              <button type='button' className='pbs-admin-button' disabled={disabled} onClick={() => {
+      <div className='pbs-admin-actions'>
+        <Button className='pbs-admin-button primary' disabled={disabled || !page.total || range.end > page.chapter_count}
+          onClick={() => void run(async () => {
+            const diff = await client.diff(page, { ...range, purpose: 'migrate' });
+            setPreview({ diff, requestId: crypto.randomUUID() });
+          }, '暂时无法预览差量，请重试。')}>预览差量</Button>
+        <small>预览不产生合成费用，只更新选中章节。</small>
+      </div>
+      {page.parts.length ? <ol className='pbs-admin-stack' aria-label='本章断句'>
+        {page.parts.map((part, index) => {
+          const next = page.parts[index + 1];
+          const speaker = part.source === 'heading' ? '章标题' : part.character_id ? names.get(part.character_id) ?? '对白' : '旁白';
+          return <li key={part.position} className='pbs-admin-inset pbs-admin-stack' style={{ gap: 6 }}>
+            <div className='pbs-admin-toolbar'>
+              <strong className='mr-auto'>{speaker}</strong>
+              <Button className='pbs-admin-button' disabled={disabled} onClick={() => {
                 setError('');
-                setEditing({ page, part, pronunciation: mark });
-              }}>{mark.original} · {mark.pinyin.join(' ')}</button>
-              <div><small>{originLabels[mark.origin] ?? mark.origin} [{mark.start}, {mark.end})
-                {mark.replacement && ` · 替换为「${mark.replacement}」`}</small></div>
+                setEditing({ part });
+              }}>新增标音</Button>
+              {next && canJoin(part, next) && <Button className='pbs-admin-button' disabled={disabled} onClick={() => {
+                setError('');
+                setEditing({ part: { ...part, end: next.end, text: part.text + next.text }, joinAt: part.end });
+              }}>合读跨段词</Button>}
+            </div>
+            <p className='whitespace-pre-wrap break-words'>{part.text}</p>
+            {part.pause_after_ms && <div className='pbs-admin-actions'>
+              <Button className='pbs-admin-button' disabled={disabled} onClick={() => {
+                setError('');
+                setEditing({ part, pause: part.pauses?.find(rule => rule.end === part.end) });
+              }}>词后停顿 · {part.pause_after_ms === 200 ? '短停顿' : '长停顿'}</Button>
+              <small>已写入朗读计划，播放时保留基准倍速</small>
+            </div>}
+            {part.pronunciations.map((mark) => <div key={`${mark.start}:${mark.end}`} className='pbs-admin-actions'>
+              <Button className='pbs-admin-button' disabled={disabled} onClick={() => {
+                setError('');
+                setEditing({ part, pronunciation: mark });
+              }}>{mark.original} · {mark.pinyin.join(' ')}</Button>
+              <small>{origins[mark.origin] ?? '读音规则'}{mark.replacement && ` · 同音替换为「${mark.replacement}」`}</small>
             </div>)}
-            {part.unresolved_count > 0 && <small>待复核或未落实 {part.unresolved_count} 项</small>}
-          </td>
-          <td><div className='pbs-admin-actions'>
-            <button type='button' className='pbs-admin-button' disabled={disabled} onClick={() => {
-              setError('');
-              setEditing({ page, part });
-            }}>新增标音</button>
-            {audition.active?.id === String(part.position) ? (
-              audition.active.phase === 'ready' ? (
-                <Button type='button' className='pbs-admin-button' onClick={audition.retry}>播放试听</Button>
-              ) : (
-                <Button type='button' className='pbs-admin-button' aria-label='停止试听'
-                  aria-busy={audition.active.phase === 'loading'} onClick={stopAudition}>
-                  {audition.active.phase === 'loading' ? '生成中 · 停止' : '试听中 · 停止'}
-                </Button>
-              )
-            ) : <ConfirmAction label='试听' confirm='确认付费试听' disabled={disabled}
-              onConfirm={() => startAudition(page, part.position)}>
-              本次试听会发起一次实际合成并计入供应商用量。
-            </ConfirmAction>}
-          </div></td>
-        </tr>)}
-      </AdminTable> : <AdminEmpty>本页暂无朗读片段。</AdminEmpty>}
-      {(page.offset > 0 || page.offset + page.limit < page.total) && <div className='pbs-admin-actions'
-        role='group' aria-label='朗读片段分页'>
-        <button type='button' className='pbs-admin-button' disabled={disabled || page.offset === 0}
-          onClick={() => move(chapter, Math.max(0, page.offset - page.limit))}>上一页片段</button>
-        <span>共 {page.total} 个片段</span>
-        <button type='button' className='pbs-admin-button' disabled={disabled || page.offset + page.limit >= page.total}
-          onClick={() => move(chapter, page.offset + page.limit)}>下一页片段</button>
+            {part.unresolved_count > 0 && <small>有 {part.unresolved_count} 处读音待复核</small>}
+          </li>;
+        })}
+      </ol> : <AdminEmpty>暂无可调整的片段。</AdminEmpty>}
+      {(page.offset > 0 || page.offset + page.limit < page.total) && <div className='pbs-admin-actions' role='group' aria-label='断句分页'>
+        <Button className='pbs-admin-button' disabled={disabled || !offset}
+          onClick={() => move(Math.max(0, offset - page.limit))}>上一页片段</Button>
+        <span>共 {page.total} 段</span>
+        <Button className='pbs-admin-button' disabled={disabled || offset + page.limit >= page.total}
+          onClick={() => move(offset + page.limit)}>下一页片段</Button>
       </div>}
-      {page.rollback && <ConfirmAction key={`${chapter}:${page.generation}`} label='回滚计划' confirm='确认回滚计划'
-        disabled={disabled} onConfirm={() => run(async () => {
-          const target = page.rollback!;
-          const id = requestId('rollback', [readingPlanBase(page), page.chapter_ordinal, page.generation, target]);
-          await client.rollback(page, target, id);
-          requestIds.current.delete('rollback');
-          stopAudition();
-          await onAudioChange();
-          return '已回滚本章朗读计划。';
-        }, '回滚未完成，请核对当前计划。')}>
-        切回第 {chapter} 章保留的计划及音频清单。
-      </ConfirmAction>}
-      {editing && <ReadingPlanAnnotationEditor part={editing.part} pronunciation={editing.pronunciation}
-        chapter={editing.page.chapter_ordinal} busy={busy} error={error}
-        close={() => { setError(''); setEditing(undefined); }} save={(op) => save(editing.page, op)} />}
+      {editing && <ReadingPlanAnnotationEditor {...editing} chapter={ordinal} busy={busy} error={error} close={close} save={save} />}
+      {preview && <ReadingPlanDiffReview api={api} bookId={bookId} ordinal={ordinal} title={title} diff={preview.diff}
+        busy={busy} error={error} close={close} apply={apply} />}
     </>}
-    {preview && <ReadingPlanDiffReview diff={preview.diff} busy={busy} disabled={disabled} error={error}
-      close={() => { setError(''); setPreview(undefined); }} apply={() => run(async () => {
-        const result = await client.apply(preview.diff.diff_id, preview.requestId);
-        setPreview(undefined);
-        stopAudition();
-        setAudioJobId(result.job_id ?? undefined);
-        await onAudioChange();
-        return result.job_id ? '已提交计划音频任务。' : '朗读计划已更新。';
-      }, '应用结果暂未确认，请核对任务状态。')} />}
   </section>;
 }

@@ -114,9 +114,9 @@ const themeRoots = '.pbs-admin, .pbs-model-options, .pbs-cast-dialog-root';
 const theme = `
   ${themeRoots} {
     color-scheme: light;
-    --admin-bg: #f3f7f5; --admin-paper: #fff; --admin-ink: #132d29; --admin-muted: #516761;
-    --admin-line: #dce6e2; --admin-control: #b5c9c2; --admin-green: #096453; --admin-primary: #106453;
-    --admin-hover: #084f41; --admin-soft: #e0f2eb; --admin-subtle: #eff5f2;
+    --admin-bg: #f5f6f2; --admin-paper: #fff; --admin-ink: #182f2a; --admin-muted: #586d66;
+    --admin-line: #e3e8e2; --admin-control: #c5d3cc; --admin-green: #126351; --admin-primary: #126351;
+    --admin-hover: #084f41; --admin-soft: #e6f2eb; --admin-subtle: #f1f5f1;
     --admin-red: #9b302c; --admin-error-bg: #fff0ec; --admin-warn: #8a4316; --admin-warn-bg: #fff1df;
     --admin-focus: #197d73; --pbs-source-link: var(--admin-green);
   }
@@ -144,7 +144,7 @@ const theme = `
   .pbs-admin p { margin: 0; }
   .pbs-admin small { color: var(--admin-muted); font-size: .87em; }
   .pbs-admin :is(h1,h2,h3) { margin: 0; font-weight: 700; line-height: 1.35; }
-  .pbs-admin h1 { font-size: clamp(24px, 3vw, 30px); }
+  .pbs-admin h1 { font-size: clamp(26px, 3vw, 30px); }
   .pbs-admin h2 { font-size: 18px; }
   .pbs-admin h3 { font-size: 16px; }
   .pbs-admin :focus-visible { outline: 2px solid var(--admin-focus); outline-offset: 2px; }
@@ -182,6 +182,11 @@ const theme = `
   .pbs-admin input:not([type=checkbox],[type=radio]), .pbs-admin select, .pbs-admin textarea {
     min-width: 0; width: 100%; max-width: 100%; min-height: 44px; padding: 8px 11px; border: 1px solid var(--admin-control);
     border-radius: 9px; background: var(--admin-paper); color: var(--admin-ink); font: inherit; font-size: 16px;
+  }
+  .pbs-admin select:not([multiple]), .pbs-cast-dialog-panel select:not([multiple]) {
+    -webkit-appearance: none; appearance: none; min-height:44px; padding: 8px 34px 8px 12px;
+    border-radius: 12px; background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 18 18'%3E%3Cpath d='M4 7l5 5 5-5' stroke='%23586d66' fill='none' stroke-width='1.7'/%3E%3C/svg%3E");
+    background-size:18px; background-position: right 10px center; background-repeat:no-repeat;
   }
   .pbs-admin input::placeholder, .pbs-admin textarea::placeholder { color: var(--admin-muted); opacity: 1; }
   .pbs-admin input:is([type=checkbox],[type=radio]) { accent-color: var(--admin-primary); width: 20px; height: 20px; flex: none; }

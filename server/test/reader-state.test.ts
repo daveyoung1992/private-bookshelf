@@ -9,7 +9,7 @@ import { loadConfig } from '../src/config.ts';
 import { createDatabase, findUserByUsername, getAdminBook, getReadingProgress } from '../src/db.ts';
 import { ReaderState, ReaderStateError } from '../src/reader-state.ts';
 
-const config = loadConfig({ PBS_DB_PATH: ':memory:', PBS_TTS_PROVIDER: 'mock' });
+const config = loadConfig({ PBS_DB_PATH: ':memory:' });
 const firstChapter = { title: 'First', text: 'Original chapter text.' };
 const cfi = 'epubcfi(/6/2!/4/2/1:7)';
 const empty = { preferences: {}, voice_id: null, bookmarks: [] };

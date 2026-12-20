@@ -36,6 +36,28 @@ function error(code: string, status: number) {
   return (value: unknown) => value instanceof ReadingDraftError && value.code === code && value.status === status;
 }
 
+test('旧草稿升级保留纠音，表达按章节发布并允许局部撤销', (t) => {
+  const { db, drafts } = fixture(t);
+  const first = drafts.save('book', 'editor', null, [occurrence]);
+  db.exec('ALTER TABLE tts_reading_drafts DROP COLUMN expressions_json');
+  const upgraded = new ReadingDrafts(db);
+  const set = { op: 'set', scope: 'expression', chapter_ordinal: 1, source: 'text', start: 0, end: 4,
+    original: '曾牛曾经', expression: { speed: 'slow' } };
+  const second = upgraded.save('book', 'editor', first.draft_id, [set]);
+  assert.deepEqual(second.affected_chapters, [1]);
+  assert.equal(upgraded.input('book', 1, null).expressions, undefined);
+  upgraded.publish('book', 1, second.draft_id, null);
+  assert.equal(upgraded.input('book', 1, null).pronunciations[0]?.origin, 'manual');
+  assert.equal(upgraded.input('book', 2, null).expressions, undefined);
+  const third = upgraded.save('book', 'editor', second.draft_id,
+    [{ ...set, op: 'remove', start: 1, end: 3, original: '牛曾' }]);
+  assert.deepEqual(upgraded.input('book', 1, null, third.draft_id).expressions?.map(e => [e.start, e.end]), [[0, 1], [3, 4]]);
+  assert.deepEqual(upgraded.input('book', 1, null).expressions, [
+    { start: 0, end: 4, origin: 'manual', expression: { speed: 'slow' } },
+  ]);
+  assert.throws(() => upgraded.save('book', 'editor', second.draft_id, [set]), error('diff_stale', 409));
+});
+
 test('草稿使用完整词，标题与正文隔离，单字手工标注覆盖书级词条', (t) => {
   const { db, drafts } = fixture(t);
   const chapter = db.prepare("SELECT id, title, text, ordinal, content_hash FROM chapters WHERE id = 'c1'").get() as

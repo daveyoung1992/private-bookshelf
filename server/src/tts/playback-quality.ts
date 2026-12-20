@@ -1,5 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
+import { recordAudit } from '../audit.ts';
+import { withImmediateTransaction } from '../db.ts';
+import type { User } from '../types.ts';
 
 /** Duration histograms in daily rows use `[count below bound0, ..., count >= last bound]`. */
 export const PLAYBACK_QUALITY_FIRST_AUDIO_BOUNDS_MS = [500, 1000, 2000, 4000, 6000, 10000, 30000] as const;
@@ -30,6 +33,19 @@ const SOURCES = ['shared', 'live', 'unknown'] as const;
 export const PLAYBACK_DIAGNOSTIC_INCIDENT_KINDS = [
   'web_audio_fallback', 'system_interruption', 'clock_stall', 'media_state_desync', 'prefetch_failure',
 ] as const;
+/** Normal first audio and short handovers stay in the timeline. */
+export const PLAYBACK_INCIDENT_PREDICATE = `(
+  (LOWER(COALESCE(e.kind,'')) IN ('stall','handover','chapter_change') AND COALESCE(e.duration_ms,0) >= 500)
+  OR LOWER(COALESCE(e.kind,'')) IN ('interruption',${PLAYBACK_DIAGNOSTIC_INCIDENT_KINDS.map(kind => `'${kind}'`).join(',')})
+  OR (
+    LOWER(COALESCE(e.kind,'')) = 'first_audio'
+    AND COALESCE(e.duration_ms,0) >= CASE
+      WHEN LOWER(COALESCE(e.source,'unknown')) IN ('shared','inventory') THEN 2000
+      ELSE 6000
+    END
+  )
+)`;
+
 const DIAGNOSTIC_KINDS = [
   ...PLAYBACK_DIAGNOSTIC_INCIDENT_KINDS, 'background', 'foreground', 'inventory_recovery',
 ] as const;
@@ -532,6 +548,27 @@ export class PlaybackQuality {
       );
       CREATE INDEX IF NOT EXISTS playback_quality_daily_day ON playback_quality_daily(day);
     `);
+    withImmediateTransaction(db, () => {
+      if (!db.prepare("SELECT 1 FROM pragma_table_info('playback_quality_events') WHERE name='reviewed_at'").get()) {
+        db.exec('ALTER TABLE playback_quality_events ADD COLUMN reviewed_at INTEGER');
+      }
+    });
+  }
+
+  markIncidentReviewed(id: string, admin: Pick<User, 'id' | 'username'>): { reviewed_at: string } {
+    return withImmediateTransaction(this.db, () => {
+      const incident = this.db.prepare(`SELECT reviewed_at FROM playback_quality_events e
+        WHERE e.event_id = ? AND ${PLAYBACK_INCIDENT_PREDICATE}`).get(id) as
+        { reviewed_at: number | null } | undefined;
+      if (!incident) throw new QualityError('incident_not_found', 404);
+      if (incident.reviewed_at !== null) return { reviewed_at: new Date(incident.reviewed_at).toISOString() };
+
+      const now = Date.now();
+      this.db.prepare('UPDATE playback_quality_events SET reviewed_at = ? WHERE event_id = ?').run(now, id);
+      recordAudit(this.db, { actor_id: admin.id, actor_username: admin.username,
+        action: 'admin.playback_quality.incident.review', target: id, outcome: 'success' });
+      return { reviewed_at: new Date(now).toISOString() };
+    });
   }
 
   start(): void {

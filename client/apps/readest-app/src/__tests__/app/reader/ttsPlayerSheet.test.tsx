@@ -91,6 +91,14 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+it('shows chapter preparation with a cancel control in the player sheet', async () => {
+  const message = '正在准备第 42 章的人物分析与配音，准备好后会继续播放。';
+  const props = await mount({ isPlaying: false, isWaiting: true, castPreparationStatus: message });
+  expect(screen.getByText(message).getAttribute('role')).toBe('status');
+  fireEvent.click(button('取消准备'));
+  expect(props.onTogglePlay).toHaveBeenCalledOnce();
+});
+
 it('keeps a drag started before the dialog initial focus timer commits', async () => {
   vi.useFakeTimers();
   const seek = vi.fn().mockResolvedValue(undefined);

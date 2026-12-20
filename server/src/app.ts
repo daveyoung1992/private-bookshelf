@@ -20,7 +20,6 @@ import { CleanupProfiles } from './cleanup-profiles.ts';
 import { ReadingFileGc } from './reading-file-gc.ts';
 import { ReaderState } from './reader-state.ts';
 import { ProviderUsage } from './provider-usage/service.ts';
-import { CastSuggestions } from './analysis/cast-suggestions.ts';
 import { initBookCovers } from "./book-covers.ts";
 import { ManagedTtsSettings } from './tts/managed-settings.ts';
 import { ManagedTtsRouter } from './tts/managed-router.ts';
@@ -28,6 +27,7 @@ import { providerForAccount, synthesizeStreamForAccount } from './tts/provider.t
 import { BookCast } from './tts/book-cast.ts';
 import { DefaultBookCast } from './tts/default-book-cast.ts';
 import { CastPlayback } from './tts/cast-playback.ts';
+import { ChapterReprocess } from './tts/chapter-reprocess.ts';
 import { AudioJobs, AudioJobError } from './tts/audio-jobs.ts';
 import { AudioInventory } from './tts/audio-inventory.ts';
 import { InventoryEvents } from './tts/inventory-events.ts';
@@ -48,6 +48,8 @@ export function createApp(env: NodeJS.ProcessEnv = process.env, analyzer?: Analy
 } {
   const config = loadConfig(env);
   const db = createDatabase(config);
+  // Retire only the old AI cast suggestion cache; saved casts and usage are separate tables.
+  db.exec('DROP TABLE IF EXISTS ai_cast_suggestions');
   initBookCovers(db);
   const sessions = new Sessions(db);
   // Rule analyzer is the default baseline; an LLM/other Analyzer can be
@@ -59,13 +61,15 @@ export function createApp(env: NodeJS.ProcessEnv = process.env, analyzer?: Analy
   const providerConfigs = new ProviderConfigStore(db, config.dbPath);
   const aiSettings = new AiSettings(db, env, providerConfigs);
   initAiUsage(db);
-  const castSuggestions = new CastSuggestions(db, aiSettings);
   const aiJobs = new AiJobs(db, aiSettings, { analyzeChapter, autoStart: false,
+    analysisWindow: bookId => inventory.analysisWindow(bookId),
+    beforeChapterVisible: (bookId, jobId, chapterId) => defaultCast.extend(bookId, jobId, chapterId),
     onChapterAnalyzed: bookId => defaultCast.reconcile(bookId),
   });
   const ttsSettings = new ManagedTtsSettings(db, env, providerConfigs);
   const providerUsage = new ProviderUsage(db, config.dbPath, aiSettings, ttsSettings);
   const ttsRouter = new ManagedTtsRouter(db, ttsSettings, {
+    memberFilter: (publicationId, characterId, targetId) => bookCast.tags.memberFilter(publicationId, characterId, targetId),
     officialQuota: (id) => providerUsage.quota(id),
     synthesize: (account, request, signal) => providerForAccount(account.connection).synthesize(request, signal),
     synthesizeStream: (account, request, signal) => synthesizeStreamForAccount(account.connection, request, signal),
@@ -80,12 +84,19 @@ export function createApp(env: NodeJS.ProcessEnv = process.env, analyzer?: Analy
         chapter_start: scope.start, chapter_end: scope.end,
         ...(characterId !== undefined && { exclude: (key) => bookCast.matchesRegeneration({ ...publication, ...key }, characterId) }),
       });
+      // Bind inherited unversioned recordings in this same publication transaction.
+      // Otherwise the next startup can change a running diff's previous manifest.
+      if (previous) plans.registerLegacy(publication);
     },
   });
   const plans = new ReadingPlanStore(db,sharedAudio,aiJobs);
   bookCast.attachReadingPlans(plans);
   const reading = new ReadingSessions(plans);
   const diffs = new ReadingPlanDiffs(plans,bookCast,ttsSettings);
+  plans.expressionLimits = (bookId) => {
+    const cast = bookCast.publishedToken(bookId);
+    return cast ? diffs.constraints(bookId, cast.cast_revision_id).fits : undefined;
+  };
   const castPlayback = new CastPlayback();
   const castAudio = new CastAudio(sharedAudio, ttsRouter);
   const inventory = new AudioInventory(db, sharedAudio);
@@ -124,12 +135,16 @@ export function createApp(env: NodeJS.ProcessEnv = process.env, analyzer?: Analy
     onReplacementDiscard: (id) => sharedAudio.discardReplacement(id),
     autoStart: false,
   });
+  const reprocess = new ChapterReprocess(diffs,audioJobs,aiJobs);
   const defaultCast = new DefaultBookCast(db, bookCast, ttsSettings, audioJobs, aiJobs);
   DefaultBookCast.migrateInProgress(db);
   const trackImport = (bookId: string, adminId: string) => defaultCast.trackImport(bookId, adminId);
   const imports = new TxtImports(db, config.dbPath, trackImport);
   const epubImports = new EpubImports(db, config.dbPath, trackImport);
-  const events = new InventoryEvents(db, event => inventory.activity(event));
+  const events = new InventoryEvents(db, event => {
+    inventory.activity(event);
+    aiJobs.refreshDemand(event.book_id);
+  });
   const playback = new PlaybackSessions(env, sessions, plans, bookCast, events);
   let quality: PlaybackQuality | undefined;
   let deliveries: QualityDeliveries | undefined;
@@ -146,9 +161,9 @@ export function createApp(env: NodeJS.ProcessEnv = process.env, analyzer?: Analy
     }
   }
   const server = createServer(createHandler({
-    playback, inventory, quality, deliveries,
+    playback, inventory, quality, deliveries, reprocess,
     db, config, sessions, worker, imports, epubImports, aiSettings, aiJobs, ttsSettings, bookCast, castPlayback,
-    sharedAudio, audioJobs, castSuggestions, providerUsage, cleanupProfiles, readingFileGc, readerState, plans, reading, diffs,
+    sharedAudio, audioJobs, providerUsage, cleanupProfiles, readingFileGc, readerState, plans, reading, diffs,
     get ttsRouter() { return ttsSettings.managed ? ttsRouter : null; },
     get castAudio() { return ttsSettings.managed ? castAudio : null; },
   }));
@@ -165,7 +180,11 @@ export function createApp(env: NodeJS.ProcessEnv = process.env, analyzer?: Analy
     }
     defaultCast.reconcile();
     events.drain();
+    for (const {book_id} of db.prepare('SELECT book_id FROM audio_inventory_books').all()) {
+      aiJobs.refreshDemand(String(book_id));
+    }
     audioJobs.startScheduler();
+    reprocess.recover();
     audioCleanup = setInterval(() => {
       try {
         deliveries?.prune();
@@ -185,9 +204,9 @@ export function createApp(env: NodeJS.ProcessEnv = process.env, analyzer?: Analy
     events.close();
     quality?.close();
     deliveries?.close();
+    reprocess.close();
     audioJobs.close();
     aiJobs.close();
-    castSuggestions.close();
     providerUsage.close();
     void Promise.all([imports.close(), epubImports.close()]);
   });

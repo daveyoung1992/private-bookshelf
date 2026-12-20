@@ -1,7 +1,10 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { Button, Input, Select, Textarea } from '@headlessui/react';
+import { ChevronRight, Plus } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
 import { ApiError, type CleanupProfile, type CleanupProfileInput, type PrivateBookshelfApi, type TxtCleanupRule } from '@/services/privateBookshelf';
-import { AdminEmpty, AdminStatus, AdminTable, AdminTitle, ConfirmAction } from './AdminUi';
-import { TxtCleanupRules, type CleanupRuleRow } from './TxtCleanupRules';
+import { AdminEmpty } from './AdminUi';
+import { SettingsPage, SettingsRow, SettingsCheck, SettingsOptions } from './AdminSettingsSection';
+import { CleanupTrial } from './AdminCleanupTrial';
 
 const format = 'private-bookshelf.cleanup-profile';
 const version = 1;
@@ -18,7 +21,8 @@ const unsupportedName = /[\x00-\x1f\x7f]/u;
 const unsupportedReplacement = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\ufffe\uffff]/u;
 
 type ProfileDocument = Pick<CleanupProfileInput, 'name' | 'description' | 'rules'>;
-type Draft = { kind: 'new' } | { kind: 'edit'; profile: CleanupProfile } | { kind: 'import'; document: ProfileDocument };
+type RulePage = { kind: 'new'; groupId?: string } | { kind: 'edit'; profile: CleanupProfile; index: number };
+type Page = { kind: 'list' } | RulePage | { kind: 'trial' } | { kind: 'import' } | { kind: 'group'; profile: CleanupProfile };
 
 class ProfileValidationError extends Error {}
 
@@ -63,8 +67,8 @@ function readFields(value: Record<string, unknown>): ProfileDocument {
   if (!isText(description, maxDescription) || description.includes('\0')) {
     throw new ProfileValidationError(`规则组说明须为有效文本，最多 ${maxDescription} 个字符。`);
   }
-  if (!Array.isArray(rules) || rules.length > maxRules) {
-    throw new ProfileValidationError(`规则组最多包含 ${maxRules} 条规则。`);
+  if (!Array.isArray(rules) || !rules.length || rules.length > maxRules) {
+    throw new ProfileValidationError(`规则组须包含 1 至 ${maxRules} 条规则。`);
   }
   const parsedRules = rules.map(readRule);
   if (jsonBytes(parsedRules) > maxJsonBytes) {
@@ -84,21 +88,34 @@ function checkedRequest<T extends CleanupProfileInput>(input: T): T {
   return input;
 }
 
-async function readProfileFile(file: File): Promise<ProfileDocument> {
-  if (!/\.json$/i.test(file.name)) throw new ProfileValidationError('请选择扩展名为 .json 的规则组文件。');
-  if (!file.size || file.size > maxFileBytes) throw new ProfileValidationError('规则组文件须为非空文件，且不超过 256 KiB。');
-
+function parseImport(text: string): { document: ProfileDocument; isRuleArray: boolean } {
+  if (new TextEncoder().encode(text).byteLength > maxFileBytes) throw new ProfileValidationError('规则组文件不超过 256 KiB。');
   let value: unknown;
-  try {
-    const text = new TextDecoder('utf-8', { fatal: true }).decode(await file.arrayBuffer());
-    value = JSON.parse(text);
-  } catch {
-    throw new ProfileValidationError('无法读取规则组文件，请选择有效的 UTF-8 JSON 文件。');
+  try { value = JSON.parse(text); }
+  catch { throw new ProfileValidationError('请输入有效的 JSON。'); }
+  if (Array.isArray(value)) {
+    if (!value.length || value.length > maxRules) throw new ProfileValidationError('请导入 1 至 20 条规则。');
+    const rules = value.map((rule, index) => {
+      if (!isRecord(rule) || Object.keys(rule).some((key) => !Object.hasOwn(emptyRule, key)) ||
+        (rule['regex'] !== undefined && rule['regex'] !== false) || (rule['multiline'] !== undefined && rule['multiline'] !== false) ||
+        (rule['crossline'] !== undefined && rule['crossline'] !== false) || rule['chapter_ordinal'] != null) {
+        throw new ProfileValidationError(`规则 ${index + 1} 须为全书文字替换规则。高级匹配请使用版本化规则组 JSON。`);
+      }
+      return readRule({ ...rule, regex: false, multiline: false, crossline: false, chapter_ordinal: null }, index);
+    });
+    return { document: readFields({ name: rules[0]!.name, description: '', rules }), isRuleArray: true };
   }
   if (!isRecord(value) || value['format'] !== format || value['version'] !== version || Object.keys(value).length !== 5) {
     throw new ProfileValidationError('规则组文件的格式、版本或字段不受支持。');
   }
-  return readFields(value);
+  return { document: readFields(value), isRuleArray: false };
+}
+
+async function readProfileFile(file: File): Promise<string> {
+  if (!/\.json$/i.test(file.name)) throw new ProfileValidationError('请选择扩展名为 .json 的规则组文件。');
+  if (!file.size || file.size > maxFileBytes) throw new ProfileValidationError('规则组文件须为非空文件，且不超过 256 KiB。');
+  try { return new TextDecoder('utf-8', { fatal: true }).decode(await file.arrayBuffer()); }
+  catch { throw new ProfileValidationError('无法读取规则组文件，请选择有效的 UTF-8 JSON 文件。'); }
 }
 
 function downloadProfile({ name, description, rules }: CleanupProfile) {
@@ -125,49 +142,175 @@ function requestError(failure: unknown, fallback: string) {
   return fallback;
 }
 
-function CleanupProfileForm({ draft, disabled, save, close }: {
-  draft: Draft;
-  disabled: boolean;
-  save: (fields: Record<string, unknown>, enabled: boolean) => void;
-  close: () => void;
+const emptyRule: TxtCleanupRule = {
+  name: '', find: '', replacement: '', target: 'text', enabled: true,
+  chapter_ordinal: null, regex: false, multiline: false, crossline: false,
+};
+
+function ruleSummary(rule: TxtCleanupRule) {
+  return `${rule.target === 'text' ? '正文' : '章标题'} · ${rule.find} → ${rule.replacement || '删除'}`;
+}
+
+function ProfilePicker({ profiles, value, onChange, allowNew = false, disabled = false }: {
+  profiles: CleanupProfile[]; value: string; onChange: (value: string) => void; allowNew?: boolean; disabled?: boolean;
 }) {
-  const initial = draft.kind === 'edit' ? draft.profile : draft.kind === 'import' ? draft.document : undefined;
-  const [description, setDescription] = useState(initial?.description ?? '');
-  const [rows, setRows] = useState<CleanupRuleRow[]>(() => (initial?.rules ?? []).map((rule, key) => ({ key, rule })));
-  const heading = useRef<HTMLHeadingElement>(null);
-  useEffect(() => { heading.current?.focus(); }, []);
+  return <label className='set-field'>规则组<Select value={value} disabled={disabled} onChange={(e) => onChange(e.target.value)}>
+    {allowNew && <option value=''>新建规则组</option>}
+    {profiles.map((profile) => <option key={profile.id} value={profile.id}>{profile.name}（{profile.rules.length} 条）</option>)}
+  </Select></label>;
+}
 
-  function submit(event: FormEvent<HTMLFormElement>) {
+function RuleEditor({ page, profiles, blocked, save, manage }: {
+  page: RulePage; profiles: CleanupProfile[]; blocked: boolean;
+  save: (profile: CleanupProfile | undefined, rule: TxtCleanupRule) => void;
+  manage: (profile: CleanupProfile, index: number, action: 'up' | 'down' | 'delete') => void;
+}) {
+  const initial = page.kind === 'edit' ? page.profile.rules[page.index]! : emptyRule;
+  const [rule, setRule] = useState(initial);
+  const initialGroup = page.kind === 'edit' ? page.profile.id : page.groupId ?? '';
+  const [group, setGroup] = useState(initialGroup);
+  const [confirm, setConfirm] = useState(false);
+  const profile = page.kind === 'edit' ? page.profile : profiles.find((item) => item.id === group);
+  const dirty = JSON.stringify(rule) !== JSON.stringify(initial) || group !== initialGroup;
+  const full = page.kind === 'new' && !!profile && profile.rules.length >= maxRules;
+  const valid = !!rule.name.trim() && !!rule.find && !full;
+  const edit = (patch: Partial<TxtCleanupRule>) => { setRule((old) => ({ ...old, ...patch })); setConfirm(false); };
+  const reset = () => { setRule(initial); setGroup(initialGroup); setConfirm(false); };
+  return <form className='set-panel' data-testid='cleanup-profile-form' onSubmit={(event) => {
     event.preventDefault();
-    const fields = new FormData(event.currentTarget);
-    save({ name: fields.get('name'), description, rules: rows.map(({ rule }) => rule) },
-      draft.kind !== 'import' && fields.has('enabled'));
-  }
-
-  return <form className='pbs-admin-panel pbs-admin-stack' data-testid='cleanup-profile-form' onSubmit={submit}>
-    <h2 ref={heading} tabIndex={-1}>{draft.kind === 'edit' ? '编辑规则组' : draft.kind === 'import' ? '核对导入草稿' : '新建规则组'}</h2>
-    {draft.kind === 'import' && <p className='pbs-admin-caption'>请逐条核对导入的规则。首次保存为停用，核对后可在列表手动启用，再用实际书籍试跑。</p>}
-    {draft.kind === 'new' && <p className='pbs-admin-caption'>可从下方的「追加空行清理示例」开始。新规则组默认停用。</p>}
-    <fieldset className='pbs-admin-stack' disabled={disabled}>
-      <div className='pbs-admin-form-grid'>
-        <label className='pbs-admin-field'>规则组名称<input name='name' maxLength={maxName} required defaultValue={initial?.name} /></label>
-        <label className='pbs-admin-field'>规则组说明<textarea name='description' maxLength={maxDescription} rows={2}
-          value={description} onChange={(event) => setDescription(event.target.value)} /></label>
-      </div>
-      <label className='pbs-admin-check'><input type='checkbox' name='enabled' disabled={draft.kind === 'import'}
-        defaultChecked={draft.kind === 'edit' && draft.profile.enabled} /> 启用规则组</label>
-      <TxtCleanupRules rows={rows} onChange={setRows} />
-      <div className='pbs-admin-actions'>
-        <button type='submit' className='pbs-admin-button primary'>{draft.kind === 'import' ? '保存为停用规则组' : '保存规则组'}</button>
-        <button type='button' className='pbs-admin-button' onClick={close}>取消</button>
-      </div>
+    if (valid && !blocked) save(profile, rule);
+  }}>
+    <fieldset className='set-panel-fields' disabled={blocked}>
+      <label className='set-field'>名称<Input maxLength={80} value={rule.name} onChange={(e) => edit({ name: e.target.value })} /></label>
+      <label className='set-field'>作用位置<Select value={rule.target} onChange={(e) => edit({ target: e.target.value === 'title' ? 'title' : 'text' })}>
+        <option value='text'>正文</option><option value='title'>章标题</option></Select></label>
+      <label className='set-field'>查找文字<Textarea className='set-rule-text' rows={rule.crossline || rule.find.includes('\n') ? 2 : 1} maxLength={300} value={rule.find} onChange={(e) => edit({ find: e.target.value })} /></label>
+      <label className='set-field'>替换为<Textarea className='set-rule-text' rows={rule.crossline || rule.replacement.includes('\n') ? 2 : 1} maxLength={1000} placeholder='留空即删除' value={rule.replacement} onChange={(e) => edit({ replacement: e.target.value })} /></label>
+      <SettingsCheck checked={rule.enabled} disabled={blocked} onChange={(enabled) => edit({ enabled })}>启用规则</SettingsCheck>
+      {full && <small>当前规则组已达 20 条，请在更多规则设置中选择其他规则组。</small>}
+      <Button type='submit' className='set-primary' disabled={blocked || !valid}>保存</Button>
+      {dirty && <Button type='button' className='set-text' onClick={reset}>放弃草稿</Button>}
+      <SettingsOptions title={page.kind === 'edit' ? '规则管理' : '更多规则设置'} defaultOpen={full || rule.regex || rule.crossline || rule.multiline}>
+        {page.kind === 'new' && !!profiles.length && <ProfilePicker profiles={profiles} value={group} onChange={setGroup} allowNew disabled={blocked} />}
+        <SettingsCheck checked={rule.regex} disabled={blocked} onChange={(regex) => edit({ regex, multiline: false })}>正则表达式</SettingsCheck>
+        <SettingsCheck checked={rule.multiline} disabled={!rule.regex || blocked} onChange={(multiline) => edit({ multiline })}>按行匹配</SettingsCheck>
+        <SettingsCheck checked={rule.crossline} disabled={blocked} onChange={(crossline) => edit({ crossline })}>跨行匹配</SettingsCheck>
+        {page.kind === 'new' && <Button type='button' className='set-text' onClick={() => edit({ ...emptyRule, name: '合并多余空行', find: '\\n{3,}', replacement: '\n\n', regex: true, crossline: true })}>追加空行清理示例</Button>}
+        {page.kind === 'edit' && <>
+          {dirty && <small>请先保存或放弃草稿，再调整顺序或删除。</small>}
+          <Button type='button' className='set-text neutral' disabled={blocked || dirty || page.index === 0} onClick={() => manage(page.profile, page.index, 'up')}>上移一位</Button>
+          <Button type='button' className='set-text neutral' disabled={blocked || dirty || page.index === page.profile.rules.length - 1} onClick={() => manage(page.profile, page.index, 'down')}>下移一位</Button>
+          <Button type='button' className='set-text danger' disabled={blocked || dirty} onClick={() => setConfirm(true)}>删除规则</Button>
+          {confirm && !dirty && <><p>删除「{rule.name}」？{page.profile.rules.length === 1 && '此规则组也将删除。'}</p>
+            <Button type='button' className='set-primary red' disabled={blocked} onClick={() => manage(page.profile, page.index, 'delete')}>确认删除规则</Button>
+            <Button type='button' className='set-text neutral' onClick={() => setConfirm(false)}>取消</Button></>}
+        </>}
+      </SettingsOptions>
     </fieldset>
+  </form>;
+}
+
+function ImportRules({ profiles, initialProfileId, blocked, save }: {
+  profiles: CleanupProfile[]; initialProfileId?: string; blocked: boolean;
+  save: (document: ProfileDocument, profile?: CleanupProfile) => Promise<boolean>;
+}) {
+  const [text, setText] = useState('');
+  const [group, setGroup] = useState<string | null>(null);
+  const [name, setName] = useState<string | null>(null);
+  const [description, setDescription] = useState<string | null>(null);
+  const [reading, setReading] = useState(false);
+  const [readError, setReadError] = useState('');
+  const readSequence = useRef(0);
+  useEffect(() => () => { readSequence.current++; }, []);
+  let parsed: ProfileDocument | undefined;
+  let document: ProfileDocument | undefined;
+  let profile: CleanupProfile | undefined;
+  let validation = '需为文字替换规则 JSON 或规则组文件，合计最多 20 条。';
+  if (text.trim()) {
+    try {
+      const imported = parseImport(text);
+      parsed = imported.document;
+      const destination = group ?? (imported.isRuleArray ? initialProfileId : undefined);
+      profile = profiles.find((item) => item.id === destination);
+      document = profile ? parsed : readFields({ name: name ?? parsed.name, description: description ?? parsed.description, rules: parsed.rules });
+      if (profile) {
+        if (profile.rules.length + document.rules.length > maxRules) throw new ProfileValidationError('追加后规则组超过 20 条。');
+        checkedRequest({ ...readFields({ ...profile, rules: [...profile.rules, ...document.rules] }), enabled: profile.enabled, revision: profile.revision });
+      } else checkedRequest({ ...document, enabled: false });
+      validation = `校验通过 · 将追加 ${document.rules.length} 条`;
+    } catch (failure) {
+      document = undefined;
+      validation = requestError(failure, '无法校验 JSON。');
+    }
+  }
+  function editText(value: string) {
+    readSequence.current++;
+    setText(value); setName(null); setDescription(null); setReading(false); setReadError('');
+  }
+  return <section className='set-panel'>
+    <label className='set-field'>选择 JSON 文件<Input type='file' accept='.json,application/json' data-testid='cleanup-profile-import' disabled={blocked}
+      onChange={async (event) => {
+        const file = event.target.files?.[0];
+        event.target.value = '';
+        if (!file) return;
+        const sequence = ++readSequence.current;
+        setReading(true); setReadError('');
+        try {
+          const value = await readProfileFile(file);
+          if (sequence === readSequence.current) editText(value);
+        } catch (failure) {
+          if (sequence !== readSequence.current) return;
+          setReadError(requestError(failure, '读取文件失败。')); setReading(false);
+        }
+      }} /></label>
+    <label className='set-field'>或粘贴规则 JSON<Textarea rows={9} disabled={blocked} value={text} onChange={(e) => editText(e.target.value)} /></label>
+    {reading && <small role='status'>正在读取文件…</small>}
+    {readError && <p role='alert' className='set-feedback error'>{readError}</p>}
+    <small role='status'>{validation}</small>
+    {document && <div className='set-preview' aria-label='导入预览'>{document.rules.map((rule, index) => <p key={index}>{rule.name} · {rule.find} → {rule.replacement || '删除'}</p>)}</div>}
+    <Button className='set-primary' disabled={blocked || reading || !!readError || !document} onClick={async () => {
+      if (document && await save(document, profile)) { editText(''); setGroup(null); }
+    }}>确认导入</Button>
+    {parsed && <SettingsOptions title={`导入到规则组 · ${profile?.name ?? '新建'}`}>
+      {!!profiles.length && <ProfilePicker profiles={profiles} value={profile?.id ?? ''} onChange={setGroup} allowNew disabled={blocked} />}
+      {profile ? <small>将保留 JSON 中的规则启用状态，按导入顺序追加。</small> : <>
+        <label className='set-field'>规则组名称<Input value={name ?? parsed.name} maxLength={maxName} disabled={blocked} onChange={(e) => setName(e.target.value)} /></label>
+        <label className='set-field'>规则组说明<Textarea rows={2} value={description ?? parsed.description} maxLength={maxDescription} disabled={blocked} onChange={(e) => setDescription(e.target.value)} /></label>
+        <small>导入的新规则组默认停用。</small>
+      </>}
+    </SettingsOptions>}
+    {readError && <Button className='set-text' onClick={() => setReadError('')}>继续使用已录入 JSON</Button>}
+    {(text || reading) && <Button className='set-text' disabled={blocked} onClick={() => { editText(''); setGroup(null); }}>放弃草稿</Button>}
+  </section>;
+}
+
+function GroupEditor({ profile, blocked, save, remove }: {
+  profile: CleanupProfile; blocked: boolean; save: (input: CleanupProfileInput) => void; remove: () => void;
+}) {
+  const [name, setName] = useState(profile.name);
+  const [description, setDescription] = useState(profile.description);
+  const [enabled, setEnabled] = useState(profile.enabled);
+  const [confirm, setConfirm] = useState(false);
+  const dirty = name !== profile.name || description !== profile.description || enabled !== profile.enabled;
+  return <form className='set-panel' onSubmit={(event) => { event.preventDefault(); if (!blocked && name.trim()) save({ name, description, enabled, rules: profile.rules }); }}>
+    <label className='set-field'>规则组名称<Input value={name} disabled={blocked} maxLength={maxName} onChange={(e) => { setName(e.target.value); setConfirm(false); }} /></label>
+    <label className='set-field'>规则组说明<Textarea value={description} disabled={blocked} maxLength={maxDescription} rows={2} onChange={(e) => { setDescription(e.target.value); setConfirm(false); }} /></label>
+    <SettingsCheck checked={enabled} disabled={blocked} onChange={(value) => { setEnabled(value); setConfirm(false); }}>启用规则组</SettingsCheck>
+    <Button type='submit' className='set-primary' disabled={blocked || !name.trim()}>保存规则组</Button>
+    {dirty && <Button type='button' className='set-text' disabled={blocked} onClick={() => { setName(profile.name); setDescription(profile.description); setEnabled(profile.enabled); }}>放弃草稿</Button>}
+    <SettingsOptions title='规则组管理'>
+      <Button type='button' className='set-text danger' disabled={blocked || dirty} onClick={() => setConfirm(true)}>删除规则组</Button>
+      {confirm && !dirty && <><p>确认删除「{profile.name}」及其中的 {profile.rules.length} 条规则？</p>
+        <Button type='button' className='set-primary red' disabled={blocked} onClick={remove}>确认删除规则组</Button>
+        <Button type='button' className='set-text neutral' onClick={() => setConfirm(false)}>取消</Button></>}
+    </SettingsOptions>
   </form>;
 }
 
 export function AdminCleanupProfiles({ api }: { api: PrivateBookshelfApi }) {
   const [profiles, setProfiles] = useState<CleanupProfile[]>([]);
-  const [draft, setDraft] = useState<Draft | null>(null);
+  const [page, setPage] = useState<Page>({ kind: 'list' });
+  const [selectedGroup, setSelectedGroup] = useState('');
   const [loading, setLoading] = useState(true);
   const [loadFailed, setLoadFailed] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -175,14 +318,12 @@ export function AdminCleanupProfiles({ api }: { api: PrivateBookshelfApi }) {
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const pending = useRef(false);
-  const fileInput = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     const controller = new AbortController();
     void api.adminCleanupProfiles(controller.signal).then((result) => {
       if (controller.signal.aborted) return;
-      setProfiles(result);
-      setLoadFailed(false);
+      setProfiles(result); setLoadFailed(false);
     }).catch((failure: unknown) => {
       if (controller.signal.aborted) return;
       setLoadFailed(true);
@@ -194,107 +335,114 @@ export function AdminCleanupProfiles({ api }: { api: PrivateBookshelfApi }) {
   }, [api, refreshCount]);
 
   function refresh() {
-    setError('');
-    setNotice('');
-    setLoading(true);
-    setRefreshCount((count) => count + 1);
+    setError(''); setNotice(''); setLoading(true); setRefreshCount((count) => count + 1);
   }
 
-  async function run(work: () => Promise<void>, fallback: string, success = '') {
-    if (pending.current || loading) return false;
+  async function run(work: () => Promise<void>, fallback: string, success: string) {
+    if (pending.current || loading || loadFailed) return false;
     pending.current = true;
-    setBusy(true);
-    setError('');
-    setNotice('');
-    try {
-      await work();
-      setNotice(success);
-      return true;
-    } catch (failure) {
-      setError(requestError(failure, fallback));
-      return false;
-    } finally {
-      pending.current = false;
-      setBusy(false);
-    }
+    setBusy(true); setError(''); setNotice('');
+    try { await work(); setNotice(success); return true; }
+    catch (failure) { setError(requestError(failure, fallback)); return false; }
+    finally { pending.current = false; setBusy(false); }
   }
 
   function store(saved: CleanupProfile) {
     setProfiles((current) => current.some(({ id }) => id === saved.id)
-      ? current.map((profile) => profile.id === saved.id ? saved : profile)
-      : [...current, saved]);
+      ? current.map((profile) => profile.id === saved.id ? saved : profile) : [...current, saved]);
   }
 
-  function openDraft(next: Draft | null) {
-    setNotice('');
-    setError('');
-    setDraft(next);
+  function open(next: Page) {
+    setError(''); setNotice(''); setPage(next);
   }
 
-  const blocked = busy || loading;
-  const listLocked = blocked || loadFailed || !!draft;
-  return <div data-testid='admin-cleanup-profiles'>
-    <AdminTitle title='清理规则组' description='导入 TXT 时可以试跑规则组。已入库的书籍可在「正文」中重新清理，核对预览后再发布。'
-      actions={<>
-        <a className='pbs-admin-button' href='#upload'>前往导入书籍</a>
-        <button type='button' className='pbs-admin-button primary' disabled={listLocked} onClick={() => openDraft({ kind: 'new' })}>新建规则组</button>
-        <button type='button' className='pbs-admin-button' disabled={listLocked} onClick={() => fileInput.current?.click()}>导入 JSON</button>
-        <input ref={fileInput} type='file' hidden accept='.json,application/json' aria-label='导入规则组 JSON'
-          data-testid='cleanup-profile-import' disabled={listLocked} onChange={(event) => {
-            const file = event.currentTarget.files?.[0];
-            event.currentTarget.value = '';
-            if (file) void run(async () => setDraft({ kind: 'import', document: await readProfileFile(file) }), '暂时无法打开规则组文件，请重新选择。');
-          }} />
-      </>} />
-    <div className='pbs-admin-feedback'>
-      {loading && <p role='status'>正在读取清理规则组…</p>}
-      {error && <p className='pbs-admin-message error' role='alert'>{error}</p>}
-      {notice && <p className='pbs-admin-message' role='status'>{notice}</p>}
-    </div>
-    {draft && <CleanupProfileForm draft={draft} disabled={blocked} close={() => openDraft(null)}
-      save={(fields, enabled) => void run(async () => {
-        const input = { ...readFields(fields), enabled };
-        const saved = draft.kind === 'edit'
-          ? await api.adminUpdateCleanupProfile(draft.profile.id, checkedRequest({ ...input, revision: draft.profile.revision }))
-          : await api.adminCreateCleanupProfile(checkedRequest(input));
-        store(saved);
-        setDraft(null);
-      }, '暂时无法保存规则组，请重试。', draft.kind === 'import' ? '规则组已保存为停用。' : '规则组已保存。')} />}
-    <section className='pbs-admin-panel pbs-admin-stack'>
-      <div className='pbs-admin-toolbar'>
-        <h2>规则组列表</h2>
-        <button type='button' className='pbs-admin-button' disabled={blocked} onClick={refresh}>刷新列表</button>
-      </div>
-      {profiles.length > 0 ? <AdminTable headings={['规则组', '规则数', '状态', '操作']}>
-        {profiles.map((profile) => <tr key={`${profile.id}:${profile.revision}`} data-profile-id={profile.id}>
-          <td><strong>{profile.name}</strong>{profile.description && <p>{profile.description}</p>}</td>
-          <td>{profile.rules.length}</td>
-          <td><AdminStatus active={profile.enabled}>{profile.enabled ? '已启用' : '已停用'}</AdminStatus></td>
-          <td><div className='pbs-admin-actions'>
-            <button type='button' className='pbs-admin-button' disabled={listLocked} onClick={() => openDraft({ kind: 'edit', profile })}>编辑</button>
-            <button type='button' className='pbs-admin-button' disabled={listLocked} onClick={() => void run(async () => {
-              const { id, name, description, rules, revision, enabled } = profile;
-              store(await api.adminUpdateCleanupProfile(id, checkedRequest({ name, description, rules, revision, enabled: !enabled })));
-            }, '暂时无法更新规则组状态，请重试。', profile.enabled ? '规则组已停用。' : '规则组已启用，可在清理预览中选用。')}>
-              {profile.enabled ? '停用' : '启用'}
-            </button>
-            <button type='button' className='pbs-admin-button' disabled={blocked || loadFailed} onClick={() => {
-              try {
-                downloadProfile(profile);
-              } catch {
-                setNotice('');
-                setError('无法下载规则组 JSON，请重试。');
-              }
-            }}>导出 JSON</button>
-            <ConfirmAction label='删除规则组' confirm='确认删除规则组' disabled={listLocked} onConfirm={() => run(async () => {
-              await api.adminRemoveCleanupProfile(profile.id, profile.revision);
-              setProfiles((current) => current.filter(({ id }) => id !== profile.id));
-            }, '暂时无法删除规则组，请重试。', '规则组已删除。')}>
-              确认删除「{profile.name}」？
-            </ConfirmAction>
-          </div></td>
-        </tr>)}
-      </AdminTable> : !loading && !loadFailed && <AdminEmpty>暂无清理规则组。</AdminEmpty>}
-    </section>
-  </div>;
+  async function saveProfile(profile: CleanupProfile | undefined, input: CleanupProfileInput) {
+    const checked = { ...readFields(input), enabled: input.enabled };
+    const saved = profile ? await api.adminUpdateCleanupProfile(profile.id, checkedRequest({ ...checked, revision: profile.revision }))
+      : await api.adminCreateCleanupProfile(checkedRequest(checked));
+    store(saved);
+    setSelectedGroup(saved.id);
+    return saved;
+  }
+
+  async function removeProfile(profile: CleanupProfile) {
+    await api.adminRemoveCleanupProfile(profile.id, profile.revision);
+    setProfiles((current) => current.filter(({ id }) => id !== profile.id));
+  }
+
+  const blocked = busy || loading || loadFailed;
+  const selected = profiles.find((profile) => profile.id === selectedGroup) ?? profiles[0];
+  const title = { list: '清理规则', new: '添加清理规则', edit: '编辑清理规则', trial: '规则试算', import: '导入规则', group: '规则组管理' }[page.kind];
+  return <div data-testid='admin-cleanup-profiles'><SettingsPage title={title} back={page.kind !== 'list' && <Button className='set-text' disabled={busy} onClick={() => open({ kind: 'list' })}>返回清理规则</Button>}>
+    {loading && <p role='status'>正在读取清理规则组…</p>}
+    {error && <p role='alert' className='set-feedback error'>{error}</p>}
+    {notice && <small role='status' className='set-feedback'>{notice}</small>}
+    {(page.kind === 'new' || page.kind === 'edit') && <RuleEditor key={page.kind === 'new' ? 'new' : `${page.profile.id}:${page.profile.revision}:${page.index}`} page={page} profiles={profiles} blocked={blocked}
+      save={(profile, rule) => void run(async () => {
+        const rules = profile ? [...profile.rules] : [];
+        const index = page.kind === 'edit' ? page.index : rules.length;
+        rules[index] = readRule(rule, index);
+        const name = !profile || (page.kind === 'edit' && profile.rules.length === 1 && profile.name === profile.rules[0]!.name) ? rule.name : profile.name;
+        const saved = await saveProfile(profile, { name, description: profile?.description ?? '', enabled: profile?.enabled ?? rule.enabled, rules });
+        setPage({ kind: 'edit', profile: saved, index });
+      }, '暂时无法保存规则，请重试。', '保存规则成功。')}
+      manage={(profile, index, action) => void run(async () => {
+        const rules = [...profile.rules];
+        if (action === 'delete') rules.splice(index, 1);
+        else {
+          const position = index + (action === 'up' ? -1 : 1);
+          [rules[index], rules[position]] = [rules[position]!, rules[index]!];
+        }
+        if (rules.length) await saveProfile(profile, { ...profile, rules });
+        else await removeProfile(profile);
+        setPage({ kind: 'list' });
+      }, '暂时无法更新规则，请重试。', action === 'delete' ? '删除规则成功。' : '调整规则顺序成功。')} />}
+    {page.kind === 'trial' && <CleanupTrial profiles={profiles} initialProfileId={selected?.id} />}
+    {page.kind === 'import' && <ImportRules profiles={profiles} initialProfileId={selected?.id} blocked={blocked} save={(document, profile) => run(async () => {
+      if (profile) await saveProfile(profile, { ...profile, rules: [...profile.rules, ...document.rules] });
+      else await saveProfile(undefined, { ...document, enabled: false });
+    }, '暂时无法导入规则，请重试。', profile ? '导入规则成功。' : '规则组已保存为停用。')} />}
+    {page.kind === 'group' && <GroupEditor key={`${page.profile.id}:${page.profile.revision}`} profile={page.profile} blocked={blocked}
+      save={(input) => void run(async () => setPage({ kind: 'group', profile: await saveProfile(page.profile, input) }), '暂时无法保存规则组，请重试。', '规则组已保存。')}
+      remove={() => void run(async () => { await removeProfile(page.profile); setPage({ kind: 'list' }); }, '暂时无法删除规则组，请重试。', '规则组已删除。')} />}
+    {page.kind === 'list' && <>
+      <section className='set-panel'><div className='set-spread'><h2>按顺序执行</h2><Button className='set-text' disabled={blocked} onClick={() => open({ kind: 'new', groupId: selected?.id })}><Plus size={18} aria-hidden />添加</Button></div>
+        {profiles.length > 1 && <ProfilePicker profiles={profiles} value={selected?.id ?? ''} onChange={setSelectedGroup} disabled={blocked} />}
+        {selected && !selected.enabled && <div className='set-spread'><small>规则组「{selected.name}」已停用</small>
+          <Button className='set-text' disabled={blocked} onClick={() => void run(async () => {
+            await saveProfile(selected, { ...selected, enabled: true });
+          }, '暂时无法启用规则组，请重试。', '规则组已启用。')}>启用规则组</Button></div>}
+        {selected && <div className='set-rule-group' data-profile-id={selected.id}>
+          {selected.rules.map((rule, index) => <div className='set-item set-spread' key={index}>
+            <Button className='set-edit' disabled={blocked} onClick={() => open({ kind: 'edit', profile: selected, index })}>
+              <span>{rule.name}<small>{ruleSummary(rule)}</small></span><ChevronRight size={18} aria-hidden />
+            </Button>
+            <SettingsCheck checked={rule.enabled} label={`${rule.name} ${rule.enabled ? '启用' : '停用'}`} disabled={blocked}
+              onChange={(enabled) => void run(async () => {
+                const rules = selected.rules.map((item, position) => position === index ? { ...item, enabled } : item);
+                await saveProfile(selected, { ...selected, rules });
+              }, '暂时无法更新规则状态，请重试。', rule.enabled ? '停用规则成功。' : '启用规则成功。')}>
+              {rule.enabled ? '启用' : '停用'}
+            </SettingsCheck>
+          </div>)}
+        </div>}
+        {!profiles.length && !loading && !loadFailed && <AdminEmpty>暂无清理规则。</AdminEmpty>}
+      </section>
+      <section className='set-panel'>
+        <SettingsRow title='规则试算' sub='查看文字清理前后差异' disabled={blocked} onClick={() => open({ kind: 'trial' })} />
+        <SettingsRow title='导入规则' sub='JSON 校验与追加' disabled={blocked} onClick={() => open({ kind: 'import' })} />
+        <SettingsOptions title='更多规则操作'>
+          {selected && <><Button className='set-text neutral' disabled={blocked} onClick={() => {
+            try { downloadProfile(selected); setError(''); setNotice('导出规则成功。'); }
+            catch { setNotice(''); setError('无法下载规则组 JSON，请重试。'); }
+          }}>导出全部规则</Button>
+            <Button className='set-text' disabled={blocked} onClick={() => open({ kind: 'group', profile: selected })}>管理规则组</Button>
+            <Button className='set-text' disabled={blocked} onClick={() => open({ kind: 'new' })}>新建规则组</Button></>}
+          <Button className='set-text' disabled={busy || loading} onClick={refresh}>刷新列表</Button>
+          <a className='set-text' href='#upload'>前往导入书籍</a>
+        </SettingsOptions>
+      </section>
+      {loadFailed && <Button className='set-text' disabled={loading} onClick={refresh}>刷新列表</Button>}
+    </>}
+  </SettingsPage></div>;
 }

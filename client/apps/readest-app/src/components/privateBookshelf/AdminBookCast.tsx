@@ -1,1385 +1,744 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
-import {
-  LuChevronRight,
-  LuLoaderCircle,
-  LuMic,
-  LuPlay,
-  LuRefreshCw,
-  LuSave,
-  LuSearch,
-  LuSparkles,
-  LuUserRound,
-} from 'react-icons/lu';
-import {
-  ApiError,
-  type AdminBook,
-  type BookCastAdmin,
-  type BookCastDraftInput,
-  type PrivateBookshelfApi,
-} from '@/services/privateBookshelf';
-import { bookHref } from './AdminBooks';
-import { AdminEmpty, AdminStatus, matchesSearch, useAdminPage } from './AdminUi';
-import { CastAuditionDialog, CastDialog, CastVoicePicker, CastVoiceStyles } from './AdminCastVoice';
-import {
-  assignmentValue,
-  availabilityLabel,
-  baseRevision,
-  castConflict,
-  castError,
-  castRecentVoices,
-  castSuggestion,
-  characterTraits,
-  displayRevision,
-  expectedRevisionId,
-  formOf,
-  hasStaleOnlyBase,
-  isCastEnabled,
-  knownCharacters,
-  NARRATION_KEY,
-  readCastRecents,
-  reconcileCastRow,
-  rememberCastRecents,
-  saveCastBinding,
-  saveCastFallback,
-  shortId,
-  staleLabel,
-  timeLabel,
-  type CastForm,
-  type CastSuggestion,
-  type CastVoice,
-} from './AdminCastSupport';
+import { Button, Disclosure, DisclosureButton, DisclosurePanel, Input, Select } from '@headlessui/react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { FixedSizeList, type ListChildComponentProps } from 'react-window';
+import { AudioLines, ChevronLeft, ChevronRight, MicVocal, Search, Users } from 'lucide-react';
+import { ApiError, type AdminBook, type AudioJob, type BookCastAdmin, type BookCastDraftInput, type PrivateBookshelfApi, type TtsTagBindings, type TtsTagTarget } from '@/services/privateBookshelf';
+import type { RoleRecordingsResult } from '@/services/privateBookshelf/adminRoleRecordings';
+import { AdminEmpty, matchesSearch } from './AdminUi';
+import { AdminBookCastStyles } from './AdminBookCastStyles';
+import { CastDialog, CastPreviewButton, CastPreviewStatus, CastVoicePicker, CastVoiceStyles, useRolePreview } from './AdminCastVoice';
+import { AdminCastRegeneration } from './AdminCastRegeneration';
+import { AdminRoleAliases } from './AdminRoleAliases';
+import { assignmentValue, baseRevision, castError, castSuggestion, characterTraits, displayRevision,
+  expectedRevisionId, formOf, hasStaleOnlyBase, isCastEnabled, readCastRecents, rememberCastRecents } from './AdminCastSupport';
 
 type Character = BookCastAdmin['characters'][number];
-type ConfirmKind = 'publish' | 'reload';
-type AuditionState = {
-  characterId: string | null;
-  name: string;
-  voice: CastVoice;
-  returnFocus: HTMLElement | null;
+type Props = { api: PrivateBookshelfApi; book: AdminBook; chapterOrdinal?: number; chapterCharacters?: string[]; returnTo?: 'info' | 'tasks' | 'stock' | number };
+type Role = string | null;
+type Flow = { id: Role; fromDetail: boolean };
+type ListLocation = { query: string; page: number; scroll: number };
+const locations = new WeakMap<PrivateBookshelfApi, Map<string, ListLocation>>();
+const pageSize = 30;
+type Rows = { roles: (Character | null)[]; render: (role: Character | null) => ReactNode };
+type CastPage = { kind: 'list' | 'match' } | { kind: 'detail'; id: Role } | { kind: 'tags' | 'aliases'; id: string };
+const words = (text: string) => text.normalize('NFKC').trim().toLowerCase().split(/[\s,，、]+/u).filter(Boolean);
+function aliasSummary(role: Character, query = '') {
+  const alias = role.aliases.find((name) => matchesSearch(query, name)) ?? role.aliases[0];
+  return role.aliases.length > 1 ? `${alias} 等 ${role.aliases.length} 个别名` : alias;
+}
+function profile(role: Character) {
+  return [characterTraits(role).replace(/^([男女])(?= ·|$)/u, '$1声').replace(' · ', ' '), ...role.personality].filter(Boolean).join(' ');
+}
+function tagTarget(data: BookCastAdmin, id: string): TtsTagTarget {
+  return { kind: 'character', id, book_id: data.book_id, analysis_revision_id: data.analysis_revision_id! };
+}
+function activeTags(snapshot: TtsTagBindings) {
+  const ids = new Set(snapshot.effective);
+  return snapshot.tags.filter((tag) => ids.has(tag.id));
+}
+// A binding response includes the shared vocabulary. Only scan other characters for possible tag hits.
+function useRoleTags(api: PrivateBookshelfApi, data: BookCastAdmin | undefined, detail: Role | undefined,
+  voice: BookCastAdmin['voice_options'][number] | undefined, roles: Character[], query: string) {
+  const cache = useMemo(() => ({ names: new Map<string, string[]>(), search: new Map<string, string>(), vocabulary: '' }),
+    [api, data?.book_id, data?.analysis_revision_id]);
+  const [voiceTags, setVoiceTags] = useState('');
+  const [searching, setSearching] = useState(false);
+  const [searchError, setSearchError] = useState(false);
+  const [, redraw] = useState(0);
+  const updateTags = useCallback((id: string, snapshot: TtsTagBindings) => {
+    const tags = activeTags(snapshot);
+    const describe = (entries: typeof tags) => entries.flatMap((tag) => [tag.name, ...tag.aliases]).join(' ').normalize('NFKC').toLowerCase();
+    cache.names.set(id, tags.map((tag) => tag.name));
+    cache.search.set(id, describe(tags));
+    cache.vocabulary = describe(snapshot.tags);
+  }, [cache]);
+  const ids = JSON.stringify(roles.map((role) => role.id));
+  useEffect(() => {
+    setSearching(false); setSearchError(false);
+    if (!data?.analysis_revision_id || !api.adminVoiceTags) return;
+    const tokens = words(query);
+    const missing = (typeof detail === 'string' ? [detail] : tokens.length ? JSON.parse(ids) as string[] : [])
+      .filter((id) => !cache.names.has(id));
+    if (!missing.length) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const load = async (id: string) => {
+      const snapshot = await api.adminVoiceTags(tagTarget(data, id), signal);
+      signal.throwIfAborted(); updateTags(id, snapshot);
+    };
+    const search = async () => {
+      try {
+        if (detail !== undefined || !cache.names.size) await load(missing.shift()!);
+        if (tokens.some((term) => cache.vocabulary.includes(term))) {
+          let next = 0;
+          const worker = async () => { while (next < missing.length && !signal.aborted) await load(missing[next++]!); };
+          await Promise.all([worker(), worker(), worker()]);
+        }
+      } catch {
+        if (!signal.aborted && tokens.length) setSearchError(true);
+      } finally {
+        if (!signal.aborted) { setSearching(false); redraw((n) => n + 1); }
+      }
+    };
+    if (tokens.length) setSearching(true);
+    const timer = setTimeout(() => void search(), tokens.length ? 180 : 0);
+    return () => { clearTimeout(timer); controller.abort(); };
+  }, [api, data, detail, cache, ids, query, updateTags]);
+  useEffect(() => {
+    setVoiceTags('');
+    if (detail === undefined || !voice || !api.adminVoiceTags) return;
+    const controller = new AbortController();
+    void api.adminVoiceTags({ kind: voice.kind === 'group' ? 'group' : 'voice', id: voice.id }, controller.signal).then((snapshot) => {
+      if (!controller.signal.aborted) setVoiceTags(activeTags(snapshot).map((tag) => tag.name).join(' '));
+    }).catch(() => {});
+    return () => controller.abort();
+  }, [api, detail, voice]);
+  return { tagsByRole: cache.names, tagSearch: cache.search, searching, searchError, voiceTags, updateTags };
+}
+
+function RoleTags({ api, data, id, onBusyChange, onSaved }: {
+  api: PrivateBookshelfApi; data: BookCastAdmin; id: string; onBusyChange: (busy: boolean) => void;
+  onSaved: (snapshot: TtsTagBindings) => Promise<void>;
+}) {
+  const [snapshot, setSnapshot] = useState<TtsTagBindings>();
+  const [text, setText] = useState('');
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  const writing = useRef(false);
+  const { book_id, analysis_revision_id } = data;
+  const target = useMemo<TtsTagTarget>(() => ({ kind: 'character', id, book_id, analysis_revision_id: analysis_revision_id! }), [book_id, analysis_revision_id, id]);
+  useEffect(() => {
+    const controller = new AbortController();
+    setError('');
+    void api.adminVoiceTags(target, controller.signal).then((result) => {
+      if (!controller.signal.aborted) {
+        setSnapshot(result); setText(activeTags(result).map((tag) => tag.name).join(' '));
+      }
+    }).catch(() => { if (!controller.signal.aborted) setError('人物标签暂时无法读取。'); });
+    return () => controller.abort();
+  }, [api, target, attempt]);
+  const tags = snapshot?.tags ?? [];
+  const byName = new Map(tags.flatMap((tag) => [tag.name, ...tag.aliases].map((name) => [name.normalize('NFKC').toLowerCase(), tag] as const)));
+  const tokens = [...new Set(words(text))];
+  const selected = new Set(tokens.map((word) => byName.get(word)?.id));
+  const unknown = tokens.filter((word) => !byName.has(word));
+  const single = (category: string) => category === '性别' || category === '年龄';
+  const conflict = ['性别', '年龄'].find((category) => tags.filter((tag) => tag.category === category && selected.has(tag.id)).length > 1);
+  async function save() {
+    if (!snapshot || writing.current || conflict) return;
+    writing.current = true; setBusy(true); onBusyChange(true); setError('');
+    try {
+      const ids = new Set(tokens.flatMap((word) => byName.get(word)?.id ?? []));
+      for (const word of unknown) ids.add((await api.adminCreateVoiceTag(word)).id);
+      const inherited = new Set(snapshot.inherited);
+      const updated = await api.adminSaveVoiceTagBindings({ target, revision: snapshot.revision,
+        added: [...ids].filter((value) => !inherited.has(value) || snapshot.added.includes(value)),
+        removed: [...new Set([...snapshot.inherited, ...snapshot.removed])].filter((value) => !ids.has(value)) });
+      await onSaved(updated);
+    } catch (failure) {
+      if (failure instanceof ApiError && failure.status === 409) { setSnapshot(undefined); setError('标签已变化，请重新加载后核对。'); }
+      else setError(castError(failure, '未确认标签保存结果，请重新加载后核对。'));
+    } finally { writing.current = false; setBusy(false); onBusyChange(false); }
+  }
+  return <>
+    {error && <p role='alert'>{error}<Button onClick={() => setAttempt((value) => value + 1)}>重新加载</Button></p>}
+    {!snapshot && !error && <p role='status'>正在读取人物标签…</p>}
+    {snapshot && <>
+      <div className='pbs-role-box pbs-admin-stack'>
+        <label className='pbs-admin-field'>人物标签<Input value={text} disabled={busy} onChange={(event) => setText(event.target.value)} /></label>
+        <small>点击已有标签添加或移除，输入新词用空格分隔。</small>
+        <div className='pbs-role-chips'>{tags.map((tag) => <Button key={tag.id} disabled={busy} aria-pressed={selected.has(tag.id)} onClick={() => {
+          const next = tokens.filter((word) => {
+            const current = byName.get(word);
+            return current?.id !== tag.id && (!single(tag.category) || current?.category !== tag.category);
+          }).map((word) => byName.get(word)?.name ?? word);
+          if (!selected.has(tag.id)) next.push(tag.name);
+          setText(next.join(' '));
+        }}>{tag.name}</Button>)}</div>
+        {conflict && <small role='alert'>{conflict}只能选择一个标签。</small>}
+        {!!unknown.length && <small>保存时会创建新标签“{unknown.join('、')}”，服务端可能使用 AI 归类词名。</small>}
+      </div>
+      <Button className='pbs-admin-button primary' disabled={busy || !!conflict} onClick={() => void save()}>{busy ? '正在保存…' : '保存人物标签'}</Button>
+    </>}
+  </>;
+}
+
+function WindowRole({ index, style, data }: ListChildComponentProps<Rows>) {
+  return <div style={style}>{data.render(data.roles[index]!)}</div>;
+}
+
+const taskLabels: Record<AudioJob['status'], string> = {
+  queued: '等待处理', running: '重录中', paused: '已暂停', waiting: '等待额度或资源',
+  ready: '重录完成', failed: '需要处理', canceled: '已取消', superseded: '已停止',
 };
 
-const FALLBACK_KEY = '__fallback__';
-const REBASE_KEY = '__rebase__';
-const SYNC_KEY = '__sync__';
-
-function rowKey(characterId: string | null) {
-  return characterId ?? NARRATION_KEY;
+function RoleTask({ api, bookId, jobId, name, onReady }: { api: PrivateBookshelfApi; bookId: string; jobId: string; name: string; onReady: () => void }) {
+  const [job, setJob] = useState<AudioJob>();
+  useEffect(() => {
+    let active = true;
+    let timer: ReturnType<typeof setTimeout>;
+    const read = async () => {
+      try {
+        const result = await api.adminAudioJob(jobId);
+        if (!active) return;
+        setJob(result);
+        if (result.status === 'ready') onReady();
+        else if (['queued', 'running', 'waiting', 'paused'].includes(result.status)) timer = setTimeout(read, 3000);
+      } catch { if (active) timer = setTimeout(read, 5000); }
+    };
+    void read();
+    return () => { active = false; clearTimeout(timer); };
+  }, [api, jobId, onReady]);
+  return <a className='pbs-role-task' href={`#audio-jobs/${encodeURIComponent(bookId)}/${encodeURIComponent(jobId)}`}>
+    <span>{name} · 录音更新</span><strong>{job ? taskLabels[job.status] : '查看任务'} <ChevronRight size={18} aria-hidden /></strong>
+  </a>;
 }
 
-function roleName(characters: Character[], characterId: string | null) {
-  if (characterId === null) return '旁白';
-  return characters.find(({ id }) => id === characterId)?.name ?? '角色';
+export function AdminBookCast(props: Props) {
+  return <BookCast key={JSON.stringify([props.book.id, props.chapterOrdinal])} {...props} />;
 }
 
-function draftInput(data: BookCastAdmin, form: CastForm): BookCastDraftInput | undefined {
-  if (!data.analysis_revision_id) return undefined;
-  return {
-    content_version: data.content_version,
-    analysis_revision_id: data.analysis_revision_id,
-    narration_voice_id: form.narration,
-    assignments: data.characters.map(({ id }) => ({
-      character_id: id,
-      voice_id: form.assignments[id] || null,
-    })),
-    fallback: form.fallback,
-  };
-}
-
-function GuidancePanel({ data, book }: { data: BookCastAdmin; book: AdminBook }) {
-  const missingAnalysis = !data.analysis_revision_id;
-  return (
-    <section className='pbs-admin-panel pbs-admin-stack'>
-      <h2>角色配音表</h2>
-      {!missingAnalysis ? (
-        <>
-          <AdminEmpty>当前没有可用于本书的配音候选。</AdminEmpty>
-          <p className='pbs-admin-caption'>
-            请检查供应商账号是否已启用，以及是否有可用的独立音色或音色组。
-          </p>
-          <a className='pbs-admin-button' href='#speech'>
-            TTS 供应商
-          </a>
-        </>
-      ) : (
-        <>
-          <AdminEmpty>等待首批可用于配音的章节分析。</AdminEmpty>
-          <div className='pbs-admin-actions'>
-            <a className='pbs-admin-button primary' href={bookHref(book.id, 'characters')}>
-              查看分析进度
-            </a>
-            <a className='pbs-admin-button' href='#analysis-settings'>
-              人物分析设置
-            </a>
-          </div>
-        </>
-      )}
-      {data.characters.length > 0 && (
-        <div>
-          <h3>已识别的人物（{data.characters.length}）</h3>
-          <p>{data.characters.map(({ name }) => name).join('、')}</p>
-        </div>
-      )}
-    </section>
-  );
-}
-
-export function AdminBookCast({
-  api,
-  book,
-  onRegenerate,
-}: {
-  api: PrivateBookshelfApi;
-  book: AdminBook;
-  onRegenerate?: (characterId: string | null) => void;
-}) {
+function BookCast({ api, book, chapterOrdinal, chapterCharacters, returnTo }: Props) {
+  const chapter = chapterOrdinal !== undefined;
+  const bookRoot = `#books/${encodeURIComponent(book.id)}`;
+  const chapterCastHref = `${bookRoot}/cast/${chapterOrdinal}`;
+  const [returnHref, returnLabel] = returnTo === 'info' ? [`${bookRoot}/info`, '返回书籍资料'] :
+    typeof returnTo === 'number' ? [`${bookRoot}/chapters/${returnTo}/roles`, '返回本章角色'] :
+    returnTo === 'tasks' ? ['#tasks', '返回任务'] :
+    returnTo === 'stock' ? ['#audio-jobs', '返回自动准备'] :
+    [`${bookRoot}/chapters`, '返回章节列表'];
   const [data, setData] = useState<BookCastAdmin>();
-  const [form, setForm] = useState<CastForm>();
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
-  const [rowErrors, setRowErrors] = useState<Record<string, string>>({});
-  const [fallbackError, setFallbackError] = useState('');
-  const [savingKey, setSavingKey] = useState<string | null>(null);
-  const [publishing, setPublishing] = useState(false);
-  const [reload, setReload] = useState(0);
-  const [search, setSearch] = useState('');
-  const [suggested, setSuggested] = useState<CastSuggestion>();
-  const [suggestionPending, setSuggestionPending] = useState(false);
-  const [recent, setRecent] = useState<string[]>(() => readCastRecents());
-  const [providers, setProviders] = useState<Map<string, string> | null>();
-  const [audition, setAudition] = useState<AuditionState>();
-  const [editor, setEditor] = useState<{
-    id: string | null;
-    initial: string;
-    trigger: HTMLButtonElement;
-  }>();
-  const [confirm, setConfirm] = useState<ConfirmKind>();
-  const [confirmError, setConfirmError] = useState('');
-  const [needsCastSync, setNeedsCastSync] = useState(false);
-  const suggestionRequest = useRef<AbortController | null>(null);
-  const operating = useRef(false);
+  const locationKey = JSON.stringify([book.id, chapterOrdinal]);
+  const savedLocation = useRef(locations.get(api)?.get(locationKey) ?? { query: '', page: 0, scroll: 0 });
+  const [query, setQuery] = useState(savedLocation.current.query);
+  const [page, setPage] = useState(savedLocation.current.page);
+  const [mobile, setMobile] = useState(() => typeof window !== 'undefined' && window.matchMedia('(max-width: 860px)').matches);
+  const [recent, setRecent] = useState(readCastRecents);
+  const [view, setView] = useState<CastPage>(() => {
+    const saved = typeof window !== 'undefined' && window.history.state?.pbsCastPage;
+    return saved?.locationKey === locationKey ? saved.view : { kind: 'list' };
+  });
+  const detail = 'id' in view ? view.id : undefined;
+  const matching = view.kind === 'match';
+  const [matchQuery, setMatchQuery] = useState('');
+  const [matchPage, setMatchPage] = useState(0);
+  const heading = useRef<HTMLHeadingElement>(null);
+  const mainScroll = useRef(0);
+  const [picker, setPicker] = useState<Flow>();
+  const [confirmation, setConfirmation] = useState<Flow & { voiceId?: string }>();
+  const [recorded, setRecorded] = useState<{
+    data: BookCastAdmin; ids: Map<string, string[]>; labels: Map<string, string>; members: Map<string, Set<string>>;
+  } | null>();
+  const [merged, setMerged] = useState<Record<string, string>>({});
+  const [enabling, setEnabling] = useState(false);
+  const setup = matching ? 'match' : enabling ? 'enable' : undefined;
+  const [busy, setBusy] = useState(false);
+  const [task, setTask] = useState<{ id: string; name: string }>();
+  const writing = useRef(false);
+  const list = useRef<FixedSizeList<Rows>>(null);
+  const listTrigger = useRef<HTMLElement | null>(null);
+  const searchInput = useRef<HTMLInputElement>(null);
+  const rowTriggers = useRef(new Map<string, HTMLElement>());
+  const preview = useRolePreview(api, book.id);
+  const stopPreview = preview.stop;
 
+  const read = useCallback(async (signal?: AbortSignal) => {
+    const next = await api.adminBookCast(book.id, signal);
+    signal?.throwIfAborted();
+    setData(next);
+    return next;
+  }, [api, book.id]);
+  const onTaskReady = useCallback(() => { void read().catch(() => setError('录音更新已完成，请刷新配音状态。')); }, [read]);
   useEffect(() => {
     const controller = new AbortController();
-    const { signal } = controller;
-    let active = true;
-    let suggestionTimer: number | undefined;
-    setLoading(true);
-    setError('');
-    setNotice('');
-    setRowErrors({});
-    setFallbackError('');
-    setConfirm(undefined);
-    setConfirmError('');
-    setAudition(undefined);
-    setEditor(undefined);
-    setSuggested(undefined);
-    setSuggestionPending(false);
-    setNeedsCastSync(false);
-
-    function requestSuggestion(initial: BookCastAdmin) {
-      if (signal.aborted) return;
-      setSuggestionPending(true);
-      const ask = () => {
-        const suggestionController = new AbortController();
-        suggestionRequest.current = suggestionController;
-        void api
-          .adminSuggestBookCast(book.id, suggestionController.signal)
-          .then(({ suggested: result, pending }) => {
-            if (signal.aborted) return;
-            if (
-              result &&
-              (result.content_version !== initial.content_version ||
-                result.analysis_revision_id !== initial.analysis_revision_id)
-            )
-              return;
-            const suggestion = castSuggestion(initial, result);
-            if (suggestion) {
-              setSuggested(suggestion);
-              if (suggestion.narrator) {
-                setForm((current) =>
-                  current && !displayRevision(initial) && !current.narration
-                    ? { ...current, ...suggestion.narrator }
-                    : current,
-                );
-              }
-            }
-            setSuggestionPending(pending);
-            if (pending) suggestionTimer = window.setTimeout(ask, 3000);
-          })
-          .catch(() => {
-            if (!signal.aborted) setSuggestionPending(false);
-          });
-      };
-      ask();
-    }
-
-    void api
-      .adminBookCast(book.id)
-      .then((next) => {
-        if (!active) return;
-        const revision = displayRevision(next);
-        const suggestion = castSuggestion(next, next.suggested);
-        const initial = formOf(next, revision);
-        setData(next);
-        setForm(
-          suggestion?.narrator && !revision ? { ...initial, ...suggestion.narrator } : initial,
-        );
-        setSuggested(suggestion);
-        setRecent(readCastRecents());
-        const known = knownCharacters(next);
-        if (
-          next.analysis_revision_id &&
-          next.voice_options.length > 0 &&
-          (!revision || next.characters.some(({ id }) => !known.has(id)))
-        )
-          requestSuggestion(next);
-      })
-      .catch((failure) => {
-        if (active) setError(castError(failure, '暂时无法读取本书配音表，请重试。'));
-      })
-      .finally(() => {
-        if (active) setLoading(false);
-      });
-    return () => {
-      active = false;
-      controller.abort();
-      suggestionRequest.current?.abort();
-      suggestionRequest.current = null;
-      window.clearTimeout(suggestionTimer);
-    };
-  }, [api, book.id, reload]);
-
-  const voiceOptions = data?.voice_options;
-  const needsProviders = !!voiceOptions?.length && voiceOptions.some(({ provider }) => !provider);
+    void read(controller.signal).catch((failure) => {
+      if (!controller.signal.aborted) setError(castError(failure, '暂时无法读取人物与配音。'));
+    }).finally(() => { if (!controller.signal.aborted) setLoading(false); });
+    return () => controller.abort();
+  }, [read]);
   useEffect(() => {
-    if (!needsProviders) {
-      setProviders(undefined);
-      return;
+    const media = window.matchMedia('(max-width: 860px)');
+    const change = () => setMobile(media.matches);
+    media.addEventListener('change', change);
+    return () => media.removeEventListener('change', change);
+  }, []);
+
+  async function refresh() {
+    setLoading(true); setError('');
+    try { await read(); }
+    catch (failure) { setError(castError(failure, '暂时无法读取最新人物与配音。')); }
+    finally { setLoading(false); }
+  }
+  const voices = useMemo(() => new Map(data?.voice_options.map((voice) => [voice.id, voice])), [data]);
+  useEffect(() => {
+    setRecorded(undefined);
+    if (chapterOrdinal === undefined || !data?.analysis_revision_id || !api.adminChapterMedia) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    void api.adminChapterMedia.detail(book.id, chapterOrdinal, signal).then(async (media) => {
+      signal.throwIfAborted();
+      if (media.content_version !== undefined && media.content_version !== data.content_version) throw new Error('Chapter changed');
+      const ids = new Map(media.roles.map((role) => [role.character_id, [...new Set(role.actual_voice_ids)]]));
+      const labels = new Map([...voices].map(([id, voice]) => [id, voice.label]));
+      const members = new Map<string, Set<string>>();
+      const bindings = new Map(data.published?.assignments.map((a) => [a.character_id, a.voice_id]));
+      const needsGroups = media.roles.some((role) => role.actual_voice_ids.length &&
+        voices.get(bindings.get(role.character_id) || data.published?.narration_voice_id || '')?.kind === 'group');
+      const needsLabels = media.roles.some((role) => role.actual_voice_ids.some((id) => !labels.has(id)));
+      const [groups, catalog] = await Promise.all([
+        needsGroups ? api.adminVoiceGroups?.().catch(() => undefined) : undefined,
+        needsLabels ? api.adminTtsAccounts?.().catch(() => undefined) : undefined,
+      ]);
+      for (const group of groups ?? []) members.set(group.id, new Set(group.members.map((item) => item.voice_id)));
+      for (const account of catalog?.accounts ?? []) for (const voice of account.voices) labels.set(voice.id, voice.label);
+      if (!signal.aborted) setRecorded({ data, ids, labels, members });
+    }).catch(() => { if (!signal.aborted) setRecorded(null); });
+    return () => controller.abort();
+  }, [api, book.id, chapterOrdinal, voices, data]);
+  const characters = useMemo(() => new Map(data?.characters.map((role) => [role.id, role])), [data]);
+  const revision = data && displayRevision(data);
+  const enabled = !!data && isCastEnabled(data);
+  const stale = !!data && hasStaleOnlyBase(data);
+  const suggestion = useMemo(() => data && castSuggestion(data), [data]);
+  const narration = revision?.narration_voice_id ?? '';
+  const characterId = (id: string) => {
+    let current = id;
+    while (merged[current] && merged[current] !== current) current = merged[current]!;
+    return current;
+  };
+  const inChapter = chapter ? [...new Set((chapterCharacters ?? []).map(characterId))].flatMap((id) => {
+    const character = characters.get(id); return character ? [character] : [];
+  }) : data?.characters ?? [];
+  const shortChapter = chapter && inChapter.length <= 6;
+  const roleQuery = matching ? matchQuery : shortChapter ? '' : query;
+  useEffect(() => {
+    let saved = locations.get(api);
+    if (!saved) locations.set(api, saved = new Map());
+    savedLocation.current = { ...savedLocation.current, query, page };
+    saved.set(locationKey, savedLocation.current);
+  }, [api, locationKey, query, page]);
+  const roleName = (id: Role) => id === null ? '旁白' : characters.get(id)?.name ?? '角色';
+  const assignments = useMemo(() => new Map(revision?.assignments.map((a) => [a.character_id, a.voice_id ?? ''])), [revision]);
+  const binding = (id: Role) => id === null ? narration : assignments.get(id);
+  const effective = (id: Role) => binding(id) || narration;
+  const voiceLabel = (id: Role, value = binding(id)) => {
+    const voice = voices.get(value || (id !== null ? narration : ''));
+    const label = voice ? `${voice.label}${voice.kind === 'group' ? '（音色组）' : ''}` : value ? '音色不可用' : '未选择音色';
+    return id !== null && !value ? `${value === undefined ? '待匹配' : '使用旁白'} · ${label}` : label;
+  };
+  function recording(id: Role) {
+    const bookOutdated = !!data?.outdated_voice_roles?.includes(id);
+    if (!chapter || id === null) return { outdated: bookOutdated, description: bookOutdated ? '已有录音仍使用其他音色' : '' };
+    if (recorded === null) return { description: '本章录音暂时无法读取' };
+    if (!recorded || recorded.data !== data) return { description: '正在读取本章录音…' };
+    const actual = recorded.ids.get(id) ?? [];
+    const voice = voices.get(effective(id));
+    const accepted = voice?.kind === 'group' ? recorded.members.get(voice.id) : undefined;
+    const comparable = enabled && !!voice && (voice.kind !== 'group' || !!accepted);
+    const old = comparable ? actual.filter((value) => value !== effective(id) && !accepted?.has(value)) : [];
+    const labels = (ids: string[]) => ids.map((value) => recorded.labels.get(value) ?? '音色不可用').join('、');
+    const outdated = old.length > 0;
+    const other = bookOutdated && !outdated && comparable;
+    return { outdated, old: outdated ? `录音仍用${labels(old)}` : '',
+      description: actual.length ? `本章已录音色 ${labels(actual)}` : '本章暂无录音',
+      current: other && actual.length > 0 && `本章已用${labels(actual)}`,
+      other: other && '其他章节仍使用旧配音' };
+  }
+  const suggestedValue = (id: Role) => id === null ? suggestion?.narrator?.narration : suggestion?.assignments.get(id);
+  const { tagsByRole, tagSearch, voiceTags, searching, searchError, updateTags } = useRoleTags(api, data, detail, voices.get(effective(detail ?? null)),
+    inChapter, view.kind === 'list' || matching ? roleQuery : '');
+  const terms = words(roleQuery);
+  const filtered = (chapter ? inChapter : [null, ...inChapter]).filter((role) => {
+    if (!terms.length) return true;
+    const id = role?.id ?? null;
+    const text = [roleName(id), voiceLabel(id), matching ? voiceLabel(id, suggestedValue(id)) : '',
+      ...(role ? [...role.aliases, profile(role), tagSearch.get(role.id)] : ['全书叙述'])].join(' ').normalize('NFKC').toLowerCase();
+    return terms.every((term) => text.includes(term));
+  });
+  const pages = Math.ceil(filtered.length / pageSize);
+  const currentPage = Math.max(0, Math.min(matching ? matchPage : page, pages - 1));
+  const changePage = matching ? setMatchPage : setPage;
+  const pageRows = mobile ? filtered : filtered.slice(currentPage * pageSize, (currentPage + 1) * pageSize);
+  function resetList(next: string, index = 0) {
+    stopPreview();
+    (matching ? setMatchQuery : setQuery)(next); changePage(index);
+    if (!matching) savedLocation.current.scroll = 0;
+    list.current?.scrollTo(0);
+  }
+  const canChange = (id: Role) => !!data?.analysis_revision_id && voices.size > 0 && (id === null || !!(stale ? narration : baseRevision(data)?.narration_voice_id));
+  const phase = (key: string) => preview.active?.id === key ? preview.active.phase : undefined;
+  const audition = (id: Role, key: string) => { if (effective(id)) preview.play(key, id, effective(id)); };
+  const pendingBack = useRef(0);
+  // A successful save may navigate before React commits the final busy=false render.
+  const returning = useRef(false);
+  function navigate(next: CastPage, trigger?: HTMLElement) {
+    stopPreview(); setNotice('');
+    if (trigger) {
+      listTrigger.current = trigger;
+      mainScroll.current = trigger.closest('main')?.scrollTop ?? 0;
     }
-    let active = true;
-    setProviders(undefined);
-    // Cast options are authoritative. The public catalog only supplies provider names
-    // when an older server response omits them.
-    void api
-      .voices()
-      .then((voices) => {
-        if (active)
-          setProviders(
-            new Map(
-              voices
-                .filter(({ kind }) => kind !== 'group')
-                .map(({ id, provider }) => [id, provider]),
-            ),
-          );
-      })
-      .catch(() => {
-        if (active) setProviders(null);
-      });
-    return () => {
-      active = false;
+    window.history.pushState({ ...window.history.state, pbsCastPage: { locationKey, view: next } }, '');
+    setView(next);
+  }
+  function back(steps = 1) {
+    if (window.history.state?.pbsCastPage?.locationKey !== locationKey) return;
+    stopPreview();
+    // CastDialog owns the extra history entry until its last panel unmounts.
+    if (window.history.state?.pbsRoleDialog) pendingBack.current = steps;
+    else { returning.current = true; window.history.go(-steps); }
+  }
+  const routeBack = useRef<(event: PopStateEvent) => void>(() => {});
+  useEffect(() => {
+    const url = window.location.href;
+    const handle = (event: PopStateEvent) => {
+      if (window.location.href === url) routeBack.current(event);
     };
-  }, [api, book.id, needsProviders, reload]);
-
-  const catalog = useMemo(
-    () =>
-      (voiceOptions ?? []).map((voice) => ({
-        ...voice,
-        provider: voice.provider ?? providers?.get(voice.id) ?? '',
-      })),
-    [voiceOptions, providers],
-  );
-  const voicesById = useMemo(() => new Map(catalog.map((voice) => [voice.id, voice])), [catalog]);
-  const providerHint = needsProviders
-    ? providers === undefined
-      ? '正在读取供应商信息…'
-      : providers === null
-        ? '暂时无法按供应商搜索，可按名称或语言查询。'
-        : ''
-    : '';
-
-  const display = data ? displayRevision(data) : undefined;
-  const base = data ? baseRevision(data) : undefined;
-  const expected = data ? expectedRevisionId(data) : null;
-  const enabled = data ? isCastEnabled(data) : false;
-  const staleOnly = data ? hasStaleOnlyBase(data) : false;
-  const anyBusy = savingKey !== null || publishing;
-  const interactionBusy = anyBusy || loading || !!confirm;
-  const narratorDirty = !!form && form.narration !== (display?.narration_voice_id ?? '');
-  const fallbackDirty = !!form && form.fallback !== (display?.fallback ?? 'sentence');
-  const rowDirty = (characterId: string) =>
-    !!form && (form.assignments[characterId] ?? '') !== assignmentValue(display, characterId);
-  const hasDirtyRows =
-    !!form && (narratorDirty || !!data?.characters.some(({ id }) => rowDirty(id)));
-  const dirty = hasDirtyRows || fallbackDirty;
-  const validForm =
-    !!data &&
-    !!form &&
-    !!form.narration &&
-    voicesById.has(form.narration) &&
-    data.characters.every(
-      ({ id }) => !form.assignments[id] || voicesById.has(form.assignments[id]),
-    );
-  const missingSelection =
-    !!data &&
-    !!form &&
-    ((!!form.narration && !voicesById.has(form.narration)) ||
-      data.characters.some(
-        ({ id }) => !!form.assignments[id] && !voicesById.has(form.assignments[id]),
-      ));
-  const canRebase = staleOnly && validForm && !anyBusy && !loading;
-  const canPublishDraft =
-    !!data?.draft &&
-    data.draft.stale_reason === null &&
-    !!data.analysis_revision_id &&
-    !dirty &&
-    validForm &&
-    !anyBusy &&
-    !loading &&
-    !!form;
-  const canSaveFallback = fallbackDirty && !staleOnly && expected !== null && !anyBusy && !loading;
-
-  const analyzedChapters =
-    data?.analyzed_chapters ??
-    data?.chapter_results
-      ?.filter(({ analysis_ready }) => analysis_ready)
-      .map(({ chapter_ordinal }) => chapter_ordinal) ??
-    [];
-  const totalChapters = data?.chapter_results?.length;
-  const summary = data
-    ? `已分析 ${analyzedChapters.length}${totalChapters === undefined ? '' : ` / ${totalChapters}`} 章 · ${data.characters.length} 位角色`
-    : '';
-  const shownCharacters = useMemo(() => data?.characters.filter((character) =>
-    matchesSearch(search, character.name, ...(character.aliases ?? []), ...(character.personality ?? [])),
-  ) ?? [], [data?.characters, search]);
-  const { pageRows, pagination } = useAdminPage(shownCharacters, search);
-  const outdated = new Set(data?.outdated_voice_roles ?? []);
-  const suggestionById = suggested?.assignments ?? new Map<string, string>();
-  const suggestionHint =
-    !display && suggested?.narrator && form?.narration === suggested.narrator.narration;
-  const boundCount =
-    data && form ? data.characters.filter(({ id }) => !!form.assignments[id]).length : 0;
-  const narrationCount = data && form ? data.characters.length - boundCount : 0;
-  const narrationName = voicesById.get(form?.narration ?? '')?.label ?? '未选择';
-  const publishLabel = data?.published ? '重新确认发布' : '启用分角色朗读';
-  const publishAction = data?.published ? '确认重新发布' : '确认启用';
-
-  function patch(next: Partial<CastForm>) {
-    suggestionRequest.current?.abort();
-    suggestionRequest.current = null;
-    setSuggestionPending(false);
-    setForm((current) => (current ? { ...current, ...next } : current));
-    setNotice('');
-  }
-
-  function selectNarration(value: string) {
-    setRowErrors((current) => {
-      const next = { ...current };
-      delete next[NARRATION_KEY];
-      return next;
-    });
-    patch({ narration: value });
-  }
-
-  function selectCharacter(characterId: string, value: string) {
-    setRowErrors((current) => {
-      const next = { ...current };
-      delete next[characterId];
-      return next;
-    });
-    if (!form || (form.assignments[characterId] ?? '') === value) return;
-    patch({ assignments: { ...form.assignments, [characterId]: value } });
-  }
-
-  function selectFallback(value: BookCastDraftInput['fallback']) {
-    setFallbackError('');
-    patch({ fallback: value });
-  }
-
-  function openAudition(
-    characterId: string | null,
-    name: string,
-    voice: CastVoice | undefined,
-    returnFocus: HTMLElement | null,
-  ) {
-    if (!voice) return;
-    setEditor(undefined);
-    setAudition({ characterId, name, voice, returnFocus });
-  }
-
-  function closeAudition() {
-    const target = audition?.returnFocus;
-    setAudition(undefined);
-    window.setTimeout(() => {
-      if (target?.isConnected) target.focus();
-    }, 0);
-  }
-
-  function requestReload() {
-    if (loading || operating.current) return;
-    if (dirty) {
-      setConfirmError('');
-      setConfirm('reload');
-      return;
-    }
-    setReload((value) => value + 1);
-  }
-
-  function regenerateHref(characterId: string | null) {
-    return `#books/${encodeURIComponent(book.id)}/audio/regenerate/${encodeURIComponent(characterId ?? 'narration')}`;
-  }
-
-  function isRevisionConflict(failure: unknown) {
-    return (
-      castConflict(failure) &&
-      !(failure instanceof ApiError && failure.code === 'narrator_required')
-    );
-  }
-
-  /**
-   * A revision conflict leaves the form on an old expected revision. Fetch the
-   * latest binding and preserve every local row/fallback edit, so the next
-   * explicit save is based on the server's current revision. This never submits.
-   */
-  async function syncLatestPreservingEdits() {
-    if (!data || !form) return null;
-    try {
-      const next = await api.adminBookCast(book.id);
-      const nextDisplay = displayRevision(next);
-      const assignments: Record<string, string> = {};
-      for (const character of next.characters) {
-        const wasEdited =
-          data.characters.some(({ id }) => id === character.id) && rowDirty(character.id);
-        assignments[character.id] = wasEdited
-          ? (form.assignments[character.id] ?? '')
-          : assignmentValue(nextDisplay, character.id);
+    window.addEventListener('popstate', handle);
+    return () => window.removeEventListener('popstate', handle);
+  }, [locationKey]);
+  useEffect(() => {
+    routeBack.current = (event: PopStateEvent) => {
+      // Next may replace the current entry during popstate. Keep the browser's original target.
+      const destination = event.state?.pbsCastPage ?? window.history.state?.pbsCastPage;
+      if (destination?.locationKey === locationKey && !window.history.state?.pbsCastPage) {
+        window.history.replaceState({ ...window.history.state, pbsCastPage: destination }, '');
       }
-      const merged: CastForm = {
-        narration: narratorDirty ? form.narration : (nextDisplay?.narration_voice_id ?? ''),
-        fallback: fallbackDirty ? form.fallback : (nextDisplay?.fallback ?? 'sentence'),
-        assignments,
-      };
-      const identityChanged =
-        next.content_version !== data.content_version ||
-        next.analysis_revision_id !== data.analysis_revision_id;
-      setData(next);
-      setForm(merged);
-      if (identityChanged) setSuggested(undefined);
-      return identityChanged
-        ? '正文或人物分析已变化，已读取最新配音表并保留你的未保存修改。请核对后重新保存。'
-        : '配音表已被其他管理员更新，已读取最新绑定并保留你的未保存修改。请核对后重新保存。';
-    } catch {
-      return null;
-    }
-  }
-
-  async function reconcileAfterConflict(failure: unknown) {
-    if (!isRevisionConflict(failure)) return null;
-    const message = await syncLatestPreservingEdits();
-    setNeedsCastSync(!message);
-    return message;
-  }
-
-  async function retrySync() {
-    if (!data || !form || operating.current || loading) return;
-    operating.current = true;
-    setSavingKey(SYNC_KEY);
-    setError('');
-    setNotice('');
-    try {
-      const message = await syncLatestPreservingEdits();
-      if (message) {
-        setNeedsCastSync(false);
-        setRowErrors({});
-        setFallbackError('');
-        setConfirmError('');
-        setNotice(message);
-      } else {
-        setError('暂时无法读取最新配音表，请稍后重试；你的未保存修改仍保留。');
+      if (pendingBack.current) {
+        const steps = pendingBack.current; pendingBack.current = 0;
+        returning.current = true;
+        window.history.go(-steps); return;
       }
-    } finally {
-      operating.current = false;
-      setSavingKey(null);
-    }
+      const saved = destination;
+      const intentional = returning.current;
+      returning.current = false;
+      const next: CastPage = saved?.locationKey === locationKey ? saved.view : { kind: 'list' };
+      if (next.kind === view.kind && (!('id' in next) || next.id === detail)) return;
+      if (!intentional && (writing.current || busy)) { window.history.forward(); return; }
+      stopPreview(); setView(next);
+      if (next.kind === 'list') focusList();
+    };
+  });
+  useEffect(() => {
+    if (view.kind === 'list') return;
+    const main = heading.current?.closest('main');
+    if (main) main.scrollTop = 0;
+    heading.current?.focus({ preventScroll: true });
+  }, [view]);
+  function showPicker(id: Role, fromDetail: boolean, trigger?: HTMLElement) {
+    stopPreview(); if (trigger) listTrigger.current = trigger; setPicker({ id, fromDetail });
   }
-
-  async function saveRow(characterId: string | null) {
-    if (!data?.analysis_revision_id || !form || operating.current || loading || staleOnly) return;
-    const key = rowKey(characterId);
-    const name = roleName(data.characters, characterId);
-    const voiceId =
-      characterId === null ? form.narration : (form.assignments[characterId] ?? '') || null;
-    if (
-      characterId === null
-        ? !voiceId || !voicesById.has(voiceId)
-        : !!voiceId && !voicesById.has(voiceId)
-    )
-      return;
-    if (
-      characterId !== null &&
-      (!base?.narration_voice_id || narratorDirty || !narrationAvailable)
-    ) {
-      setRowErrors((current) => ({ ...current, [key]: '请先保存旁白音色，再保存角色配音。' }));
-      return;
-    }
-    operating.current = true;
-    setSavingKey(key);
-    suggestionRequest.current?.abort();
-    suggestionRequest.current = null;
-    setSuggestionPending(false);
-    setError('');
-    setNotice('');
-    setRowErrors((current) => {
-      const next = { ...current };
-      delete next[key];
-      return next;
+  function focusList() {
+    requestAnimationFrame(() => {
+      const trigger = listTrigger.current?.isConnected ? listTrigger.current : detail !== undefined ? rowTriggers.current.get(`list:${detail ?? 'narration'}`) : searchInput.current;
+      const main = trigger?.closest('main');
+      if (main && view.kind !== 'list') main.scrollTop = mainScroll.current;
+      (trigger ?? searchInput.current)?.focus({ preventScroll: true });
     });
+  }
+  function closePicker() { setPicker(undefined); if (!picker?.fromDetail) focusList(); }
+  function complete(flow: Flow) {
+    stopPreview(); setConfirmation(undefined); setPicker(undefined);
+    if (chapter && flow.fromDetail) back();
+    else if (!flow.fromDetail) focusList();
+  }
+
+  async function saveFuture(flow: Flow & { voiceId?: string }) {
+    if (!data?.analysis_revision_id || flow.voiceId === undefined) return;
+    const input = { content_version: data.content_version, analysis_revision_id: data.analysis_revision_id,
+      expected_revision_id: expectedRevisionId(data), character_id: flow.id, voice_id: flow.voiceId || null };
     try {
-      const next = await saveCastBinding(api, book.id, {
-        content_version: data.content_version,
-        analysis_revision_id: data.analysis_revision_id,
-        expected_revision_id: expected,
-        character_id: characterId,
-        voice_id: voiceId,
-      });
-      setData(next);
-      setNeedsCastSync(false);
-      setForm((current) =>
-        current ? reconcileCastRow(current, next, characterId, voiceId) : current,
-      );
-      if (editor?.id === characterId) closeEditor(false);
-      if (voiceId) setRecent(rememberCastRecents([voiceId]));
-      const stillOutdated = (next.outdated_voice_roles ?? []).includes(characterId);
-      setNotice(
-        `${name}的配音已保存。${
-          isCastEnabled(next)
-            ? '后续生成使用新音色，已有音频继续播放。'
-            : '已保存为草稿，启用分角色朗读后生效。'
-        }${stillOutdated ? '仍有旧配置生成的片段，可在该行按需重生成。' : ''}`,
-      );
-    } catch (failure) {
-      const reconciled = await reconcileAfterConflict(failure);
-      const message = reconciled ?? castError(failure, '保存配音未完成，请重试。');
-      setRowErrors((current) => ({
-        ...current,
-        [key]: reconciled
-          ? message
-          : isRevisionConflict(failure)
-            ? `${message} 请使用「版本与刷新」重新读取后再重试。`
-            : castConflict(failure)
-              ? `${message} 本次修改仍保留在当前行。`
-              : message,
-      }));
-    } finally {
-      operating.current = false;
-      setSavingKey(null);
-    }
-  }
-
-  async function saveFallback() {
-    if (!data?.analysis_revision_id || !form || operating.current || loading || staleOnly) return;
-    if (expected === null) {
-      setFallbackError('请先保存旁白音色，再设置换声。');
-      return;
-    }
-    operating.current = true;
-    setSavingKey(FALLBACK_KEY);
-    suggestionRequest.current?.abort();
-    suggestionRequest.current = null;
-    setSuggestionPending(false);
-    setError('');
-    setNotice('');
-    setFallbackError('');
-    try {
-      const next = await saveCastFallback(api, book.id, {
-        content_version: data.content_version,
-        analysis_revision_id: data.analysis_revision_id,
-        expected_revision_id: expected,
-        fallback: form.fallback,
-      });
-      setData(next);
-      setNeedsCastSync(false);
-      setForm((current) =>
-        current
-          ? { ...current, fallback: displayRevision(next)?.fallback ?? current.fallback }
-          : current,
-      );
-      setNotice(
-        `换声设置已保存。${isCastEnabled(next) ? '下次开始播放时生效。' : '启用分角色朗读后生效。'}`,
-      );
-    } catch (failure) {
-      const reconciled = await reconcileAfterConflict(failure);
-      setFallbackError(reconciled ?? castError(failure, '换声设置未保存，请重试。'));
-    } finally {
-      operating.current = false;
-      setSavingKey(null);
-    }
-  }
-
-  async function rebaseDraft() {
-    if (!data || !form || operating.current || loading || !validForm) return;
-    const input = draftInput(data, form);
-    if (!input) return;
-    operating.current = true;
-    setSavingKey(REBASE_KEY);
-    suggestionRequest.current?.abort();
-    suggestionRequest.current = null;
-    setSuggestionPending(false);
-    setError('');
-    setNotice('');
-    try {
-      const next = await api.adminSaveBookCast(book.id, input, false);
-      setData(next);
-      setNeedsCastSync(false);
-      setForm(formOf(next, displayRevision(next)));
-      setSuggested(undefined);
-      setRecent(rememberCastRecents(castRecentVoices(next)));
-      setEditor(undefined);
-      setNotice('已按当前正文和人物分析重新保存配音草稿，请确认发布。');
-    } catch (failure) {
-      const reconciled = await reconcileAfterConflict(failure);
-      setError(reconciled ?? castError(failure, '按当前分析重新保存未完成，请重试。'));
-    } finally {
-      operating.current = false;
-      setSavingKey(null);
-    }
-  }
-
-  async function publishDraft() {
-    if (!data?.draft || data.draft.stale_reason !== null || operating.current || loading) return;
-    operating.current = true;
-    setPublishing(true);
-    suggestionRequest.current?.abort();
-    suggestionRequest.current = null;
-    setSuggestionPending(false);
-    setConfirmError('');
-    try {
-      const next = await api.adminPublishBookCast(book.id, data.draft.id);
-      setData(next);
-      setNeedsCastSync(false);
-      setForm(formOf(next, displayRevision(next)));
-      setSuggested(undefined);
-      setRecent(rememberCastRecents(castRecentVoices(next)));
-      setConfirm(undefined);
-      setNotice('分角色朗读已启用。');
-    } catch (failure) {
-      const reconciled = await reconcileAfterConflict(failure);
-      setConfirmError(reconciled ?? castError(failure, '发布配音未完成，请重试。'));
-    } finally {
-      operating.current = false;
-      setPublishing(false);
-    }
-  }
-
-  const savedNarration = display?.narration_voice_id ?? '';
-  const narrationAvailable = !!savedNarration && voicesById.has(savedNarration);
-
-  function closeEditor(cancel: boolean) {
-    if (!editor || (cancel && interactionBusy)) return;
-    if (cancel) {
-      if (editor.id === null) {
-        if (form?.narration !== editor.initial) selectNarration(editor.initial);
-      } else if (form?.assignments[editor.id] !== editor.initial)
-        selectCharacter(editor.id, editor.initial);
-    }
-    setEditor(undefined);
-    window.setTimeout(() => {
-      if (editor.trigger.isConnected) editor.trigger.focus({ preventScroll: true });
-    }, 0);
-  }
-
-  function canSaveRow(characterId: string | null, value: string) {
-    if (interactionBusy || staleOnly) return false;
-    if (characterId === null) return narratorDirty && voicesById.has(value);
-    return (
-      rowDirty(characterId) &&
-      narrationAvailable &&
-      !narratorDirty &&
-      (!value || voicesById.has(value))
-    );
-  }
-
-  function renderEditor() {
-    if (!editor || !data || !form) return null;
-    const { id } = editor;
-    const character = data.characters.find((item) => item.id === id);
-    if (id !== null && !character) return null;
-    const name = character?.name ?? '旁白';
-    const current = id === null ? savedNarration : assignmentValue(display, id);
-    const value = id === null ? form.narration : (form.assignments[id] ?? '');
-    const suggestedVoice = id === null ? suggested?.narrator?.narration : suggestionById.get(id);
-    const details = [
-      character && characterTraits(character),
-      suggestedVoice &&
-        voicesById.has(suggestedVoice) &&
-        `建议 · ${voicesById.get(suggestedVoice)?.label}`,
-    ]
-      .filter(Boolean)
-      .join(' · ');
-    const hint = staleOnly
-      ? '保留修改后，按当前分析重新保存整表并确认发布。'
-      : character && (!narrationAvailable || narratorDirty)
-        ? '请先保存可用的旁白音色，再保存角色配音。'
-        : enabled
-          ? '保存只影响后续生成，已有音频可按角色重生成。'
-          : '保存为草稿，确认启用后生效。';
-    return (
-      <CastVoicePicker
-        key={rowKey(id)}
-        api={api}
-        bookId={book.id}
-        target={{ characterId: id, name }}
-        options={catalog}
-        recent={recent}
-        current={current}
-        value={value}
-        narration={
-          voicesById.has(form.narration) && (staleOnly || !narratorDirty) ? form.narration : ''
+      let saved: BookCastAdmin;
+      if (stale) {
+        const latest = await api.adminBookCast(book.id);
+        if (latest.analysis_revision_id !== data.analysis_revision_id || latest.content_version !== data.content_version || displayRevision(latest)?.id !== revision?.id) {
+          throw new ApiError(409, 'cast changed', 'cast_changed');
         }
-        details={details}
-        aliases={character?.aliases}
-        hint={[providerHint, hint].filter(Boolean).join(' ')}
-        error={rowErrors[rowKey(id)]}
-        busy={interactionBusy}
-        saving={savingKey === rowKey(id)}
-        dirty={current !== value}
-        canSave={canSaveRow(id, value)}
-        onChange={(next) => (id === null ? selectNarration(next) : selectCharacter(id, next))}
-        onClose={() => closeEditor(true)}
-        onKeep={() => closeEditor(false)}
-        onSave={() => void saveRow(id)}
-      />
-    );
+        const form = formOf(data, revision);
+        if (flow.id === null) form.narration = flow.voiceId;
+        else form.assignments[flow.id] = flow.voiceId;
+        saved = await api.adminSaveBookCast(book.id, { content_version: data.content_version,
+          analysis_revision_id: data.analysis_revision_id, narration_voice_id: form.narration, fallback: form.fallback,
+          assignments: data.characters.flatMap(({ id }) => form.assignments[id] === undefined ? [] : [{ character_id: id, voice_id: form.assignments[id] || null }]),
+        }, false);
+      } else saved = await api.adminSaveBookCastBinding(book.id, input);
+      setData(saved);
+      await read().catch(() => saved);
+    } catch (failure) {
+      const latest = await read().catch(() => undefined);
+      const saved = latest && displayRevision(latest);
+      const actual = flow.id === null ? saved?.narration_voice_id : assignmentValue(saved, flow.id);
+      if (actual !== flow.voiceId || failure instanceof ApiError && failure.status === 409) {
+        if (!latest) { setError('保存结果暂未确认，请刷新配音后核对。'); complete(flow); }
+        throw failure;
+      }
+    }
+    if (flow.voiceId) setRecent(rememberCastRecents([flow.voiceId]));
+    setNotice(`${roleName(flow.id)}的配音已保存。${enabled ? '今后生成使用新配音，已有录音保留。' : '启用分角色朗读后生效。'}`);
+    complete(flow);
   }
 
-  function renderRow(character: Character | null) {
-    if (!data || !form) return null;
-    const characterId = character?.id ?? null;
-    const key = rowKey(characterId);
-    const name = character?.name ?? '旁白';
-    const value = character ? (form.assignments[character.id] ?? '') : form.narration;
-    const isDirty = character ? rowDirty(character.id) : narratorDirty;
-    const effectiveVoiceId = character ? value || savedNarration : value;
-    const voice = voicesById.get(effectiveVoiceId);
-    const saving = savingKey === key;
-    const rowError = rowErrors[key];
-    const suggestionId = character ? suggestionById.get(character.id) : undefined;
-    const suggestion = suggestionId ? voicesById.get(suggestionId) : undefined;
-    const showOutdated = !isDirty && outdated.has(characterId);
-    const canSave = canSaveRow(characterId, value);
-    const Icon = character ? LuUserRound : LuMic;
-    const voiceLabel = value
-      ? (voice?.label ?? '原音色已不可用')
-      : character
-        ? '使用旁白'
-        : '请选择音色';
-    const saveHint = staleOnly
-      ? '请先按当前分析重新保存整表'
-      : character !== null && narratorDirty
-        ? '请先保存旁白音色'
-        : undefined;
-    return (
-      <div
-        key={key}
-        className='pbs-cast-row'
-        role='group'
-        aria-label={name}
-        data-active={editor?.id === characterId}
-      >
-        <div className='pbs-cast-subject'>
-          <button
-            type='button'
-            className='pbs-cast-trigger'
-            aria-label={`${name}的音色`}
-            aria-expanded={editor?.id === characterId}
-            disabled={interactionBusy}
-            onClick={(event) => {
-              if (editor?.id === characterId) closeEditor(false);
-              else setEditor({ id: characterId, initial: value, trigger: event.currentTarget });
-            }}
-          >
-            <Icon size={18} aria-hidden='true' />
-            <span>
-              <span className='pbs-role-name'>
-                <strong>{name}</strong>
-                {!!character?.aliases?.length && <span>{character.aliases.length} 个别名</span>}
-              </span>
-              <small>{voiceLabel}{!character && ' · 全书叙述'}</small>
-            </span>
-            <LuChevronRight size={16} aria-hidden='true' />
-          </button>
-          {!!value && !voice && <small role='alert'>该音色当前不可用，请重新选择。</small>}
-          {suggestion && suggestion.id !== value && (
-            <button
-              type='button'
-              className='pbs-cast-suggestion'
-              disabled={interactionBusy}
-              aria-label={`为${name}采用建议音色 ${suggestion.label}`}
-              onClick={() => character && selectCharacter(character.id, suggestion.id)}
-            >
-              <LuSparkles size={13} aria-hidden='true' />
-              采用建议 · {suggestion.label}
-            </button>
-          )}
-        </div>
-        <div className='pbs-cast-actions'>
-          <button
-            type='button'
-            className='pbs-cast-icon'
-            aria-label={`试听${name}`}
-            title={`试听${name}`}
-            disabled={!voice || interactionBusy}
-            onClick={(event) => openAudition(characterId, name, voice, event.currentTarget)}
-          >
-            <LuPlay size={17} aria-hidden='true' />
-          </button>
-          {(isDirty || saving) && (
-            <button
-              type='button'
-              className='pbs-cast-icon save'
-              aria-label={`保存${name}的配音`}
-              title={saveHint ?? `保存${name}的配音`}
-              disabled={!canSave || saving}
-              aria-busy={saving || undefined}
-              onClick={() => void saveRow(characterId)}
-            >
-              {saving ? (
-                <LuLoaderCircle className='pbs-cast-spin' size={17} aria-hidden='true' />
-              ) : (
-                <LuSave size={17} aria-hidden='true' />
-              )}
-            </button>
-          )}
-          {showOutdated &&
-            (onRegenerate ? (
-              <button
-                type='button'
-                className='pbs-cast-icon'
-                aria-label={`重生成${name}的音频`}
-                title={`重生成${name}的音频`}
-                disabled={interactionBusy}
-                onClick={() => onRegenerate(characterId)}
-              >
-                <LuRefreshCw size={17} aria-hidden='true' />
-              </button>
-            ) : (
-              <a
-                className='pbs-cast-icon'
-                href={regenerateHref(characterId)}
-                aria-label={`重生成${name}的音频`}
-                title={`重生成${name}的音频`}
-              >
-                <LuRefreshCw size={17} aria-hidden='true' />
-              </a>
-            ))}
-        </div>
-        {rowError && (
-          <p role='alert' className='pbs-cast-row-error'>
-            {rowError}
-          </p>
-        )}
-        {saving && (
-          <p role='status' className='pbs-cast-row-status'>
-            正在保存{name}的配音…
-          </p>
-        )}
-      </div>
-    );
+  function queued(flow: Flow & { voiceId?: string }, result: RoleRecordingsResult) {
+    if (flow.voiceId) setRecent(rememberCastRecents([flow.voiceId]));
+    setNotice(`${result.binding_saved ? '配音已保存，' : ''}重录任务已提交。更新完成前仍可播放已有录音。`);
+    setTask({ id: result.job_id, name: roleName(flow.id) });
+    if (result.binding_saved && flow.voiceId !== undefined) setData((current) => {
+      if (!current?.published) return current;
+      const published = current.published;
+      const assignments = flow.id === null ? published.assignments : [
+        ...published.assignments.filter(({ character_id }) => character_id !== flow.id),
+        { character_id: flow.id, voice_id: flow.voiceId || null },
+      ];
+      return { ...current, cast_revision_id: result.cast_revision_id, published: { ...published,
+        id: result.cast_revision_id, assignments, narration_voice_id: flow.id === null ? flow.voiceId! : published.narration_voice_id } };
+    });
+    complete(flow);
+    void refresh();
   }
 
-  return (
-    <>
-      {(error || notice || loading || needsCastSync) && (
-        <div className='pbs-admin-feedback'>
-          {error && (
-            <p role='alert' className='pbs-admin-message error'>
-              {error}
-            </p>
-          )}
-          {notice && (
-            <p role='status' className='pbs-admin-message'>
-              {notice}
-            </p>
-          )}
-          {loading && (
-            <p role='status' className='pbs-admin-caption'>
-              正在读取本书配音表…
-            </p>
-          )}
-          {needsCastSync && (
-            <button
-              type='button'
-              className='pbs-admin-button'
-              disabled={loading || anyBusy}
-              aria-busy={savingKey === SYNC_KEY || undefined}
-              onClick={() => void retrySync()}
-            >
-              {savingKey === SYNC_KEY ? '正在读取最新绑定…' : '保留修改并重新读取最新绑定'}
-            </button>
-          )}
-          {error && (
-            <button
-              type='button'
-              className='pbs-admin-button'
-              disabled={loading || anyBusy}
-              onClick={requestReload}
-            >
-              {dirty ? '放弃修改并重新读取' : '重新读取配音表'}
-            </button>
-          )}
+  function setupInput(): BookCastDraftInput | undefined {
+    if (!data?.analysis_revision_id) return;
+    const form = formOf(data, revision);
+    const match = setup === 'match' ? suggestion : undefined;
+    const voice = form.narration || match?.narrator?.narration;
+    if (!voice || !voices.has(voice)) return;
+    return { content_version: data.content_version, analysis_revision_id: data.analysis_revision_id,
+      narration_voice_id: voice, fallback: match?.narrator?.fallback ?? form.fallback,
+      assignments: data.characters.flatMap(({ id }) => {
+        const value = form.assignments[id] ?? match?.assignments.get(id);
+        return value === undefined ? [] : [{ character_id: id, voice_id: value || null }];
+      }) };
+  }
+
+  async function applySetup() {
+    const input = setupInput();
+    if (!data || !input || writing.current) return;
+    writing.current = true; setBusy(true); setError('');
+    let applied = 0;
+    try {
+      const latest = await api.adminBookCast(book.id);
+      if (latest.content_version !== data.content_version || latest.analysis_revision_id !== data.analysis_revision_id ||
+        displayRevision(latest)?.id !== revision?.id) {
+        setData(latest); setEnabling(false); setError('配音或分析已变化，请重新核对后确认。'); return;
+      }
+      let saved = latest;
+      if (setup === 'match' && enabled) {
+        for (const [characterId, voiceId] of suggestion?.assignments ?? []) {
+          saved = await api.adminSaveBookCastBinding(book.id, { content_version: data.content_version,
+            analysis_revision_id: input.analysis_revision_id, expected_revision_id: expectedRevisionId(saved), character_id: characterId, voice_id: voiceId });
+          applied++;
+          setData(saved);
+        }
+      } else saved = setup === 'enable' && baseRevision(data) && data.draft && !enabled
+        ? await api.adminPublishBookCast(book.id, data.draft.id) : await api.adminSaveBookCast(book.id, input, true);
+      setData(saved); setEnabling(false); setNotice('分角色朗读已启用，今后生成使用当前配音。');
+      await read().catch(() => saved);
+      if (matching) back();
+    } catch (failure) {
+      setEnabling(false);
+      await read().catch(() => undefined);
+      setError(`${applied ? `已保存 ${applied} 位人物的配音。` : ''}${castError(failure, '配音设置未确认，请重新读取后核对。')}`);
+    }
+    finally { writing.current = false; setBusy(false); }
+  }
+
+  async function saveFallback(value: BookCastDraftInput['fallback']) {
+    if (!data?.analysis_revision_id || !expectedRevisionId(data) || writing.current) return;
+    writing.current = true; setBusy(true); setError('');
+    try {
+      setData(await api.adminSaveBookCastFallback(book.id, { content_version: data.content_version,
+        analysis_revision_id: data.analysis_revision_id, expected_revision_id: expectedRevisionId(data), fallback: value }));
+      setNotice('组内替补设置已保存。'); await read().catch(() => undefined);
+    } catch (failure) { setError(castError(failure, '设置保存未确认，请刷新后核对。')); }
+    finally { writing.current = false; setBusy(false); }
+  }
+
+  function row(role: Character | null) {
+    const id = role?.id ?? null;
+    const name = roleName(id);
+    const key = `list:${id ?? 'narration'}`;
+    const traits = role ? tagsByRole.get(role.id)?.join(' ') ?? profile(role) : '全书叙述';
+    const subtitle = role ? [aliasSummary(role, roleQuery), traits].filter(Boolean).join(' · ') || '无别名' : traits;
+    const status = recording(id);
+    if (matching) {
+      const change = `${voiceLabel(id)} → ${voiceLabel(id, suggestedValue(id))}`;
+      const reasons = data?.match_notes?.find((note) => note.character_id === id)?.reasons.join('、');
+      return <div className='pbs-role-row pbs-role-spread' role='group' aria-label={name}>
+        <span><strong>{name}</strong><small>{[traits, reasons].filter(Boolean).join(' · ')}</small></span>
+        <span className='pbs-role-change-label' title={change}>{change}</span>
+      </div>;
+    }
+    return <div className='pbs-role-row' role='group' aria-label={name}>
+      <Button ref={(element) => { if (element) rowTriggers.current.set(key, element); else rowTriggers.current.delete(key); }}
+        className='pbs-role-name' aria-label={`${name}详情`} aria-description={[voiceLabel(id), chapter ? status.description : subtitle, status.old].filter(Boolean).join(' · ')} onClick={(event) => navigate({ kind: 'detail', id }, event.currentTarget)}>
+        {!chapter && <MicVocal size={18} aria-hidden />}
+        <span>
+          <strong>{name}{chapter ? <ChevronRight size={15} aria-hidden /> : ` · ${voiceLabel(id)}`}</strong>
+          <small>{chapter ? voiceLabel(id) : subtitle}</small>
+          {status.current && <small>{status.current}</small>}
+          {status.outdated && <small className='pbs-role-old'>{chapter ? status.old : '录音待更新'}</small>}
+        </span>
+        {!chapter && <ChevronRight size={18} aria-hidden />}
+      </Button>
+      {chapter && <CastPreviewButton name={name} phase={phase(key)} error={preview.subject === key ? preview.error : undefined}
+        disabled={!voices.has(effective(id))} onClick={() => audition(id, key)} />}
+      <Button className='pbs-role-switch' aria-label={`为${name}换声`} disabled={!canChange(id) || busy || loading}
+        onClick={(event) => showPicker(id, false, event.currentTarget)}>换声</Button>
+      {chapter && <CastPreviewStatus phase={phase(key)} progress={preview.active?.id === key ? preview.active.progress : undefined} error={preview.subject === key ? preview.error : undefined} />}
+    </div>;
+  }
+  const currentRole = detail === undefined || detail === null ? undefined : characters.get(detail);
+  const detailKey = `detail:${detail ?? 'narration'}`;
+  const setupDraft = setup && setupInput();
+  const invalidSetup = !setupDraft || setupDraft.assignments.some(({ voice_id }) => voice_id !== null && !voices.has(voice_id));
+  const canMatch = !!(suggestion?.narrator || suggestion?.assignments.size);
+  const isList = view.kind === 'list';
+  const title = matching ? '自动匹配' : detail === undefined ? '人物与配音' : roleName(detail) + (view.kind === 'tags' ? '的人物标签' : '');
+  const status = recording(detail ?? null);
+  const refreshingOld = confirmation && confirmation.voiceId === undefined && status.outdated;
+  const refreshButton = <Button disabled={busy || loading} onClick={() => void refresh()}>{error ? '重新读取' : '刷新'}</Button>;
+  const rowHeight = chapter ? 92 : 88;
+  return <>
+    <CastVoiceStyles />
+    <AdminBookCastStyles />
+    <section aria-label={chapter && isList ? '本章人物' : title} className={`pbs-admin-stack pbs-role-panel${chapter && isList ? ' pbs-role-chapter' : ' pbs-role-page'}`}>
+      {!isList ? <Button className='pbs-role-back' disabled={busy} onClick={() => back()} aria-label={view.kind === 'aliases' || view.kind === 'tags' ? '返回人物详情' : '返回'}>
+        <ChevronLeft aria-hidden size={18} />返回
+      </Button> : !chapter && <a className='pbs-role-back' href={returnHref}><ChevronLeft aria-hidden size={18} />{returnLabel}</a>}
+      {isList && chapter ? <div className='pbs-role-spread'>
+        <h2 aria-label='本章角色'>本章人物 <small>{inChapter.length} 人</small></h2>
+        <a className='pbs-ch-link' href={chapterCastHref}>全书人物与配音</a>
+      </div> : <header className='pbs-role-spread'>
+        <div><small>{book.title}</small><h1 tabIndex={-1} ref={heading}>{title}</h1></div>
+        {isList && data?.analysis_revision_id && <Button className='pbs-admin-button primary' disabled={busy || loading || !voices.size}
+          onClick={(event) => { setMatchQuery(''); setMatchPage(0); navigate({ kind: 'match' }, event.currentTarget); }}>自动匹配</Button>}
+        {view.kind === 'detail' && detail !== undefined && <div className='pbs-role-audition'>
+          <CastPreviewButton name={roleName(detail)} phase={phase(detailKey)} disabled={!voices.has(effective(detail))} onClick={() => audition(detail, detailKey)} />
+          <CastPreviewStatus phase={phase(detailKey)} progress={preview.active?.id === detailKey ? preview.active.progress : undefined} error={preview.subject === detailKey ? preview.error : undefined} />
+        </div>}
+      </header>}
+      {error && <p role='alert' className='pbs-admin-message error'>{error}</p>}
+      {notice && <p role='status' className='pbs-admin-message'>{notice}</p>}
+      {(error || (isList && chapter && !shortChapter)) && refreshButton}
+      {task && <RoleTask api={api} bookId={book.id} jobId={task.id} name={task.name} onReady={onTaskReady} />}
+      {loading && <p role='status'>正在读取人物与配音…</p>}
+      {data && (isList || matching) && <>
+        {!data.analysis_revision_id || (chapter && chapterCharacters === undefined) ? <AdminEmpty>
+          {chapter ? '本章' : '本书'}尚无可用的人物分析。<a href={chapter ? `#books/${encodeURIComponent(book.id)}/chapters/${chapterOrdinal}/analysis` : `#books/${encodeURIComponent(book.id)}/characters`}>查看分析</a>
+        </AdminEmpty> : <>
+          {stale && <p className='pbs-admin-message error'>正文或人物分析已更新，请核对配音并重新启用分角色朗读。</p>}
+          {matching && <p>按角色标签匹配，保留已选配音。确认时应用全书匹配结果，已有录音保留。</p>}
+          {!chapter && isList && !enabled && <Button className='pbs-admin-button primary' disabled={!narration || !voices.has(narration) || busy} onClick={() => setEnabling(true)}>启用分角色朗读</Button>}
+          {!data.voice_options.length && <p className='pbs-admin-caption'>暂无可用音色。<a href='#speech'>查看合成供应商</a></p>}
+          {!shortChapter && <label className='pbs-role-search'><Search aria-hidden size={18} />
+            <Input ref={searchInput} type='search' aria-label='搜索角色' placeholder='搜索人物、别名、音色或标签' value={roleQuery}
+              onChange={(event) => resetList(event.target.value)} />
+            <small>{filtered.length} 项</small></label>}
+          {searching && <small role='status'>正在搜索人物标签…</small>}
+          {searchError && <small role='alert'>部分人物标签暂时无法读取。</small>}
+          <div className={chapter ? 'pbs-role-list' : 'pbs-role-list pbs-role-box'} key={view.kind}>
+            {pageRows.length > 6 ? <FixedSizeList<Rows> ref={list} itemCount={pageRows.length} itemSize={rowHeight} height={Math.min(558, pageRows.length * rowHeight)} width='100%' overscanCount={4}
+              initialScrollOffset={matching ? 0 : Math.min(savedLocation.current.scroll, pageRows.length * rowHeight - 558)}
+              onScroll={({ scrollOffset }) => { if (!matching) savedLocation.current.scroll = scrollOffset; }}
+              itemData={{ roles: pageRows, render: row }} itemKey={(index) => pageRows[index]?.id ?? 'narration'}>{WindowRole}</FixedSizeList>
+              : pageRows.map((role) => <div key={role?.id ?? 'narration'}>{row(role)}</div>)}
+            {!mobile && pages > 1 && <div className='pbs-role-spread'>
+              <Button disabled={currentPage === 0} onClick={() => resetList(roleQuery, currentPage - 1)}>上一页</Button>
+              <small>第 {currentPage + 1} / {pages} 页 · 共 {filtered.length} 位</small>
+              <Button disabled={currentPage + 1 >= pages} onClick={() => resetList(roleQuery, currentPage + 1)}>下一页</Button>
+            </div>}
+            {!filtered.length && !searching && <AdminEmpty>{roleQuery ? <Button onClick={() => resetList('')}>没有匹配人物，清空筛选</Button> : '本章已分析，暂无人物发言。'}</AdminEmpty>}
+          </div>
+          {matching ? <>
+            {!canMatch && <small>暂无可应用的新匹配。</small>}
+            <Button className='pbs-admin-button primary' disabled={busy || !canMatch || invalidSetup} onClick={() => void applySetup()}>{busy ? '正在保存…' : '确认全书配音'}</Button>
+            <Button className='pbs-role-center' onClick={() => {
+              window.location.hash = 'voice-groups';
+              window.history.replaceState({ ...window.history.state, ttsGroups: true }, '');
+            }}>查看替补顺序</Button>
+          </> : !chapter && <>
+            <small>配音适用于全书。点开角色可单独重录。</small>
+            <Disclosure><DisclosureButton className='pbs-role-more'>更多操作</DisclosureButton>
+              <DisclosurePanel className='pbs-admin-stack'>
+                {enabled && <small>分角色已启用</small>}
+                {revision && !stale && <label className='pbs-admin-field'>组内替补
+                  <Select value={revision.fallback} disabled={busy} onChange={(event) => void saveFallback(event.target.value as BookCastDraftInput['fallback'])}>
+                    <option value='sentence'>句间切换组内替补</option><option value='hold'>保持原声</option>
+                  </Select>
+                </label>}
+                {!error && refreshButton}
+              </DisclosurePanel>
+            </Disclosure>
+          </>}
+        </>}
+      </>}
+      {data && detail != null && !currentRole && <AdminEmpty>该人物已合并或不在当前分析中。</AdminEmpty>}
+      {view.kind === 'detail' && data && detail !== undefined && (detail === null || currentRole) && <>
+        <div className='pbs-role-box'>
+          <Button className='pbs-role-action' aria-label='换声试听' disabled={!canChange(detail) || busy || loading} onClick={() => showPicker(detail, true)}>
+            <AudioLines size={19} aria-hidden /><span><strong>换声试听</strong>
+              <small>{[voiceLabel(detail), voiceTags].filter(Boolean).join(' · ')}</small>
+              {chapter && <small>{status.description}</small>}
+              {status.other && <small>{status.other}</small>}
+            </span><ChevronRight size={18} aria-hidden />
+          </Button>
+          {currentRole && <>
+            <Button className='pbs-role-action' aria-label='人物标签' onClick={() => navigate({ kind: 'tags', id: currentRole.id })}>
+              <Users size={19} aria-hidden /><span><strong>人物标签</strong><small>{(tagsByRole.get(currentRole.id)?.join(' ') ?? profile(currentRole)) || '添加标签'}</small></span><ChevronRight size={18} aria-hidden />
+            </Button>
+            <Button className='pbs-role-action' aria-label='别名与合并' onClick={() => navigate({ kind: 'aliases', id: currentRole.id })}>
+              <Users size={19} aria-hidden /><span><strong>别名与合并</strong><small>{aliasSummary(currentRole) || '添加别名'}</small></span><ChevronRight size={18} aria-hidden />
+            </Button>
+          </>}
+          {status.outdated ? <Button className='pbs-role-action' aria-label='更新已有录音' disabled={!enabled || loading}
+            onClick={() => { stopPreview(); setConfirmation({ id: detail, fromDetail: true }); }}>
+            <MicVocal size={19} aria-hidden /><span><strong>更新已有录音</strong><small className='pbs-role-old'>{status.old || status.description}</small></span><ChevronRight size={18} aria-hidden />
+          </Button> : <Disclosure>
+            <DisclosureButton className='pbs-role-more'>更多操作</DisclosureButton>
+            <DisclosurePanel><Button className='pbs-role-action' disabled={!enabled || loading}
+              onClick={() => { stopPreview(); setConfirmation({ id: detail, fromDetail: true }); }}>
+              <MicVocal size={19} aria-hidden /><span><strong>用当前配音重录</strong></span><ChevronRight size={18} aria-hidden />
+            </Button></DisclosurePanel>
+          </Disclosure>}
         </div>
-      )}
-
-      {!data ? (
-        loading ? (
-          <section className='pbs-admin-panel'>
-            <p role='status'>正在读取本书配音表…</p>
-          </section>
-        ) : (
-          <section className='pbs-admin-panel pbs-admin-stack'>
-            <AdminEmpty>暂时无法读取本书配音表。</AdminEmpty>
-            <div className='pbs-admin-actions'>
-              <button
-                type='button'
-                className='pbs-admin-button'
-                onClick={() => setReload((value) => value + 1)}
-              >
-                重新读取
-              </button>
-            </div>
-          </section>
-        )
-      ) : !data.analysis_revision_id || data.voice_options.length === 0 ? (
-        <GuidancePanel data={data} book={book} />
-      ) : (
-        form && (
-          <>
-            <CastVoiceStyles />
-            <section className='pbs-admin-panel pbs-cast-panel' aria-labelledby='book-cast-heading'>
-              <div className='pbs-cast-header'>
-                <div>
-                  <h2 id='book-cast-heading'>角色配音</h2>
-                  <p className='pbs-admin-caption'>
-                    {summary}
-                    {enabled && !data.ready && ` · ${availabilityLabel(data)}`}
-                  </p>
-                  {suggestionHint && (
-                    <p className='pbs-admin-caption'>已预选建议的旁白音色，可手动修改。</p>
-                  )}
-                </div>
-                <AdminStatus active={enabled}>
-                  {enabled ? '分角色已启用' : data.draft ? '草稿待发布' : '尚未启用分角色'}
-                </AdminStatus>
-              </div>
-
-              {data.published?.stale_reason && (
-                <p role='alert' className='pbs-admin-message error'>
-                  当前发布版基于{staleLabel(data.published.stale_reason)}
-                  ，分角色朗读暂不可用。已保存的绑定仍显示；请核对后重新保存并发布。
-                </p>
-              )}
-              {data.draft?.stale_reason && (
-                <p role='alert' className='pbs-admin-message error'>
-                  当前草稿基于{staleLabel(data.draft.stale_reason)}
-                  ，未生效。请按当前分析重新保存整表后再发布。
-                </p>
-              )}
-              {staleOnly && (
-                <div className='pbs-admin-inset pbs-cast-enable'>
-                  <div>
-                    <strong>配音依据已过期</strong>
-                    <p className='pbs-admin-caption'>
-                      按当前正文和人物分析重新保存页面上的绑定，再确认发布。
-                    </p>
-                  </div>
-                  <button
-                    type='button'
-                    className='pbs-admin-button primary'
-                    disabled={!canRebase}
-                    onClick={() => void rebaseDraft()}
-                  >
-                    {savingKey === REBASE_KEY ? '正在保存…' : '按当前分析重新保存草稿'}
-                  </button>
-                </div>
-              )}
-              {suggestionPending && (
-                <p role='status' className='pbs-admin-caption'>
-                  正在生成音色建议…
-                </p>
-              )}
-              {!enabled && !staleOnly && (
-                <div className='pbs-admin-inset pbs-cast-enable'>
-                  <div>
-                    <strong>{data.draft ? '草稿待启用' : '尚未启用分角色'}</strong>
-                    <p className='pbs-admin-caption'>
-                      {data.draft
-                        ? dirty
-                          ? '请先保存各行改动和换声设置。'
-                          : '启用后，读者可选择分角色。'
-                        : '可先逐行保存旁白和角色配音。保存旁白后即可保存角色。'}
-                    </p>
-                  </div>
-                  <button
-                    type='button'
-                    className='pbs-admin-button primary'
-                    disabled={!canPublishDraft}
-                    onClick={() => {
-                      setConfirmError('');
-                      setConfirm('publish');
-                    }}
-                  >
-                    {publishLabel}
-                  </button>
-                </div>
-              )}
-
-              {data.characters.length === 0 && (
-                <p className='pbs-admin-caption'>
-                  已完成的分析暂未识别到人物。可先配置旁白，并在
-                  <a href={bookHref(book.id, 'characters')}>人物分析</a>页查看结果。
-                </p>
-              )}
-              {missingSelection && (
-                <p role='alert' className='pbs-admin-message error'>
-                  部分已选声音当前不可用，请重新选择后再保存。
-                </p>
-              )}
-
-              <div className='pbs-cast-workspace' data-editing={!!editor}>
-                <div className='pbs-cast-roles'>
-                  <label className='pbs-cast-search'>
-                    <LuSearch size={17} aria-hidden='true' />
-                    <input
-                      type='search'
-                      aria-label='搜索角色'
-                      placeholder='搜索角色或别名'
-                      value={search}
-                      onChange={(event) => setSearch(event.target.value)}
-                    />
-                  </label>
-                  <div className='pbs-cast-list' aria-label='角色配音列表'>
-                    <div className='pbs-cast-column-head' aria-hidden='true'>
-                      <span>角色与音色</span>
-                      <span>操作</span>
-                    </div>
-                    {renderRow(null)}
-                    {pageRows.map((character) => renderRow(character))}
-                    {!shownCharacters.length && (
-                      <p className='pbs-cast-empty' role='status'>
-                        未找到匹配的角色。
-                      </p>
-                    )}
-                  </div>
-                  {pagination}
-
-                  <details className='pbs-cast-disclosure'>
-                    <summary>
-                      换声设置{fallbackDirty && <span className='pbs-cast-dirty'>未保存</span>}
-                    </summary>
-                    <fieldset disabled={interactionBusy} className='pbs-admin-stack'>
-                      <label className='pbs-cast-choice'>
-                        <input
-                          type='radio'
-                          name='book-cast-fallback'
-                          value='sentence'
-                          checked={form.fallback === 'sentence'}
-                          onChange={() => selectFallback('sentence')}
-                        />
-                        <span>
-                          <strong>句间替换</strong>
-                          <small>
-                            从下一完整句段开始，改用已试听的组内替补；不改变已合成章节的固定音色。
-                          </small>
-                        </span>
-                      </label>
-                      <label className='pbs-cast-choice'>
-                        <input
-                          type='radio'
-                          name='book-cast-fallback'
-                          value='hold'
-                          checked={form.fallback === 'hold'}
-                          onChange={() => selectFallback('hold')}
-                        />
-                        <span>
-                          <strong>保持原声</strong>
-                          <small>停在当前句，等待原音色恢复；不拼接半句，也不改用替补。</small>
-                        </span>
-                      </label>
-                    </fieldset>
-                    <p className='pbs-admin-caption'>
-                      未匹配的对白由旁白朗读。只有音色组会在组内切换实际音色，独立音色没有组内替补。
-                    </p>
-                    {fallbackDirty && (
-                      <div className='pbs-admin-actions'>
-                        <button
-                          type='button'
-                          className='pbs-admin-button'
-                          disabled={!canSaveFallback}
-                          onClick={() => void saveFallback()}
-                        >
-                          {savingKey === FALLBACK_KEY ? '正在保存…' : '保存换声设置'}
-                        </button>
-                        {expected === null && (
-                          <span className='pbs-admin-caption'>请先保存旁白音色，再设置换声。</span>
-                        )}
-                      </div>
-                    )}
-                    {fallbackError && (
-                      <p role='alert' className='pbs-admin-message error'>
-                        {fallbackError}
-                      </p>
-                    )}
-                  </details>
-
-                  <details className='pbs-cast-disclosure'>
-                    <summary>版本与刷新</summary>
-                    <p className='pbs-cast-meta'>
-                      <span>正文 v{data.content_version}</span>
-                      <span>
-                        分析修订 <code>{shortId(data.analysis_revision_id)}</code>
-                      </span>
-                      {data.published ? (
-                        <span>
-                          当前发布 <code>{shortId(data.published.id)}</code> ·{' '}
-                          <time dateTime={data.published.updated_at}>
-                            {timeLabel(data.published.updated_at)}
-                          </time>
-                        </span>
-                      ) : (
-                        <span>尚无已发布配音表</span>
-                      )}
-                      {data.draft && (
-                        <span>
-                          草稿 <code>{shortId(data.draft.id)}</code> ·{' '}
-                          <time dateTime={data.draft.updated_at}>
-                            {timeLabel(data.draft.updated_at)}
-                          </time>
-                        </span>
-                      )}
-                    </p>
-                    <p className='pbs-admin-caption'>
-                      配音表发布后，已分析的章节可分角色朗读。音色变更仅用于尚未生成的片段。
-                    </p>
-                    <div className='pbs-admin-actions'>
-                      <button
-                        type='button'
-                        className='pbs-admin-button'
-                        disabled={interactionBusy}
-                        onClick={requestReload}
-                      >
-                        {loading ? '正在读取…' : '刷新配音与分析进度'}
-                      </button>
-                      <a className='pbs-admin-button' href={bookHref(book.id, 'characters')}>
-                        人物分析结果
-                      </a>
-                      <a
-                        className='pbs-admin-button'
-                        href={`#audio-jobs/${encodeURIComponent(book.id)}`}
-                      >
-                        音频库存
-                      </a>
-                    </div>
-                  </details>
-                </div>
-                {renderEditor()}
-              </div>
-            </section>
-
-            {audition && (
-              <CastAuditionDialog
-                key={JSON.stringify([book.id, audition.characterId, audition.voice.id])}
-                api={api}
-                bookId={book.id}
-                target={audition}
-                onClose={closeAudition}
-              />
-            )}
-
-            <CastDialog
-              open={confirm === 'publish'}
-              title={publishLabel}
-              description='读者可在播放器选择分角色。'
-              onClose={() => {
-                if (!publishing) {
-                  setConfirm(undefined);
-                  setConfirmError('');
-                }
-              }}
-              actions={
-                <>
-                  <button
-                    type='button'
-                    className='pbs-cast-button'
-                    disabled={publishing}
-                    onClick={() => {
-                      setConfirm(undefined);
-                      setConfirmError('');
-                    }}
-                  >
-                    取消
-                  </button>
-                  <button
-                    type='button'
-                    className='pbs-cast-button primary'
-                    disabled={publishing || !data.draft || data.draft.stale_reason !== null}
-                    onClick={() => void publishDraft()}
-                  >
-                    {publishing ? '正在发布…' : publishAction}
-                  </button>
-                </>
-              }
-            >
-              <div className='pbs-cast-dialog-copy'>
-                <p>
-                  当前旁白：{narrationName}；{boundCount} 个角色单独配音，{narrationCount}{' '}
-                  个使用旁白。
-                </p>
-                <p>发布后，已有音频会继续保留，音色变更仅用于尚未生成的片段。</p>
-                {confirmError && (
-                  <p role='alert' className='pbs-cast-dialog-error'>
-                    {confirmError}
-                  </p>
-                )}
-              </div>
-            </CastDialog>
-
-            <CastDialog
-              open={confirm === 'reload'}
-              title='放弃未保存的修改？'
-              description='重新读取会丢失当前页面上的音色和换声设置。'
-              onClose={() => {
-                setConfirm(undefined);
-                setConfirmError('');
-              }}
-              actions={
-                <>
-                  <button
-                    type='button'
-                    className='pbs-cast-button'
-                    onClick={() => setConfirm(undefined)}
-                  >
-                    取消
-                  </button>
-                  <button
-                    type='button'
-                    className='pbs-cast-button danger'
-                    onClick={() => {
-                      setConfirm(undefined);
-                      setReload((value) => value + 1);
-                    }}
-                  >
-                    放弃并重新读取
-                  </button>
-                </>
-              }
-            >
-              <p className='pbs-cast-dialog-note'>
-                已保存的配音不会被删除；未保存的改动需要重新选择。
-              </p>
-            </CastDialog>
-          </>
-        )
-      )}
-
-      <style jsx>{`
-      .pbs-cast-panel { display: grid; gap: 14px; }
-      .pbs-cast-header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-start; gap: 12px; }
-      .pbs-cast-header p { margin-top: 4px; }
-      .pbs-cast-workspace { display: grid; align-items: start; gap: 20px; grid-template-columns: minmax(0, 1fr); }
-      .pbs-cast-roles { display: grid; gap: 10px; min-width: 0; }
-      @media (min-width: 861px) {
-        .pbs-cast-workspace[data-editing=true] { grid-template-columns: minmax(230px, 32%) minmax(0, 1fr); }
-        .pbs-cast-workspace .pbs-cast-list { max-height: 62dvh; overflow-y: auto; }
-      }
-      .pbs-cast-search {
-        display: flex; align-items: center; gap: 8px; min-width: 0; padding: 0 10px;
-        border: 1px solid var(--admin-line); border-radius: 11px; background: var(--admin-soft); color: var(--admin-muted);
-      }
-      .pbs-cast-search:focus-within { box-shadow: 0 0 0 2px #4b855941; }
-      .pbs-cast-search input {
-        width: 100%; min-height: 44px; padding: 0; border: 0 !important; outline: 0;
-        background: transparent; color: var(--admin-ink); font: inherit; font-size: 16px;
-      }
-      .pbs-cast-list {
-        min-width: 0; overflow: hidden;
-        background: var(--admin-paper);
-      }
-      .pbs-cast-column-head {
-        display: grid; grid-template-columns: minmax(0, 1fr) 94px;
-        gap: 6px; padding: 5px 6px; color: var(--admin-muted);
-        font-size: 12px; font-weight: 650;
-      }
-      .pbs-cast-list :global(.pbs-cast-row) {
-        display: grid; grid-template-columns: minmax(0, 1fr) 94px;
-        gap: 6px; align-items: center; padding: 8px 6px; border-bottom: 1px solid var(--admin-line);
-      }
-      .pbs-cast-list :global(.pbs-cast-row:last-child) { border-bottom: 0; }
-      .pbs-cast-list :global(.pbs-cast-subject) { display: grid; gap: 2px; min-width: 0; }
-      .pbs-cast-list :global(.pbs-cast-subject small) { display: block; color: var(--admin-muted); font-size: 12px; overflow-wrap: anywhere; }
-      .pbs-cast-list :global(.pbs-cast-row[data-active=true]) { background: var(--admin-soft); box-shadow: inset 0 0 0 1.5px var(--admin-green); border-radius: 12px; }
-      .pbs-cast-list :global(.pbs-cast-trigger) { display: flex; align-items: center; gap: 8px; min-height: 54px; width: 100%; min-width: 0; text-align: start; padding: 3px; border: 0; background: transparent; color: inherit; font: inherit; cursor: pointer; }
-      .pbs-cast-list :global(.pbs-cast-trigger > svg) { flex: none; }
-      .pbs-cast-list :global(.pbs-cast-trigger > span) { flex: 1; min-width: 0; }
-      .pbs-cast-list :global(.pbs-role-name) { display: flex; align-items: center; gap: 6px; }
-      .pbs-cast-list :global(.pbs-role-name strong) { overflow-wrap: anywhere; }
-      .pbs-cast-list :global(.pbs-role-name > span) { flex: none; padding: 2px 6px; border-radius: 6px; color: var(--admin-green); background: var(--admin-soft); font-size: 12px; }
-      .pbs-cast-list :global(.pbs-cast-trigger:hover) { color: var(--admin-green); }
-      .pbs-cast-list :global(.pbs-cast-subject > small) { color: var(--admin-red); }
-      .pbs-cast-list :global(.pbs-cast-actions) { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
-      .pbs-cast-list :global(.pbs-cast-icon) {
-        display: grid; place-items: center; flex: 0 0 auto; width: 40px; height: 40px; padding: 0;
-        border: 1px solid var(--admin-line); border-radius: 8px; background: var(--admin-paper);
-        color: var(--admin-ink); text-decoration: none; cursor: pointer;
-      }
-      .pbs-cast-list :global(.pbs-cast-icon:hover:not(:disabled)) { background: var(--admin-soft); }
-      .pbs-cast-list :global(.pbs-cast-icon.save) { border-color: #106757; background: #106757; color: #fff; }
-      .pbs-cast-list :global(.pbs-cast-icon.save:hover:not(:disabled)) { background: #1c3b2e; }
-      .pbs-cast-list :global(.pbs-cast-icon:disabled) { opacity: .5; cursor: default; }
-      .pbs-cast-list :global(.pbs-cast-suggestion) {
-        justify-self: start; display: inline-flex; align-items: center; gap: 4px; padding: 2px 0;
-        border: 0; background: transparent; color: var(--admin-green); font: inherit; font-size: 12px;
-        font-weight: 650; text-decoration: underline; cursor: pointer;
-      }
-      .pbs-cast-list :global(.pbs-cast-row-error) {
-        grid-column: 1 / -1; margin: 0; padding: 8px 10px; border-radius: 6px;
-        background: var(--admin-soft); color: var(--admin-red); font-size: 13px;
-      }
-      .pbs-cast-list :global(.pbs-cast-row-status) { grid-column: 1 / -1; color: var(--admin-muted); font-size: 12px; }
-      .pbs-cast-empty { padding: 20px 12px; text-align: center; color: var(--admin-muted); }
-      .pbs-cast-enable { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; }
-      .pbs-cast-enable p { margin-top: 3px; }
-      .pbs-cast-disclosure { border: 1px solid var(--admin-line); padding: 6px 10px; border-radius: 10px; }
-      .pbs-cast-disclosure > summary { padding: 5px 0; color: var(--admin-green); font-weight: 650; cursor: pointer; }
-      .pbs-cast-disclosure[open] > summary { margin-bottom: 8px; }
-      .pbs-cast-choice {
-        display: flex; align-items: flex-start; gap: 10px; padding: 10px 12px;
-        border: 1px solid var(--admin-line); border-radius: 8px;
-      }
-      .pbs-cast-choice input { margin-top: 3px; accent-color: var(--admin-green); }
-      .pbs-cast-choice strong, .pbs-cast-choice small { display: block; }
-      .pbs-cast-choice small { color: var(--admin-muted); font-weight: 400; }
-      .pbs-cast-meta { display: flex; flex-wrap: wrap; gap: 6px 14px; color: var(--admin-muted); }
-      .pbs-cast-meta code { font-variant-numeric: tabular-nums; }
-      .pbs-cast-dirty {
-        display: inline-block; margin-left: 8px; padding: 1px 7px; border-radius: 99px;
-        background: #fdf3e2; color: #8a5a1f; font-size: 12px;
-      }
-      .pbs-cast-list :global(.pbs-cast-spin) { animation: pbs-cast-spin 1s linear infinite; }
-      @keyframes pbs-cast-spin { to { transform: rotate(360deg); } }
-      @media (max-width: 720px) {
-        .pbs-cast-column-head { display: none; }
-        .pbs-cast-list :global(.pbs-cast-row) { grid-template-columns: minmax(0, 1fr) auto; gap: 8px 6px; padding: 10px 0; }
-        .pbs-cast-list :global(.pbs-cast-row-error), .pbs-cast-list :global(.pbs-cast-row-status) { grid-column: 1 / -1; }
-        .pbs-cast-list :global(.pbs-cast-icon) { width: 44px; height: 44px; }
-        .pbs-cast-list { padding-inline: 3px; }
-        .pbs-cast-enable { align-items: flex-start; }
-        .pbs-cast-enable .pbs-admin-button { width: 100%; }
-      }
-      @media (max-width: 420px) {
-        .pbs-cast-search { width: 100%; }
-        .pbs-cast-search input { width: 100%; }
-      }
-    `}</style>
-    </>
-  );
+        <Button className='pbs-role-center' onClick={() => back()}>{chapter ? '返回本章角色' : '全部人物与配音'}</Button>
+      </>}
+      {view.kind === 'aliases' && data && currentRole && <AdminRoleAliases api={api} data={data} character={currentRole} mobile={mobile} voiceLabel={voiceLabel}
+        onBusyChange={setBusy} onSaved={async (target) => {
+          if (target) setMerged((prev) => ({ ...prev, [currentRole.id]: target }));
+          await read().catch(() => setError('人物修改已保存，请刷新人物列表。'));
+          setNotice(target ? '角色合并已保存。请核对当前配音与已有录音。' : '别名已保存。');
+          back(target ? 2 : 1);
+        }} />}
+      {view.kind === 'tags' && data && currentRole && <RoleTags api={api} data={data} id={currentRole.id} onBusyChange={setBusy}
+        onSaved={async (snapshot) => {
+          updateTags(currentRole.id, snapshot);
+          await read().catch(() => setError('标签已保存，请刷新配音与匹配建议。'));
+          setNotice('人物标签已保存，重新匹配时使用。'); back();
+        }} />}
+    </section>
+    {picker && data && <CastVoicePicker api={api} bookId={book.id} target={{ characterId: picker.id, name: roleName(picker.id) }}
+      options={data.voice_options} recent={recent} current={binding(picker.id)} narration={voices.has(narration) ? narration : ''}
+      suggested={picker.id === null ? suggestion?.narrator?.narration : suggestion?.assignments.get(picker.id)}
+      paused={!!confirmation} onClose={closePicker} onSelect={(value) => { if (value !== binding(picker.id)) setConfirmation({ ...picker, voiceId: value }); }} />}
+    {confirmation && data && <AdminCastRegeneration key={JSON.stringify([confirmation.id, confirmation.voiceId, data.cast_revision_id])}
+      api={api} bookId={book.id} name={roleName(confirmation.id)} characterId={confirmation.id} chapterOrdinal={chapterOrdinal}
+      castRevisionId={enabled ? data.published!.id : null}
+      currentLabel={refreshingOld ? `${voiceLabel(confirmation.id)} · ${status.old || status.description}` : voiceLabel(confirmation.id)}
+      nextLabel={voiceLabel(confirmation.id, confirmation.voiceId ?? binding(confirmation.id))}
+      voiceId={confirmation.voiceId === undefined ? undefined : confirmation.voiceId || null}
+      onFuture={confirmation.voiceId !== undefined ? () => saveFuture(confirmation) : undefined}
+      onQueued={(result) => queued(confirmation, result)} onConflict={() => { void refresh(); }} onClose={() => setConfirmation(undefined)}
+      onBack={picker ? () => setConfirmation(undefined) : undefined} />}
+    {enabling && data && <CastDialog open title='启用分角色朗读' onClose={() => { if (!busy) setEnabling(false); }}
+      actions={<><Button className='pbs-cast-button' disabled={busy} onClick={() => setEnabling(false)}>取消</Button>
+        <Button className='pbs-cast-button primary' disabled={busy || invalidSetup}
+          onClick={() => void applySetup()}>{busy ? '正在保存…' : '确认'}</Button></>}>
+      {setupDraft ? <div className='pbs-admin pbs-admin-stack'><p>旁白 {voices.get(setupDraft.narration_voice_id)?.label}</p>
+        <p>确认后可使用分角色朗读，今后生成使用当前配音。</p></div> : <p>请先选择可用的旁白音色。</p>}
+    </CastDialog>}
+  </>;
 }

@@ -1,5 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
+import { VoiceTags } from '../analysis/voice-tags.ts';
+import type { RoleMerge } from '../analysis/role-edits.ts';
+import { castCandidates, matchCast, type MatchResult } from '../analysis/cast-suggestions.ts';
 import { readableBook } from '../acl.ts';
 import type { AiCastAnalysis as CastAnalysis, AiCharacter, AiDialogue, AiJobs } from '../analysis/ai-jobs.ts';
 import { findUserById, getBookContentIdentity, getChapter, withImmediateTransaction, type BookContentIdentity } from '../db.ts';
@@ -96,13 +99,13 @@ export type BookCastChapterResult = {
   reason: BookCastUnavailable | null;
 };
 export type BookCastAdminDto = BookCastAvailability & {
+  role_source?: CastAnalysis['roleSource'];
   characters: AiCharacter[];
   analyzed_chapters: number[];
   chapter_results: BookCastChapterResult[];
   voice_options: BookCastVoiceOption[];
   published?: BookCastRevisionDto;
   draft?: BookCastRevisionDto;
-  suggested?: Required<BookCastDraftInput>;
 };
 export type BookCastPart = { start: number; end: number; character_id: string | null };
 export type BookCastPlan = BookCastToken & {
@@ -117,6 +120,7 @@ export type BookCastPlan = BookCastToken & {
 };
 /** In-process result for synthesis. It contains the private cast's target IDs and original text. */
 export type BookCastResolution = Omit<BookCastPlan, 'parts'> & {
+  requirementId?: string;
   narration_voice_id: string;
   parts: Array<BookCastPart & { voice_id: string; text: string; reading?: AudioJobReading }>;
 };
@@ -137,6 +141,7 @@ type ReaderLease = BookContentIdentity & {
 };
 type CastReview = {
   id: string;
+  roleRevision?: string | null;
   completed: Set<string>;
   characters: AiCharacter[];
   dialogueByChapter: Map<string, AiDialogue[]>;
@@ -149,7 +154,7 @@ type RegenerationReview = {
   chapterIds: Map<number, string>;
 };
 type Playback = Publication & { limits: Map<string, number> };
-type AnalysisSource = Pick<AiJobs, 'getCastAnalysis'> & Partial<Pick<AiJobs, 'getCastAnalysisId'>>;
+type AnalysisSource = Pick<AiJobs, 'getCastAnalysis'> & Partial<Pick<AiJobs, 'getCastAnalysisId' | 'onRoleMerge'>>;
 type VoiceSettings = Pick<ManagedTtsSettings, 'getRoutingGroup' | 'getRoutingVoice' | 'resolveTarget'
   | 'canSendBook' | 'publicVoices' | 'listGroups'>;
 
@@ -164,6 +169,7 @@ export class BookCast {
   readonly #db: DatabaseSync;
   readonly #ai: AnalysisSource;
   readonly #voices: VoiceSettings;
+  readonly tags: VoiceTags;
   readonly #now: () => number;
   readonly #onPublish: BookCastOptions['onPublish'];
   #review?: CastReview;
@@ -183,6 +189,13 @@ export class BookCast {
     this.#db = db;
     this.#ai = aiJobs;
     this.#voices = settings;
+    this.tags = new VoiceTags(db);
+    // Only publications created by this matcher opt in. A manual publication changes its ID.
+    db.exec(`CREATE TABLE IF NOT EXISTS automatic_cast_progress (
+      book_id TEXT PRIMARY KEY REFERENCES books(id) ON DELETE CASCADE,
+      publication_id TEXT NOT NULL, job_id TEXT NOT NULL REFERENCES ai_analysis_jobs(id) ON DELETE CASCADE,
+      requested_by TEXT NOT NULL
+    )`);
     this.#now = now;
     this.#onPublish = onPublish;
     db.exec(`CREATE TABLE IF NOT EXISTS book_cast_revisions (
@@ -232,24 +245,89 @@ export class BookCast {
       }
     });
     this.pruneReaderLeases();
+    aiJobs.onRoleMerge = (merge) => this.#mergeRole(merge);
+  }
+
+  // Runs inside the analysis publication transaction. Never revive a stale cast, publish a
+  // draft or inherit an old manifest whose speaker IDs no longer describe the dialogue.
+  #mergeRole({ bookId, previous, next, source, target, expectedCastRevisionId, expectedDraftRevisionId }: RoleMerge) {
+    const identity = this.#identity(bookId);
+    for (const state of ['draft', 'published'] as const) {
+      const row = this.#row(bookId, state);
+      const expected = state === 'published' ? expectedCastRevisionId : expectedDraftRevisionId;
+      if ((row?.id ?? null) !== (expected ?? null)) throw new BookCastError(state === 'published' ? 'cast_changed' : 'draft_changed');
+      if (!row || row.analysis_revision_id !== previous || row.content_version !== identity.content_version ||
+          row.content_hash !== identity.content_hash) continue;
+      const assignments = readAssignments(row);
+      const keepTarget = assignments.some(item => item.character_id === target);
+      const revised = assignments.flatMap(item => item.character_id !== source ? [item]
+        : keepTarget ? [] : [{ ...item, character_id: target }]);
+      const revision = { ...row, id: randomUUID(), analysis_revision_id: next, updated_at: new Date().toISOString(),
+        assignments_json: JSON.stringify(revised) };
+      if (state === 'published') this.#archivePublication(bookId, row);
+      this.#writeRevision(bookId, state, revision);
+      if (state === 'published') {
+        this.#db.prepare(`INSERT INTO automatic_cast_requirements
+          SELECT book_id, ?, CASE WHEN character_id=? THEN ? ELSE character_id END, target_id, tags_json, language, free_only
+          FROM automatic_cast_requirements WHERE book_id=? AND publication_id=? AND (character_id<>? OR ?=0)`)
+          .run(revision.id, source, target, bookId, row.id, source, Number(keepTarget));
+        this.#db.prepare('UPDATE automatic_cast_progress SET publication_id=? WHERE book_id=? AND publication_id=?')
+          .run(revision.id, bookId, row.id);
+        this.#onPublish?.(publicationToken(bookId, revision));
+      }
+    }
   }
 
   /** Admin entry points require the caller to authenticate an administrator. Suggestions are previews only. */
-  getAdmin(bookId: string, { suggested }: { suggested?: unknown } = {}): BookCastAdminDto {
-    return this.#snapshot(() => {
-      const dto = this.#admin(bookId);
-      if (suggested === undefined) return dto;
-      try {
-        const preview = parseDraft(suggested);
-        if (preview.content_version !== dto.content_version || preview.analysis_revision_id !== dto.analysis_revision_id) return dto;
-        const voices = new Set(dto.voice_options.map(({ id }) => id));
-        validateAssignments(preview, dto.characters, (id) => voices.has(id));
-        return { ...dto, suggested: preview };
-      } catch (error) {
-        if (!(error instanceof BookCastError)) throw error;
-        return dto;
-      }
-    });
+  getAdmin(bookId: string): BookCastAdminDto {
+    return this.#snapshot(() => this.#admin(bookId));
+  }
+
+  suggest(bookId: string, data: BookCastAdminDto): MatchResult {
+    const analysis = this.#ai.getCastAnalysis(bookId);
+    if (!analysis || analysis.id !== data.analysis_revision_id || data.book_id !== bookId) return { match_notes: [] };
+    const language = this.#db.prepare('SELECT language FROM books WHERE id = ?').get(bookId)?.language;
+    if (typeof language !== 'string') return { match_notes: [] };
+    const profiles = this.tags.profiles();
+    return matchCast(data, castCandidates(data, language, this.#voices, profiles),
+      this.#effectiveReview(bookId, analysis).dialogueByChapter.values(), profiles);
+  }
+
+  captureAutomatic(data: BookCastAdminDto, publicationId: string, assignments: BookCastAssignment[]) {
+    if (!assignments.length) return;
+    const language = String(this.#db.prepare('SELECT language FROM books WHERE id=?').get(data.book_id)!.language);
+    const free = new Set(castCandidates(data, language, this.#voices).filter(v => v.free).map(v => v.id));
+    this.tags.capture(data.book_id, publicationId, data.content_version, language, data.characters, assignments, free);
+  }
+
+  /** Only append roles first speaking in newly analysed chapters. Previously readable chapters
+   * keep their exact mapping, so leases, inventory and the publication token stay valid. */
+  extendAutomatic(bookId: string, publicationId: string, chapterId: string) {
+    if (!this.#db.isTransaction) throw new Error('automatic cast extension needs a transaction');
+    const analysis = this.#ai.getCastAnalysis(bookId);
+    const published = this.#row(bookId, 'published');
+    if (!analysis || !published || published.id !== publicationId || this.#row(bookId, 'draft') ||
+        staleReason(this.#identity(bookId), analysis, published)) return;
+    const review = this.#effectiveReview(bookId, analysis);
+    const additions = new Set<string>();
+    for (const line of review.dialogueByChapter.get(chapterId) ?? []) if (line.characterId) additions.add(line.characterId);
+    for (const row of readAssignments(published)) additions.delete(row.character_id);
+    if (!additions.size) return;
+    for (const [chapter, lines] of review.dialogueByChapter) {
+      if (chapter !== chapterId) for (const line of lines) if (line.characterId) additions.delete(line.characterId);
+      if (!additions.size) return;
+    }
+    const cast = this.#admin(bookId);
+    const protectedIds = new Set(cast.published!.assignments.map(a => a.character_id));
+    cast.characters = cast.characters.filter(c => additions.has(c.id) || protectedIds.has(c.id));
+    const extra = this.suggest(bookId, cast).suggested?.assignments.filter(a => additions.has(a.character_id)) ?? [];
+    if (extra.length) {
+      this.captureAutomatic(cast, publicationId, extra);
+      this.#db.prepare(`UPDATE book_cast_revisions SET assignments_json=?, updated_at=?
+        WHERE book_id=? AND id=? AND state='published'`)
+        .run(JSON.stringify([...cast.published!.assignments, ...extra]), new Date().toISOString(), bookId, publicationId);
+    }
+    return { added: extra.length, pending: additions.size - extra.length };
   }
 
   previewSample(bookId: string, characterId?: string): BookCastPreviewSample {
@@ -261,7 +339,7 @@ export class BookCast {
         if (chapter?.text.trim()) return { text: previewSentence(chapter.text), source: 'narration' };
       } else {
         const analysis = this.#ai.getCastAnalysis(bookId);
-        const review = analysis && this.#reviewOf(analysis);
+        const review = analysis && this.#effectiveReview(bookId, analysis);
         if (!review?.characters.some(({ id }) => id === characterId)) throw new BookCastError('invalid_character', 404);
         const chapters = this.#db.prepare('SELECT id FROM chapters WHERE book_id = ? ORDER BY ordinal DESC')
           .iterate(bookId);
@@ -301,7 +379,8 @@ export class BookCast {
   saveBinding(bookId: string, input: unknown): BookCastAdminDto {
     const binding = parseBinding(input);
     const { character_id, voice_id } = binding;
-    return withImmediateTransaction(this.#db, () => {
+    // A confirmed role change can share its transaction with staging and queue registration.
+    return atomic(this.#db, () => {
       const identity = this.#identity(bookId);
       this.#checkContent(identity, binding.content_version);
       const analysis = this.#ai.getCastAnalysis(bookId);
@@ -328,6 +407,15 @@ export class BookCast {
       if (currentPublished) {
         if (currentDraft) this.#writeRevision(bookId, 'draft', applyBinding(currentDraft, identity, binding));
         this.#replacePublication(bookId, next, currentPublished);
+        if (this.#plans) {
+          // Inherited audio keeps chapter overrides, including roles unrelated to this change.
+          const inherited = this.#db.prepare(`SELECT old.id AS source, m.id AS target FROM tts_audio_manifests m
+            JOIN tts_audio_manifests old ON old.plan_id=m.plan_id AND old.cast_revision_id=? AND old.state='active'
+            JOIN tts_manifest_cast c ON c.manifest_id=old.id
+            WHERE m.book_id=? AND m.cast_revision_id=? AND m.state='active'`)
+            .all(currentPublished.id, bookId, next.id);
+          for (const row of inherited) this.copyManifestCast(String(row.source), String(row.target));
+        }
       } else {
         this.#writeRevision(bookId, 'draft', next);
       }
@@ -384,6 +472,9 @@ export class BookCast {
       this.#archivePublication(bookId, publication);
       this.#db.prepare("UPDATE book_cast_revisions SET id = ?, updated_at = ? WHERE book_id = ? AND state = 'published'")
         .run(id, new Date().toISOString(), bookId);
+      this.#carryRequirements(bookId, publication.id, id, publication.assignments_json);
+      this.#db.prepare('UPDATE automatic_cast_progress SET publication_id=? WHERE book_id=? AND publication_id=?')
+        .run(id, bookId, publication.id);
       if (this.#onPublish) {
         const next = publicationToken(bookId, { ...publication, id });
         try {
@@ -441,7 +532,7 @@ export class BookCast {
     const chapters = this.#db.prepare('SELECT id, ordinal FROM chapters WHERE book_id = ?').all(book_id) as
       Array<{ id: string; ordinal: number }>;
     return {
-      token, review: this.#reviewOf(analysis), chapterIds: new Map(chapters.map(({ id, ordinal }) => [ordinal, id])),
+      token, review: this.#effectiveReview(book_id, analysis), chapterIds: new Map(chapters.map(({ id, ordinal }) => [ordinal, id])),
       voiced: new Set(readAssignments(publication)
         .filter(({ voice_id }) => voice_id !== null && voice_id !== publication.narration_voice_id)
         .map(({ character_id }) => character_id)),
@@ -493,7 +584,9 @@ export class BookCast {
       const now = this.#now();
       const current = this.#readerPublication(user, bookId, input, id, ordinal, now);
       const { publication, analysis, lease } = current;
-      const plan = toPlan(this.#resolve(bookId, input, current));
+      const plan = toPlan(this.#resolve(bookId, input, current, {
+        planId: lease && this.#readerPlan(bookId, user.id, id, ordinal, publication.id),
+      }));
       if (!lease) {
         this.#db.prepare(`INSERT INTO book_cast_reader_leases
           (book_id, user_id, playback_id, chapter_ordinal, cast_revision_id, content_hash, content_version,
@@ -515,7 +608,16 @@ export class BookCast {
     if (!isId(input.cast_revision_id)) throw new BookCastError('invalid_anchor', 400);
     const id = readerPlaybackId(playbackId, input.chapter_ordinal);
     return this.#snapshot(() => this.#resolve(bookId, input,
-      this.#readerPublication(user, bookId, input, id, input.chapter_ordinal, this.#now())));
+      this.#readerPublication(user, bookId, input, id, input.chapter_ordinal, this.#now()), {
+        planId: this.#readerPlan(bookId, user.id, id, input.chapter_ordinal, input.cast_revision_id),
+      }));
+  }
+
+  #readerPlan(bookId: string, userId: string, playbackId: string, ordinal: number, castId: string) {
+    if (!this.#plans) return;
+    return this.#db.prepare(`SELECT plan_id FROM tts_plan_sessions WHERE book_id=? AND user_id=? AND playback_id=?
+      AND mode='cast' AND chapter_ordinal=? AND cast_revision_id=? AND expires>?`)
+      .get(bookId, userId, playbackId, ordinal, castId, this.#now())?.plan_id as string | undefined;
   }
 
   /** The media lease namespace cannot be supplied through the UUID-only clip protocol. */
@@ -616,25 +718,64 @@ export class BookCast {
   resolveSharedSegment(user: User, bookId: string, input: BookCastSharedSegmentRequest): BookCastResolution {
     return this.#snapshot(() => {
       const publication = this.#sharedPublication(user, bookId, input);
-      const result = this.#resolve(bookId, input, publication, { shared: true });
-      if (input.plan_revision_id === undefined && input.manifest_id === undefined) return result;
+      if (input.plan_revision_id === undefined && input.manifest_id === undefined)
+        return this.#resolve(bookId, input, publication, { shared: true });
       if (!this.#plans || !input.plan_revision_id || !input.manifest_id) throw new BookCastError('invalid_anchor',400);
       const {plan,manifest} = this.#plans.pinned(bookId,input.chapter_ordinal,input.plan_revision_id,input.manifest_id,input.cast_revision_id);
       if (!manifest || !['active','staging'].includes(manifest.state) || manifest.format !== input.format ||
           plan.analysis_revision_id !== publication.analysis.id) throw new BookCastError('cast_changed');
+      const result = this.#resolve(bookId, input, publication, { shared: true, planId: plan.id });
       const target = plan.parts.find(p=>p.source===result.source && p.start===input.start && p.end===input.end);
       const part = result.parts[0];
       if (!target || result.parts.length !== 1 || result.next_offset !== null || !part || target.character_id !== part.character_id) {
         throw new BookCastError('invalid_anchor',400);
       }
-      part.reading = {start:target.start,marks:target.pronunciations};
+      this.applyManifestCast(manifest.id, result);
+      part.reading = { start: target.start, marks: target.pronunciations,
+        ...(target.expression && { expression: target.expression, softenExclamations: target.softenExclamations }) };
       return result;
     });
   }
 
+  manifestCast(id: string) {
+    const row = this.#db.prepare('SELECT * FROM tts_manifest_cast WHERE manifest_id=?').get(id);
+    if (row) return { narration_voice_id: String(row.narration_voice_id),
+      assignments: JSON.parse(String(row.assignments_json)) as BookCastAssignment[] };
+  }
+
+  copyManifestCast(from: string, to: string, override?: { character_id: string | null; voice_id: string }) {
+    const local = this.manifestCast(from);
+    if (!local) return;
+    if (override) {
+      if (override.character_id === null) local.narration_voice_id = override.voice_id;
+      else {
+        const assignment = local.assignments.find(a => a.character_id === override.character_id);
+        if (assignment) assignment.voice_id = override.voice_id;
+        else local.assignments.push({ character_id: override.character_id, voice_id: override.voice_id });
+      }
+    }
+    this.#db.prepare('INSERT INTO tts_manifest_cast VALUES(?,?,?)')
+      .run(to, local.narration_voice_id, JSON.stringify(local.assignments));
+    this.#db.prepare(`INSERT INTO automatic_cast_requirements
+      SELECT book_id, ?, character_id, target_id, tags_json, language, free_only FROM automatic_cast_requirements
+      WHERE publication_id=? AND (character_id IS NOT ? OR target_id=?)`)
+      .run(to, from, override?.character_id ?? null, override?.voice_id ?? null);
+  }
+
+  // Both callers have already resolved and authorized the exact playback or job manifest.
+  applyManifestCast(id: string, result: BookCastResolution) {
+    const local = this.manifestCast(id);
+    if (!local) return;
+    result.requirementId = id;
+    result.narration_voice_id = local.narration_voice_id;
+    for (const part of result.parts) {
+      part.voice_id = local.assignments.find(a => a.character_id === part.character_id)?.voice_id ?? local.narration_voice_id;
+    }
+  }
+
   #resolve(bookId: string, input: BookCastRange, { publication, analysis, limits, lease }: Publication & {
     limits?: Playback['limits']; lease?: ReaderLease;
-  }, { shared = false } = {}): BookCastResolution {
+  }, { shared = false, planId }: { shared?: boolean; planId?: string } = {}): BookCastResolution {
     const { chapter_ordinal, source = 'text', start, end } = input;
     if (!Number.isSafeInteger(chapter_ordinal) || chapter_ordinal < 1 || (source !== 'text' && source !== 'heading')) {
       throw new BookCastError('invalid_anchor', 400);
@@ -654,7 +795,14 @@ export class BookCast {
     const blocked = chapterBlock(review, chapter.id);
     if (shared && blocked) throw new BookCastError(blocked);
     const cacheable = !lease?.narration_only && blocked === null;
-    const dialogue = !cacheable || source === 'heading' ? [] : review.dialogueByChapter.get(chapter.id) ?? [];
+    // A session opened before a correction may still point to the original, unrevised plan.
+    // Never fall through from that plan to the new chapter head.
+    if (!planId && this.#plans && cacheable && source === 'text') {
+      const b = this.#plans.base(bookId, chapter_ordinal);
+      planId = this.#plans.active(b, publication.id)?.plan_id ?? this.#plans.head(b)?.plan_id;
+    }
+    const dialogue = !cacheable || source === 'heading' ? []
+      : (planId ? this.#plans?.revisionDialogue(planId, analysis.id) : undefined) ?? review.dialogueByChapter.get(chapter.id) ?? [];
     const { narration_voice_id, fallback } = publication;
     const narratorLimit = fallback === 'sentence' && limits ? limits.get(narration_voice_id)! : Infinity;
     const parts: BookCastResolution['parts'] = [];
@@ -769,7 +917,20 @@ export class BookCast {
     if (!this.#targetLimits(bookId, next)) throw new BookCastError('voice_unavailable');
     this.#archivePublication(bookId, previous);
     this.#writeRevision(bookId, 'published', next);
+    if (previous) this.#carryRequirements(bookId, previous.id, next.id, next.assignments_json);
     this.#onPublish?.(publicationToken(bookId, next), undefined, previous && publicationToken(bookId, previous));
+  }
+
+  #carryRequirements(bookId: string, previous: string, next: string, assignments: string) {
+    if (previous === next) return;
+    this.#db.prepare(`INSERT INTO automatic_cast_requirements
+      SELECT r.book_id, ?, r.character_id, r.target_id, r.tags_json, r.language, r.free_only
+      FROM json_each(?) j JOIN automatic_cast_requirements r
+        ON r.publication_id=? AND r.character_id=j.value->>'character_id' AND r.target_id=j.value->>'voice_id'
+      WHERE r.book_id=?`).run(next, assignments, previous, bookId);
+    this.#db.prepare(`DELETE FROM automatic_cast_requirements WHERE book_id=? AND publication_id<>?
+      AND publication_id NOT IN (SELECT id FROM book_cast_archive WHERE book_id=?)
+      ${this.#plans ? "AND publication_id NOT IN (SELECT manifest_id FROM tts_manifest_cast)" : ""}`).run(bookId,next,bookId);
   }
 
   #writeRevision(bookId: string, state: CastRow['state'], revision: CastRevision): void {
@@ -812,6 +973,7 @@ export class BookCast {
       .map(({ id, label, kind, language, gender, provider }) => ({ id, label, kind, language, gender, provider }));
     return {
       ...availability, characters, voice_options, chapter_results,
+      ...(analysis?.roleSource && { role_source: analysis.roleSource }),
       analyzed_chapters: chapter_results.filter(({ analysis_ready }) => analysis_ready).map(({ chapter_ordinal }) => chapter_ordinal),
       ...(published && { published: revisionDto(identity, analysis, published) }),
       ...(draft && { draft: revisionDto(identity, analysis, draft) }),
@@ -895,10 +1057,32 @@ export class BookCast {
     });
   }
 
+  chapterDialogue(bookId: string, chapterId: string, planId?: string) {
+    const analysis = this.#ai.getCastAnalysis(bookId);
+    if (!analysis || !analysis.completedChapterIds.includes(chapterId)) throw new BookCastError('chapter_analysis_pending');
+    return (planId ? this.#plans?.revisionDialogue(planId, analysis.id) : undefined)
+      ?? this.#reviewOf(analysis).dialogueByChapter.get(chapterId) ?? [];
+  }
+
+  #effectiveReview(bookId: string, analysis: CastAnalysis) {
+    const base = this.#reviewOf(analysis);
+    if (!this.#plans) return base;
+    const rows = this.#db.prepare(`SELECT c.id,r.dialogue_json FROM tts_plan_heads h
+      JOIN tts_plan_chapter_revisions p ON p.plan_id=h.plan_id JOIN tts_chapter_revisions r ON r.id=p.revision_id
+      JOIN books b ON b.id=h.book_id AND b.content_version=h.content_version AND b.content_hash=h.content_hash
+      JOIN chapters c ON c.book_id=b.id AND c.ordinal=h.chapter_ordinal AND c.content_hash=r.chapter_hash
+      WHERE h.book_id=? AND r.analysis_id=?`).all(bookId, analysis.id);
+    if (!rows.length) return base;
+    const dialogueByChapter = new Map(base.dialogueByChapter);
+    for (const row of rows) dialogueByChapter.set(String(row.id), JSON.parse(String(row.dialogue_json)));
+    return { ...base, dialogueByChapter };
+  }
+
   #reviewOf(analysis: CastAnalysis) {
     const completed = new Set(analysis.completedChapterIds);
     const cached = this.#review;
-    if (cached?.id === analysis.id && completed.size === cached.completed.size
+    const roleRevision = analysis.roleSource?.baseRevisionId;
+    if (cached?.id === analysis.id && cached.roleRevision === roleRevision && completed.size === cached.completed.size
       && [...completed].every((id) => cached.completed.has(id))) return cached;
     const revision = analysis.read();
     const characters = revision.characters.map((character) => ({
@@ -911,7 +1095,7 @@ export class BookCast {
       if (!lines) dialogueByChapter.set(line.chapterId, lines = []);
       lines.push(line);
     }
-    return this.#review = { id: analysis.id, completed, characters, dialogueByChapter };
+    return this.#review = { id: analysis.id, roleRevision, completed, characters, dialogueByChapter };
   }
 
   #snapshot<T>(work: () => T): T {
@@ -946,7 +1130,7 @@ function publicationToken(book_id: string, { content_version, id, analysis_revis
   return { book_id, content_version, cast_revision_id: id, analysis_revision_id };
 }
 
-function toPlan({ narration_voice_id, parts, ...plan }: BookCastResolution): BookCastPlan {
+function toPlan({ narration_voice_id, requirementId, parts, ...plan }: BookCastResolution): BookCastPlan {
   return { ...plan, parts: parts.map(({ start, end, character_id }) => ({ start, end, character_id })) };
 }
 

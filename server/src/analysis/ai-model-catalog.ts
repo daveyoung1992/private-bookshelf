@@ -1,6 +1,6 @@
 import { readUsageJson, UsageFetchError } from '../provider-usage/transport.ts';
 
-export type AiModelCatalogEntry = { id: string; label: string; structured?: boolean };
+export type AiModelCatalogEntry = { id: string; label: string; structured?: boolean; lowEffort?: boolean };
 
 export const AI_MODEL_CATALOG_CONCURRENCY = 8;
 
@@ -66,7 +66,10 @@ export async function fetchAiModelCatalog(
     const name = displayName(model?.display_name) ?? displayName(model?.name);
     const label = name && !(apiKey && name.includes(apiKey)) ? name : id;
     const structured = structuredOutput(model);
-    models.set(id, { id, label, ...(structured === undefined ? {} : { structured }) });
+    const levels = [model?.reasoning_levels, model?.supported_reasoning_levels];
+    const lowEffort = model?.reasoning !== false && levels.some(list => Array.isArray(list) &&
+      list.some(item => item === 'low' || object(item)?.effort === 'low'));
+    models.set(id, { id, label, ...(structured === undefined ? {} : { structured }), ...(lowEffort && { lowEffort }) });
   }
   return [...models.values()];
 }

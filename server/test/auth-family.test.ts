@@ -5,7 +5,7 @@ import { Sessions, revokeUserSessions } from "../src/auth.ts";
 import { loadConfig } from "../src/config.ts";
 import { createDatabase } from "../src/db.ts";
 
-const config = loadConfig({ PBS_DB_PATH: ":memory:", PBS_TTS_PROVIDER: "mock" });
+const config = loadConfig({ PBS_DB_PATH: ":memory:" });
 
 function sha256(value: string): string {
   return createHash("sha256").update(value).digest("hex");
@@ -72,6 +72,25 @@ test("new logins persist consumed refresh hashes without plaintext tokens", asyn
     third.accessToken, third.refreshToken]) {
     assert.ok(!dump.includes(token), "plaintext token must never be stored");
   }
+});
+
+test('active session counts deduplicate a login family and exclude revoked or expired families', async (t) => {
+  const db = setup(t);
+  const sessions = new Sessions(db);
+  const first = await adminLogin(sessions);
+  const rotated = sessions.rotate(first.refreshToken);
+  assert.ok(rotated);
+  const counts = sessions.activeSessionCounts();
+  assert.equal(counts.get(first.user.id), 1);
+
+  sessions.logout(rotated.accessToken, rotated.refreshToken);
+  assert.equal(sessions.activeSessionCounts().get(first.user.id), undefined);
+
+  const second = await adminLogin(sessions);
+  assert.ok(second);
+  const family = sessions.authenticateSession(second.accessToken)!.family;
+  db.prepare('UPDATE sessions SET expires_at = 0 WHERE family = ?').run(family);
+  assert.equal(sessions.activeSessionCounts().get(second.user.id), undefined);
 });
 
 test("replaying the earliest refresh token after multiple rotations revokes its family only", async (t) => {

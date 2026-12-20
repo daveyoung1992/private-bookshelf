@@ -1,7 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import {
   isPlaybackDiagnostic,
-  PLAYBACK_DIAGNOSTIC_INCIDENT_KINDS,
+  PLAYBACK_INCIDENT_PREDICATE,
   PLAYBACK_QUALITY_FIRST_AUDIO_BOUNDS_MS,
   PLAYBACK_QUALITY_HANDOFF_BOUNDS_MS,
   QualityError,
@@ -12,19 +12,6 @@ const DEFAULT_LIMIT = 50;
 const LOST_AFTER_MS = 120_000;
 const MODES = new Set(['chapter', 'cast', 'single', 'pcm', 'web_audio']);
 const TERMINAL_STATES = ['ended', 'completed', 'stopped', 'closed', 'error', 'failed', 'lost'];
-
-/** Normal first audio and short handovers stay in the timeline, not the incident list. */
-const INCIDENT_PREDICATE = `(
-  (LOWER(COALESCE(e.kind,'')) IN ('stall','handover','chapter_change') AND COALESCE(e.duration_ms,0) >= 500)
-  OR LOWER(COALESCE(e.kind,'')) IN ('interruption',${PLAYBACK_DIAGNOSTIC_INCIDENT_KINDS.map(kind => `'${kind}'`).join(',')})
-  OR (
-    LOWER(COALESCE(e.kind,'')) = 'first_audio'
-    AND COALESCE(e.duration_ms,0) >= CASE
-      WHEN LOWER(COALESCE(e.source,'unknown')) IN ('shared','inventory') THEN 2000
-      ELSE 6000
-    END
-  )
-)`;
 
 type QualityMode = 'chapter' | 'cast' | 'single' | 'pcm' | 'web_audio';
 type QualityState = 'starting' | 'playing' | 'waiting' | 'paused' | 'ended' | 'error';
@@ -91,10 +78,12 @@ type QualityIncident = {
   planned_ms?: number;
   session_id: string;
   chapter_ordinal: number;
+  chapter_title: string;
   book_id: string;
   book_title: string;
   username: string;
   at: string;
+  reviewed_at: string | null;
   mode: QualityMode;
   source: QualitySource;
   confidence: 'observed' | 'inferred' | 'unknown';
@@ -131,6 +120,7 @@ type Context = {
   daily: boolean;
   batches: boolean;
   books: boolean;
+  bookContentVersion: boolean;
   chapters: boolean;
   users: { expr: string } | null;
   delivery: { columns: Set<string> } | null;
@@ -221,6 +211,7 @@ function createContext(db: DatabaseSync, now: number): Context {
     daily: hasTable(db, 'playback_quality_daily'),
     batches: hasTable(db, 'playback_quality_batches'),
     books: bookColumns.has('id') && bookColumns.has('title'),
+    bookContentVersion: bookColumns.has('content_version'),
     chapters:
       chapterColumns.has('book_id') && chapterColumns.has('ordinal') && chapterColumns.has('title'),
     users: userExpr === null ? null : { expr: userExpr },
@@ -563,7 +554,10 @@ function sessionFrom(ctx: Context): string {
   let sql = ' FROM playback_quality_sessions s';
   if (ctx.books) sql += ' LEFT JOIN books b ON b.id = s.book_id';
   if (ctx.users) sql += ' LEFT JOIN users u ON u.id = s.user_id';
-  if (ctx.chapters) sql += ' LEFT JOIN chapters c ON c.book_id = s.book_id AND c.ordinal = s.chapter_ordinal';
+  if (ctx.chapters) {
+    sql += ' LEFT JOIN chapters c ON c.book_id = s.book_id AND c.ordinal = s.chapter_ordinal';
+    if (ctx.bookContentVersion) sql += ' AND b.content_version = s.content_version';
+  }
   if (ctx.delivery) {
     sql +=
       ' LEFT JOIN playback_quality_deliveries sd ON sd.id = s.last_delivery_id' +
@@ -577,6 +571,7 @@ function eventSelect(ctx: Context): string {
     'e.*',
     ctx.books ? "COALESCE(b.title,'') AS book_title" : "'' AS book_title",
     ctx.users ? `${ctx.users.expr} AS username` : "'' AS username",
+    ctx.chapters ? "COALESCE(c.title,'') AS chapter_title" : "'' AS chapter_title",
   ];
   if (ctx.delivery) {
     parts.push('d.id AS delivery_matched_id');
@@ -602,6 +597,13 @@ function eventFrom(ctx: Context): string {
   let sql = ' FROM playback_quality_events e';
   if (ctx.books) sql += ' LEFT JOIN books b ON b.id = e.book_id';
   if (ctx.users) sql += ' LEFT JOIN users u ON u.id = e.user_id';
+  if (ctx.chapters) {
+    sql += ' LEFT JOIN chapters c ON c.book_id = e.book_id AND c.ordinal = e.chapter_ordinal';
+    if (ctx.bookContentVersion) {
+      sql += ` AND EXISTS (SELECT 1 FROM playback_quality_sessions qs
+        WHERE qs.id=e.session_id AND qs.content_version=b.content_version)`;
+    }
+  }
   if (ctx.delivery) {
     sql +=
       ' LEFT JOIN playback_quality_deliveries d ON d.id = e.delivery_id' +
@@ -692,10 +694,12 @@ function mapIncidentRow(row: Row): QualityIncident {
     duration_ms: nonnegative(row.duration_ms),
     session_id: text(row.session_id),
     chapter_ordinal: integer(row.chapter_ordinal),
+    chapter_title: text(row.chapter_title),
     book_id: text(row.book_id),
     book_title: text(row.book_title),
     username: text(row.username),
     at: iso(row.at),
+    reviewed_at: row.reviewed_at == null ? null : iso(row.reviewed_at),
     mode: (text(row.mode, 'unknown').toLowerCase() || 'unknown') as QualityMode,
     source: mapSource(row.source),
     confidence:
@@ -979,7 +983,7 @@ function queryIncidents(
 ): { incidents: QualityIncident[]; next_cursor: string | null } {
   if (!ctx.events) return { incidents: [], next_cursor: null };
   const { sql, values } = eventPredicates(ctx, query);
-  sql.push(INCIDENT_PREDICATE);
+  sql.push(PLAYBACK_INCIDENT_PREDICATE);
   if (query.cursorRaw !== undefined) {
     const cursor = decodeRowCursor(query.cursorRaw);
     sql.push('(e.at, e.event_id) < (?, ?)');

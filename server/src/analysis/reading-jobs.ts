@@ -7,28 +7,31 @@ import { analyzeReadingChunk, deferAiAccount, readingInputs } from './ai-provide
 import { recordAnalysisUsage } from './ai-usage.ts';
 import {
   activeJob, activeStatuses, AiJobError, assertNoActiveJob, assertRequestModel, competingJob, requestModel, leaseDuration,
-  modelPollInterval, requestFailure, sameModel, transitions,
+  modelPollInterval, requestFailure, sameModel, transitions, initRetryHistory, retryHistory, rememberFailure,
 } from './ai-job-runtime.ts';
 import {
-  hasReadingAnalysisChapter, initReadingHints, readReadingCheckpoint, readingHintRows, saveReadingCheckpoint,
-  saveReadingHint, withReadingHeading, type ReadingChapter, type ReadingChunk, type ReadingProducer,
+  hasReadingAnalysisChapter, initReadingHints, legacyReadingStructureVersion, matchesReadingInput, readLegacyReadingCheckpoint,
+  readReadingCheckpoint, readingHintRows, readingStructureVersion, saveReadingCheckpoint, saveReadingHint, withReadingHeading,
+  type ReadingChapter, type ReadingChunk, type ReadingInput, type ReadingProducer,
 } from './reading-hints.ts';
 
 type Range = { start: number; end: number };
 type Cursor = { ordinal: number; completed: number; total: number };
 type Row = ReadingProducer & {
   range_json: string; cursor_json: string; requested_by: string; status: AiJobStatus; error: string | null;
-  retry_at: string | null; retry_count: number; retry_account_id: string | null; retry_model_id: string | null;
+  retry_at: string | null; retry_count: number; retry_history: string; retry_account_id: string | null; retry_model_id: string | null;
   owner: string | null; lease_until: number | null; account_id: string | null; model_id: string | null; config_id: string | null;
+  structure_version: number;
 };
 export type ReadingJob = {
   id: string; book_id: string; status: AiJobStatus; completed: number; total: number;
-  error: string | null; retry_at: string | null; actions: AiJobAction[];
+  error: string | null; retry_at: string | null; retry_count: number; model_id: string | null; actions: AiJobAction[];
 };
 
 function publicJob(row: Row): ReadingJob {
   const { completed, total } = JSON.parse(row.cursor_json) as Cursor;
   return { id: row.id, book_id: row.book_id, status: row.status, completed, total, error: row.error, retry_at: row.retry_at,
+    retry_count: row.retry_count, model_id: row.model_id,
     actions: (Object.keys(transitions) as AiJobAction[]).filter((action) => transitions[action].from.includes(row.status)) };
 }
 
@@ -37,7 +40,7 @@ export class ReadingJobs {
   readonly #settings: AiJobSettings;
   readonly #options: Pick<AiJobOptions, 'checkQuota' | 'minStartIntervalMs' | 'retryBaseDelayMs'>;
   readonly #analysisId: (bookId: string) => string | null;
-  readonly #onRelease: () => void;
+  readonly #onRelease: (bookId: string) => void;
   readonly #owner = randomUUID();
   #timer?: ReturnType<typeof setTimeout>;
   #active?: { row: Row; controller: AbortController };
@@ -45,7 +48,7 @@ export class ReadingJobs {
   #closed = false;
 
   constructor(db: DatabaseSync, settings: AiJobSettings, options: AiJobOptions,
-    analysisId: (bookId: string) => string | null, onRelease: () => void) {
+    analysisId: (bookId: string) => string | null, onRelease: (bookId: string) => void) {
     this.#db = db;
     this.#settings = settings;
     this.#options = options;
@@ -58,10 +61,17 @@ export class ReadingJobs {
       range_json TEXT NOT NULL, cursor_json TEXT NOT NULL, status TEXT NOT NULL,
       owner TEXT, lease_until INTEGER, retry_at TEXT, retry_count INTEGER NOT NULL DEFAULT 0,
       retry_account_id TEXT, retry_model_id TEXT, requested_by TEXT NOT NULL,
-      created_at TEXT NOT NULL, updated_at TEXT NOT NULL, error TEXT, account_id TEXT, model_id TEXT, config_id TEXT
+      created_at TEXT NOT NULL, updated_at TEXT NOT NULL, error TEXT, account_id TEXT, model_id TEXT, config_id TEXT,
+      structure_version INTEGER NOT NULL DEFAULT ${legacyReadingStructureVersion}
     );
     CREATE UNIQUE INDEX IF NOT EXISTS tts_reading_jobs_active_idx ON tts_reading_jobs(book_id, content_version, content_hash)
       WHERE status IN (${activeStatuses});`);
+    withImmediateTransaction(db, () => {
+      initRetryHistory(db, 'tts_reading_jobs');
+      if (!db.prepare(`SELECT 1 FROM pragma_table_info('tts_reading_jobs') WHERE name = 'structure_version'`).get()) {
+        db.exec(`ALTER TABLE tts_reading_jobs ADD COLUMN structure_version INTEGER NOT NULL DEFAULT ${legacyReadingStructureVersion}`);
+      }
+    });
   }
 
   start(bookId: string, userId: string, start: number, end: number): ReadingJob {
@@ -87,9 +97,9 @@ export class ReadingJobs {
       const cursor: Cursor = { ordinal: start - 1, completed: 0, total };
       const now = new Date().toISOString();
       this.#db.prepare(`INSERT INTO tts_reading_jobs (id, book_id, content_version, content_hash, base_analysis_id,
-        range_json, cursor_json, status, requested_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)`)
+        range_json, cursor_json, status, requested_by, created_at, updated_at, structure_version) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?)`)
         .run(task.id, bookId, task.content_version, task.content_hash, task.base_analysis_id,
-          JSON.stringify(range), JSON.stringify(cursor), userId, now, now);
+          JSON.stringify(range), JSON.stringify(cursor), userId, now, now, readingStructureVersion);
       return publicJob(this.#row(task.id)!);
     };
     const job = this.#db.isTransaction ? enqueue() : withImmediateTransaction(this.#db, enqueue);
@@ -122,7 +132,7 @@ export class ReadingJobs {
       return publicJob(this.#row(id)!);
     });
     if (this.#active?.row.id === id && (action === 'pause' || action === 'cancel')) this.#active.controller.abort();
-    if (action === 'cancel') this.#onRelease();
+    if (action === 'cancel' && job) this.#onRelease(job.book_id);
     this.wake();
     return job;
   }
@@ -248,7 +258,7 @@ export class ReadingJobs {
       clearInterval(heartbeat);
       if (!this.#closed) {
         try { this.#release(id); } catch { /* The expired lease will be reclaimed. */ }
-        this.#onRelease();
+        this.#onRelease(row.book_id);
       }
       this.#active = undefined;
       this.wake();
@@ -278,7 +288,9 @@ export class ReadingJobs {
         const selection = this.#settings.getDefault();
         const target = attempt ?? { accountId: current.account_id ?? selection?.account_id ?? '',
           modelId: current.model_id ?? selection?.model_id ?? '', configId: current.config_id ?? '' };
-        const failure = requestFailure(error, target, this.#settings, current.retry_count, this.#options.retryBaseDelayMs ?? 1_000, !!attempt);
+        const history = retryHistory(current);
+        const failure = requestFailure(error, target, this.#settings, current.retry_count, this.#options.retryBaseDelayMs ?? 1_000, !!attempt, history);
+        if (attempt && failure.retryCount) rememberFailure(this.#db, 'tts_reading_jobs', row.id, history, attempt);
         this.#setStatus(row.id, failure.status, failure.reason, failure.retryAt, failure.retryCount, failure.retryTarget, this.#owner);
       });
     } catch { /* Release or lease expiry makes the checkpoint recoverable. */ }
@@ -311,7 +323,7 @@ export class ReadingJobs {
         this.#guardChapter(row, chapter, signal);
         if (eligible) {
           for (const input of readingInputs(chapter)) {
-            const stored = readReadingCheckpoint(this.#db, 'supplement', row.id, chapter.id, input);
+            const stored = this.#checkpoint(row, chapter, input);
             if (stored) saveReadingHint(this.#db, 'supplement', row, chapter, stored.chunk,
               { account_id: stored.accountId, model_id: stored.modelId });
           }
@@ -332,15 +344,28 @@ export class ReadingJobs {
       chapter.content_hash, chapter.title, chapter.text)) throw new AiJobError('book_changed');
   }
 
+  #checkpoint(row: Row, chapter: ReadingChapter, input: ReadingInput) {
+    return readReadingCheckpoint(this.#db, 'supplement', row.id, chapter.id, input)
+      ?? (row.structure_version === legacyReadingStructureVersion
+        ? readLegacyReadingCheckpoint(this.#db, 'supplement', row.id, chapter, input) : undefined);
+  }
+
   async #fillChapter(row: Row, chapter: ReadingChapter, signal: AbortSignal): Promise<boolean> {
-    const ready = new Set(readingHintRows(this.#db, row, chapter, row.base_analysis_id).filter((hint) => hint.status === 'ready')
-      .map((hint) => (JSON.parse(hint.hints_json) as ReadingChunk).digest));
+    const legacy = row.structure_version === legacyReadingStructureVersion;
+    const ready = readingHintRows(this.#db, row, chapter, row.base_analysis_id)
+      .filter((hint) => hint.status === 'ready')
+      .map((hint) => ({ version: hint.structure_version, chunk: JSON.parse(hint.hints_json) as ReadingChunk }))
+      .filter(({ chunk }) => chunk.status === 'ready');
     for (const input of readingInputs(chapter)) {
-      if (ready.has(input.digest) || readReadingCheckpoint(this.#db, 'supplement', row.id, chapter.id, input)) continue;
+      const complete = ready.some(({ version, chunk }) => version === readingStructureVersion
+        && Array.isArray(chunk.expressions) && matchesReadingInput(chunk, input));
+      const oldComplete = legacy && ready.some(({ version, chunk }) => version === legacyReadingStructureVersion
+        && matchesReadingInput({ ...chunk, digest: input.digest }, input));
+      if (complete || oldComplete || this.#checkpoint(row, chapter, input)) continue;
       const currentModel = () => {
         this.#guardChapter(row, chapter, signal);
-        const model = requestModel(this.#settings);
         const bound = this.#row(row.id)!;
+        const model = requestModel(this.#settings, retryHistory(bound));
         if (bound.account_id === model.selection.accountId && bound.model_id === model.selection.modelId
             && bound.config_id !== model.selection.configId) throw new AiJobError('config_changed');
         return model;
@@ -367,9 +392,9 @@ export class ReadingJobs {
         try {
           withImmediateTransaction(this.#db, () => {
             this.#guardChapter(row, chapter, signal);
-            saveReadingCheckpoint(this.#db, 'supplement', row, chapter.id, result, requested!.accountId, requested!.modelId);
-            this.#db.prepare('UPDATE tts_reading_jobs SET retry_count = 0 WHERE id = ?').run(row.id);
-            onUsage(usage);
+            const saved = saveReadingCheckpoint(this.#db, 'supplement', row, chapter.id, result, requested!.accountId, requested!.modelId);
+            this.#db.prepare("UPDATE tts_reading_jobs SET retry_count = 0, retry_history = '[]' WHERE id = ?").run(row.id);
+            if (saved) onUsage(usage);
           });
         } catch (error) {
           onUsage(usage);
@@ -378,7 +403,7 @@ export class ReadingJobs {
       } catch (error) {
         const usage = (error as { usage?: AiUsage } | null)?.usage;
         if (usage) onUsage(usage);
-        this.#failure(row, signal, error, requested ?? planned.selection);
+        this.#failure(row, signal, error, requested);
         return false;
       }
     }

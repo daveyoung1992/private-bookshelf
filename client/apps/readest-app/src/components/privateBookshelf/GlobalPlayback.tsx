@@ -101,7 +101,7 @@ export function GlobalPlayback({ bookKey, tts, mounted, visible, gridInsets, exp
         const controller = controls.current.tts.getController();
         if (!controller || controller.terminated) return;
         if (controller.state === 'playing' || controller.state === 'waiting') await controls.current.tts.handlePause();
-        else if (controller.state.includes('paused')) await controller.start();
+        else if (controller.state.includes('paused')) await controller.start(false);
       },
     });
     window.addEventListener('pbs:focus-reading', focusReading);
@@ -166,11 +166,11 @@ function PlaybackBar({ bookKey, tts, entry, chapter, visible, gridInsets, expand
   const fraction = hasTime ? Math.min(1, Math.max(0, position / total)) : 0;
   const remaining = hasTime ? Math.max(0, total - position) : tts.chapterRemainingSec;
   const state = isWaiting ? '缓冲中' : !isPlaying ? '已暂停' : '';
-  const caption = tts.playbackFailure || [state, chapter].filter(Boolean).join(' · ');
+  const caption = tts.playbackFailure || tts.castPreparationStatus || [state, chapter].filter(Boolean).join(' · ');
   const title = entry.book.title;
   const command = (action: () => void) => { cancelPreview(); action(); };
   const icon = 'btn btn-circle btn-ghost pbs-icon';
-  const toggle = isPlaying || isWaiting ? '暂停朗读' : '继续朗读';
+  const toggle = tts.castPreparationStatus ? '取消准备' : isPlaying || isWaiting ? '暂停朗读' : '继续朗读';
   return <Menu as='div'>
     {({ open }) => (
       <section ref={bar} aria-label='正在收听' data-testid='global-player' className='pbs-player'
@@ -186,7 +186,7 @@ function PlaybackBar({ bookKey, tts, entry, chapter, visible, gridInsets, expand
         </button>
         <button type='button' className='pbs-track' aria-label={'展开播放器 · ' + title} onClick={expand}>
           <strong className='truncate'>{title}</strong>
-          {tts.playbackFailure ? <span role='status' className='break-words font-medium'>{caption}</span>
+          {tts.playbackFailure || tts.castPreparationStatus ? <span role='status' className='break-words font-medium'>{caption}</span>
             : <span className='truncate'>{caption}</span>}
         </button>
         <button type='button' className={icon + ' pbs-wide'} aria-label='上一段' onClick={() => command(() => tts.handleBackward(false))}><ChevronsLeft /></button>

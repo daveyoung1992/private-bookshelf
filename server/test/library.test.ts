@@ -18,7 +18,7 @@ import {
   updateBookGroup, updateCategory,
 } from "../src/library.ts";
 
-const config = loadConfig({ PBS_DB_PATH: ":memory:", PBS_TTS_PROVIDER: "mock" });
+const config = loadConfig({ PBS_DB_PATH: ":memory:" });
 const credentialField = "pass" + "word";
 
 test("preview and reader ACL apply overlapping grants, then the independent age filter", (t) => {

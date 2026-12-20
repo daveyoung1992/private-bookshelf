@@ -157,6 +157,56 @@ test('copyPart preserves the actual rendering and pins only for unchanged audio,
   assert.equal(store.usage().objects, 2);
 });
 
+test('space reclamation follows the text through manifest changes and only published audio restores it', (t) => {
+  const { db, store, time, options, dbPath } = setup(t);
+  manifestTables(db);
+  const base = key('reclaim');
+  const initial = addManifest(db, base, 'original', 'active');
+  const write = (target: SharedAudioKey) => {
+    const lease = store.reserve(target)!;
+    assert.ok(store.put(target, pcm(), lease));
+    lease.release();
+    assert.ok(store.markComplete(target, [target]));
+  };
+  write(initial);
+  time.free = 0;
+  assert.deepEqual(store.cleanup().reclaimed.map(ch => ch.manifest_id), ['original']);
+  assert.ok(store.isReclaimed(base));
+  assert.equal(store.isReclaimed({ ...base, content_version: 2 }), false);
+  assert.equal(store.isReclaimed({ ...base, chapter_ordinal: 2 }), false);
+  // Simulate upgrading from the physical reclaimed flag alone.
+  db.exec('DROP TABLE shared_audio_reclaims');
+  const upgraded = new SharedAudio(db, dbPath, options);
+  assert.ok(upgraded.isReclaimed(base));
+  time.free = 10_000;
+  db.exec("UPDATE tts_audio_manifests SET state='retained' WHERE id='original'");
+  const rebuilt = addManifest(db, base, 'rebuilt', 'active');
+  assert.ok(store.isReclaimed(rebuilt));
+  const staged = addManifest(db, base, 'staged', 'staging');
+  write(staged);
+  assert.ok(store.isReclaimed(base));
+  db.exec("UPDATE tts_audio_manifests SET state='retired' WHERE id='staged'");
+  assert.ok(store.releaseRetiredManifest(staged));
+  assert.ok(store.isReclaimed(base));
+  write(rebuilt);
+  assert.equal(new SharedAudio(db, dbPath, options).isReclaimed(base), false);
+  time.free = 0;
+  assert.equal(store.cleanup().reclaimed.length, 1);
+  assert.ok(store.isReclaimed(base));
+  time.free = 10_000;
+  const manual = addManifest(db, base, 'manual', 'staging');
+  write(manual);
+  assert.ok(store.isReclaimed(base));
+  db.exec(`UPDATE tts_audio_manifests SET state='retained' WHERE id='rebuilt';
+    UPDATE tts_audio_manifests SET state='active' WHERE id='manual'`);
+  assert.equal(store.isReclaimed(base), false);
+  time.free = 0;
+  assert.equal(store.cleanup().reclaimed.length, 1);
+  assert.ok(store.isReclaimed(base));
+  withImmediateTransaction(db, () => store.removeBookReferences(base.book_id));
+  assert.equal(store.isReclaimed(base), false);
+});
+
 test('only the finished manifest is eligible for reclamation after its rollback protection expires', (t) => {
   const { db, store, time } = setup(t, { capacityBytes: 100 });
   manifestTables(db);
@@ -184,6 +234,7 @@ test('only the finished manifest is eligible for reclamation after its rollback 
   assert.deepEqual(store.previewCleanup().candidates.map(({ manifest_id }) => manifest_id), ['old']);
   assert.deepEqual(store.cleanup().reclaimed.map(({ manifest_id }) => manifest_id), ['old']);
   assert.equal(store.lookup(old), null);
+  assert.equal(store.isReclaimed(current), false, 'collecting retained history does not retire active demand');
   assert.ok(store.lookup(current));
   assert.equal(db.prepare("SELECT state FROM tts_manifest_entries WHERE manifest_id = 'old'").get()?.state, 'missing');
   assert.equal(db.prepare("SELECT retained_ready_json FROM tts_audio_manifests WHERE id = 'old'").get()?.retained_ready_json, '[]');

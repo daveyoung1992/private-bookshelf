@@ -142,6 +142,7 @@ export type Book = {
 
 export type AdminBook = Book & {
   enabled: boolean;
+  chapter_count?: number;
   format?: import('./bookImports').BookFormat | null;
   content_version?: number;
   content_hash?: string;
@@ -169,7 +170,10 @@ export type ReaderStatePatch = {
   bookmarks?: { upsert: { id: string; cfi: string; chapter: number; text?: string; created_at?: number }[]; remove: string[] };
 };
 
-export type AdminUser = PublicUser & { disabled: boolean; allowed_book_ids: string[]; allowed_group_ids: string[] };
+export type AdminUser = PublicUser & {
+  disabled: boolean; allowed_book_ids: string[]; allowed_group_ids: string[];
+  active_session_count?: number;
+};
 
 export type AuditCategory = 'account' | 'books' | 'ai' | 'tts' | 'system';
 export type AuditOutcome = 'success' | 'denied' | 'failure';
@@ -271,6 +275,33 @@ export type TtsVoiceGroupDraft = {
   routing: TtsRouting; members: { voice_id: string; weight: number }[]; manual_voice_id: string | null;
 };
 export type TtsVoiceGroup = TtsVoiceGroupDraft & { id: string };
+
+export type TtsTag = {
+  id: string;
+  name: string;
+  category: string;
+  required: boolean;
+  aliases: string[];
+  builtin: boolean;
+};
+export type TtsTagTarget = {
+  kind: 'account' | 'voice' | 'group' | 'character';
+  id: string;
+  book_id?: string;
+  analysis_revision_id?: string;
+};
+export type TtsTagBindings = {
+  tags: TtsTag[];
+  effective: string[];
+  inherited: string[];
+  official?: string[];
+  added: string[];
+  removed: string[];
+  revision: string;
+};
+export type TtsTagBindingsInput = Pick<TtsTagBindings, 'added' | 'removed' | 'revision'> & {
+  target: TtsTagTarget;
+};
 export type BookCastAvailability = {
   book_id: string; content_version: number; analysis_revision_id: string | null; cast_revision_id: string | null;
   ready: boolean; reason: 'content_changed' | 'analysis_changed' | 'analysis_not_published' | 'chapter_analysis_pending'
@@ -288,8 +319,7 @@ export type BookCastAdmin = BookCastAvailability & {
   analyzed_chapters?: number[];
   chapter_results?: { chapter_ordinal: number; analysis_ready: boolean; ready: boolean; reason: BookCastAvailability['reason'] }[];
   suggested?: BookCastDraftInput | null;
-  suggestion_pending?: boolean;
-  suggestion_source?: 'metadata' | 'ai';
+  match_notes?: { character_id: string; reasons: string[] }[];
   published?: BookCastRevision; draft?: BookCastRevision;
 };
 export type BookCastPlanRevision = { plan_revision_id: string; manifest_id: string | null };
@@ -310,7 +340,7 @@ export type BookCastActivity = BookCastPlaybackBinding & {
 };
 export type BookCastPlan = {
   book_id: string; chapter_ordinal: number; source: 'heading' | 'text'; fallback: 'sentence' | 'hold';
-  content_version: number; cast_revision_id: string; parts: { start: number; end: number; character_id: string | null }[];
+  content_version: number; cast_revision_id: string; parts: { start: number; end: number; character_id: string | null; pause_after_ms?: number }[];
   next_offset: number | null;
   cacheable?: boolean; process_generation?: string;
 } & (
@@ -345,8 +375,8 @@ export type AudioInventoryItem = {
 export type AudioJobAction = 'pause' | 'resume' | 'cancel' | 'retry';
 export type AudioJob = {
   id: string; book_id: string; content_version: number; cast_revision_id: string; analysis_revision_id: string;
-  format: string; selection: { kind: 'first'; count: number } | { kind: 'range'; start: number; end: number } | { kind: 'all' };
-  chapter_start: number; chapter_end: number;
+  format: string; selection: { kind: 'recordings'; count: number } | { kind: 'first'; count: number } | { kind: 'range'; start: number; end: number } | { kind: 'all' };
+  chapter_start?: number; chapter_end?: number;
   status: 'queued' | 'running' | 'paused' | 'waiting' | 'ready' | 'failed' | 'canceled' | 'superseded';
   error: string | null; retry_at: string | null; created_at: string; updated_at: string; finished_at: string | null;
   actions: AudioJobAction[];
@@ -359,7 +389,11 @@ export type AudioJob = {
   progress: { chapters_total: number; chapters_planned: number; chapters_completed: number;
     segments_total: number; segments_completed: number; current_chapter_ordinal: number | null };
 };
-export type AudioChapterVersion = { book_id: string; content_version: number; cast_revision_id: string; chapter_ordinal: number };
+export type AudioChapterVersion = {
+  book_id: string; content_version: number; cast_revision_id: string; chapter_ordinal: number;
+  /** Resolved by the server for display; internal revision and ordinal fields are not shown in V5. */
+  chapter_title?: string;
+};
 export type AudioChapter = AudioChapterVersion & {
   status: 'empty' | 'partial' | 'complete' | 'reclaimed'; segments: number; expected_segments: number | null; bytes: number;
 };
@@ -502,6 +536,19 @@ export type AiUsageRow = {
   account_id: string; model_id: string; month: string; calls: number;
   input_tokens: number; output_tokens: number; total_tokens: number;
 };
+export type AiUsage = { input_tokens: number; output_tokens: number; total_tokens: number; calls: number };
+export type AiUsageCall = {
+  id: string; at: string; account_id: string; model_id: string;
+  source: 'chapter_analysis' | 'reading_supplement' | 'analysis_unknown' | 'connection_test' | 'voice_tag_classification';
+  status: 'unknown' | 'succeeded' | 'failed' | 'canceled'; error: string | null;
+  job_id: string | null; book_id: string | null; chapter_id: string | null;
+  input_tokens: number | null; output_tokens: number | null; total_tokens: number | null;
+  calls: number; granularity: 'call' | 'aggregate';
+};
+export type AiUsageSummary = AiUsage & { detailed: AiUsage; analysis_batches: AiUsage; monthly: AiUsage };
+export type AiUsageCallsPage = {
+  calls: AiUsageCall[]; summary: AiUsageSummary; next_cursor: string | null;
+};
 export type AiAccount = {
   id: string; label: string; local: boolean; enabled: boolean; models: AiModel[];
   last_test: AiProbe | null;
@@ -530,7 +577,7 @@ export type AiRevisionEntry = { id: string; baseRevisionId: string | null; userI
 export type AiRevision = AiResult & AiRevisionEntry;
 export type AiJobDetail = {
   job: AiJob;
-  chapters: { chapterId: string; ordinal: number }[];
+  chapters: { chapterId: string; ordinal: number; title?: string }[];
   candidate: AiResult;
   revision: AiRevision | null;
   revisions: AiRevisionEntry[];
@@ -550,7 +597,7 @@ export type SpeechPlanInput = SpeechRange & {
 };
 export type SpeechPlan = Pick<SpeechPlanInput, 'content_version' | 'chapter_ordinal' | 'source'> & {
   plan_revision_id: string;
-  parts: { start: number; end: number }[];
+  parts: { start: number; end: number; pause_after_ms?: number }[];
   next_offset: number | null;
 };
 

@@ -35,8 +35,7 @@ cp .env.example .env        # 不要提交 .env；模板只有占位值
 | `PBS_TRUSTED_PROXIES` | 登录限流信任的直连反向代理 IP，逗号分隔，默认为空。见下文 |
 | `PBS_CORS_ORIGINS` | 精确 http(s) origin 白名单，逗号分隔；禁止通配符/路径/凭据 |
 | `PBS_SOURCE_URL` | AGPL §13 的源码入口，客户端设置页展示 "Source" 链接 |
-| `PBS_TTS_PROVIDER` | `mock`（默认，可解码 WAV 正弦波）或 `azure` |
-| `PBS_AZURE_SPEECH_KEY` / `PBS_AZURE_SPEECH_REGION` | 仅 `azure` 模式需要，**只放本地 `.env`**，永不进仓 |
+| `PBS_TTS_ACCOUNTS_FILE` | 托管 TTS 账号目录文件，仅在部署机挂载，永不进仓 |
 | `PBS_TTS_MONTHLY_CHAR_LIMIT` | 每用户 UTC 月度字符上限。跨供应商合计，派发时预约，成功时按派发月记账。`0` 为不限，仍记录用量 |
 | `PBS_ANALYZER_VERSION` | 服务端分析器版本，参与按书缓存键（当前 `rules-1`） |
 
@@ -86,7 +85,7 @@ Qwen 按音色的语言标签选择中、英、德、意、葡、西、日、韩
 
 ### 共享语音存储
 
-新导入的 TXT 和 EPUB 在首批章节分析完成后自动发布默认配音并登记首章需求。服务端选择与书籍主语言一致、允许保存音频且可用于该书的音色，优先使用本地或免费候选。自动合成可能消耗供应商额度。未找到合适音色时等待配置更新或管理员手动发布。自动发布跳过已有草稿或已发布配音的书，后台审计记录 `tts.cast.auto_publish`。首次升级会接续当前版本仍在排队、运行或等待额度的分析任务。
+新导入的 TXT 和 EPUB 优先分析首章，自动发布默认配音并登记首章需求。无人收听时只分析前四章、合成首章，短书截到书尾。实际分角色收听时分析目标领先音频窗口三章，停止后不再扩大分析范围。主动回收的冷书首章和休眠续听章等待新的收听需求或管理员操作。升级前备份并核对旧任务来源，只有能关联导入回执且无手动开始记录的首个进行中任务自动收敛。见[分析库存与重建](tts-analysis-inventory.md)。服务端选择与书籍主语言一致、允许保存音频且可用于该书的音色，优先使用本地或免费候选。自动合成可能消耗供应商额度。未找到合适音色时等待配置更新或管理员手动发布。自动发布跳过已有草稿或已发布配音的书，后台审计记录 `tts.cast.auto_publish`。首次升级会接续当前版本仍在排队、运行或等待额度的分析任务。
 
 「音频库存」显示最近实播位置、连续可播量、目标、实际分配、优先级与下一候选章。暂停和恢复按书控制自动补货，独立的指定范围补齐、纠音和角色重录仍可用。旧全书任务保留历史及成品，升级不会沿生成游标继续生产。背景合成只使用托管 TTS 中已通过 `allow_storage: true` 明确允许保存和复用的账号。可用 `background_reserve_chars` 保留一部分字符额度供实时朗读。并发上限大于一的账号给实时朗读留一个位置。并发上限为一的账号仍受单槽约束，即时请求优先，最近一次即时派发后预留 10 秒。需要严格隔离时请使用独立资源。即时通道不会等待后台文件租约。两路同时缺段仍可能产生两次真实请求，只有符合版本与声线要求的成品能发布。
 
@@ -189,7 +188,7 @@ node client/tests/e2e/media-session.mjs
 
 持久数据库首次启动时，用 `PBS_ADMIN_USERNAME` 和 `PBS_ADMIN_PASSWORD` 创建管理员，书架为空。`PBS_DEMO_MODE=1` 用于明确启用本地演示。旧库沿用原账号，开放给家庭前检查并重置或停用演示账号。
 
-持久实例未配置供应商时，`PBS_TTS_PROVIDER` 默认为 `disabled`。已有 Qwen3-TTS 推理服务时，设置 `PBS_TTS_PROVIDER=qwen`、`PBS_QWEN_URL`（该服务的推理基础路径）与 `PBS_QWEN_TOKEN`（推理服务 Bearer 凭据）。私有书架后端会请求该路径下的 `/api/synthesis`，请让该地址从后端容器可达。Azure 仍可通过已有配置接入。配置后使用普通读者账户，从原 Reader 试听小说原句并核对用量。`mock` 用于本地回归。
+持久实例必须提供托管 TTS 账号目录。账号目录统一描述供应商、模型、凭据引用、音色、音色组和共享音频保存权限。部署后从管理后台的“设置 → 合成供应商”检查账号授权和音色目录，再使用普通读者账户从 Reader 试听原句并核对用量。
 
 ### 备份
 
@@ -264,9 +263,7 @@ bash deploy/private-bookshelf/deploy.sh
 
 `deploy.sh` **不会覆盖或备份 VM 上的 `.env`**（可能含供应商凭据）；
 首次部署时若 `.env` 不存在，才从 `.env.example` 复制一份占位模板。
-切换真实语音：在 VM 的 `.env` 里填 `PBS_AZURE_SPEECH_KEY` /
-`PBS_AZURE_SPEECH_REGION` 并把 `PBS_TTS_PROVIDER` 改为 `azure`，
-然后 `cd /srv/private-bookshelf && docker compose -f docker-compose.vm.yml up -d api`。
+切换或更新真实语音：更新 VM 上 gitignored 的托管 TTS 目录和凭据文件，然后执行完整部署，让 API 重新加载账号目录。
 
 ## 5b. 本地容器与 TLS 反向代理
 

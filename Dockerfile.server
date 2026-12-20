@@ -14,8 +14,7 @@ COPY client/vendor/foliate-js/mobi.js client/vendor/foliate-js/LICENSE /app/clie
 # Never bake credentials or .env files into the image; see .dockerignore.
 ENV HOST=0.0.0.0 \
     PORT=8787 \
-    PBS_DB_PATH=/data/bookshelf.db \
-    PBS_TTS_PROVIDER=disabled
+    PBS_DB_PATH=/data/bookshelf.db
 
 VOLUME ["/data"]
 EXPOSE 8787

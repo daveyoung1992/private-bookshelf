@@ -7,20 +7,22 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createApp } from '../../../server/src/app.ts';
 import { launchBrowser } from './_launch.mjs';
+import { openAdminSection, openAdminSetting, openBookCast } from './_admin-navigation.mjs';
 
 const shelf = new URL('/readest/', process.env.PBS_READER_ORIGIN || 'http://127.0.0.1:3001');
 const directory = await mkdtemp(join(tmpdir(), 'pbs-ai-e2e-'));
 const requests = [];
 const models = [
-  { id: 'story-test', name: '小说分析模型' },
-  { id: 'story-backup', name: '备用分析模型' },
+  { id: 'story-test', name: '小说分析模型', account: 'local-test', label: '本地测试供应商' },
+  { id: 'story-backup', name: '备用分析模型', account: 'local-backup', label: '本地备用供应商' },
 ];
 const upstream = createServer(async (request, response) => {
-  if (request.url === '/v1/models') {
-    response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ data: models }));
+  if (request.url === '/v1/models' || request.url === '/backup/models') {
+    const model = models[request.url.startsWith('/backup/') ? 1 : 0];
+    response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ data: [{ id: model.id, name: model.name }] }));
     return;
   }
-  assert.equal(request.url, '/v1/chat/completions');
+  assert.ok(['/v1/chat/completions', '/backup/chat/completions'].includes(request.url));
   const bytes = [];
   for await (const chunk of request) bytes.push(chunk);
   const payload = JSON.parse(Buffer.concat(bytes).toString('utf8'));
@@ -32,7 +34,8 @@ const upstream = createServer(async (request, response) => {
   } else {
     requests.push(['chapter', payload.model]);
     if (requests.filter(([kind]) => kind === 'chapter').length === 1) {
-      response.writeHead(503).end();
+      // A supplier's explicit retry deadline keeps the cooldown observable while the other account continues.
+      response.writeHead(503, { 'Retry-After': '120' }).end();
       return;
     }
     const material = JSON.parse(payload.messages.at(-1).content);
@@ -56,9 +59,9 @@ await once(upstream, 'listening');
 const { server, db } = createApp({
   PBS_CORS_ORIGINS: shelf.origin, PBS_DB_PATH: join(directory, 'books.sqlite'),
   PBS_DEMO_MODE: '1', PBS_SOURCE_URL: 'https://example.org/private-bookshelf',
-  PBS_AI_ACCOUNTS: JSON.stringify([{ id: 'local-test', label: '本地测试供应商', local: true,
-    base_url: `http://127.0.0.1:${upstream.address().port}/v1`,
-    models: models.map(({ id, name }) => ({ id, label: name, structured: true })) }]),
+  PBS_AI_ACCOUNTS: JSON.stringify(models.map(({ id, name, account, label }, index) => ({ id: account, label, local: true,
+    base_url: `http://127.0.0.1:${upstream.address().port}/${index ? 'backup' : 'v1'}`,
+    models: [{ id, label: name, structured: true }] }))),
 });
 server.listen(0, '127.0.0.1');
 await once(server, 'listening');
@@ -85,56 +88,88 @@ try {
   await page.getByLabel('密码', { exact: true }).fill('dev-admin-change-me');
   await button('登录').click();
   await link('后台管理（书籍 / 用户）').click();
-  await link('AI 供应商').click();
-  await link('人物分析设置').click();
+  await openAdminSetting(page, '分析服务');
+  await link('分析模型顺序').click();
   for (const model of models) {
-    await page.getByRole('combobox', { name: '具体模型', exact: true }).fill(model.name);
-    await page.getByRole('option', { name: new RegExp(`本地测试供应商.*${model.name}`) }).click();
-    await button('添加模型').click();
+    await link(model.label).click();
+    await page.getByRole('searchbox', { name: '搜索模型' }).fill(model.id);
+    await button(`添加 ${model.id}`).click();
+    await button(`已添加 ${model.id}`).waitFor();
+    await link('查看分析模型顺序').click();
   }
-  await button('保存分析模型').click();
-  await page.getByText('分析模型已保存。', { exact: true }).waitFor();
-  await link('AI 供应商').last().click();
-  await link('管理供应商 本地测试供应商').click();
+  await link('返回').click();
+  await link('本地测试供应商').click();
   await button('测试连接').click();
-  await page.getByText('连通', { exact: true }).first().waitFor();
-  await link('书库').click();
-  await page.getByRole('link', { name: /管理.*儿童短篇/ }).click();
-  await link('人物分析结果').click();
-  await button('新建分析任务').click();
-  await link('人物分析任务').click();
+  await page.getByText(/^连通 · \d+ ms$/).waitFor();
+  const title = '示例 · 儿童短篇';
+  await openAdminSection(page, '任务');
+  const [bookId] = await page.getByRole('combobox', { name: '按书筛选' }).selectOption({ label: title });
+  await link('全书分析').click();
+  assert.equal(await page.getByRole('combobox', { name: '选择书籍' }).inputValue(), bookId);
+  await button('确认全书分析').click();
+  await page.getByRole('region', { name: '任务记录' }).getByRole('link', { name: `分析章节 · ${title} ·` }).click();
   await link('查看人物分析结果').click();
   await page.getByText('小猫在院子里追蝴蝶', { exact: true }).waitFor();
-  await page.getByText('分析完成', { exact: true }).first().waitFor();
+  await page.getByText('全书分析完成', { exact: true }).first().waitFor();
   assert.deepEqual(requests, [
     ['probe', 'story-test'], ['chapter', 'story-test'], ['chapter', 'story-backup'],
   ], 'the next chapter call after a 503 must use the second model');
-  await link('最近使用 local-test / story-backup').first().waitFor();
+  await link('最近使用 local-backup / story-backup').first().waitFor();
   assert.ok(jobViews.includes('status') && jobViews.includes('page'));
   assert.ok(!jobViews.includes('review') && !jobViews.includes(null));
-  await button('开始复核').click();
-  const characters = page.getByRole('combobox', { name: /选择人物/ });
-  await characters.selectOption({ label: '小猫' });
-  await page.getByLabel('姓名', { exact: true }).fill('小猫咪');
-  await characters.selectOption({ label: '小家伙' });
-  await button('刷新结果').click();
-  await page.getByRole('combobox', { name: /将当前人物合并到/ }).selectOption({ label: '小猫咪' });
-  assert.equal(jobViews.filter((view) => view === 'review').length, 1);
-  await button('保存复核草稿').click();
-  await page.getByText('复核草稿已保存。', { exact: true }).waitFor();
-  await button('确认人物复核').click();
-  await page.getByText('人物复核已确认。', { exact: true }).waitFor();
+  await openBookCast(page, title);
+  async function editRole(name) {
+    await button(`${name}详情`).click();
+    const role = page.getByRole('region', { name, exact: true });
+    await role.getByRole('button', { name: '别名与合并', exact: true }).click();
+    await role.getByRole('tab', { name: '别名', selected: true }).waitFor();
+    return role;
+  }
+  const cat = await editRole('小猫');
+  const aliasField = cat.getByRole('textbox', { name: '添加或修改别名' });
+  await aliasField.fill('小猫咪');
+  await cat.getByRole('tab', { name: '角色合并' }).click();
+  await cat.getByRole('button', { name: /^小家伙/, pressed: false }).click();
+  await cat.getByText(/别名有未保存的改动/).waitFor();
+  assert.ok(await button('确认合并人物').isDisabled());
+  await cat.getByRole('tab', { name: '别名', exact: true }).click();
+  assert.equal(await aliasField.inputValue(), '小猫咪');
+  await button('保存别名').click();
+  await page.getByText('别名已保存。', { exact: true }).waitFor();
+  await button('全部人物与配音').click();
+  await button('小家伙详情').waitFor();
+  // Reload before looking up the merge target by its newly persisted alias.
   await page.reload();
-  await page.getByText('已确认', { exact: true }).waitFor();
-  assert.equal(await characters.locator('option').count(), 1);
-  await button('开始复核').click();
-  assert.equal(await page.getByLabel('姓名', { exact: true }).inputValue(), '小猫咪');
-  assert.equal(await page.getByLabel('别名（每行一个）').inputValue(), '小家伙');
+  const merged = await editRole('小家伙');
+  await merged.getByRole('tab', { name: '角色合并' }).click();
+  await merged.getByRole('searchbox', { name: '搜索要保留的人物或别名' }).fill('小猫咪');
+  await merged.getByRole('button', { name: /^小猫/, pressed: false }).click();
+  await button('确认合并人物').click();
+  const confirm = page.getByRole('dialog', { name: '确认角色合并', exact: true });
+  await confirm.getByText(/将 小家伙 .*归到 小猫/).waitFor();
+  await confirm.getByRole('button', { name: '确认合并', exact: true }).click();
+  await page.getByText(/角色合并已保存/).waitFor();
+  await page.reload();
+  await button('小猫详情').waitFor();
+  assert.equal(await button('小家伙详情').count(), 0);
+  const savedAliases = await editRole('小猫');
+  const aliases = savedAliases.getByRole('button', { name: /^编辑别名/ });
+  assert.deepEqual((await aliases.allTextContents()).sort(), ['小家伙', '小猫咪'].sort());
+  await openBookCast(page, title);
+  await button('小猫详情').waitFor();
+  assert.ok(!jobViews.includes('review') && !jobViews.includes(null), 'editing one role should not fetch the full analysis review');
   await page.screenshot({ path: '/tmp/pbs-ai-analysis.png', fullPage: true });
-  await link('AI 供应商').click();
-  await page.getByText(/40 Token · 3 次/).waitFor();
-  await link('人物分析设置').click();
-  const modelRow = (id) => page.getByRole('row').filter({ has: page.getByText(`local-test / ${id}`, { exact: true }) });
+  await openAdminSetting(page, '分析服务');
+  for (const model of models) {
+    await link(model.label).click();
+    await link('用量与额度').click();
+    await page.getByText('20 Token', { exact: true }).waitFor();
+    await link('调用明细').click();
+    await link(`${model.id} · ${model === models[0] ? 2 : 1} 次调用`).waitFor();
+    await openAdminSetting(page, '分析服务');
+  }
+  await link('分析模型顺序').click();
+  const modelRow = (id) => page.getByRole('group', { name: `${models.find(model => model.id === id).account} / ${id}`, exact: true });
   await modelRow('story-test').getByText('20 Token · 2 次', { exact: true }).waitFor();
   await modelRow('story-backup').getByText('20 Token · 1 次', { exact: true }).waitFor();
   await modelRow('story-test').getByText('冷却中', { exact: true }).waitFor();
@@ -143,7 +178,7 @@ try {
   assert.equal(requests.length, 3, 'viewing results and usage must not dispatch another analysis');
   assert.deepEqual([...origins].sort(), [api, shelf.origin].sort());
   assert.deepEqual(errors, []);
-  console.log('[ai] PASS: first model 503, immediate fallback, task attribution, per-model usage, cooldown and confirmed review');
+  console.log('[ai] PASS: first model 503, immediate fallback, task attribution, per-model usage, cooldown and saved aliases and role merge');
 } finally {
   await browser.close();
   await Promise.all([server, upstream].map((process) => new Promise((resolve) => process.close(resolve))));

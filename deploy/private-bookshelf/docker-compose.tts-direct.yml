@@ -1,0 +1,9 @@
+# Existing managed TTS catalog overlay. Credentials and catalog stay outside Git on the test VM.
+services:
+  api:
+    env_file:
+      - .tts-direct/credentials.env
+    environment:
+      PBS_TTS_ACCOUNTS_FILE: /run/private-bookshelf/tts-catalog.json
+    volumes:
+      - ./.tts-direct/catalog.json:/run/private-bookshelf/tts-catalog.json:ro

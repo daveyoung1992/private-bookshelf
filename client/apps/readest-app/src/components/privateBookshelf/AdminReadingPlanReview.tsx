@@ -1,139 +1,169 @@
-import { Dialog, DialogBackdrop, DialogPanel, DialogTitle } from '@headlessui/react';
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { Button, Field, Input, Label, Select, Textarea } from '@headlessui/react';
+import { useEffect, useRef, useState } from 'react';
+import type { PrivateBookshelfApi } from '@/services/privateBookshelf';
 import type {
   ReadingPlanAnnotation,
   ReadingPlanDiff,
   ReadingPlanPart,
   ReadingPlanPronunciation,
+  ReadingPlanPauseAnnotation,
 } from '@/services/privateBookshelf/readingPlanAdmin';
-import { AdminTable, ConfirmAction } from './AdminUi';
+import { ChapterPanel, useAdminChapterTitles } from './AdminChapterRange';
+import { ConfirmAction, useAdminPage } from './AdminUi';
 
-function ReviewDialog({ title, busy, close, children }: {
-  title: string;
-  busy: boolean;
-  close: () => void;
-  children: ReactNode;
-}) {
-  return <Dialog open className='fixed inset-0 z-[110]' onClose={() => { if (!busy) close(); }}>
-    <DialogBackdrop className='fixed inset-0 z-[60] bg-black/50' />
-    <div className='pbs-admin fixed inset-0 z-[61] overflow-y-auto'>
-      <div className='flex min-h-full items-center justify-center p-4'>
-        <DialogPanel className='pbs-admin-panel pbs-admin-stack w-full max-w-3xl'>
-          <DialogTitle as='h3'>{title}</DialogTitle>
-          {children}
-          <div className='pbs-admin-actions'>
-            <button type='button' className='pbs-admin-button' disabled={busy} onClick={close}>关闭</button>
-          </div>
-        </DialogPanel>
-      </div>
-    </div>
-  </Dialog>;
+type DialogProps = { busy: boolean; error: string; close: () => void };
+type Excerpt = Pick<ReadingPlanPronunciation, 'start' | 'end' | 'original'>;
+type PauseExcerpt = NonNullable<ReadingPlanPart['pauses']>[number];
+const han = /^\p{Unified_Ideograph}+$/u;
+
+function selectedText(input: HTMLTextAreaElement, part: ReadingPlanPart): Excerpt {
+  // Textareas collapse CRLF. The server anchors against raw UTF-16, separately for headings and body text.
+  let { selectionStart, selectionEnd } = input;
+  for (const newline of part.text.matchAll(/\r\n/gu)) {
+    if (newline.index < selectionStart) selectionStart++;
+    if (newline.index < selectionEnd) selectionEnd++;
+  }
+  return { start: part.start + selectionStart, end: part.start + selectionEnd,
+    original: part.text.slice(selectionStart, selectionEnd) };
 }
 
-export function ReadingPlanAnnotationEditor({ part, pronunciation, chapter, busy, error, close, save }: {
+export function ReadingPlanAnnotationEditor({ part, pronunciation, pause, chapter, joinAt, busy, error, close, save }: DialogProps & {
   part: ReadingPlanPart;
   pronunciation?: ReadingPlanPronunciation;
+  pause?: PauseExcerpt;
   chapter: number;
-  busy: boolean;
-  error: string;
-  close: () => void;
-  save: (operation: ReadingPlanAnnotation) => Promise<boolean>;
+  joinAt?: number;
+  save: (operation: ReadingPlanAnnotation | ReadingPlanPauseAnnotation | Array<ReadingPlanAnnotation | ReadingPlanPauseAnnotation>) => Promise<boolean>;
 }) {
   const excerpt = useRef<HTMLTextAreaElement>(null);
-  const [range, setRange] = useState(pronunciation);
+  const [range, setRange] = useState<Excerpt | undefined>(pronunciation ?? pause);
   const [pinyin, setPinyin] = useState(pronunciation?.pinyin.join(' ') ?? '');
   const [replacement, setReplacement] = useState(pronunciation?.replacement ?? '');
-  const dictionaryMark = pronunciation?.origin === 'dictionary' || pronunciation?.origin === 'book';
-  const [scope, setScope] = useState<ReadingPlanAnnotation['scope']>(dictionaryMark ? 'book' : 'occurrence');
-  const [wholeWord, setWholeWord] = useState(false);
+  const initialPause = pause?.pause_after_ms ? String(pause.pause_after_ms) :
+    part.pause_after_ms ? String(part.pause_after_ms) : 'natural';
+  const [pauseValue, setPauseValue] = useState(initialPause);
   const [selectionError, setSelectionError] = useState('');
-  const syllables = pinyin.trim().split(/\s+/u).filter(Boolean);
-  const validRange = !!range && /^\p{Script=Han}+$/u.test(range.original);
-  const validScope = scope === 'occurrence' || (wholeWord && !!range && [...range.original].length >= 2);
-  const canRemove = dictionaryMark ? scope === 'book' : scope === 'occurrence' &&
-    (pronunciation?.origin === 'manual' || pronunciation?.origin === 'occurrence');
-  const validPinyin = validRange && syllables.length === [...range.original].length &&
-    syllables.every((item) => /^[a-z]+[1-5]$/u.test(item));
-  const validReplacement = !replacement.trim() || (validRange && /^\p{Script=Han}+$/u.test(replacement.trim()) &&
-    [...replacement.trim()].length === [...range.original].length);
+  const bookRule = pronunciation?.origin === 'confirmed' || pronunciation?.origin === 'book';
+  const localRule = pronunciation?.origin === 'manual' || pronunciation?.origin === 'occurrence';
+  const [scope, setScope] = useState<ReadingPlanAnnotation['scope']>(bookRule ? 'book' : 'occurrence');
+  const [wholeWord, setWholeWord] = useState(false);
+  const syllables = pinyin.trim().toLowerCase().replaceAll('ü', 'v').split(/\s+/u).filter(Boolean);
+  const count = range ? [...range.original].length : 0;
+  const validScope = scope === 'occurrence' || (wholeWord && count >= 2);
+  const canRemove = scope === 'book' ? bookRule : localRule;
+  const validPinyin = count > 0 && syllables.length === count && syllables.every((item) => /^[a-z]+[1-5]$/u.test(item));
+  const substitute = replacement.trim() || null;
+  const validReplacement = !substitute || (han.test(substitute) && [...substitute].length === count);
+  const pauseOnly = !pronunciation && !pinyin.trim() && pauseValue !== 'natural';
 
   function selectExcerpt() {
-    const input = excerpt.current;
-    if (!input) return;
-    // Textarea selections count CRLF as one character, while the protocol uses raw UTF-16 offsets.
-    let { selectionStart, selectionEnd } = input;
-    for (const newline of part.text.matchAll(/\r\n/gu)) {
-      if (newline.index < selectionStart) selectionStart++;
-      if (newline.index < selectionEnd) selectionEnd++;
-    }
-    const original = part.text.slice(selectionStart, selectionEnd);
-    if (!/^\p{Script=Han}+$/u.test(original)) {
-      setSelectionError('请选择连续的完整汉字。');
-      return;
-    }
-    setRange({ start: part.start + selectionStart, end: part.start + selectionEnd, original,
-      pinyin: [], replacement: null, origin: '' });
-    setSelectionError('');
+    if (!excerpt.current) return;
+    const selected = selectedText(excerpt.current, part);
+    setRange(undefined);
     setWholeWord(false);
     setPinyin('');
     setReplacement('');
+    setPauseValue('natural');
+    if (!han.test(selected.original)) return setSelectionError('请选择连续的完整汉字。');
+    if (joinAt !== undefined && (selected.start >= joinAt || selected.end <= joinAt)) {
+      return setSelectionError('请选择包含断点两侧汉字的完整词。');
+    }
+    setRange(selected);
+    setSelectionError('');
   }
 
   async function submit(op: ReadingPlanAnnotation['op']) {
-    if (!range || !validRange || !validScope) return false;
-    return save({ op, scope, chapter_ordinal: chapter, source: part.source,
+    if (!range || busy) return false;
+    if ((!pronunciation && !pinyin.trim()) || (pause && !validPinyin)) {
+      if (pauseValue === 'natural') return pause ? removePause() : false;
+      return save({ op: 'set', scope: 'pause', apply_to: pause?.apply_to ?? 'occurrence', chapter_ordinal: chapter, source: part.source,
+        start: range.start, end: range.end, original: range.original, pause_after_ms: Number(pauseValue) as 0 | 200 | 600 });
+    }
+    if (!validScope || (op === 'set' ? !validPinyin || !validReplacement : !canRemove)) return false;
+    const operations: Array<ReadingPlanAnnotation | ReadingPlanPauseAnnotation> = [{ op, scope, chapter_ordinal: chapter, source: part.source,
       start: range.start, end: range.end, original: range.original,
-      pinyin: op === 'set' ? syllables : range.pinyin,
-      replacement: op === 'set' ? replacement.trim() || null : range.replacement });
+      pinyin: op === 'set' ? syllables : pronunciation!.pinyin,
+      replacement: op === 'set' ? substitute : pronunciation!.replacement }];
+    if (pauseValue !== 'natural') operations.push({ op: 'set', scope: 'pause', apply_to: scope,
+      chapter_ordinal: chapter, source: part.source, start: range.start, end: range.end, original: range.original,
+      pause_after_ms: Number(pauseValue) as 0 | 200 | 600 });
+    return save(operations);
   }
 
-  return <ReviewDialog title='标音草稿' busy={busy} close={close}>
-    <fieldset className='pbs-admin-stack border-0 p-0' disabled={busy}>
-      {!pronunciation && <>
-        <label className='pbs-admin-field'>片段原文
-          <textarea ref={excerpt} rows={4} readOnly value={part.text} />
-        </label>
-        <button type='button' className='pbs-admin-button' onClick={selectExcerpt}>使用所选原文</button>
-        {selectionError && <p role='alert'>{selectionError}</p>}
-      </>}
-      {range && <p>「{range.original}」 · [{range.start}, {range.end})</p>}
-      <label className='pbs-admin-field'>标音范围
-        <select value={scope} onChange={(event) => {
-          setScope(event.target.value === 'book' ? 'book' : 'occurrence');
-          setWholeWord(false);
-        }}>
-          <option value='occurrence'>本处</option>
-          <option value='book'>全书词条</option>
-        </select>
-      </label>
-      {scope === 'book' && <label><input type='checkbox' checked={wholeWord}
-        onChange={(event) => setWholeWord(event.target.checked)} /> 所选原文是至少两个字的完整词</label>}
-      <label className='pbs-admin-field'>拼音（每字一项，以空格分隔，声调 1–5）
-        <input value={pinyin} onChange={(event) => setPinyin(event.target.value)} placeholder='chong2 chong2' />
-      </label>
-      <label className='pbs-admin-field'>同音替换（可选）
-        <input value={replacement} onChange={(event) => setReplacement(event.target.value)} />
-      </label>
-      <div className='pbs-admin-actions'>
-        <button type='button' className='pbs-admin-button primary'
-          disabled={!validPinyin || !validReplacement || !validScope}
-          onClick={() => void submit('set')}>保存到草稿</button>
-        {canRemove && <ConfirmAction label='移除标音' confirm='确认移除标音'
-          disabled={!validRange || !validScope} onConfirm={() => submit('remove')}>
-          从草稿移除此范围的标音。
-        </ConfirmAction>}
-      </div>
-    </fieldset>
+  async function removePause() {
+    if (!range || busy) return false;
+    return save({ op: 'remove', scope: 'pause', apply_to: pause?.apply_to ?? 'occurrence', chapter_ordinal: chapter,
+      source: part.source, start: range.start, end: range.end, original: range.original });
+  }
+
+  const boundary = joinAt === undefined ? undefined : joinAt - part.start;
+  return <ChapterPanel manageBack variant='operation' busy={busy} title={boundary === undefined ? '调整读音' : '合读跨段词'} close={() => { if (!busy) close(); }}>
+    {!pronunciation && <>
+      {boundary !== undefined && <p>选中断点两侧的完整词并标音，让词内不断开。当前断点在「{[...part.text.slice(0, boundary)].slice(-5).join('')}」与「{[...part.text.slice(boundary)].slice(0, 5).join('')}」之间。</p>}
+      <Field className='pbs-admin-field'>
+        <Label>片段原文</Label>
+        <Textarea ref={excerpt} rows={4} readOnly value={part.text} disabled={busy} />
+      </Field>
+      <Button className='pbs-admin-button' disabled={busy} onClick={selectExcerpt}>使用所选原文</Button>
+      {selectionError && <p role='alert'>{selectionError}</p>}
+    </>}
+    {range && <p className='pbs-admin-inset whitespace-pre-wrap'>{part.text.slice(0, range.start - part.start)}<mark>{range.original}</mark>{part.text.slice(range.end - part.start)}</p>}
+    <Field className='pbs-admin-field'>
+      <Label>拼音（每字一项，以空格分隔，声调 1–5）</Label>
+      <Input value={pinyin} disabled={busy || !range} onChange={(event) => setPinyin(event.target.value)} placeholder='yin2 hang2' />
+      {pinyin && !validPinyin && <small>请填写 {count} 个带声调数字的音节。</small>}
+    </Field>
+    <Field className='pbs-admin-field'>
+      <Label>同音替换（可选）</Label>
+      <Input value={replacement} disabled={busy || !range} onChange={(event) => setReplacement(event.target.value)} />
+      {!validReplacement && <small>替换字需与原文字数相同。</small>}
+    </Field>
+    <Field className='pbs-admin-field'>
+      <Label>读音规则</Label>
+      <Select value={scope} disabled={busy || !range} onChange={(event) => {
+        setScope(event.target.value === 'book' ? 'book' : 'occurrence');
+        setWholeWord(false);
+      }}>
+        <option value='occurrence'>仅本处</option>
+        <option value='book' disabled={count < 2}>全书同词（至少两个字）</option>
+      </Select>
+    </Field>
+    {scope === 'book' && <>
+      <label className='pbs-admin-check'><Input type='checkbox' checked={wholeWord} disabled={busy}
+        onChange={(event) => setWholeWord(event.target.checked)} /> 确认所选原文是完整词</label>
+      <p className='pbs-admin-caption'>本处标音优先于全书规则。要更新其他章节，请在应用范围中选择相应章节。</p>
+    </>}
+    <Field className='pbs-admin-field'>
+      <Label>词后停顿</Label>
+      <Select value={pauseValue} disabled={busy || !range} onChange={(event) => setPauseValue(event.target.value)}>
+        <option value='natural'>自然停顿</option>
+        <option value='0'>不断开</option>
+        <option value='200'>短停顿</option>
+        <option value='600'>长停顿</option>
+      </Select>
+    </Field>
     {error && <p role='alert' className='pbs-admin-message error'>{error}</p>}
-  </ReviewDialog>;
+    <div className='pbs-admin-actions'>
+      <Button className='pbs-admin-button primary' disabled={busy || !range ||
+        (pauseOnly ? false : !validPinyin || !validReplacement || !validScope)}
+        onClick={() => void submit('set')}>保存调整</Button>
+      <Button className='pbs-admin-button' disabled={busy} onClick={close}>取消</Button>
+      {part.pause_after_ms && <Button className='pbs-admin-button' disabled={busy || !range}
+        onClick={() => void removePause()}>恢复停顿默认</Button>}
+    </div>
+    {canRemove && <ConfirmAction label='恢复默认' confirm='确认恢复默认' disabled={busy || !validScope}
+      onConfirm={() => submit('remove')}>
+      将移除「{range?.original}」的{bookRule ? '全书同词规则' : '本处标音'}，重新按其余规则朗读。
+    </ConfirmAction>}
+  </ChapterPanel>;
 }
 
-export function ReadingPlanDiffReview({ diff, busy, disabled, error, close, apply }: {
+export function ReadingPlanDiffReview({ api, bookId, ordinal, title, diff, busy, error, close, apply }: DialogProps & {
+  api: PrivateBookshelfApi;
+  bookId: string;
+  ordinal: number;
+  title?: string;
   diff: ReadingPlanDiff;
-  busy: boolean;
-  disabled: boolean;
-  error: string;
-  close: () => void;
   apply: () => Promise<boolean>;
 }) {
   const [expired, setExpired] = useState(() => Date.now() >= diff.expires_at);
@@ -141,31 +171,36 @@ export function ReadingPlanDiffReview({ diff, busy, disabled, error, close, appl
     const timeout = window.setTimeout(() => setExpired(true), Math.max(0, diff.expires_at - Date.now()));
     return () => window.clearTimeout(timeout);
   }, [diff.expires_at]);
-  const expiry = new Date(diff.expires_at);
-  return <ReviewDialog title='朗读计划差异' busy={busy} close={close}>
-    <p>预计合成 {diff.estimated_chars.toLocaleString('zh-CN')} 字符 · 待复核或未落实 {diff.unresolved_count} 项</p>
-    <p className='pbs-admin-caption'>实际扣费以供应商用量为准。预览有效至 {expiry.toLocaleString('zh-CN')}。</p>
-    <AdminTable headings={['章节', '复用', '缺失', '替换', '退出清单', '预计合成字符', '候选用量估算']}>
-      {diff.chapters.map((row) => <tr key={row.chapter_ordinal}>
-        <td>第 {row.chapter_ordinal} 章</td><td>{row.reuse}</td><td>{row.missing}</td>
-        <td>{row.replace}</td><td>{row.retire}</td><td>{row.chars}</td>
-        <td>
-          {row.estimates?.map(({ unit, min, max, incomplete }) => <div key={unit}>
-            {min === max ? max : `${min}–${max}`} {unit}{incomplete ? '（部分候选）' : ''}
-          </div>)}
-          {!!row.unknown_estimates && <small>{row.unknown_estimates} 段缺少计费单价或计量规则</small>}
-          {!row.estimates?.length && !row.unknown_estimates && '—'}
-        </td>
-      </tr>)}
-    </AdminTable>
-    <ConfirmAction label='应用差异' confirm='确认应用差异' disabled={busy || disabled || expired || Date.now() >= diff.expires_at}
-      onConfirm={async () => {
-        if (Date.now() >= diff.expires_at) { setExpired(true); return false; }
-        return apply();
-      }}>
-      将应用上述计划差异，所需的新合成可能产生供应商费用。
-    </ConfirmAction>
+  const { pageRows, pagination } = useAdminPage(diff.chapters, diff.diff_id);
+  const directory = useAdminChapterTitles(api, bookId, pageRows.map(row => row.chapter_ordinal).filter(id => id !== ordinal || !title));
+  const name = (id: number) => id === ordinal && title ? title : directory.titles.get(id);
+  const missingTitle = pageRows.some(row => !name(row.chapter_ordinal));
+  return <ChapterPanel manageBack variant='operation' busy={busy} title='差量预览' close={() => { if (!busy) close(); }}>
+    <p>共 {diff.chapters.length} 章，预计合成 {diff.estimated_chars.toLocaleString('zh-CN')} 字符。已有可用录音将复用。</p>
+    {diff.unresolved_count > 0 && <p>有 {diff.unresolved_count} 处读音可能无法应用，请核对。</p>}
+    {missingTitle && (directory.loading ? <p role='status'>正在读取章名…</p> : <div className='pbs-admin-actions'>
+      <p role='alert'>{directory.error || '部分章名暂不可用。'}</p>
+      <Button className='pbs-admin-button' onClick={() => void directory.refresh()}>重试读取章名</Button>
+    </div>)}
+    {pageRows.map(row => <div key={row.chapter_ordinal} className='pbs-admin-inset'>
+      <strong>{name(row.chapter_ordinal)}</strong>
+      <p>复用 {row.reuse} 段 · 补录 {row.missing} 段 · 替换 {row.replace} 段 · 移除 {row.retire} 段</p>
+      <p>预计合成 {row.chars} 字符</p>
+      {row.estimates?.map(({ unit, min, max, incomplete }) => <p key={unit}>
+        {min === max ? max : `${min}–${max}`} {unit}{incomplete ? '（部分候选）' : ''}
+      </p>)}
+      {!!row.unknown_estimates && <small>{row.unknown_estimates} 段费用暂无法估算</small>}
+    </div>)}
+    {pagination}
+    <p className='pbs-admin-caption'>应用范围内已保存的调整。新录音可能产生费用，实际以供应商用量为准。预览有效至 {new Date(diff.expires_at).toLocaleString('zh-CN')}。</p>
     {error && <p role='alert' className='pbs-admin-message error'>{error}</p>}
-    {expired && <p role='alert'>差异预览已过期，请重新预览。</p>}
-  </ReviewDialog>;
+    {expired && <p role='alert'>预览已过期，请关闭后重新预览。</p>}
+    <div className='pbs-admin-actions'>
+      <Button className='pbs-admin-button primary' disabled={busy || expired || !pageRows.length || missingTitle}
+        onClick={() => {
+          if (Date.now() >= diff.expires_at) setExpired(true);
+          else void apply();
+        }}>确认应用差量</Button>
+    </div>
+  </ChapterPanel>;
 }

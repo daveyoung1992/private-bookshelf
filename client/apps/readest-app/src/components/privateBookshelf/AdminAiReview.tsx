@@ -1,12 +1,13 @@
 import { useCallback, useState, type ReactNode } from 'react';
 import type { AiCharacter as Character, AiDialogue, AiEvidence as Evidence, AiRevision, PrivateBookshelfApi } from '@/services/privateBookshelf';
 import { AdminEmpty, AdminStatus, AdminTable, ConfirmAction } from './AdminUi';
-import { AiFeedback, AiTime, useAiMutation, useAiRead } from './AdminAiState';
+import { AiFeedback, AiTime, canReviewAiJob, isPartialAnalysisReady, useAiMutation, useAiRead } from './AdminAiState';
 
 type JobStatus = Awaited<ReturnType<PrivateBookshelfApi['adminAiJobStatus']>>;
 type JobReview = Awaited<ReturnType<PrivateBookshelfApi['adminAiJobReview']>>;
 
-type ChapterNumbers = ReadonlyMap<string, number>;
+type ChapterNumbers = ReadonlyMap<string, string>;
+const chapterLabel = ({ title, ordinal }: JobReview['chapters'][number]) => title || `第 ${ordinal} 章`;
 
 type Attributes = { name: string; gender: string; age: string; aliases: string; personality: string };
 const genders = { male: '男', female: '女', other: '其他', unknown: '未确定' };
@@ -17,7 +18,7 @@ function evidenceKey(span: Evidence) {
 
 function EvidenceLocation({ evidence, chapters }: { evidence: Evidence; chapters: ChapterNumbers }) {
   const chapter = chapters.get(evidence.chapterId);
-  return <>{chapter === undefined ? '章节位置' : `第 ${chapter} 章`} · 第 {evidence.paragraphIndex + 1}
+  return <>{chapter ?? '章节位置'} · 第 {evidence.paragraphIndex + 1}
     {evidence.endParagraphIndex > evidence.paragraphIndex && `–${evidence.endParagraphIndex + 1}`} 段</>;
 }
 
@@ -50,15 +51,16 @@ type ReviewProps = {
 };
 
 function ReviewLabel({ job, revision, publishedRevision }: Pick<JobReview, 'revision' | 'publishedRevision'> & { job: JobStatus['job'] }) {
+  if (isPartialAnalysisReady(job)) return <AdminStatus active={false}>部分结果</AdminStatus>;
   const confirmed = !!revision && revision.id === publishedRevision?.id;
   return <AdminStatus active={confirmed}>{confirmed ? '已确认' : revision ? '复核草稿'
-    : job.status === 'ready' ? '待复核' : '部分结果'}</AdminStatus>;
+    : canReviewAiJob(job) ? '待复核' : '部分结果'}</AdminStatus>;
 }
 
 function Chapters({ chapters }: Pick<JobReview, 'chapters'>) {
   return chapters.length > 0 && <details>
     <summary>已完成章节（{chapters.length}）</summary>
-    <p>第 {chapters.map(({ ordinal }) => ordinal).join('、')} 章</p>
+    <p>{chapters.map(chapterLabel).join('、')}</p>
   </details>;
 }
 
@@ -95,10 +97,10 @@ function ReviewForm({ api, status, detail, disabled, onSaved, close, mutation }:
   const [merge, setMerge] = useState<{ source: string; target: string }>();
   const [page, setPage] = useState(0);
   const [validation, setValidation] = useState('');
-  const chapters = new Map(detail.chapters.map(({ chapterId, ordinal }) => [chapterId, ordinal]));
+  const chapters = new Map(detail.chapters.map((chapter) => [chapter.chapterId, chapterLabel(chapter)]));
   const selected = source.characters.find(({ id }) => id === selectedId) ?? source.characters[0];
   const names = new Map(source.characters.map(({ id, name }) => [id, edits[id]?.name.trim() || name]));
-  const editsAllowed = status.job.status === 'ready' && status.job.current;
+  const editsAllowed = canReviewAiJob(status.job);
   const busy = mutation.busy || disabled;
   const dirty = Object.keys(edits).length > 0 || Object.keys(speakers).length > 0 || !!merge;
   const currentConfirmed = !!confirmed && confirmed.id === detail.revision?.id;
@@ -112,6 +114,7 @@ function ReviewForm({ api, status, detail, disabled, onSaved, close, mutation }:
   }
 
   async function save(publish: boolean) {
+    if (!editsAllowed || busy) return;
     const characters = source.characters.flatMap((character) => {
       const mergeInto = merge?.source === character.id ? merge.target : undefined;
       if (!edits[character.id] && !mergeInto) return [];
@@ -227,8 +230,8 @@ function ReviewForm({ api, status, detail, disabled, onSaved, close, mutation }:
     {(source.characters.length > 0 || source.dialogue.length > 0) && <section className='pbs-admin-panel pbs-admin-stack'>
       <h2>复核与确认</h2>
       {confirmed && <div className='pbs-admin-inset pbs-admin-stack'>
-        <strong>已确认的分析修订</strong>
-        <p><code>{confirmed.id}</code> · <AiTime value={confirmed.createdAt} /></p>
+        <strong>上次确认</strong>
+        <AiTime value={confirmed.createdAt} />
       </div>}
       {detail.revision && !currentConfirmed && <p className='pbs-admin-caption'>最近保存草稿 <AiTime value={detail.revision.createdAt} /></p>}
       <p className='pbs-admin-caption'>此处可校对人物和发言归属。旁白和角色音色在本书的「角色配音」页确认。</p>
@@ -236,7 +239,7 @@ function ReviewForm({ api, status, detail, disabled, onSaved, close, mutation }:
         <button type='submit' className='pbs-admin-button' disabled={busy || (!dirty && !!detail.revision)}>保存复核草稿</button>
         <button type='button' className='pbs-admin-button primary' disabled={busy || (currentConfirmed && !dirty)}
           onClick={() => void save(true)}>确认人物复核</button>
-      </div> : <p className='pbs-admin-caption'>任务完成且正文仍为当前版本时可复核。</p>}
+      </div> : <p className='pbs-admin-caption'>当前正文的所有章节分析完成后可复核。</p>}
     </section>}
   </form>;
 }
@@ -264,7 +267,7 @@ function ReviewBrowse({ api, status, disabled, edit }: Omit<ReviewProps, 'refres
   const load = useCallback((signal: AbortSignal) => api.adminAiJobPage(job.id, page, selectedId, signal),
     [api, job.id, page, selectedId, resultVersion]);
   const { data, error, loading, refresh } = useAiRead(load, '暂时无法读取人物与发言。');
-  const chapters = new Map(data?.chapters.map(({ chapterId, ordinal }) => [chapterId, ordinal]));
+  const chapters = new Map(data?.chapters.map((chapter) => [chapter.chapterId, chapterLabel(chapter)]));
   const names = new Map(data?.characters.map(({ id, name }) => [id, name]));
   const selected = data?.character;
   return <>
@@ -274,7 +277,7 @@ function ReviewBrowse({ api, status, disabled, edit }: Omit<ReviewProps, 'refres
         <Chapters chapters={data.chapters} />
         <div className='pbs-admin-actions'><h2>人物与原文证据</h2>
           <ReviewLabel job={job} revision={data.revision} publishedRevision={data.publishedRevision} />
-          {job.status === 'ready' && job.current && (data.characters.length > 0 || data.dialogueCount > 0) &&
+          {canReviewAiJob(job) && (data.characters.length > 0 || data.dialogueCount > 0) &&
             <button type='button' className='pbs-admin-button primary' disabled={disabled || loading || !!error}
               onClick={edit}>开始复核</button>}
         </div>

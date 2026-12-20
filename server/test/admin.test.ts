@@ -36,6 +36,20 @@ test("admin write endpoints are admin-only", async () => {
   }
 });
 
+test('missing chapter names are persisted and searchable by the same displayed title', async () => {
+  const res = await app.request('/api/admin/books', auth(adminToken, jsonBody({
+    title: '标题测试', chapters: [{ title: '前言', text: '甲' }, { title: '  ', text: '乙' }, { text: '丙' }],
+  })));
+  assert.equal(res.status, 201);
+  const { book } = await res.json() as { book: { id: string } };
+  const query = await app.request(`/api/admin/tts/books/${book.id}/audio?q=第2章&per_page=1`, auth(adminToken));
+  assert.equal(query.status, 200);
+  const page = await query.json() as { chapters: { title: string }[] };
+  assert.deepEqual(page.chapters.map(row => row.title), ['第 2 章']);
+  assert.deepEqual(app.db.prepare('SELECT title FROM chapters WHERE book_id=? ORDER BY ordinal').all(book.id)
+    .map(row => row.title), ['前言', '第 2 章', '第 3 章']);
+});
+
 test("create/update/disable a book; ACL still gates chapter reads", async () => {
   const created = await app.request("/api/admin/books", auth(adminToken, jsonBody({
     title: "管理测试书", author: "管理员", summary: "摘要", age_min: 12,
@@ -100,8 +114,16 @@ test("create/update a user with all three policies; child accounts cannot be adm
   }, { method: "PUT" })));
   assert.equal(changed.status, 200);
 
-  const list = (await (await app.request("/api/admin/users", auth(adminToken))).json()) as { users: Array<{ id: string; role: string; policy: string }> };
-  assert.ok(list.users.some((u) => u.id === user.id && u.role === "admin" && u.policy === "all"));
+  const listResponse = await app.request("/api/admin/users", auth(adminToken));
+  assert.equal(listResponse.headers.get('cache-control'), 'no-store');
+  const list = (await listResponse.json()) as { users: Array<Record<string, unknown>> };
+  const listed = list.users.find((u) => u.id === user.id);
+  assert.ok(listed);
+  assert.equal(listed.role, "admin");
+  assert.equal(listed.policy, "all");
+  assert.equal(listed.active_session_count, 1);
+  assert.equal(Object.hasOwn(listed, 'access_token'), false);
+  assert.equal(Object.hasOwn(listed, 'refresh_token'), false);
 });
 
 test("last enabled administrator survives suspension, demotion and concurrent updates", async (t) => {

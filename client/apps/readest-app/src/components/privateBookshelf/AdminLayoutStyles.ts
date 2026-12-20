@@ -6,7 +6,7 @@ export const layoutStyles = `
     display: grid; grid-template-columns: 222px minmax(0,1fr); grid-template-rows: minmax(0,1fr);
     width: 100%; height: 100dvh; min-height: 0; background: var(--admin-bg);
   }
-  .pbs-admin-sidebar, .pbs-admin-main, .pbs-admin-more {
+  .pbs-admin-sidebar, .pbs-admin-main {
     min-width: 0; overflow-y: auto; overscroll-behavior-y: contain;
     padding-bottom: calc(24px + var(--admin-bottom)); scroll-padding-block: 14px calc(14px + var(--admin-bottom));
   }
@@ -17,9 +17,32 @@ export const layoutStyles = `
   .pbs-admin-sidebar :focus-visible { outline-color: #b8efdd; }
   .pbs-admin-brand { display: flex; align-items: center; gap: 12px; padding-inline: 12px; font-size: 18px; }
   .pbs-admin-brand small { display: block; color: #bbd5cd; font-size: 12px; }
-  .pbs-admin-nav-group + .pbs-admin-nav-group { margin-top: 18px; }
-  .pbs-admin-nav-group h2 { margin-bottom: 8px; }
-  .pbs-admin-nav h2 { color: #b2cec5; font-size: 13px; padding-inline: 12px; }
+  .pbs-admin-nav {display:grid;gap:6px}
+  .pbs-admin-nav a { min-height: 48px; }
+  .pbs-admin .pbs-admin-top a { text-decoration:none;gap:8px;min-height:44px; }
+  .pbs-admin .pbs-settings { max-width:960px;margin:auto; }
+  .pbs-admin .pbs-settings h2 {font-size:17px;margin:16px 0 10px}
+  .pbs-admin .pbs-settings .pbs-admin-panel {padding:0 16px 4px;border-radius:16px}
+  .pbs-admin .pbs-settings a {display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:12px;min-height:80px;text-decoration:none;color:var(--admin-ink);font-weight:600;font-size:16px}
+  .pbs-admin .pbs-settings a:is(.pbs-today,.pbs-log-link) {grid-template-columns:1fr auto}
+  .pbs-admin .pbs-settings a.pbs-today {min-height:44px;font-size:18px}
+  .pbs-admin .pbs-settings small {display:block;font-size:13px;font-weight:400;margin-top:4px}
+  .pbs-today-stats {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin:12px 0}
+  .pbs-today-stats div {padding:12px;border-radius:10px;background:var(--admin-subtle)}
+  .pbs-today-stats strong {font-size:18px}
+  .pbs-admin .pbs-admin-main:has(.pbs-ch-workspace) {overflow-x:clip}
+  .pbs-admin .pbs-admin-content:has(>.pbs-settings) {padding-top:4px}
+  .pbs-admin .pbs-admin-top {background:transparent;border:none;min-height:48px;padding-block:0}
+  .pbs-admin .pbs-admin-top a {font-size:14px;font-weight:600}
+  .pbs-admin .pbs-admin-top .pbs-admin-actions a {color:var(--admin-muted)!important;font-weight:400}
+  .pbs-admin .pbs-admin-top .pbs-admin-actions a::after {content:'→'}
+  .pbs-admin .pbs-admin-content {width:100%}
+  .pbs-settings a svg:first-child { color:var(--admin-green) }
+  .pbs-settings a svg:last-child { color:var(--admin-muted) }
+  .pbs-settings a+a {border-top:1px solid var(--admin-line)}
+  .pbs-admin-shell :is(button, a) { transition: background-color .15s,color .15s,transform .12s; }
+  .pbs-admin-shell :is(button, a):active:not(:disabled) { transform:scale(.98); }
+  @media(prefers-reduced-motion:reduce){.pbs-admin-shell :is(button,a){transition:none;transform:none!important}}
   .pbs-admin-nav a, .pbs-admin-sidebar .pbs-admin-back {
     display: flex; gap: 12px; padding: 8px 12px; border-radius: 9px; color: #edf8f4; text-decoration: none;
   }
@@ -32,8 +55,8 @@ export const layoutStyles = `
     border-bottom: 1px solid var(--admin-line);
   }
   .pbs-admin-content { max-width: 1440px; margin: 0 auto; padding: 28px var(--admin-gutter) 0; }
-  .pbs-admin :is(.pbs-admin-top,.pbs-admin-mobile-links,.pbs-admin-more) span[style] { color: var(--admin-warn) !important; }
-  .pbs-admin-mobile, .pbs-admin-mobile-links { display: none; }
+  .pbs-admin .pbs-admin-top span[style] { color: var(--admin-warn) !important; }
+  .pbs-admin-bottom {display:none}
   .pbs-library-tools { display: flex; align-items: center; gap: 10px; }
   .pbs-library-tools label {
     flex: 1; min-width: 0; display: flex; gap: 8px; align-items: center; padding-inline: 13px;
@@ -53,41 +76,37 @@ export const layoutStyles = `
   .pbs-admin .pbs-book-status { white-space: nowrap; }
   @media (max-width: 800px) {
     .pbs-admin-shell {
-      --admin-gutter: clamp(14px,5vw,24px); grid-template-columns: minmax(0,1fr); background: var(--admin-paper);
+      --admin-gutter: clamp(12px, 4.1vw, 20px); grid-template-columns: minmax(0,1fr);
     }
-    .pbs-admin-shell[data-ready=true] { --pbs-nav-height: calc(68px + env(safe-area-inset-bottom, 0px)); }
-    .pbs-admin-sidebar, .pbs-admin-shell[data-ready=true] .pbs-admin-top { display: none; }
-    .pbs-admin-main, .pbs-admin-more {
+    .pbs-admin-shell[data-ready=true] { --pbs-nav-height: calc(66px + env(safe-area-inset-bottom, 0px)); }
+    .pbs-admin-sidebar {display:none}
+    .pbs-admin .pbs-admin-top {min-height:48px;padding-block:2px;background:transparent;border:0;font-size:14px}
+    .pbs-admin-main {
       padding-top: env(safe-area-inset-top,0px); padding-inline: env(safe-area-inset-left,0px) env(safe-area-inset-right,0px);
     }
-    .pbs-admin-content { padding-top: 15px; }
-    .pbs-admin-mobile-links { display: flex; gap: 8px 16px; align-items: center; flex-wrap: wrap; padding: 18px var(--admin-gutter) 0; font-size: 14px; }
-    .pbs-admin-mobile { display: block; position: fixed; inset: auto 0 0; z-index: 30; }
-    .pbs-admin-main[inert] { visibility: hidden; }
+    .pbs-admin-content { padding-top: 8px; }
     .pbs-admin-bottom {
       position: fixed; inset: auto 0 0; z-index: 30; height: var(--pbs-nav-height);
       padding: 0 env(safe-area-inset-right,0px) env(safe-area-inset-bottom,0px) env(safe-area-inset-left,0px);
-      display: grid; grid-template-columns: repeat(5,minmax(0,1fr)); background: var(--admin-paper); border-top: 1px solid var(--admin-line);
+      display:grid;grid-template-columns:repeat(4,minmax(0,1fr));background:var(--admin-paper);border-top:1px solid var(--admin-line);
     }
     .pbs-admin-bottom :is(a,button) {
       display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px;
       color: var(--admin-muted); text-decoration: none; background: transparent; border: 0; padding: 0; font: inherit; font-size: 12px;
     }
+    .pbs-admin-bottom a { position:relative; z-index:1; justify-content:flex-start; gap:1px; padding-top:5px; }
+    .pbs-admin-bottom a span {display:grid;place-items:center;height:29px;}
+    .pbs-admin-bottom::before {content:'';position:absolute;inset:5px auto auto 0;height:29px;width:25%;
+      background:linear-gradient(var(--admin-soft),var(--admin-soft)) center/52px 100% no-repeat;
+      clip-path:inset(0 calc(50% - 26px) round 16px);transform:translateX(calc(var(--tab,0) * 100%));transition:transform .24s cubic-bezier(.22,.75,.28,1)}
+    .pbs-admin-bottom[data-index='1'] {--tab:1}
+    .pbs-admin-bottom[data-index='2'] {--tab:2}
+    .pbs-admin-bottom[data-index='3'] {--tab:3}
+    @media(prefers-reduced-motion:reduce){.pbs-admin-bottom::before{transition:none}}
     .pbs-admin-bottom :focus-visible { outline-offset: -4px; }
     .pbs-admin-bottom :is([aria-current],[data-active=true]) { color: var(--admin-green); font-weight: 700; }
     .pbs-admin-bottom :is([aria-current],[data-active=true]) svg { stroke-width: 2.5; }
-    .pbs-admin-more {
-      position: fixed; inset: 0; z-index: 20; background: var(--admin-paper);
-      padding-inline: max(var(--admin-gutter),env(safe-area-inset-left)) max(var(--admin-gutter),env(safe-area-inset-right));
-    }
-    .pbs-admin-more header { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-block: 15px; }
-    .pbs-admin-more a { text-decoration: none; font-weight: 600; gap: 4px; }
-    .pbs-admin-more .pbs-admin-nav-group { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 8px; }
-    .pbs-admin-more .pbs-admin-nav-group h2 { grid-column: 1/-1; margin: 0 0 2px; font-size: 16px; }
-    .pbs-admin-more .pbs-admin-nav-group a { justify-content: center; background: var(--admin-subtle); border-radius: 10px; padding: 6px; }
-    .pbs-admin-more .pbs-admin-nav-group a[aria-current] { background: var(--admin-soft); box-shadow: inset 0 0 0 1px var(--admin-green); }
-    .pbs-admin-more .pbs-admin-nav-group svg { display: none; }
-    .pbs-admin-more > a { margin-top: 8px; }
+
     .pbs-admin-library > .pbs-admin-panel { padding: 0; border: 0; }
     .pbs-admin-library .pbs-admin-title { margin-bottom: 15px; }
     .pbs-admin .pbs-library-tools .pbs-admin-button { display: inline-flex; padding-inline: 12px; }

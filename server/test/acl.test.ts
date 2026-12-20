@@ -6,7 +6,7 @@ import { createDatabase } from "../src/db.ts";
 import { loadConfig } from "../src/config.ts";
 import type { Book, User } from "../src/types.ts";
 
-const config = loadConfig({ PBS_DB_PATH: ":memory:", PBS_TTS_PROVIDER: "mock" });
+const config = loadConfig({ PBS_DB_PATH: ":memory:" });
 const db = createDatabase(config);
 const books = listBooks(db);
 const byTitle = (needle: string): Book => {

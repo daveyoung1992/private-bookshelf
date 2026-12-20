@@ -108,7 +108,7 @@ test("voice catalog is sanitized: no endpoint, key, model path or provider voice
   const body = JSON.parse(raw) as { voices: Array<Record<string, unknown>> };
   assert.ok(body.voices.length > 0);
   for (const voice of body.voices) {
-    assert.deepEqual(Object.keys(voice).sort(), ["enabled", "formats", "gender", "id", "label", "language", "provider"]);
+    assert.deepEqual(Object.keys(voice).sort(), ["enabled", "formats", "gender", "id", "kind", "label", "language", "max_text_codepoints", "provider"]);
     assert.ok(!("provider_voice_id" in voice));
   }
   const forbidden = ["Neural", "tts.speech.microsoft.com", "subscription", "apikey", "endpoint", "token", "qwen3-tts", "PBS_"];

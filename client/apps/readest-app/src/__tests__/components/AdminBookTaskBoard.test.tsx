@@ -1,160 +1,107 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, expect, test, vi } from 'vitest';
+import { AdminAudioJobs } from '@/components/privateBookshelf/AdminAudioJobs';
 import { AdminBookTaskBoard } from '@/components/privateBookshelf/AdminBookTaskBoard';
-import type {
-  AdminBookTask,
-  AdminBookTaskPage,
-  AdminBookTaskQuery,
-} from '@/services/privateBookshelf/adminTasks';
+import { PrivateBookshelfApi, type AdminBook, type AudioInventoryItem } from '@/services/privateBookshelf';
 
-function task(overrides: {
-  id: string; title: string; analysis?: Partial<AdminBookTask['analysis']>;
-  cast?: Partial<AdminBookTask['cast']>; synthesis?: Partial<AdminBookTask['synthesis']>;
-  replenishment?: Partial<AdminBookTask['replenishment']>; immediate?: Partial<AdminBookTask['immediate']>;
-  playback?: Partial<AdminBookTask['playback']>;
-}): AdminBookTask {
-  return {
-    book_id: overrides.id,
-    book_title: overrides.title,
-    content_version: 2,
-    enabled: true,
-    analysis: {
-      state: 'waiting', job_id: null, progress: null, retry_at: null, updated_at: null, stale: false, reading: null,
-      ...overrides.analysis,
-    },
-    cast: {
-      state: 'waiting', waiting_for: 'voice', revision_id: null, updated_at: null,
-      ...overrides.cast,
-    },
-    synthesis: {
-      state: 'idle', job_id: null, kind: null, automatic: false, progress: null, retry_at: null,
-      updated_at: null, stale: false, ...overrides.synthesis,
-    },
-    replenishment: {
-      state: 'none', paused: null, target: null, allocated: null, continuous_ready: null,
-      continuous_end: null, priority: null, next_ordinal: null, playable_ms: null,
-      ...overrides.replenishment,
-    },
-    immediate: {
-      state: 'idle', active: 0, stale: 0, updated_at: null, ...overrides.immediate,
-    },
-    playback: {
-      state: 'idle', report: 'none', quality_sessions: 0, stale_quality_sessions: 0,
-      activity_sessions: 0, activity_stale_sessions: 0, stale_sessions: 0,
-      sources: { shared: 0, live: 0, unknown: 0 }, chapters: [], reported_at: null, activity_at: null,
-      ...overrides.playback,
-    },
-  };
-}
-
-const activeBook = task({
-  id: 'book/1', title: '雾港来信',
-  analysis: {
-    state: 'running', job_id: 'ai-1', progress: { completed: 1, total: 3 }, updated_at: '2026-06-01T11:00:00.000Z',
-    reading: { state: 'paused', job_id: 'reading-1', progress: { completed: 2, total: 4 }, retry_at: null, updated_at: null, stale: false },
-  },
-  cast: { state: 'waiting', waiting_for: 'voice' },
-  synthesis: {
-    state: 'running', job_id: 'job/1', kind: 'replenishment', automatic: true,
-    progress: { chapters_completed: 1, chapters_total: 2, segments_completed: 3, segments_total: 4, current_chapter_ordinal: 2 },
-    updated_at: '2026-06-01T11:00:00.000Z', stale: false,
-  },
-  replenishment: {
-    state: 'waiting', paused: false, target: 3, allocated: 2, continuous_ready: 1, continuous_end: 1,
-    priority: 2, next_ordinal: 3, playable_ms: 60000, reason: 'storage_full',
-  },
-  immediate: { state: 'running', active: 1, stale: 0, updated_at: '2026-06-01T11:00:00.000Z' },
-  playback: {
-    state: 'playing', report: 'reported', quality_sessions: 1, stale_quality_sessions: 0,
-    activity_sessions: 0, activity_stale_sessions: 0, stale_sessions: 0,
-    sources: { shared: 1, live: 0, unknown: 0 }, chapters: [2], reported_at: '2026-06-01T11:00:00.000Z', activity_at: null,
-  },
-});
-
-const staleBook = task({
-  id: 'book/2', title: '旧站台',
-  analysis: { state: 'stale', stale: true },
-  cast: { state: 'outdated', reason: 'content_changed', revision_id: 'cast-old', updated_at: '2026-05-01T00:00:00.000Z' },
-  synthesis: { state: 'stale', job_id: 'job-old', stale: true },
-  replenishment: { state: 'paused', paused: true, target: 1, allocated: 0, continuous_ready: 0, priority: 0 },
-  immediate: { state: 'stale', active: 0, stale: 1 },
-  playback: {
-    state: 'stale', report: 'stale', quality_sessions: 0, stale_quality_sessions: 1,
-    activity_sessions: 0, activity_stale_sessions: 0, stale_sessions: 1,
-    sources: { shared: 0, live: 0, unknown: 0 }, chapters: [], reported_at: '2026-06-01T10:00:00.000Z', activity_at: null,
-  },
-});
-
-const unreportedBook = task({
-  id: 'book/3', title: '远航日',
-  cast: { state: 'ready', revision_id: 'cast-ready' },
-  replenishment: { state: 'satisfied', paused: false, target: 1, allocated: 1, continuous_ready: 1, priority: 0 },
-  playback: {
-    state: 'playing', report: 'unreported', quality_sessions: 0, stale_quality_sessions: 0,
-    activity_sessions: 1, activity_stale_sessions: 0, stale_sessions: 0,
-    sources: { shared: 0, live: 0, unknown: 0 }, chapters: [3], reported_at: null, activity_at: '2026-06-01T11:00:00.000Z',
-  },
-});
-
+const book = { id: 'book/1', title: '雾港来信', enabled: true } as AdminBook;
+const stock: AudioInventoryItem = {
+  book_id: book.id, priority: 4, positions: [12, 348], focus_ordinal: 348, continuous_ready: 2, continuous_end: 350,
+  target: 3, allocated: 2, playable_ms: 62000, next_ordinal: 351, paused: false, reason: 'storage_full',
+  chapter_titles: { '12': '旧站台', '348': '远航日', '350': '古庙', '351': '选择', '352': '山顶', '353': '天亮' },
+};
+const analysis = { current: [348, 420], audio: [349, 350, 351, 421], analysis: [348, 349, 350, 351, 352, 353, 420, 421], ready: [348, 349, 350, 351, 352, 420] };
 afterEach(cleanup);
 
-test('shows per-book real states, distinguishes stale from unreported playback, and paginates', async () => {
-  const load = vi.fn(async ({ offset }: AdminBookTaskQuery): Promise<AdminBookTaskPage> => ({
-    books: offset === 0 ? [activeBook, staleBook, unreportedBook] : [],
-    next_offset: offset === 0 ? 30 : null,
-    checked_at: '2026-06-01T12:00:00.000Z',
-  }));
-  render(<AdminBookTaskBoard load={load} />);
-  const region = await screen.findByRole('region', { name: '按书统一任务' });
-  const table = within(region);
-
-  const active = await table.findByRole('row', { name: /雾港来信/ });
-  const activeCells = within(active);
-  expect(activeCells.getByText('分析中')).toBeTruthy();
-  expect(activeCells.getByText('分析进度 1 / 3 章')).toBeTruthy();
-  expect(activeCells.getByText('朗读补分析：分析已暂停 2 / 4 章')).toBeTruthy();
-  expect(activeCells.getByText('等待配音')).toBeTruthy();
-  expect(activeCells.getByText('后台合成中')).toBeTruthy();
-  expect(activeCells.getByText('自动补货')).toBeTruthy();
-  expect(activeCells.getByText('章节 1 / 2 · 片段 3 / 4')).toBeTruthy();
-  expect(activeCells.getByText('当前目录第 2 项')).toBeTruthy();
-  expect(activeCells.getByText('等待补货')).toBeTruthy();
-  expect(activeCells.getByText('共享音频存储空间不足。')).toBeTruthy();
-  expect(activeCells.getByText('即时合成中')).toBeTruthy();
-  expect(activeCells.getByText('活跃 1 路')).toBeTruthy();
-  expect(activeCells.getByText('正在播放')).toBeTruthy();
-  expect(activeCells.getByText('库存命中 1')).toBeTruthy();
-  expect(activeCells.getByRole('link', { name: '查看后台任务' }).getAttribute('href'))
-    .toBe('#audio-jobs/book%2F1/job%2F1');
-
-  const stale = table.getByRole('row', { name: /旧站台/ });
-  const staleCells = within(stale);
-  expect(staleCells.getByText('配音已过期')).toBeTruthy();
-  expect(staleCells.getByText('正文版本已变化，需要重新发布配音')).toBeTruthy();
-  expect(staleCells.getByText('补货已暂停')).toBeTruthy();
-  expect(staleCells.getByText('1 路合成租约或尝试已过期，等待恢复')).toBeTruthy();
-  expect(staleCells.getByText('最近播放上报已过期或断开')).toBeTruthy();
-  expect(staleCells.getAllByText('过期/断开').length).toBeGreaterThanOrEqual(3);
-
-  const unreported = table.getByRole('row', { name: /远航日/ });
-  const unreportedCells = within(unreported);
-  expect(unreportedCells.getByText('等待分析')).toBeTruthy();
-  expect(unreportedCells.getByText('配音已发布')).toBeTruthy();
-  expect(unreportedCells.getByText('正在播放 · 未上报')).toBeTruthy();
-  expect(unreportedCells.getByText('仅收到播放活动，质量明细未上报')).toBeTruthy();
-  expect(unreportedCells.getByText('库存充足')).toBeTruthy();
-
-  expect(load).toHaveBeenCalledWith({ book_id: undefined, limit: 30, offset: 0 });
-  fireEvent.click(table.getByRole('button', { name: '下一页' }));
-  await waitFor(() => expect(load).toHaveBeenLastCalledWith({ book_id: undefined, limit: 30, offset: 30 }));
-  expect(await table.findByText('暂无书籍任务状态。')).toBeTruthy();
+test('one card per book uses original titles and separate audio and analysis windows without showing scheduler details', async () => {
+  const adminAudioJobs = vi.fn();
+  const adminTaskBooks = vi.fn(async () => ({ books: [{ book_id: book.id, playback: { state: 'playing', activity_sessions: 1 },
+    immediate: { state: 'idle' }, cast: { state: 'ready' }, analysis: { job_id: 'a/1' }, synthesis: { state: 'running', job_id: 's/1' } }] }));
+  const api = { adminAudioInventory: async () => [stock], getAnalysisInventory: async () => analysis, adminAudioJobs, adminTaskBooks } as unknown as PrivateBookshelfApi;
+  render(<AdminAudioJobs api={api} books={[book]} />);
+  const card = await screen.findByRole('article', { name: book.title });
+  const fields = within(card);
+  expect(await fields.findByRole('link', { name: '天亮' })).toHaveProperty('hash', '#books/book%2F1/chapters/353/analysis');
+  expect(fields.getByRole('link', { name: '山顶' })).toHaveProperty('hash', '#books/book%2F1/chapters/352/analysis');
+  expect(fields.getByRole('link', { name: '远航日' })).toHaveProperty('hash', '#books/book%2F1/chapters/348/audio');
+  expect(fields.getByRole('link', { name: '古庙' })).toHaveProperty('hash', '#books/book%2F1/chapters/350/audio');
+  expect(fields.getByRole('link', { name: '选择' })).toHaveProperty('hash', '#books/book%2F1/chapters/351/audio');
+  expect(fields.getByText(/音频存储空间不足/)).toBeTruthy();
+  expect(fields.getByRole('link', { name: '范围补齐' })).toHaveProperty('hash', '#tasks/fill/book%2F1');
+  expect(fields.getByRole('link', { name: '全书分析' })).toHaveProperty('hash', '#tasks/analysis/book%2F1');
+  expect(adminTaskBooks).not.toHaveBeenCalled();
+  fireEvent.click(fields.getByText('收听与配音'));
+  expect(await fields.findByText(/正在播放/)).toBeTruthy();
+  expect(adminTaskBooks).toHaveBeenCalledExactlyOnceWith({ book_id: book.id, limit: 1, offset: 0 });
+  expect(fields.getByRole('link', { name: '查看人物分析' })).toHaveProperty('hash', '#tasks/detail/ai%3Aa%2F1');
+  expect(fields.getByRole('link', { name: '查看语音任务' })).toHaveProperty('hash', '#audio-jobs/book%2F1/s%2F1');
+  expect(fields.getByText('62 秒')).toBeTruthy();
+  expect(fields.getByRole('link', { name: '旧站台' })).toHaveProperty('hash', '#books/book%2F1/chapters/12/audio');
+  expect(fields.getByRole('link', { name: '人物与配音' })).toHaveProperty('hash', '#books/book%2F1/cast/stock');
+  expect(card.textContent).not.toMatch(/目录第|348|350|351|优先级|已分配|补货|租约|并发/);
+  expect(screen.getByRole('link', { name: '任务记录' })).toHaveProperty('hash', '#tasks');
+  expect(screen.queryByText(/历史任务|统一任务总览|AI 任务|范围定向补齐/)).toBeNull();
+  expect(adminAudioJobs).not.toHaveBeenCalled();
 });
 
-test('passes the selected book filter to the server query', async () => {
-  const load = vi.fn(async (): Promise<AdminBookTaskPage> => ({
-    books: [], next_offset: null, checked_at: '2026-06-01T12:00:00.000Z',
-  }));
-  render(<AdminBookTaskBoard load={load} bookId='book/2' />);
-  expect(await screen.findByText('暂无书籍任务状态。')).toBeTruthy();
-  expect(load).toHaveBeenCalledWith({ book_id: 'book/2', limit: 30, offset: 0 });
+test('pause and resume remain on the book and send exactly one authorized action each', async () => {
+  const fetchImpl = vi.fn<typeof fetch>(async (input, init) => {
+    const { pathname } = new URL(String(input));
+    if (pathname.endsWith('/analysis-inventory')) return Response.json(analysis);
+    if (pathname === '/api/admin/tts/inventory' && !init?.method) return Response.json({ inventory: [stock] });
+    if (init?.method === 'POST' && pathname.startsWith('/api/admin/tts/inventory/book%2F1/')) {
+      return Response.json({ inventory: [{ ...stock, paused: pathname.endsWith('/pause') }] });
+    }
+    throw new Error('Unexpected request');
+  });
+  const api = new PrivateBookshelfApi({ host: { baseUrl: 'https://books.example' }, session: () => null, fetchImpl });
+  render(<AdminBookTaskBoard api={api} books={[book]} />);
+  const pause = await screen.findByRole('button', { name: '暂停库存' });
+  fireEvent.click(pause);
+  fireEvent.click(pause);
+  expect(await screen.findByText('库存已暂停')).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: '恢复库存' }));
+  expect(await screen.findByRole('button', { name: '暂停库存' })).toBeTruthy();
+  expect(fetchImpl.mock.calls.filter(([, init]) => init?.method === 'POST').map(([url]) => new URL(String(url)).pathname))
+    .toEqual(['/api/admin/tts/inventory/book%2F1/pause', '/api/admin/tts/inventory/book%2F1/resume']);
+});
+
+test('satisfied targets, zero metrics and unavailable books do not add rows, while missing stock still allows analysis', async () => {
+  const first = { ...stock, reason: null, positions: [], focus_ordinal: null, continuous_end: 1, continuous_ready: 0,
+    playable_ms: 0, next_ordinal: null, chapter_titles: { 1: '序章' } };
+  const api = { adminAudioInventory: async () => [first, { ...stock, book_id: 'deleted' }],
+    getAnalysisInventory: async () => ({ ready: [1], audio: [1], analysis: [1] }) } as unknown as PrivateBookshelfApi;
+  render(<AdminBookTaskBoard api={api} books={[book, { ...book, id: 'b', title: '新书' }]} />);
+  await waitFor(() => expect(screen.getAllByRole('article')).toHaveLength(2));
+  const card = within(screen.getByRole('article', { name: book.title }));
+  expect(await card.findByText('分析已备至')).toBeTruthy();
+  expect(card.getByText('尚未收听')).toBeTruthy();
+  expect(card.queryByText(/音频目标|分析目标|0 秒|0 章/)).toBeNull();
+  const other = within(screen.getByRole('article', { name: '新书' }));
+  expect(other.getByRole('button', { name: '暂停库存' })).toHaveProperty('disabled', true);
+  expect(other.getByRole('link', { name: '全书分析' })).toHaveProperty('hash', '#tasks/analysis/b');
+});
+
+test('returning from a cast page restores the desktop inventory page without loading every book', async () => {
+  const books = Array.from({ length: 33 }, (_, i) => ({ ...book, id: `b${i}`, title: `书目 ${i + 1}` }));
+  const getAnalysisInventory = vi.fn(async () => ({ ready: [], analysis: [], audio: [] }));
+  const api = { adminAudioInventory: async () => [], getAnalysisInventory } as unknown as PrivateBookshelfApi;
+  const view = render(<AdminBookTaskBoard api={api} books={books} />);
+  fireEvent.click(await screen.findByRole('button', { name: '下一页' }));
+  expect(await screen.findByRole('article', { name: '书目 33' })).toBeTruthy();
+  expect(getAnalysisInventory.mock.calls.length).toBeLessThan(33);
+  view.unmount();
+  render(<AdminBookTaskBoard api={api} books={books} />);
+  expect(await screen.findByRole('article', { name: '书目 33' })).toBeTruthy();
+  expect(screen.queryByRole('article', { name: '书目 1' })).toBeNull();
+});
+
+test('a scoped inventory reads only the selected book and blocks pause when delisted', async () => {
+  const getAnalysisInventory = vi.fn(async () => analysis);
+  const api = { adminAudioInventory: async () => [stock], getAnalysisInventory } as unknown as PrivateBookshelfApi;
+  render(<AdminAudioJobs api={api} initialBookId={book.id} books={[{ ...book, enabled: false }, { ...book, id: 'other', title: '其他书' }]} />);
+  expect(await screen.findByText('已下架')).toBeTruthy();
+  expect(screen.getByRole('button', { name: '暂停库存' })).toHaveProperty('disabled', true);
+  expect(screen.queryByText('其他书')).toBeNull();
+  expect(getAnalysisInventory).toHaveBeenCalledExactlyOnceWith(book.id);
 });

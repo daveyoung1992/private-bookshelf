@@ -1,10 +1,12 @@
 import { createHash } from 'node:crypto';
-import { buildSsml, rateToSsml, renderSsmlParts, type SpeechPart } from './ssml.ts';
+import { buildSsml, rateToSsml, renderProsody, renderSsmlParts, type SpeechPart } from './ssml.ts';
+import { normalizeExpression, type Expression } from './expression.ts';
+import { azureExpressionStyle, expressionSsmlRate, fishExpressionText, mapExpression } from './expression-mapping.ts';
 import type { ProviderVoice } from '../types.ts';
 import { validateReading } from '../analysis/reading-hints.ts';
 
 export type ReadingMark = { start: number; end: number; original: string; pinyin: string[]; replacement: string | null };
-export type SpeechReading = { start: number; marks: readonly ReadingMark[] };
+export type SpeechReading = { start: number; marks: readonly ReadingMark[]; expression?: Expression; softenExclamations?: true };
 export type SpeechInput = { text: string; rate: number; format: string; reading?: SpeechReading };
 export type SpeechProvider = 'azure' | 'fish' | 'speechify' | 'qwen' | 'mock';
 export type PronunciationMode = 'azure-ipa' | 'fish-pinyin' | 'speechify-sub';
@@ -33,6 +35,7 @@ export type Prepared = {
   requestBytes: number;
   estimates: Estimate[];
   appliedDigest: string;
+  appliedExpression?: Expression;
   renderDigest: string;
   modelKey: string;
   unresolved: number[];
@@ -56,6 +59,11 @@ const MANDARIN_IPA = new Map([
 
 export function speechModel(provider: string, model?: string): string {
   return model ?? (provider === 'fish' ? 's3-pro-free' : provider === 'speechify' ? 'simba-3.5' : 'default');
+}
+
+/** Candidate-specific expression at the shared synthesis rate (1). */
+export function appliedExpression(target: SpeechTarget, expression?: Expression): Expression | undefined {
+  return mapExpression(target, speechModel(target.provider, target.model), expression);
 }
 
 function digest(value: unknown): string {
@@ -95,7 +103,10 @@ function checkedMarks(input: SpeechInput): readonly ReadingMark[] {
 }
 
 function isolateFishText(text: string): string {
-  return text.replaceAll('<|', '＜|').replaceAll('|>', '|＞');
+  // Escape delimiters before inserting trusted cues or phoneme markers. Use punctuation
+  // that remains distinct from command delimiters even after Unicode NFKC normalization.
+  return text.replace(/[\[［﹇]/gu, '〔').replace(/[\]］﹈]/gu, '〕')
+    .replace(/[<＜﹤]/gu, '〈').replace(/[>＞﹥]/gu, '〉');
 }
 
 function markedPart(mark: ReadingMark, provider: string, mode: PronunciationMode | undefined, replace: boolean): SpeechPart | undefined {
@@ -116,17 +127,20 @@ function markedPart(mark: ReadingMark, provider: string, mode: PronunciationMode
 }
 
 function encodeSpeech(provider: string, model: string, voice: SpeechTarget['voice'], input: SpeechInput,
-  parts: readonly SpeechPart[], text: string,
+  parts: readonly SpeechPart[], text: string, expression?: Expression,
 ): Prepared['payload'] {
   switch (provider) {
     case 'azure':
-      return { kind: 'ssml', xml: buildSsml(parts, { voiceName: voice.providerVoiceId, language: voice.language, rate: rateToSsml(input.rate) }) };
+      return { kind: 'ssml', xml: buildSsml(parts, { voiceName: voice.providerVoiceId, language: voice.language,
+        rate: expressionSsmlRate(input.rate, expression), volume: expression?.volume, style: azureExpressionStyle(expression) }) };
     case 'fish':
       return { kind: 'json', body: JSON.stringify({ text, format: 'wav', sample_rate: TTS_WAV_SAMPLE_RATE,
         prosody: { speed: input.rate }, ...(voice.providerVoiceId === 'fish-default' ? {} : { reference_id: voice.providerVoiceId }) }) };
     case 'speechify': {
       const escaped = renderSsmlParts(parts, (value) => value.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;'));
-      const ssml = `<speak><prosody rate="${rateToSsml(input.rate)}">${escaped}</prosody></speak>`;
+      const ssml = `<speak>${renderProsody(escaped, {
+        rate: expressionSsmlRate(input.rate, expression), volume: expression?.volume,
+      })}</speak>`;
       return { kind: 'json', body: JSON.stringify({ input: ssml, voice_id: voice.providerVoiceId, model, audio_format: 'wav' }) };
     }
     case 'qwen':
@@ -150,6 +164,15 @@ function estimatesFor(target: SpeechTarget, chars: number, bytes: number): Estim
   return estimates;
 }
 
+// Keep sentence boundaries while removing emphatic punctuation from expressive dialogue.
+// Apply only to literal spans after original pronunciation offsets have been resolved.
+function softenPunctuation(text: string) {
+  return text.replace(/[!！?？。.…]+/gu, run => {
+    const rest = run.replace(/[!！]/gu, '');
+    return rest || (run.includes('！') ? '。' : '.');
+  });
+}
+
 /** Pure preparation. A null result denotes a stable length limit for this candidate. */
 export function prepareSpeech(target: SpeechTarget, input: SpeechInput): Prepared | null {
   const originalChars = [...input.text].length;
@@ -157,6 +180,12 @@ export function prepareSpeech(target: SpeechTarget, input: SpeechInput): Prepare
   const { provider, voice } = target;
   const model = speechModel(provider, target.model);
   const mode = nativeMode(target, model);
+  let expression = appliedExpression(target, input.reading?.expression);
+  // SSML rounds and bounds the effective speed. At a saturated rate there may be no change.
+  if (provider !== 'fish' && expression?.speed && expressionSsmlRate(input.rate, expression) === rateToSsml(input.rate)) {
+    delete expression.speed;
+    expression = normalizeExpression(expression);
+  }
   const identity = [ADAPTER_VERSION, provider, model, voice.language, voice.providerVoiceId];
   const modelKey = digest(identity);
   const marks = checkedMarks(input);
@@ -167,7 +196,10 @@ export function prepareSpeech(target: SpeechTarget, input: SpeechInput): Prepare
     const applied = [];
     const unresolved: number[] = [];
     let cursor = 0;
-    const literal = provider === 'fish' ? isolateFishText : (text: string) => text;
+    const literal = (text: string) => {
+      if (input.reading?.softenExclamations && input.reading.expression) text = softenPunctuation(text);
+      return provider === 'fish' ? isolateFishText(text) : text;
+    };
     for (const mark of marks) {
       parts.push({ text: literal(input.text.slice(cursor, mark.start - start)) });
       const part = markedPart(mark, provider, stage === 'native' ? mode : undefined, stage !== 'original');
@@ -177,15 +209,18 @@ export function prepareSpeech(target: SpeechTarget, input: SpeechInput): Prepare
       cursor = mark.end - start;
     }
     parts.push({ text: literal(input.text.slice(cursor)) });
-    const text = parts.map((part) => part.text).join('');
+    const rendered = parts.map((part) => part.text).join('');
+    const text = provider === 'fish' ? fishExpressionText(rendered, expression) : rendered;
     const renderedChars = [...text].length;
     if (renderedChars > (target.maxRenderedChars ?? Infinity)) continue;
-    const payload = encodeSpeech(provider, model, voice, input, parts, text);
+    const payload = encodeSpeech(provider, model, voice, input, parts, text, expression);
     const requestBytes = payload.kind === 'json' ? Buffer.byteLength(payload.body) :
       payload.kind === 'ssml' ? Buffer.byteLength(payload.xml) : 0;
     if (requestBytes > (target.maxRequestBytes ?? Infinity)) continue;
     return { provider, model, format: input.format, payload, originalChars, requestBytes, unresolved, modelKey,
-      estimates: estimatesFor(target, renderedChars, requestBytes), appliedDigest: digest(applied),
+      estimates: estimatesFor(target, renderedChars, requestBytes),
+      ...(expression ? { appliedExpression: expression } : {}),
+      appliedDigest: digest(expression ? [applied, expression] : applied),
       renderDigest: digest([identity, input.format, payload.kind === 'mock' ? [text, input.rate] : payload]) };
   }
   return null;

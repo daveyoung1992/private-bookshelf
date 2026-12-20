@@ -431,6 +431,11 @@ test('legacy shared audio without a manifest is registered once and survives res
     (id, book_id, content_version, cast_revision_id, chapter_ordinal, expected, reclaimed)
     VALUES (?, ?, ?, ?, 1, NULL, 0)`)
     .run(legacyChapter, book.id, book.contentVersion ?? 1, castId);
+  const storage = new SharedAudio(first.db, env.PBS_DB_PATH, { minimumFreeBytes: 0 });
+  const key = { book_id: book.id, content_version: book.contentVersion ?? 1, cast_revision_id: castId,
+    chapter_ordinal: 1, source: 'text' as const, start: 0, end: 6 };
+  assert.ok(storage.putImmediate(key, { audio: buildSineWav({ sampleRate: 24000, durationMs: 80, frequencyHz: 440 }),
+    contentType: 'audio/wav', actualVoiceId: 'narrator', provider: 'qwen', roleKey: 'null' }));
   await stop(first);
 
   const snapshot = (app: TestApp) => ({
@@ -471,4 +476,13 @@ test('legacy shared audio without a manifest is registered once and survives res
   const third = await open();
   assert.deepEqual(snapshot(third), migrated, 'opening the same database again must not duplicate migration rows');
   assert.equal(listTtsAttemptUsage(third.db).summary.requests, 0);
+
+  // A new cast can inherit legacy inventory even after startup migration has finished.
+  const next = third.bookCast.saveDraft(book.id, { content_version: key.content_version, analysis_revision_id: revision.id,
+    narration_voice_id: 'narrator', fallback: 'sentence' }, {publish:true});
+  const inherited = snapshot(third);
+  assert.ok(inherited.manifests.some(m => m.cast_revision_id === next.cast_revision_id && m.state === 'active'));
+  await stop(third);
+  const fourth = await open();
+  assert.deepEqual(snapshot(fourth), inherited, 'restarting cannot change the preceding manifest of a pending diff');
 });

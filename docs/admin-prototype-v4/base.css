@@ -1,0 +1,288 @@
+main {
+  outline: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+main > *,
+section,
+.box,
+.line > * {
+  min-width: 0;
+}
+.reviewbar,
+.bookrow,
+.range,
+.fast {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.reviewbar {
+  border-bottom: 1px solid var(--line);
+  margin-top: -10px;
+}
+.reviewbar button {
+  font-size: 13px;
+  color: var(--muted);
+  padding: 0;
+}
+.toast {
+  position: fixed;
+  z-index: 9;
+  bottom: calc(80px + env(safe-area-inset-bottom));
+  left: 50%;
+  transform: translateX(-50%);
+  width: max-content;
+  max-width: 92vw;
+  border-radius: 12px;
+  background: #163b34;
+  color: #fff;
+  padding: 11px 18px;
+  pointer-events: none;
+}
+.chips {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.chips button {
+  border: 1px solid var(--line);
+}
+.chips button[aria-pressed="true"] {
+  color: #135e47;
+  background: #e4f3eb;
+}
+.bookrow {
+  border-bottom: 1px solid var(--line);
+  padding: 10px 14px;
+}
+.bookrow:last-child {
+  border: none;
+}
+.bookrow button:first-child {
+  flex: 1;
+  justify-content: start;
+  text-align: left;
+  gap: 17px;
+  padding: 6px;
+}
+.bookrow button:last-child {
+  min-width: 44px;
+  color: var(--muted);
+}
+.bookrow small {
+  margin-top: 4px;
+}
+.cover {
+  flex-shrink: 0;
+}
+.audit p {
+  font-size: 14px;
+  margin-top: 8px;
+}
+.audit button {
+  padding: 0;
+  color: var(--green);
+  font-size: 17px;
+}
+.chapters button {
+  grid-template-columns: 1fr 64px;
+  padding: 14px 18px;
+}
+.chapters {
+  max-height: calc(100dvh - 410px);
+}
+.directory > .spread {
+  padding: 5px 10px;
+  border-top: 1px solid var(--line);
+}
+.directory > .spread button {
+  color: var(--green);
+}
+.directory .pad {
+  gap: 6px;
+}
+.bookbar {
+  justify-content: space-between;
+}
+.bookbar button {
+  padding-left: 0;
+  color: var(--green);
+  white-space: nowrap;
+}
+.bookbar strong {
+  text-align: right;
+}
+.detail > .spread h2 {
+  font-size: 21px;
+}
+.detail .line {
+  flex: none;
+}
+.detail .player + .primary {
+  margin-top: 0;
+}
+.range,
+.fast button {
+  background: #edf3ef;
+}
+.range span {
+  margin-left: auto;
+  color: var(--green);
+}
+.fast button {
+  flex: 1;
+  padding: 0 3px;
+}
+.sheet {
+  overflow-wrap: anywhere;
+}
+.sheet label input,
+.sheet label select,
+main label:not(.search) > input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
+main label > textarea,
+main label > select {
+  display: block;
+  width: 100%;
+  border-radius: 8px;
+  padding: 10px;
+  border: 1px solid #c9d4ce;
+  min-height: 44px;
+  background: white;
+  font-size: 16px;
+  margin: 5px 0;
+}
+.sheet .tabs {
+  gap: 3px;
+}
+.sheet .tabs button {
+  flex: 1;
+  padding: 0 2px;
+}
+.reviewbar + header {
+  gap: 5px;
+}
+.sheet label,
+main label {
+  min-width: 0;
+}
+main button,
+main input,
+main select,
+main textarea {
+  max-width: 100%;
+}
+main button {
+  overflow-wrap: anywhere;
+}
+.rail button {
+  min-width: 0;
+}
+.spread:has(> input) {
+  flex-wrap: wrap;
+}
+main .tabs {
+  flex-wrap: wrap;
+}
+.detail > .tabs {
+  flex-wrap: nowrap;
+}
+.spread button svg {
+  flex-shrink: 0;
+}
+.sheet .spread > button {
+  flex: none;
+}
+main h1 {
+  line-height: 1.3;
+}
+.box > .row span {
+  min-width: 0;
+}
+@media (max-width: 879px) {
+  main {
+    gap: 12px;
+    padding-bottom: calc(95px + env(safe-area-inset-bottom));
+  }
+  .bookrow {
+    padding: 9px;
+  }
+  .reviewbar {
+    margin: 0;
+  }
+  .bookrow button:first-child {
+    gap: 12px;
+  }
+  .detail > .spread h2 {
+    font-size: 18px;
+  }
+  .chapters {
+    max-height: calc(100dvh - 411px);
+    min-height: 174px;
+  }
+  .sheet {
+    max-height: 92dvh;
+  }
+  .sheet .tabs button {
+    min-width: 0;
+  }
+  .box.pad {
+    padding: 14px;
+  }
+  header h1 {
+    font-size: 23px;
+  }
+  .hint {
+    flex-wrap: wrap;
+  }
+  .detail {
+    gap: 12px;
+  }
+  .detail .tabs button {
+    min-width: 0;
+  }
+  .reviewbar small {
+    font-size: 12px;
+  }
+  .player {
+    padding: 14px;
+  }
+  .player .spread:last-child small {
+    font-size: 12px;
+  }
+  .chapters button {
+    padding: 14px 12px;
+  }
+  .tools {
+    flex-wrap: wrap;
+  }
+}
+@media (max-height: 720px) and (max-width: 879px) {
+  main {
+    gap: 7px;
+    padding-top: 5px;
+  }
+  .detail {
+    padding: 10px;
+    gap: 9px;
+  }
+  .player {
+    padding: 12px 12px 4px;
+  }
+  .transport {
+    margin-top: 8px;
+  }
+  .bookbar button {
+    min-height: 40px;
+  }
+  .sheet {
+    gap: 9px;
+  }
+  .bookrow .cover {
+    height: 73px;
+  }
+  .chapters {
+    max-height: calc(100dvh - 367px);
+  }
+}

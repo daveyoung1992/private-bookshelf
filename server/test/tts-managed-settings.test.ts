@@ -69,16 +69,6 @@ test('provider metering and pronunciation opt-in are scoped to the configured ac
 
 test("managed TTS requires an explicit catalog and an empty catalog is authoritative", () => {
   using db = new DatabaseSync(":memory:");
-  const legacy = new ManagedTtsSettings(db, { PBS_TTS_PROVIDER: "mock" });
-  assert.equal(legacy.managed, false);
-  assert.deepEqual(legacy.accounts(), []);
-  assert.deepEqual(legacy.listGroups(), []);
-  assert.deepEqual(legacy.publicVoices(), []);
-  assert.equal(legacy.resolveTarget(mockVoice.id), null);
-  assert.equal(legacy.checkBookAccess("book-a", mock.id), false);
-  assert.throws(() => legacy.createGroup(groupInput), status(404));
-  assert.equal(db.prepare("SELECT COUNT(*) AS count FROM sqlite_schema").get()?.count, 0);
-
   const empty = new ManagedTtsSettings(db, env([]));
   assert.equal(empty.managed, true);
   assert.deepEqual(empty.publicVoices(), []);

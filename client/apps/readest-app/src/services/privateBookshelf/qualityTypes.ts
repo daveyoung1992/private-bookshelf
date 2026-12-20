@@ -61,7 +61,8 @@ export type QualitySession = {
   local_buffer_ms: number | null; server_buffer_ms: number | null; min_buffer_ms: number | null;
 };
 export type QualityIncident = QualityEvent & {
-  session_id: string; chapter_ordinal: number; book_id: string; book_title: string; username: string; at: string;
+  session_id: string; chapter_ordinal: number; chapter_title: string;
+  book_id: string; book_title: string; username: string; at: string; reviewed_at?: string | null;
   mode: QualityMode; source: QualitySource; confidence: 'observed' | 'inferred' | 'unknown';
   server_ms?: number; queue_ms?: number; synthesis_ms?: number; attempt_ids?: string[]; account_id?: string;
 };

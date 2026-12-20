@@ -1,0 +1,54 @@
+.vcast {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px;
+  overflow-wrap: anywhere;
+}
+.vcast header,
+.vcast .pair .spread {
+  flex-wrap: wrap;
+}
+.vcast .search {
+  min-height: 48px;
+}
+.vcast .vlist {
+  padding: 0 16px;
+}
+.vcast .vlist .spread {
+  min-height: 74px;
+  border-bottom: 1px solid var(--line);
+}
+.vcast .vlist .spread:last-child,
+.vcast .vlist .row {
+  border: 0;
+}
+.vcast .vlist .spread > :first-child {
+  flex: 1;
+  min-width: 0;
+}
+.vcast .vlist .text {
+  padding: 0 5px;
+  flex: none;
+}
+.vcast .selection i {
+  height: 3px;
+  background: var(--green);
+  transform-origin: left;
+  animation: vcast-play 4s linear;
+}
+@keyframes vcast-play {
+  from {
+    transform: scaleX(0);
+  }
+}
+@media (max-width: 420px) {
+  .vcast .vlist {
+    padding: 0 10px;
+  }
+  .vcast .row {
+    gap: 7px;
+  }
+  .vcast .vlist .row > svg:last-child {
+    display: none;
+  }
+}

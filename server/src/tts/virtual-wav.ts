@@ -30,6 +30,8 @@ const MAX_DATA_BYTES = 0xff_ff_ff_da;
 export type WavDataRange = {
   offset: number;
   length: number;
+  /** Synthetic silence belongs to the plan. Source offsets and lengths stay physical. */
+  pause_after_ms?: number;
 };
 
 export type WavSlice = {
@@ -144,6 +146,14 @@ function buildHeader(dataLength: number): Buffer {
   return header;
 }
 
+/** Preview the exact playback padding without touching the provider response or inventory. */
+export function withPlaybackPause(audio: Buffer, pauseAfterMs?: number): Buffer {
+  if (!pauseAfterMs) return audio;
+  const wav = virtualWav([{ ...indexWav(audio), pause_after_ms: pauseAfterMs }]);
+  return Buffer.concat(Array.from(wav.slices(0, wav.byteLength), slice =>
+    Buffer.isBuffer(slice) ? slice : audio.subarray(slice.start, slice.end)));
+}
+
 /**
  * Build a virtual WAV from source data ranges. Audio bytes are never copied;
  * `slices` emits descriptors that can be served with ranged reads against the
@@ -163,7 +173,12 @@ export function virtualWav(parts: WavDataRange[]): VirtualWav {
     if (!part || typeof part !== 'object') {
       throw new TypeError(`invalid WAV part ${index}: expected an object`);
     }
-    const { offset, length } = part as WavDataRange;
+    const { offset, length, pause_after_ms = 0 } = part as WavDataRange;
+    assertInteger(pause_after_ms, 'pause', 600);
+    if (pause_after_ms !== 0 && pause_after_ms !== 200 && pause_after_ms !== 600) {
+      throw new RangeError(`invalid virtual WAV pause: ${pause_after_ms}`);
+    }
+    const padding = pause_after_ms * BYTES_PER_MS;
     if (typeof offset !== 'number' || !Number.isSafeInteger(offset) || offset < 0) {
       throw new RangeError(`invalid WAV part ${index}: offset ${String(offset)}`);
     }
@@ -176,12 +191,12 @@ export function virtualWav(parts: WavDataRange[]): VirtualWav {
     if (length % BLOCK_ALIGN !== 0) {
       throw new RangeError(`invalid WAV part ${index}: length is not 16-bit mono aligned`);
     }
-    if (dataLength + length > MAX_DATA_BYTES) {
+    if (dataLength + length + padding > MAX_DATA_BYTES) {
       throw new RangeError('virtual WAV exceeds the RIFF uint32 size limit');
     }
     ranges.push({ offset, length });
     starts.push(dataLength);
-    dataLength += length;
+    dataLength += length + padding;
     ends.push(dataLength);
   }
 
@@ -232,6 +247,8 @@ export function virtualWav(parts: WavDataRange[]): VirtualWav {
             end: part.offset + (to - partStart),
           };
         }
+        const silence = Math.min(bodyEnd, ends[index]!) - Math.max(bodyStart, partEnd);
+        if (silence > 0) yield Buffer.alloc(silence);
         index++;
       }
     })();

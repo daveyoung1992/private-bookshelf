@@ -9,11 +9,6 @@ export type Config = {
   adminUsername: string;
   adminPassword: string;
   sourceUrl: string;
-  ttsProvider: "disabled" | "mock" | "azure" | "qwen";
-  qwenUrl: string;
-  qwenToken: string;
-  azureSpeechKey: string;
-  azureSpeechRegion: string;
   ttsMonthlyCharLimit: number;
   analyzerVersion: string;
   /** Explicit allowlist of browser origins allowed to call this API. */
@@ -38,10 +33,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     throw new Error('PBS_DEMO_MODE must be 0 or 1');
   }
   const demoMode = configuredDemoMode ? configuredDemoMode === '1' : dbPath === ':memory:';
-  const provider = env.PBS_TTS_PROVIDER?.trim() || (demoMode ? 'mock' : 'disabled');
-  if (provider !== 'disabled' && provider !== 'mock' && provider !== 'azure' && provider !== 'qwen') {
-    throw new Error('PBS_TTS_PROVIDER must be disabled, mock, azure or qwen');
-  }
   const config: Config = {
     host: env.HOST?.trim() || "127.0.0.1",
     port: num("PORT", 8787),
@@ -50,11 +41,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     adminUsername: env.PBS_ADMIN_USERNAME?.trim() || "admin",
     adminPassword: env.PBS_ADMIN_PASSWORD || (demoMode ? 'dev-admin-change-me' : ''),
     sourceUrl: env.PBS_SOURCE_URL?.trim() || "",
-    ttsProvider: provider,
-    qwenUrl: env.PBS_QWEN_URL?.trim().replace(/\/+$/, '') || '',
-    qwenToken: env.PBS_QWEN_TOKEN?.trim() || '',
-    azureSpeechKey: env.PBS_AZURE_SPEECH_KEY?.trim() || "",
-    azureSpeechRegion: env.PBS_AZURE_SPEECH_REGION?.trim() || "",
     ttsMonthlyCharLimit: num("PBS_TTS_MONTHLY_CHAR_LIMIT", 0),
     analyzerVersion: env.PBS_ANALYZER_VERSION?.trim() || "rules-1",
     corsOrigins,
@@ -64,18 +50,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       return ip;
     }),
   };
-  if (provider === "azure" && (!config.azureSpeechKey || !config.azureSpeechRegion)) {
-    throw new Error(
-      "PBS_TTS_PROVIDER=azure requires PBS_AZURE_SPEECH_KEY and PBS_AZURE_SPEECH_REGION",
-    );
-  }
-  if (provider === 'qwen') {
-    const endpoint = URL.canParse(config.qwenUrl) ? new URL(config.qwenUrl) : null;
-    if (!config.qwenToken || !endpoint || !['http:', 'https:'].includes(endpoint.protocol) ||
-        endpoint.username || endpoint.search || endpoint.hash || endpoint.href.includes('@')) {
-      throw new Error('Qwen requires PBS_QWEN_TOKEN and a valid PBS_QWEN_URL');
-    }
-  }
   return config;
 }
 

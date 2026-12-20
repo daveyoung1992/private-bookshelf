@@ -86,6 +86,22 @@ test('chapter audio inventory includes never-generated chapters and paginates th
   assert.deepEqual(result.chapters.at(-1), {
     chapter_ordinal: 1000, title: '第 1000 章', status: 'empty', segments: 0, expected_segments: null, bytes: 0,
   });
+  const searched = await app.request(`${endpoint}?${new URLSearchParams({ q: '第１４７ 章', status: 'empty', per_page: '1' })}`, auth(admin));
+  assert.equal(searched.status, 200);
+  const found = await searched.json();
+  assert.equal(found.total_chapters, 1000);
+  assert.equal(found.filtered_total, 1);
+  assert.equal(found.per_page, 1);
+  assert.deepEqual(found.chapters.map((row: { chapter_ordinal: number }) => row.chapter_ordinal), [147]);
+  const digits = await (await app.request(`${endpoint}?q=147`, auth(admin))).json();
+  assert.deepEqual(digits.chapters, found.chapters);
+  const next = await (await app.request(`${endpoint}?q=14&per_page=2&page=2`, auth(admin))).json();
+  assert.equal(next.filtered_total, 20);
+  assert.deepEqual(next.chapters.map((row: { chapter_ordinal: number }) => row.chapter_ordinal), [140, 141]);
+  assert.equal((await app.request(`${endpoint}?per_page=101`, auth(admin))).status, 400);
+  app.db.prepare('UPDATE chapters SET title=? WHERE book_id=? AND ordinal=?').run('　 ', book.id, 147);
+  const legacyTitle = await (await app.request(`${endpoint}?q=第147章`, auth(admin))).json();
+  assert.equal(legacyTitle.chapters[0].title, '第 147 章');
   const regeneration = `/api/admin/tts/books/${book.id}/cast/regeneration`;
   const regenerationInput = { start: 1, end: 1000, expected_cast_revision_id: 'missing' };
   assert.equal((await app.request(regeneration, auth(member, jsonBody({ ...regenerationInput, confirm: true })))).status, 403);

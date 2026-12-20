@@ -1,6 +1,10 @@
-import { useState } from 'react';
-import type { AdminBook, BookCategory, BookGroup } from '@/services/privateBookshelf';
-import { AdminEmpty, AdminTable, AdminTitle, BookPicker, ConfirmAction, type AdminMutation } from './AdminUi';
+import { Button, Input } from '@headlessui/react';
+import { Folder, FolderPlus, Users } from 'lucide-react';
+import { useRef, useState } from 'react';
+import type { AdminBook, AdminUser, BookCategory, BookGroup, PrivateBookshelfApi } from '@/services/privateBookshelf';
+import { AdminEmpty, ConfirmAction, matchesSearch, useAdminPage, type AdminMutation } from './AdminUi';
+import { LibraryAction, LibraryOptions, LibraryPage } from './AdminLibraryUi';
+import { accessSettings } from './AdminMembers';
 
 export function groupHref(id: string) { return `#collections/groups/${encodeURIComponent(id)}`; }
 
@@ -10,108 +14,208 @@ type CategoryActions = {
   remove: (id: string) => Promise<unknown>;
 };
 
-export function AdminCollections({ books, categories, groups, categoryActions, busy, mutate }: {
-  books: AdminBook[];
-  categories: BookCategory[];
-  groups: BookGroup[];
-  categoryActions: CategoryActions;
-  busy: boolean;
-  mutate: AdminMutation;
-}) {
-  const [editCategory, setEditCategory] = useState<BookCategory | 'new' | null>(null);
-  const categoryCounts = new Map<string, number>();
-  for (const book of books) {
-    if (book.category_id) categoryCounts.set(book.category_id, (categoryCounts.get(book.category_id) ?? 0) + 1);
-  }
-  return <>
-    <AdminTitle title='分类与分组' description='分类用于浏览和筛选，书籍分组用于分配成员权限。'
-      actions={<a className='pbs-admin-button' href='#books'>返回书库</a>} />
-    <div className='pbs-admin-grid'>
-      <section className='pbs-admin-panel pbs-admin-stack'>
-        <div className='pbs-admin-toolbar'><h2>分类</h2>
-          <button type='button' className='pbs-admin-button' disabled={busy} onClick={() => setEditCategory('new')}>新增分类</button>
-        </div>
-        {editCategory && <form className='pbs-admin-inset pbs-admin-stack' key={editCategory === 'new' ? 'new' : editCategory.id}
-          onSubmit={async (event) => {
-            event.preventDefault();
-            const name = String(new FormData(event.currentTarget).get('name') ?? '').trim();
-            if (!name) return;
-            const saved = editCategory === 'new'
-              ? await mutate(() => categoryActions.create({ name }), '分类已创建。')
-              : await mutate(() => categoryActions.update(editCategory.id, { name }), '分类已保存。');
-            if (saved) setEditCategory(null);
-          }}>
-          <fieldset disabled={busy} className='pbs-admin-stack'>
-            <label className='pbs-admin-field'>分类名称<input name='name' required maxLength={100}
-              defaultValue={editCategory === 'new' ? '' : editCategory.name} /></label>
-            <div className='pbs-admin-actions'>
-              <button type='submit' className='pbs-admin-button primary'>保存分类</button>
-              <button type='button' className='pbs-admin-button' onClick={() => setEditCategory(null)}>取消</button>
-            </div>
-          </fieldset>
-        </form>}
-        {categories.length ? <AdminTable headings={['名称', '书籍数', '操作']}>
-          {categories.map((category) => <tr key={category.id}>
-            <td>{category.name}</td><td>{categoryCounts.get(category.id) ?? 0}</td>
-            <td><div className='pbs-admin-actions'>
-              <button type='button' className='pbs-admin-button' disabled={busy} aria-label={`编辑分类 ${category.name}`}
-                onClick={() => setEditCategory(category)}>编辑</button>
-              <ConfirmAction label='删除分类' confirm='确认删除分类' disabled={busy} onConfirm={async () => {
-                const removed = await mutate(() => categoryActions.remove(category.id), '分类已删除。');
-                if (removed && editCategory !== 'new' && editCategory?.id === category.id) setEditCategory(null);
-                return removed;
-              }}>删除分类「{category.name}」后，现有书籍将变为未分类。</ConfirmAction>
-            </div></td>
-          </tr>)}
-        </AdminTable> : <AdminEmpty>暂无分类。新建后可在书籍资料中选用。</AdminEmpty>}
-      </section>
-      <section className='pbs-admin-panel pbs-admin-stack'>
-        <div className='pbs-admin-toolbar'><h2>书籍分组</h2>
-          <a className='pbs-admin-button primary' href='#new-group'>新增分组</a>
-        </div>
-        {groups.length ? <AdminTable headings={['名称', '书籍数', '操作']}>
-          {groups.map((group) => <tr key={group.id}>
-            <td><a href={groupHref(group.id)}>{group.name}</a></td><td>{group.book_ids.length}</td>
-            <td><a href={groupHref(group.id)} className='pbs-admin-button' aria-label={`管理分组 ${group.name}`}>管理</a></td>
-          </tr>)}
-        </AdminTable> : <AdminEmpty>暂无书籍分组。新建后可分配给成员。</AdminEmpty>}
-      </section>
-    </div>
-  </>;
+function eligible(user: AdminUser) {
+  return user.role === 'member' && accessSettings(user).access_scope === 'selected';
 }
 
-export function GroupDetail({ group, granteeCount, books, busy, save, remove }: {
-  group?: BookGroup;
-  granteeCount: number;
-  books: AdminBook[];
-  busy: boolean;
-  save: (input: { name: string; book_ids: string[] }) => void;
-  remove?: () => Promise<boolean>;
+function CategoryEditor({ category, categories, categoryActions, busy, mutate, back }: {
+  category?: BookCategory; categories: BookCategory[]; categoryActions: CategoryActions;
+  busy: boolean; mutate: AdminMutation; back: () => void;
 }) {
-  const [selected, setSelected] = useState(group?.book_ids ?? []);
-  return <>
-    <AdminTitle title={group?.name ?? '新增书籍分组'} description='分组中的书籍可通过成员权限统一分配。'
-      actions={<a href='#collections' className='pbs-admin-button'>返回分类与分组</a>} />
-    <div className='pbs-admin-grid detail'>
-      <form className='pbs-admin-panel pbs-admin-stack' onSubmit={(event) => {
-        event.preventDefault();
-        const name = String(new FormData(event.currentTarget).get('name') ?? '').trim();
-        if (name) save({ name, book_ids: selected });
-      }}>
-        <h2>组内书籍</h2>
-        <fieldset className='pbs-admin-stack' disabled={busy}>
-          <label className='pbs-admin-field'>分组名称<input name='name' required maxLength={100} defaultValue={group?.name} /></label>
-          <BookPicker books={books} selected={selected} onChange={setSelected} />
-          <button type='submit' className='pbs-admin-button primary'>保存分组</button>
-        </fieldset>
-      </form>
+  const [draft, setDraft] = useState(category?.name ?? '');
+  const name = draft.trim();
+  const duplicate = name === '未分类' || categories.some((item) => item.id !== category?.id && item.name === name);
+  return <LibraryPage title={category ? '编辑分类' : '新增分类'} back={<Button className='library-subtle' onClick={back}>返回分类与分组</Button>}>
+    <form className='pbs-admin-stack' onSubmit={async (event) => {
+      event.preventDefault();
+      if (busy || !name || duplicate) return;
+      const saved = category ? await mutate(() => categoryActions.update(category.id, { name }), '分类已保存。')
+        : await mutate(() => categoryActions.create({ name }), '分类已创建。');
+      if (saved) back();
+    }}>
       <section className='pbs-admin-panel pbs-admin-stack'>
-        <h2>授权影响</h2>
-        <p className='pbs-admin-caption'>{group ? `当前有 ${granteeCount} 位成员的指定范围包含此分组。` : '保存后可在成员的访问范围中选用此分组。'}</p>
-        {remove && <ConfirmAction label='删除分组' confirm='确认删除分组' disabled={busy} onConfirm={remove}>
-          删除此分组会移除通过该分组取得的授权。其他分组授予的权限和直接授权仍然有效。
-        </ConfirmAction>}
+        <label className='pbs-admin-field'>分类名称<Input required maxLength={100} disabled={busy} value={draft} onChange={(e) => setDraft(e.target.value)} /></label>
+        {duplicate && <p role='alert'>名称已使用，请更换。</p>}
       </section>
+      <Button type='submit' className='pbs-admin-button primary' disabled={busy || !name || duplicate}>保存分类</Button>
+      {draft !== (category?.name ?? '') && <Button type='button' className='library-subtle' disabled={busy} onClick={() => setDraft(category?.name ?? '')}>放弃草稿</Button>}
+    </form>
+    {category && <LibraryOptions title='管理分类'>
+      <ConfirmAction label='删除分类' confirm='确认删除分类' disabled={busy} onConfirm={async () => {
+        const removed = await mutate(() => categoryActions.remove(category.id), '分类已删除。');
+        if (removed) back();
+        return removed;
+      }}>删除分类「{category.name}」后，现有书籍将变为未分类。</ConfirmAction>
+    </LibraryOptions>}
+  </LibraryPage>;
+}
+
+export function AdminCollections({ books, categories, groups, users, categoryActions, busy, mutate }: {
+  books: AdminBook[]; categories: BookCategory[]; groups: BookGroup[]; users?: AdminUser[];
+  categoryActions: CategoryActions; busy: boolean; mutate: AdminMutation;
+}) {
+  const [editing, edit] = useState<BookCategory | 'new'>();
+  const categoryPage = useAdminPage(categories, 'categories');
+  const groupPage = useAdminPage(groups, 'groups');
+  if (editing) return <CategoryEditor category={editing === 'new' ? undefined : editing} categories={categories}
+    categoryActions={categoryActions} busy={busy} mutate={mutate} back={() => edit(undefined)} />;
+  const counts = new Map<string, number>();
+  for (const book of books) if (book.category_id) counts.set(book.category_id, (counts.get(book.category_id) ?? 0) + 1);
+  const grants = new Map<string, number>();
+  for (const user of users ?? []) if (eligible(user)) {
+    for (const id of accessSettings(user).allowed_group_ids) grants.set(id, (grants.get(id) ?? 0) + 1);
+  }
+  return <LibraryPage title='分类与分组'>
+    <section className='pbs-admin-panel pbs-admin-stack'>
+      <header><h2>分类</h2><Button className='library-subtle' disabled={busy} onClick={() => edit('new')}>
+        <FolderPlus size={19} aria-hidden />新增分类</Button></header>
+      <small>用于浏览和筛选，不改变访问权限。</small>
+      {categoryPage.pageRows.map((item) => <LibraryAction key={item.id} icon={Folder} title={item.name}
+        hint={`${counts.get(item.id) ?? 0} 本`} disabled={busy} onClick={() => edit(item)} />)}
+      {categoryPage.pagination}
+      {!categories.length && <AdminEmpty>暂无分类。新建后可在书籍资料中选用。</AdminEmpty>}
+    </section>
+    <section className='pbs-admin-panel pbs-admin-stack'>
+      <header><h2>书籍分组</h2><a className='library-subtle' href='#new-group'><FolderPlus size={19} aria-hidden />新增分组</a></header>
+      <small>向成员授权组内上架书籍，可跨分类。</small>
+      {groupPage.pageRows.map((group) => <LibraryAction key={group.id} icon={Users} title={group.name} href={groupHref(group.id)}
+        hint={`${group.book_ids.length} 本${users ? ` · ${grants.get(group.id) ?? 0} 位成员` : ''}`} />)}
+      {groupPage.pagination}
+      {!groups.length && <AdminEmpty>暂无书籍分组。新建后可分配给成员。</AdminEmpty>}
+    </section>
+  </LibraryPage>;
+}
+
+function GroupPicker({ title, options, selected, change, members }: {
+  title: string; options: { id: string; label: string; detail?: string }[]; selected: Set<string>;
+  change: (next: Set<string>) => void; members?: boolean;
+}) {
+  const [query, setQuery] = useState('');
+  const [only, setOnly] = useState(false);
+  const visible = options.filter(({ id, label, detail }) => (!only || selected.has(id)) && matchesSearch(query, label, detail));
+  const { pageRows, pagination } = useAdminPage(visible, JSON.stringify([query, only]));
+  return <section className='pbs-admin-panel pbs-admin-stack' aria-label={title}>
+    <h2>{title} · {selected.size}</h2>
+    {members && <small>仅列出指定范围的成员。全部上架书权限和适龄限制保持不变。</small>}
+    {options.length > 5 && <div className='pbs-admin-toolbar'>
+      <Input type='search' aria-label={members ? '查找可选成员' : '查找可选书籍'} placeholder={members ? '搜索账号或称呼' : '搜索书名或作者'}
+        value={query} onChange={(e) => setQuery(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter') e.preventDefault(); }} />
+      <label className='pbs-admin-check'><Input type='checkbox' checked={only} onChange={(e) => setOnly(e.target.checked)} />仅显示已选</label>
+    </div>}
+    <div className='pbs-admin-stack' key={`${query}-${only}-${pageRows[0]?.id}`} style={{ maxHeight: 300, overflowY: 'auto', paddingInline: 3 }}>
+    {pageRows.map(({ id, label, detail }) => <label key={id} className='pbs-admin-check'>
+      <Input type='checkbox' checked={selected.has(id)} onChange={(event) => {
+        const next = new Set(selected);
+        if (event.target.checked) next.add(id); else next.delete(id);
+        change(next);
+      }} />
+      <span>{label}{detail && <small> · {detail}</small>}</span>
+    </label>)}
     </div>
-  </>;
+    {pagination}
+    {!visible.length && <AdminEmpty>{members ? '没有可选成员。' : '没有符合条件的书籍。'}</AdminEmpty>}
+  </section>;
+}
+
+type GroupAccess = {
+  api: Pick<PrivateBookshelfApi, 'adminUsers' | 'adminUpdateUser' | 'adminCreateBookGroup' | 'adminUpdateBookGroup'>;
+  users: AdminUser[]; groups: BookGroup[]; mutate: AdminMutation;
+};
+type GroupProps = {
+  group?: BookGroup; books: AdminBook[]; busy: boolean; remove?: () => Promise<boolean>;
+} & ({ access: GroupAccess; save?: never; granteeCount?: never } | {
+  access?: undefined; granteeCount: number; save: (input: { name: string; book_ids: string[] }) => void;
+});
+
+export function GroupDetail({ group, granteeCount, books, busy, save, remove, access }: GroupProps) {
+  const members = access?.users.filter(eligible) ?? [];
+  const granted = members.filter((member) => group && accessSettings(member).allowed_group_ids.includes(group.id)).map((member) => member.id);
+  const [baseline, setBaseline] = useState(() => new Set(granted));
+  const [selected, setSelected] = useState(() => new Set(group?.book_ids));
+  const [recipients, setRecipients] = useState(() => new Set(granted));
+  const [draft, setDraft] = useState(group?.name ?? '');
+  const [error, setError] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [unconfirmed, setUnconfirmed] = useState<string[]>([]);
+  const savedId = useRef(group?.id);
+  const name = draft.trim();
+  const duplicate = access?.groups.some((item) => item.id !== savedId.current && item.name === name);
+  const disabled = busy || saving;
+  const changes = [...new Set([...baseline, ...recipients, ...unconfirmed])].filter((id) =>
+    baseline.has(id) !== recipients.has(id) || unconfirmed.includes(id));
+  const dirty = draft !== (group?.name ?? '') || changes.length > 0 || selected.size !== (group?.book_ids.length ?? 0) || group?.book_ids.some((id) => !selected.has(id));
+
+  async function submit() {
+    if (disabled || !name || duplicate) return;
+    const input = { name, book_ids: [...selected] };
+    if (!access) return save(input);
+    const { api, mutate } = access;
+    const route = window.location.hash;
+    setSaving(true);
+    setError('');
+    let partial = false;
+    try {
+      const ok = await mutate(async () => {
+        const latest = changes.length ? new Map((await api.adminUsers()).map((user) => [user.id, user])) : new Map<string, AdminUser>();
+        for (const id of changes) {
+          const member = latest.get(id);
+          if (!member || !eligible(member)) { setError('成员范围已变化，请重新打开分组核对。'); throw new Error('member changed'); }
+        }
+        if (savedId.current) await api.adminUpdateBookGroup(savedId.current, input);
+        else savedId.current = (await api.adminCreateBookGroup(input)).id;
+        const groupId = savedId.current;
+        // Group and member updates are separate API writes. Keep the created ID and
+        // re-read grants on retry so a partial save never creates a second group.
+        try {
+          for (const id of changes) {
+            const current = accessSettings(latest.get(id)!).allowed_group_ids;
+            const grant = recipients.has(id);
+            if (current.includes(groupId) === grant) continue;
+            await api.adminUpdateUser(id, { allowed_group_ids: grant ? [...current, groupId] : current.filter((key) => key !== groupId) });
+          }
+        } catch { partial = true; }
+      }, '分组已保存。');
+      if (!ok) return;
+      if (partial) {
+        setUnconfirmed(changes);
+        setError('分组已保存，成员授权尚未全部确认。请核对后重新保存。');
+        return;
+      }
+      setUnconfirmed([]);
+      setBaseline(new Set(recipients));
+      if (!group && savedId.current && window.location.hash === route) window.location.hash = groupHref(savedId.current);
+    } finally { setSaving(false); }
+  }
+
+  return <LibraryPage title={group ? '编辑分组' : '新增分组'} back={<a href='#collections'>返回分类与分组</a>}>
+    <form onSubmit={(event) => { event.preventDefault(); void submit(); }}>
+      <fieldset className='pbs-admin-stack' disabled={disabled}>
+        <section className='pbs-admin-panel pbs-admin-stack'>
+          {group && <h2>{group.name}</h2>}
+          <label className='pbs-admin-field'>分组名称<Input required maxLength={100} value={draft} onChange={(e) => setDraft(e.target.value)} /></label>
+          {duplicate && <p role='alert'>名称已使用，请更换。</p>}
+        </section>
+        <GroupPicker title='组内书籍' selected={selected} change={setSelected} options={books.map((book) => ({
+          id: book.id, label: book.title + (book.enabled ? '' : '（已下架）'), detail: book.author,
+        }))} />
+        {access ? <GroupPicker title='授权成员' members selected={recipients} change={setRecipients} options={members.map((user) => ({
+          id: user.id, label: (user.display_name || user.username) + (user.disabled ? '（已停用）' : ''),
+          detail: user.display_name && user.username !== user.display_name ? user.username : undefined,
+        }))} /> : <section className='pbs-admin-panel pbs-admin-stack'>
+          <h2>授权成员 · {granteeCount}</h2><small>在成员的指定范围中选择分组，适龄限制保持不变。</small>
+          <a href='#users'>成员与权限</a>
+        </section>}
+        {error && <p role='alert' className='pbs-admin-message error'>{error}</p>}
+        <Button type='submit' className='pbs-admin-button primary' disabled={disabled || !name || duplicate}>{saving ? '正在保存…' : '保存分组'}</Button>
+        {dirty && !error && <Button type='button' className='library-subtle' onClick={() => {
+          setDraft(group?.name ?? ''); setSelected(new Set(group?.book_ids)); setRecipients(new Set(baseline));
+        }}>放弃草稿</Button>}
+      </fieldset>
+    </form>
+    {remove && <LibraryOptions title='管理分组'>
+      <ConfirmAction label='删除分组' confirm='确认删除分组' disabled={disabled} onConfirm={remove}>
+        仅撤销此分组的授权。其他分组授予的权限和直接授权仍然有效。
+      </ConfirmAction>
+    </LibraryOptions>}
+  </LibraryPage>;
 }

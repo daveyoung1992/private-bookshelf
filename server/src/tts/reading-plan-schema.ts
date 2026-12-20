@@ -45,6 +45,10 @@ export function initReadingPlanSchema(db: DatabaseSync): void {
       (book_id,content_version,content_hash,chapter_ordinal,cast_revision_id,format,state)
       WHERE state IN ('active','staging');
     CREATE INDEX IF NOT EXISTS tts_manifest_history ON tts_audio_manifests(book_id,cast_revision_id,chapter_ordinal,state);
+    CREATE TABLE IF NOT EXISTS tts_manifest_cast(
+      manifest_id TEXT PRIMARY KEY REFERENCES tts_audio_manifests(id) ON DELETE CASCADE,
+      narration_voice_id TEXT NOT NULL, assignments_json TEXT NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS tts_manifest_entries(
       manifest_id TEXT NOT NULL REFERENCES tts_audio_manifests(id) ON DELETE CASCADE,
       position INTEGER NOT NULL, source TEXT NOT NULL, start INTEGER NOT NULL, end INTEGER NOT NULL,
@@ -85,6 +89,17 @@ export function initReadingPlanSchema(db: DatabaseSync): void {
     );
     INSERT OR IGNORE INTO tts_plan_schema VALUES (1,datetime('now'));
   `);
-  if (db.isTransaction) init();
-  else withImmediateTransaction(db, init);
+  const migrate = () => {
+    init();
+    if (!db.prepare('PRAGMA table_info(tts_reading_parts)').all().some(c => c.name === 'expression_json')) {
+      db.exec('ALTER TABLE tts_reading_parts ADD COLUMN expression_json TEXT');
+    }
+    db.exec("INSERT OR IGNORE INTO tts_plan_schema VALUES (2,datetime('now'))");
+    if (!db.prepare('PRAGMA table_info(tts_reading_parts)').all().some(c => c.name === 'pause_after_ms')) {
+      db.exec('ALTER TABLE tts_reading_parts ADD COLUMN pause_after_ms INTEGER CHECK(pause_after_ms IN (200,600))');
+    }
+    db.exec("INSERT OR IGNORE INTO tts_plan_schema VALUES (3,datetime('now'))");
+  };
+  if (db.isTransaction) migrate();
+  else withImmediateTransaction(db, migrate);
 }

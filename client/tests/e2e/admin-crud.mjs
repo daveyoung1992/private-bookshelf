@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import { createApp } from '../../../server/src/app.ts';
 import { readEpubZip } from '../../../server/src/epub-zip.ts';
 import { launchBrowser } from './_launch.mjs';
+import { assertAdminNavigation, openAdminSection, openAdminSetting, openBookAction, openBookImport } from './_admin-navigation.mjs';
 
 const shelf = new URL('/readest/', process.env.PBS_READER_ORIGIN || 'http://127.0.0.1:3001');
 const testDirectory = await mkdtemp(join(tmpdir(), 'pbs-admin-e2e-'));
@@ -43,52 +44,93 @@ try {
   await admin.reload();
   await adminLink.waitFor();
   assert.equal(await adminLink.count(), 1, 'admin entry must survive a reload');
-  await adminLink.click();
-  const nav = admin.getByRole('navigation', { name: '后台导航' });
-  const go = (name) => nav.getByRole('link', { name, exact: true }).click();
-  const button = (name) => admin.getByRole('button', { name, exact: true });
-  const link = (name) => admin.getByRole('link', { name, exact: true });
   const listReads = [];
   let bookWrites = 0;
   admin.on('request', (request) => {
-    const path = new URL(request.url()).pathname;
-    if (request.method() === 'GET' && /^\/api\/admin\/(books|users|categories|book-groups)$/.test(path)) listReads.push(path);
-    if (request.method() === 'PUT' && /^\/api\/admin\/books\/[^/]+$/.test(path)) bookWrites++;
+    const { pathname, search } = new URL(request.url());
+    if (request.method() === 'GET' && /^\/api\/admin\/(books|users|categories|book-groups)$/.test(pathname)) listReads.push(pathname + search);
+    if (request.method() === 'PUT' && /^\/api\/admin\/books\/[^/]+$/.test(pathname)) bookWrites++;
   });
+  await adminLink.click();
+  await assertAdminNavigation(admin);
+  await admin.getByRole('list', { name: '书籍列表', exact: true }).getByRole('link').first().waitFor().catch(async error => {
+    console.error('[admin] shelf reads:', listReads, 'admin content:', await admin.getByRole('main').innerText());
+    throw error;
+  });
+  const initialBookReads = listReads.filter(path => path.startsWith('/api/admin/books'));
+  assert.ok(initialBookReads.length > 0);
+  for (const path of initialBookReads) {
+    assert.deepEqual(Object.fromEntries(new URL(path, api).searchParams), { page: '1', per_page: '32' });
+  }
+  const go = (name) => openAdminSection(admin, name);
+  const setting = (name) => openAdminSetting(admin, name);
+  const button = (name) => admin.getByRole('button', { name, exact: true });
+  const link = (name) => admin.getByRole('link', { name, exact: true });
 
-  await go('清理规则组');
-  await button('新建规则组').waitFor();
+  const visibleField = (name) => admin.getByLabel(name, { exact: true }).filter({ visible: true });
+  const cleanup = admin.getByTestId('admin-cleanup-profiles');
+  const cleanupButton = (name) => cleanup.getByRole('button', { name, exact: true });
+  const selectedProfile = cleanup.locator('[data-profile-id]');
+  const groupPicker = cleanup.getByRole('combobox', { name: '规则组', exact: true });
+  const backToRules = () => cleanupButton('返回清理规则').click();
+  async function manageRules() {
+    await cleanupButton('更多规则操作').click();
+    await cleanupButton('管理规则组').click();
+  }
+  await setting('清理规则');
+  await cleanupButton('添加').waitFor();
   listReads.length = 0;
   await admin.reload();
-  await button('新建规则组').click();
+  await cleanupButton('添加').click();
   assert.deepEqual(listReads, [], 'direct entry to cleanup must not read unrelated admin lists');
-  await admin.getByLabel('规则组名称').fill('保护句号示例');
-  await admin.getByLabel('启用规则组').check();
   const rules = [
     ['保护句号', '好的。', '$好的句号$'], ['删除句号', '。', ''], ['还原句号', '$好的句号$', '好的。'],
   ];
-  for (const [name, find, replace] of rules) {
-    await button('新增规则').click();
-    await admin.getByLabel('规则名称').last().fill(name);
-    await admin.getByLabel('查找文本').last().fill(find);
-    await admin.getByLabel('替换文本').last().fill(replace);
+  for (const [index, [name, find, replace]] of rules.entries()) {
+    if (index) await cleanupButton('添加').click();
+    await cleanup.getByLabel('名称', { exact: true }).fill(name);
+    await cleanup.getByLabel('查找文字', { exact: true }).fill(find);
+    await cleanup.getByLabel('替换为', { exact: true }).fill(replace);
+    if (index) {
+      await cleanupButton('更多规则设置').click();
+      assert.equal(await groupPicker.locator('option:checked').innerText(), `保护句号（${index} 条）`);
+    }
+    await cleanupButton('保存').click();
+    await cleanup.getByText('保存规则成功。', { exact: true }).waitFor();
+    await backToRules();
   }
-  await button('保存规则组').click();
-  const originalProfile = admin.getByRole('row', { name: /保护句号示例/ });
-  await originalProfile.getByText('已启用', { exact: true }).waitFor();
-  const pendingDownload = admin.waitForEvent('download');
-  await originalProfile.getByRole('button', { name: '导出 JSON' }).click();
-  const download = await pendingDownload;
+  await manageRules();
+  await cleanup.getByLabel('规则组名称').fill('保护句号示例');
+  await cleanup.getByRole('checkbox', { name: '启用规则组', exact: true }).check();
+  await cleanupButton('保存规则组').click();
+  await cleanup.getByText('规则组已保存。', { exact: true }).waitFor();
+  await backToRules();
+  await selectedProfile.waitFor();
+  const originalProfileId = await selectedProfile.getAttribute('data-profile-id');
+  assert.ok(originalProfileId);
+  const originalProfile = cleanup.locator(`[data-profile-id="${originalProfileId}"]`);
+  for (const [name] of rules) assert.ok(await originalProfile.getByRole('checkbox', { name: `${name} 启用`, exact: true }).isChecked());
+  await cleanupButton('更多规则操作').click();
+  const [download] = await Promise.all([
+    admin.waitForEvent('download'), cleanupButton('导出全部规则').click(),
+  ]);
   const data = await readFile(await download.path());
-  assert.deepEqual(JSON.parse(data).rules.map(({ name, find, replacement }) => [name, find, replacement]), rules);
-  await admin.getByTestId('cleanup-profile-import').setInputFiles({ name: '清理规则.json', mimeType: 'application/json', buffer: data });
-  await admin.getByRole('heading', { name: '核对导入草稿' }).waitFor();
-  await admin.getByLabel('规则组名称').fill('共享规则备份');
-  await button('保存为停用规则组').click();
-  const importedProfile = admin.getByRole('row', { name: /共享规则备份/ });
-  await importedProfile.getByText('已停用', { exact: true }).waitFor();
+  const exportedProfile = JSON.parse(data);
+  assert.equal(exportedProfile.name, '保护句号示例');
+  assert.deepEqual(exportedProfile.rules.map(({ name, find, replacement }) => [name, find, replacement]), rules);
+  await cleanup.getByRole('button', { name: /^导入规则/ }).click();
+  await cleanup.getByTestId('cleanup-profile-import').setInputFiles({ name: '清理规则.json', mimeType: 'application/json', buffer: data });
+  await cleanup.getByText('校验通过 · 将追加 3 条', { exact: true }).waitFor();
+  await cleanupButton('导入到规则组 · 新建').click();
+  await cleanup.getByLabel('规则组名称').fill('共享规则备份');
+  await cleanupButton('确认导入').click();
+  await cleanup.getByText('规则组已保存为停用。', { exact: true }).waitFor();
+  await backToRules();
+  const disabledProfile = cleanup.getByText('规则组「共享规则备份」已停用', { exact: true });
+  await disabledProfile.waitFor();
+  assert.equal(await groupPicker.locator('option:checked').innerText(), '共享规则备份（3 条）');
 
-  await go('导入');
+  await openBookImport(admin);
   await admin.getByLabel('书籍文件').setInputFiles({
     name: '车站来信.txt', mimeType: 'text/plain',
     buffer: Buffer.from('第一章 站台\n好的。今天下雨。请带伞。\n第二章 雨夜\n把信收好。'),
@@ -114,14 +156,23 @@ try {
   await admin.getByLabel('导入书名').fill(bookTitle);
   await button('确认入库').click();
   await admin.getByText(`《${bookTitle}》已入库`, { exact: true }).waitFor();
-  await go('清理规则组');
-  await originalProfile.getByRole('button', { name: '删除规则组', exact: true }).click();
-  await originalProfile.getByRole('button', { name: '确认删除规则组', exact: true }).click();
+  await setting('清理规则');
+  await groupPicker.selectOption({ label: '保护句号示例（3 条）' });
+  await originalProfile.waitFor();
+  await manageRules();
+  await cleanupButton('规则组管理').click();
+  await cleanupButton('删除规则组').click();
+  await cleanupButton('确认删除规则组').click();
+  await cleanup.getByText('规则组已删除。', { exact: true }).waitFor();
+  await disabledProfile.waitFor();
   await originalProfile.waitFor({ state: 'detached' });
-  await importedProfile.getByRole('button', { name: '启用', exact: true }).click();
-  await importedProfile.getByText('已启用', { exact: true }).waitFor();
+  assert.equal(await groupPicker.count(), 0, 'only the imported group should remain');
+  await cleanupButton('启用规则组').click();
+  await cleanup.getByText('规则组已启用。', { exact: true }).waitFor();
+  await disabledProfile.waitFor({ state: 'hidden' });
+  for (const [name] of rules) assert.ok(await selectedProfile.getByRole('checkbox', { name: `${name} 启用`, exact: true }).isChecked());
 
-  await go('导入');
+  await openBookImport(admin);
   await admin.getByLabel('书籍文件').setInputFiles({
     name: '山路小记.txt', mimeType: 'text/plain', buffer: Buffer.from('第一章 山路\n好的。看见花。'),
   });
@@ -140,92 +191,118 @@ try {
   await button('确认入库').click();
   await admin.getByText('《山路小记》已入库', { exact: true }).waitFor();
 
-  await go('分类与分组');
+  await go('书库');
+  const search = admin.getByRole('searchbox', { name: '搜索书库', exact: true });
+  const filteredBooks = admin.waitForResponse(response => {
+    const url = new URL(response.url());
+    return url.pathname === '/api/admin/books' && url.searchParams.get('q') === bookTitle;
+  });
+  await search.fill(bookTitle);
+  const filteredResponse = await filteredBooks;
+  assert.equal(filteredResponse.status(), 200);
+  assert.deepEqual(Object.fromEntries(new URL(filteredResponse.url()).searchParams), { page: '1', per_page: '32', q: bookTitle });
+  const filteredPage = await filteredResponse.json();
+  assert.deepEqual(filteredPage.books.map(book => book.title), [bookTitle]);
+  await link(bookTitle).waitFor();
+  await search.clear();
+  await link('山路小记').waitFor();
+  await link('分类与分组').click();
   await button('新增分类').click();
   await admin.getByLabel('分类名称').fill('测试分类');
   await button('保存分类').click();
   await admin.getByText('测试分类', { exact: true }).waitFor();
   await link('新增分组').click();
   await admin.getByLabel('分组名称').fill('家庭小说');
-  await admin.getByRole('checkbox', { name: bookTitle }).check();
+  await admin.getByRole('region', { name: '组内书籍', exact: true }).getByRole('checkbox', { name: `${bookTitle}（已下架）`, exact: true }).check();
   await button('保存分组').click();
   await admin.getByRole('heading', { name: '家庭小说' }).waitFor();
 
-  async function openBook() {
-    await go('书库');
-    await link(`管理《${bookTitle}》`).click();
-    await admin.getByRole('heading', { name: bookTitle, exact: true }).waitFor();
-  }
-  await openBook();
+  const openBook = (action) => openBookAction(admin, bookTitle, action);
+  await go('书库');
+  await link(bookTitle).waitFor();
   const bookNameField = admin.getByRole('textbox', { name: '书名', exact: true });
-  assert.equal(await bookNameField.count(), 0, 'book details start in read-only mode');
-  await button('编辑资料').click();
+  assert.equal(await bookNameField.count(), 0, 'the shelf must not open an edit form automatically');
+  await openBook('编辑资料');
+  const writesBeforeCancel = bookWrites;
   await bookNameField.fill('未保存书名');
-  await button('取消').click();
+  await link('返回书库').click();
   await bookNameField.waitFor({ state: 'hidden' });
-  await button('编辑资料').click();
+  await admin.getByRole('list', { name: '书籍列表', exact: true }).getByRole('link', { name: bookTitle, exact: true }).waitFor();
+  await openBook('编辑资料');
   assert.equal(await bookNameField.inputValue(), bookTitle);
-  await admin.getByLabel('分类', { exact: true }).selectOption({ label: '测试分类' });
-  await admin.getByLabel('最低适龄').fill('12');
+  assert.equal(bookWrites, writesBeforeCancel, 'leaving the editor must discard unsaved metadata');
+  await visibleField('分类').selectOption({ label: '测试分类' });
+  await button('封面与其他资料').click();
+  await visibleField('最低适龄').fill('12');
   const failBookRead = (route) => route.request().method() === 'GET'
     ? route.fulfill({ status: 400, headers: { 'access-control-allow-origin': shelf.origin } }) : route.continue();
-  await admin.route(`${api}/api/admin/books`, failBookRead);
+  const bookListPath = url => url.origin === api && url.pathname === '/api/admin/books';
+  await admin.route(bookListPath, failBookRead);
   listReads.length = 0;
   const writesBeforeSave = bookWrites;
   await button('保存资料').click();
   await admin.getByText('书籍资料已保存。', { exact: true }).waitFor();
   await admin.getByText('暂时无法读取管理数据，请重试。', { exact: true }).waitFor();
-  await bookNameField.waitFor({ state: 'hidden' });
-  assert.equal(await button('编辑资料').isDisabled(), true);
-  await admin.unroute(`${api}/api/admin/books`, failBookRead);
+  assert.equal(await bookNameField.isDisabled(), true);
+  assert.equal(await button('保存资料').isDisabled(), true);
+  await admin.unroute(bookListPath, failBookRead);
   await button('刷新管理数据').click();
   await admin.getByText('暂时无法读取管理数据，请重试。', { exact: true }).waitFor({ state: 'hidden' });
   assert.equal(bookWrites, writesBeforeSave + 1, 'a refresh failure must not repeat the saved update');
-  assert.deepEqual(listReads, ['/api/admin/books', '/api/admin/books']);
-  await button('编辑封面').click();
-  await admin.getByLabel('选择封面图片').setInputFiles({
+  assert.equal(listReads.length, 2, 'only the failed resource is reread');
+  assert.ok(listReads.every(path => new URL(path, api).pathname === '/api/admin/books'));
+  assert.equal(listReads[0], listReads[1], 'the retry must use the same resource query');
+  await visibleField('选择封面图片').setInputFiles({
     name: 'cover.png', mimeType: 'image/png',
     buffer: await admin.screenshot({ clip: { x: 20, y: 20, width: 65, height: 90 } }),
   });
-  await button('上传封面').click();
+  await button('保存资料').click();
   await admin.getByRole('img', { name: '当前封面' }).waitFor();
+  await openBook('上架');
   await button('上架书籍').click();
+  await button('确认上架').click();
   await admin.getByText('书籍已上架。', { exact: true }).waitFor();
 
-  await go('成员与权限');
-  await link('新增成员').click();
-  await admin.getByLabel('用户名', { exact: true }).fill(readerName);
-  await admin.getByLabel('密码', { exact: true }).fill(readerPassphrase);
+  await setting('成员与权限');
+  await admin.getByRole('region', { name: '成员列表', exact: true }).getByRole('link', { name: '添加', exact: true }).click();
+  await admin.getByLabel('账号名称', { exact: true }).fill(readerName);
+  await admin.getByLabel('初始口令（至少 8 字符）', { exact: true }).fill(readerPassphrase);
   await admin.getByLabel('访问范围').selectOption('selected');
-  await admin.getByRole('checkbox', { name: /家庭小说/ }).check();
+  await admin.getByRole('checkbox', { name: '家庭小说', exact: true }).check();
   await admin.getByRole('checkbox', { name: '开启年龄限制' }).check();
-  await admin.getByLabel('年龄上限').fill('10');
-  const bookPreview = admin.getByRole('row', { name: new RegExp(bookTitle) });
-  await bookPreview.getByText('最低适龄 12+', { exact: true }).waitFor();
-  await button('创建用户').click();
+  await admin.getByLabel('适龄上限').selectOption('custom');
+  await admin.getByLabel('自定义年龄上限', { exact: true }).fill('10');
+  await admin.getByRole('button', { name: /^实际可读书目 · / }).click();
+  const bookPreview = admin.getByRole('list', { name: '实际可读书目', exact: true }).getByRole('listitem')
+    .filter({ hasText: bookTitle });
+  await bookPreview.getByText('适龄 12+，超过上限', { exact: true }).waitFor();
+  await bookPreview.getByText('排除', { exact: true }).waitFor();
+  await button('保存成员').click();
   await admin.getByText('用户已创建。', { exact: true }).waitFor();
+  await admin.getByRole('heading', { name: '编辑成员', exact: true }).waitFor();
 
   const reader = await openShelf(readerName, readerPassphrase, { width: 390, height: 844 }, 'en-US');
   await reader.getByText('暂无可读书籍。', { exact: true }).waitFor();
   assert.equal(await reader.getByRole('link', { name: bookTitle, exact: true }).count(), 0);
-  await go('成员与权限');
-  await link(`管理成员 ${readerName}`).click();
-  await admin.getByLabel('年龄上限').fill('12');
-  await button('保存权限').click();
-  await admin.getByText('成员设置已保存。', { exact: true }).waitFor();
+  await setting('成员与权限');
+  await link(`${readerName} 权限`).click();
+  await admin.getByLabel('适龄上限').selectOption('12');
+  await button('保存成员').click();
+  await admin.getByText('保存成员成功。', { exact: true }).waitFor();
   const readerBook = reader.getByRole('link', { name: bookTitle, exact: true });
   await reader.reload();
   await readerBook.locator('img').waitFor();
   await reader.getByRole('combobox', { name: /分类/ }).selectOption({ label: '测试分类' });
   await readerBook.waitFor();
 
-  await openBook();
+  await openBook('下架');
   await button('下架书籍').click();
   await button('确认下架').click();
   await admin.getByText('书籍已下架。', { exact: true }).waitFor();
   await reader.reload();
   await reader.getByText('暂无可读书籍。', { exact: true }).waitFor();
   await button('上架书籍').click();
+  await button('确认上架').click();
   await admin.getByText('书籍已上架。', { exact: true }).waitFor();
   await reader.reload();
   const privateReader = (await readerBook.getAttribute('href')).includes('/reader.html?');
@@ -249,10 +326,10 @@ try {
   }
   const savedProgress = progress();
 
-  await link('正文').click();
-  await admin.getByText('当前正文 · 2 章', { exact: true }).waitFor();
-  await button('重新清理').click();
-  await admin.getByRole('heading', { name: '重新清理', exact: true }).waitFor();
+  await openBook('更新正文');
+  await admin.getByText(`《${bookTitle}》 · 原有 2 章`, { exact: true }).waitFor();
+  await button('预览章节').click();
+  await admin.getByRole('heading', { name: '核对新正文', exact: true }).waitFor();
   async function downloadCurrent() {
     const [file, response] = await Promise.all([
       admin.waitForEvent('download'),
@@ -265,8 +342,7 @@ try {
     assert.equal(file.suggestedFilename(), `${bookTitle}.epub`);
     return readEpubZip(await readFile(await file.path())).get('EPUB/chapter-2.xhtml').toString('utf8');
   }
-  const visibleField = (name) => admin.getByLabel(name, { exact: true }).filter({ visible: true });
-  assert.equal(await visibleField('规则名称').count(), 3, 'revising reloads the published rules');
+  assert.equal(await visibleField('规则名称').count(), 3, 'updating the original reloads the saved cleanup rules');
   await button('新增规则').click();
   await visibleField('规则名称').last().fill('修改交信短语');
   await visibleField('查找文本').last().fill('把信收好');
@@ -277,11 +353,11 @@ try {
   const beforePublish = await downloadCurrent();
   assert.match(beforePublish, /把信收好/u);
   assert.doesNotMatch(beforePublish, /把信交给站长/u);
-  await button('发布新正文').click();
-  await button('确认发布').click();
-  await admin.getByText('新版正文已发布。', { exact: true }).waitFor();
+  await button('替换正文').click();
+  await button('确认替换正文').click();
+  await admin.getByText('正文已更新。', { exact: true }).waitFor();
   assert.match(await downloadCurrent(), /把信交给站长/u);
-  assert.equal(await button('回退此版本').count(), 0);
+  assert.equal(db.prepare('SELECT content_version FROM books WHERE title = ?').get(bookTitle).content_version, 2);
   assert.deepEqual(progress(), savedProgress);
 
   if (privateReader) {
@@ -305,24 +381,40 @@ try {
   }
   assert.deepEqual(errors.filter((message) => !message.startsWith('Transition was aborted')), []);
   await admin.screenshot({ path: '/tmp/pbs-book-content.png', fullPage: true });
-  await link('任务中心').click();
-  await admin.getByLabel('任务分类').selectOption('cleanup');
+  await go('任务');
+  await admin.getByLabel('按类型筛选', { exact: true }).selectOption('cleanup');
   await admin.getByLabel('任务状态').selectOption('ready');
-  const publicationTask = admin.getByRole('region', { name: '后台任务', exact: true })
-    .getByRole('row').filter({ hasText: bookTitle }).filter({ hasText: '正文 v2' });
-  await publicationTask.getByText('正文 v2', { exact: true }).waitFor();
+  const updateTask = admin.getByRole('region', { name: '任务记录', exact: true })
+    .getByRole('link', { name: `更新正文 · ${bookTitle} · 已完成`, exact: true });
+  await updateTask.waitFor();
   await admin.screenshot({ path: '/tmp/pbs-task-center.png', fullPage: true });
-  await publicationTask.getByRole('link', { name: '前往正文', exact: true }).click();
-  await link('资料').click();
-  await button('永久删除书籍').click();
-  const nameConfirmation = admin.getByLabel('输入完整书名以确认');
+  await updateTask.click();
+  const taskDetail = admin.getByRole('region', { name: '任务详情', exact: true });
+  await taskDetail.getByText(bookTitle, { exact: true }).waitFor();
+  await taskDetail.getByText('已完成', { exact: true }).waitFor();
+  await admin.getByRole('link', { name: /^查看书籍/ }).click();
+  await admin.getByRole('heading', { level: 1, name: bookTitle, exact: true }).waitFor();
+  const bookId = db.prepare('SELECT id FROM books WHERE title = ?').get(bookTitle).id;
+  listReads.length = 0;
+  await admin.reload();
+  await admin.getByRole('heading', { level: 1, name: bookTitle, exact: true }).waitFor();
+  assert.equal(listReads.length, 1, 'a direct chapter entry should only load the selected book');
+  const deepLinkRead = new URL(listReads[0], api);
+  assert.equal(deepLinkRead.pathname, '/api/admin/books');
+  assert.deepEqual(Object.fromEntries(deepLinkRead.searchParams), { page: '1', id: bookId, per_page: '1' });
+  await openBook('永久删除');
+  const deletion = admin.getByRole('dialog', { name: '永久删除', exact: true });
+  const nameConfirmation = deletion.getByLabel('输入完整书名以确认');
+  const confirmDeletion = deletion.getByRole('button', { name: '确认永久删除', exact: true });
   await nameConfirmation.fill('书名不一致');
-  assert.ok(await button('确认永久删除').isDisabled());
+  assert.ok(await confirmDeletion.isDisabled());
   await nameConfirmation.fill(bookTitle);
-  await button('确认永久删除').click();
+  await confirmDeletion.click();
+  await deletion.waitFor({ state: 'hidden' });
   await admin.getByText('书籍已永久删除。', { exact: true }).waitFor();
-  await link('管理《山路小记》').waitFor();
-  assert.equal(await link(`管理《${bookTitle}》`).count(), 0);
+  await link('山路小记').waitFor();
+  assert.equal(await link(bookTitle).count(), 0);
+  assert.equal(db.prepare('SELECT id FROM books WHERE id = ?').get(bookId), undefined);
   await reader.goto(shelf.href);
   await reader.getByText('暂无可读书籍。', { exact: true }).waitFor();
   console.log('[admin] PASS: reusable cleanup, current downloads, book access and confirmed permanent deletion');

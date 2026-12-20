@@ -1,12 +1,14 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { getAdminBook, getChapter, withImmediateTransaction } from '../db.ts';
-import type { AiJobs } from '../analysis/ai-jobs.ts';
+import type { AiDialogue, AiJobs } from '../analysis/ai-jobs.ts';
+import { readingInputs } from '../analysis/ai-provider.ts';
+import { matchesReadingInput, saveReadingHint, withReadingHeading, type ReadingChunk } from '../analysis/reading-hints.ts';
 import type { Chapter } from '../types.ts';
 import { chapterId, segmentId } from './audio-identity.ts';
 import { DEFAULT_FORMAT } from './formats.ts';
 import { ReadingDrafts } from './reading-drafts.ts';
-import { compileChapterPlan, hasGeneratedHeading, type ReadingPart, type ReadingRange } from './reading-plan.ts';
+import { compileChapterPlan, hasGeneratedHeading, type ReadingPart, type ReadingPause, type ReadingRange } from './reading-plan.ts';
 import { initReadingPlanSchema } from './reading-plan-schema.ts';
 import type { SharedAudio, SharedAudioChapter } from './shared-audio.ts';
 import type { BookCastPublication, BookCastRegenerationScope } from './book-cast.ts';
@@ -29,6 +31,10 @@ export type Plan = PlanBase & {
   dictionary_revision_id: string | null;
   origin: 'rules' | 'ai' | 'legacy';
   parts: PlanPart[];
+  expressionConflicts?: number[];
+  // Editorial anchors are needed only in the draft review. Playback uses the pinned duration.
+  pauses?: (ReadingPause & { conflict?: boolean })[];
+  hintStatus?: string;
   input_digest: string;
 };
 export type Manifest = PlanBase & {
@@ -45,6 +51,14 @@ export type Head = { plan_id: string; generation: number };
 export type PlanTarget = { plan: Plan; manifest?: Manifest };
 const RULES = 'reading-1';
 const RETAIN_MS = 7 * 24 * 3600_000;
+// Keep historical input digests for plans without expression data. Evidence changes
+// affect review state, while audio compatibility uses the actual rendered request.
+function expressionMetadata(p: ReadingPart) {
+  if (!p.expression && !p.expressionOrigin && !p.expressionEvidence) return null;
+  return { expression: p.expression, expressionOrigin: p.expressionOrigin, expressionEvidence: p.expressionEvidence,
+    ...(p.softenExclamations && { softenExclamations: true }) };
+}
+
 export const digest = (input: unknown) => createHash('sha256').update(JSON.stringify(input)).digest('hex');
 export const keyOf = ({ source, start, end }: ReadingRange) => JSON.stringify([source, start, end]);
 export function physical(m: Manifest): SharedAudioChapter {
@@ -73,6 +87,8 @@ export class ReadingPlanStore {
   readonly db: DatabaseSync;
   readonly audio: SharedAudio;
   readonly drafts: ReadingDrafts;
+  // Initial plans with delivery cues must respect the same provider byte limits as review.
+  expressionLimits?: (bookId: string) => ((part: ReadingPart, text: string) => boolean) | undefined;
   readonly ai: Pick<AiJobs, 'getCastAnalysis'>;
   readonly #headings = new Map<string, boolean>();
   #analysis?: {
@@ -85,6 +101,17 @@ export class ReadingPlanStore {
     this.audio = audio;
     this.ai = ai;
     initReadingPlanSchema(db);
+    db.exec(`CREATE TABLE IF NOT EXISTS tts_chapter_revisions (
+      id TEXT PRIMARY KEY, book_id TEXT NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+      content_version INTEGER NOT NULL, chapter_ordinal INTEGER NOT NULL, chapter_hash TEXT NOT NULL,
+      analysis_id TEXT NOT NULL, dialogue_json TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS tts_chapter_revisions_latest ON tts_chapter_revisions
+      (book_id,content_version,chapter_ordinal,chapter_hash,analysis_id);
+    CREATE TABLE IF NOT EXISTS tts_plan_chapter_revisions (
+      plan_id TEXT PRIMARY KEY REFERENCES tts_reading_plans(id) ON DELETE CASCADE,
+      revision_id TEXT NOT NULL REFERENCES tts_chapter_revisions(id) ON DELETE CASCADE
+    )`);
     this.drafts = new ReadingDrafts(db);
     if (db.prepare("SELECT 1 FROM sqlite_schema WHERE name='book_cast_revisions'").get()) this.registerLegacy();
   }
@@ -124,21 +151,24 @@ export class ReadingPlanStore {
     const parts = this.db
       .prepare('SELECT * FROM tts_reading_parts WHERE plan_id=? ORDER BY position')
       .all(id)
-      .map(({ pronunciations_json, ...rest }) => ({
+      .map(({ pronunciations_json, expression_json, pause_after_ms, ...rest }) => ({
         ...rest,
+        ...(pause_after_ms != null && { pause_after_ms }),
+        ...(expression_json ? JSON.parse(String(expression_json)) : {}),
         pronunciations: JSON.parse(String(pronunciations_json)),
       })) as PlanPart[];
     return { ...row, parts } as Plan;
   }
-  private registerLegacy() {
+  registerLegacy(publication?: BookCastPublication) {
     const rows = this.db
       .prepare(`SELECT c.id, c.book_id,c.content_version,c.cast_revision_id,c.chapter_ordinal,b.content_hash,
       ch.content_hash chapter_hash, r.analysis_revision_id FROM shared_audio_chapters c JOIN books b ON b.id=c.book_id AND b.content_version=c.content_version
       JOIN chapters ch ON ch.book_id=b.id AND ch.ordinal=c.chapter_ordinal
       JOIN book_cast_revisions r ON r.id=c.cast_revision_id AND r.book_id=b.id AND r.state='published' AND r.content_hash=b.content_hash
-      WHERE NOT EXISTS (SELECT 1 FROM tts_audio_manifests m WHERE m.storage_chapter_id=c.id)
+      WHERE ${publication ? 'c.book_id=? AND c.cast_revision_id=? AND' : ''}
+      NOT EXISTS (SELECT 1 FROM tts_audio_manifests m WHERE m.storage_chapter_id=c.id)
       AND NOT EXISTS (SELECT 1 FROM shared_audio_playback_snapshots s WHERE s.chapter_id=c.id)`)
-      .all();
+      .all(...(publication ? [publication.book_id, publication.cast_revision_id] : []));
     for (const row of rows) {
       const b = row as PlanBase;
       const castId = String(row.cast_revision_id);
@@ -192,9 +222,10 @@ export class ReadingPlanStore {
         Date.now(),
       );
     const insert =
-      this.db.prepare(`INSERT INTO tts_reading_parts(plan_id,position,source,start,end,character_id,sentence_start,text_hash,pronunciations_json,part_digest)
-      VALUES (?,?,?,?,?,?,?,?,?,?)`);
-    for (const p of parts)
+      this.db.prepare(`INSERT INTO tts_reading_parts(plan_id,position,source,start,end,character_id,sentence_start,text_hash,pronunciations_json,part_digest,expression_json,pause_after_ms)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`);
+    for (const p of parts) {
+      const meta = expressionMetadata(p);
       insert.run(
         id,
         p.position,
@@ -206,7 +237,10 @@ export class ReadingPlanStore {
         p.text_hash,
         JSON.stringify(p.pronunciations),
         p.part_digest,
+        meta ? JSON.stringify(meta) : null,
+        p.pause_after_ms ?? null,
       );
+    }
     return this.load(id);
   }
   private heading(b: PlanBase) {
@@ -221,11 +255,60 @@ export class ReadingPlanStore {
     this.#headings.set(key, result);
     return result;
   }
+  // Saved analysis is independent of audio publication. Each immutable plan still
+  // selects its own speaker map, including plans pinned by older sessions.
+  saveRevision(b: PlanBase, analysisId: string, dialogue: AiDialogue[], reading: ReadingChunk[]) {
+    const source = getChapter(this.db, b.book_id, b.chapter_ordinal);
+    if (!source || !sameBase(b, this.base(b.book_id, b.chapter_ordinal))) throw new PlanConflict('content_changed');
+    const chapter = withReadingHeading(this.db, b, { ...source, content_hash: source.contentHash });
+    const id = randomUUID();
+    const inputs = new Map(readingInputs(chapter).map(input => [input.index, input]));
+    return atomic(this.db, () => {
+      this.db.prepare('INSERT INTO tts_chapter_revisions VALUES(?,?,?,?,?,?,?)')
+        .run(id, b.book_id, b.content_version, b.chapter_ordinal, chapter.contentHash, analysisId, JSON.stringify(dialogue));
+      for (const chunk of reading) {
+        const input = inputs.get(chunk.index);
+        if (!input || !matchesReadingInput(chunk, input)) throw new PlanConflict('invalid_output');
+        inputs.delete(chunk.index);
+        saveReadingHint(this.db, 'analysis', { ...b, id, base_analysis_id: `inactive:${id}` }, chapter, chunk, { revision_id: id });
+      }
+      return id;
+    });
+  }
+  latestRevisionId(b: PlanBase, analysisId: string | null): string | undefined {
+    if (!analysisId) return;
+    return this.db.prepare(`SELECT r.id FROM tts_chapter_revisions r
+      JOIN books b ON b.id=r.book_id AND b.content_version=r.content_version
+      JOIN chapters c ON c.book_id=b.id AND c.ordinal=r.chapter_ordinal AND c.content_hash=r.chapter_hash
+      WHERE r.book_id=? AND r.content_version=? AND b.content_hash=? AND r.chapter_ordinal=? AND r.analysis_id=?
+      ORDER BY r.rowid DESC LIMIT 1`).get(...baseArgs(b), analysisId)?.id as string | undefined;
+  }
+  revisionId(planId?: string, analysisId?: string | null): string | undefined {
+    if (!planId || analysisId === null) return;
+    return this.db.prepare(`SELECT p.revision_id FROM tts_plan_chapter_revisions p
+      JOIN tts_chapter_revisions r ON r.id=p.revision_id WHERE p.plan_id=?
+      ${analysisId === undefined ? '' : 'AND r.analysis_id=?'}`)
+      .get(planId, ...(analysisId === undefined ? [] : [analysisId]))?.revision_id as string | undefined;
+  }
+  revisionDialogue(planId: string, analysisId: string): AiDialogue[] | undefined {
+    const row = this.db.prepare(`SELECT r.dialogue_json FROM tts_plan_chapter_revisions p
+      JOIN tts_chapter_revisions r ON p.revision_id=r.id WHERE p.plan_id=? AND r.analysis_id=?`).get(planId, analysisId);
+    if (row) return JSON.parse(String(row.dialogue_json));
+  }
+  // Keep the existing hint validator, supplement and manual annotation precedence.
+  // Only the active chapter's hints are visible under the book-wide analysis ID.
+  private switchHints(b: PlanBase, analysisId: string, from?: string, to?: string) {
+    if (from === to) return;
+    const move = this.db.prepare(`UPDATE tts_reading_hints SET base_analysis_id=? WHERE ${whereBase} AND base_analysis_id=?`);
+    move.run(`inactive:${from ?? analysisId}`, ...baseArgs(b), analysisId);
+    move.run(analysisId, ...baseArgs(b), `inactive:${to ?? analysisId}`);
+  }
   compile(
     b: PlanBase,
     draft: string | null = null,
     preview = false,
     fits?: (part: ReadingPart, text: string) => boolean,
+    replacementId?: string,
   ): Plan {
     const chapter = getChapter(this.db, b.book_id, b.chapter_ordinal);
     const book = getAdminBook(this.db, b.book_id);
@@ -246,9 +329,27 @@ export class ReadingPlanStore {
       }
       this.#analysis = { id: analysisId, count: analysis.completedChapterIds.length, dialogue };
     }
-    const dialogue = analysisId ? (this.#analysis?.dialogue.get(chapter.id) ?? []) : [];
-    const hints = this.drafts.input(b.book_id, b.chapter_ordinal, analysisId, draft);
+    const current = this.revisionId(this.head(b)?.plan_id, analysisId);
+    const latest = this.latestRevisionId(b, analysisId);
+    if (replacementId && replacementId !== latest) throw new PlanConflict('diff_stale');
+    const revision = latest && this.db.prepare('SELECT id,dialogue_json FROM tts_chapter_revisions WHERE id=?').get(latest);
+    const dialogue = revision ? JSON.parse(String(revision.dialogue_json)) as AiDialogue[]
+      : analysisId ? (this.#analysis?.dialogue.get(chapter.id) ?? []) : [];
+    const inputHints = () => this.drafts.input(b.book_id, b.chapter_ordinal, analysisId, draft);
+    const hints = (() => {
+      if (latest === current) return inputHints();
+      // Read the latest saved analysis with the applicable annotations. The hint
+      // namespace of the published plan remains intact until audio publication.
+      this.db.exec('SAVEPOINT preview_chapter_hints');
+      try {
+        this.switchHints(b, analysisId!, current, latest);
+        return inputHints();
+      } finally {
+        this.db.exec('ROLLBACK TO preview_chapter_hints; RELEASE preview_chapter_hints');
+      }
+    })();
     const heading = this.heading(b);
+    if (!fits && dialogue.some(line => line.characterId)) fits = this.expressionLimits?.(b.book_id);
     const result = compileChapterPlan({
       ...hints,
       title: chapter.title,
@@ -266,10 +367,11 @@ export class ReadingPlanStore {
         ...part,
         position,
         text_hash,
+        // Silence is added to the playback timeline, never to the cached voice object.
         part_digest: digest([source, start, end, character_id, text_hash, marks]),
       };
     });
-    const origin = hints.status === 'ready' ? 'ai' : 'rules';
+    const origin = hints.status === 'ready' || hints.legacyReady ? 'ai' : 'rules';
     const input = digest([
       RULES,
       origin,
@@ -278,14 +380,24 @@ export class ReadingPlanStore {
       heading,
       analysisId,
       hints.dictionary_revision_id,
-      parts.map((p) => [p.part_digest, p.sentence_start, p.pronunciations]),
+      parts.map((p) => {
+        const meta = expressionMetadata(p);
+        return [p.part_digest, p.sentence_start, p.pronunciations, ...(meta ? [meta] : []),
+          ...(p.pause_after_ms ? [p.pause_after_ms] : [])];
+      }),
       result.diagnostics,
+      ...(revision ? [revision.id] : []),
+      ...(hints.pauses?.length ? [hints.pauses] : []),
     ]);
     if (preview)
       return {
         ...b,
         id: input,
         parts,
+        pauses: hints.pauses?.map(rule => ({ ...rule, ...(result.diagnostics.some(d =>
+          d.code === 'pause_boundary_conflict' && d.source === rule.source && d.offset === rule.end) && { conflict: true }) })),
+        expressionConflicts: result.diagnostics.filter(d => d.code === 'expression_boundary_conflict').map(d => d.offset),
+        hintStatus: hints.status,
         origin,
         chapter_hash: chapter.contentHash,
         analysis_revision_id: analysisId,
@@ -294,7 +406,7 @@ export class ReadingPlanStore {
       };
     return atomic(this.db, () => {
       if (!sameBase(this.base(b.book_id, b.chapter_ordinal), b)) throw new PlanConflict('content_changed');
-      return this.persist(
+      const plan = this.persist(
         b,
         chapter.contentHash,
         analysisId,
@@ -304,6 +416,8 @@ export class ReadingPlanStore {
         parts,
         result.diagnostics,
       );
+      if (revision) this.db.prepare('INSERT OR IGNORE INTO tts_plan_chapter_revisions VALUES(?,?)').run(plan.id, revision.id);
+      return plan;
     });
   }
   previousPlan(b: PlanBase) {
@@ -313,6 +427,11 @@ export class ReadingPlanStore {
   }
   advance(plan: Plan) {
     const previous = this.head(plan);
+    if (plan.analysis_revision_id && previous?.plan_id !== plan.id) {
+      const prior = this.revisionId(previous?.plan_id, plan.analysis_revision_id);
+      const next = this.revisionId(plan.id);
+      if (next || prior) this.switchHints(plan, plan.analysis_revision_id, prior, next);
+    }
     if (previous && previous.plan_id !== plan.id)
       this.db
         .prepare(`INSERT INTO tts_plan_history

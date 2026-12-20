@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
-import type { User } from '../types.ts';
+import type { Chapter, User } from '../types.ts';
 import { getChapter, getBookContentIdentity } from '../db.ts';
 import type {
   AudioJobChapter,
@@ -8,11 +8,12 @@ import type {
   AudioJobPlanReplacementPublication,
   AudioJobs,
 } from './audio-jobs.ts';
-import type { BookCast } from './book-cast.ts';
+import type { BookCast, BookCastAssignment } from './book-cast.ts';
 import type { ManagedTtsSettings } from './managed-settings.ts';
 import { DEFAULT_FORMAT } from './formats.ts';
 import type { ReadingPart } from './reading-plan.ts';
 import { prepareSpeech, type Prepared } from './prepare-speech.ts';
+import type { SharedAudioRecord } from './shared-audio.ts';
 import {
   atomic,
   digest,
@@ -23,16 +24,24 @@ import {
   sourceText,
   type Manifest,
   type Plan,
+  type PlanPart,
   type ReadingPlanStore,
 } from './reading-plan-store.ts';
 
+type ChapterCast = { narration_voice_id: string; assignments: BookCastAssignment[] };
 export type Selection = {
+  // Server-side full chapter regeneration only. Never accept voice bindings from a reader.
+  chapterCast?: ChapterCast;
+  // Internal, single-chapter operation. Never publish unrelated annotation drafts.
+  reprocess?: { revisionId?: string; grants?: string };
   start: number;
   end: number;
   purpose: 'migrate' | 'regenerate';
   character_id?: string | null;
   publishedOnly?: boolean;
 };
+type RecordingTarget = { character_id: string | null; voice_id: string };
+type DiffSelection = Omit<Selection, 'start' | 'end'> & { recordings?: RecordingTarget };
 type UnitEstimate = { unit: string; min: number; max: number; incomplete: boolean };
 type Compare = {
   ordinal: number;
@@ -51,6 +60,7 @@ type Compare = {
   skip: number[];
   unresolved: number;
   independent: number[];
+  sameVoice?: number;
 };
 type DiffRow = {
   id: string;
@@ -76,16 +86,28 @@ const stale = () => new PlanConflict('diff_stale');
 const invalid = () => new PlanConflict('invalid_selection', 400);
 const identity = (m: Manifest) => ({ manifest_id: m.id, plan_revision_id: m.plan_id, format: m.format });
 
+const speechInput = (part: ReadingPart, text: string) => ({
+  text,
+  format: DEFAULT_FORMAT,
+  rate: 1,
+  reading: { start: part.start, marks: part.pronunciations, expression: part.expression, softenExclamations: part.softenExclamations },
+});
+
 export class ReadingPlanDiffs {
   readonly store: ReadingPlanStore;
   readonly db: DatabaseSync;
   readonly cast: BookCast;
   readonly settings: ManagedTtsSettings;
+  assertReplacementAuthorized?: (bookId: string) => void;
   constructor(store: ReadingPlanStore, cast: BookCast, settings: ManagedTtsSettings) {
     this.store = store;
     this.db = store.db;
     this.cast = cast;
     this.settings = settings;
+  }
+  replacementGrants(bookId: string) {
+    if (!this.db.prepare("SELECT 1 FROM sqlite_schema WHERE name='ai_book_grants'").get()) return undefined;
+    return digest(this.db.prepare('SELECT account_id,target_hash FROM ai_book_grants WHERE book_id=? ORDER BY account_id').all(bookId));
   }
   snapshot(bookId: string): Snapshot {
     const book = getBookContentIdentity(this.db, bookId);
@@ -126,20 +148,29 @@ export class ReadingPlanDiffs {
   }
   private objectSummary(m: Manifest | undefined) {
     if (!m) return digest([]);
+    // Across plan revisions even a metadata-only change can invalidate the reuse decision.
+    if (physical(m).manifest_id) return digest(this.objectParts(m));
     return digest(
       this.store.readySnapshot(m).map((p) => [p.source, p.start, p.end, p.hash, !!this.store.objectHash(m, p)]),
     );
   }
-  private objectParts(m: Manifest): Record<string, string> {
+  private recordedClips(m: Manifest) {
+    return new Map(this.store.audio.chapterClips(physical(m)).map(({ key, record }) => [keyOf(key), record]));
+  }
+  private objectParts(m: Manifest, recordings?: Map<string, SharedAudioRecord>): Record<string, string> {
     const rows = this.db.prepare(`SELECT s.source, s.start, s.end, s.hash, s.actual_voice_id, s.provider, s.role_key,
         s.account_id, s.inherited, s.voice_independent, e.part_digest, e.character_id, e.render_digest, e.model_key,
-        e.applied_digest, e.unresolved_count
+        e.applied_digest, e.unresolved_count, e.actual_voice_id AS entry_voice, e.provider AS entry_provider
       FROM shared_audio_segments s JOIN tts_manifest_entries e ON e.manifest_id = ? AND e.source = s.source
         AND e.start = s.start AND e.end = s.end AND e.state = 'ready' AND e.object_hash = s.hash
-      WHERE s.chapter_id = ?`).all(m.id, m.storage_chapter_id);
+      WHERE s.chapter_id = ? ORDER BY e.position`).all(m.id, m.storage_chapter_id);
     return Object.fromEntries(rows.flatMap(({ source, start, end, ...dependencies }) => {
       const range = { source: source as ReadingPart['source'], start: Number(start), end: Number(end) };
-      return this.store.audio.lookup(this.store.key(m, range)) ? [[keyOf(range), digest(dependencies)]] : [];
+      // A binding publication relinks the same objects as inherited inside the confirmation transaction.
+      if (recordings) delete dependencies.inherited;
+      const key = keyOf(range);
+      const usable = recordings ? recordings.has(key) : this.store.audio.lookup(this.store.key(m, range));
+      return usable ? [[key, digest(dependencies)]] : [];
     }));
   }
   private compatibleAdditions(before: Record<string, string>, current: Record<string, string>, allowed: Set<string>) {
@@ -148,8 +179,9 @@ export class ReadingPlanDiffs {
     if (additions.some((key) => !allowed.has(key))) throw stale();
     return new Set(additions);
   }
-  private constraints(bookId: string, cast: string | null, characterId?: string | null) {
-    const published = cast ? this.cast.getAdmin(bookId).published : null;
+  constraints(bookId: string, cast: string | null, characterId?: string | null, local?: ChapterCast) {
+    const publication = cast ? this.cast.getAdmin(bookId).published : null;
+    const published = publication && local ? { ...publication, ...local } : publication;
     if (cast && (!published || published.id !== cast)) throw stale();
     const assignments = new Map(published?.assignments?.map((a) => [a.character_id, a.voice_id]));
     const accounts = new Map(this.settings.listRoutingAccounts().map((a) => [a.id, a]));
@@ -178,45 +210,134 @@ export class ReadingPlanDiffs {
         });
         targets.set(logical, options);
       }
-      return (
-        options.length === 0 ||
-        options.some((o) =>
-          prepareSpeech(o, {
-            text,
-            rate: 1,
-            format: DEFAULT_FORMAT,
-            reading: { start: part.start, marks: part.pronunciations },
-          }),
-        )
-      );
+      return options.length === 0 || options.some((o) => prepareSpeech(o, speechInput(part, text)));
     };
     return { fits, published, assignments, accounts };
   }
-  review(bookId: string, ordinal: number, base: Snapshot) {
-    const { fits } = this.constraints(bookId, base.cast_revision_id);
-    return this.store.compile(this.store.base(bookId, ordinal), base.draft_id, true, fits);
+  private inventory(
+    chapter: Chapter,
+    manifest: Manifest | undefined,
+    accounts = new Map(this.settings.listRoutingAccounts().map((a) => [a.id, a])),
+  ) {
+    const entries = manifest
+      ? this.db.prepare('SELECT * FROM tts_manifest_entries WHERE manifest_id=?').all(manifest.id)
+      : [];
+    const byRange = new Map(entries.map((e) => [JSON.stringify([e.source, e.start, e.end]), e]));
+    const prepare = (part: ReadingPart, id: string) => {
+      const voice = this.settings.getRoutingVoice(id);
+      const account = voice && accounts.get(voice.accountId);
+      if (!voice || !account) return null;
+      return prepareSpeech(
+        {
+          provider: account.connection.provider,
+          model: 'model' in account.connection ? account.connection.model : undefined,
+          voice,
+          pronunciation: voice.pronunciation,
+          maxOriginalChars: account.maxChars,
+          maxRenderedChars: account.maxRenderedChars,
+          maxRequestBytes: account.maxRequestBytes,
+          meters: account.speechMeters,
+        },
+        speechInput(part, sourceText(chapter, part.source).slice(part.start, part.end)),
+      );
+    };
+    const compatible = (part: PlanPart, clip: SharedAudioRecord) => {
+      const entry = byRange.get(keyOf(part));
+      if (
+        !clip.actual_voice_id || entry?.part_digest !== part.part_digest ||
+        entry.actual_voice_id !== clip.actual_voice_id || entry.provider !== clip.provider
+      ) return false;
+      const prepared = prepare(part, clip.actual_voice_id);
+      return (
+        prepared !== null &&
+        clip.provider === prepared.provider &&
+        entry.render_digest === prepared.renderDigest &&
+        entry.applied_digest === prepared.appliedDigest &&
+        entry.model_key === prepared.modelKey
+      );
+    };
+    return { byRange, prepare, compatible };
   }
-  private compare(bookId: string, ordinal: number, base: Snapshot, selection: Selection): Compare {
+  // An immediate fill, a recovered job or a fallback voice may supply the final clip.
+  // Validate the staged dialogue against its actual member, including a return to natural speech.
+  private checkDialogue(m: Manifest, parts: PlanPart[]) {
+    const chapter = getChapter(this.db, m.book_id, m.chapter_ordinal)!;
+    const { compatible } = this.inventory(chapter, m);
+    for (const part of parts) {
+      if (part.character_id === null) continue;
+      const clip = this.store.audio.lookup(this.store.key(m, part));
+      if (clip && !compatible(part, clip)) throw stale();
+    }
+  }
+  review(bookId: string, ordinal: number, base: Snapshot) {
+    const source = this.store.base(bookId, ordinal);
+    const current = base.cast_revision_id ? this.store.active(source, base.cast_revision_id) : undefined;
+    const { fits } = this.constraints(bookId, base.cast_revision_id, undefined, current && this.cast.manifestCast(current.id));
+    return this.store.compile(source, base.draft_id, true, fits);
+  }
+  private localCast(bookId: string, selection: DiffSelection, previous?: string | null) {
+    if (selection.chapterCast) return selection.chapterCast;
+    const local = previous ? this.cast.manifestCast(previous) : undefined;
+    if (!local || !selection.reprocess?.revisionId) return local;
+    // Preserve the entire independent cast, including characters absent from this revision.
+    const bound = new Set(local.assignments.map(a => a.character_id));
+    const published = this.cast.getAdmin(bookId).published!;
+    for (const assignment of published.assignments) {
+      if (!bound.has(assignment.character_id)) local.assignments.push(assignment);
+    }
+    return local;
+  }
+  // Only active versioned manifests provide a verified role for each exact recording.
+  // A null ordinal denotes a missing listening position, undefined denotes the whole book.
+  recordingOperations(bookId: string, base: Snapshot, recordings: RecordingTarget, ordinal?: number | null) {
+    if (ordinal === null || !base.cast_revision_id) return [];
+    const rows = this.db.prepare(`SELECT m.chapter_ordinal FROM tts_audio_manifests m
+      JOIN shared_audio_chapters c ON c.id=m.storage_chapter_id AND c.reclaimed=0
+      WHERE m.book_id=? AND m.content_version=? AND m.content_hash=? AND m.cast_revision_id=?
+        AND m.format=? AND m.state='active' AND (? IS NULL OR m.chapter_ordinal=?)
+        AND NOT EXISTS (SELECT 1 FROM shared_audio_reclaims r WHERE r.book_id=m.book_id
+          AND r.content_version=m.content_version AND r.chapter_ordinal=m.chapter_ordinal)
+        AND EXISTS (SELECT 1 FROM tts_manifest_entries e JOIN shared_audio_segments s
+          ON s.chapter_id=c.id AND s.source=e.source AND s.start=e.start AND s.end=e.end AND s.hash=e.object_hash
+          WHERE e.manifest_id=m.id AND e.state='ready' AND e.character_id IS ?)
+      ORDER BY m.chapter_ordinal`).all(bookId, base.content_version, base.content_hash, base.cast_revision_id,
+        DEFAULT_FORMAT, ordinal ?? null, ordinal ?? null, recordings.character_id);
+    const constraints = this.constraints(bookId, base.cast_revision_id, recordings.character_id);
+    const selection: DiffSelection = { purpose: 'regenerate', publishedOnly: true, character_id: recordings.character_id, recordings };
+    return rows.map(r => this.compare(bookId, Number(r.chapter_ordinal), base, selection, constraints))
+      .filter(op => op.replace.length > 0);
+  }
+  private compare(bookId: string, ordinal: number, base: Snapshot, selection: DiffSelection,
+    constraints?: ReturnType<ReadingPlanDiffs['constraints']>): Compare {
     const b = this.store.base(bookId, ordinal);
     const chapter = getChapter(this.db, bookId, ordinal)!;
     const cast = base.cast_revision_id;
     const previous = cast ? this.store.active(b, cast) : undefined;
-    const { fits, published, assignments, accounts } = this.constraints(bookId, cast, selection.character_id);
-    // A voice regeneration command must never publish a pending correction.
+    const { recordings } = selection;
+    const local = this.localCast(bookId, selection, previous?.id);
+    const { fits, published, assignments, accounts } = constraints ?? this.constraints(bookId, cast, selection.character_id, local);
+    const initial = this.store.head(b);
+    // Regeneration follows the published plan, including a rollback before the first cast manifest.
+    const publishedId = selection.publishedOnly && (previous?.plan_id ?? initial?.plan_id);
+    const current = publishedId ? this.store.load(publishedId) : undefined;
+    if (recordings && (!previous || !current || current.origin === 'legacy' || initial?.plan_id !== current.id)) throw stale();
     const target =
-      selection.publishedOnly && previous && physical(previous).manifest_id
-        ? this.store.load(previous.plan_id)
-        : this.store.compile(b, selection.publishedOnly ? null : base.draft_id, false, fits);
+      current && current.origin !== 'legacy' && (previous || current.analysis_revision_id === base.analysis_revision_id)
+        ? current
+        : this.store.compile(b, selection.publishedOnly || selection.reprocess ? null : base.draft_id, false, fits,
+          selection.reprocess?.revisionId);
     if (cast && target.analysis_revision_id !== base.analysis_revision_id)
       throw new PlanConflict('chapter_analysis_pending');
-    const initial = this.store.head(b);
+    const clips = recordings && previous ? this.recordedClips(previous) : undefined;
+    const beforeParts = previous?.plan_id === target.id && physical(previous).manifest_id
+      ? this.objectParts(previous, clips) : undefined;
     const result: Compare = {
       ordinal,
       planId: target.id,
       generation: initial?.generation ?? 0,
       previous: previous?.id ?? null,
-      before: this.objectSummary(previous),
-      ...(previous?.plan_id === target.id && physical(previous).manifest_id && { beforeParts: this.objectParts(previous) }),
+      before: beforeParts ? digest(beforeParts) : this.objectSummary(previous),
+      beforeParts,
       reuse: [],
       missing: [],
       replace: [],
@@ -229,68 +350,52 @@ export class ReadingPlanDiffs {
       unknown: 0,
     };
     if (!cast || !published) return result;
-    const originals = previous ? this.store.readySnapshot(previous) : [];
+    const originals = previous && !recordings ? this.store.readySnapshot(previous) : [];
+    const group = recordings && this.settings.getRoutingGroup(recordings.voice_id);
+    const sameVoices = new Set(group ? group.members.map(m => m.voiceId) : [recordings?.voice_id]);
     const oldKeys = new Set(originals.map(keyOf));
-    const entries = previous
-      ? this.db.prepare('SELECT * FROM tts_manifest_entries WHERE manifest_id=?').all(previous.id)
-      : [];
-    const byRange = new Map(entries.map((e) => [JSON.stringify([e.source, e.start, e.end]), e]));
+    const { byRange, prepare, compatible } = this.inventory(chapter, previous, accounts);
     for (const p of target.parts) {
       const key = keyOf(p);
       const old = byRange.get(key);
       const selected = selection.character_id === undefined || p.character_id === selection.character_id;
       const force = selected && selection.purpose === 'regenerate';
       const text = sourceText(chapter, p.source).slice(p.start, p.end);
-      const prior = previous && this.store.audio.lookup(this.store.key(previous, p));
-      const prepare = (id: string) => {
-        const voice = this.settings.getRoutingVoice(id);
-        const account = voice && accounts.get(voice.accountId);
-        if (!voice || !account) return null;
-        return prepareSpeech(
-          {
-            provider: account.connection.provider,
-            model: 'model' in account.connection ? account.connection.model : undefined,
-            voice,
-            pronunciation: voice.pronunciation,
-            maxOriginalChars: account.maxChars,
-            maxRenderedChars: account.maxRenderedChars,
-            maxRequestBytes: account.maxRequestBytes,
-            meters: account.speechMeters,
-          },
-          { text, format: DEFAULT_FORMAT, rate: 1, reading: { start: p.start, marks: p.pronunciations } },
-        );
-      };
-      const prepared = prior?.actual_voice_id ? prepare(prior.actual_voice_id) : null;
-      const compatible =
-        old?.part_digest === p.part_digest &&
-        prior &&
-        prepared &&
-        old.render_digest === prepared.renderDigest &&
-        old.applied_digest === prepared.appliedDigest &&
-        old.model_key === prepared.modelKey;
-      if (!force && !prior && old?.part_digest === p.part_digest && old.state === 'missing')
+      const prior = clips ? clips.get(key) : previous && this.store.audio.lookup(this.store.key(previous, p));
+      if (recordings) {
+        // Never fill a gap or reinterpret another role's original render using today's settings.
+        if (!prior || !selected) {
+          (prior ? result.reuse : result.skip).push(p.position);
+          continue;
+        }
+        if (prior.actual_voice_id && sameVoices.has(prior.actual_voice_id)) result.sameVoice = (result.sameVoice ?? 0) + 1;
+      }
+      // A same-plan voice command can preserve an untouched title from before render metadata.
+      // Dialogue always requires proof, even when the plan and original range are unchanged.
+      const keepTitle =
+        selection.publishedOnly && !selected && previous?.plan_id === target.id && p.source === 'heading' &&
+        old?.render_digest === null && old.applied_digest === null && old.model_key === null;
+      if (!force && !selection.reprocess && !prior && old?.part_digest === p.part_digest && old.state === 'missing')
         result.skip.push(p.position);
-      else if (!force && (compatible || (selection.publishedOnly && prior && previous?.plan_id === target.id)))
+      else if (!force && prior && (keepTitle || compatible(p, prior)))
         result.reuse.push(p.position);
       else if (!selected) {
         if (prior || originals.some((q) => q.source === p.source && q.start < p.end && q.end > p.start))
           throw new PlanConflict('range_dependency');
         result.skip.push(p.position);
       } else {
-        if (
-          selection.character_id &&
-          (assignments.get(selection.character_id) ?? published.narration_voice_id) === published.narration_voice_id
-        ) {
+        const logical = recordings?.voice_id ?? (p.character_id && assignments.get(p.character_id)) ?? published.narration_voice_id;
+        if (selection.character_id && logical === (local?.narration_voice_id ?? published.narration_voice_id)) {
           result.independent.push(p.position);
         }
         (prior ? result.replace : result.missing).push(p.position);
         result.chars += [...text].length;
-        const logical = (p.character_id && assignments.get(p.character_id)) ?? published.narration_voice_id;
         const eligible =
           this.settings
             .resolveTarget(logical, { admin: true, format: DEFAULT_FORMAT })
             ?.candidates.filter((c) => c.account.allowStorage && this.settings.canSendBook(bookId, c.account.id)) ?? [];
-        const candidates = eligible.map((c) => prepare(c.voice.id)).filter((c): c is Prepared => !!c);
+        if (recordings && !eligible.length) throw new PlanConflict('voice_storage_disabled');
+        const candidates = eligible.map((c) => prepare(p, c.voice.id)).filter((c): c is Prepared => !!c);
         if (eligible.length && !candidates.length) throw new PlanConflict('speech_too_long', 422);
         result.unresolved += candidates.length
           ? Math.max(...candidates.map((c) => c.unresolved.length))
@@ -320,7 +425,11 @@ export class ReadingPlanDiffs {
   }
   preview(admin: User, bookId: string, selection: Selection) {
     const base = this.snapshot(bookId);
-    const { start, end, character_id } = selection;
+    const { start, end, character_id, chapterCast } = selection;
+    if (selection.reprocess && (start !== end || chapterCast || (!base.cast_revision_id && !selection.reprocess.revisionId) ||
+      Boolean(selection.reprocess.revisionId) === Boolean(selection.publishedOnly))) throw invalid();
+    if (chapterCast && (!base.cast_revision_id || start !== end || selection.purpose !== 'regenerate' ||
+      character_id !== undefined || selection.publishedOnly)) throw invalid();
     const count = Number(this.db.prepare('SELECT count(*) n FROM chapters WHERE book_id=?').get(bookId)?.n);
     if (
       !Number.isSafeInteger(start) ||
@@ -333,6 +442,9 @@ export class ReadingPlanDiffs {
       throw invalid();
     if (character_id != null && !this.cast.getAdmin(bookId).characters.some((c) => c.id === character_id))
       throw new PlanConflict('invalid_character', 400);
+    if (selection.reprocess?.revisionId) {
+      selection = { ...selection, reprocess: { ...selection.reprocess, grants: this.replacementGrants(bookId) } };
+    }
     const operations: Compare[] = [];
     for (let ordinal = start; ordinal <= end; ordinal++)
       operations.push(this.compare(bookId, ordinal, base, selection));
@@ -367,9 +479,8 @@ export class ReadingPlanDiffs {
       unresolved_count: operations.reduce((n, o) => n + o.unresolved, 0),
     };
   }
-  private validate(row: DiffRow, op: Compare, checkObjects: boolean) {
+  private validate(row: DiffRow, op: Compare, checkObjects: boolean, current = this.snapshot(row.book_id)) {
     const base = JSON.parse(row.base_json) as Snapshot;
-    const current = this.snapshot(row.book_id);
     const plan = this.store.load(op.planId);
     if (row.status === 'running' && current.dictionary_revision_id === plan.dictionary_revision_id)
       base.dictionary_revision_id = current.dictionary_revision_id;
@@ -378,18 +489,26 @@ export class ReadingPlanDiffs {
       (this.store.head(plan)?.generation ?? 0) !== op.generation
     )
       throw stale();
-    if (checkObjects && !JSON.parse(row.target_json).publishedOnly) {
-      const selection = JSON.parse(row.target_json) as Selection;
-      const { fits } = this.constraints(row.book_id, base.cast_revision_id, selection.character_id);
-      const reviewed = this.store.compile(plan, base.draft_id, true, fits);
+    const selection = JSON.parse(row.target_json) as DiffSelection;
+    if (selection.reprocess?.revisionId) {
+      if (selection.reprocess.grants !== this.replacementGrants(row.book_id)) throw stale();
+      this.assertReplacementAuthorized?.(row.book_id);
+    }
+    if (checkObjects && !selection.publishedOnly) {
+      const { fits } = this.constraints(row.book_id, base.cast_revision_id, selection.character_id,
+        this.localCast(row.book_id, selection, op.previous));
+      const reviewed = this.store.compile(plan, selection.reprocess ? null : base.draft_id, true, fits,
+        selection.reprocess?.revisionId);
       if (reviewed.input_digest !== plan.input_digest) throw stale();
     }
     const previous = base.cast_revision_id ? this.store.active(plan, base.cast_revision_id) : undefined;
-    if ((previous?.id ?? null) !== op.previous) throw stale();
+    if ((previous?.id ?? null) !== op.previous ||
+        (selection.recordings && (!previous || this.store.audio.isReclaimed(physical(previous))))) throw stale();
     let additions: Set<string> | undefined;
     if (checkObjects) {
       if (previous?.plan_id === plan.id && op.beforeParts) {
-        additions = this.compatibleAdditions(op.beforeParts, this.objectParts(previous),
+        const clips = selection.recordings ? this.recordedClips(previous) : undefined;
+        additions = this.compatibleAdditions(op.beforeParts, this.objectParts(previous, clips),
           new Set(op.skip.map((position) => keyOf(plan.parts[position]!))));
       } else if (op.before !== this.objectSummary(previous)) throw stale();
     }
@@ -403,11 +522,15 @@ export class ReadingPlanDiffs {
       if (row.status !== 'preview' || row.expires_at <= Date.now()) throw stale();
       const targets: Array<{ ordinal: number; manifest_id: string }> = [];
       const operations = JSON.parse(row.operations_json) as Compare[];
-      const validated = operations.map((op) => this.validate(row, op, true));
+      const selection = JSON.parse(row.target_json) as DiffSelection;
+      const current = this.snapshot(bookId);
+      const validated = operations.map((op) => this.validate(row, op, true, current));
       for (const [i, op] of operations.entries()) {
         const { base, plan, previous, additions } = validated[i];
+        if (jobs.chapterReserved?.(bookId, op.ordinal, diffId)) throw new PlanConflict('regeneration_overlap');
         if (!base.cast_revision_id) {
-          this.store.drafts.publish(bookId, op.ordinal, base.draft_id, base.dictionary_revision_id);
+          if (!selection.reprocess)
+            this.store.drafts.publish(bookId, op.ordinal, base.draft_id, base.dictionary_revision_id);
           this.store.advance(plan);
           continue;
         }
@@ -421,6 +544,17 @@ export class ReadingPlanDiffs {
         )
           throw new PlanConflict('regeneration_overlap');
         const m = this.store.createManifest(plan, base.cast_revision_id, 'staging', op.previous);
+        const local = selection.chapterCast;
+        if (local) {
+          const speakers = new Set(plan.parts.flatMap(p => p.character_id ? [p.character_id] : []));
+          if (local.assignments.length !== speakers.size || !local.assignments.every(a => a.voice_id && speakers.delete(a.character_id))) throw invalid();
+          this.db.prepare('INSERT INTO tts_manifest_cast VALUES(?,?,?)')
+            .run(m.id, local.narration_voice_id, JSON.stringify(local.assignments));
+          this.cast.captureAutomatic(this.cast.getAdmin(bookId), m.id, local.assignments);
+        } else if (previous) {
+          this.cast.copyManifestCast(previous.id, m.id, selection.recordings);
+          if (selection.reprocess?.revisionId) this.extendLocalCast(m, plan, selection);
+        }
         const skip = this.db.prepare('UPDATE tts_manifest_entries SET skip=? WHERE manifest_id=? AND position=?');
         for (const position of op.reuse) {
           const part = plan.parts[position];
@@ -433,7 +567,7 @@ export class ReadingPlanDiffs {
         if (op.replace.length || op.missing.length) targets.push({ ordinal: op.ordinal, manifest_id: m.id });
         else this.publish(row, op, m, plan, previous, additions);
       }
-      const job_id = targets.length ? jobs.queuePlanDiff(admin, bookId, diffId, targets).id : null;
+      const job_id = targets.length ? jobs.queuePlanDiff(admin, bookId, diffId, targets, !!selection.recordings).id : null;
       this.db
         .prepare('UPDATE tts_plan_diffs SET status=?,job_id=? WHERE id=?')
         .run(job_id ? 'running' : 'published', job_id, diffId);
@@ -450,15 +584,17 @@ export class ReadingPlanDiffs {
         skip.delete(position);
       }
     }
+    const selection = JSON.parse(row.target_json) as DiffSelection;
+    this.checkDialogue(m, selection.recordings ? op.replace.map(position => plan.parts[position]!) : plan.parts);
     const keys = plan.parts.filter((p) => !skip.has(p.position)).map((p) => this.store.key(m, p));
     if (
-      !keys.every((k) => this.store.audio.lookup(k)) ||
+      !keys.every((k) => selection.reprocess ? this.store.audio.verifiedObjectHash(k) : this.store.audio.lookup(k)) ||
       (!skip.size && !this.store.audio.markComplete(physical(m), keys))
     ) {
       throw new PlanConflict('storage_incomplete');
     }
     const base = JSON.parse(row.base_json) as Snapshot;
-    if (!JSON.parse(row.target_json).publishedOnly)
+    if (!selection.publishedOnly && !selection.reprocess)
       this.store.drafts.publish(row.book_id, op.ordinal, base.draft_id, base.dictionary_revision_id);
     this.store.activate(m, previous);
   }
@@ -490,11 +626,26 @@ export class ReadingPlanDiffs {
       .prepare(`UPDATE tts_plan_diffs SET status='canceled' WHERE id=? AND job_id=? AND status='running'`)
       .run(diffId, jobId);
   }
+  private extendLocalCast(m: Manifest, plan: Plan, selection: DiffSelection) {
+    const local = this.cast.manifestCast(m.id);
+    if (!local) return;
+    const speakers = new Set(plan.parts.map(p => p.character_id));
+    for (const a of local.assignments) speakers.delete(a.character_id);
+    const extras = this.localCast(m.book_id, selection, m.parent_id)!.assignments.filter(a => speakers.has(a.character_id));
+    if (!extras.length) return;
+    this.db.prepare('UPDATE tts_manifest_cast SET assignments_json=? WHERE manifest_id=?')
+      .run(JSON.stringify([...local.assignments, ...extras]), m.id);
+    this.db.prepare(`INSERT INTO automatic_cast_requirements
+      SELECT book_id, ?, character_id, target_id, tags_json, language, free_only FROM automatic_cast_requirements
+      WHERE publication_id=? AND character_id IN (SELECT value FROM json_each(?))`)
+      .run(m.id, m.cast_revision_id, JSON.stringify(extras.map(a => a.character_id)));
+  }
   startReplacement(input: AudioJobPlanReplacementStart) {
     const prev = this.store.manifest(input.chapter.manifest_id);
     const plan = this.store.load(prev.plan_id);
     if (prev.state !== 'active') throw stale();
     const next = this.store.createManifest(plan, prev.cast_revision_id, 'staging', prev.id);
+    this.cast.copyManifestCast(prev.id, next.id);
     // While staging, save the predecessor dependencies in the snapshot field. Activation clears it.
     this.db.prepare('UPDATE tts_audio_manifests SET retained_ready_json = ? WHERE id = ?')
       .run(JSON.stringify(this.objectParts(prev)), next.id);
@@ -533,6 +684,7 @@ export class ReadingPlanDiffs {
         return false;
       }
     }
+    this.checkDialogue(next, parts);
     this.store.activate(next, prev);
     return true;
   }

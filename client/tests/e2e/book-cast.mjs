@@ -10,6 +10,7 @@ import { createApp } from '../../../server/src/app.ts';
 import { createUser, parseUserInput } from '../../../server/src/admin.ts';
 import { buildSineWav } from '../../../server/src/tts/wav.ts';
 import { launchBrowser } from './_launch.mjs';
+import { openAdminSetting, openAdminSection, openBookCast, openBookChapters, openBookImport, openVoiceGroups } from './_admin-navigation.mjs';
 
 const shelf = new URL('/readest/', process.env.PBS_READER_ORIGIN || 'http://127.0.0.1:3001');
 const directory = await mkdtemp(join(tmpdir(), 'pbs-cast-browser-'));
@@ -19,7 +20,7 @@ const novel = `第一章 站台\n${chapterText}\n第二章 来信\n石板路上�
 const letBackupFinish = Promise.withResolvers();
 const letChapterTwoFinish = Promise.withResolvers();
 const calls = [];
-const wave = buildSineWav({ sampleRate: 24_000, durationMs: 700, frequencyHz: 440 });
+const wave = buildSineWav({ sampleRate: 24_000, durationMs: 1200, frequencyHz: 440 });
 const upstream = createServer(async (request, response) => {
   if (request.url === '/v1/models') {
     response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ data: [
@@ -111,128 +112,168 @@ try {
   const admin = await login('admin', 'dev-admin-change-me', 'zh-CN');
   const link = (name) => admin.getByRole('link', { name, exact: true });
   const button = (name) => admin.getByRole('button', { name, exact: true });
-  const choose = async (role, voice) => {
-    await button(`${role}的音色`).click();
-    await admin.getByRole('combobox', { name: `搜索${role}的音色`, exact: true }).fill(voice);
-    await admin.getByRole('option', { name: new RegExp(voice) }).click();
+  const openStock = async () => {
+    await openAdminSection(admin, '任务');
+    await admin.getByRole('link', { name: /^自动准备(?: 音频与分析库存)?$/ }).click();
+    await admin.getByRole('heading', { level: 1, name: '自动准备', exact: true }).waitFor();
   };
-  const save = async (role) => {
-    await button(`保存${role}的配音`).click();
+  const roleRow = (name) => admin.getByRole('group', { name, exact: true });
+  const roleDetail = (name) => admin.getByRole('region', { name, exact: true });
+  const picker = (role) => admin.getByRole('dialog', { name: `为${role}选择音色`, exact: true });
+  const confirmation = (role) => admin.getByRole('dialog', { name: `${role}换声`, exact: true });
+  const selectVoice = async (role, voice, group = false) => {
+    await button(`为${role}换声`).click();
+    const dialog = picker(role);
+    await dialog.getByRole('button', { name: group ? '绑定音色组' : '单个音色', exact: true }).click();
+    await dialog.getByRole('combobox', { name: `搜索${role}的${group ? '音色组' : '音色'}`, exact: true }).fill(voice);
+    await dialog.getByRole('option', { name: new RegExp(voice) }).click();
+  };
+  const save = async (role, voice, group = false) => {
+    await selectVoice(role, voice, group);
+    const dialog = confirmation(role);
+    await dialog.getByRole('radio', { name: '只用于今后生成的录音' }).click();
+    await dialog.getByRole('button', { name: '保存配音，不重录', exact: true }).click();
     await admin.getByRole('status').filter({ hasText: `${role}的配音已保存。` }).waitFor();
+    await roleRow(role).getByText(new RegExp(voice)).waitFor();
   };
   await link('后台管理（书籍 / 用户）').click();
-  const nav = admin.getByRole('navigation', { name: '后台导航' });
-  const go = (name) => nav.getByRole('link', { name, exact: true }).click();
-  await go('AI 供应商');
-  await link('人物分析设置').click();
-  await admin.getByRole('combobox', { name: '具体模型', exact: true }).fill('人物模型');
-  await admin.getByRole('option', { name: /故事分析.*人物模型/ }).click();
-  await button('添加模型').click();
-  await button('保存分析模型').click();
-  await admin.getByText('分析模型已保存。', { exact: true }).waitFor();
-  await go('音色与分组');
+  await openAdminSetting(admin, '分析模型顺序');
+  await link('故事分析').click();
+  await admin.getByRole('searchbox', { name: '搜索模型' }).fill('story');
+  await button('添加 story').click();
+  await button('已添加 story').waitFor();
+  await link('查看分析模型顺序').click();
+  await admin.getByRole('group', { name: 'model-account / story', exact: true }).getByText('当前生效', { exact: true }).waitFor();
+  await openVoiceGroups(admin);
   await link('新建音色组').click();
   await admin.getByLabel('组名', { exact: true }).fill('林舟音色组');
   await admin.getByLabel('语言', { exact: true }).fill('zh-CN');
   await admin.getByLabel('在读者音色列表显示').uncheck();
   await admin.getByRole('combobox', { name: /分组路由/ }).selectOption('order');
-  for (const voice of ['lead-voice', 'backup-voice']) {
-    await admin.locator(`[data-voice-id="${voice}"]`).click();
-    await button('添加候选').click();
-  }
+  await button('加入 男声主选 · 男声主选').click();
+  await button('加入 男声替补 · 男声替补').click();
   await button('保存音色组').click();
   await admin.getByRole('heading', { name: '林舟音色组', exact: true }).waitFor();
 
-  await go('导入');
+  await openBookImport(admin);
   await admin.getByLabel('书籍文件').setInputFiles({ name: `${title}.txt`, mimeType: 'text/plain', buffer: Buffer.from(novel) });
   await button('上传并预览').click();
+  await admin.getByLabel('入库后上架', { exact: true }).check();
   await button('确认入库').click();
-  await button('启用这本书').click();
-  await admin.getByText('书籍已启用。', { exact: true }).waitFor();
-  await go('书库');
-  await link(`管理《${title}》`).click();
-  await link('人物分析结果').click();
-  await admin.getByText('林舟说', { exact: true }).first().waitFor();
+  await link(`已入库 · ${title}`).waitFor();
+  const importedBook = db.prepare('SELECT id, enabled FROM books WHERE title = ?').get(title);
+  assert.equal(importedBook.enabled, 1);
+  await openBookChapters(admin, title);
+  const firstChapter = () => admin.getByRole('list', { name: '章节', exact: true }).getByRole('link', { name: /第一章 站台/ });
+  await firstChapter().click();
+  await admin.getByRole('navigation', { name: '章节内容' }).getByRole('link', { name: '分析', exact: true }).click();
+  await admin.getByText('请把信交给我。', { exact: true }).first().waitFor();
   assert.equal(calls.length, 0, 'an existing manual book must wait for confirmation');
-  await link('角色配音').click();
-  const castRow = admin.locator('.pbs-cast-row').first();
+  await openBookCast(admin, title);
+  const castRow = roleRow('林舟');
   await castRow.waitFor();
-  // The desktop workbench shows a role list beside its voice catalog.
-  assert.ok(await castRow.locator('.pbs-cast-trigger').isVisible());
-  assert.ok(await castRow.locator('.pbs-cast-icon').first().evaluate(button => button.offsetWidth >= 40));
-  await choose('旁白', '温和旁白');
-  await save('旁白');
-  await choose('林舟', '林舟音色组');
-  await save('林舟');
-  await choose('小秋', '清亮女声');
-  await save('小秋');
+  assert.ok(await castRow.getByRole('button', { name: '为林舟换声' }).isVisible());
+  // Only the selected character fetches tags. An existing alias must not initiate AI creation.
+  const tagCalls = [];
+  const trackTags = request => {
+    const url = new URL(request.url());
+    if (url.pathname.startsWith('/api/admin/tts/tags')) {
+      tagCalls.push({ method: request.method(), target: request.method() === 'GET'
+        ? { kind: url.searchParams.get('kind'), id: url.searchParams.get('id') }
+        : request.postDataJSON()?.target });
+    }
+  };
+  admin.on('request', trackTags);
+  const detailTags = admin.waitForResponse(r => new URL(r.url()).pathname === '/api/admin/tts/tags' && r.ok());
+  await button('林舟详情').click();
+  assert.ok(await roleDetail('林舟').getByRole('button', { name: '试听林舟', exact: true }).evaluate(button => button.offsetWidth >= 44));
+  const characterId = new URL((await detailTags).url()).searchParams.get('id');
+  await roleDetail('林舟').getByRole('button', { name: '人物标签', exact: true }).click();
+  const tags = roleDetail('林舟的人物标签');
+  await tags.getByRole('textbox', { name: '人物标签', exact: true }).fill('温和');
+  const savedTags = admin.waitForResponse(r => new URL(r.url()).pathname.endsWith('/tags/bindings') && r.request().method() === 'PUT');
+  await tags.getByRole('button', { name: '保存人物标签', exact: true }).click();
+  assert.equal((await savedTags).status(), 200);
+  await admin.getByRole('status').filter({ hasText: '人物标签已保存，重新匹配时使用。' }).waitFor();
+  await roleDetail('林舟').getByRole('button', { name: '人物标签', exact: true }).waitFor();
+  // Revisit from the book list to verify persisted tags with a fresh page read.
+  await openBookCast(admin, title);
+  await button('林舟详情').click();
+  await admin.setViewportSize({ width: 390, height: 844 });
+  assert.ok(await roleDetail('林舟').getByRole('button', { name: '试听林舟', exact: true }).evaluate(button => button.offsetWidth >= 44));
+  await roleDetail('林舟').getByRole('button', { name: '人物标签', exact: true }).click();
+  await tags.getByRole('button', { name: '温柔', exact: true, pressed: true }).waitFor();
+  assert.equal(await tags.evaluate(node => node.scrollWidth <= node.clientWidth + 1), true);
+  await openBookCast(admin, title);
+  await admin.setViewportSize({ width: 900, height: 740 });
+  admin.off('request', trackTags);
+  assert.deepEqual(tagCalls.filter(({ method }) => method !== 'GET').map(({ method }) => method), ['PUT'],
+    'saving an existing alias must write bindings once without creating a new tag');
+  assert.ok(characterId && tagCalls.every(({ target }) => target?.kind === 'character' && target.id === characterId),
+    'only the selected character should fetch tags');
+  await save('旁白', '温和旁白');
+  await save('林舟', '林舟音色组', true);
+  await save('小秋', '清亮女声');
 
   await admin.setViewportSize({ width: 390, height: 844 });
-  assert.equal(await castRow.evaluate((row) => getComputedStyle(row).gridTemplateColumns.split(' ').length), 2);
-  assert.ok(await castRow.locator('.pbs-cast-icon').first().evaluate((button) => button.offsetWidth >= 42));
-  await button('小秋的音色').click();
-  const search = admin.getByRole('combobox', { name: '搜索小秋的音色', exact: true });
-  await search.fill('zh-CN');
-  await admin.getByRole('option', { name: /清亮女声/ }).hover();
-  const candidate = button('试听候选 · 温和旁白');
-  await candidate.hover();
-  await candidate.click();
-  const candidateDialog = admin.getByRole('dialog', { name: '试听 · 小秋', exact: true });
-  await candidateDialog.getByRole('heading', { name: '试听 · 小秋' }).filter({ hasText: '温和旁白' }).waitFor().catch(async (error) => {
-    console.error('candidate audition', await admin.getByRole('dialog').allTextContents());
-    await admin.screenshot({ path: '/tmp/pbs-cast-candidate-debug.png' });
-    throw error;
-  });
+  assert.ok(await castRow.getByRole('button', { name: '为林舟换声', exact: true }).evaluate((button) => button.offsetWidth >= 44));
+  const castSnapshot = () => db.prepare('SELECT * FROM book_cast_revisions ORDER BY id').all();
+  const beforeCancel = castSnapshot();
+  await selectVoice('小秋', '温和旁白');
+  assert.equal(await confirmation('小秋').evaluate(node => node.scrollWidth <= node.clientWidth + 1), true);
   assert.equal(await admin.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
   await admin.screenshot({ path: '/tmp/pbs-admin-cast-preview-390.png' });
-  await candidateDialog.getByRole('button', { name: '关闭', exact: true }).click();
-  assert.match(await button('小秋的音色').innerText(), /清亮女声/);
-  assert.equal(await button('保存小秋的配音').count(), 0);
-  assert.equal(calls.length, 0, 'opening a candidate preview alone must not synthesize');
+  await confirmation('小秋').getByRole('button', { name: '重新选声', exact: true }).click();
+  await picker('小秋').getByRole('button', { name: '取消', exact: true }).click();
+  await roleRow('小秋').getByText(/清亮女声/).waitFor();
+  assert.deepEqual(castSnapshot(), beforeCancel, 'canceling a voice change must leave the stored cast intact');
+  assert.equal(calls.length, 0, 'opening a voice selection alone must not synthesize');
   await admin.setViewportSize({ width: 900, height: 740 });
 
-  const defaultLine = admin.waitForResponse((response) => new URL(response.url()).pathname.endsWith('/cast/preview') && response.request().method() === 'GET');
-  await button('试听小秋').click();
+  const previewResponse = (method) => (response) => new URL(response.url()).pathname.endsWith('/cast/preview') && response.request().method() === method;
+  const defaultLine = admin.waitForResponse(previewResponse('GET'));
+  await button('为小秋换声').click();
   const sampleResponse = await defaultLine;
   assert.equal(sampleResponse.status(), 200);
   assert.deepEqual(await sampleResponse.json(), { text: '请跟我来。', source: 'dialogue' });
-  const audition = admin.getByRole('dialog', { name: '试听 · 小秋', exact: true });
-  const sample = audition.getByRole('textbox', { name: /试听文本/ });
-  await audition.getByRole('textbox', { name: /试听文本/ }).filter({ visible: true }).waitFor();
-  await admin.waitForFunction(() => document.querySelector('[role=dialog] textarea')?.value === '请跟我来。');
+  const audition = picker('小秋');
+  await audition.getByRole('combobox', { name: '搜索小秋的音色' }).fill('清亮女声');
+  await audition.getByRole('button', { name: '编辑试听文本' }).click();
+  const sample = audition.getByRole('textbox', { name: '试听文本' });
+  await sample.waitFor();
+  assert.equal(await sample.inputValue(), '请跟我来。');
   for (const text of ['', '请在门口等我。']) {
     await sample.fill(text);
-    const audio = admin.waitForResponse((response) => response.url().endsWith('/cast/preview') && response.request().method() === 'POST');
-    await audition.getByRole('button', { name: /^(试听|重新试听)$/ }).click();
+    const audio = admin.waitForResponse(previewResponse('POST'));
+    await audition.getByRole('button', { name: '试听候选 · 清亮女声', exact: true }).click();
     assert.equal((await audio).status(), 200);
     assert.equal(await audition.locator('audio[controls]').count(), 0);
-    await audition.getByText('正在生成试听音频…').waitFor({ state: 'hidden' });
-    const stop = audition.getByRole('button', { name: '停止', exact: true });
-    if (await stop.count()) await stop.click();
+    await audition.getByText('正在生成试听', { exact: true }).waitFor({ state: 'hidden' });
   }
   assert.deepEqual(calls.splice(0).map(({ speaker, text }) => [speaker, text]), [
     ['internal-support', '请跟我来。'], ['internal-support', '请在门口等我。'],
   ]);
   assert.equal(db.prepare('SELECT count(*) AS n FROM audio_jobs').get().n, 0);
-  await audition.getByRole('button', { name: '关闭', exact: true }).click();
+  await audition.getByRole('button', { name: '取消', exact: true }).click();
+  assert.deepEqual(castSnapshot(), beforeCancel, 'auditions must not modify the stored cast');
   await button('启用分角色朗读').click();
-  await button('确认启用').click();
-  await admin.getByRole('status').filter({ hasText: /^分角色朗读已启用。/ }).waitFor();
+  await admin.getByRole('dialog', { name: '启用分角色朗读', exact: true }).getByRole('button', { name: '确认', exact: true }).click();
+  await admin.getByRole('status').filter({ hasText: /^分角色朗读已启用/ }).waitFor();
   await admin.screenshot({ path: '/tmp/pbs-book-cast.png', fullPage: true });
-  await go('音频库存');
+  await openStock();
   const inventory = admin.getByRole('region', { name: '按书库存' });
-  const stock = inventory.getByRole('row', { name: /站台寻人/ });
-  await stock.getByRole('cell', { name: /^目标 1 章/ }).waitFor().catch(async (error) => {
+  const stock = inventory.getByRole('article', { name: title, exact: true });
+  await stock.getByRole('link', { name: '第一章 站台', exact: true }).and(stock.locator('dt:text-is("音频目标") + dd a')).waitFor().catch(async (error) => {
     console.error('[book-cast] inventory:', await inventory.innerText().catch(() => 'unavailable'));
     throw error;
   });
   letChapterTwoFinish.resolve();
   letBackupFinish.resolve();
-  await stock.getByRole('cell', { name: /^1 章/ }).waitFor();
+  await stock.getByRole('link', { name: '第一章 站台', exact: true }).and(stock.locator('dt:text-is("音频已备至") + dd a')).waitFor();
   assert.ok(!calls.some(({ text }) => text.includes('石板路')), 'publication only stocks the first chapter');
   assert.equal(await button('创建预生成任务').count(), 0);
 
-  for (const [label, action, paused] of [['暂停补货', 'pause', true], ['恢复补货', 'resume', false]]) {
+  for (const [label, action, paused] of [['暂停库存', 'pause', true], ['恢复库存', 'resume', false]]) {
     const toggled = admin.waitForResponse((response) =>
       new URL(response.url()).pathname.startsWith('/api/admin/tts/inventory/') &&
       response.url().endsWith(`/${action}`) && response.request().method() === 'POST');
@@ -243,25 +284,33 @@ try {
     const bookId = decodeURIComponent(new URL(result.url()).pathname.split('/').at(-2));
     assert.equal(items.find((item) => item.book_id === bookId)?.paused, paused);
   }
-  await stock.getByRole('button', { name: '暂停补货', exact: true }).waitFor();
+  await stock.getByRole('button', { name: '暂停库存', exact: true }).waitFor();
 
   // Explicitly stock the second chapter for the later handover and cache-reuse checks.
-  await admin.getByRole('combobox', { name: '选择补齐书籍', exact: true }).selectOption({ label: title });
-  await admin.getByLabel('起始章', { exact: true }).fill('2');
-  await admin.getByLabel('结束章', { exact: true }).fill('2');
+  await stock.getByRole('link', { name: '范围补齐', exact: true }).click();
+  assert.equal(await admin.getByRole('combobox', { name: '选择书籍', exact: true }).inputValue(), importedBook.id);
+  await button('连续章节').click();
+  await admin.getByRole('button', { name: /^选择起始章节/ }).click();
+  const startPicker = admin.getByRole('dialog', { name: '选择起始章节' });
+  await startPicker.getByRole('searchbox', { name: '搜索章节标题' }).fill('来信');
+  await startPicker.getByRole('button', { name: '第二章 来信', exact: true }).click();
+  await admin.getByRole('button', { name: /^选择结束章节/ }).click();
+  const endPicker = admin.getByRole('dialog', { name: '选择结束章节' });
+  await endPicker.getByRole('button', { name: /^第二章 来信(?:\s|$)/ }).click();
+  await admin.getByText('需补齐 1 章', { exact: true }).waitFor();
   const filled = admin.waitForResponse((response) => response.url().endsWith('/api/admin/tts/audio-jobs') &&
     response.request().method() === 'POST');
-  await button('创建定向补齐任务').click();
+  await button('确认补齐 1 章').click();
   const fillResponse = await filled;
   assert.equal(fillResponse.status(), 202);
   assert.deepEqual(fillResponse.request().postDataJSON().selection, { kind: 'range', start: 2, end: 2 });
   const { job: fillJob } = await fillResponse.json();
-  const history = admin.getByRole('region', { name: '定向任务与历史' });
-  const fillRow = history.getByRole('row').filter({ has: admin.locator(`a[href$="/${encodeURIComponent(fillJob.id)}"]`) });
-  await fillRow.getByText('生成完成', { exact: true }).waitFor();
-  await fillRow.getByRole('link', { name: '查看任务' }).click();
-  await admin.getByRole('region', { name: '当前音频任务' }).getByText('生成完成', { exact: true }).waitFor();
-  await link('返回库存与任务').click();
+  const history = admin.getByRole('region', { name: '任务记录', exact: true });
+  const fillTask = history.getByRole('link').and(history.locator(`a[href$="/${encodeURIComponent(fillJob.id)}"]`));
+  await fillTask.click();
+  await admin.getByRole('heading', { name: '范围补齐', level: 1, exact: true }).waitFor();
+  await admin.getByRole('region', { name: '任务详情' }).getByText('已完成', { exact: true }).waitFor();
+  await openStock();
   assert.deepEqual(calls.filter(({ path }) => path === '/backup/api/synthesis').map(({ text }) => text),
     ['请把信交给我。', '别弄丢了。']);
   const generationCalls = calls.length;
@@ -272,6 +321,17 @@ try {
 
   const reader = await login('cast-reader', passphrase, 'en-US');
   const readButton = (name) => reader.getByRole('button', { name, exact: true });
+  async function pauseAndExpand(page) {
+    const dock = page.getByTestId('global-player');
+    // Pause active playback, after preparation has completed, before opening the sheet.
+    await page.waitForFunction(() => navigator.mediaSession.playbackState === 'playing');
+    await dock.getByRole('button', { name: '暂停朗读', exact: true }).click();
+    await dock.getByRole('button', { name: '继续朗读', exact: true }).waitFor();
+    await dock.getByRole('button', { name: /^展开播放器 ·/ }).press('Enter');
+    const sheet = page.getByRole('dialog', { name: 'Read Aloud', exact: true });
+    await sheet.getByRole('button', { name: 'Play', exact: true }).waitFor();
+    return sheet;
+  }
   await reader.getByRole('link', { name: title, exact: true }).click();
   await reader.waitForFunction(() => document.querySelector('foliate-view')?.lastLocation?.cfi);
   await reader.mouse.move(450, 732);
@@ -280,22 +340,33 @@ try {
     const { source, start, end, chapter_ordinal } = response.request().postDataJSON();
     return chapter_ordinal === 1 && source === 'text' && chapterText.slice(start, end) === '请跟我来。';
   };
-  const heardBoth = reader.waitForResponse(isLastDialogue, { timeout: 25_000 });
-  await readButton('Speak').click();
-  await reader.getByRole('button', { name: /^展开播放器 ·/ }).click();
-  await reader.getByRole('dialog', { name: 'Read Aloud' }).getByRole('button', { name: 'Pause', exact: true }).click();
-  await readButton('Voice').click();
-  assert.equal(await readButton('林舟音色组').count(), 0);
   const castResponses = [];
   reader.on('response', (response) => {
-    if (response.url().includes('/book-cast')) castResponses.push([new URL(response.url()).pathname.split('/').at(-1), response.status()]);
+    if (/\/book-cast|\/playback-sessions|\/cast\/prepare/.test(response.url())) {
+      castResponses.push([new URL(response.url()).pathname.split('/').at(-1), response.status(), response.headers()['x-playback-error']]);
+    }
   });
+  // The first Foliate CFI can precede the footer's committed reading progress.
+  await reader.getByRole('textbox', { name: 'Go to Page', exact: true }).waitFor();
+  const heardBoth = reader.waitForResponse(isLastDialogue, { timeout: 25_000 });
+  void heardBoth.catch(() => {});
+  const initialAudio = reader.waitForResponse(response => response.url().endsWith('/book-cast/speak') &&
+    response.status() === 200 && response.headers()['x-pbs-audio-source'] === 'shared');
+  await readButton('Speak').press('Enter');
+  await initialAudio;
+  const player = await pauseAndExpand(reader).catch(async error => {
+    console.error('[book-cast] responses:', castResponses, 'dialog:', await reader.getByRole('dialog').allTextContents());
+    await reader.screenshot({ path: '/tmp/pbs-cast-player-debug.png' });
+    throw error;
+  });
+  await readButton('Voice').click();
+  assert.equal(await readButton('林舟音色组').count(), 0);
+  assert.equal(await reader.getByRole('option', { name: /林舟音色组/ }).count(), 0);
   await reader.screenshot({ path: '/tmp/pbs-book-cast-reader.png', fullPage: true });
   await readButton('分角色朗读（书籍配音）').click();
   await readButton('应用音色').click();
   const callsBeforeCast = calls.length;
   assert.equal(callsBeforeCast, generationCalls, 'initial playback should choose the published cast and use shared audio');
-  const player = reader.getByRole('dialog', { name: 'Read Aloud' });
   await player.getByRole('button', { name: 'Play', exact: true }).click();
   const heard = await heardBoth.catch(async (error) => {
     console.error('[book-cast] responses:', castResponses, 'upstream paths:', calls.map(({ path }) => path));
@@ -327,6 +398,8 @@ try {
   await player.getByRole('button', { name: 'Play', exact: true }).click();
   await single;
   assert.deepEqual(singleParts, ['小秋答：', '请跟我来。']);
+  const listeningLink = new URL(reader.url());
+  listeningLink.searchParams.set('listenChapter', '2');
   await reader.close();
 
   const otherReader = await login('cast-reader-two', passphrase, 'en-US');
@@ -334,14 +407,14 @@ try {
   await otherReader.waitForFunction(() => document.querySelector('foliate-view')?.lastLocation?.cfi);
   await otherReader.mouse.move(450, 732);
   const otherButton = (name) => otherReader.getByRole('button', { name, exact: true });
+  await otherReader.getByRole('textbox', { name: 'Go to Page', exact: true }).waitFor();
   const replayed = otherReader.waitForResponse(isLastDialogue, { timeout: 35_000 });
+  void replayed.catch(() => {});
   const otherInitialAudio = otherReader.waitForResponse((response) => response.url().endsWith('/book-cast/speak') &&
     response.status() === 200 && response.headers()['x-pbs-audio-source'] === 'shared');
-  await otherButton('Speak').click();
+  await otherButton('Speak').press('Enter');
   await otherInitialAudio;
-  await otherReader.getByRole('button', { name: /^展开播放器 ·/ }).click();
-  const otherPlayer = otherReader.getByRole('dialog', { name: 'Read Aloud' });
-  await otherPlayer.getByRole('button', { name: 'Pause', exact: true }).click();
+  const otherPlayer = await pauseAndExpand(otherReader);
   await otherButton('Voice').click();
   await otherButton('分角色朗读（书籍配音）').click();
   await otherButton('应用音色').click();
@@ -351,15 +424,35 @@ try {
   await otherPlayer.getByRole('button', { name: 'Play', exact: true }).click();
   await otherPlayer.getByRole('button', { name: 'Pause', exact: true }).click();
 
-  await go('书库');
-  await link(`管理《${title}》`).click();
-  await link('角色配音').click();
-  await choose('旁白', '清亮女声');
-  await choose('小秋', '温和旁白');
-  await save('旁白');
-  assert.equal(await button('保存小秋的配音').isVisible(), true);
-  await save('小秋');
+  await openBookCast(admin, title);
+  const jobsBeforeVoiceChanges = db.prepare('SELECT count(*) AS n FROM audio_jobs').get().n;
+  const callsBeforeVoiceChanges = calls.length;
+  await save('旁白', '清亮女声');
+  await save('小秋', '温和旁白');
+  await roleRow('旁白').getByText(/清亮女声/).waitFor();
+  await roleRow('小秋').getByText(/温和旁白/).waitFor();
+  assert.equal(db.prepare('SELECT count(*) AS n FROM audio_jobs').get().n, jobsBeforeVoiceChanges);
+  assert.equal(calls.length, callsBeforeVoiceChanges, 'future-only voice changes must preserve existing recordings without synthesis');
   await admin.screenshot({ path: '/tmp/pbs-cast-chapter-handover.png', fullPage: true });
+
+  // Read the protection report while the other reader still holds the first chapter.
+  const storageResponse = admin.waitForResponse(response => response.url().endsWith('/api/admin/tts/audio-storage') && response.ok());
+  await openAdminSetting(admin, '存储空间');
+  const storage = await (await storageResponse).json();
+  const protectedBookId = db.prepare('SELECT id FROM books WHERE title = ?').get(title).id;
+  const protectedChapter = storage.protected.find(item => item.book_id === protectedBookId && item.chapter_ordinal === 1 &&
+    item.cast_revision_id === previousCast);
+  assert.ok(protectedChapter, 'an existing recording held by the reader must remain protected');
+  await admin.getByRole('link', { name: /^章节保护/ }).click();
+  const protectedSection = admin.getByRole('list', { name: '受保护的章节', exact: true });
+  const protectedRow = protectedSection.getByRole('listitem', { name: `${title} · ${protectedChapter.chapter_title}`, exact: true });
+  const protectedLink = protectedRow.getByRole('link', { name: protectedChapter.chapter_title, exact: true })
+    .and(protectedRow.locator('a[href$="/chapters/1/audio"]'));
+  await protectedLink.first().waitFor();
+  assert.ok(await protectedLink.first().isVisible());
+  assert.ok(!storage.candidates.some(item => item.book_id === protectedBookId && item.chapter_ordinal === 1 &&
+    item.cast_revision_id === protectedChapter.cast_revision_id));
+  await admin.screenshot({ path: '/tmp/pbs-audio-storage.png', fullPage: true });
 
   await otherButton('Voice').click();
   await otherButton('分角色朗读（书籍配音）').click();
@@ -375,19 +468,39 @@ try {
   assert.ok(calls.some(({ text, path }) => text === '第二章 来信' && path === '/narrator/api/synthesis'));
   assert.ok(!calls.some(({ text, path }) => text === '第二章 来信' && path === '/support/api/synthesis'),
     'publishing a cast change must leave completed speech alone');
-  await link('重生成小秋的音频').click();
-  const regeneration = admin.getByRole('dialog');
-  await regeneration.getByRole('button', { name: '全部章节', exact: true }).click();
-  assert.equal(await regeneration.getByLabel('起始章').inputValue(), '1');
-  assert.equal(await regeneration.getByLabel('结束章').inputValue(), '2');
-  await regeneration.getByLabel('起始章').fill('1');
-  await regeneration.getByLabel('结束章').fill('1');
+  await openBookChapters(admin, title);
+  await firstChapter().click();
+  await admin.getByRole('navigation', { name: '章节内容' }).getByRole('link', { name: '角色', exact: true }).click();
+  await button('小秋详情').click();
+  const chapterPreview = admin.waitForResponse(response => response.url().endsWith('/cast/regeneration/preview') &&
+    response.request().postDataJSON()?.scope === 'chapter');
+  const allPreview = admin.waitForResponse(response => response.url().endsWith('/cast/regeneration/preview') &&
+    response.request().postDataJSON()?.scope === 'all');
+  await roleDetail('小秋').getByRole('button', { name: '更新已有录音', exact: true }).click();
+  const regeneration = admin.getByRole('dialog', { name: '小秋 · 换声后更新录音', exact: true });
+  const chapterResponse = await chapterPreview;
+  assert.equal(chapterResponse.status(), 200);
+  assert.equal(chapterResponse.request().postDataJSON().chapter_ordinal, 1);
+  const scope = await chapterResponse.json();
+  assert.equal(scope.chapter_count, 1);
+  assert.equal(scope.segment_count, 1);
+  const allResponse = await allPreview;
+  assert.equal(allResponse.status(), 200);
+  assert.equal((await allResponse.json()).chapter_count, 1, 'all recordings must exclude chapters without this role');
+  await regeneration.getByRole('radio', { name: '仅重录本章', exact: true }).click().catch(async error => {
+    console.error('[book-cast] regeneration dialogs:', await admin.getByRole('dialog').allTextContents());
+    console.error('[book-cast] role page:', await admin.getByRole('main').innerText());
+    throw error;
+  });
   const beforeManual = calls.length;
   const queued = admin.waitForResponse((response) => response.url().endsWith('/cast/regeneration') && response.status() === 202);
-  await regeneration.getByRole('button', { name: '确认重生成', exact: true }).click();
-  const { job_id: jobId } = await (await queued).json();
-  await admin.waitForURL(`**/admin.html#audio-jobs/*/${jobId}`);
-  await admin.getByRole('region', { name: '当前音频任务' }).getByText('生成完成', { exact: true }).waitFor();
+  await regeneration.getByRole('button', { name: '确认换声重录 1 章', exact: true }).click();
+  const regenerationResponse = await queued;
+  assert.equal(regenerationResponse.request().postDataJSON().diff_id, scope.diff_id);
+  const { job_id: jobId } = await regenerationResponse.json();
+  await admin.getByRole('link', { name: /小秋 · 录音更新/ }).and(admin.locator(`a[href$="/${encodeURIComponent(jobId)}"]`)).click();
+  await admin.getByRole('heading', { name: '角色重录', level: 1, exact: true }).waitFor();
+  await admin.getByRole('region', { name: '任务详情' }).getByText('已完成', { exact: true }).waitFor();
   await admin.screenshot({ path: '/tmp/pbs-admin-cast-regeneration-task.png' });
   assert.deepEqual(calls.slice(beforeManual).map(({ path, text }) => [path, text]), [['/narrator/api/synthesis', '请跟我来。']],
     'manual regeneration synthesizes only the selected role in the selected chapter');
@@ -395,12 +508,22 @@ try {
   await ungranted.getByText('暂无可读书籍。', { exact: true }).waitFor();
   assert.equal(await ungranted.getByRole('link', { name: title, exact: true }).count(), 0);
 
-  await go('音频存储与回收');
-  await admin.getByRole('heading', { name: '受保护的音频', exact: true }).waitFor();
-  await admin.getByRole('row', { name: /站台寻人.*第 1 章.*播放/ }).first().waitFor();
-  await admin.screenshot({ path: '/tmp/pbs-audio-storage.png', fullPage: true });
+  const linked = await login('cast-reader', passphrase, 'en-US');
+  const callsBeforeLink = calls.length;
+  await linked.goto(listeningLink.href);
+  await linked.waitForFunction(() => document.querySelector('foliate-view')?.lastLocation?.section?.current === 1, null, { timeout: 12000 });
+  await linked.mouse.move(450, 732);
+  await linked.getByRole('textbox', { name: 'Go to Page', exact: true }).waitFor();
+  const linkedAudio = linked.waitForResponse(chapterAudio(2), { timeout: 15000 });
+  await linked.getByRole('button', { name: 'Speak', exact: true }).press('Enter');
+  assert.equal((await linkedAudio).headers()['x-pbs-audio-source'], 'shared');
+  assert.equal(calls.length, callsBeforeLink, 'linked chapter should reuse the published recording');
+  await linked.close();
   assert.deepEqual(errors.filter((message) => !message.startsWith('Transition was aborted')), []);
   console.log('[book-cast] PASS: unassigned characters use narration, cast changes reuse audio, and manual regeneration is scoped');
+} catch (error) {
+  console.error('[book-cast] failed:', error);
+  throw error;
 } finally {
   letChapterTwoFinish.resolve();
   letBackupFinish.resolve();

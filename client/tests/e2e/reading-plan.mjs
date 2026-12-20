@@ -1,5 +1,4 @@
-// Browser journey: chapter audio -> reading plan, a manual pronunciation draft,
-// and a cast-free plan publication (no synthesis, no audio job).
+// V5 chapter corrections against an isolated, cast-free server. No AI or speech provider is needed.
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -11,155 +10,142 @@ import { launchBrowser } from './_launch.mjs';
 
 const shelf = new URL('/readest/', process.env.PBS_READER_ORIGIN || 'http://127.0.0.1:3001');
 const directory = await mkdtemp(join(tmpdir(), 'pbs-reading-plan-browser-'));
-const title = '旧站台手记';
-const chapterTitle = '第一章 旧站台';
-const chapterText = '曾牛曾经在站台等了很久。\n雨停之后，他才离开。';
-const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
 const { server, db } = createApp({
-  PBS_DB_PATH: join(directory, 'books.sqlite'),
-  PBS_DEMO_MODE: '1',
-  PBS_SOURCE_URL: 'https://example.org/private-bookshelf',
-  PBS_CORS_ORIGINS: shelf.origin,
+  PBS_DB_PATH: join(directory, 'books.sqlite'), PBS_DEMO_MODE: '1',
+  PBS_SOURCE_URL: 'https://example.org/private-bookshelf', PBS_CORS_ORIGINS: shelf.origin,
 });
-const book = createBook(db, {
-  title,
-  language: 'zh-CN',
-  chapters: [{ title: chapterTitle, text: chapterText }],
-});
+const chapterTitle = '旧站台';
+// Position 银 at the 240-code-point clip limit. A protected word must move the cut before 银.
+const chapterText = `曾牛曾经在站台等了很久。\n${'沿着小路慢慢走过'.repeat(29)}他终于走到了老银行门前。`;
+const book = createBook(db, { title: '站台手记', language: 'zh-CN', chapters: [
+  { title: '归途', text: '他曾经走过这条路。' }, { title: chapterTitle, text: chapterText },
+] });
 server.listen(0, '127.0.0.1');
 await once(server, 'listening');
 const api = `http://127.0.0.1:${server.address().port}`;
 const browser = await launchBrowser();
-const errors = [];
+const id = encodeURIComponent(book.id);
+const planPath = `/api/admin/tts/books/${id}/reading-plan`;
+const route = `#books/${id}/chapters/2/corrections`;
+const button = (root, name) => root.getByRole('button', { name, exact: true });
 
 async function login(page) {
-  page.setDefaultTimeout(12_000);
-  page.on('pageerror', (error) => errors.push(error.message));
-  const button = (name) => page.getByRole('button', { name, exact: true });
   await page.goto(shelf.href);
   await page.getByLabel('后台地址').fill(api);
-  await button('保存').click();
+  await button(page, '保存').click();
   await page.getByLabel('用户名', { exact: true }).fill('admin');
   await page.getByLabel('密码', { exact: true }).fill('dev-admin-change-me');
-  await button('登录').click();
-  await button('退出登录').waitFor();
-  return page;
+  await button(page, '登录').click();
+  await button(page, '退出登录').waitFor();
 }
 
-async function loginToken() {
-  const response = await fetch(`${api}/api/auth/login`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ username: 'admin', [['pass', 'word'].join('')]: 'dev-admin-change-me' }),
-  });
-  assert.equal(response.status, 200, 'admin API login must succeed');
-  return (await response.json()).access_token;
+async function selectWord(editor, original, pinyin, scope = 'occurrence') {
+  await editor.getByLabel('片段原文').evaluate((input, word) => {
+    const index = input.value.indexOf(word);
+    if (index < 0) throw new Error('Word absent from original excerpt');
+    input.focus();
+    input.setSelectionRange(index, index + word.length);
+  }, original);
+  await button(editor, '使用所选原文').click();
+  await editor.getByLabel(/^拼音/).fill(pinyin);
+  if (scope === 'book') {
+    await editor.getByLabel('读音规则').selectOption('book');
+    assert.equal(await button(editor, '保存调整').isDisabled(), true);
+    await editor.getByRole('checkbox').check();
+  }
+  await button(editor, '保存调整').click();
+  await editor.waitFor({ state: 'detached' });
 }
 
 try {
-  const admin = await login(await browser.newPage({ viewport: { width: 1120, height: 900 }, locale: 'zh-CN' }));
-  const paid = [];
-  admin.on('request', (request) => {
-    const path = new URL(request.url()).pathname;
-    if (path.endsWith('/reading-plan/audition') || path === '/api/tts/speak' || path === '/api/tts/stream') {
-      paid.push(`${request.method()} ${path}`);
+  const page = await browser.newPage({ viewport: { width: 1120, height: 900 }, locale: 'zh-CN' });
+  page.setDefaultTimeout(12_000);
+  const errors = [];
+  const writes = [];
+  const origins = new Set();
+  page.on('pageerror', error => errors.push(error.message));
+  await login(page);
+  page.on('request', request => {
+    const url = new URL(request.url());
+    if (/^https?:$/.test(url.protocol)) origins.add(url.origin);
+    if (url.origin === api && ['POST', 'PUT', 'PATCH', 'DELETE'].includes(request.method()) &&
+      (url.pathname.startsWith(planPath) || /^\/api\/(?:tts\/|admin\/ai\/)/.test(url.pathname) || url.pathname.endsWith('/reprocess'))) {
+      writes.push([request.method(), url.pathname]);
     }
   });
-  const link = (name) => admin.getByRole('link', { name, exact: true });
-  const button = (name) => admin.getByRole('button', { name, exact: true });
+  await page.goto(new URL(`admin.html${route}`, shelf).href);
+  const view = page.getByRole('region', { name: '断句与纠音' });
+  await view.getByRole('heading', { name: chapterTitle, exact: true }).waitFor();
+  assert.equal(await view.getByRole('link', { name: '返回分析' }).getAttribute('href'), `#books/${id}/chapters/2/analysis`);
+  assert.doesNotMatch(await view.innerText(), /第\s*2\s*章|版本|回滚|试听|编辑表达/);
+  const row = view.getByRole('listitem').filter({ hasText: '曾牛曾经' });
+  await button(row, '新增标音').click();
+  const editor = page.getByRole('dialog', { name: '调整读音' });
+  await selectWord(editor, '曾', 'zeng1');
+  await button(row, '曾 · zeng1').waitFor();
+  await button(row, '新增标音').click();
+  await selectWord(editor, '曾经', 'ceng2 jing1', 'book');
+  await button(row, '曾经 · ceng2 jing1').waitFor();
+  await row.getByText('全书同词', { exact: true }).waitFor();
 
-  await link('后台管理（书籍 / 用户）').click();
-  const nav = admin.getByRole('navigation', { name: '后台导航' });
-  await nav.getByRole('link', { name: '书库', exact: true }).click();
-  await link(`管理《${title}》`).click();
-  await link('章节音频').click();
-  await admin.getByRole('heading', { name: '章节音频', exact: true }).waitFor();
-  await link('朗读计划').click();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await button(view, '合读跨段词').click();
+  const joinEditor = page.getByRole('dialog', { name: '合读跨段词' });
+  assert.ok(await joinEditor.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+  await selectWord(joinEditor, '银行', 'yin2 hang2');
+  await button(view, '银行 · yin2 hang2').waitFor();
+  await view.getByText('银行门前。', { exact: true }).waitFor();
+  assert.equal(db.prepare('SELECT count(*) n FROM tts_plan_heads WHERE book_id=?').get(book.id).n, 0);
 
-  await admin.getByRole('heading', { name: '朗读计划', exact: true }).waitFor();
-  await admin.getByText(/共 1 章/).waitFor();
-  const row = admin.getByRole('row', { name: /曾牛曾经/ });
-  await row.waitFor();
-  await admin.getByText(/未发布计划/u).waitFor();
+  await button(view, '应用范围 · 本章').click();
+  await button(view, '全书').click();
+  await button(view, '预览差量').click();
+  const review = page.getByRole('dialog', { name: '差量预览' });
+  await review.getByText('归途', { exact: true }).waitFor();
+  await review.getByText(chapterTitle, { exact: true }).waitFor();
+  assert.doesNotMatch(await review.innerText(), /第\s*\d+\s*章/);
+  assert.equal(writes.some(([, path]) => path.endsWith('/apply')), false);
+  await button(review, '确认应用差量').click();
+  await view.getByRole('status').filter({ hasText: '已应用断句与纠音。' }).waitFor();
+  await page.reload();
+  await button(view, '银行 · yin2 hang2').waitFor();
+  await button(row, '曾 · zeng1').waitFor();
+  assert.deepEqual(writes, [
+    ...Array.from({ length: 3 }, () => ['PUT', `${planPath}/annotations`]),
+    ['POST', `${planPath}/diff`], ['POST', `${planPath}/apply`],
+  ]);
 
-  // Select the surname 曾 inside the part, then record zeng1 as a manual occurrence mark.
-  await row.getByRole('button', { name: '新增标音', exact: true }).click();
-  const editor = admin.getByRole('dialog', { name: '标音草稿', exact: true });
-  await editor.waitFor();
-  const excerpt = editor.locator('textarea');
-  await excerpt.evaluate((element) => {
-    const index = element.value.indexOf('曾');
-    element.focus();
-    element.setSelectionRange(index, index + 1);
-  });
-  await editor.getByRole('button', { name: '使用所选原文', exact: true }).click();
-  await editor.getByText(/「曾」 · \[\d+, \d+\)/u).waitFor();
-  await editor.getByLabel(/^拼音/, { exact: false }).fill('zeng1');
-  await editor.getByRole('button', { name: '保存到草稿', exact: true }).click();
-  await admin.getByRole('status').filter({ hasText: '已保存标音草稿，影响 1 章。' }).waitFor();
-  await editor.waitFor({ state: 'detached' });
-  const marked = row.getByRole('button', { name: '曾 · zeng1', exact: true });
-  await marked.waitFor();
-  await row.getByText(/人工标音/).waitFor();
-
-  // Preview and apply the diff. No cast is published, so the plan is published
-  // without a synthesis job and without contacting any TTS provider.
-  await button('预览差异').click();
-  const review = admin.getByRole('dialog', { name: '朗读计划差异', exact: true });
-  await review.waitFor();
-  await review.getByRole('row', { name: /第 1 章/ }).waitFor();
-  await review.getByRole('button', { name: '应用差异', exact: true }).click();
-  await review.getByRole('button', { name: '确认应用差异', exact: true }).click();
-  await admin.getByRole('status').filter({ hasText: '朗读计划已更新。' }).waitFor();
-  await review.waitFor({ state: 'detached' });
-  await admin.getByText(/计划 [0-9a-f]{8}/iu).waitFor();
-  assert.equal(await admin.getByText(/未发布计划/u).count(), 0,
-    'the plan status line must switch away from the unpublished marker');
-  await admin.screenshot({ path: '/tmp/pbs-reading-plan-published.png', fullPage: true });
-
-  // Verify through the API that the plan still speaks the source chapter and
-  // that the manual mark is part of the now-published plan head.
-  const token = await loginToken();
-  const headers = { authorization: `Bearer ${token}` };
-  const version = `v${book.contentVersion}:${book.contentHash}`;
-  const chapterResponse = await fetch(`${api}/api/books/${book.id}/chapters/1?content_version=${encodeURIComponent(version)}`, { headers });
-  assert.equal(chapterResponse.status, 200, await chapterResponse.clone().text());
-  const { chapter } = await chapterResponse.json();
-  assert.equal(chapter.text, chapterText, 'the API chapter still carries the original text');
-  const planResponse = await fetch(`${api}/api/admin/tts/books/${book.id}/reading-plan?chapter_ordinal=1&offset=0&limit=50`, { headers });
-  assert.equal(planResponse.status, 200, await planResponse.clone().text());
-  const plan = await planResponse.json();
-  assert.match(plan.plan_revision_id, uuid, 'applying the diff must publish an active plan revision');
-  assert.equal(plan.content_hash, book.contentHash);
-  const part = plan.parts.find(({ text }) => text.includes('曾牛曾经'));
-  assert.ok(part, 'the plan API must expose the original chapter text');
-  assert.equal(chapterText.slice(part.start, part.end), part.text);
-  const mark = part.pronunciations.find(({ original }) => original === '曾');
-  assert.deepEqual(mark, {
-    source: 'text',
-    start: part.start + part.text.indexOf('曾'),
-    end: part.start + part.text.indexOf('曾') + 1,
-    original: '曾',
-    pinyin: ['zeng1'],
-    replacement: null,
-    origin: 'manual',
-  });
-  const head = db.prepare(`SELECT plan_id, generation FROM tts_plan_heads WHERE book_id=? AND chapter_ordinal=1`)
-    .get(book.id);
-  assert.equal(head.plan_id, plan.plan_revision_id, 'the plan API reports the materialized plan head');
-  assert.equal(head.generation, 1);
-  const publication = db.prepare(`SELECT draft_id FROM tts_reading_chapter_publications WHERE book_id=? AND chapter_ordinal=1`)
-    .get(book.id);
-  assert.equal(publication.draft_id, plan.draft_id, 'the manual mark is published for the chapter');
-
-  assert.deepEqual(paid, [], 'the editorial flow must not trigger a paid audition or speech request');
-  assert.equal(db.prepare('SELECT count(*) n FROM audio_jobs').get().n, 0, 'a cast-free publication queues no audio job');
-  assert.equal(db.prepare('SELECT count(*) n FROM tts_audio_manifests').get().n, 0, 'a cast-free publication stores no audio manifest');
+  const loginResponse = await fetch(`${api}/api/auth/login`, { method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ username: 'admin', [['pass', 'word'].join('')]: 'dev-admin-change-me' }) });
+  assert.equal(loginResponse.status, 200);
+  const headers = { authorization: `Bearer ${(await loginResponse.json()).access_token}` };
+  for (const ordinal of [1, 2]) {
+    const response = await fetch(`${api}${planPath}?chapter_ordinal=${ordinal}&offset=0&limit=50`, { headers });
+    assert.equal(response.status, 200);
+    const plan = await response.json();
+    const head = db.prepare('SELECT plan_id FROM tts_plan_heads WHERE book_id=? AND chapter_ordinal=?').get(book.id, ordinal);
+    assert.equal(head.plan_id, plan.plan_revision_id);
+    const publication = db.prepare('SELECT draft_id FROM tts_reading_chapter_publications WHERE book_id=? AND chapter_ordinal=?')
+      .get(book.id, ordinal);
+    assert.equal(publication.draft_id, plan.draft_id);
+    const marks = plan.parts.flatMap(part => part.pronunciations);
+    assert.equal(marks.find(mark => mark.original === '曾经')?.origin, 'confirmed');
+    assert.deepEqual(marks.filter(mark => mark.origin === 'manual').map(mark => mark.original), ordinal === 2 ? ['曾', '银行'] : []);
+    if (ordinal === 2) {
+      const bank = plan.parts.find(part => part.text === '银行门前。');
+      assert.equal(bank.start, chapterText.indexOf('银行'));
+      assert.deepEqual(bank.pronunciations[0].pinyin, ['yin2', 'hang2']);
+    }
+  }
+  assert.equal(db.prepare('SELECT text FROM chapters WHERE book_id=? AND ordinal=2').get(book.id).text, chapterText);
+  assert.equal(db.prepare('SELECT count(*) n FROM audio_jobs').get().n, 0);
+  assert.equal(db.prepare('SELECT count(*) n FROM tts_audio_manifests').get().n, 0);
+  assert.deepEqual([...origins].sort(), [api, shelf.origin].sort());
   assert.deepEqual(errors, []);
-  console.log('[reading-plan] PASS: manual zeng1 draft, cast-free plan publication, source text and plan head verified');
+  console.log('[reading-plan] PASS: chapter corrections, word boundary, book rule and cast-free differential publication');
 } finally {
   await browser.close();
-  await new Promise((resolve) => server.close(resolve));
+  await new Promise(resolve => server.close(resolve));
   db.close();
   await rm(directory, { recursive: true, force: true });
 }

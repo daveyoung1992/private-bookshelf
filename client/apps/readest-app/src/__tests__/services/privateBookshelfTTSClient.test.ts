@@ -147,7 +147,8 @@ describe('PrivateBookshelf speech authentication', () => {
   it('routes reading-plan administration and never resends a paid audition after 401', async () => {
     const fetchImpl = vi.fn<(url: RequestInfo | URL, init?: RequestInit) => Promise<Response>>()
       .mockResolvedValueOnce(Response.json({ plan_revision_id: 'plan-a' }))
-      .mockResolvedValueOnce(new Response('wav', { headers: { 'content-type': 'audio/wav' } }))
+      .mockResolvedValueOnce(new Response('wav', { headers: { 'content-type': 'audio/wav',
+        'X-PBS-Expression': '{"volume":"soft"}', 'X-PBS-Expression-Reason': 'quiet_priority,voice_style' } }))
       .mockResolvedValueOnce(new Response(null, { status: 401 }));
     const api = new PrivateBookshelfApi({
       host: { baseUrl: 'https://books.example.org' },
@@ -156,15 +157,19 @@ describe('PrivateBookshelf speech authentication', () => {
     await expect(api.readingPlanAdmin('test/book', '/diff', {}, { chapter: '2' })).resolves.toEqual({ plan_revision_id: 'plan-a' });
     const body = { chapter_ordinal: 2, start: 0, end: 2 };
     const signal = new AbortController().signal;
-    expect((await api.readingPlanAudition('test/book', body, signal)).type).toBe('audio/wav');
-    await expect(api.readingPlanAudition('test/book', body, signal)).rejects.toMatchObject({ status: 401 });
+    const clip = await api.readingPlanAudition('test/book', body, signal);
+    expect(clip.audio.type).toBe('audio/wav');
+    expect(clip.expressionHeader).toBe('{"volume":"soft"}');
+    expect(clip.expressionReasonHeader).toBe('quiet_priority,voice_style');
+    await expect(api.readingPlanAudition('test/book', { ...body, natural: true }, signal)).rejects.toMatchObject({ status: 401 });
     const [diff, ...auditions] = fetchImpl.mock.calls;
     expect(new URL(String(diff?.[0])).pathname + new URL(String(diff?.[0])).search)
       .toBe('/api/admin/tts/books/test%2Fbook/reading-plan/diff?chapter=2');
     expect(auditions).toHaveLength(2);
-    for (const [url, init] of auditions) {
+    for (const [index, [url, init]] of auditions.entries()) {
       expect(new URL(String(url)).pathname).toBe('/api/admin/tts/books/test%2Fbook/reading-plan/audition');
-      expect(init).toMatchObject({ method: 'POST', redirect: 'error', signal, body: JSON.stringify(body) });
+      expect(init).toMatchObject({ method: 'POST', redirect: 'error', signal,
+        body: JSON.stringify(index === 0 ? body : { ...body, natural: true }) });
     }
   });
 
@@ -1251,13 +1256,15 @@ describe('PrivateBookshelfTTSClient', () => {
     await client.shutdown();
   });
 
-  async function makeCastClient(readingPlan = false) {
+  async function makeCastClient(readingPlan = false, availability: { ready: boolean; reason?: string } = { ready: true }) {
     const publication = { revision: 'cast-a' };
     const castApi = {
       ...api,
       capabilities: vi.fn().mockResolvedValue({ capabilities: { anchor_speech: true, reading_plan_v1: readingPlan } }),
       voices: vi.fn().mockResolvedValue([...voices]),
-      bookCast: vi.fn().mockResolvedValue({ ready: true }),
+      bookCast: vi.fn().mockResolvedValue(availability),
+      prepareBookCast: vi.fn<PrivateBookshelfApi['prepareBookCast']>().mockResolvedValue({ ready: true, state: 'ready' }),
+      bookCastPreparationStatus: vi.fn<PrivateBookshelfApi['bookCastPreparationStatus']>(),
       chapter: vi.fn(async (_bookId: string, ordinal: number) => ({ ordinal, title: '', text: '甲。乙。' })),
       planBookCast: vi.fn(async (bookId: string, input: BookCastPlanInput, _signal?: AbortSignal): Promise<BookCastPlan> => {
         const plan = {
@@ -1265,7 +1272,7 @@ describe('PrivateBookshelfTTSClient', () => {
           content_version: input.content_version, fallback: 'sentence' as const, cast_revision_id: input.cast_revision_id ?? publication.revision,
           parts: [{ start: input.start, end: input.end, character_id: null }], next_offset: null,
         };
-        return readingPlan ? { ...plan, plan_protocol: 1, plan_revision_id: `plan-${input.chapter_ordinal}`, manifest_id: null, cacheable: false } : plan;
+        return readingPlan ? { ...plan, plan_protocol: 1, plan_revision_id: `plan-${input.chapter_ordinal}`, manifest_id: null, cacheable: true } : plan;
       }),
       speakBookCast: vi.fn(async (...[, , , onDispatch]: Parameters<PrivateBookshelfApi['speakBookCast']>):
         ReturnType<PrivateBookshelfApi['speakBookCast']> => {
@@ -1290,8 +1297,9 @@ describe('PrivateBookshelfTTSClient', () => {
       range.setEnd(text, sentence * 2 + 2);
       return { chapter, mark: `s${sentence}`, range };
     };
-    const read = (chapter: number, sentence = 0) =>
-      client.speakBookCast([castMark(chapter, sentence)], new AbortController().signal, vi.fn()).next();
+    const read = (chapter: number, sentence = 0, prepareRequested = false) =>
+      client.speakBookCast([castMark(chapter, sentence)], new AbortController().signal, vi.fn(),
+        undefined, undefined, undefined, undefined, undefined, prepareRequested).next();
     const finish = async (pending: ReturnType<typeof read>) => {
       await vi.waitFor(() => expect(fakeAudio.onended).toBeTypeOf('function'));
       fakeAudio.finish();
@@ -1299,6 +1307,199 @@ describe('PrivateBookshelfTTSClient', () => {
     };
     return { client, castApi, publication, onCastStatus, onContentVersionConflict, onAudioStarted, castMark, read, finish };
   }
+
+  it('offers cast for a book awaiting its first analysis without submitting demand on init or voice selection', async () => {
+    const { client, castApi } = await makeCastClient(false, { ready: false, reason: 'analysis_not_published' });
+    expect((await client.getAllVoices()).map(voice => voice.id)).toContain(BOOK_CAST_VOICE);
+    expect(client.usesBookCast()).toBe(true);
+    expect(castApi.prepareBookCast).not.toHaveBeenCalled();
+    expect(castApi.bookCastPreparationStatus).not.toHaveBeenCalled();
+    await client.shutdown();
+  });
+
+  it('prepares the explicitly selected chapter once and resumes its original range after read-only polls', async () => {
+    vi.useFakeTimers();
+    const { client, castApi, castMark } = await makeCastClient(true);
+    const onMark = vi.fn();
+    const plan = castApi.planBookCast.getMockImplementation()!;
+    castApi.planBookCast.mockImplementationOnce(async (...args) => ({ ...await plan(...args), cacheable: false }));
+    castApi.prepareBookCast.mockResolvedValue({ ready: false, state: 'preparing' });
+    castApi.bookCastPreparationStatus.mockResolvedValueOnce({ ready: false, state: 'preparing' })
+      .mockResolvedValueOnce({ ready: true, state: 'ready' });
+    const pending = client.speakBookCast([castMark(42, 1)], new AbortController().signal, onMark,
+      undefined, undefined, undefined, undefined, undefined, true).next();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(client.castPreparationStatus).toContain('第 42 章');
+    expect(castApi.prepareBookCast).toHaveBeenCalledExactlyOnceWith('book-1', 42, expect.any(AbortSignal));
+    expect(castApi.bookCastPreparationStatus).not.toHaveBeenCalled();
+    expect(castApi.speakBookCast).not.toHaveBeenCalled();
+    expect(castApi.updateBookCastActivity).not.toHaveBeenCalled();
+    expect(onMark).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(castApi.bookCastPreparationStatus).toHaveBeenCalledExactlyOnceWith('book-1', 42, expect.any(AbortSignal));
+    expect(castApi.speakBookCast).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(castApi.bookCastPreparationStatus).toHaveBeenCalledTimes(2);
+    expect(castApi.prepareBookCast).toHaveBeenCalledOnce();
+    expect(client.castPreparationStatus).toBe('');
+    const [oldPlan, freshPlan] = castApi.planBookCast.mock.calls.map(([, input]) => input);
+    expect(freshPlan).toMatchObject({ chapter_ordinal: 42, start: 2, end: 4 });
+    expect(freshPlan?.playback_id).not.toBe(oldPlan?.playback_id);
+    expect(castApi.speakBookCast).toHaveBeenCalledOnce();
+    expect(onMark).toHaveBeenCalledExactlyOnceWith('s1');
+    fakeAudio.finish();
+    expect((await pending).value?.code).toBe('end');
+    await client.shutdown();
+  });
+
+  it('keeps ready playback on the existing path and waits via reads only on actual automatic continuation', async () => {
+    const { client, castApi, finish, read } = await makeCastClient();
+    await finish(read(1, 0, true));
+    expect(castApi.prepareBookCast).not.toHaveBeenCalled();
+    expect(castApi.bookCastPreparationStatus).not.toHaveBeenCalled();
+    castApi.planBookCast.mockRejectedValueOnce(new ApiError(409, 'analysis pending', 'chapter_analysis_pending'));
+    castApi.bookCastPreparationStatus.mockResolvedValue({ ready: true, state: 'ready' });
+    await finish(read(2));
+    expect(castApi.prepareBookCast).not.toHaveBeenCalled();
+    expect(castApi.bookCastPreparationStatus).toHaveBeenCalledExactlyOnceWith('book-1', 2, expect.any(AbortSignal));
+    expect(castApi.speakBookCast.mock.calls.map(([, input]) => input.chapter_ordinal)).toEqual([1, 2]);
+    await client.shutdown();
+  });
+
+  it.each(['stop', 'pause', 'chapter', 'voice'] as const)('cancels a pending preparation read on %s', async action => {
+    vi.useFakeTimers();
+    const { client, castApi, read } = await makeCastClient();
+    const controller = new TTSController(null, { tts: null } as never);
+    registerPrivateBookshelfTTSClient(async () => client);
+    await controller.init();
+    castApi.planBookCast.mockRejectedValueOnce(new ApiError(409, 'analysis pending', 'chapter_analysis_pending'));
+    castApi.prepareBookCast.mockResolvedValue({ ready: false, state: 'preparing' });
+    const poll = Promise.withResolvers<{ ready: true; state: 'ready' }>();
+    castApi.bookCastPreparationStatus.mockReturnValue(poll.promise);
+    const pending = read(42, 0, true);
+    await vi.advanceTimersByTimeAsync(2_000);
+    const readSignal = castApi.bookCastPreparationStatus.mock.calls[0]![2];
+    expect(readSignal.aborted).toBe(false);
+    let next: ReturnType<typeof read> | undefined;
+    if (action === 'stop') await client.stop();
+    if (action === 'pause') await controller.pause();
+    if (action === 'chapter') next = read(43);
+    if (action === 'voice') await client.setVoice('zh-female-1');
+    await pending;
+    expect(readSignal.aborted).toBe(true);
+    expect(client.castPreparationStatus).toBe('');
+    poll.resolve({ ready: true, state: 'ready' });
+    await vi.advanceTimersByTimeAsync(4_000);
+    expect(castApi.speakBookCast.mock.calls.map(([, input]) => input.chapter_ordinal)).toEqual(action === 'chapter' ? [43] : []);
+    expect(castApi.prepareBookCast).toHaveBeenCalledOnce();
+    expect(castApi.bookCastPreparationStatus).toHaveBeenCalledOnce();
+    if (next) { fakeAudio.finish(); await next; }
+    controller.detachView();
+    await controller.shutdown();
+  });
+
+  it('stops polling a stalled preparation without sending a second start request', async () => {
+    vi.useFakeTimers();
+    const { client, castApi, read } = await makeCastClient();
+    castApi.planBookCast.mockRejectedValueOnce(new ApiError(409, 'cast pending', 'chapter_cast_pending'));
+    castApi.prepareBookCast.mockResolvedValue({ ready: false, state: 'preparing' });
+    castApi.bookCastPreparationStatus.mockResolvedValue({ ready: false, state: 'preparing' });
+    const pending = read(1, 0, true);
+    await vi.advanceTimersByTimeAsync(301_000);
+    expect((await pending).value).toMatchObject({ code: 'error' });
+    expect(client.castPreparationStatus).toBe('');
+    expect(castApi.prepareBookCast).toHaveBeenCalledOnce();
+    expect(castApi.speakBookCast).not.toHaveBeenCalled();
+    await client.shutdown();
+  });
+
+  it('ends preparation with a single-voice option when a read reports unavailable', async () => {
+    vi.useFakeTimers();
+    const { client, castApi, read } = await makeCastClient();
+    castApi.planBookCast.mockRejectedValueOnce(new ApiError(409, 'cast pending', 'chapter_cast_pending'));
+    castApi.prepareBookCast.mockResolvedValue({ ready: false, state: 'preparing' });
+    castApi.bookCastPreparationStatus.mockResolvedValue({ ready: false, state: 'unavailable' });
+    const pending = read(1, 0, true);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect((await pending).value).toMatchObject({ code: 'error', message: expect.stringContaining('选择单音色') });
+    expect(client.castPreparationStatus).toBe('');
+    expect(castApi.prepareBookCast).toHaveBeenCalledOnce();
+    expect(castApi.bookCastPreparationStatus).toHaveBeenCalledOnce();
+    expect(castApi.speakBookCast).not.toHaveBeenCalled();
+    await client.shutdown();
+  });
+
+  it.each([new ApiError(401, 'login'), new ApiError(403, 'denied'), new TypeError('failed to fetch')])(
+    'stops waiting on a preparation read failure (%s)', async failure => {
+      vi.useFakeTimers();
+      const { client, castApi, read } = await makeCastClient();
+      castApi.planBookCast.mockRejectedValueOnce(new ApiError(409, 'analysis pending', 'chapter_analysis_pending'));
+      castApi.prepareBookCast.mockResolvedValue({ ready: false, state: 'preparing' });
+      castApi.bookCastPreparationStatus.mockRejectedValue(failure);
+      const pending = read(1, 0, true);
+      await vi.advanceTimersByTimeAsync(4_000);
+      expect((await pending).value?.code).toBe('error');
+      expect(client.castPreparationStatus).toBe('');
+      expect(castApi.prepareBookCast).toHaveBeenCalledOnce();
+      expect(castApi.bookCastPreparationStatus).toHaveBeenCalledOnce();
+      expect(castApi.speakBookCast).not.toHaveBeenCalled();
+      await client.shutdown();
+    },
+  );
+
+  it('makes one preparation attempt even if the fresh cast plan is still pending', async () => {
+    const { client, castApi, read } = await makeCastClient();
+    castApi.planBookCast.mockRejectedValue(new ApiError(409, 'missing publication', 'cast_not_published'));
+    expect((await read(1, 0, true)).value).toMatchObject({ code: 'error', message: expect.stringContaining('尚未就绪') });
+    expect(castApi.planBookCast).toHaveBeenCalledTimes(2);
+    expect(castApi.prepareBookCast).toHaveBeenCalledOnce();
+    expect(castApi.bookCastPreparationStatus).not.toHaveBeenCalled();
+    expect(castApi.speakBookCast).not.toHaveBeenCalled();
+    await client.shutdown();
+  });
+
+  it('restarts the selected sentence after cancel and prepares a chapter reached by a manual skip', async () => {
+    const { client, castApi } = await makeCastClient();
+    const docs = [1, 2].map(() => new DOMParser().parseFromString('<p>甲。乙。</p>', 'text/html'));
+    const view = {
+      tts: null,
+      book: { sections: docs.map((doc, index) => ({ id: `OPS/chapter-${index + 1}.xhtml`, createDocument: async () => doc })) },
+      language: { isCJK: true },
+      renderer: { primaryIndex: 0, getContents: () => docs.map((doc, index) => ({ index, doc })) },
+      getCFI: vi.fn().mockReturnValue('epubcfi(/6/2)'),
+    };
+    registerPrivateBookshelfTTSClient(async () => client);
+    const controller = new TTSController(null, view as never);
+    const missing = new ApiError(409, 'analysis pending', 'chapter_analysis_pending');
+    const post = Promise.withResolvers<{ ready: true; state: 'ready' }>();
+    castApi.prepareBookCast.mockReturnValueOnce(post.promise);
+    castApi.planBookCast.mockRejectedValueOnce(missing);
+    try {
+      await controller.init();
+      await controller.initViewTTS();
+      const range = docs[0]!.createRange();
+      const text = docs[0]!.querySelector('p')!.firstChild!;
+      range.setStart(text, 2);
+      range.setEnd(text, 4);
+      await controller.speak(controller.startFromRange(range)!);
+      await vi.waitFor(() => expect(controller.castPreparationStatus).toContain('第 1 章'));
+      await controller.pause();
+      expect(controller.state).toBe('stop-paused');
+      expect(castApi.prepareBookCast.mock.calls[0]![2].aborted).toBe(true);
+      post.resolve({ ready: true, state: 'ready' });
+      await controller.start();
+      await vi.waitFor(() => expect(castApi.speakBookCast).toHaveBeenCalledOnce());
+      expect(castApi.speakBookCast.mock.calls[0]![1]).toMatchObject({ chapter_ordinal: 1, start: 2, end: 4 });
+      await vi.waitFor(() => expect(controller.state).toBe('playing'));
+      castApi.planBookCast.mockRejectedValueOnce(missing);
+      await controller.forward();
+      await vi.waitFor(() => expect(castApi.prepareBookCast.mock.calls.map(([, chapter]) => chapter)).toEqual([1, 2]));
+      await vi.waitFor(() => expect(castApi.speakBookCast.mock.calls.at(-1)?.[1].chapter_ordinal).toBe(2));
+      expect(castApi.bookCastPreparationStatus).not.toHaveBeenCalled();
+    } finally {
+      await controller.shutdown();
+    }
+  });
 
   async function virtualFixture() {
     const fixture = await makeCastClient(true);
@@ -1360,6 +1561,8 @@ describe('PrivateBookshelfTTSClient', () => {
     expect(virtual.createPlaybackSession.mock.calls.map(([, body]) => body.chapter_ordinal)).toEqual([1, 2]);
     expect(virtual.planBookCast).not.toHaveBeenCalled();
     expect(virtual.speakBookCast).not.toHaveBeenCalled();
+    expect(virtual.prepareBookCast).not.toHaveBeenCalled();
+    expect(virtual.bookCastPreparationStatus).not.toHaveBeenCalled();
     signal.abort();
     await next;
     await client.shutdown();
@@ -1708,6 +1911,8 @@ describe('PrivateBookshelfTTSClient', () => {
       expect((await second).value?.code).toBe('end');
       expect(castApi.updateBookCastActivity.mock.lastCall?.[1]).toMatchObject({ state: 'completed', chapter_ordinal: 1 });
       expect(castApi.chapter).toHaveBeenCalledOnce();
+      expect(castApi.prepareBookCast).not.toHaveBeenCalled();
+      expect(castApi.bookCastPreparationStatus).not.toHaveBeenCalled();
     } finally {
       await client.shutdown();
     }
@@ -1828,7 +2033,7 @@ describe('PrivateBookshelfTTSClient', () => {
     const binding = { cast_revision_id: 'cast-a', plan_revision_id: 'plan-1', manifest_id: null };
     castApi.planBookCast.mockResolvedValueOnce({
       book_id: 'book-1', content_version: 1, chapter_ordinal: 1, source: 'text', fallback: 'sentence',
-      ...binding, cacheable: false, plan_protocol: 1, parts: [{ start: 0, end: 2, character_id: null }], next_offset: 2,
+      ...binding, cacheable: true, plan_protocol: 1, parts: [{ start: 0, end: 2, character_id: null }], next_offset: 2,
     });
     try {
       const pending = client.speakBookCast([mark], new AbortController().signal, vi.fn()).next();
@@ -2460,7 +2665,8 @@ describe('private mode TTSController', () => {
       range.selectNodeContents(docs[0]!.querySelector('p')!);
       await controller.speak(controller.startFromRange(range)!);
       await vi.waitFor(() => expect(speak).toHaveBeenCalledTimes(2));
-      expect(speak.mock.calls.map(([marks]) => marks[0]?.chapter)).toEqual([1, 2]);
+      expect(speak.mock.calls.map(([marks, , , , , , , , prepareRequested]) => [marks[0]?.chapter, prepareRequested]))
+        .toEqual([[1, true], [2, false]]);
       expect(position).toHaveBeenCalledWith(expect.objectContaining({
         detail: expect.objectContaining({ cfi: 'epubcfi(/6/2)', sectionIndex: 0 }),
       }));

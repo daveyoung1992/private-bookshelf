@@ -1,8 +1,16 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { ApiError } from '@/services/privateBookshelf';
+import { ApiError, type AiJob } from '@/services/privateBookshelf';
+
+export function isPartialAnalysisReady(job: AiJob) {
+  return job.status === 'ready' && job.completedChapters < job.totalChapters;
+}
+
+export function canReviewAiJob(job: AiJob) {
+  return job.current && job.status === 'ready' && job.completedChapters === job.totalChapters;
+}
 
 const reasons: Readonly<Record<string, string>> = {
-  book_changed: '正文版本已变化。',
+  book_changed: '正文已更新，请刷新。',
   book_not_found: '书籍已移除或当前不可用。',
   no_chapters: '本书没有可分析的章节。',
   account_disabled: '绑定的 AI 账号已停用。',
@@ -29,10 +37,11 @@ const reasons: Readonly<Record<string, string>> = {
   chapter_too_large: '章节超过当前模型支持的分析范围。',
   invalid_response: '供应商返回格式异常。',
   invalid_output: '结构化分析输出未通过校验。',
+  output_limit: '模型输出达到长度限制，任务将在自动重试后继续。',
   invalid_revision: '提交的复核内容未通过校验。',
   revision_conflict: '其他管理员已保存了复核草稿。当前修改仍保留，请核对最新结果。',
-  active_job_exists: '当前正文版本已有进行中的任务。',
-  job_not_ready: '任务尚未完成分析。',
+  active_job_exists: '这本书已有进行中的任务。',
+  job_not_ready: '全书分析尚未完成，可继续分析剩余章节，完成后再复核。',
 };
 
 export function aiReason(code: string, fallback: string) {

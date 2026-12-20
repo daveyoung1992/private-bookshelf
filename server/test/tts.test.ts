@@ -71,20 +71,23 @@ test('Qwen uses the private synthesis interface and exposes only compatible voic
   assert.ok(address && typeof address !== 'string');
   try {
     const app = await startTestServer({
-      PBS_TTS_PROVIDER: 'qwen', PBS_QWEN_URL: `http://127.0.0.1:${address.port}/qwen`, PBS_QWEN_TOKEN: credential,
+      PBS_TTS_ACCOUNTS: JSON.stringify([{ id: 'qwen', label: 'Qwen', provider: 'qwen', local: true, base_url: `http://127.0.0.1:${address.port}/qwen`, api_key_env: 'TTS_FIXTURE_KEY', voices: [{ id: 'qwen-voice', label: 'Qwen', language: 'zh-CN', gender: 'neutral', provider_voice_id: 'qwen' }] }]),
+      TTS_FIXTURE_KEY: credential,
     });
     try {
       const token = await app.login('admin', 'test-admin-password');
       const catalog = await (await app.request('/api/voices', auth(token))).json();
-      assert.deepEqual(catalog.voices.map(({ provider }: { provider: string }) => provider), ['qwen', 'qwen']);
+      assert.deepEqual(catalog.voices.map(({ provider }: { provider: string }) => provider), ['qwen']);
       const response = await app.request('/api/tts/speak', auth(token, jsonBody({
-        text: '这是一段中文。', voice_id: 'qwen-female-1', format: DEFAULT_FORMAT,
+        text: '这是一段中文。', voice_id: 'qwen-voice', format: DEFAULT_FORMAT,
       })));
       assert.equal(response.status, 200);
       assert.equal(response.headers.get('x-tts-provider'), 'qwen');
       assert.deepEqual(Buffer.from(await response.arrayBuffer()), wav);
-      assert.deepEqual(requests, [{ url: '/qwen/api/synthesis', auth: `Bearer ${credential}`,
-        body: { text: '这是一段中文。', speaker: 'serena', language: 'Chinese' } }]);
+      assert.equal(requests.length, 1);
+      assert.equal((requests[0] as { url: string }).url, '/qwen/api/synthesis');
+      assert.equal((requests[0] as { auth: string }).auth, `Bearer ${credential}`);
+      assert.deepEqual((requests[0] as { body: unknown }).body, { text: '这是一段中文。', speaker: 'qwen', language: 'Chinese' });
     } finally { await app.close(); }
   } finally { await new Promise<void>((resolve) => inference.close(() => resolve())); }
 });

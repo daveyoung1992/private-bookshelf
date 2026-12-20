@@ -1,4 +1,5 @@
 import { validateReading } from '../analysis/reading-hints.ts';
+import { normalizeExpression, type Expression, type ExpressionRange } from './expression.ts';
 import { ReadingPlanError } from './reading-layout.ts';
 
 export { hasGeneratedHeading, ReadingPlanError } from './reading-layout.ts';
@@ -11,10 +12,26 @@ export type ReadingPronunciation = ReadingRange & {
   replacement: string | null;
   origin?: string;
 };
+// Durations are additional silence at the shared 1× rate. null restores natural
+// phrasing at a particular occurrence even when the book has a matching rule.
+export type PauseDuration = null | 0 | 200 | 600;
+export function isPauseDuration(value: unknown): value is PauseDuration {
+  return value === null || value === 0 || value === 200 || value === 600;
+}
+export type ReadingPause = ReadingRange & {
+  original: string;
+  apply_to: 'book' | 'occurrence';
+  pause_after_ms: PauseDuration;
+};
 export type ReadingPart = ReadingRange & {
+  pause_after_ms?: 200 | 600;
   character_id: string | null;
   sentence_start: number;
   pronunciations: ReadingPronunciation[];
+  expression?: Expression;
+  expressionEvidence?: Array<{ start: number; end: number }>;
+  expressionOrigin?: ExpressionRange['origin'] | 'default';
+  softenExclamations?: true;
 };
 
 type Dialogue = { start: number; end: number; characterId: string | null };
@@ -25,9 +42,11 @@ export type ChapterPlanInput = {
   language?: string;
   heading?: boolean;
   dialogue?: Dialogue[];
+  expressions?: ExpressionRange[];
   pronunciations?: ReadingPronunciation[];
   protected_ranges?: ReadingRange[];
   breaks?: ReadingBreak[];
+  pauses?: ReadingPause[];
   limit?: number;
   /** Offline preview only. Never depend on instantaneous capacity, quota, or account holds. */
   fits?: (part: ReadingPart, text: string) => boolean;
@@ -36,7 +55,9 @@ type Diagnostic = {
   code:
     | 'forced_break'
     | 'invalid_dialogue'
+    | 'expression_boundary_conflict'
     | 'invalid_break'
+    | 'pause_boundary_conflict'
     | 'invalid_pronunciation'
     | 'pronunciation_boundary_conflict'
     | 'pronunciation_conflict'
@@ -51,12 +72,14 @@ const MAX_WINDOW_UTF16 = 16_384;
 const MAX_CODE_POINTS = 240;
 const AUDIBLE_TEXT = /[\p{L}\p{N}\p{S}]/u;
 const LINES = /[^\r\n\u2028\u2029]+/gu;
+const LINE_BREAK = /^[\r\n\u2028\u2029]/u;
 const ABBREVIATION = /(?:^|\s)([A-Z]{1,2}[a-z]{0,5}|[a-z]{1,3})\.\s*$/u;
 const SENTENCE_END = /^[。.!！？?…]/u;
 const SEMICOLON = /^[；;]/u;
 const COMMA = /^[，,、]/u;
 const COLON = /^[:：]/u;
 const SPACE = /^\s+$/u;
+const WORDS = new Intl.Segmenter('zh', { granularity: 'word' });
 
 function sentenceSegmenter(language?: string): Intl.Segmenter {
   try {
@@ -81,7 +104,7 @@ function indexGraphemes(text: string) {
     offsets.push(index);
     points.push(points[position]! + [...segment].length);
     values.push(segment);
-    if (/^[\r\n\u2028\u2029]/u.test(segment)) asciiQuotes.clear();
+    if (LINE_BREAK.test(segment)) asciiQuotes.clear();
     if (segment === '"' || segment === "'") {
       const followsWord = /[\p{L}\p{N}\p{M}]$/u.test(values[position - 1] ?? '');
       const precedesWord = /^[\p{L}\p{N}]/u.test(text.slice(index + 1, index + 3));
@@ -161,6 +184,99 @@ function dialogueRuns(length: number, dialogue: Dialogue[], indexes: Map<number,
     else runs.push({ from, characterId });
   }
   return runs;
+}
+
+type ExpressionMark = {
+  from: number;
+  key: string;
+  expression?: Expression;
+  origin: NonNullable<ExpressionRange['origin']>;
+  evidence: Array<{ start: number; end: number }>;
+};
+
+function expressionSpans(
+  ranges: ExpressionRange[],
+  runs: ReturnType<typeof dialogueRuns>,
+  { indexes, values, openQuotes, closeQuotes }: Graphemes,
+  protectedEdges: Uint8Array,
+  boundaries: Set<number>,
+  diagnostics: Diagnostic[],
+) {
+  const starts = runs.map(({ from }) => from);
+  const events = new Map<number, ExpressionMark[]>();
+  for (const range of ranges) {
+    let from = indexes.get(range?.start);
+    let to = indexes.get(range?.end);
+    if (from === undefined || to === undefined || from >= to) continue;
+    // The attribution and the expression may independently include the enclosing quotes.
+    // Require the entire spoken range to belong to one resolved speaker before expanding.
+    while (from < to && !AUDIBLE_TEXT.test(values[from]!)) from++;
+    while (to > from && !AUDIBLE_TEXT.test(values[to - 1]!)) to--;
+    if (from === to) continue;
+    const owner = lowerBound(starts, from + 1) - 1;
+    const stop = starts[owner + 1] ?? values.length;
+    if (!runs[owner]!.characterId || to > stop) continue;
+    // Keep the opener (including nested quotes) and any closing punctuation in the clip.
+    for (let i = from - 1; i >= starts[owner]! && !AUDIBLE_TEXT.test(values[i]!); i--) {
+      if (closeQuotes.has(i) || LINE_BREAK.test(values[i]!)) break;
+      if (openQuotes.has(i) || i === starts[owner]) from = i;
+    }
+    while (to < stop && !openQuotes.has(to) && !LINE_BREAK.test(values[to]!) && !AUDIBLE_TEXT.test(values[to]!)) to++;
+    while (SPACE.test(values[to - 1]!)) to--;
+    if (protectedEdges[from] || protectedEdges[to]) {
+      diagnostics.push({ code: 'expression_boundary_conflict', source: 'text', offset: range.start });
+      continue;
+    }
+
+    const origin = range.origin ?? 'ai';
+    if (origin !== 'manual' && origin !== 'ai') continue;
+    const expression = normalizeExpression(range.expression);
+    // Only a literal manual {} clears an AI suggestion. Malformed input cannot clear it.
+    if (!expression) {
+      const raw = range.expression;
+      if (origin !== 'manual' || !raw || typeof raw !== 'object' || Array.isArray(raw) || Object.keys(raw).length)
+        continue;
+    }
+    const evidence = Array.isArray(range.evidence)
+      ? range.evidence
+          .filter((span) => span && indexes.has(span.start) && indexes.has(span.end) && span.start < span.end)
+          .map(({ start, end }) => ({ start, end }))
+      : [];
+    // Keep manual edits independently removable, even when they sound like the adjacent text.
+    const mark = { from, key: JSON.stringify([origin, expression]), expression, origin, evidence };
+    for (const at of [from, to]) {
+      if (!events.has(at)) events.set(at, []);
+      events.get(at)!.push(mark);
+    }
+  }
+
+  // Resolve overlaps independently of input order. Equal-priority conflicts fall back to calm.
+  // Keep evidence local even when adjacent clips can merge.
+  const active = {
+    ai: new Map<string, Set<ExpressionMark>>(), manual: new Map<string, Set<ExpressionMark>>(),
+  };
+  const spans: Array<{ from: number; to: number; marks: ExpressionMark[] }> = [];
+  let previous: string | undefined;
+  const edges = [...events.keys()].sort((a, b) => a - b);
+  for (const [i, at] of edges.entries()) {
+    for (const mark of events.get(at)!) {
+      const groups = active[mark.origin];
+      if (mark.from === at) {
+        if (!groups.has(mark.key)) groups.set(mark.key, new Set());
+        groups.get(mark.key)!.add(mark);
+      } else {
+        const group = groups.get(mark.key)!;
+        group.delete(mark);
+        if (!group.size) groups.delete(mark.key);
+      }
+    }
+    const groups = active.manual.size ? active.manual : active.ai;
+    const key = groups.size === 1 ? groups.keys().next().value : undefined;
+    if (key !== previous) boundaries.add(at);
+    previous = key;
+    if (key) spans.push({ from: at, to: edges[i + 1]!, marks: [...groups.get(key)!] });
+  }
+  return spans;
 }
 
 // Match complete words and their immediate contexts. Never assign a global reading to a polyphone.
@@ -352,7 +468,45 @@ function compileSource(
   }
 
   const pauses = new Set<number>();
-  const extraSentences = new Set<number>();
+  const boundaries = new Set<number>();
+  const expressions =
+    source === 'text' && input.expressions?.length
+      ? expressionSpans(input.expressions, runs, graphemes, protectedEdges, boundaries, diagnostics)
+      : [];
+  if (boundaries.size) {
+    for (const at of boundaries) hard.push(at);
+    hard.sort((a, b) => a - b);
+  }
+  // Manual word-end instructions are independent of AI soft hints. Attach trailing
+  // punctuation to the same clip to avoid punctuation-only requests and preserve
+  // existing sentence recordings. Never cross speaker, expression or sentence edges.
+  const timed = new Map<number, 200 | 600>();
+  const joined = new Set<number>();
+  for (const rule of input.pauses ?? []) {
+    if (rule.source !== source || rule.pause_after_ms === null) continue;
+    const from = indexes.get(rule.start);
+    const at = indexes.get(rule.end);
+    const wordStart = WORDS.segment(text).containing(rule.start)?.index === rule.start;
+    const wordEnd = rule.end === text.length || WORDS.segment(text).containing(rule.end)?.index === rule.end;
+    if (from === undefined || at === undefined || from >= at || !wordStart || !wordEnd ||
+      !isPauseDuration(rule.pause_after_ms) || text.slice(rule.start, rule.end) !== rule.original ||
+      !/^\p{Unified_Ideograph}+$/u.test(rule.original))
+      throw new ReadingPlanError('invalid_anchor');
+    const stop = hard[lowerBound(hard, at)] ?? values.length;
+    let boundary = at;
+    while (boundary < stop && !openQuotes.has(boundary) && !AUDIBLE_TEXT.test(values[boundary]!)) boundary++;
+    if (rule.pause_after_ms === 0) {
+      // Avoid optional cuts through the following separator, including an AI
+      // suggestion after a semicolon. A mandatory delivery boundary still wins.
+      for (let i = at; i <= boundary && i < stop; i++) joined.add(i);
+    } else if (protectedEdges[boundary]) {
+      diagnostics.push({ code: 'pause_boundary_conflict', source, offset: rule.end });
+    } else {
+      boundaries.add(boundary);
+      while (boundary > at && SPACE.test(values[boundary - 1]!)) boundary--;
+      timed.set(boundary, rule.pause_after_ms);
+    }
+  }
   for (const hint of input.breaks ?? []) {
     if (hint.source !== source) continue;
     const at = indexes.get(hint.offset);
@@ -366,23 +520,50 @@ function compileSource(
       diagnostics.push({ code: 'invalid_break', source, offset: hint.offset });
       continue;
     }
-    // Move a hint past its closing quotes without crossing a role or sentence boundary.
+    // Move a hint past closing quotes without crossing a role, expression or sentence boundary.
     const hardIndex = lowerBound(hard, at);
     const stop = hard[hardIndex] ?? values.length;
     let boundary = at;
     while (boundary < stop && closeQuotes.has(boundary)) boundary++;
-    if (protectedEdges[boundary]) continue;
+    if (protectedEdges[boundary] || joined.has(boundary)) continue;
     if (
       hint.kind === 'sentence' &&
       (punctuationRank(values, closeQuotes, boundary) >= 3 || COLON.test(values[boundary - 1]!))
     ) {
-      extraSentences.add(boundary);
+      boundaries.add(boundary);
     } else pauses.add(boundary);
   }
 
   const parts: ReadingPart[] = [];
   let run = 0;
   let nextMark = 0;
+  let nextExpression = 0;
+  function expressionFields(from: number, until: number) {
+    while (expressions[nextExpression] && expressions[nextExpression]!.to <= from) nextExpression++;
+    const span = expressions[nextExpression];
+    const hasExclamations = /[!！]/u.test(text.slice(offsets[from], offsets[until]));
+    if (!span || span.from > from) {
+      // Only attributed dialogue gets a default. An explicit natural override has its own span.
+      return source === 'text' && runs[run]!.characterId
+        ? { expression: { emotion: 'calm' as const }, expressionOrigin: 'default' as const,
+            ...(hasExclamations && { softenExclamations: true as const }) }
+        : {};
+    }
+    const evidence = new Map<string, { start: number; end: number }>();
+    for (let i = nextExpression; expressions[i] && expressions[i]!.from < until; i++) {
+      for (const mark of expressions[i]!.marks) {
+        for (const item of mark.evidence) evidence.set(`${item.start}:${item.end}`, item);
+      }
+    }
+    const { expression, origin } = span.marks[0]!;
+    return {
+      ...(expression && { expression, ...(hasExclamations && { softenExclamations: true as const }) }),
+      expressionOrigin: origin,
+      ...(evidence.size && {
+        expressionEvidence: [...evidence.values()].sort((a, b) => a.start - b.start || a.end - b.end),
+      }),
+    };
+  }
   function emit(from: number, to: number, sentenceStart: number) {
     while (from < to && !protectedEdges[from + 1] && SPACE.test(values[from]!)) from++;
     while (to > from && !protectedEdges[to - 1] && SPACE.test(values[to - 1]!)) to--;
@@ -403,6 +584,8 @@ function compileSource(
         sentence_start: offsets[sentenceStart]!,
         character_id: runs[run]!.characterId,
         pronunciations,
+        ...(timed.has(until) && { pause_after_ms: timed.get(until) }),
+        ...expressionFields(from, until),
       };
     }
     const proposed = candidate(to);
@@ -412,7 +595,7 @@ function compileSource(
       for (let cut = to - 1; cut > from; cut--) {
         if (protectedEdges[cut] || !AUDIBLE_TEXT.test(text.slice(start, offsets[cut]))) continue;
         const risk = openQuotes.has(cut - 1) || closeQuotes.has(cut) || SENTENCE_END.test(values[cut]!);
-        const rank = risk ? -1 : punctuationRank(values, closeQuotes, cut) || Number(pauses.has(cut));
+        const rank = joined.has(cut) ? -2 : risk ? -1 : punctuationRank(values, closeQuotes, cut) || Number(pauses.has(cut));
         cuts.push({ index: cut, rank });
       }
       const choice = cuts
@@ -444,6 +627,10 @@ function compileSource(
       let bestRank = 0;
       for (let cut = from + 1; cut < to && points[cut]! <= budget; cut++) {
         if (protectedEdges[cut]) continue;
+        if (joined.has(cut)) {
+          if (!lastLegal) lastLegal = cut;
+          continue;
+        }
         lastLegal = cut;
         if (openQuotes.has(cut - 1) || closeQuotes.has(cut) || SENTENCE_END.test(values[cut]!)) continue;
         fallback = cut;
@@ -461,7 +648,7 @@ function compileSource(
     }
   }
 
-  const extra = [...extraSentences].sort((a, b) => a - b);
+  const extra = [...boundaries].sort((a, b) => a - b);
   for (const { from, to } of sentences) {
     let start = from;
     let hint = lowerBound(extra, start + 1);
@@ -494,6 +681,7 @@ export function compileChapterPlan(input: ChapterPlanInput): ChapterPlan {
   )
     throw new ReadingPlanError('invalid_anchor');
   for (const range of input.protected_ranges ?? []) validateRange(range);
+  for (const rule of input.pauses ?? []) validateRange(rule);
   const segmenter = sentenceSegmenter(input.language);
   const diagnostics: Diagnostic[] = [];
   const parts = input.heading ? compileSource('heading', input.title, input, limit, segmenter, diagnostics) : [];

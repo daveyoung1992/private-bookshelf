@@ -1,0 +1,166 @@
+import { Button } from '@headlessui/react';
+import { ListChecks, Pause, Play, RefreshCw, TriangleAlert, X } from 'lucide-react';
+import { useCallback, useState, type ReactNode } from 'react';
+import { ApiError, type AdminBook, type AiJob, type AudioJobAction, type PrivateBookshelfApi } from '@/services/privateBookshelf';
+import type { AdminTaskStatus } from '@/services/privateBookshelf/adminTasks';
+import { AiTime, isPartialAnalysisReady, useAiMutation, useAiRead } from './AdminAiState';
+import { aiJobHref, AudioFeedback, AudioProgress, castHref, chapterHref, TaskDestination, TaskPage, taskHref, taskReason } from './AdminAudioUi';
+import { ChapterPanel, chapterTitle, useAdminChapterTitles } from './AdminChapterRange';
+import { AdminEmpty, AdminTitle } from './AdminUi';
+
+export const taskStatuses = {
+  queued: '排队中', running: '进行中', awaiting_confirmation: '待确认', paused: '已暂停', waiting: '等待中',
+  ready: '已完成', failed: '需处理', partial: '部分完成', canceled: '已取消', superseded: '已替换',
+} satisfies Record<AdminTaskStatus, string>;
+
+export function needsAttention(status: AdminTaskStatus, reason?: string | null) {
+  return ['failed', 'partial', 'awaiting_confirmation', 'waiting'].includes(status) || (!!reason && status !== 'superseded');
+}
+
+export function TaskFeedback({ error, loading, refresh }: { error: string; loading: boolean; refresh: () => Promise<void> }) {
+  return <>
+    <AudioFeedback loading={loading} error={error} />
+    {error && <Button className='pbs-admin-button' disabled={loading} onClick={() => void refresh()}>重新读取</Button>}
+  </>;
+}
+
+const controls = {
+  pause: { label: '暂停任务', icon: Pause, notice: '任务已暂停。' },
+  resume: { label: '恢复任务', icon: Play, notice: '任务已恢复。' },
+  retry: { label: '重试任务', icon: RefreshCw, notice: '任务已重新排队。' },
+  cancel: { label: '取消任务', icon: X, notice: '任务已取消。' },
+};
+
+type Action = AudioJobAction;
+type Props = {
+  name: string; title: string; kind: string; status: AdminTaskStatus; range?: ReactNode; reason?: string;
+  progress?: { completed: number; total: number }; retryAt?: string | null; note?: ReactNode; uncertain?: boolean;
+  actions?: Action[]; act?: (action: Action) => Promise<unknown>; refresh?: () => Promise<void>; disabled?: boolean;
+  children?: ReactNode; source?: ReactNode; statusLabel?: string;
+};
+
+function taskNote(status: AdminTaskStatus, actions: Action[]) {
+  switch (status) {
+    case 'ready': return '处理完成，可查看结果。';
+    case 'paused': return '已完成的结果会保留，可随时恢复。';
+    case 'canceled': return '已完成的结果仍可查看。';
+    case 'superseded': return '请查看最新任务。';
+    case 'queued': return '任务正在排队。';
+    case 'running': return actions.includes('pause') ? '正在处理，可随时暂停。' : '正在处理。';
+    case 'awaiting_confirmation': return '请回到预览页核对并确认。';
+    case 'waiting': return '条件满足后将继续处理。';
+    default: return actions.includes('retry') ? '确认服务可用后重试，已完成的结果会保留。' : '请核对已完成的结果。';
+  }
+}
+
+export function TaskDetail({ name, title, kind, status, statusLabel, range, progress, reason, retryAt, note, uncertain,
+  actions = [], act, refresh, disabled, children, source }: Props) {
+  const [confirm, setConfirm] = useState<Action>();
+  const mutation = useAiMutation();
+  const [failure, setFailure] = useState('');
+  const blocked = disabled || mutation.busy;
+  const warning = needsAttention(status, reason);
+  const available = actions.filter((action) => Object.hasOwn(controls, action));
+  function perform(action: Action) {
+    if (!act || blocked || !available.includes(action)) return;
+    setConfirm(undefined);
+    void mutation.run(async () => {
+      setFailure('');
+      try { await act(action); }
+      catch (error) {
+        if (error instanceof ApiError && error.code) setFailure(taskReason(error.code, kind === '语音'));
+        throw error;
+      } finally { await refresh?.(); }
+    }, controls[action].notice);
+  }
+  return <TaskPage>
+    <AdminTitle title={name} actions={<a href='#tasks'>返回任务列表</a>} />
+    <section className='pbs-admin-panel pbs-admin-stack' aria-label='任务详情'>
+      <div className='pbs-admin-inset pbs-admin-stack'>
+        <div className='pbs-admin-actions'><strong>{title}</strong>
+          <small aria-live='polite' style={{ color: warning ? 'var(--admin-red)' : status === 'ready' ? 'var(--admin-green)' : undefined }}>
+            {statusLabel ?? taskStatuses[status]}
+          </small>
+        </div>
+        {progress && <AudioProgress {...progress} />}
+      </div>
+      {(!!available.length || status === 'ready') && <div className='pbs-task-buttons detail'>
+        {status === 'ready' && !available.length && <Button className='pbs-admin-button primary' disabled><ListChecks size={16} />处理完成</Button>}
+        {available.map((action) => {
+          const { icon: Icon, label } = controls[action];
+          const cancel = action === 'cancel';
+          return <Button key={action} className={`pbs-admin-button ${cancel ? 'danger' : 'primary'}`} disabled={blocked}
+            onClick={() => cancel || (action === 'retry' && uncertain) ? setConfirm(action) : perform(action)}>
+            {!cancel && <Icon aria-hidden size={16} />}{label}
+          </Button>;
+        })}
+      </div>}
+      <AudioFeedback error={failure || mutation.error} notice={mutation.notice} />
+      <div className={`pbs-admin-message pbs-task-note${warning ? ' error' : ''}`}>
+        {(reason || status === 'failed') && <strong><TriangleAlert aria-hidden size={16} className='inline' /> {reason || '处理暂时中断。'}</strong>}
+        {uncertain ? <p>重试前请核对供应商用量，避免重复扣费。 <a href='#tts-usage'>查看用量</a></p>
+          : <p>{note ?? taskNote(status, available)}</p>}
+        {retryAt && <small>预计重试 <AiTime value={retryAt} /></small>}
+      </div>
+      <dl><dt>任务类型</dt><dd>{kind}</dd>{range && <><dt>处理范围</dt><dd>{range}</dd></>}{children}</dl>
+    </section>
+    {source}
+    {confirm && available.includes(confirm) && <ChapterPanel variant='operation' title={controls[confirm].label} manageBack close={() => setConfirm(undefined)}>
+      <strong>{name} · {title}</strong>
+      {range && <small>{range}</small>}
+      <p>{confirm === 'cancel' ? '停止后续处理，保留已完成的分析和录音。' : '请先核对用量，重新提交可能重复扣费。'}</p>
+      <Button className='pbs-admin-button primary' style={{ width: '100%', background: '#a6392b', borderColor: '#a6392b' }}
+        disabled={blocked} onClick={() => perform(confirm)}>{confirm === 'cancel' ? '确认取消任务' : '确认重试'}</Button>
+      <Button className='pbs-admin-button' style={{ width: '100%' }} onClick={() => setConfirm(undefined)}>返回详情</Button>
+    </ChapterPanel>}
+  </TaskPage>;
+}
+
+// The book analysis status endpoint predates explicit action lists. Match its transition table only when absent.
+function analysisActions(job: AiJob): Action[] {
+  if (!job.current) return [];
+  if ('actions' in job && Array.isArray(job.actions)) return job.actions;
+  switch (job.status) {
+    case 'running': case 'queued': return ['pause', 'cancel'];
+    case 'waiting_quota': return ['pause', 'retry', 'cancel'];
+    case 'paused': return ['resume', 'cancel'];
+    case 'failed': return ['retry', 'cancel'];
+    default: return [];
+  }
+}
+const poll = (job: AiJob) => job.current && ['queued', 'running', 'waiting_quota'].includes(job.status);
+
+export function AnalysisDetail({ api, jobId, books }: { api: PrivateBookshelfApi; jobId: string; books: AdminBook[] }) {
+  const load = useCallback(async (signal: AbortSignal) => {
+    const { job } = await api.adminAiJobStatus(jobId, signal);
+    if (job.id !== jobId) throw new Error('Wrong analysis task');
+    return job;
+  }, [api, jobId]);
+  const read = useAiRead(load, '无法读取分析任务。', poll);
+  const job = read.data;
+  const book = books.find(({ id }) => id === job?.bookId);
+  const current = book && job?.current && (book.content_version == null || book.content_version === job.contentVersion);
+  const labels = useAdminChapterTitles(api, job?.bookId ?? '', current && job.totalChapters ? [1] : []);
+  if (!job) return <TaskPage><AdminTitle title='分析章节' /><TaskFeedback {...read} /><a href='#tasks'>返回任务列表</a></TaskPage>;
+  const partial = isPartialAnalysisReady(job);
+  return <>
+    <TaskFeedback {...read} />
+    <TaskDetail name='分析章节' kind='分析' title={book?.title ?? '书籍已不可用'} status={job.status === 'waiting_quota' ? 'waiting' : job.status}
+      statusLabel={partial ? '已按需准备' : undefined} progress={{ completed: job.completedChapters, total: job.totalChapters }}
+      range={job.totalChapters > 0 ? `${partial ? '按需分析' : '全书'} · 共 ${job.totalChapters} 章` : undefined}
+      reason={taskReason(job.error)} retryAt={job.retryAt} disabled={read.loading || !!read.error} refresh={read.refresh}
+      note={!current ? '正文已变化或书籍已不可用，仅可查看原任务。' : partial ? '已完成当前收听范围的分析，可继续分析全书。' : undefined}
+      actions={current ? analysisActions(job) : []} act={(action) => api.adminAiJobAction(job.id, action)}
+      source={current ? <>
+        <TaskDestination name='查看源章节' icon={<ListChecks size={16} />} href={chapterHref(book.id, 1, 'analysis')}>
+          {book.title}{labels.titles.size ? ` · ${chapterTitle(labels.titles, 1)}` : ''}
+        </TaskDestination>
+        <div className='pbs-admin-actions'>
+          {partial && <a href={taskHref('analysis', book.id)}>继续分析全书</a>}
+          {job.completedChapters > 0 && <a href={aiJobHref(job.id)}>查看人物分析结果</a>}
+          <a href={castHref(book.id, 'tasks')}>人物与配音</a>
+          {job.error && <a href='#analysis-settings'>分析服务设置</a>}
+        </div>
+      </> : <AdminEmpty>原章节已不可用。</AdminEmpty>} />
+  </>;
+}

@@ -1,4 +1,3 @@
-import type { Config } from "../config.ts";
 import type { ProviderVoice } from "../types.ts";
 import { speechPayload, type Prepared, type SpeechReading } from './prepare-speech.ts';
 import { contentTypeFor, DEFAULT_FORMAT, TTS_STREAM_CONTENT_TYPE, TTS_STREAM_FORMAT } from "./formats.ts";
@@ -239,24 +238,6 @@ export async function synthesizeStreamForAccount(
   if (connection.provider !== 'azure') throw new Error('stream synthesis requires Azure');
   return new AzureTtsProvider({ azureSpeechKey: connection.apiKey, azureSpeechRegion: connection.region })
     .synthesizeStream(request, signal);
-}
-
-/** Describes which provider actually serves a voice in this deployment. */
-export function providerForVoice(voice: ProviderVoice, config: Config): TtsProvider {
-  if (config.ttsProvider === 'qwen') {
-    if (voice.provider !== 'qwen') throw new Error('voice not available in Qwen mode');
-    return new QwenTtsProvider(config);
-  }
-  if (config.ttsProvider === "azure") {
-    if (voice.provider !== "azure" && voice.provider !== "mock") {
-      throw new Error(`voice ${voice.id} is not available in azure mode`);
-    }
-    return new AzureTtsProvider(config);
-  }
-  if (voice.provider !== "mock" && voice.provider !== "azure" && voice.provider !== "qwen") {
-    throw new Error(`voice ${voice.id} has an unknown provider`);
-  }
-  return new MockTtsProvider();
 }
 
 export { DEFAULT_FORMAT };

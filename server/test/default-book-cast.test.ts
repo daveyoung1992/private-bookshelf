@@ -24,7 +24,7 @@ async function waitUntil<T>(read: () => T | undefined): Promise<T> {
 
 const adminKey = ['PBS_ADMIN', 'PASS' + 'WORD'].join('_');
 
-test('TXT import publishes from partial analysis, warms only the first chapter and allows manual edits', async t => {
+for (const scenario of ['automatic', 'manual draft', 'audit failure']) test('TXT import warms only chapter one and protects later bindings: ' + scenario, async t => {
   const calls: string[] = [];
   const second = Promise.withResolvers<void>();
   let analysisCalls = 0;
@@ -35,7 +35,10 @@ test('TXT import publishes from partial analysis, warms only the first chapter a
     if (req.url === '/v1/chat/completions') {
       if (++analysisCalls === 2) await second.promise;
       res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ choices: [
-        { message: { content: JSON.stringify({ characters: [], dialogue: [] }) } },
+        { message: { content: JSON.stringify(analysisCalls === 2 ? {
+          characters: [{ name: '小林', gender: 'male', evidence: [{ passage: 1, quote: '小林' }] }],
+          dialogue: [{ passage: 1, quote: '继续吧。', character_name: '小林' }],
+        } : { characters: [], dialogue: [] }) } },
       ] }));
       return;
     }
@@ -53,7 +56,8 @@ test('TXT import publishes from partial analysis, warms only the first chapter a
       models: [{ id: 'fixture', label: 'Fixture', structured: true }] }]),
     PBS_TTS_ACCOUNTS: JSON.stringify([
       { id: 'tts', label: 'Fixture', base_url: base, local: true, provider: 'qwen', allow_storage: true,
-        voices: [{ id: 'narrator', label: '旁白', gender: 'neutral', language: 'zh-CN', provider_voice_id: 'fixture' }] },
+        voices: [{ id: 'narrator', label: '旁白', gender: 'neutral', language: 'zh-CN', provider_voice_id: 'fixture' },
+          { id: 'voice-b', label: '男声', gender: 'male', language: 'zh-CN', provider_voice_id: 'male' }] },
       { id: 'stream', label: 'Stream only', base_url: base, local: true, provider: 'qwen', allow_storage: false,
         voices: [{ id: 'aaa', label: '仅即时朗读', gender: 'neutral', language: 'zh-CN', provider_voice_id: 'stream' }] },
     ]),
@@ -67,9 +71,10 @@ test('TXT import publishes from partial analysis, warms only the first chapter a
   const token = await app.login('admin', passphrase);
   const send = (path: string, body: unknown, method = 'POST') => app.request(path, auth(token, jsonBody(body, { method })));
   assert.equal((await send('/api/admin/ai/settings', { account_id: 'ai', model_id: 'fixture' }, 'PUT')).status, 200);
+  const extra = scenario === 'automatic' ? Array.from({length:6},(_,i)=>'\n第'+(i+3)+'章 远方\n新的章节。').join('') : '';
   const uploaded = await app.request('/api/admin/imports?filename=fixture.txt', auth(token, {
     method: 'POST', headers: { 'content-type': 'application/octet-stream' },
-    body: Buffer.from('第1章 开始\n第一段正文。\n第2章 继续\n第二段正文。'),
+    body: Buffer.from('第1章 开始\n第一段正文。\n第2章 继续\n小林说：“继续吧。”'+extra),
   }));
   assert.equal(uploaded.status, 201);
   const { import: preview } = await uploaded.json();
@@ -83,10 +88,67 @@ test('TXT import publishes from partial analysis, warms only the first chapter a
   assert.equal(app.db.prepare('SELECT cast_revision_id FROM audio_inventory_books WHERE book_id=?').get(book.id)?.cast_revision_id, cast.id);
   await waitUntil(() => app.db.prepare("SELECT 1 FROM audio_jobs WHERE book_id=? AND automatic=1 AND chapter_start=1 AND status='ready'").get(book.id));
   assert.equal(calls.length, 2);
+  if (scenario === 'manual draft') {
+    app.bookCast.saveDraft(book.id, { content_version: cast.content_version, analysis_revision_id: cast.analysis_revision_id,
+      narration_voice_id: cast.narration_voice_id, fallback: 'hold', assignments: [] });
+  }
+  if (scenario === 'audit failure') {
+    app.db.exec(`CREATE TRIGGER refuse_extension BEFORE INSERT ON audit_log WHEN NEW.action='tts.cast.auto_extend'
+      BEGIN SELECT RAISE(ABORT, 'simulated audit error'); END`);
+  }
   second.resolve();
   await waitUntil(() => app.bookCast.getAdmin(book.id).analyzed_chapters.length === 2 ? true : undefined);
-  assert.equal(app.bookCast.getAdmin(book.id).published?.id, cast.id);
+  if (scenario === 'automatic') {
+    const url = '/api/books/'+book.id+'/cast/prepare';
+    const inventory = '/api/admin/books/'+book.id+'/analysis-inventory';
+    await waitUntil(() => app.db.prepare("SELECT 1 FROM ai_analysis_jobs WHERE book_id=? AND status='ready'").get(book.id));
+    assert.equal(analysisCalls,4);
+    const data = await (await app.request(inventory,auth(token))).json();
+    assert.deepEqual(data.analysis,[1,2,3,4]);
+    assert.deepEqual(data.audio,[1]);
+    assert.deepEqual(data.ready,[1,2,3,4]);
+    assert.equal((await send(url,{chapter_ordinal:8})).status,404);
+    app.db.prepare('UPDATE books SET enabled=1 WHERE id=?').run(book.id);
+    const status = () => app.request(url+'?chapter_ordinal=8',auth(token));
+    assert.equal((await (await status()).json()).ready,false);
+    assert.equal(analysisCalls,4);
+    assert.equal((await send(url,{chapter_ordinal:9})).status,400);
+    assert.equal((await (await send(url,{chapter_ordinal:8})).json()).state,'preparing');
+    await waitUntil(() => app.bookCast.getAdmin(book.id).analyzed_chapters.includes(8) ? true : undefined);
+    assert.equal((await (await status()).json()).state,'ready');
+    assert.equal(analysisCalls,5);
+    assert.equal(calls.length,2);
+  }
+  const extended = app.bookCast.getAdmin(book.id);
+  assert.equal(extended.published?.id, cast.id);
+  if (scenario !== 'automatic') {
+    assert.deepEqual(extended.published?.assignments, []);
+    assert.equal(extended.draft?.fallback, scenario === 'manual draft' ? 'hold' : undefined);
+    assert.equal(app.bookCast.suggest(book.id, extended).suggested?.assignments[0]?.voice_id, 'voice-b');
+    assert.equal(calls.length, 2);
+    return;
+  }
+  assert.deepEqual(extended.published?.assignments, [{ character_id: extended.characters[0]?.id, voice_id: 'voice-b' }]);
+  assert.equal(app.db.prepare("SELECT count(*) AS n FROM audit_log WHERE target=? AND action='tts.cast.auto_extend'").get(book.id)?.n, 1);
   assert.equal(app.db.prepare('SELECT count(*) AS n FROM audio_jobs WHERE book_id=? AND chapter_start=2').get(book.id)?.n, 0);
+  const reprocess = '/api/admin/books/'+book.id+'/reprocess';
+  const request = {start:1,end:1,mode:'analysis',force:false};
+  assert.equal((await app.request(reprocess)).status,401);
+  assert.equal(await (await app.request(reprocess,auth(token))).json(),null);
+  assert.equal((await send(reprocess,{...request,confirm:true})).status,409);
+  const inspect = await send(reprocess,{...request,confirm:false});
+  assert.equal(inspect.status,200);
+  const estimate = await inspect.json();
+  assert.equal(estimate.chapters.length,1);
+  assert.ok(estimate.chapters[0].ai_chars>0);
+  assert.equal(analysisCalls,5);
+  const replacement = await send(reprocess,{...request,confirm:true});
+  assert.equal(replacement.status,202);
+  const status = await waitUntil(()=>app.db.prepare("SELECT status,error FROM tts_reprocess_jobs WHERE book_id=? AND status IN ('failed','ready')").get(book.id));
+  assert.equal(status.status,'ready',String(status.error));
+  assert.equal(analysisCalls,6);
+  assert.equal(calls.length,2);
+  assert.equal((await (await app.request(reprocess,auth(token))).json()).completed,1);
   const updated = await send(`/api/admin/tts/books/${book.id}/cast/fallback`, {
     content_version: cast.content_version, analysis_revision_id: cast.analysis_revision_id,
     expected_revision_id: cast.id, fallback: 'hold',

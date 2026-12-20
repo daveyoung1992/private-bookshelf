@@ -1,9 +1,12 @@
+import { Button, Input, Select } from '@headlessui/react';
+import { Plus } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import {
-  ApiError, type AccessPreview, type AccessSettings, type AdminBook, type AdminUser,
-  type BookGroup, type PrivateBookshelfApi,
+  ApiError, PrivateBookshelfApi, loadHostConfig, loadSession,
+  type AccessPreview, type AccessSettings, type AdminBook, type AdminUser, type BookGroup,
 } from '@/services/privateBookshelf';
-import { AdminEmpty, AdminStatus, AdminTable, AdminTitle, BookPicker, ConfirmAction, matchesSearch, type AdminMutation } from './AdminUi';
+import { AdminEmpty, AdminStatus, matchesSearch, type AdminMutation } from './AdminUi';
+import { SettingsPage, SettingsRow, SettingsCheck, SettingsOptions, SettingsWindow } from './AdminSettingsSection';
 
 export function memberHref(id: string) { return `#users/${encodeURIComponent(id)}`; }
 
@@ -17,36 +20,73 @@ export function accessSettings(user: AdminUser): AccessSettings {
   };
 }
 
-export function AdminMembers({ users }: { users: AdminUser[] }) {
+const memberName = (user: AdminUser) => user.display_name || user.username;
+const backToMembers = <a className='set-text' href='#users'>返回成员</a>;
+const defaultAccess: AccessSettings = {
+  access_scope: 'selected', age_limit: null, include_unknown: false, allowed_book_ids: [], allowed_group_ids: [],
+};
+
+// The list route supplies users only. Fetch the supplemental counts via the same authenticated API.
+export function AdminMembers({ users, api: suppliedApi }: { users: AdminUser[]; api?: PrivateBookshelfApi }) {
+  const [api] = useState(() => {
+    if (suppliedApi) return suppliedApi;
+    const host = loadHostConfig();
+    return host && loadSession() ? new PrivateBookshelfApi({ host, session: loadSession }) : null;
+  });
+  const [counts, setCounts] = useState<Record<string, number>>({});
+  const [groupCount, setGroupCount] = useState<number>();
+  const [failed, setFailed] = useState(false);
+  const [retry, setRetry] = useState(0);
+  useEffect(() => {
+    if (!api) return;
+    const controller = new AbortController();
+    setCounts({});
+    setGroupCount(undefined);
+    setFailed(false);
+    const load = async () => {
+      try {
+        const groups = await api.adminBookGroups();
+        if (controller.signal.aborted) return;
+        setGroupCount(groups.length);
+      } catch { if (!controller.signal.aborted) setFailed(true); }
+    };
+    const loadCounts = async () => {
+      for (const user of users) {
+        if (controller.signal.aborted) return;
+        try {
+          const result = await api.adminAccessPreview({ ...accessSettings(user), user_id: user.id }, controller.signal);
+          if (!controller.signal.aborted) setCounts((old) => ({ ...old, [user.id]: result.filter((row) => row.readable).length }));
+        } catch { if (!controller.signal.aborted) setFailed(true); }
+      }
+    };
+    void load();
+    void loadCounts();
+    return () => controller.abort();
+  }, [api, users, retry]);
   const [search, setSearch] = useState('');
   const visible = users.filter((user) => matchesSearch(search, user.username, user.display_name));
-  return <>
-    <AdminTitle title='成员与权限' description='管理账号，查看每位成员可以阅读的书籍。'
-      actions={<a href='#new-user' className='pbs-admin-button primary'>新增成员</a>} />
-    <section className='pbs-admin-panel pbs-admin-stack' aria-label='成员列表'>
-      <div className='pbs-admin-toolbar'><input type='search' aria-label='搜索成员' placeholder='搜索账号或称呼'
-        value={search} onChange={(event) => setSearch(event.target.value)} /></div>
-      {visible.length ? <AdminTable headings={['成员', '访问范围', '年龄限制', '状态', '操作']}>
-        {visible.map((user) => {
-          const access = accessSettings(user);
-          return <tr key={user.id}>
-            <td><a href={memberHref(user.id)}>{user.display_name || user.username}</a>
-              {user.display_name && user.display_name !== user.username && <div><small>{user.username}</small></div>}
-            </td>
-            <td>{user.role === 'admin' ? '管理员' : access.access_scope === 'all' ? '全部上架书籍' : '指定书籍和分组'}</td>
-            <td>{access.age_limit === null ? '不限' : `${access.age_limit} 岁`}</td>
-            <td><AdminStatus active={!user.disabled}>{user.disabled ? '停用' : '启用'}</AdminStatus></td>
-            <td><a href={memberHref(user.id)} className='pbs-admin-button' aria-label={`管理成员 ${user.username}`}>管理</a></td>
-          </tr>;
-        })}
-      </AdminTable> : <AdminEmpty>{users.length ? '没有符合条件的成员。' : '暂无成员。'}</AdminEmpty>}
+  const trial = users.find((user) => user.role === 'member') ?? users[0];
+  return <SettingsPage title='成员与权限'>
+    <section className='set-panel' aria-label='成员列表'>
+      <div className='set-spread'><h2>成员</h2><a href='#new-user' className='set-text'><Plus size={18} aria-hidden />添加</a></div>
+      {users.length > 10 && <label className='set-field'><Input type='search' aria-label='搜索成员' placeholder='搜索账号或称呼'
+        value={search} onChange={(event) => setSearch(event.target.value)} /></label>}
+      {visible.map((user) => <div className='set-item set-spread' key={user.id}>
+        <div><strong>{memberName(user)}</strong>{user.display_name && user.display_name !== user.username && <small>{user.username}</small>}
+          <small>{user.disabled ? '停用' : '启用'}{user.role === 'admin' ? ' · 管理员' : ''} · {counts[user.id] !== undefined ? `${counts[user.id]} 本可读` : failed || !api ? '可读数量待查询' : '计算中…'}</small>
+        </div>
+        <div className='set-actions'><a className='set-text' href={memberHref(user.id)} aria-label={`${memberName(user)} 权限`}>权限</a>
+          <a className='set-text neutral' href={`${memberHref(user.id)}/account`} aria-label={`${memberName(user)} 账号`}>账号</a></div>
+      </div>)}
+      {!visible.length && <AdminEmpty>{users.length ? '没有符合条件的成员。' : '暂无成员。'}</AdminEmpty>}
+      {failed && <Button className='set-text' onClick={() => setRetry((value) => value + 1)}>重试读取可读数量</Button>}
     </section>
-  </>;
+    <section className='set-panel'>
+      <SettingsRow title='书籍分组' sub={groupCount === undefined ? '管理授权分组' : `${groupCount} 个授权分组`} href='#collections' />
+      <SettingsRow title='权限试算' sub='按成员查看命中来源与排除原因' href={trial ? `${memberHref(trial.id)}/trial` : undefined} disabled={!trial} />
+    </section>
+  </SettingsPage>;
 }
-
-const defaultAccess: AccessSettings = {
-  access_scope: 'all', age_limit: null, include_unknown: false, allowed_book_ids: [], allowed_group_ids: [],
-};
 
 type PreviewInput = AccessSettings & { user_id?: string };
 type PreviewResult = { inputs: string; books?: AccessPreview[]; error?: string };
@@ -56,6 +96,7 @@ function useAccessPreview(api: PrivateBookshelfApi, input: PreviewInput | null, 
   const [result, setResult] = useState<PreviewResult | null>(null);
   const [retry, setRetry] = useState(0);
   useEffect(() => {
+    setResult(null);
     if (!inputs) return;
     const controller = new AbortController();
     const timer = window.setTimeout(async () => {
@@ -99,36 +140,42 @@ function AccessResult({ row, book, groups }: { row: AccessPreview; book: AdminBo
   </>;
 }
 
-function MemberPreview({ api, input, books, groups }: {
-  api: PrivateBookshelfApi; input: PreviewInput | null; books: AdminBook[]; groups: BookGroup[];
+function AccessRows({ result, books, groups, refresh, input, searchable }: {
+  result: PreviewResult | null; books: AdminBook[]; groups: BookGroup[]; refresh: () => void; input: PreviewInput | null; searchable: boolean;
 }) {
-  const { result, refresh } = useAccessPreview(api, input, books);
   const [query, setQuery] = useState('');
-  const [limit, setLimit] = useState(30);
   const byId = new Map(books.map((book) => [book.id, book]));
   const visible = result?.books?.flatMap((row) => {
     const book = byId.get(row.book_id);
     return book && matchesSearch(query, book.title, book.author) ? [{ row, book }] : [];
-  });
-  return <section className='pbs-admin-panel pbs-admin-stack'>
-    <h2>可读范围预览</h2>
-    <p className='pbs-admin-message'>预览根据当前表单计算。保存权限后，成员的可读范围才会更新。</p>
-    {!input ? <AdminEmpty>请填写有效的年龄上限。</AdminEmpty> : !result ? <p role='status'>正在计算可读范围…</p>
-      : result.error ? <><p role='alert' className='pbs-admin-message error'>{result.error}</p>
-        <button type='button' className='pbs-admin-button' onClick={refresh}>重试预览</button></>
-      : <>
-        <p role='status'>可读 {result.books?.filter((row) => row.readable).length ?? 0} 本</p>
-        {!!books.length && <input type='search' aria-label='搜索预览书籍' placeholder='搜索预览中的书籍' value={query}
-          onChange={(event) => { setQuery(event.target.value); setLimit(30); }} />}
-        {visible?.length ? <AdminTable headings={['书籍', '预览结果']}>
-          {visible.slice(0, limit).map(({ row, book }) => <tr key={book.id}>
-            <td>{book.title}</td><td><AccessResult row={row} book={book} groups={groups} /></td>
-          </tr>)}
-        </AdminTable> : <AdminEmpty>{books.length ? '没有符合条件的书籍。' : '书库暂无书籍。'}</AdminEmpty>}
-        {!!visible && visible.length > limit && <button type='button' className='pbs-admin-button'
-          onClick={() => setLimit((value) => value + 30)}>显示更多</button>}
-      </>}
-  </section>;
+  }) ?? [];
+  if (!input) return <AdminEmpty>请填写有效的年龄上限。</AdminEmpty>;
+  if (!result) return <p role='status'>正在计算可读范围…</p>;
+  if (result.error) return <><p role='alert' className='set-feedback error'>{result.error}</p>
+    <Button className='set-text' onClick={refresh}>重试预览</Button></>;
+  return <>
+    {searchable && books.length > 32 && <label className='set-field'><Input type='search' aria-label='搜索预览书籍' placeholder='搜索书名或作者' value={query}
+      onChange={(event) => setQuery(event.target.value)} /></label>}
+    {visible.length ? <SettingsWindow key={query} items={visible} label='实际可读书目' rowHeight={80} height={324} render={({ row, book }) => {
+      const sources = row.sources.map((source) => source === 'admin' ? '管理员' : source === 'all' ? '全部上架书籍' : source === 'direct' ? '直接授权'
+        : groups.find((group) => `group:${group.id}` === source)?.name ?? '书籍分组');
+      const reasons: Record<string, string> = { account_disabled: '账号已停用', unpublished: '书籍未上架', not_granted: '未获授权',
+        age_unknown: '未标注适龄', age_limit: book.age_min === null ? '超过年龄上限' : `适龄 ${book.age_min}+，超过上限` };
+      const reason = row.readable ? sources.join('、') : reasons[row.reason ?? ''] ?? '不可读';
+      return <div className='set-item set-spread'><span title={book.title}>{book.title}<small title={reason}>{reason}</small></span>
+        <b className={`set-result${row.readable ? ' ready' : ''}`}>{row.readable ? '可读' : '排除'}</b></div>;
+    }} /> : <AdminEmpty>{books.length ? '没有符合条件的书籍。' : '书库暂无书籍。'}</AdminEmpty>}
+  </>;
+}
+
+function MemberPreview({ api, input, books, groups, trial = false }: {
+  api: PrivateBookshelfApi; input: PreviewInput | null; books: AdminBook[]; groups: BookGroup[]; trial?: boolean;
+}) {
+  const { result, refresh } = useAccessPreview(api, input, books);
+  const count = result?.books ? `${result.books.filter((row) => row.readable).length} / ${result.books.length} 本` : result?.error ? '试算失败' : input ? '计算中…' : '年龄上限无效';
+  const rows = <AccessRows result={result} books={books} groups={groups} refresh={refresh} input={input} searchable={!trial} />;
+  return trial ? <section className='set-panel'><div className='set-spread'><h2>实际可读书目</h2><small role='status'>{count}</small></div>{rows}</section>
+    : <SettingsOptions title={`实际可读书目 · ${count}`} standalone>{rows}</SettingsOptions>;
 }
 
 export function BookAccess({ api, books, book, users, groups }: {
@@ -159,131 +206,208 @@ export function BookAccess({ api, books, book, users, groups }: {
   </section>;
 }
 
-export function MemberDetail({ api, user, books, groups, initialBookId, busy, mutate, onCreate }: {
+function useMemberDirectory(api: PrivateBookshelfApi, user?: AdminUser) {
+  const [users, setUsers] = useState<AdminUser[]>(user ? [user] : []);
+  const [failed, setFailed] = useState(false);
+  const [retry, setRetry] = useState(0);
+  useEffect(() => {
+    let active = true;
+    setFailed(false);
+    void api.adminUsers().then((result) => {
+      if (active) setUsers(result);
+    }).catch(() => { if (active) setFailed(true); });
+    return () => { active = false; };
+  }, [api, retry]);
+  return { users, failed, refresh: () => setRetry((value) => value + 1) };
+}
+
+function MemberTrial({ api, user, books, groups }: { api: PrivateBookshelfApi; user: AdminUser; books: AdminBook[]; groups: BookGroup[] }) {
+  const { users, failed, refresh } = useMemberDirectory(api, user);
+  const [selected, setSelected] = useState(user.id);
+  const member = users.find((item) => item.id === selected);
+  return <SettingsPage title='权限试算' back={backToMembers}>
+    <section className='set-panel'><label className='set-field'>选择成员<Select value={member?.id ?? ''} onChange={(e) => setSelected(e.target.value)}>
+      {!member && <option value=''>选择成员</option>}{users.map((item) => <option key={item.id} value={item.id}>{memberName(item)}</option>)}
+    </Select></label>{failed && <Button className='set-text' onClick={refresh}>重试读取成员</Button>}</section>
+    {member && <MemberPreview key={member.id} api={api} input={{ ...accessSettings(member), user_id: member.id }} books={books} groups={groups} trial />}
+  </SettingsPage>;
+}
+
+function AccountSecurity({ api, user, busy, mutate }: { api: PrivateBookshelfApi; user: AdminUser; busy: boolean; mutate: AdminMutation }) {
+  const [confirm, setConfirm] = useState(false);
+  const [password, setPassword] = useState('');
+  const [feedback, setFeedback] = useState<{ target: 'account' | 'credential'; message: string } | null>(null);
+  const [sessionCount, setSessionCount] = useState<number | null>();
+  const [sessionRevision, setSessionRevision] = useState(0);
+  useEffect(() => {
+    const controller = new AbortController();
+    void api.adminUsers(controller.signal).then((users) => {
+      if (controller.signal.aborted) return;
+      const count = users.find(({ id }) => id === user.id)?.active_session_count;
+      setSessionCount(typeof count === 'number' && Number.isSafeInteger(count) && count >= 0 ? count : null);
+    }).catch(() => { if (!controller.signal.aborted) setSessionCount(null); });
+    return () => controller.abort();
+  }, [api, user.id, sessionRevision]);
+
+  function refreshSessionCount() {
+    setSessionCount(undefined);
+    setSessionRevision((previous) => previous + 1);
+  }
+
+  const [refused, setRefused] = useState(false);
+  async function changeAccount() {
+    setFeedback(null); setRefused(false);
+    const disabled = !user.disabled;
+    let lastAdmin = false;
+    const saved = await mutate(async () => {
+      try { await api.adminUpdateUser(user.id, { disabled }); }
+      catch (failure) {
+        if (!(failure instanceof ApiError) || failure.code !== 'last_admin') throw failure;
+        lastAdmin = true;
+      }
+    }, '');
+    if (saved) {
+      setConfirm(false);
+      setPassword('');
+      setRefused(lastAdmin);
+      if (!lastAdmin) {
+        refreshSessionCount();
+        setFeedback({ target: 'account', message: disabled ? '账号已停用并撤销会话。' : '账号已启用。' });
+      }
+    }
+  }
+  return <SettingsPage title={`${memberName(user)} · 账号安全`} back={backToMembers}>
+    <section className='set-panel'>
+      <p>{user.disabled ? '已停用' : '已启用'}</p>
+      <p role='status'>{sessionCount === undefined ? '正在读取有效会话数…' : sessionCount === null
+        ? '有效会话数暂不可用。' : `${sessionCount} 个有效会话`}</p>
+      {sessionCount === null && <Button className='set-text' onClick={refreshSessionCount}>重新读取有效会话数</Button>}
+      <Button className={user.disabled ? 'set-primary' : 'set-text danger'} disabled={busy}
+        onClick={() => {
+          if (user.disabled) void changeAccount();
+          else { setConfirm(true); setRefused(false); setFeedback(null); }
+        }}>{user.disabled ? '启用账号' : '停用并撤销会话'}</Button>
+      {confirm && !user.disabled && <><p>停用「{memberName(user)}」并撤销所有有效会话？</p>
+        <Button className='set-primary red' disabled={busy} onClick={() => void changeAccount()}>确认停用并撤销会话</Button>
+        <Button className='set-text neutral' disabled={busy} onClick={() => setConfirm(false)}>取消</Button></>}
+      {refused && <p role='alert' className='set-feedback error'>至少需要保留一名启用的管理员，无法停用此账号。</p>}
+      {feedback?.target === 'account' && <small role='status' className='set-feedback'>{feedback.message}</small>}
+    </section>
+    <form className='set-panel' onSubmit={async (event) => {
+      event.preventDefault();
+      if (password.length < 8 || busy) return;
+      if (await mutate(() => api.adminUpdateUser(user.id, { password }), '')) {
+        refreshSessionCount();
+        setPassword(''); setConfirm(false); setRefused(false); setFeedback({ target: 'credential', message: '重置口令并撤销会话成功。' });
+      }
+    }}>
+      <label className='set-field'>新口令（至少 8 字符）<Input type='password' autoComplete='new-password' value={password}
+        maxLength={200} disabled={busy} onChange={(e) => { setPassword(e.target.value); setFeedback(null); setConfirm(false); }} /></label>
+      <Button type='submit' className='set-primary' disabled={busy || password.length < 8}>重置口令</Button>
+      {feedback?.target === 'credential' && <small role='status' className='set-feedback'>{feedback.message}</small>}
+    </form>
+  </SettingsPage>;
+}
+
+const toggle = (ids: string[], id: string, checked: boolean) => checked ? [...new Set([...ids, id])] : ids.filter((item) => item !== id);
+const ageOptions = [6, 12, 16, 18];
+
+type DetailProps = {
   api: PrivateBookshelfApi; user?: AdminUser; books: AdminBook[]; groups: BookGroup[];
   initialBookId?: string; busy: boolean; mutate: AdminMutation;
   onCreate: (input: Record<string, unknown>) => void;
-}) {
-  const initial = user ? accessSettings(user) : defaultAccess;
-  const [access, setAccess] = useState<AccessSettings>(() => initialBookId
-    ? { ...initial, access_scope: 'selected', allowed_book_ids: [initialBookId] } : initial);
+};
+
+export function MemberDetail(props: DetailProps) {
+  const { user, api, books, groups, busy, mutate } = props;
+  const hash = typeof window !== 'undefined' ? window.location.hash : '';
+  const prefix = user ? `${memberHref(user.id)}/` : '';
+  const page = prefix && hash.startsWith(prefix) ? hash.slice(prefix.length) : undefined;
+  if (user && page === 'account') return <AccountSecurity api={api} user={user} busy={busy} mutate={mutate} />;
+  if (user && page === 'trial') return <MemberTrial api={api} user={user} books={books} groups={groups} />;
+  return <MemberEditor {...props} />;
+}
+
+function MemberEditor({ api, user, books, groups, initialBookId, busy, mutate, onCreate }: DetailProps) {
+  const initial = user ? accessSettings(user) : initialBookId ? { ...defaultAccess, allowed_book_ids: [initialBookId] } : defaultAccess;
+  const [access, setAccess] = useState<AccessSettings>(initial);
   const [ageEnabled, setAgeEnabled] = useState(initial.age_limit !== null);
-  const [age, setAge] = useState(initial.age_limit?.toString() ?? '');
-  const [reset, setReset] = useState(false);
-  const [disableResult, setDisableResult] = useState<'disabled' | 'last_admin' | null>(null);
+  const [age, setAge] = useState(initial.age_limit?.toString() ?? '12');
+  const [customAge, setCustomAge] = useState(initial.age_limit !== null && !ageOptions.includes(initial.age_limit));
+  const [username, setUsername] = useState(user?.username ?? '');
+  const [displayName, setDisplayName] = useState(user?.display_name ?? '');
+  const [password, setPassword] = useState('');
+  const [query, setQuery] = useState('');
+  const [onlySelected, setOnlySelected] = useState(false);
+  const [feedback, setFeedback] = useState('');
+  const { users } = useMemberDirectory(api, user);
   const admin = user?.role === 'admin';
-  const validAge = !ageEnabled || (age !== '' && Number.isInteger(Number(age)) && Number(age) >= 0 && Number(age) <= 120);
+  const validAge = admin || !ageEnabled || (age !== '' && Number.isInteger(Number(age)) && Number(age) >= 0 && Number(age) <= 120);
   const authorization: AccessSettings = {
     ...access, age_limit: ageEnabled ? Number(age) : null, include_unknown: ageEnabled && access.include_unknown,
   };
-  const preview = validAge ? { ...authorization, user_id: user?.id } : null;
-  return <>
-    <AdminTitle title={user ? `管理 ${user.display_name || user.username} 的账号` : '新增成员'}
-      description={user ? '成员与权限 / 账号详情' : '创建账号并设置可读范围。'}
-      actions={<a href='#users' className='pbs-admin-button'>返回成员列表</a>} />
-    <div className='pbs-admin-grid detail'>
-      <form className='pbs-admin-panel pbs-admin-stack' onSubmit={(event) => {
-        event.preventDefault();
-        if (!validAge) return;
-        const fields = new FormData(event.currentTarget);
-        const username = String(fields.get('username') ?? '').trim();
-        const display_name = String(fields.get('display_name') ?? '').trim();
-        if (!username) return;
-        const identity = { username, display_name: display_name || username };
-        setDisableResult(null);
-        if (user) void mutate(() => api.adminUpdateUser(user.id, admin ? identity : { ...identity, ...authorization }), '成员设置已保存。');
-        else onCreate({ ...identity, ...authorization, password: fields.get('password') });
-      }}>
-        <h2>账号与访问权限</h2>
-        <fieldset disabled={busy} className='pbs-admin-stack'>
-          <div className='pbs-admin-form-grid'>
-            <label className='pbs-admin-field'>用户名<input name='username' autoComplete='off' defaultValue={user?.username} required maxLength={100} /></label>
-            <label className='pbs-admin-field'>显示名称<input name='display_name' defaultValue={user?.display_name} maxLength={100} /></label>
-          </div>
-          {!user && <label className='pbs-admin-field'>密码<input name='password' type='password' autoComplete='new-password' required minLength={8} maxLength={200} /></label>}
-          {admin ? <p className='pbs-admin-message'>管理员可访问全部上架书籍。</p> : <>
-            <label className='pbs-admin-field'>访问范围<select aria-label='访问范围' value={access.access_scope} onChange={(event) => {
-              const access_scope = event.target.value === 'selected' ? 'selected' : 'all';
-              setAccess((current) => ({ ...current, access_scope }));
-            }}><option value='all'>全部上架书籍</option><option value='selected'>指定书籍和分组</option></select></label>
-            {access.access_scope === 'selected' && <div className='pbs-admin-inset pbs-admin-stack'>
-              <h3>书籍分组</h3>
-              {groups.length ? <div className='pbs-admin-options'>{groups.map((group) => <label className='pbs-admin-check' key={group.id}>
-                <input type='checkbox' checked={access.allowed_group_ids.includes(group.id)} onChange={(event) => {
-                  const checked = event.target.checked;
-                  setAccess((current) => ({ ...current, allowed_group_ids: checked
-                    ? [...current.allowed_group_ids, group.id] : current.allowed_group_ids.filter((id) => id !== group.id) }));
-                }} /><span>{group.name} <small>· {group.book_ids.length} 本</small></span>
-              </label>)}</div> : <p className='pbs-admin-caption'>暂无书籍分组。</p>}
-              <h3>直接授权</h3>
-              <BookPicker books={books} selected={access.allowed_book_ids}
-                onChange={(allowed_book_ids) => setAccess((current) => ({ ...current, allowed_book_ids }))} />
-            </div>}
-            <div className='pbs-admin-inset pbs-admin-stack'>
-              <label className='pbs-admin-check'><input type='checkbox' checked={ageEnabled} onChange={(event) => {
-                setAgeEnabled(event.target.checked);
-                setAccess((current) => ({ ...current, include_unknown: false }));
-              }} />开启年龄限制</label>
-              {ageEnabled && <>
-                <label className='pbs-admin-field'>年龄上限<input type='number' min={0} max={120} required value={age}
-                  onChange={(event) => setAge(event.target.value)} /></label>
-                <label className='pbs-admin-check'><input type='checkbox' checked={access.include_unknown} onChange={(event) => {
-                  const include_unknown = event.target.checked;
-                  setAccess((current) => ({ ...current, include_unknown }));
-                }} />允许未标注适龄的书</label>
-              </>}
-            </div>
-          </>}
-          <button type='submit' className='pbs-admin-button primary'>{user ? '保存权限' : '创建用户'}</button>
-        </fieldset>
-      </form>
-      <div>
-        <MemberPreview api={api} input={preview} books={books} groups={groups} />
-        {user && <section className='pbs-admin-panel pbs-admin-stack'>
-          <h2>账号状态</h2>
-          <div className='pbs-admin-actions'>
-            <AdminStatus active={!user.disabled}>{user.disabled ? '已停用' : '已启用'}</AdminStatus>
-            <button type='button' className='pbs-admin-button' disabled={busy} aria-expanded={reset}
-              onClick={() => setReset(!reset)}>重置密码</button>
-            {user.disabled ? <button type='button' className='pbs-admin-button' disabled={busy}
-              onClick={() => {
-                setDisableResult(null);
-                void mutate(() => api.adminUpdateUser(user.id, { disabled: false }), '账号已启用。');
-              }}>启用账号</button>
-              : <ConfirmAction label='停用账号' confirm='确认停用' disabled={busy}
-                onConfirm={() => mutate(async () => {
-                  setDisableResult(null);
-                  try {
-                    await api.adminUpdateUser(user.id, { disabled: true });
-                    setDisableResult('disabled');
-                  } catch (error) {
-                    if (!(error instanceof ApiError) || error.code !== 'last_admin') throw error;
-                    // Let the shared mutation flow refresh the member list after the refusal.
-                    setDisableResult('last_admin');
-                  }
-                }, '')}>
-                停用账号会结束该账号的现有会话。
-              </ConfirmAction>}
-          </div>
-          {disableResult === 'last_admin' && <p role='alert' className='pbs-admin-message error'>至少需要保留一名启用的管理员，无法停用此账号。</p>}
-          {disableResult === 'disabled' && <p role='status' className='pbs-admin-message'>账号已停用。</p>}
-          {reset && <form className='pbs-admin-inset pbs-admin-stack' onSubmit={async (event) => {
-            event.preventDefault();
-            setDisableResult(null);
-            const password = new FormData(event.currentTarget).get('password');
-            if (await mutate(() => api.adminUpdateUser(user.id, { password }), '密码已重置。')) setReset(false);
-          }}>
-            <p>重置密码会结束该账号的现有会话。</p>
-            <fieldset disabled={busy} className='pbs-admin-stack'>
-              <label className='pbs-admin-field'>新密码<input name='password' type='password' autoComplete='new-password' required minLength={8} maxLength={200} /></label>
-              <div className='pbs-admin-actions'>
-                <button type='submit' className='pbs-admin-button danger'>确认重置密码</button>
-                <button type='button' className='pbs-admin-button' onClick={() => setReset(false)}>取消</button>
-              </div>
-            </fieldset>
-          </form>}
+  const preview = validAge ? { ...(admin ? initial : authorization), user_id: user?.id } : null;
+  const dirty = username !== (user?.username ?? '') || displayName !== (user?.display_name ?? '') || !!password ||
+    JSON.stringify(authorization) !== JSON.stringify(initial);
+  const duplicate = users.some((item) => item.id !== user?.id && item.username === username.trim());
+  const valid = !!username.trim() && !duplicate && validAge && (!!user || password.length >= 8);
+  const set = (patch: Partial<AccessSettings>) => { setAccess((old) => ({ ...old, ...patch })); setFeedback(''); };
+  const reset = () => {
+    setAccess(initial); setAgeEnabled(initial.age_limit !== null); setAge(initial.age_limit?.toString() ?? '12');
+    setCustomAge(initial.age_limit !== null && !ageOptions.includes(initial.age_limit));
+    setUsername(user?.username ?? ''); setDisplayName(user?.display_name ?? ''); setPassword(''); setFeedback('');
+  };
+  return <SettingsPage title={user ? '编辑成员' : '添加成员'} back={backToMembers}>
+    <form className='set-stack' onSubmit={async (event) => {
+      event.preventDefault();
+      if (!valid || busy) return;
+      const identity = { username: username.trim(), display_name: displayName.trim() || username.trim() };
+      if (user) {
+        if (await mutate(() => api.adminUpdateUser(user.id, admin ? identity : { ...identity, ...authorization }), '')) {
+          setUsername(identity.username); setDisplayName(identity.display_name);
+          setFeedback('保存成员成功。');
+        }
+      } else onCreate({ ...identity, ...authorization, password });
+    }}>
+      <fieldset disabled={busy} className='set-stack'>
+        <section className='set-panel'>
+          <label className='set-field'>账号名称<Input autoComplete='off' name='username' required maxLength={100} value={username} onChange={(e) => { setUsername(e.target.value); setFeedback(''); }} /></label>
+          {duplicate && <small role='alert' className='set-feedback error'>账号名称已存在。</small>}
+          {admin ? <p>管理员可访问全部上架书籍。</p> : <label className='set-field'>访问范围<Select value={access.access_scope} onChange={(e) => set({ access_scope: e.target.value === 'all' ? 'all' : 'selected' })}>
+            <option value='all'>全部</option><option value='selected'>指定</option></Select></label>}
+          <SettingsOptions title='显示名称' defaultOpen={!!user?.display_name && user.display_name !== user.username}>
+            <label className='set-field'>显示名称<Input name='display_name' maxLength={100} value={displayName} onChange={(e) => { setDisplayName(e.target.value); setFeedback(''); }} /></label>
+          </SettingsOptions>
+        </section>
+        {!admin && access.access_scope === 'selected' && <section className='set-panel'>
+          <h2>书籍分组</h2>
+          {groups.map((group) => <SettingsCheck key={group.id} checked={access.allowed_group_ids.includes(group.id)} disabled={busy}
+            onChange={(checked) => set({ allowed_group_ids: toggle(access.allowed_group_ids, group.id, checked) })}>{group.name}</SettingsCheck>)}
+          {!groups.length && <small>暂无书籍分组。</small>}
+          <SettingsOptions title={`直接授权 · ${books.filter((book) => access.allowed_book_ids.includes(book.id)).length} 本`} defaultOpen={access.allowed_book_ids.length > 0}>
+            {books.length > 32 && <><label className='set-field'><Input type='search' aria-label='查找可选书籍' placeholder='搜索书名或作者' value={query} onChange={(e) => setQuery(e.target.value)} /></label>
+              <SettingsCheck checked={onlySelected} disabled={busy} onChange={setOnlySelected}>仅显示已选（{access.allowed_book_ids.length}）</SettingsCheck></>}
+            <SettingsWindow key={`${query}/${onlySelected}`} items={books.filter((book) => (!onlySelected || access.allowed_book_ids.includes(book.id)) && matchesSearch(query, book.title, book.author))} label='直接授权书籍' rowHeight={56} height={308}
+              render={(book) => <SettingsCheck checked={access.allowed_book_ids.includes(book.id)} disabled={busy}
+                onChange={(checked) => set({ allowed_book_ids: toggle(access.allowed_book_ids, book.id, checked) })}>{book.title}{!book.enabled && <small> · 未上架</small>}</SettingsCheck>} />
+            {!books.length && <small>书库暂无书籍。</small>}
+          </SettingsOptions>
         </section>}
-      </div>
-    </div>
-  </>;
+        {!admin && <section className='set-panel'>
+          <SettingsCheck checked={ageEnabled} disabled={busy} onChange={(checked) => { setAgeEnabled(checked); set({ include_unknown: false }); }}>开启年龄限制</SettingsCheck>
+          {ageEnabled && <><label className='set-field'>适龄上限<Select value={customAge ? 'custom' : age} onChange={(e) => {
+            setCustomAge(e.target.value === 'custom'); if (e.target.value !== 'custom') setAge(e.target.value); setFeedback('');
+          }}>{ageOptions.map((value) => <option key={value} value={value}>{value}</option>)}<option value='custom'>自定义</option></Select></label>
+            {customAge && <label className='set-field'>自定义年龄上限<Input type='number' min={0} max={120} required value={age} onChange={(e) => { setAge(e.target.value); setFeedback(''); }} /></label>}
+            <SettingsCheck checked={access.include_unknown} disabled={busy} onChange={(checked) => set({ include_unknown: checked })}>允许未标注适龄的书</SettingsCheck></>}
+          {!user && <label className='set-field'>初始口令（至少 8 字符）<Input name='password' type='password' autoComplete='new-password' maxLength={200} value={password} onChange={(e) => setPassword(e.target.value)} /></label>}
+        </section>}
+        <MemberPreview api={api} input={preview} books={books} groups={groups} />
+        <Button type='submit' className='set-primary' disabled={!valid || busy}>保存成员</Button>
+        {feedback && <small role='status' className='set-feedback'>{feedback}</small>}
+        {dirty && <Button type='button' className='set-text' onClick={reset}>放弃草稿</Button>}
+      </fieldset>
+    </form>
+    {user && <a href={`${memberHref(user.id)}/account`} className='set-text'>账号安全</a>}
+  </SettingsPage>;
 }

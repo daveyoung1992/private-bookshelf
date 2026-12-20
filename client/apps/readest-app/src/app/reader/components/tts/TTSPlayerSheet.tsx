@@ -100,6 +100,7 @@ type TTSPlayerSheetProps = {
   isPlaying: boolean;
   isWaiting?: boolean;
   playbackFailure?: string;
+  castPreparationStatus?: string;
   hasTimeline: boolean;
   timeoutOption: number;
   timeoutTimestamp: number;
@@ -143,6 +144,7 @@ const TTSPlayerSheet = ({
   isPlaying,
   isWaiting,
   playbackFailure,
+  castPreparationStatus,
   hasTimeline,
   timeoutOption,
   timeoutTimestamp,
@@ -359,7 +361,7 @@ const TTSPlayerSheet = ({
           </p>
         ) : (
           <strong className='text-center' role='status'>
-            {isWaiting ? '正在准备朗读' : isPlaying ? '正在朗读' : '朗读已暂停'}
+            {castPreparationStatus || (isWaiting ? '正在准备朗读' : isPlaying ? '正在朗读' : '朗读已暂停')}
           </strong>
         )
       ) : (
@@ -515,6 +517,7 @@ const TTSPlayerSheet = ({
                   : 'btn btn-primary btn-circle mx-2 h-14 min-h-14 w-14'}
                 isPlaying={isPlaying}
                 isWaiting={isWaiting}
+                label={castPreparationStatus ? '取消准备' : undefined}
                 onTogglePlay={() => {
                   if (isPrivateMode) cancelPreview();
                   onTogglePlay();

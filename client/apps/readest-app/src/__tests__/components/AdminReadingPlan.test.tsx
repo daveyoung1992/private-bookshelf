@@ -1,268 +1,240 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, expect, test, vi } from 'vitest';
-import { AdminBookAudio } from '@/components/privateBookshelf/AdminAudioBook';
-import { ApiError, type AdminBook, type PrivateBookshelfApi } from '@/services/privateBookshelf';
-import type { ReadingPlanPage } from '@/services/privateBookshelf/readingPlanAdmin';
-import { bindNarration } from '@/services/privateBookshelf/previewAudio';
+import { AdminReadingPlan } from '@/components/privateBookshelf/AdminReadingPlan';
+import { ApiError, type PrivateBookshelfApi } from '@/services/privateBookshelf';
+import type { ReadingPlanPage, ReadingPlanPart } from '@/services/privateBookshelf/readingPlanAdmin';
 
-const book = { id: 'book/1', title: '雾港来信' } as AdminBook;
-const base = {
-  content_version: 4, content_hash: 'hash', analysis_revision_id: null,
-  cast_revision_id: 'cast-1', dictionary_revision_id: null,
-};
-const uuid = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
-const rollback = { plan_revision_id: 'old-plan', manifest_id: 'old-manifest' };
+const bookId = 'book/1';
+const titles = ['雨夜', '雾港', '灯下'];
+const base = { content_version: 4, content_hash: 'hash', analysis_revision_id: null,
+  cast_revision_id: 'cast-1', dictionary_revision_id: null };
+const mark = { start: 23, end: 25, original: '银行', pinyin: ['yin2', 'hang2'], replacement: null };
+const part: ReadingPlanPart = { position: 0, source: 'text', start: 18, end: 26, text: '甲𠀀\r\n银行。',
+  character_id: 'hero', pronunciations: [], unresolved_count: 1, expression: { volume: 'soft' } };
 
-function fixture() {
-  let draftId: string | null = null;
-  const actions = ['pause', 'cancel'];
-  const page: ReadingPlanPage = {
-    ...base, draft_id: draftId, chapter_count: 3, chapter_ordinal: 1, generation: 7,
-    plan_revision_id: 'plan-1', manifest_id: 'manifest-1', rollback, status: 'active',
-    offset: 0, limit: 50, total: 51,
-    parts: [{ position: 0, source: 'text', start: 18, end: 28, text: '甲\r\n重重迷雾。𠀀', character_id: 'hero',
-      pronunciations: [{ start: 21, end: 23, original: '重重', pinyin: ['chong2', 'chong2'], replacement: null, origin: 'manual' }],
-      unresolved_count: 1 }],
-  };
+function fixture(parts = [part]) {
+  const page: ReadingPlanPage = { ...base, chapter_ordinal: 2, chapter_count: 3, generation: 7, draft_id: null,
+    analysis_pending_audio: true, review_digest: 'review-secret', plan_revision_id: 'plan-secret', manifest_id: 'manifest-secret',
+    rollback: { plan_revision_id: 'previous', manifest_id: null }, status: 'ready', total: parts.length, offset: 0, limit: 50, parts };
+  const diff = { diff_id: 'diff-1', expires_at: Date.now() + 60_000, estimated_chars: 31, unresolved_count: 1,
+    chapters: [{ chapter_ordinal: 2, reuse: 5, missing: 2, replace: 3, retire: 4, chars: 31,
+      estimates: [{ unit: '积分', min: 1, max: 2, incomplete: false }], unknown_estimates: 1 }] };
   const readingPlanAdmin = vi.fn(async (_book: string, tail: string, init?: RequestInit,
     query?: Record<string, string>): Promise<unknown> => {
     switch (tail) {
-      case '': return { ...page, draft_id: draftId, chapter_ordinal: Number(query?.['chapter_ordinal']), offset: Number(query?.['offset']) };
-      case '/annotations': draftId = 'draft-1'; return { draft_id: draftId, affected_chapters: [1, 2] };
-      case '/analyze': return { job_id: 'analysis/1' };
-      case '/jobs/analysis%2F1': return { id: 'analysis/1', status: actions[0] === 'pause' ? 'running' : 'paused', completed: 1, total: 3, error: null, actions: [...actions] };
-      case '/jobs/analysis%2F1/action': actions[0] = 'resume'; return {};
-      case '/diff': return { diff_id: 'diff-1', expires_at: Date.now() + 60_000,
-        chapters: [{ chapter_ordinal: 2, reuse: 5, missing: 2, replace: 3, retire: 4, chars: 31 }],
-        estimated_chars: 31, unresolved_count: 2 };
+      case '': return { ...page, chapter_ordinal: Number(query?.['chapter_ordinal']), offset: Number(query?.['offset']) };
+      case '/annotations': {
+        page.draft_id = 'draft-1';
+        return { draft_id: page.draft_id, affected_chapters: [1, 2] };
+      }
+      case '/diff': return diff;
       case '/apply': return { job_id: 'audio/1' };
-      case '/rollback': return { generation: 8, ...rollback };
-      default: throw new Error(`Unexpected test request: ${tail} ${init?.method}`);
+      default: throw new Error(`Unexpected request ${tail} ${init?.method}`);
     }
   });
-  const readingPlanAudition = vi.fn(async () => new Blob(['audio'], { type: 'audio/wav' }));
-  const api = {
-    readingPlanAdmin, readingPlanAudition,
-    adminBookAudio: vi.fn(async () => ({ chapters: [], total_chapters: 3, page: 1, per_page: 30,
-      filtered_total: 3, content_version: 4, cast_revision_id: 'cast-1' })),
-    adminBookCast: vi.fn(async () => ({ characters: [{ id: 'hero', name: '林舟' }],
-      voice_options: [{ id: 'logical-voice', label: '逻辑音色' }] })),
+  const list = vi.fn(async () => ({ chapters: titles.map((title, i) => ({ chapter_ordinal: i + 1, title })),
+    content_version: 4, total_chapters: titles.length, per_page: 32 }));
+  const api = { readingPlanAdmin, adminChapterMedia: { list },
+    adminBookCast: vi.fn(async () => ({ characters: [{ id: 'hero', name: '林舟' }] })),
   } as unknown as PrivateBookshelfApi;
-  function writes(tail: string) {
-    return readingPlanAdmin.mock.calls.filter(([, path]) => path === tail)
+  function writes(path: string) {
+    return readingPlanAdmin.mock.calls.filter(([, tail]) => tail === path)
       .map(([id, , init]) => ({ id, method: init?.method, body: JSON.parse(String(init?.body)) }));
   }
-  return { api, readingPlanAdmin, readingPlanAudition, writes };
+  const reads = () => readingPlanAdmin.mock.calls.filter(([, tail]) => tail === '');
+  return { api, readingPlanAdmin, reads, list, writes, page, diff };
 }
 
-function mount(api: PrivateBookshelfApi, suffix = '') {
-  window.location.hash = `#books/book%2F1/audio/reading-plan${suffix}`;
-  return render(<AdminBookAudio api={api} book={book} />);
+function mount(api: PrivateBookshelfApi) {
+  return render(<AdminReadingPlan api={api} bookId={bookId} chapterOrdinal={2} />);
 }
-
-function button(name: string) { return screen.getByRole('button', { name }); }
-
-function rootCalls(readingPlanAdmin: ReturnType<typeof fixture>['readingPlanAdmin']) {
-  return readingPlanAdmin.mock.calls.filter(([, path]) => path === '');
+const button = (name: string) => screen.getByRole('button', { name });
+const click = async (name: string) => fireEvent.click(await screen.findByRole('button', { name }));
+function select(start: number, end: number) {
+  const input = screen.getByLabelText('片段原文') as HTMLTextAreaElement;
+  input.setSelectionRange(start, end);
+  fireEvent.click(button('使用所选原文'));
 }
+function fill(label: RegExp, value: string) {
+  fireEvent.change(screen.getByLabelText(label), { target: { value } });
+}
+afterEach(cleanup);
 
-afterEach(() => {
-  cleanup();
-  vi.restoreAllMocks();
-  vi.unstubAllGlobals();
-  window.location.hash = '';
-});
-
-test('opens from the book audio tab and queries chapters and fragment pages independently', async () => {
-  const { api, readingPlanAdmin } = fixture();
-  const audio = render(<AdminBookAudio api={api} book={book} />);
-  expect(screen.getByRole('link', { name: '朗读计划' }).getAttribute('href')).toBe('#books/book%2F1/audio/reading-plan');
-  expect(readingPlanAdmin).not.toHaveBeenCalled();
-  audio.unmount();
-  mount(api);
-  expect(await screen.findByText('待复核或未落实 1 项')).toBeTruthy();
-  expect(await screen.findByRole('cell', { name: /林舟/ })).toBeTruthy();
-  fireEvent.click(button('下一页片段'));
-  await waitFor(() => expect(rootCalls(readingPlanAdmin).at(-1)?.[3]?.['offset']).toBe('50'));
-  await waitFor(() => expect(button('上一页片段')).toHaveProperty('disabled', false));
-  fireEvent.change(screen.getByLabelText(/章节（共/), { target: { value: '2' } });
-  fireEvent.click(button('查看章节'));
-  await waitFor(() => expect(rootCalls(readingPlanAdmin).at(-1)?.[3]).toEqual({ chapter_ordinal: '2', offset: '0', limit: '50' }));
-});
-
-test('saves book annotations at the raw UTF-16 range and removes a saved occurrence from the draft', async () => {
-  const { api, writes } = fixture();
-  mount(api);
-  fireEvent.click(await screen.findByRole('button', { name: '新增标音' }));
-  const dialog = within(await screen.findByRole('dialog', { name: '标音草稿' }));
-  const text = dialog.getByLabelText('片段原文') as HTMLTextAreaElement;
-  text.setSelectionRange(2, 4);
-  fireEvent.click(dialog.getByRole('button', { name: '使用所选原文' }));
-  fireEvent.change(dialog.getByLabelText(/拼音/), { target: { value: 'chong2 chong2' } });
-  fireEvent.change(dialog.getByLabelText('标音范围'), { target: { value: 'book' } });
-  const save = dialog.getByRole('button', { name: '保存到草稿' }) as HTMLButtonElement;
-  expect(save.disabled).toBe(true);
-  fireEvent.click(dialog.getByRole('checkbox'));
-  fireEvent.click(save);
-  const annotation = { chapter_ordinal: 1, source: 'text', start: 21, end: 23, original: '重重',
-    pinyin: ['chong2', 'chong2'], replacement: null };
-  await screen.findByText('已保存标音草稿，影响 2 章。');
-  expect(writes('/annotations')).toEqual([{ id: book.id, method: 'PUT', body: { ...base, expected_draft_id: null,
-    operations: [{ ...annotation, op: 'set', scope: 'book' }] } }]);
-
-  fireEvent.click(await screen.findByRole('button', { name: '重重 · chong2 chong2' }));
-  fireEvent.click(await screen.findByRole('button', { name: '移除标音' }));
-  fireEvent.click(button('确认移除标音'));
-  await waitFor(() => expect(writes('/annotations').at(-1)?.body).toEqual({ ...base, expected_draft_id: 'draft-1',
-    operations: [{ ...annotation, op: 'remove', scope: 'occurrence' }] }));
-});
-
-test('previews without synthesis, confirms apply with the diff ID only, and links to the resulting audio job', async () => {
-  const { api, writes, readingPlanAudition } = fixture();
-  mount(api);
-  await screen.findByRole('option', { name: '林舟' });
-  fireEvent.change(screen.getByLabelText('起始章'), { target: { value: '2' } });
-  fireEvent.change(screen.getByLabelText('结束章'), { target: { value: '3' } });
-  fireEvent.change(screen.getByLabelText('差异用途'), { target: { value: 'regenerate' } });
-  fireEvent.change(screen.getByLabelText('发声对象'), { target: { value: 'narration' } });
-  fireEvent.click(button('预览差异'));
-  const diff = within(await screen.findByRole('dialog', { name: '朗读计划差异' }));
-  expect(diff.getByText('第 2 章')).toBeTruthy();
-  expect(diff.getByText(/预计合成 31 字符/)).toBeTruthy();
-  expect(writes('/diff')[0]?.body).toEqual({ ...base, draft_id: null, start: 2, end: 3,
-    purpose: 'regenerate', character_id: null });
-  expect(readingPlanAudition).not.toHaveBeenCalled();
-  fireEvent.click(diff.getByRole('button', { name: '应用差异' }));
-  expect(writes('/apply')).toEqual([]);
-  fireEvent.click(diff.getByRole('button', { name: '确认应用差异' }));
-  const link = await screen.findByRole('link', { name: '查看计划音频任务' });
-  expect(link.getAttribute('href')).toBe('#audio-jobs/book%2F1/audio%2F1');
-  expect(writes('/apply')[0]?.body).toEqual({ diff_id: 'diff-1', request_id: expect.stringMatching(uuid), confirm: true });
-});
-
-test('refreshes after a stale diff and requires a new preview before another apply', async () => {
-  const { api, readingPlanAdmin, writes } = fixture();
-  const read = readingPlanAdmin.getMockImplementation()!;
-  readingPlanAdmin.mockImplementation((...args) => {
-    if (args[1] === '/apply') return Promise.reject(new ApiError(409, 'conflict', 'diff_stale'));
-    return read(...args);
-  });
-  mount(api);
-  fireEvent.click(await screen.findByRole('button', { name: '预览差异' }));
-  fireEvent.click(await screen.findByRole('button', { name: '应用差异' }));
-  fireEvent.click(button('确认应用差异'));
-  expect(await screen.findByText(/有冲突/)).toBeTruthy();
-  expect(writes('/apply')).toHaveLength(1);
-  await waitFor(() => expect(rootCalls(readingPlanAdmin)).toHaveLength(2));
-  expect(screen.queryByRole('dialog')).toBeNull();
-  expect(screen.queryByRole('button', { name: '确认应用差异' })).toBeNull();
-});
-
-test('keeps the apply request ID after a lost response and refreshes after a plan-only apply', async () => {
-  const { api, readingPlanAdmin, writes } = fixture();
-  const read = readingPlanAdmin.getMockImplementation()!;
-  let applies = 0;
-  readingPlanAdmin.mockImplementation((...args) => {
-    if (args[1] !== '/apply') return read(...args);
-    applies++;
-    return applies === 1 ? Promise.reject(new Error('network')) : Promise.resolve({ job_id: null });
-  });
-  mount(api);
-  fireEvent.click(await screen.findByRole('button', { name: '预览差异' }));
-  fireEvent.click(await screen.findByRole('button', { name: '应用差异' }));
-  fireEvent.click(button('确认应用差异'));
-  await screen.findByRole('alert');
-  expect(writes('/apply')).toHaveLength(1);
-  fireEvent.click(button('确认应用差异'));
-  expect(await screen.findByText('朗读计划已更新。')).toBeTruthy();
-  expect(writes('/apply')).toEqual([writes('/apply')[0], writes('/apply')[0]]);
-  expect(screen.queryByRole('link', { name: '查看计划音频任务' })).toBeNull();
-  await waitFor(() => expect(rootCalls(readingPlanAdmin)).toHaveLength(2));
-});
-
-test('confirms paid auditions before inline playback and restores narration on completion', async () => {
-  const { api, readingPlanAudition, writes } = fixture();
-  const pending = Promise.withResolvers<Blob>();
-  readingPlanAudition.mockImplementationOnce(() => pending.promise);
-  vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
-  const revoke = vi.fn();
-  vi.stubGlobal('URL', Object.assign(class extends URL {}, {
-    createObjectURL: () => 'blob:reading-plan-test', revokeObjectURL: revoke,
-  }));
-  const play = vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue(undefined);
-  vi.spyOn(HTMLMediaElement.prototype, 'pause').mockImplementation(() => {});
-  let narrating = true;
-  const toggle = vi.fn(async () => { narrating = !narrating; });
-  const unbind = bindNarration({ playing: () => narrating, toggle });
-  try {
-    const { container } = mount(api);
-    fireEvent.click(await screen.findByRole('button', { name: /试听音色 · 当前配音/ }));
-    fireEvent.mouseDown(await screen.findByRole('option', { name: /逻辑音色/ }), { button: 0 });
-    await screen.findByRole('button', { name: '试听音色 · 逻辑音色' });
-    fireEvent.click(button('试听'));
-    expect(readingPlanAudition).not.toHaveBeenCalled();
-    fireEvent.click(button('确认付费试听'));
-    const stop = await screen.findByRole('button', { name: '停止试听' });
-    expect(stop.getAttribute('aria-busy')).toBe('true');
-    expect(readingPlanAudition).toHaveBeenCalledExactlyOnceWith(book.id, { ...base, draft_id: null,
-      chapter_ordinal: 1, position: 0, voice_id: 'logical-voice' }, expect.any(AbortSignal));
-    expect(narrating).toBe(true);
-    pending.resolve(new Blob(['audio'], { type: 'audio/wav' }));
-    await waitFor(() => expect(stop.getAttribute('aria-busy')).toBe('false'));
-    expect(container.querySelector('audio[controls]')).toBeNull();
-    const audio = play.mock.contexts[0] as HTMLAudioElement;
-    expect(audio.hasAttribute('playsinline')).toBe(true);
-    expect(narrating).toBe(false);
-    fireEvent.ended(audio);
-    await screen.findByRole('button', { name: '试听' });
-    await waitFor(() => expect(narrating).toBe(true));
-    expect(revoke).toHaveBeenCalledExactlyOnceWith('blob:reading-plan-test');
-
-    fireEvent.click(button('回滚计划'));
-    expect(writes('/rollback')).toEqual([]);
-    fireEvent.click(button('确认回滚计划'));
-    expect(await screen.findByText('已回滚本章朗读计划。')).toBeTruthy();
-    expect(writes('/rollback')[0]?.body).toEqual({ ...base, ...rollback, chapter_ordinal: 1,
-      expected_generation: 7, request_id: expect.stringMatching(uuid), confirm: true });
-  } finally {
-    unbind();
-  }
-});
-
-test('replays the same paid clip from the row when the browser requires another gesture', async () => {
-  const { api, readingPlanAudition } = fixture();
-  const revokeObjectURL = vi.fn();
-  vi.stubGlobal('URL', Object.assign(class extends URL {}, {
-    createObjectURL: () => 'blob:gesture-test', revokeObjectURL,
-  }));
-  const play = vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue(undefined);
-  play.mockRejectedValueOnce(new DOMException('A gesture is required', 'NotAllowedError'));
-  vi.spyOn(HTMLMediaElement.prototype, 'pause').mockImplementation(() => {});
-  mount(api);
-  fireEvent.click(await screen.findByRole('button', { name: '试听' }));
-  fireEvent.click(button('确认付费试听'));
-  fireEvent.click(await screen.findByRole('button', { name: '播放试听' }));
-  const stop = await screen.findByRole('button', { name: '停止试听' });
-  await waitFor(() => expect(stop.getAttribute('aria-busy')).toBe('false'));
-  expect(play).toHaveBeenCalledTimes(2);
-  expect(play.mock.contexts[0]).toBe(play.mock.contexts[1]);
-  expect(readingPlanAudition).toHaveBeenCalledTimes(1);
-  fireEvent.click(stop);
-  await screen.findByRole('button', { name: '试听' });
-  expect(revokeObjectURL).toHaveBeenCalledExactlyOnceWith('blob:gesture-test');
-});
-
-test('queues a supplement, uses the job action endpoint and opens an existing job via the audio route', async () => {
-  const { api, writes, readingPlanAdmin } = fixture();
+test('loads only the requested chapter, uses titles and names, and resets pagination and dialogs on navigation', async () => {
+  const { api, list, reads, page, readingPlanAdmin } = fixture();
+  page.total = 51;
   const view = mount(api);
-  fireEvent.click(await screen.findByRole('button', { name: '提交补分析' }));
-  const pause = await screen.findByRole('button', { name: '暂停' });
-  expect(writes('/analyze')[0]?.body).toEqual({ ...base, start: 1, end: 1, request_id: expect.stringMatching(uuid) });
-  fireEvent.click(pause);
-  await screen.findByRole('button', { name: '恢复' });
-  expect(writes('/jobs/analysis%2F1/action')[0]).toEqual({ id: book.id, method: 'POST', body: { action: 'pause' } });
-  view.unmount();
-  mount(api, '/analysis%2F1');
-  await screen.findByRole('button', { name: '恢复' });
-  expect(readingPlanAdmin).toHaveBeenCalledWith(book.id, '/jobs/analysis%2F1', { cache: 'no-store' });
+  await screen.findByText('林舟');
+  expect(screen.getByRole('heading', { name: '雾港' })).toBeTruthy();
+  expect(screen.getByRole('link', { name: '返回分析' }).getAttribute('href')).toBe('#books/book%2F1/chapters/2/analysis');
+  expect(screen.getByText(/分析已更新，录音尚未更新/)).toBeTruthy();
+  expect(screen.getByText('有 1 处读音待复核')).toBeTruthy();
+  expect(view.container.textContent).not.toMatch(/第\s*2\s*章|secret|回滚|版本|表达|情绪|试听|补分析|hero/);
+  expect(screen.queryByRole('spinbutton')).toBeNull();
+  expect(readingPlanAdmin).toHaveBeenCalledExactlyOnceWith(bookId, '', { cache: 'no-store', signal: expect.any(AbortSignal) },
+    { chapter_ordinal: '2', offset: '0', limit: '50' });
+  await click('下一页片段');
+  await screen.findByRole('button', { name: '上一页片段' });
+  expect(reads().at(-1)?.[3]?.['offset']).toBe('50');
+  await click('新增标音');
+  await screen.findByRole('dialog');
+  view.rerender(<AdminReadingPlan api={api} bookId={bookId} chapterTitle='初晴' />);
+  await screen.findByRole('heading', { name: '初晴' });
+  expect(screen.queryByRole('dialog')).toBeNull();
+  expect(reads().at(-1)?.[3]).toEqual({ chapter_ordinal: '1', offset: '0', limit: '50' });
+  expect(list).toHaveBeenCalledTimes(1);
+});
+
+test('saves a whole-word rule at the original UTF-16 range, then removes it using the refreshed draft', async () => {
+  const { api, writes, page } = fixture();
+  mount(api);
+  await click('新增标音');
+  select(4, 6);
+  fill(/^拼音/, 'yin2 hang2');
+  fill(/^读音规则/, 'book');
+  expect(button('保存调整')).toHaveProperty('disabled', true);
+  fireEvent.click(screen.getByRole('checkbox'));
+  fill(/^同音替换/, '航');
+  expect(button('保存调整')).toHaveProperty('disabled', true);
+  fill(/^同音替换/, '银航');
+  const rule = { ...mark, replacement: '银航', chapter_ordinal: 2, source: 'text', scope: 'book' };
+  page.parts = [{ ...part, pronunciations: [{ ...rule, origin: 'confirmed' }] }];
+  await click('保存调整');
+  await screen.findByText(/已保存调整，影响 2 章/);
+  expect(writes('/annotations')).toEqual([{ id: bookId, method: 'PUT', body: { ...base, expected_draft_id: null,
+    operations: [{ ...rule, op: 'set' }] } }]);
+  expect(writes('/apply')).toEqual([]);
+  await click('银行 · yin2 hang2');
+  expect(screen.getByLabelText('读音规则')).toHaveProperty('value', 'book');
+  fireEvent.click(screen.getByRole('checkbox'));
+  await click('恢复默认');
+  expect(writes('/annotations')).toHaveLength(1);
+  await click('确认恢复默认');
+  await screen.findByText(/已恢复默认/);
+  expect(writes('/annotations')[1]?.body).toEqual({ ...base, expected_draft_id: 'draft-1', operations: [{ ...rule, op: 'remove' }] });
+});
+
+test('protects a word spanning contiguous fragments and never joins across speakers or gaps', async () => {
+  const { api, writes } = fixture([
+    { ...part, text: '山下的银', end: 22 },
+    { ...part, position: 1, text: '行门', start: 22, end: 24 },
+    { ...part, position: 2, text: '旁', start: 24, end: 25, character_id: null },
+    { ...part, position: 3, text: '白', start: 26, end: 27, character_id: null },
+  ]);
+  mount(api);
+  await click('合读跨段词');
+  select(0, 2);
+  expect(screen.getByRole('alert').textContent).toMatch(/断点两侧/);
+  select(3, 5);
+  fill(/^拼音/, 'yin2 hang2');
+  await click('保存调整');
+  await screen.findByText(/已保存调整/);
+  expect(writes('/annotations')[0]?.body.operations).toEqual([{ ...mark, start: 21, end: 23, source: 'text',
+    scope: 'occurrence', op: 'set', chapter_ordinal: 2 }]);
+});
+
+test('clears an invalid selection, validates tone numbers and saves a heading independently of body offsets', async () => {
+  const { api, writes } = fixture([{ ...part, text: '吕。', start: 0, end: 2, source: 'heading', character_id: null }]);
+  mount(api);
+  await click('新增标音');
+  select(0, 1);
+  fill(/^拼音/, 'lv3');
+  select(0, 2);
+  expect(button('保存调整')).toHaveProperty('disabled', true);
+  select(0, 1);
+  expect(screen.getByRole('option', { name: /全书同词/ })).toHaveProperty('disabled', true);
+  fill(/^拼音/, 'lv6');
+  expect(button('保存调整')).toHaveProperty('disabled', true);
+  fill(/^拼音/, 'lü3');
+  await click('保存调整');
+  await screen.findByText(/已保存调整/);
+  expect(writes('/annotations')[0]?.body.operations).toEqual([{ op: 'set', scope: 'occurrence', source: 'heading',
+    chapter_ordinal: 2, start: 0, end: 1, original: '吕', pinyin: ['lv3'], replacement: null }]);
+});
+
+test('allows local overrides of dictionary suggestions but only removes saved manual marks', async () => {
+  const { api, page, writes } = fixture([{ ...part, pronunciations: [{ ...mark, origin: 'dictionary' }] }]);
+  mount(api);
+  await click('银行 · yin2 hang2');
+  expect(screen.queryByRole('button', { name: '恢复默认' })).toBeNull();
+  page.parts = [{ ...part, pronunciations: [{ ...mark, origin: 'manual' }] }];
+  await click('保存调整');
+  await screen.findByText(/已保存调整/);
+  await click('银行 · yin2 hang2');
+  await click('恢复默认');
+  await click('确认恢复默认');
+  await screen.findByText(/已恢复默认/);
+  expect(writes('/annotations')[1]?.body.operations).toEqual([{ ...mark, op: 'remove', scope: 'occurrence',
+    source: 'text', chapter_ordinal: 2 }]);
+});
+
+test('reviews billable differences for the chapter by title and applies only the confirmed diff', async () => {
+  const { api, page, writes } = fixture();
+  page.draft_id = 'draft-1';
+  mount(api);
+  await click('预览差量');
+  const review = within(await screen.findByRole('dialog', { name: '差量预览' }));
+  expect(review.getByText('雾港')).toBeTruthy();
+  expect(review.getByText(/复用 5 段 · 补录 2 段 · 替换 3 段 · 移除 4 段/)).toBeTruthy();
+  expect(review.getByText('1–2 积分')).toBeTruthy();
+  expect(review.getByText('1 段费用暂无法估算')).toBeTruthy();
+  expect(writes('/diff')[0]?.body).toEqual({ ...base, draft_id: 'draft-1', start: 2, end: 2, purpose: 'migrate' });
+  expect(writes('/apply')).toHaveLength(0);
+  await click('确认应用差量');
+  const task = await screen.findByRole('link', { name: '查看录音任务' });
+  expect(task.getAttribute('href')).toBe('#audio-jobs/book%2F1/audio%2F1');
+  expect(writes('/apply')).toEqual([{ id: bookId, method: 'POST', body: {
+    diff_id: 'diff-1', request_id: expect.stringMatching(/^[\da-f-]{36}$/i), confirm: true } }]);
+});
+
+test('reviews the whole book by title, blocks expired previews and can close without applying', async () => {
+  const { api, diff, writes } = fixture();
+  diff.expires_at = Date.now() - 1;
+  diff.chapters = titles.map((_, index) => ({ ...diff.chapters[0]!, chapter_ordinal: index + 1 }));
+  mount(api);
+  await click('应用范围 · 本章');
+  await click('全书');
+  await click('预览差量');
+  const review = within(await screen.findByRole('dialog'));
+  await review.findByText('灯下');
+  expect(review.getByText('雨夜')).toBeTruthy();
+  expect(review.queryByText(/第\s*\d+\s*章/)).toBeNull();
+  expect(writes('/diff')[0]?.body).toMatchObject({ start: 1, end: 3, purpose: 'migrate' });
+  expect(button('确认应用差量')).toHaveProperty('disabled', true);
+  await click('关闭');
+  expect(writes('/apply')).toHaveLength(0);
+});
+
+test.each(['/annotations', '/apply'])('discards stale %s and reads again without replaying the write', async (path) => {
+  const { api, reads, writes, readingPlanAdmin } = fixture([{ ...part, pronunciations: [{ ...mark, origin: 'manual' }] }]);
+  const read = readingPlanAdmin.getMockImplementation()!;
+  readingPlanAdmin.mockImplementation((...args) => args[1] === path ? Promise.reject(new ApiError(409, 'conflict', 'diff_stale')) : read(...args));
+  mount(api);
+  if (path === '/apply') {
+    await click('预览差量');
+    await click('确认应用差量');
+  } else {
+    await click('银行 · yin2 hang2');
+    await click('保存调整');
+  }
+  await screen.findByText(/请核对最新内容/);
+  await waitFor(() => expect(reads()).toHaveLength(2));
+  expect(screen.queryByRole('dialog')).toBeNull();
+  expect(writes(path)).toHaveLength(1);
+});
+
+test('retains the apply request ID for explicit reconciliation after a lost response', async () => {
+  const { api, readingPlanAdmin, writes, reads } = fixture();
+  mount(api);
+  await click('预览差量');
+  await screen.findByRole('dialog');
+  readingPlanAdmin.mockRejectedValueOnce(new Error('network')).mockResolvedValueOnce({ job_id: null });
+  await click('确认应用差量');
+  await screen.findByText(/应用结果未确认/);
+  expect(writes('/apply')).toHaveLength(1);
+  await click('确认应用差量');
+  await screen.findByText('已应用断句与纠音。');
+  expect(writes('/apply')).toEqual([writes('/apply')[0], writes('/apply')[0]]);
+  expect(reads()).toHaveLength(2);
+  expect(screen.queryByRole('link', { name: '查看录音任务' })).toBeNull();
 });
