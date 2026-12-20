@@ -435,11 +435,22 @@ export function VoiceCatalog({
             筛选
           </Button>
         </div>}
-        {rolePicker && mode === 'book' && <select className='vc-gender' aria-label='音色性别' value={selected.gender}
-          onChange={(event) => { onFilterChange?.(); setSelected({ ...selected, gender: event.target.value }); }}>
-          <option value=''>全部音色</option>
-          {filterOptions[fields.indexOf('gender')]?.map((item) => <option key={item}>{item}</option>)}
-        </select>}
+        {rolePicker && mode === 'book' && <div className='vc-fields vc-role-fields'>
+          {fields.map((key, index) => (
+            <Select
+              key={key}
+              aria-label={filters[key]}
+              value={selected[key]}
+              onChange={(event) => {
+                onFilterChange?.();
+                setSelected((previous) => ({ ...previous, [key]: event.target.value }));
+              }}
+            >
+              <option value=''>全部{filters[key]}</option>
+              {filterOptions[index]?.map((label) => <option key={label} value={label}>{label}</option>)}
+            </Select>
+          ))}
+        </div>}
         {expanded && (
           <div className='vc-fields'>
             {fields.map((key, index) => (
