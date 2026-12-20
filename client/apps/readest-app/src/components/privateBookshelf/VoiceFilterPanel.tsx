@@ -76,7 +76,7 @@ export function VoiceFilterPanel({
       .voice-filter-search > svg { flex: none; }
       .voice-filter-search > small { flex: none; white-space: nowrap; }
       .voice-filter-search > button { flex: none; display: grid; place-items: center; border: 0; background: transparent; color: inherit; min-width: 36px; min-height: 36px; }
-      .voice-filter-search .vc-filter-button { display: inline-flex; flex: 0 0 auto; align-items: center; justify-content: center; gap: 5px; min-width: max-content; min-height: 44px; padding-inline: 10px; white-space: nowrap; line-height: 1; }
+      .voice-filter-search .vc-filter-button { display: inline-flex; flex: 0 0 48px; align-items: center; justify-content: center; min-width: 48px; min-height: 48px; margin-inline-end: -12px; padding: 0; border: 0; border-radius: 10px 12px 12px 10px; white-space: nowrap; line-height: 1; }
       .voice-filter-search .vc-filter-button svg { flex: none; }
       .voice-filter-panel .vc-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin-top: 8px; }
       .voice-filter-panel .vc-fields select { width: 100%; min-height: 44px; padding: 4px 8px; border: 1px solid var(--admin-line, var(--vc-line)); border-radius: 10px; background: var(--admin-paper, var(--vc-field)); color: var(--admin-ink, var(--vc-ink)); font-size: 16px; }

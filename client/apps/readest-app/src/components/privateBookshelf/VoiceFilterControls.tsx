@@ -16,8 +16,8 @@ export type VoiceFilterOptions = {
 };
 
 export function VoiceFilterButton({ expanded, onToggle }: { expanded: boolean; onToggle: () => void }) {
-  return <Button type='button' className='vc-filter-button' aria-expanded={expanded} onClick={onToggle}>
-    <LuSlidersHorizontal size={16} aria-hidden='true' />筛选
+  return <Button type='button' className='vc-filter-button' aria-label='筛选' aria-expanded={expanded} onClick={onToggle}>
+    <LuSlidersHorizontal size={18} aria-hidden='true' />
   </Button>;
 }
 
