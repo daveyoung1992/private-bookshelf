@@ -4,7 +4,6 @@ import {
   ComboboxInput,
   ComboboxOption,
   ComboboxOptions,
-  Select,
 } from '@headlessui/react';
 import {
   useEffect,
@@ -16,6 +15,7 @@ import {
   type ReactNode,
 } from 'react';
 import { createPortal } from 'react-dom';
+import { VoiceFilterButton, VoiceFilterFields, type VoiceFilterOptions } from './VoiceFilterControls';
 import {
   LuCheck,
   LuCircleX,
@@ -24,7 +24,6 @@ import {
   LuPlay,
   LuSearch,
   LuSearchX,
-  LuSlidersHorizontal,
   LuX,
 } from 'react-icons/lu';
 
@@ -398,10 +397,7 @@ export function VoiceCatalog({
               <LuCircleX size={18} />
             </Button>
           )}
-          {rolePicker && mode === 'book' && <Button type='button' className='vc-filter-button' aria-expanded={expanded}
-            onClick={() => setExpanded(!expanded)}>
-            <LuSlidersHorizontal size={16} aria-hidden='true' />筛选
-          </Button>}
+          {rolePicker && mode === 'book' && <VoiceFilterButton expanded={expanded} onToggle={() => setExpanded(!expanded)} />}
           {touch && (
             <Button type='button' className='vc-collapse' onClick={() => input.current?.blur()}>
               收起
@@ -434,49 +430,16 @@ export function VoiceCatalog({
               音色组
             </Button>
           )}
-          <Button type='button' aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
-            <LuSlidersHorizontal size={16} aria-hidden='true' />
-            筛选
-          </Button>
+          <VoiceFilterButton expanded={expanded} onToggle={() => setExpanded(!expanded)} />
         </div>}
-        {rolePicker && mode === 'book' && expanded && <div className='vc-fields vc-role-fields'>
-            {fields.map((key, index) => (
-              <Select
-                key={key}
-                aria-label={filters[key]}
-                value={selected[key]}
-                onChange={(event) => {
-                  onFilterChange?.();
-                  setSelected((previous) => ({ ...previous, [key]: event.target.value }));
-                }}
-              >
-                <option value=''>全部{filters[key]}</option>
-                {filterOptions[index]?.map((label) => <option key={label} value={label}>{label}</option>)}
-              </Select>
-            ))}
-        </div>}
-        {expanded && !rolePicker && (
-          <div className='vc-fields'>
-            {fields.map((key, index) => (
-              <Select
-                key={key}
-                aria-label={filters[key]}
-                value={selected[key]}
-                onChange={(event) => {
-                  const label = event.target.value;
-                  setSelected((previous) => ({ ...previous, [key]: label }));
-                }}
-              >
-                <option value=''>全部{filters[key]}</option>
-                {filterOptions[index]?.map((label) => (
-                  <option key={label} value={label}>
-                    {label}
-                  </option>
-                ))}
-              </Select>
-            ))}
-          </div>
-        )}
+        {expanded && <VoiceFilterFields
+          values={selected}
+          options={fields.reduce((result, key, index) => ({ ...result, [key]: filterOptions[index]?.map((label) => ({ value: label, label })) ?? [] }), {} as VoiceFilterOptions)}
+          onChange={(key, value) => {
+            onFilterChange?.();
+            setSelected((previous) => ({ ...previous, [key]: value }));
+          }}
+        />}
         {(pending || activeFilters.length > 0 || query.trim() || scope !== 'all') && (
           <div className='vc-chips'>
             {activeFilters.map((key) => (

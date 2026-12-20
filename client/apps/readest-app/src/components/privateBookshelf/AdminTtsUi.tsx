@@ -534,6 +534,11 @@ export function AdminTtsStyles() {
     .pbs-admin .pbs-tts-search input[type=search] { flex: 1; padding: 0; border: 0; outline: none; color: var(--admin-ink); font-size: 16px; background: transparent; }
     .pbs-tts-search button { display: grid; place-content: center; margin-inline: -6px -10px; }
     .pbs-tts-search button[aria-expanded=true], .pbs-tts-search button[data-filtered=true] { background: var(--admin-soft); color: var(--admin-green); border-radius: 10px; }
+    .pbs-admin .vc-filter-button { display: inline-flex; align-items: center; gap: 5px; margin-inline-start: auto; min-height: 44px; padding-inline: 10px; border: 1px solid var(--admin-line); border-radius: 10px; color: var(--admin-green); background: transparent; white-space: nowrap; }
+    .pbs-admin .vc-filter-button[aria-expanded=true] { background: var(--admin-soft); }
+    .pbs-admin .vc-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin-top: 8px; }
+    .pbs-admin .vc-fields select { width: 100%; min-height: 44px; padding: 4px 8px; border: 1px solid var(--admin-line); border-radius: 10px; background: var(--admin-paper); color: var(--admin-ink); font-size: 16px; }
+
     .pbs-tts-list { border-radius: 16px; background: var(--admin-paper); box-shadow: 0 0 0 1px var(--admin-line); }
     .pbs-tts-list .pbs-tts-row { padding-inline: 14px; }
     .pbs-tts-list .pbs-tts-entry { align-content: center; align-self: stretch; grid-template-columns: minmax(0,1fr); }

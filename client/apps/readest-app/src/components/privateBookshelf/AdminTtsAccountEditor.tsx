@@ -1,5 +1,5 @@
-import { Button, Disclosure, DisclosureButton, DisclosurePanel, Input, Select } from '@headlessui/react';
-import { AudioLines, ChevronRight, Plus, SlidersHorizontal } from 'lucide-react';
+import { Button, Input, Select } from '@headlessui/react';
+import { AudioLines, ChevronRight, Plus } from 'lucide-react';
 import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { AdminEmpty, AdminStatus } from './AdminUi';
 import type { PrivateBookshelfApi, TtsAccount, TtsAccountConfig, TtsAccountConfigInput, TtsBilling, TtsVisibility, TtsVoiceConfigInput, Voice } from '@/services/privateBookshelf';
@@ -10,6 +10,7 @@ import { ttsGenders, ttsVisibility } from './AdminTtsGroupEditor';
 import { AdminTtsFeedback, AdminTtsPreviewButton, TtsDialog, TtsLink, TtsPreviewVoice, TtsProgress, TtsRows, TtsSearch, ttsAccountHref, ttsBillingLabel, ttsGroupHref, useTtsListPosition, useTtsSearch, type PreviewStatus } from './AdminTtsUi';
 import { AdminVoiceTags } from './AdminVoiceTags';
 import { languageName } from './VoiceCatalog';
+import { VoiceFilterButton, VoiceFilterFields, type VoiceFilterOptions, type VoiceFilterValues } from './VoiceFilterControls';
 
 const providerLabels = {
   azure: 'Azure Speech', qwen: 'Qwen TTS', fish: 'Fish Audio', speechify: 'Speechify', mock: 'Mock',
@@ -265,6 +266,7 @@ export function AdminTtsVoiceCatalog({ api, voices, accounts, disabled, activePr
   const [panel, setPanel] = useState<'new' | 'tags' | 'quick' | 'settings'>();
   const [editingTagsVoice, setEditingTagsVoice] = useState(false);
   const [tagBusy, setTagBusy] = useState(false);
+  const [filterOpen, setFilterOpen] = useState(false);
   const languages = [...new Set(voices.map((voice) => voice.language))].sort();
   const providers = [...new Set(voices.map((voice) => voice.account?.provider).filter((value): value is string => !!value))].sort();
   const kinds = [...new Set(voices.map((voice) => voice.kind ?? 'voice'))].sort();
@@ -338,26 +340,20 @@ export function AdminTtsVoiceCatalog({ api, voices, accounts, disabled, activePr
     {!accounts && <h2>本账号音色目录</h2>}
     <Button className='pbs-admin-button primary pbs-tts-wide' disabled={disabled || accounts?.length === 0}
       onClick={() => open('', 'new')}><Plus size={18} />{accounts ? '添加音色' : '新增音色'}</Button>
-    <Disclosure defaultOpen={!!language || !!provider || !!gender || !!kind}>
-      <TtsSearch label={accounts ? '搜索音色或标签' : '搜索音色目录'} query={query} count={search.visible.length}
-        loading={search.loading} change={(value) => { onStop?.(); filter({ query: value }); }}>
-        {filters && <DisclosureButton aria-label='筛选' data-filtered={!!language || !!provider || !!gender || !!kind}><SlidersHorizontal size={17} /></DisclosureButton>}
-      </TtsSearch>
-      {filters && <DisclosurePanel className='pbs-admin-toolbar'>
-        <Select aria-label='筛选语言' value={language} onChange={(event) => { onStop?.(); filter({ language: event.target.value }); }}>
-          <option value=''>全部语言</option>{languages.map((item) => <option key={item} value={item}>{languageName(item)}</option>)}
-        </Select>
-        <Select aria-label='筛选供应商' value={provider} onChange={(event) => { onStop?.(); filter({ provider: event.target.value }); }}>
-          <option value=''>全部供应商</option>{providers.map((item) => <option key={item}>{ttsProviderLabel(item)}</option>)}
-        </Select>
-        <Select aria-label='筛选性别' value={gender} onChange={(event) => { onStop?.(); filter({ gender: event.target.value }); }}>
-          <option value=''>全部性别</option>{genders.map((item) => <option key={item} value={item}>{ttsGenders[item]}</option>)}
-        </Select>
-        <Select aria-label='筛选类型' value={kind} onChange={(event) => { onStop?.(); filter({ kind: event.target.value }); }}>
-          <option value=''>全部类型</option>{kinds.map((item) => <option key={item} value={item}>{item === 'group' ? '音色组' : '独立音色'}</option>)}
-        </Select>
-      </DisclosurePanel>}
-    </Disclosure>
+    <TtsSearch label={accounts ? '搜索音色或标签' : '搜索音色目录'} query={query} count={search.visible.length}
+      loading={search.loading} change={(value) => { onStop?.(); filter({ query: value }); }}>
+      {filters && <VoiceFilterButton expanded={filterOpen} onToggle={() => setFilterOpen((value) => !value)} />}
+    </TtsSearch>
+    {filterOpen && <VoiceFilterFields
+      values={{ language, provider, gender, kind }}
+      options={{
+        language: languages.map((item) => ({ value: item, label: languageName(item) })),
+        provider: providers.map((item) => ({ value: item, label: ttsProviderLabel(item) })),
+        gender: genders.map((item) => ({ value: item, label: ttsGenders[item] })),
+        kind: kinds.map((item) => ({ value: item, label: item === 'group' ? '音色组' : '独立音色' })),
+      } satisfies VoiceFilterOptions}
+      onChange={(key, value) => { onStop?.(); filter({ [key]: value } as Partial<VoiceFilterValues>); }}
+    />}
     {search.feedback}
     {search.visible.length ? <TtsRows key={JSON.stringify([query, language, gender])} items={search.visible} height={accounts ? 88 : 152}
       offset={offset} onScroll={onScroll} onPageChange={onStop}>
