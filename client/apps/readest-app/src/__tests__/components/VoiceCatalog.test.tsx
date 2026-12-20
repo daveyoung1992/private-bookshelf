@@ -97,7 +97,7 @@ test('updates controls immediately and only applies the latest search, filters a
   fireEvent.change(language, { target: { value: '普通话' } });
   expect(language.value).toBe('普通话');
   expect(screen.getByRole('button', { name: '移除语言筛选' }).textContent).toContain('普通话');
-  expect(screen.getByRole('status').textContent).toContain('正在筛选音色');
+  expect(screen.getAllByRole('status').some((node) => node.textContent?.includes('正在筛选音色'))).toBe(true);
   expect(screen.queryByRole('listbox')).toBeNull();
   expect(list.querySelectorAll('[role="option"]')).toHaveLength(8);
   fireEvent.mouseDown(list.querySelector('[data-voice-id="voice-0"]')!);
@@ -111,11 +111,11 @@ test('updates controls immediately and only applies the latest search, filters a
   expect(search.value).toBe('２');
   expect(screen.getByRole('button', { name: '最近' }).getAttribute('aria-pressed')).toBe('true');
   act(() => vi.advanceTimersByTime(25));
-  expect(screen.getByRole('status').textContent).toContain('正在筛选音色');
+  expect(screen.getAllByRole('status').some((node) => node.textContent?.includes('正在筛选音色'))).toBe(true);
   expect(list.querySelectorAll('[role="option"]')).toHaveLength(8);
 
   act(() => vi.advanceTimersByTime(50));
-  expect(screen.getByRole('status').textContent).toBe('找到 1 个音色');
+  expect(screen.getAllByRole('status').some((node) => node.textContent === '找到 1 个音色')).toBe(true);
   const options = within(screen.getByRole('listbox')).getAllByRole('option');
   expect(options).toHaveLength(1);
   expect(options[0]?.getAttribute('data-voice-id')).toBe('voice-2');

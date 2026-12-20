@@ -47,7 +47,7 @@ step('books listed', (shelfText.match(/示例/g) || []).length);
 // 3) Voice catalog from the server, with filters.
 await page.getByRole('button', { name: '设置', exact: true }).click();
 await page.getByRole('button', { name: '筛选', exact: true }).click();
-await page.getByLabel('性别', { exact: true }).selectOption('女声');
+await page.getByLabel('性别', { exact: true }).selectOption({ label: '女声' });
 await page.waitForTimeout(500);
 const femaleText = await page.locator('body').innerText();
 assert.ok(femaleText.includes('晓晓') || femaleText.includes('Serena'));

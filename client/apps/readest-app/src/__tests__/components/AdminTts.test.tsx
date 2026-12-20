@@ -86,13 +86,16 @@ test('remembers search and filters per tab and ignores an outdated tag response'
   const signal = vi.mocked(api.adminVoiceTags).mock.calls[0]![1];
   expect(signal?.aborted).toBe(true);
   finish();
+  await waitFor(() => expect(screen.getByRole('button', { name: '筛选' }).getAttribute('aria-expanded')).toBe('false'));
   click('筛选');
-  type(screen.getByRole('combobox', { name: '筛选性别' }), 'female');
+  await waitFor(() => expect(screen.getByRole('button', { name: '筛选' }).getAttribute('aria-expanded')).toBe('true'));
+  type(screen.getByRole('combobox', { name: '性别' }), 'female');
   groups();
   expect(screen.getByRole('searchbox')).toHaveProperty('value', '');
   fireEvent.click(screen.getByRole('tab', { name: '音色' }));
   expect(screen.getByRole('searchbox')).toHaveProperty('value', '清音4');
-  expect(screen.getByRole('combobox', { name: '筛选性别' })).toHaveProperty('value', 'female');
+  click('筛选');
+  expect(screen.getByRole('combobox', { name: '性别' })).toHaveProperty('value', 'female');
   expect(button('试听 清音4')).toBeTruthy();
 });
 
