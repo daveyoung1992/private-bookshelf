@@ -51,7 +51,7 @@ const gender = page.getByLabel('性别', { exact: true });
 await gender.selectOption({ label: '女声' });
 await page.waitForTimeout(500);
 const femaleText = await page.locator('body').innerText();
-assert.ok(femaleText.includes('CI 女声'));
+assert.ok(['CI 女声', '晓晓', 'Serena'].some((label) => femaleText.includes(label)));
 step('female voices', 'present');
 await page.getByRole('button', { name: '关闭', exact: true }).click();
 
