@@ -398,6 +398,10 @@ export function VoiceCatalog({
               <LuCircleX size={18} />
             </Button>
           )}
+          {rolePicker && mode === 'book' && <Button type='button' className='vc-filter-button' aria-expanded={expanded}
+            onClick={() => setExpanded(!expanded)}>
+            <LuSlidersHorizontal size={16} aria-hidden='true' />筛选
+          </Button>}
           {touch && (
             <Button type='button' className='vc-collapse' onClick={() => input.current?.blur()}>
               收起
@@ -435,13 +439,7 @@ export function VoiceCatalog({
             筛选
           </Button>
         </div>}
-        {rolePicker && mode === 'book' && <>
-          <div className='vc-tools vc-role-tools'>
-            <Button type='button' aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
-              <LuSlidersHorizontal size={16} aria-hidden='true' />筛选
-            </Button>
-          </div>
-          {expanded && <div className='vc-fields vc-role-fields'>
+        {rolePicker && mode === 'book' && expanded && <div className='vc-fields vc-role-fields'>
             {fields.map((key, index) => (
               <Select
                 key={key}
@@ -456,9 +454,8 @@ export function VoiceCatalog({
                 {filterOptions[index]?.map((label) => <option key={label} value={label}>{label}</option>)}
               </Select>
             ))}
-          </div>}
-        </>}
-        {expanded && (
+        </div>}
+        {expanded && !rolePicker && (
           <div className='vc-fields'>
             {fields.map((key, index) => (
               <Select
@@ -543,6 +540,9 @@ export function VoiceCatalog({
         .pbs-voice-catalog button:focus-visible { outline: 2px solid var(--vc-accent); outline-offset: -2px; }
         .vc-search, .vc-tools, .vc-chips { flex: none; display: flex; align-items: center; gap: 6px; color: var(--vc-muted); }
         .vc-search { padding: 0 10px; min-height: 46px; border-radius: 11px; background: var(--vc-field); }
+        .vc-filter-button { margin-inline-start: auto; display: inline-flex; align-items: center; gap: 5px; padding-inline: 10px; border: 1px solid var(--vc-line); border-radius: 10px; color: var(--vc-accent); background: transparent; white-space: nowrap; }
+        .vc-filter-button[aria-expanded=true] { background: var(--vc-soft); }
+        .vc-role-fields { margin-top: 6px; }
         .vc-search:focus-within { box-shadow: inset 0 0 0 2px var(--vc-accent); }
         .pbs-voice-catalog .vc-search input { flex: 1; width: 0; min-width: 0; padding: 0; border: 0; background: transparent; color: var(--vc-ink); font: inherit; font-size: 16px; outline: none; }
         .pbs-voice-catalog .vc-search input::placeholder { color: var(--vc-muted); }

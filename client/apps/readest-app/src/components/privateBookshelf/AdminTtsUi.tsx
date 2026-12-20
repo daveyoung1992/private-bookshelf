@@ -533,7 +533,7 @@ export function AdminTtsStyles() {
     .pbs-tts-search:focus-within { outline: 2px solid var(--admin-focus); }
     .pbs-admin .pbs-tts-search input[type=search] { flex: 1; padding: 0; border: 0; outline: none; color: var(--admin-ink); font-size: 16px; background: transparent; }
     .pbs-tts-search button { display: grid; place-content: center; margin-inline: -6px -10px; }
-    .pbs-tts-search button[aria-expanded=true], .pbs-tts-search button[data-filtered=true] { background: var(--admin-soft); color: var(--admin-green); }
+    .pbs-tts-search button[aria-expanded=true], .pbs-tts-search button[data-filtered=true] { background: var(--admin-soft); color: var(--admin-green); border-radius: 10px; }
     .pbs-tts-list { border-radius: 16px; background: var(--admin-paper); box-shadow: 0 0 0 1px var(--admin-line); }
     .pbs-tts-list .pbs-tts-row { padding-inline: 14px; }
     .pbs-tts-list .pbs-tts-entry { align-content: center; align-self: stretch; grid-template-columns: minmax(0,1fr); }
