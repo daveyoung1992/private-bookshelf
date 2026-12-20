@@ -52,7 +52,6 @@ logs/
 !.env.example
 !server/.env.example
 # Upstream Reader build profile: public build config only, no credentials.
-!client/apps/readest-app/.env.moke-reader
 
 # `setup-vendors` copies these prebuilt WASM/JS assets out of the vendored
 # simplecc-wasm tree; they are source inputs for the build, not build output.

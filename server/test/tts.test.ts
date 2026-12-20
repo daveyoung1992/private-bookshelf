@@ -3,13 +3,12 @@ import assert from "node:assert/strict";
 import { buildSsml, rateToSsml } from "../src/tts/ssml.ts";
 import { buildSineWav } from "../src/tts/wav.ts";
 import { contentTypeFor, FORMAT_CONTENT_TYPE } from "../src/tts/formats.ts";
-import { publicVoice, publicVoices } from "../src/tts/catalog.ts";
+import { publicVoice } from "../src/tts/catalog.ts";
 import { DEFAULT_FORMAT, MockTtsProvider } from "../src/tts/provider.ts";
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { randomUUID } from 'node:crypto';
 import { auth, jsonBody, startTestServer } from './helpers.ts';
-import { RulesAnalyzer } from "../src/analysis/analyzer.ts";
 import type { ProviderVoice } from "../src/types.ts";
 
 test("SSML escapes XML metacharacters and includes prosody", () => {
@@ -100,21 +99,4 @@ test("public voice catalog drops all provider internals", () => {
   };
   assert.deepEqual(Object.keys(publicVoice(voice)), ["id", "label", "language", "gender", "provider", "formats", "enabled"]);
   assert.ok(!JSON.stringify(publicVoice(voice)).includes("internal-neural-name"));
-  const disabled = { ...voice, id: "off", enabled: false };
-  assert.deepEqual(publicVoices([voice, disabled]), [publicVoice(voice)]);
-  assert.deepEqual(publicVoices([voice], { gender: "male" }), []);
-  assert.deepEqual(publicVoices([voice], { lang: "zh", gender: "female", provider: "azure" }).length, 1);
-});
-
-test("RulesAnalyzer produces server-side characters/segments with stable hashes", async () => {
-  const analyzer = new RulesAnalyzer("rules-0");
-  const output = await analyzer.analyze({
-    bookId: "b", contentHash: "h",
-    chapters: [{ id: "c1", text: "旁白一句。\n她说：你好。\n旁白一句。" }],
-  });
-  assert.equal(output.characters[0].characterId, "narrator");
-  assert.equal(output.segments.length, 3);
-  assert.equal(output.segments[1].isDialogue, true);
-  assert.equal(output.segments[0].textHash, output.segments[2].textHash);
-  assert.equal(analyzer.version, "rules-0", "version participates in the cache key");
 });

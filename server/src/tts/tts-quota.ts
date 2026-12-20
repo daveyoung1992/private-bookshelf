@@ -121,13 +121,13 @@ type AttemptInput = {
   renderDigest?: string;
 };
 
-export function insertTtsAttempt(db: DatabaseSync, attempt: AttemptInput, now: number, dispatched = false): void {
+export function insertTtsAttempt(db: DatabaseSync, attempt: AttemptInput, now: number): void {
   db.prepare(`INSERT INTO managed_tts_attempts
-    (id, account_id, voice_id, group_id, book_id, provider, user_id, requested_chars, started_at, lease_until, dispatched_at,
+    (id, account_id, voice_id, group_id, book_id, provider, user_id, requested_chars, started_at, lease_until,
       work_key, request_bytes, estimates_json, render_digest, source, budget, job_id, budget_key, status)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')`)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')`)
     .run(attempt.id, attempt.accountId, attempt.voiceId, attempt.groupId, attempt.bookId, attempt.provider,
-      attempt.userId, attempt.chars, now, now + TTS_RESERVATION_MS, dispatched ? now : null, attempt.workKey ?? null,
+      attempt.userId, attempt.chars, now, now + TTS_RESERVATION_MS, attempt.workKey ?? null,
       attempt.requestBytes ?? null, attempt.estimates ? JSON.stringify(attempt.estimates) : null, attempt.renderDigest ?? null,
       attempt.source ?? null, attempt.budget ?? null, attempt.jobId ?? null, attempt.budgetKey ?? null);
 }

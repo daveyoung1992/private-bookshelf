@@ -30,7 +30,7 @@ export function BookStatus({ enabled }: { enabled: boolean }) {
   return <AdminStatus active={enabled}>{enabled ? '已上架' : '未上架'}</AdminStatus>;
 }
 
-export function bookHref(id: string, section: 'chapters' | 'info' | 'versions' | 'characters' | 'cast' | 'audio' = 'chapters') {
+export function bookHref(id: string, section: 'chapters' | 'info' | 'versions' | 'characters' | 'cast' = 'chapters') {
   return `#books/${encodeURIComponent(id)}/${section}`;
 }
 

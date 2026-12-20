@@ -19,7 +19,7 @@
 
 **实施顺序**　先验证带身份认证的媒体读取，再接入完整章节、播放器与阅读同步，最后做真机对照。缺段和单音色优先使用客户端合流，设备不支持时使用逐段路径。多章单资源和压缩编码分批验证。本阶段不做离线有声书、原生 App、供应商迁移或人物分析算法改造。
 
-**实现边界**　沿用[既有读者权限与朗读规则](backend-redesign.md)以及[重构方案中的权限和缓存约束](refactor-plan.md)。私有宿主只调用本系统 API。只在本地和隔离测试环境使用模拟数据验证。P5.0 的工作区文件需随首批变更一同交付，单独检出基线提交没有这些原型和测试。
+**实现边界**　沿用[既有读者权限与朗读规则](backend-redesign.md)。私有宿主只调用本系统 API。只在本地和隔离测试环境使用模拟数据验证。P5.0 的工作区文件需随首批变更一同交付，单独检出基线提交没有这些原型和测试。
 
 ```text
 用户点朗读 → 检查设备与服务端能力 → 授权并固定章节版本 → 选择可用模式
@@ -193,7 +193,7 @@ node client/tests/audio-lab/run.mjs
 node scripts/scan-hygiene.mjs
 ```
 
-浏览器回归分两组运行。先按 `.github/workflows/ci.yml` 的基线验证独立页面及 `media-session.mjs`，再用私有书架构建运行其余 Reader 脚本。首批新增受保护媒体 E2E 应在真实 Reader 入口检查授权、时间轴和跨章，不能以 lab 页面替代。
+浏览器回归统一从私有书架的 Reader 入口运行。受保护媒体 E2E 检查授权、时间轴和跨章，不能以实验页面替代。
 
 | 阶段 | 必测项与通过条件 |
 | --- | --- |
@@ -201,7 +201,7 @@ node scripts/scan-hygiene.mjs
 | P5.2 | 随机区间与基准 PCM 逐字节一致，含头部、非标准偏移、最后一字节、尾部范围和跨段。同长度损坏在两种模式均隔离。坏格式、零长、重叠、缺失、超大 RIFF 拒绝。存量重复迁移及清理、并发换版、断连无泄漏，读取和拖动新增付费派发为零 |
 | P5.3 | 每章只装载一个真实资源，脚本模拟卡顿不重置进度。100 秒换 101 秒章节，系统后退 2 秒时显示同步。正常语速与倍速、前后句、暂停跳转、恢复失败、重复媒体按键、定时、释放与回退。可定位 WAV 拖动在静止后目标误差小于 200 毫秒 |
 | P5.4 | 对照音频顺序和原文锚点逐句检查，不漏读、不重读、不串章。确认暂停、前后台切换、重开、修订冲突、换声、双设备和更新期间位置正确。同句两段跨屏跟随。暂停跨页拖动取消后 CFI 和 revision 不变，无 seek，恢复播放后滑条继续推进。正文换版 409 只能重开。旧设备进度冲突 409 后再发两次标记不能覆盖远端。验证中途起播、跳尾、重听、乱序活动的时长及完成记录。同章长暂停重建后前后半章可合并，跳过一句时仍判未完成。分别验证全虚拟和第一章 virtual、第二三章 segmented，顺听到第三章时，第一章不因换章误报 playback_incomplete，未听完整章仍受保护。首章逐段播放无 sid 时分别测试停止和切书，过程立即关闭。重复关闭幂等，延迟投递的旧代次关闭请求不能停止已交接或重开的新播放。分别阻塞首次和换章建租响应，在服务端提交后、响应返回前点击停止。验证本地立即停声、迟到结果只用于收尾、旧过程在网络正常时无需等超时即关闭，新过程不受影响。再测停止先提交时拒绝迟到建租。 |
-| P5.5 | 扩展 `client/tests/e2e/` 的 `mobile-listening.mjs`、`media-session.mjs`、`book-cast.mjs`、`playback-prefetch.mjs`、`reading-plan.mjs`、`tts-native-stream.mjs`，保留旧模式用例。覆盖正常退出与取消时的文件句柄、连接、读租约、活动记录和内存回落 |
+| P5.5 | 扩展 `client/tests/e2e/` 的 `mobile-listening.mjs`、`book-cast.mjs`、`playback-prefetch.mjs`、`reading-plan.mjs`、`tts-native-stream.mjs`，覆盖正常退出与取消时的文件句柄、连接、读租约、活动记录和内存回落 |
 
 ### 7.2 手机真机对照
 
@@ -241,4 +241,4 @@ node scripts/scan-hygiene.mjs
 
 发布前先备份并验证可恢复，增量建索引，验证原播放链不变。再按授权范围开启虚拟音频，观察错误、漏段、异常活动、额外合成、首声、内存及出流量。关闭对应开关时停止新建及读取相关媒体，客户端停止旧输出、释放租约，重新鉴权后从最后确认锚点切回原路径。已发未决合成保留用量记录，授权异常保持停止。回滚不删除原录音、不要求全书重生成，不将未验证兼容的旧二进制直接指向升级后的库。
 
-每批同步更新自有协议、`client/PROVENANCE.md` 上游差异、`docs/design.md`、`docs/deployment.md` 和 `docs/RELEASE_CHECKLIST.md`。保持 AGPL-3.0-only、Source 入口及免配置公共健康检查。本文不执行部署或变更运行配置。相关设计见[朗读计划实施规范](tts-reading-plan-implementation.md)、[现有使用说明](tts-reading-plan-operations.md)和[既有决策](decisions.md)。
+每批同步更新自有协议、`client/PROVENANCE.md` 上游差异、`docs/design.md`、`docs/deployment.md` 和 `docs/RELEASE_CHECKLIST.md`。保持 AGPL-3.0-only、Source 入口及免配置公共健康检查。本文不执行部署或变更运行配置。相关设计见[朗读计划](tts-reading-plan.md)、[现有使用说明](tts-reading-plan-operations.md)和[既有决策](decisions.md)。

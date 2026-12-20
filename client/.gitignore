@@ -15,7 +15,6 @@ next-env.d.ts
 # Local configuration and credentials
 .env*
 apps/readest-app/.env*
-!apps/readest-app/.env.moke-reader
 !apps/readest-app/.env.private-bookshelf
 !apps/readest-app/.env.local.example
 !apps/readest-app/.env.tauri.example

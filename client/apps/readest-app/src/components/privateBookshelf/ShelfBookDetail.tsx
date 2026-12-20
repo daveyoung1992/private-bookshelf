@@ -13,7 +13,6 @@ type ShelfBookDetailProps = {
   api: PrivateBookshelfApi;
   loadCover?: ShelfCoverLoader;
   readerHref: string;
-  resumeAvailable?: boolean;
   nowPlaying?: NowPlaying | null;
   isCurrent: () => Session | null;
   onOpen?: () => void;
@@ -33,7 +32,7 @@ function accessFailure(error: unknown) {
 }
 
 export function ShelfBookDetail({
-  bookId, api, loadCover, readerHref, resumeAvailable = true, nowPlaying, isCurrent,
+  bookId, api, loadCover, readerHref, nowPlaying, isCurrent,
   onOpen, onSessionExpired, onUnavailable,
 }: ShelfBookDetailProps) {
   const [attempt, setAttempt] = useState(0);
@@ -88,7 +87,7 @@ export function ShelfBookDetail({
   const savedTitle = savedOrdinal == null ? '' : summary?.title || `第 ${savedOrdinal} 章`;
   const listeningTitle = nowPlaying?.chapter;
   const currentOrdinal = listeningTitle ? nowPlaying?.chapterOrdinal : savedOrdinal;
-  const openLabel = nowPlaying ? '回到原文' : !resumeAvailable || summary?.chapter === null ? '开始阅读'
+  const openLabel = nowPlaying ? '回到原文' : summary?.chapter === null ? '开始阅读'
     : savedTitle ? '继续阅读' : '阅读';
 
   return (

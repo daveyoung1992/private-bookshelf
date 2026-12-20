@@ -6,7 +6,6 @@
   "sourceEntry": "/api/capabilities.source_url",
   "routes": {
     "shelf": "/readest/index.html",
-    "chapterReader": "/readest/read.html",
     "upstreamReader": "/readest/reader.html"
   },
   "taskBoard": {
@@ -62,10 +61,6 @@
     "bookCover": "GET /api/books/{id}/cover",
     "voices": "GET /api/voices?lang=&gender=&provider=",
     "speak": "POST /api/tts/speak",
-    "analysisEnsure": "POST /api/books/{id}/analysis:ensure",
-    "analysisRetry": "POST /api/books/{id}/analysis:retry",
-    "analysis": "GET /api/books/{id}/analysis",
-    "cast": "GET|PUT /api/me/books/{id}/cast",
     "castPrepare": "GET|POST /api/books/{bookId}/cast/prepare",
     "progress": "PUT /api/me/books/{id}/progress",
     "readProgress": "GET /api/me/books/{id}/progress",
@@ -350,12 +345,12 @@
   },
   "analysis": {
     "owner": "server",
-    "cacheKey": ["book_id", "content_hash", "analyzer_version"],
+    "publication": ["book_id", "content_hash", "content_version"],
     "sharedPerBook": true,
     "readThroughAcl": true,
     "clientPromptsOrModels": false,
-    "castIsPerUser": true,
-    "multiVoiceQueue": "client maps server segments + user cast to a serial playback plan"
+    "castIsPerUser": false,
+    "playback": "Server prepares chapter plans using the shared book cast and the current publication."
   },
   "operations": {
     "sessions": "SQLite-backed; only token hashes stored; single-use refresh rotation with family revocation on replay",
@@ -367,9 +362,8 @@
     "reason": "visible-book set and ACL must always be authoritative on the server; see docs/decisions.md D1"
   },
   "chapterRendering": {
-    "source": "server chapter text",
-    "foliatePath": "TxtToEpubConverter -> DocumentLoader(EPUB).open() -> foliate-view",
-    "fallback": "plain text",
+    "source": "server reading file",
+    "foliatePath": "Reader -> FoliateViewer -> foliate-view",
     "dynamicImport": true,
     "reason": "foliate-js/view.js defines a custom element at module scope and must not run during static prerender"
   },

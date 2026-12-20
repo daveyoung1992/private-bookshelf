@@ -6,11 +6,8 @@ import type { Config } from "./config.ts";
 import type {
   AccessScope,
   Book,
-  CastBinding,
   Chapter,
-  Gender,
   Policy,
-  ProviderVoice,
   Role,
   User,
 } from "./types.ts";
@@ -166,55 +163,6 @@ export function createDatabase(config: Config) {
       text TEXT NOT NULL,
       UNIQUE (book_id, ordinal)
     );
-    CREATE TABLE IF NOT EXISTS voices (
-      id TEXT PRIMARY KEY,
-      label TEXT NOT NULL,
-      language TEXT NOT NULL,
-      gender TEXT NOT NULL,
-      provider TEXT NOT NULL,
-      provider_voice_id TEXT NOT NULL,
-      formats TEXT NOT NULL,
-      enabled INTEGER NOT NULL DEFAULT 1
-    );
-    CREATE TABLE IF NOT EXISTS analysis_jobs (
-      id TEXT PRIMARY KEY,
-      book_id TEXT NOT NULL,
-      content_hash TEXT NOT NULL,
-      analyzer_version TEXT NOT NULL,
-      status TEXT NOT NULL,
-      requested_by TEXT NOT NULL,
-      error TEXT,
-      created_at TEXT NOT NULL,
-      finished_at TEXT
-    );
-    CREATE TABLE IF NOT EXISTS analysis_characters (
-      book_id TEXT NOT NULL,
-      character_id TEXT NOT NULL,
-      display_name TEXT NOT NULL,
-      aliases TEXT NOT NULL,
-      gender_hint TEXT NOT NULL,
-      description TEXT NOT NULL,
-      PRIMARY KEY (book_id, character_id)
-    );
-    CREATE TABLE IF NOT EXISTS analysis_segments (
-      book_id TEXT NOT NULL,
-      chapter_id TEXT NOT NULL,
-      ordinal INTEGER NOT NULL,
-      start_offset INTEGER NOT NULL,
-      end_offset INTEGER NOT NULL,
-      character_id TEXT,
-      text_hash TEXT NOT NULL,
-      is_dialogue INTEGER NOT NULL,
-      PRIMARY KEY (book_id, chapter_id, ordinal)
-    );
-    CREATE TABLE IF NOT EXISTS user_cast (
-      user_id TEXT NOT NULL,
-      book_id TEXT NOT NULL,
-      character_id TEXT NOT NULL,
-      voice_id TEXT NOT NULL,
-      rate REAL NOT NULL,
-      PRIMARY KEY (user_id, book_id, character_id)
-    );
     CREATE TABLE IF NOT EXISTS reading_files (
       book_id TEXT PRIMARY KEY REFERENCES books(id) ON DELETE CASCADE,
       original_hash TEXT NOT NULL,
@@ -310,7 +258,6 @@ export function createDatabase(config: Config) {
   });
 
   const bookIds = config.demoMode ? seedBooks(db) : [];
-  seedVoices(db);
   seedUsers(db, config, bookIds);
   return db;
 }
@@ -340,31 +287,6 @@ function seedBooks(db: DatabaseSync): string[] {
     });
   }
   return ids;
-}
-
-type VoiceSeed = [string, string, string, Gender, string, string, string[]];
-const VOICE_SEEDS: VoiceSeed[] = [
-  // Split the public Azure voice name to avoid token-like scanner false positives
-  // (same technique as the upstream TTS core `azureVoices.ts`).
-  ["zh-female-1", "晓晓 · 女声 温柔", "zh-CN", "female", "azure", ["zh-CN-Xiao", "xiaoNeural"].join(""), ["audio/mpeg", "audio/x-wav"]],
-  ["zh-male-1", "云希 · 男声 阳光", "zh-CN", "male", "azure", "zh-CN-YunxiNeural", ["audio/mpeg", "audio/x-wav"]],
-  ["zh-female-2", "晓伊 · 女声 活泼", "zh-CN", "female", "azure", "zh-CN-XiaoyiNeural", ["audio/mpeg", "audio/x-wav"]],
-  ["zh-neutral-1", "中性 · 旁白（占位）", "zh-CN", "neutral", "mock", "mock-neutral", ["audio/x-wav"]],
-  ["qwen-female-1", "Serena · 温柔女声", "zh-CN", "female", "qwen", "serena", ["audio/x-wav"]],
-  ["qwen-male-1", "Dylan · 北京男声", "zh-CN", "male", "qwen", "dylan", ["audio/x-wav"]],
-  ["en-female-1", "Aria · English", "en-US", "female", "azure", "en-US-AriaNeural", ["audio/mpeg", "audio/x-wav"]],
-  ["en-male-1", "Guy · English", "en-US", "male", "azure", "en-US-GuyNeural", ["audio/mpeg", "audio/x-wav"]],
-];
-
-function seedVoices(db: DatabaseSync): void {
-  const count = (db.prepare("SELECT COUNT(*) AS n FROM voices").get() as { n: number }).n;
-  if (count > 0) return;
-  const stmt = db.prepare(`INSERT INTO voices
-    (id,label,language,gender,provider,provider_voice_id,formats,enabled)
-    VALUES (?,?,?,?,?,?,?,1)`);
-  for (const [id, label, language, gender, provider, providerVoiceId, formats] of VOICE_SEEDS) {
-    stmt.run(id, label, language, gender, provider, providerVoiceId, JSON.stringify(formats));
-  }
 }
 
 type UserSeed = [string, string, Role, Policy, number | null, number, string[]];
@@ -638,47 +560,18 @@ export function saveReadingProgress(db: DatabaseSync, userId: string, bookId: st
   return true;
 }
 
-export type VoiceRow = {
-  id: string; label: string; language: string; gender: Gender; provider: string;
-  provider_voice_id: string; formats: string; enabled: number;
-};
-
-export function getVoice(db: DatabaseSync, id: string): ProviderVoice | null {
-  const row = db.prepare("SELECT * FROM voices WHERE id = ?").get(id) as VoiceRow | undefined;
-  return row ? mapVoice(row) : null;
-}
-
-export function listVoices(db: DatabaseSync): ProviderVoice[] {
-  return (db.prepare("SELECT * FROM voices ORDER BY id").all() as VoiceRow[]).map(mapVoice);
-}
-
-function mapVoice(row: VoiceRow): ProviderVoice {
-  return {
-    id: row.id,
-    label: row.label,
-    language: row.language,
-    gender: row.gender,
-    provider: row.provider,
-    formats: JSON.parse(row.formats) as string[],
-    enabled: row.enabled === 1,
-    providerVoiceId: row.provider_voice_id,
-  };
-}
-
 /** Admin: list all users including disabled ones, with ACL policy fields. */
 export function listUsers(db: DatabaseSync): User[] {
   const rows = db.prepare("SELECT * FROM users ORDER BY created_at, rowid").all() as UserRow[];
   return rows.map((row) => mapUser(db, row));
 }
 
-export function getCast(db: DatabaseSync, userId: string, bookId: string): CastBinding[] {
-  const rows = db.prepare(`SELECT character_id, voice_id, rate FROM user_cast
-    WHERE user_id = ? AND book_id = ? ORDER BY character_id`).all(userId, bookId) as Array<{
-      character_id: string; voice_id: string; rate: number;
-    }>;
-  return rows.map((row) => ({
-    characterId: row.character_id,
-    voiceId: row.voice_id,
-    rate: row.rate,
-  }));
+/** Retired tables have no book foreign keys. Only clean them in the book mutation transaction. */
+export function cleanLegacyBookData(db: DatabaseSync, bookId: string, operation: 'replace-chapters' | 'delete-book'): void {
+  const tables = ['analysis_segments', 'analysis_characters', 'analysis_jobs'];
+  if (operation === 'delete-book') tables.push('user_cast');
+  const exists = db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?");
+  for (const table of tables) {
+    if (exists.get(table)) db.prepare(`DELETE FROM ${table} WHERE book_id = ?`).run(bookId);
+  }
 }

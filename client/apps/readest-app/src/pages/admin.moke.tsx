@@ -247,14 +247,7 @@ export default function AdminPage() {
     };
     const syncRoute = () => {
       syncSession();
-      const hashRoute = window.location.hash.slice(1) || 'books';
-      const next = hashRoute.replace(/^home$/, 'books')
-        .replace(/^(books\/[^/]+)\/(tts|audio\/regenerate(?:\/.*)?)$/, '$1/cast')
-        .replace(/^(books\/[^/]+)(?:\/audio)?$/, '$1/chapters')
-        .replace(/^(books\/[^/]+)\/audio\/reading-plan\/(.+)$/, (_, prefix, task) =>
-          'audio-jobs/' + prefix.split('/')[1] + '/' + task)
-        .replace(/^(books\/[^/]+)\/audio\/reading-plan$/, '$1/chapters');
-      if (next !== hashRoute) window.history.replaceState(window.history.state, '', `#${next}`);
+      const next = window.location.hash.slice(1) || 'books';
       if (next === activeRoute.current.name) return;
       activeRoute.current.controller.abort();
       activeRoute.current = { name: next, controller: new AbortController() };

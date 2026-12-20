@@ -3,10 +3,6 @@
  *
  * Run with:  node --test client/tests/boundary.test.mjs
  *
- * Step 1 scope: assert the hard red lines that hold TODAY (provenance,
- * licenses, no credentials, own-protocol purity), and record the known Step 2
- * cleanup items as an explicit, reviewable inventory instead of pretending
- * they are already removed.
  */
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
@@ -75,14 +71,13 @@ test('no credentials, book-source subscriptions or third-party reader config in 
     const hits = textFiles.filter((f) => rx.test(read(f)));
     assert.deepEqual(hits, [], `forbidden pattern ${rx} found in: ${hits.slice(0, 5)}`);
   }
-  // Only the two public build profiles may exist.
+  // Only the public Reader build profile may exist.
   const envFiles = all.filter((f) => /(^|\/)\.env[^/]*$/.test(f));
   assert.deepEqual(envFiles.sort(), [
-    'apps/readest-app/.env.moke-reader',
     'apps/readest-app/.env.private-bookshelf',
   ]);
   assert.ok(!/(KEY|TOKEN|SECRET|PASSWORD)\s*=/i.test(read(envFiles[0])));
-  assert.deepEqual(read(envFiles[1]).trim().split(/\r?\n/).sort(), [
+  assert.deepEqual(read(envFiles[0]).trim().split(/\r?\n/).sort(), [
     'NEXT_PUBLIC_APP_PLATFORM=web',
     'NEXT_PUBLIC_EMBEDDED_BASE_PATH=/readest',
     'NEXT_PUBLIC_READEST_PROFILE=private-bookshelf',
@@ -158,7 +153,7 @@ test('Step 2: external entry points are disabled in the upstream settings UI', (
   // The own-protocol pages must not contain active external entry points.
   // Strip comments and human-readable prose first: negative statements such as
   // "本系统不提供书源 / 自定义 TTS" are documentation, not UI.
-  for (const page of ['index.moke.tsx', 'read.moke.tsx']) {
+  for (const page of ['index.moke.tsx', 'reader.moke.tsx']) {
     const raw = read(`apps/readest-app/src/pages/${page}`);
     const code = raw
       .replace(/\/\*[\s\S]*?\*\//g, '')
@@ -180,17 +175,11 @@ test('Step 3a: own-protocol contract and foliate renderer are present', () => {
   for (const rx of [/tts\.example\.org/, /ext_reader_event/, /mokeServerUrl/, /爱阅记|源阅读|Legado/, /api[_-]?key|Ocp-Apim/i]) {
     assert.ok(!rx.test(raw), `own contract leaked ${rx}`);
   }
-  const renderer = read('apps/readest-app/src/components/privateBookshelf/ChapterFoliateView.tsx');
-  assert.match(renderer, /TxtToEpubConverter/);
-  assert.match(renderer, /DocumentLoader/);
+  const renderer = read('apps/readest-app/src/app/reader/components/FoliateViewer.tsx');
   assert.match(renderer, /import\('foliate-js\/view\.js'\)/);
   assert.match(renderer, /document\.createElement\('foliate-view'\)/);
   // Dynamic import only: the module must never be imported at top level.
   assert.ok(!/^import .*foliate-js\/view\.js/m.test(renderer));
-  const readPage = read('apps/readest-app/src/pages/read.moke.tsx');
-  assert.match(readPage, /ChapterFoliateView/);
-  assert.match(readPage, /纯文本/);
-  assert.match(readPage, /分页阅读/);
 });
 
 test('the Reader negotiates reading plan v1 within the existing API contract', () => {
@@ -228,28 +217,17 @@ test('Step 3b: own TTS client plays audio and the controller bridge is opt-in on
   assert.match(unitTest, /is disabled by default and does not change the upstream engine chain/);
 });
 
-test('P3: analysis stays server-side and multi-voice stays a pure mapping', () => {
+test('analysis and shared cast preparation stay on the server', () => {
   const contract = JSON.parse(read('contract/private-bookshelf.v1.json'));
   assert.equal(contract.analysis.owner, 'server');
-  assert.deepEqual(contract.analysis.cacheKey, ['book_id', 'content_hash', 'analyzer_version']);
+  assert.equal(contract.analysis.sharedPerBook, true);
+  assert.equal(contract.analysis.readThroughAcl, true);
   assert.equal(contract.analysis.clientPromptsOrModels, false);
-  assert.equal(contract.analysis.castIsPerUser, true);
-  assert.equal(contract.api.analysisRetry, 'POST /api/books/{id}/analysis:retry');
-
-  const queueRaw = read('apps/readest-app/src/services/privateBookshelf/multiVoiceQueue.ts');
-  // Strip comments: negative statements in docs are not analysis logic.
-  const queue = queueRaw.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
-  assert.match(queue, /planSegments/);
-  assert.match(queue, /getCast: \(\) => CastBinding\[\]/);
-  // No analysis logic, prompts, models or SDKs may enter the client code.
-  for (const rx of [/prompt/i, /openai|anthropic|llm|model/i, /SPEAKER_HINT|character detection|人名识别/i]) {
-    assert.ok(!rx.test(queue), `queue leaked ${rx}`);
-  }
-  const castRaw = read('apps/readest-app/src/pages/cast.moke.tsx');
-  const castPage = castRaw.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
-  assert.match(castRaw, /ensureAnalysis/);
-  assert.match(castRaw, /putCast/);
-  assert.ok(!/prompt|model|SDK/i.test(castPage), 'cast page must not contain analysis logic');
+  assert.equal(contract.analysis.castIsPerUser, false);
+  assert.equal(contract.api.castPrepare, 'GET|POST /api/books/{bookId}/cast/prepare');
+  const client = read('apps/readest-app/src/services/privateBookshelf/PrivateBookshelfTTSClient.ts');
+  assert.match(client, /usesBookCast/);
+  assert.doesNotMatch(client, /openai|anthropic|SPEAKER_HINT|CHAPTER_INSTRUCTIONS/i);
 });
 
 test('P4: audit, bounded retry and media session keep their red lines', () => {
@@ -261,8 +239,8 @@ test('P4: audit, bounded retry and media session keep their red lines', () => {
   assert.match(retry, /POST \/api\/tts\/speak is NEVER retried|never auto-retried/);
   assert.match(retry, /isSafeToRetry/);
   assert.match(retry, /isRetryableStatus/);
-  const media = read('apps/readest-app/src/services/privateBookshelf/mediaSession.ts');
-  assert.match(media, /mediaSessionAvailable/);
+  const media = read('apps/readest-app/src/services/tts/ttsMediaBridge.ts');
+  for (const action of ['play', 'pause', 'stop']) assert.ok(media.includes(`setActionHandler('${action}'`));
   assert.ok(!/coverImageUrl|cover_url|artwork.*http/i.test(media), 'no ACL-gated cover URL in OS media UI');
 });
 
@@ -300,7 +278,8 @@ test('Admin CRUD: server-side enforcement, shared ACL, no book sources', () => {
   const admin = read('../server/src/admin.ts');
   assert.match(admin, /hashPassword/);
   assert.match(admin, /bookContentHash|contentHash/);
-  assert.match(admin, /DELETE FROM analysis_jobs/);
+  const analysis = read('../server/src/analysis/ai-jobs.ts');
+  assert.match(analysis, /b.content_hash = j.content_hash AND b.content_version = j.content_version/);
   assert.match(admin, /admin accounts must have unrestricted access/);
   assert.ok(!/bookSource|subscription|legado|订阅|书源/i.test(admin), 'no book-source logic');
 
@@ -316,8 +295,8 @@ test('Admin CRUD: server-side enforcement, shared ACL, no book sources', () => {
 });
 
 test('D2/D3: upstream leftovers are disabled and the decisions are documented', () => {
-  // Physical deletion is a documented decision (78 files import services/sync).
-  // These upstream files remain, but every reachable entry point is sealed.
+  // These upstream files remain because the closed decisions disable their
+  // entry points while preserving the pinned upstream boundary.
   const inventory = [
     'apps/readest-app/src/app/opds/components/CatalogManager.tsx',
     'apps/readest-app/src/components/settings/integrations/cloudSync.ts',
@@ -329,9 +308,8 @@ test('D2/D3: upstream leftovers are disabled and the decisions are documented', 
   const settings = read('apps/readest-app/src/components/settings/SettingsDialog.tsx');
   assert.match(settings, /disabled: true/);
   const decisions = read('../docs/decisions.md');
-  assert.match(decisions, /78/);
-  assert.match(decisions, /1910/);
-  assert.match(decisions, /不做离线书籍缓存/);
+  assert.match(decisions, /分析在后台按章完成|Reader 采用显式私有宿主/);
+  assert.match(decisions, /在线授权|离线书库/);
   const provenance = read('PROVENANCE.md');
   assert.match(provenance, /OPDS/);
   assert.match(provenance, /mokeBridge/);
@@ -341,7 +319,7 @@ test('Release checklist, local packaging and CI e2e coverage are present', () =>
   const checklist = read('../docs/RELEASE_CHECKLIST.md');
   assert.match(checklist, /真实 TTS 供应商凭据/);
   assert.match(checklist, /律师复核/);
-  assert.match(checklist, /media-session\.mjs/);
+  assert.match(checklist, /mobile-listening\.mjs/);
   const security = read('../SECURITY.md');
   assert.match(security, /Report a vulnerability/);
   assert.ok(!/CONTACT_EMAIL|发布前替换/.test(security), 'no dangling contact placeholders');
@@ -358,7 +336,7 @@ test('Release checklist, local packaging and CI e2e coverage are present', () =>
   const ci = read('../.github/workflows/ci.yml');
   assert.match(ci, /PBS_E2E_CHANNEL: chromium/);
   assert.match(ci, /playwright install chromium/);
-  for (const name of ['own-protocol', 'foliate-render', 'analysis-cast', 'admin-crud', 'media-session']) {
+  for (const name of ['reader-host', 'ai-analysis', 'book-cast', 'admin-crud', 'mobile-listening']) {
     assert.match(ci, new RegExp(name));
   }
   const launch = read('tests/e2e/_launch.mjs');

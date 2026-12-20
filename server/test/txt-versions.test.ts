@@ -77,13 +77,7 @@ test('publishes current TXT from its original and restores archived data and rec
     VALUES (?, 1, ?, ?, ?, 3, 'old-release', '{}')`).run(id, original.content_hash, original.original_hash, original.epub_hash);
   const archived = () => db.prepare('SELECT * FROM txt_book_versions WHERE book_id = ?').all(id);
   const history = archived();
-  const granted = createUser(db, { username: 'granted', password: credential, policy: 'allowlist', allowedBookIds: [id] });
-  db.prepare("INSERT INTO user_cast VALUES (?, ?, 'narrator', 'zh-neutral-1', 1)").run(granted.id, id);
-  db.prepare(`INSERT INTO analysis_jobs (id, book_id, content_hash, analyzer_version, status, requested_by, created_at)
-    VALUES ('job', ?, ?, 'rules-1', 'ready', ?, 'creation')`).run(id, original.content_hash, admin.id);
-  db.prepare("INSERT INTO analysis_characters VALUES (?, 'narrator', '旁白', '[]', 'unknown', '')").run(id);
-  db.prepare("INSERT INTO analysis_segments VALUES (?, ?, 1, 0, 2, 'narrator', 'fragment', 0)")
-    .run(id, listChapters(db, id)[1].id);
+  createUser(db, { username: 'granted', password: credential, policy: 'allowlist', allowedBookIds: [id] });
   setProgress(db, 'a', id, 1, 2);
   setProgress(db, 'b', id, 2, 5);
   const preview = await imports.revise(admin, id);
@@ -108,7 +102,6 @@ test('publishes current TXT from its original and restores archived data and rec
   assert.equal(getAdminBook(db, id)?.summary, '更新简介');
   assert.equal(getAdminBook(db, id)?.ageMin, 12);
   assert.deepEqual(findUserByUsername(db, 'granted')?.allowedBookIds, [id]);
-  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM user_cast WHERE book_id = ?').get(id)?.n, 1);
   const current = readingFiles(db, id);
   assert.deepEqual(getBookContentIdentity(db, id), { content_version: 2, content_hash: current.content_hash });
   assert.equal(current.original_hash, original.original_hash);
@@ -119,9 +112,6 @@ test('publishes current TXT from its original and restores archived data and rec
   assert.deepEqual(state, { content_version: 2, chapter_count: 3, can_download: true, can_revise_txt: true });
   assert.deepEqual(imports.currentFile(id), { hash: current.epub_hash, version: 2 });
   assert.deepEqual(archived(), history);
-  for (const table of ['analysis_jobs', 'analysis_characters', 'analysis_segments']) {
-    assert.equal(db.prepare(`SELECT 1 FROM ${table} WHERE book_id = ?`).get(id), undefined);
-  }
 
   const output = join(directory, 'snapshots');
   await promisify(execFile)(process.execPath, [new URL('../scripts/backup.mjs', import.meta.url).pathname, dbPath, output]);
@@ -184,8 +174,9 @@ test('rolls back on a publication failure and allows only one publication from a
   const chapters = listChapters(db, id);
   const originalContent = imports.currentContent(id);
   setProgress(db, 'reader', id, 1, 0);
-  db.prepare(`INSERT INTO analysis_jobs (id, book_id, content_hash, analyzer_version, status, requested_by, created_at)
-    VALUES ('still-ready', ?, ?, 'rules-1', 'ready', ?, 'creation')`).run(id, previous.content_hash, admin.id);
+  // A partially upgraded database may still have a cached job without the other retired tables.
+  db.exec('CREATE TABLE analysis_jobs (id TEXT PRIMARY KEY, book_id TEXT NOT NULL)');
+  db.prepare("INSERT INTO analysis_jobs VALUES ('still-ready', ?)").run(id);
   const one = await imports.revise(admin, id);
   const two = await imports.revise(admin, id);
   const changed = await imports.update(admin, one.id, { cleanup_rules: [RULE] });
@@ -196,6 +187,7 @@ test('rolls back on a publication failure and allows only one publication from a
   assert.deepEqual(readingFiles(db, id), previous);
   assert.deepEqual(listChapters(db, id), chapters);
   assert.deepEqual(imports.currentContent(id), originalContent);
+  assert.equal(db.prepare('SELECT id FROM analysis_jobs WHERE book_id = ?').get(id)?.id, 'still-ready');
   assert.equal(db.prepare('SELECT 1 FROM reading_file_gc_queue WHERE hash = ?').get(previous.epub_hash), undefined);
   assert.equal(progress(db, id)[0].revision, 0);
   const three = await imports.revise(admin, id);

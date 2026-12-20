@@ -24,7 +24,6 @@ function shelfApi() {
     detail: vi.spyOn(api, 'book').mockResolvedValue(book),
     summary: vi.spyOn(api, 'resumeBook').mockResolvedValue({ chapter_count: 2, chapter: 1, title: '出发' }),
     toc: vi.spyOn(api, 'chapters').mockResolvedValue(chapters),
-    progress: vi.spyOn(api, 'getProgress'),
   };
 }
 
@@ -35,13 +34,12 @@ afterEach(() => {
 });
 
 it('uses one recent-book summary and prefers the actual chapter during playback', async () => {
-  const { api, summary, toc, progress } = shelfApi();
+  const { api, summary, toc } = shelfApi();
   const props = { book, api, isCurrent, onOpen: vi.fn(), onSessionExpired: vi.fn(), onUnavailable: vi.fn(), readerHref: '/reader' };
   const { rerender } = render(<ShelfFeatured {...props} nowPlaying={null} />);
   await screen.findByText('出发');
   expect(summary).toHaveBeenCalledExactlyOnceWith(book.id, expect.any(AbortSignal));
   expect(toc).not.toHaveBeenCalled();
-  expect(progress).not.toHaveBeenCalled();
   rerender(<ShelfFeatured {...props} nowPlaying={{ bookId: book.id, title: book.title, chapter: '到达', chapterOrdinal: 2, playing: true }} />);
   expect(screen.getByText('到达')).toBeTruthy();
   expect(screen.queryByText('出发')).toBeNull();
@@ -49,14 +47,13 @@ it('uses one recent-book summary and prefers the actual chapter during playback'
 });
 
 it('loads the detail directory only when expanded and keeps the listening chapter selected', async () => {
-  const { api, summary, toc, progress } = shelfApi();
+  const { api, summary, toc } = shelfApi();
   const nowPlaying = { bookId: book.id, title: book.title, chapter: '到达', chapterOrdinal: 2, playing: false };
   render(<ShelfBookDetail bookId={book.id} api={api} isCurrent={isCurrent} readerHref='/reader' nowPlaying={nowPlaying} />);
   await screen.findByText('2 章可读');
   expect(screen.getByTestId('shelf-book-current-chapter').textContent).toBe('已暂停在 到达');
   expect(screen.getByRole('link', { name: '回到原文' })).toBeTruthy();
   expect(summary).toHaveBeenCalledTimes(1);
-  expect(progress).not.toHaveBeenCalled();
   expect(toc).not.toHaveBeenCalled();
   fireEvent.click(screen.getByRole('button', { name: '展开目录' }));
   const chapter = await screen.findByText('到达', { exact: true });

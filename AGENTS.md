@@ -1,135 +1,26 @@
-# Agent notes — private-bookshelf
+# 私有书架维护约定
 
-These rules apply to every agent working in this repository. `HANDOFF.md` and
-`docs/design.md` are the authoritative context; this file is the short red-line
-checklist to read before making changes.
+从 [HANDOFF.md](HANDOFF.md) 和[设计说明](docs/design.md)了解系统。回复使用中文，代码、路径和命令保留原样。
 
-## Project shape
+## 代码与运行边界
 
-- Private, self-hosted bookshelf. Books, users, reading progress, character
-  analysis and TTS usage live on the user's own server. Clients speak **only**
-  this system's own API.
-- `server/` — own thin backend (Auth / Books / Users+ACL / Analysis / TTS).
-- `client/` — Reader-only fork of `hehetoshang/readest-reader`, vendored at
-  pinned commit `ab068bd8afcaadd757a2ca4f724113a4b1067ba2` (P2 Step 1).
-  Its three vendor subtrees are **ordinary directories**, not gitlinks; run
-  `client/PROVENANCE.md` for the locked commits, licenses and the differences
-  from the early design notes. Never run `git submodule` inside `client/`.
-- The own-protocol adapter lives at
-  `client/apps/readest-app/src/services/privateBookshelf/`; the usable shelf /
-  reading pages are `src/pages/{index,read}.moke.tsx` (static export served
-  from `scripts/serve-reader.mjs`). `src/components/privateBookshelf/ChapterFoliateView.tsx`
-  renders server chapter text through the vendored foliate paginator; its heavy
-  imports MUST stay dynamic (foliate `view.js` registers a custom element at
-  module scope and would break static prerender).
-- `PrivateBookshelfTTSClient` is a full `TTSClient`; it can be injected into
-  upstream `TTSController` only via the explicit opt-in in
-  `services/privateBookshelf/registerTTSClient.ts`. Never auto-register it at
-  import time: the upstream Edge/Native/WebSpeech chain must stay unchanged
-  unless a caller opts in.
-- Own-protocol contract: `client/contract/private-bookshelf.v1.json`. Upstream
-  files are left untouched except the changes enumerated in
-  `client/PROVENANCE.md` (Edge token redaction, disabled settings tabs, page
-  list in the contract test, default route, minimal TTSController injection).
-- Browser clients are served cross-origin from the API: `PBS_CORS_ORIGINS`
-  must be an explicit comma-separated list of exact http(s) origins. Never
-  use a wildcard; the client uses `Authorization`, not cookies.
-- `/api/tts/speak` must never be auto-retried by clients (double provider
-  budget). Only idempotent GETs are eligible for bounded retry. Offline book
-  caching is deliberately out of scope: the visible-book set and ACL must stay
-  authoritative on the server.
-- Audit logs are metadata-only (no book text, passwords, tokens or provider
-  keys). Backups use `server/scripts/backup.mjs` and are written to the
-  gitignored `backups/` directory. See `docs/deployment.md`.
-- Sessions are SQLite-backed and store ONLY SHA-256 token hashes. Refresh
-  tokens are single-use with family revocation on replay. Never log plaintext
-  tokens or add an in-memory-only session path. `GET /api/health` must stay
-  public and config-free.
-- CI (`.github/workflows/ci.yml`) is local verification only: no deploy step,
-  no production contact, no book-source/model/media downloads. The `e2e` job
-  runs five Playwright scripts via `tests/e2e/_launch.mjs`; locally they use
-  system Chrome, CI sets `PBS_E2E_CHANNEL=chromium`. Run
-  `node scripts/scan-hygiene.mjs` before any commit.
-- `Dockerfile.server`, `client/Dockerfile.static`, `docker-compose.yml`,
-  `deploy/nginx.example.conf` and `.dockerignore` are LOCAL build/documentation
-  artifacts: never bake credentials into an image, never publish the API port
-  directly. Use the managed test-site workflow below. The only environment is
-  the owner's development/test site. There is no production instance or other
-  user cohort. Enable new playback functionality site-wide without account
-  allowlists. Replace superseded code and delete unused paths. Do not retain
-  duplicate implementations for compatibility or rollback. Use Git history
-  for code rollback and preserve runtime data backups. `docs/decisions.md` holds the
-  closed decisions (offline cache, upstream cleanup, playback chain, Tauri);
-  `docs/RELEASE_CHECKLIST.md` is the single handoff list for human-only items.
-- Keep deployment settings outside Git. Bind containers to loopback and use a TLS reverse proxy.
-- Decisions and phase plan: `docs/design.md` §2 and §9. Start here:
-  `HANDOFF.md`.
+- `server/` 使用 Node.js 24 和 SQLite，持有书库、权限、会话、进度、章节 AI 分析、共享配音和用量。`client/` 是固定版本的 Reader-only fork。三个 vendor 都是普通目录，禁止在 `client/` 内运行 `git submodule`。 [客户端来源](client/PROVENANCE.md)
+- 私有 Web 客户端只连接本站自有 API。协议适配位于 `client/apps/readest-app/src/services/privateBookshelf/`，入口为 `index.moke.tsx`、`reader.moke.tsx` 和 `admin.moke.tsx`。私有 `ReaderHost` 显式注册 `PrivateBookshelfTTSClient`，禁止在模块导入时注册或让私有宿主降级到外部引擎。Foliate 视图依赖须保持动态加载，以免静态预渲染执行自定义元素注册。 [自有协议](client/contract/private-bookshelf.v1.json)
+- 使用 `visibleBooks` / `canRead` 做服务端统一授权，覆盖书列表、详情、正文及文件、封面、分析、共享配音和音频。`/api/tts/speak` 带 `book_id` 时先执行书籍授权。`/api/admin/*` 由 `requireAdmin` 保护，管理写入记录审计，不能绕开读者 ACL。书籍内容变更时使旧分析和派生计划失效，停用时立即停止向读者提供该书。
+- 人物识别、对白归属、表达、别名与朗读计划均在服务端按章处理。模型调用、提示词和分析 SDK 留在服务端。后台发布的配音按书共享，正文、计划和录音按版本校验。书籍与音频权限对所有读者统一生效。
+- 读者只接收净化后的音色信息。供应商地址、密钥、模型路径、原始音色标识和第三方阅读器 Token 保留在服务端。禁止读者自定义 TTS、书源订阅和第三方阅读器配置导出。
+- 跨源配置 `PBS_CORS_ORIGINS` 仅接受逗号分隔的精确 HTTP(S) origin。会话走 `Authorization: Bearer`，SQLite 只存 SHA-256 token 哈希。Refresh 单次轮换，重放撤销整族。`GET /api/health` 保持公开且不返回站点配置。
+- 仅幂等 GET 可有界重试，客户端禁止自动重发 `/api/tts/speak` 等合成请求。保持在线授权，禁止持久化离线正文和受限音频。审计只写元数据，禁止记录正文、口令、Token 和供应商凭据。
 
-## License — hard rule
+## 变更与验证
 
-- The **entire work is AGPL-3.0-only** (`LICENSE`). Never describe it as MIT,
-  dual-licensed or "can be closed-source later"; never add a second license to
-  AGPL-derived files.
-- Upstream code copyright stays with Bilingify LLC / Readest contributors and
-  the respective third-party authors. Do not claim ownership of upstream code.
-- New third-party code requires an entry in `NOTICE.md` (source, license,
-  commit/version, copyright) **before** it is copied in. Any upstream update
-  must also refresh `client/PROVENANCE.md` and re-verify the three vendor
-  LICENSE files at their locked commits.
-- AGPL §13: any network-interacting build must expose a clear "Source" link
-  pointing at this repository (see `README.md` and `GET /api/capabilities`).
+- 前端优先复用项目已采用的组件库、组合和主题。仅当现有库无法满足明确的功能或视觉要求时编写自有组件。
+- 开发及发布前查阅开放 PR 和远端分支。评审时核对隐私、许可证、回归和 CI 结果。提交前运行 `node scripts/scan-hygiene.mjs`。只有用户明确要求时才提交 Git。
+- Web 构建用 pnpm 11.1.1，CI 只构建 `build:reader`，并在隔离环境做测试和卫生检查。CI 不部署，也不访问运行中的站点、真实书源或供应商。 [验收命令](docs/RELEASE_CHECKLIST.md)
+- 受管站点为所有有书籍权限的账号启用新的听书能力。替代实现上线后清理被取代的路径，代码回退使用 Git，运行数据单独备份。使用现有受管发布脚本，容器仅通过回环地址和 TLS 反代提供服务。实际站点配置、凭据和备份放在仓库外。 [部署与恢复](docs/deployment.md)
 
-## Never commit (see `.gitignore`)
+## 许可证和仓库卫生
 
-- Secrets, credentials, subscription URLs, `.env` files, TTS provider keys,
-  `tokens.json`, `usage.jsonl`, `SECRETS.sha256`.
-- Book-source rules / subscriptions, example books, copyrighted books, covers,
-  fonts, sample audio, model weights, real user data.
-- Build output, dependency directories, caches, `__pycache__`, databases and
-  runtime state (`books/`, `data/`, `covers/`, `state/`).
-- `.env.example` is the only allowed env template; it must contain placeholders
-  only, never real values.
-
-## Architecture boundaries
-
-- **Clients never see TTS internals**: no endpoint, provider key, model path,
-  reader token or raw `voiceName` from a provider in any API response. Voices are
-  exposed as sanitized catalog entries (`id`, `label`, `language`, `gender`,
-  `provider`, `formats`, `enabled`).
-- `/api/tts/speak` with a `book_id` must call `canRead(user, book)` first.
-  Analysis results are cached per book but every read still passes through ACL;
-  "globally effective" does NOT mean "globally readable".
-- One shared ACL layer (`visibleBooks` / `canRead`) for lists, detail, chapters,
-  covers, analysis, cast and synthesis. Never filter only in the UI. Admin CRUD
-  endpoints under `/api/admin/{books,users}` are a separate management view:
-  they must stay `requireAdmin`-gated, write audit entries, invalidate the
-  per-book analysis cache on `content_hash` change, and never alter reader ACL
-  semantics. Never add book-source/subscription fields to admin input.
-- No "custom TTS service" form, no third-party reader config generation, no
-  reader-token distribution, no import into 爱阅记 / 阅读 / 源阅读.
-- Character analysis, segmentation and alias normalization belong to a
-  **server-side** worker behind an `Analyzer` interface with an
-  `analyzer_version` cache key. No prompts, models or analysis SDKs in clients.
-  The current analyzer is the deterministic `rules-1` rule baseline; the
-  client's `multiVoiceQueue.ts` only maps server segments + per-user cast onto
-  a serial playback plan. Bump `PBS_ANALYZER_VERSION` when replacing it.
-- Legado upstream adapters (if ever) live in a separate private module, off by
-  default, and **zero references** in the open-source main repo, CI and README.
-
-## Frontend components — hard rule
-
-- Use components from the frontend libraries already adopted by this project.
-  Meet project needs through library options, composition and theming first.
-- Handwritten components are prohibited unless the adopted libraries cannot
-  meet a specific functional or visual requirement.
-
-## Workflow conventions
-
-- Reply in Chinese (中文). Code, identifiers, paths, commands and logs stay
-  verbatim.
-- Check open pull requests and remote changes before development and publishing.
-- Review contributions for privacy, licensing, regressions and CI results.
-- **Do not `git commit`** unless the user explicitly asks.
-- Toolchain: Node >= 20.9 (dev machine has Node 24 with native TS type
-  stripping, `node:sqlite`, `node:test`). `readest-reader` requires pnpm 11.1.1
-  and Rust 1.88+ for the Tauri crate; Web/PWA path does not need Rust.
+- 整体为 **AGPL-3.0-only**。保留上游版权和许可。复制新的第三方代码前，在 `NOTICE.md` 登记来源、许可、版本和版权。更新上游时同步 `client/PROVENANCE.md`，按固定版本复核三个 vendor 的许可。
+- 向远程用户提供网络交互的实例必须展示 **Source** 链接，`GET /api/capabilities` 的 `source_url` 指向对应源码。 [许可证](LICENSE) · [第三方声明](NOTICE.md)
+- 禁止提交凭据、站点 `.env`、书源及订阅、书籍与封面、字体和样本音频、模型、真实用户数据、数据库、备份、缓存或构建产物。部署模板只使用占位值。备份使用 `server/scripts/backup.mjs`，私有数据和回滚所需媒体按[部署说明](docs/deployment.md)保管。

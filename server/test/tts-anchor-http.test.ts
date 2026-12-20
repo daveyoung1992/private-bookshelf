@@ -4,7 +4,7 @@ import { createBook, createUser, parseUserInput } from '../src/admin.ts';
 import { listTtsAttemptUsage, monthlyCharsUsed } from '../src/tts/usage.ts';
 import { auth, jsonBody, startTestServer } from './helpers.ts';
 
-test('unmanaged speech supports and meters anchors alongside legacy book text', async (t) => {
+test('managed speech supports and meters anchors alongside legacy book text', async (t) => {
   const app = await startTestServer();
   t.after(() => app.close());
   app.config.ttsMonthlyCharLimit = 2;
@@ -37,6 +37,7 @@ test('unmanaged speech supports and meters anchors alongside legacy book text', 
   assert.equal(monthlyCharsUsed(app.db, user.id), 2);
   const usage = listTtsAttemptUsage(app.db, new URLSearchParams({ book_id: book.id, provider: 'mock' }));
   assert.equal(usage.summary.requests, 2);
+  assert.ok(usage.attempts.every(({ account_id }) => account_id === 'test-mock'));
   assert.equal(usage.summary.chars, 2);
   assert.equal(usage.summary.by_status.succeeded.requests, 2);
 });

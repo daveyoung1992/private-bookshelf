@@ -83,41 +83,19 @@ jobs:
       - name: Install (frozen lockfile)
         working-directory: client
         run: corepack pnpm install --frozen-lockfile
-      - name: Build the legacy Moke profile for compatibility tests
-        working-directory: client
-        run: corepack pnpm --filter @readest/readest-app build:moke-reader
       - name: Install Playwright chromium
         working-directory: client
         run: corepack pnpm exec playwright install chromium
       - run: npm ci --ignore-scripts
         working-directory: server
-      - name: Start local API and static server
-        run: |
-          cd server
-          PBS_CORS_ORIGINS=http://127.0.0.1:3001 \
-          PBS_SOURCE_URL=https://example.org/private-bookshelf \
-          PBS_TTS_ACCOUNTS_FILE="$GITHUB_WORKSPACE/client/tests/e2e/mock-voices.json" \
-          nohup node src/main.ts > /tmp/pbs-api.log 2>&1 & echo $! > /tmp/pbs-api.pid
-          cd ../client
-          READEST_READER_DIST=out nohup node scripts/serve-reader.mjs > /tmp/pbs-web.log 2>&1 & echo $! > /tmp/pbs-web.pid
-          for i in $(seq 1 30); do
-            if curl -sf http://127.0.0.1:8787/api/health > /dev/null && \
-               curl -sf http://127.0.0.1:3001/readest/ > /dev/null; then break; fi
-            sleep 1
-          done
-          curl -sf http://127.0.0.1:8787/api/health
-      - name: Run legacy own-protocol e2e scripts
-        working-directory: client
-        env:
-          PBS_E2E_CHANNEL: chromium
-        run: |
-          for f in own-protocol foliate-render analysis-cast admin-crud media-session; do
-            echo "== $f"
-            node "tests/e2e/$f.mjs"
-          done
       - name: Build the private Reader profile
         working-directory: client
         run: corepack pnpm build
+      - name: Serve static Reader for isolated browser tests
+        working-directory: client
+        run: |
+          READEST_READER_DIST=out nohup node scripts/serve-reader.mjs > /tmp/pbs-web.log 2>&1 & echo $! > /tmp/pbs-web.pid
+          curl --retry 15 --retry-connrefused --retry-delay 1 -fsS http://127.0.0.1:3001/readest/ > /dev/null
       - name: Verify private Reader and editorial publishing
         working-directory: client
         env:
@@ -159,7 +137,6 @@ jobs:
       - name: Stop local services
         if: always()
         run: |
-          kill "$(cat /tmp/pbs-api.pid)" 2>/dev/null || true
           kill "$(cat /tmp/pbs-web.pid)" 2>/dev/null || true
 
   hygiene:

@@ -79,11 +79,6 @@ test("category and metadata changes keep published content and down/up keeps rea
   }, true));
   db.prepare("INSERT INTO user_progress (user_id, book_id, chapter, position, updated_at) VALUES (?,?,1,0.5,'now')")
     .run(reader.id, book.id);
-  db.prepare("INSERT INTO user_cast VALUES (?,?,'narrator','voice',1)").run(reader.id, book.id);
-  db.prepare(`INSERT INTO analysis_jobs (id,book_id,content_hash,analyzer_version,status,requested_by,created_at)
-    VALUES ('job',?,?,'rules-1','ready',?,'now')`).run(book.id, book.contentHash, reader.id);
-  db.prepare("INSERT INTO analysis_characters VALUES (?,'narrator','Narrator','[]','unknown','')").run(book.id);
-  db.prepare("INSERT INTO analysis_segments VALUES (?,?,1,0,5,'narrator','text-hash',0)").run(book.id, chapter.id);
   db.prepare("INSERT INTO reading_files VALUES (?,'original','generated','source.txt',?)").run(book.id, book.contentHash);
 
   updateCategory(db, category.id, parseCategoryInput({ name: "Renamed" }, false));
@@ -102,8 +97,7 @@ test("category and metadata changes keep published content and down/up keeps rea
   assert.equal(readableBook(db, findUserByUsername(db, "admin")!, book.id), null);
   assert.equal(previewBookAccess(db, { user_id: reader.id }).books.find((entry) => entry.book_id === book.id)?.reason,
     "unpublished");
-  for (const table of ["analysis_jobs", "analysis_segments", "analysis_characters", "user_progress", "user_cast",
-    "allowed_books", "book_group_memberships", "reading_files"]) {
+  for (const table of ["user_progress", "allowed_books", "book_group_memberships", "reading_files"]) {
     assert.ok(db.prepare(`SELECT 1 FROM ${table} WHERE book_id = ?`).get(book.id), table);
   }
   updateBook(db, book.id, { title: "", enabled: true });

@@ -81,14 +81,6 @@ export type ProviderVoice = Voice & {
   providerVoiceId: string;
 };
 
-export type AnalysisStatus = "queued" | "running" | "ready" | "failed" | "none";
-
-export type CastBinding = {
-  characterId: string;
-  voiceId: string;
-  rate: number;
-};
-
 export type UsageRow = {
   userId: string;
   username: string;

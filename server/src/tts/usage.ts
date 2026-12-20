@@ -1,14 +1,10 @@
-import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import type { UsageRow } from '../types.ts';
-import { TtsProviderError } from './provider.ts';
 import {
-  finishTtsAttempt, insertTtsAttempt, quotaTime, TTS_ATTEMPT_BUDGETS, TTS_ATTEMPT_SOURCES, TTS_ATTEMPT_STATUSES,
-  type AttemptStatus, type TtsAttemptBudget, type TtsAttemptSource, type TtsUsageAttempt,
+  quotaTime, TTS_ATTEMPT_BUDGETS, TTS_ATTEMPT_SOURCES, TTS_ATTEMPT_STATUSES,
+  type AttemptStatus, type TtsUsageAttempt,
 } from './tts-quota.ts';
 
-import { withImmediateTransaction } from '../db.ts';
-import { reservePersonalUsage } from './personal-usage.ts';
 export { monthlyCharsUsed, recordUsage } from './personal-usage.ts';
 
 export function usageReport(db: DatabaseSync): UsageRow[] {
@@ -187,42 +183,4 @@ export function listTtsAttemptUsage(db: DatabaseSync, params = new URLSearchPara
   };
   // Usage queries are strictly read-only. Expired reservations are maintained by dispatch/maintenance jobs.
   return read();
-}
-
-/** Legacy routing uses the same ledger after HTTP input and provider preflight have passed. */
-export async function trackUnmanagedTtsAttempt<T>(db: DatabaseSync, attempt: {
-  provider: string; voiceId: string; bookId: string | null; userId: string; chars: number; signal?: AbortSignal;
-  source?: TtsAttemptSource; budget?: TtsAttemptBudget; personalLimit?: number;
-}, run: () => Promise<T>): Promise<T> {
-  attempt.signal?.throwIfAborted();
-  const id = randomUUID();
-  withImmediateTransaction(db, () => {
-    const now = Date.now();
-    insertTtsAttempt(db, { ...attempt, id, accountId: `legacy:${attempt.provider}`, groupId: null,
-      source: attempt.source ?? 'immediate', budget: attempt.budget ?? 'personal' }, now, true);
-    if (attempt.personalLimit !== undefined && !reservePersonalUsage(db, id, attempt.personalLimit, now)) {
-      throw new TtsUsageError('quota', 429);
-    }
-  });
-  let result: T;
-  try {
-    result = await run();
-  } catch (failure) {
-    const error = failure instanceof TtsProviderError ? failure : undefined;
-    // The legacy adapters use ordinary errors for format and Qwen length checks. Transport
-    // failures are typed, with caller cancellation handled separately after dispatch.
-    if (!error && !attempt.signal?.aborted && failure instanceof Error &&
-        (failure.message.startsWith('unsupported format') ||
-          (attempt.provider === 'mock' && failure.message.startsWith('format ') && failure.message.endsWith(' requires a real provider')) ||
-          (attempt.provider === 'qwen' && failure.message === 'Qwen text exceeds 240 characters'))) {
-      db.prepare("DELETE FROM managed_tts_attempts WHERE id = ? AND status = 'pending'").run(id);
-      throw failure;
-    }
-    const uncertain = !error || error.uncertain || error.code === 'timeout' || error.code === 'invalid_output';
-    const code = error?.code ?? (attempt.signal?.aborted ? 'canceled' : 'unavailable');
-    finishTtsAttempt(db, id, uncertain ? 'uncertain' : 'rejected', code, Date.now());
-    throw failure;
-  }
-  finishTtsAttempt(db, id, 'succeeded', null, Date.now());
-  return result;
 }

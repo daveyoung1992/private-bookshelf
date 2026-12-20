@@ -26,9 +26,6 @@ export const AUDIT_ACTIONS = {
   bookDenied: "book.denied",
   speak: "tts.speak",
   speakDenied: "tts.denied",
-  castUpdate: "cast.update",
-  analysisEnsure: "analysis.ensure",
-  analysisRetry: "analysis.retry",
   usageRead: "usage.read",
   auditRead: "audit.read",
 } as const;

@@ -7,8 +7,7 @@ import { test } from 'node:test';
 import { AiJobError, AiJobs, type AiChapterInput, type AiJobOptions, type AiJobSettings, type AiJobStatus } from '../src/analysis/ai-jobs.ts';
 import { AiSettings } from '../src/analysis/ai-settings.ts';
 import { AiProviderError, analyzeChapter, deferAiAccount } from '../src/analysis/ai-provider.ts';
-import { RulesAnalyzer, analysisResult } from '../src/analysis/analyzer.ts';
-import { AnalysisWorker } from '../src/analysis/worker.ts';
+import { updateBook } from '../src/admin.ts';
 import { loadConfig } from '../src/config.ts';
 import { createDatabase, listBooks } from '../src/db.ts';
 import { ProviderConfigStore } from '../src/provider-config-store.ts';
@@ -61,16 +60,14 @@ const usage = { input_tokens: 8, output_tokens: 2, total_tokens: 10, calls: 1 };
 test('AI jobs checkpoint chapters in order and retry just the unfinished chapter', async (t) => {
   const calls: number[] = [];
   let fail = true;
-  const { db, book, jobs, state, close } = fixture({ async analyzeChapter(input) {
+  const { book, jobs, state, close } = fixture({ async analyzeChapter(input) {
     calls.push(input.chapter.ordinal);
     assert.equal(input.model.modelId, fail ? 'model' : 'new-model');
     if (input.chapter.ordinal === 2 && fail) throw { code: 'untrusted-provider-data', message: 'raw payload' };
     return { ...grounded(input), usage };
   } });
   t.after(close);
-  const readerWorker = new AnalysisWorker(db, new RulesAnalyzer());
-  await readerWorker.ensure(book.id, 'reader');
-  const existing = analysisResult(db, book.id);
+  assert.equal(jobs.getCastAnalysis(book.id), null);
   const job = jobs.start(book.id, 'admin');
   assert.equal(jobs.start(book.id, 'another-admin').id, job.id);
   assert.equal(job.status, 'queued');
@@ -95,7 +92,9 @@ test('AI jobs checkpoint chapters in order and retry just the unfinished chapter
   assert.deepEqual(calls, [1, 2, 2]);
   assert.deepEqual(jobs.usage('account', '2000-01-01T00:00:00.000Z', 'model'), usage);
   assert.deepEqual(jobs.usage('new-default', '2000-01-01T00:00:00.000Z', 'new-model'), usage);
-  assert.deepEqual(analysisResult(db, book.id), existing);
+  const cast = jobs.getCastAnalysis(book.id)!;
+  assert.equal(cast.roleSource.jobId, job.id);
+  assert.deepEqual(cast.completedChapterIds, afterRetry.chapters.map(chapter => chapter.chapterId));
 });
 
 test('three unchanged status reads over a thousand chapters never load candidates, and result pages share a merge', (t) => {
@@ -827,6 +826,22 @@ test('an unlisted book supports deferred scheduling and publication through a sm
   assert.deepEqual(revision.dialogue.map(({ characterId }) => characterId), [null, target.id]);
   const observations = jobs.result(job.id)!.chapters.flatMap((chapter) => chapter.characters);
   assert.deepEqual(observations.map(({ gender, confidence }) => [gender, confidence]), [['female', 0.8], ['male', 0.5]]);
+});
+
+test('only the current book content can supply AI results to shared cast', async (t) => {
+  const { db, book, jobs, close } = fixture({ async analyzeChapter(input) { return grounded(input); } });
+  t.after(close);
+  const first = jobs.start(book.id, 'admin');
+  await waitFor(jobs, first.id, 'ready');
+  updateBook(db, book.id, { title: '新书名' });
+  assert.equal(jobs.getCastAnalysis(book.id)?.roleSource.jobId, first.id);
+  updateBook(db, book.id, { title: '', chapters: [{ title: '新章节', text: '林青说：“到了。”' }] });
+  assert.equal(jobs.get(first.id)?.current, false);
+  assert.equal(jobs.getCastAnalysis(book.id), null);
+  const next = jobs.start(book.id, 'admin');
+  await waitFor(jobs, next.id, 'ready');
+  assert.notEqual(next.id, first.id);
+  assert.equal(jobs.getCastAnalysis(book.id)?.roleSource.jobId, next.id);
 });
 
 test('a late provider result for an old content version cannot write a checkpoint', async (t) => {

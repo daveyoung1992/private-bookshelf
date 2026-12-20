@@ -8,8 +8,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { buildSineWav } from '../src/tts/wav.ts';
-import { monthlyCharsUsed, recordUsage, trackUnmanagedTtsAttempt } from '../src/tts/usage.ts';
-import { TtsQuota, finishTtsAttempt, recoverExpiredTtsReservations } from '../src/tts/tts-quota.ts';
+import { DEFAULT_FORMAT } from '../src/tts/formats.ts';
+import { ManagedTtsRouter } from '../src/tts/managed-router.ts';
+import { ManagedTtsSettings } from '../src/tts/managed-settings.ts';
+import { monthlyCharsUsed, recordUsage } from '../src/tts/usage.ts';
+import { TTS_RESERVATION_MS } from '../src/tts/tts-quota.ts';
 import { auth, jsonBody, startTestServer } from './helpers.ts';
 
 const preview = '这是私有书架的语音试听。';
@@ -17,39 +20,58 @@ const preview = '这是私有书架的语音试听。';
 test('monthly totals sum providers, isolate users and preserve the UTC dispatch month across reopen', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'pbs-personal-'));
   const file = join(dir, 'state.db');
-  const db = new DatabaseSync(file);
-  t.after(() => { db.close(); rmSync(dir, { recursive: true, force: true }); });
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  using db = new DatabaseSync(file);
   db.exec(`CREATE TABLE tts_usage(user_id TEXT, provider TEXT, month TEXT, chars INTEGER, requests INTEGER,
     PRIMARY KEY(user_id,provider,month))`);
-  new TtsQuota(db);
   const december = new Date('2025-12-31T23:59:59Z');
+  const january = new Date('2026-01-01T00:00:00Z');
   recordUsage(db, 'a', 'fish', 600, december);
   recordUsage(db, 'a', 'azure', 500, december);
   recordUsage(db, 'b', 'fish', 999, december);
   assert.equal(monthlyCharsUsed(db, 'a', december), 1100);
-  assert.equal(monthlyCharsUsed(db, 'a', new Date('2026-01-01T00:00:00Z')), 0);
-  const ticket = { userId: 'reader', voiceId: 'v', bookId: null, provider: 'mock', chars: 80, personalLimit: 100 };
+  assert.equal(monthlyCharsUsed(db, 'a', january), 0);
+
+  const env = { PBS_TTS_ACCOUNTS: JSON.stringify([{
+    id: 'local', label: 'Local', provider: 'mock', local: true, max_parallel: 2,
+    voices: [{ id: 'voice', label: 'Voice', language: 'zh-CN', gender: 'neutral', provider_voice_id: 'mock' }],
+  }]) };
+  const ticket = { userId: 'reader', voiceId: 'voice', bookId: null, text: '甲'.repeat(80),
+    format: DEFAULT_FORMAT, rate: 1, personalLimit: 100 };
+  let now = december.getTime();
+  let sends = 0;
+  const makeRouter = (connection: DatabaseSync, wait?: Promise<void>) =>
+    new ManagedTtsRouter(connection, new ManagedTtsSettings(connection, env), {
+      now: () => now,
+      async synthesize() {
+        sends++;
+        await wait;
+        return { audio: Buffer.from('audio'), contentType: 'audio/x-wav', provider: 'mock' };
+      },
+    });
   const release = Promise.withResolvers<void>();
-  const pending = trackUnmanagedTtsAttempt(db, ticket, () => release.promise);
-  const other = new DatabaseSync(file);
-  t.after(() => other.close());
-  new TtsQuota(other);
-  const id = String(other.prepare('SELECT id FROM managed_tts_attempts').get()?.id);
-  await assert.rejects(trackUnmanagedTtsAttempt(other, ticket, async () => assert.fail('duplicate dispatch')), { status: 429 });
-  other.prepare("UPDATE managed_tts_attempts SET personal_month='2025-12' WHERE id=?").run(id);
+  const pending = makeRouter(db, release.promise).speak(ticket);
+  using other = new DatabaseSync(file);
+  const router = makeRouter(other);
+  await assert.rejects(router.speak(ticket), { code: 'quota' });
+  assert.equal(sends, 1);
+  assert.equal(router.listUsage().summary.requests, 1);
   release.resolve();
-  await pending;
-  finishTtsAttempt(other, id, 'succeeded', null, Date.now());
+  const { attemptId } = await pending;
+  assert.ok(attemptId);
+  now = january.getTime();
   assert.equal(monthlyCharsUsed(other, 'reader', december), 80);
-  other.prepare('DELETE FROM tts_usage').run();
+  assert.equal(monthlyCharsUsed(other, 'reader', january), 0);
+
   const lost = Promise.withResolvers<void>();
-  const interrupted = trackUnmanagedTtsAttempt(db, ticket, () => lost.promise);
-  other.prepare("UPDATE managed_tts_attempts SET lease_until=1 WHERE status='pending'").run();
-  recoverExpiredTtsReservations(other, Date.now());
-  await trackUnmanagedTtsAttempt(other, ticket, async () => true);
+  const interrupted = makeRouter(db, lost.promise).speak(ticket);
+  now += TTS_RESERVATION_MS;
+  await router.speak(ticket);
+  assert.equal(router.listUsage().summary.by_status.uncertain.requests, 1);
   lost.reject(new Error('disconnected'));
-  await assert.rejects(interrupted, /disconnected/);
-  assert.equal(monthlyCharsUsed(db, 'reader'), 80);
+  await assert.rejects(interrupted, { code: 'unavailable' });
+  assert.equal(monthlyCharsUsed(db, 'reader', january), 80);
+  assert.equal(monthlyCharsUsed(db, 'reader', december), 80);
 });
 
 for (const mode of ['concurrent', 'logout', 'demote'] as const) {

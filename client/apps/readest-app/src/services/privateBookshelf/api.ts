@@ -16,11 +16,11 @@ import { clearSession, loadSession, saveSession, type Session } from './session'
 import { isRetryableStatus, isSafeToRetry, withRetry } from './retry';
 import { PCM_STREAM_FORMAT } from './types';
 import type {
-  AnalysisResult, Book, Capabilities, CastBinding, Chapter, ChapterRef,
+  Book, Capabilities, Chapter, ChapterRef,
   AccessPreview, AccessSettings, AdminBook, AdminBookContent, AdminUser, BookCategory, BookDeletionInput, BookGroup, CleanupProfile, CleanupProfileInput,
-  AiAccount, AiAccountConfig, AiAccountConfigInput, AiBookPolicy, AiCatalogAccount, AiJob, AiJobAction, AiJobDetail, AiModel, AiModelInput, AiProbe, AiRevision, AiSettings, AiUsageCall, AiUsageCallsPage,
+  AiAccount, AiAccountConfig, AiAccountConfigInput, AiCatalogAccount, AiCharacter, AiJob, AiJobAction, AiModelInput, AiProbe, AiResult, AiRevision, AiRevisionEntry, AiSettings, AiUsageCall, AiUsageCallsPage,
   AudioCleanupResult, AudioInventoryItem, AudioJob, AudioJobAction, AudioJobScope, AudioStorage, AuditFilters, AuditPage,
-  BookAudioPage, BookCastActivity, BookCastAdmin, BookCastAvailability, BookCastBindingInput, BookCastDraftInput, BookCastPlan, BookCastPlanInput, BookCastRangeInput, BookCastRegeneration,
+  BookCastActivity, BookCastAdmin, BookCastAvailability, BookCastBindingInput, BookCastDraftInput, BookCastPlan, BookCastPlanInput, BookCastRangeInput,
   EpubImportPreview, ImportedBook, ProviderUsageConfig, ProviderUsageConfigInput, ProviderUsageSnapshot,
   PublicUser, ReaderStatePatch, ReaderStateSnapshot, SpeakOptions, SpeechPlan, SpeechPlanInput, TxtCleanupRule, TxtImportPreview, TxtPreviewSettings, Voice,
   TtsAccount, TtsAccountConfig, TtsAccountConfigInput, TtsManagedUsage, TtsVisibility, TtsVoiceConfigInput, TtsVoiceCreate, TtsVoiceGroup, TtsVoiceGroupDraft,
@@ -366,11 +366,6 @@ export class PrivateBookshelfApi {
     return updated;
   }
 
-  /** Public liveness probe; contains no config or provider detail. */
-  health(): Promise<{ status: string; api_version: string; analyzer_version: string }> {
-    return this.request('/api/health', {}, false);
-  }
-
   async logout(): Promise<void> {
     const session = this.getSession();
     if (!session) return;
@@ -540,35 +535,6 @@ export class PrivateBookshelfApi {
     };
   }
 
-  async ensureAnalysis(bookId: string): Promise<{ status: string; job_id: string }> {
-    return this.request(`/api/books/${encodeURIComponent(bookId)}/analysis:ensure`, {
-      method: 'POST', body: '{}',
-    });
-  }
-
-  analysis(bookId: string): Promise<AnalysisResult> {
-    return this.request(`/api/books/${encodeURIComponent(bookId)}/analysis`);
-  }
-
-  async analysisStatus(bookId: string): Promise<{ status: string }> {
-    return this.request(`/api/books/${encodeURIComponent(bookId)}/analysis/status`);
-  }
-
-  async getCast(bookId: string): Promise<CastBinding[]> {
-    return (await this.request<{ cast: CastBinding[] }>(
-      `/api/me/books/${encodeURIComponent(bookId)}/cast`,
-    )).cast;
-  }
-
-  async putCast(bookId: string, cast: CastBinding[]): Promise<CastBinding[]> {
-    return (await this.request<{ cast: CastBinding[] }>(
-      `/api/me/books/${encodeURIComponent(bookId)}/cast`,
-      { method: 'PUT', body: JSON.stringify({ cast: cast.map((item) => ({
-        character_id: item.characterId, voice_id: item.voiceId, rate: item.rate,
-      })) }) },
-    )).cast;
-  }
-
   // --- Admin-only management (original requirements 1 & 2) -----------------
   // All writes require an admin session; the server enforces it even if a
   // non-admin calls these methods. No book-source or subscription data here.
@@ -682,11 +648,6 @@ export class PrivateBookshelfApi {
     await this.request(`/api/admin/epub-imports/${encodeURIComponent(id)}`, { method: 'DELETE', redirect: 'error' });
   }
 
-  async adminProviderUsage(kind: 'ai' | 'tts', id: string): Promise<ProviderUsageSnapshot> {
-    const path = `/api/admin/usage/${kind}/${encodeURIComponent(id)}`;
-    return (await this.request<{ usage: ProviderUsageSnapshot }>(path, { cache: 'no-store' })).usage;
-  }
-
   async adminRefreshProviderUsage(kind: 'ai' | 'tts', id: string): Promise<ProviderUsageSnapshot> {
     return (await this.request<{ usage: ProviderUsageSnapshot }>(`/api/admin/usage/${kind}/${encodeURIComponent(id)}/refresh`, {
       method: 'POST', redirect: 'error',
@@ -736,34 +697,10 @@ export class PrivateBookshelfApi {
     })).config;
   }
 
-  async adminAiAvailableModels(id: string, signal?: AbortSignal): Promise<Pick<AiModel, 'id' | 'label'>[]> {
-    return (await this.request<{ models: Pick<AiModel, 'id' | 'label'>[] }>(
-      `/api/admin/ai/accounts/${encodeURIComponent(id)}/available-models`, { signal, cache: 'no-store', redirect: 'error' },
-    )).models;
-  }
-
-  async adminCreateAiModel(id: string, input: Omit<AiModel, 'enabled'>): Promise<AiModel> {
-    return (await this.request<{ model: AiModel }>(`/api/admin/ai/accounts/${encodeURIComponent(id)}/models`, {
-      method: 'POST', body: JSON.stringify(input),
-    })).model;
-  }
-
-  async adminSaveAiModelConfig(id: string, modelId: string, input: Pick<AiModel, 'label' | 'structured'> & { id?: string }): Promise<AiModel> {
-    return (await this.request<{ model: AiModel }>(`/api/admin/ai/accounts/${encodeURIComponent(id)}/models/${encodeURIComponent(modelId)}/config`, {
-      method: 'PUT', body: JSON.stringify(input),
-    })).model;
-  }
-
   async adminUpdateAiAccount(id: string, input: { enabled: boolean }): Promise<AiAccount> {
     return (await this.request<{ account: AiAccount }>(`/api/admin/ai/accounts/${encodeURIComponent(id)}`, {
       method: 'PUT', body: JSON.stringify(input),
     })).account;
-  }
-
-  async adminUpdateAiModel(accountId: string, modelId: string, input: { enabled: boolean }): Promise<AiModel> {
-    return (await this.request<{ model: AiModel }>(`/api/admin/ai/accounts/${encodeURIComponent(accountId)}/models/${encodeURIComponent(modelId)}`, {
-      method: 'PUT', body: JSON.stringify(input),
-    })).model;
   }
 
   async adminTestAiAccount(id: string): Promise<AiProbe> {
@@ -787,16 +724,6 @@ export class PrivateBookshelfApi {
     });
   }
 
-  async adminBookAiPolicy(bookId: string): Promise<AiBookPolicy> {
-    return (await this.request<{ policy: AiBookPolicy }>(`/api/admin/ai/books/${encodeURIComponent(bookId)}/policy`)).policy;
-  }
-
-  async adminSaveBookAiPolicy(bookId: string, input: { allowed_account_ids: string[] }): Promise<AiBookPolicy> {
-    return (await this.request<{ policy: AiBookPolicy }>(`/api/admin/ai/books/${encodeURIComponent(bookId)}/policy`, {
-      method: 'PUT', body: JSON.stringify(input),
-    })).policy;
-  }
-
   async adminAiJobs(bookId?: string, signal?: AbortSignal): Promise<AiJob[]> {
     return (await this.request<{ jobs: AiJob[] }>('/api/admin/ai/jobs', { cache: 'no-store', signal }, true, false, { book_id: bookId })).jobs;
   }
@@ -805,10 +732,6 @@ export class PrivateBookshelfApi {
     return (await this.request<{ job: AiJob }>('/api/admin/ai/jobs', {
       method: 'POST', body: JSON.stringify({ book_id: bookId }),
     })).job;
-  }
-
-  adminAiJob(id: string, signal?: AbortSignal): Promise<AiJobDetail> {
-    return this.request(`/api/admin/ai/jobs/${encodeURIComponent(id)}`, { cache: 'no-store', signal });
   }
 
   adminAiJobStatus(id: string, signal?: AbortSignal): Promise<{
@@ -821,17 +744,17 @@ export class PrivateBookshelfApi {
   adminAiJobPage(id: string, page: number, character?: string, signal?: AbortSignal): Promise<
     Pick<Awaited<ReturnType<PrivateBookshelfApi['adminAiJobReview']>>, 'chapters' | 'revision' | 'publishedRevision' | 'resultVersion'> & {
       page: number; pageSize: number; dialogueCount: number;
-      characters: Pick<AiJobDetail['candidate']['characters'][number], 'id' | 'name'>[];
-      character: AiJobDetail['candidate']['characters'][number] | null;
-      dialogue: AiJobDetail['candidate']['dialogue'];
+      characters: Pick<AiCharacter, 'id' | 'name'>[];
+      character: AiCharacter | null;
+      dialogue: AiResult['dialogue'];
     }> {
     return this.request(`/api/admin/ai/jobs/${encodeURIComponent(id)}`, { cache: 'no-store', signal }, true, false,
       { view: 'page', page: String(page), character });
   }
 
   adminAiJobReview(id: string, signal?: AbortSignal): Promise<{
-    result: AiJobDetail['candidate']; chapters: AiJobDetail['chapters']; resultVersion: string;
-    revision: AiJobDetail['revisions'][number] | null; publishedRevision: AiJobDetail['revisions'][number] | null;
+    result: AiResult; chapters: { chapterId: string; ordinal: number; title?: string }[]; resultVersion: string;
+    revision: AiRevisionEntry | null; publishedRevision: AiRevisionEntry | null;
   }> {
     return this.request(`/api/admin/ai/jobs/${encodeURIComponent(id)}`, { cache: 'no-store', signal }, true, false, { view: 'review' });
   }
@@ -1105,28 +1028,9 @@ export class PrivateBookshelfApi {
     });
   }
 
-  adminBookAudio(bookId: string, { page, status, signal }: {
-    page?: number; status?: string; signal?: AbortSignal;
-  } = {}): Promise<BookAudioPage> {
-    return this.request(`/api/admin/tts/books/${encodeURIComponent(bookId)}/audio`, { signal, cache: 'no-store' },
-      true, false, { page: page === undefined ? undefined : String(page), status });
-  }
-
-  adminQueueBookCastRegeneration(bookId: string, scope: BookCastRegeneration & { expected_cast_revision_id: string }): Promise<{ job_id: string }> {
-    return this.request(`/api/admin/tts/books/${encodeURIComponent(bookId)}/cast/regeneration`, {
-      method: 'POST', body: JSON.stringify({ ...scope, confirm: true }), redirect: 'error',
-    });
-  }
-
   adminSaveBookCast(bookId: string, input: BookCastDraftInput, publish = false): Promise<BookCastAdmin> {
     return this.request(`/api/admin/tts/books/${encodeURIComponent(bookId)}/cast`, {
       method: 'PUT', body: JSON.stringify({ ...input, publish }),
-    });
-  }
-
-  adminRegenerateBookCast(bookId: string, scope: BookCastRegeneration): Promise<BookCastAdmin> {
-    return this.request(`/api/admin/tts/books/${encodeURIComponent(bookId)}/cast/regenerate`, {
-      method: 'POST', body: JSON.stringify(scope),
     });
   }
 
@@ -1450,10 +1354,6 @@ export class PrivateBookshelfApi {
     });
   }
 
-  async adminDisableBook(id: string): Promise<void> {
-    await this.request(`/api/admin/books/${encodeURIComponent(id)}`, { method: 'DELETE' });
-  }
-
   async adminUsers(signal?: AbortSignal): Promise<AdminUser[]> {
     return (await this.request<{ users: AdminUser[] }>('/api/admin/users', { cache: 'no-store', signal })).users;
   }
@@ -1517,13 +1417,6 @@ export class PrivateBookshelfApi {
     );
   }
 
-  async getProgress(id: string, signal: AbortSignal): Promise<ReadingProgress | null> {
-    const { progress } = await this.request<{ progress: ReadingProgress | null }>(
-      `/api/me/books/${encodeURIComponent(id)}/progress`, { signal, cache: 'no-store', redirect: 'error' },
-    );
-    return progress;
-  }
-
   async saveReaderState(id: string, contentVersion: string | null, patch: ReaderStatePatch, signal?: AbortSignal): Promise<ReaderStateSnapshot> {
     const body = JSON.stringify({ ...patch, content_version: patch.bookmarks ? contentVersion : undefined });
     const result = await this.request<{ state: ReaderStateSnapshot }>(
@@ -1538,13 +1431,6 @@ export class PrivateBookshelfApi {
     return this.request<{ ok: true }>(
       `/api/me/books/${encodeURIComponent(id)}/progress`,
       { method: 'PUT', body: JSON.stringify(progress), signal, keepalive: true, redirect: 'error' },
-    );
-  }
-
-  async putProgress(bookId: string, chapter: number, position: number): Promise<void> {
-    await this.request(
-      `/api/me/books/${encodeURIComponent(bookId)}/progress`,
-      { method: 'PUT', body: JSON.stringify({ chapter, position }) },
     );
   }
 }

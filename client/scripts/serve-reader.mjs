@@ -52,16 +52,10 @@ const server = createServer(async (request, response) => {
     replyError(response, 400, 'Bad request');
     return;
   }
-  // Private Bookshelf fork: the shelf page is the default entry. The upstream
-  // embedded Reader remains available at /readest/reader for Step 3 wiring.
   if (pathname === '/readest' || pathname === '/readest/') {
     pathname = '/readest/index.html';
   } else if (pathname === '/readest/reader' || pathname === '/readest/reader/') {
     pathname = '/readest/reader.html';
-  } else if (pathname === '/readest/read') {
-    pathname = '/readest/read.html';
-  } else if (pathname === '/readest/cast') {
-    pathname = '/readest/cast.html';
   } else if (pathname === '/readest/admin') {
     pathname = '/readest/admin.html';
   }

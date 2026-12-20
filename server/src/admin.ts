@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { publicUser, revokeUserSessions } from "./auth.ts";
-import { findUserById, getAdminBook, hashPassword, legacyAccessScope, legacyAgeLimit, withImmediateTransaction } from "./db.ts";
+import { cleanLegacyBookData, findUserById, getAdminBook, hashPassword, legacyAccessScope, legacyAgeLimit, withImmediateTransaction } from "./db.ts";
 import type { AccessScope, Book, Policy, Role, User } from "./types.ts";
 
 /** Admin-side mutations. All callers must pass `requireAdmin` first. */
@@ -213,9 +213,7 @@ export function disableBook(db: DatabaseSync, id: string): void {
 
 export function replaceBookChapters(db: DatabaseSync, bookId: string, chapters: Array<{ title: string; text: string }>): void {
   writeChapters(db, bookId, chapters);
-  db.prepare("DELETE FROM analysis_jobs WHERE book_id = ?").run(bookId);
-  db.prepare("DELETE FROM analysis_characters WHERE book_id = ?").run(bookId);
-  db.prepare("DELETE FROM analysis_segments WHERE book_id = ?").run(bookId);
+  cleanLegacyBookData(db, bookId, 'replace-chapters');
 }
 
 export function sameChapterText(a: ReadonlyArray<{ title: string; text: string }>, b: typeof a): boolean {

@@ -19,6 +19,10 @@ test('startup removes both legacy cast suggestion cache schemas and preserves bo
   const directory = mkdtempSync(join(tmpdir(), 'pbs-retired-cast-cache-'));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const { db } = app;
+  db.exec(`CREATE TABLE user_cast (user_id TEXT, book_id TEXT, character_id TEXT, voice_id TEXT, rate REAL,
+    PRIMARY KEY (user_id, book_id, character_id));
+    CREATE TABLE analysis_characters (book_id TEXT, character_id TEXT, display_name TEXT, aliases TEXT,
+      gender_hint TEXT, description TEXT, PRIMARY KEY (book_id, character_id));`);
   assert.equal(db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'ai_cast_suggestions'").get(), undefined);
   const book = createBook(db, { title: '保留的书籍', chapters: [{ title: '开头', text: '灯亮了。' }] });
   const reader = createUser(db, parseUserInput({ username: 'migration-reader', [rejectionField]: 'local-migration-reader',
@@ -65,6 +69,10 @@ test('permanent removal checks permission and current identity, then removes onl
   const app = await startTestServer();
   t.after(() => app.close());
   const { db, config } = app;
+  db.exec(`CREATE TABLE user_cast (user_id TEXT, book_id TEXT, character_id TEXT, voice_id TEXT, rate REAL,
+    PRIMARY KEY (user_id, book_id, character_id));
+    CREATE TABLE analysis_characters (book_id TEXT, character_id TEXT, display_name TEXT, aliases TEXT,
+      gender_hint TEXT, description TEXT, PRIMARY KEY (book_id, character_id));`);
   const admin = await app.login(config.adminUsername, config.adminPassword);
   const book = createBook(db, { title: '等待删除 · 第一册', chapters: [{ title: '船站', text: '潮汐退了。' }] });
   const survivor = createBook(db, { title: '继续保留 · 第二册', chapters: [{ title: '灯火', text: '一路平安。' }] });

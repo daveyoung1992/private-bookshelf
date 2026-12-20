@@ -68,8 +68,6 @@ test("create/update/disable a book; ACL still gates chapter reads", async () => 
   assert.ok(!kidBooks.books.some((b) => b.id === book.id));
   assert.equal((await app.request(`/api/books/${book.id}/chapters/1`, auth(kidToken))).status, 404);
 
-  // Editing chapters invalidates the analysis cache key.
-  await app.request(`/api/books/${book.id}/analysis:ensure`, auth(adminToken, jsonBody({})));
   const beforeHash = (app.db.prepare("SELECT content_hash FROM books WHERE id = ?").get(book.id) as { content_hash: string }).content_hash;
   const updated = await app.request(`/api/admin/books/${book.id}`, auth(adminToken, jsonBody({
     title: "管理测试书", chapters: [{ title: "第一章", text: "完全不同的新正文。" }],
@@ -77,7 +75,6 @@ test("create/update/disable a book; ACL still gates chapter reads", async () => 
   assert.equal(updated.status, 200);
   const afterHash = (app.db.prepare("SELECT content_hash FROM books WHERE id = ?").get(book.id) as { content_hash: string }).content_hash;
   assert.notEqual(afterHash, beforeHash);
-  assert.equal((app.db.prepare("SELECT COUNT(*) AS n FROM analysis_jobs WHERE book_id = ?").get(book.id) as { n: number }).n, 0);
   const text = (await (await app.request(`/api/books/${book.id}/chapters/1`, auth(adminToken))).json()) as { chapter: { text: string } };
   assert.match(text.chapter.text, /完全不同的新正文/);
 
@@ -227,8 +224,8 @@ test("management preview and existing reader routes reflect group revocation imm
   assert.equal((await app.request(`${bookPath}/file`, auth(token))).status, 200);
   assert.equal((await callAdmin(`/book-groups/${group.id}`, { method: "DELETE" })).status, 200);
   assert.equal(await preview(), false);
-  for (const path of [bookPath, `${bookPath}/file`, `${bookPath}/chapters/1`, `${bookPath}/analysis`,
-    `/api/me/books/${book.id}/cast`, `/api/me/books/${book.id}/progress`]) {
+  for (const path of [bookPath, `${bookPath}/file`, `${bookPath}/chapters/1`, `${bookPath}/book-cast`,
+    `${bookPath}/cast/prepare?chapter_ordinal=1`, `/api/me/books/${book.id}/progress`]) {
     assert.equal((await app.request(path, auth(token))).status, 404, path);
   }
   const tts = jsonBody({ book_id: book.id, text: "正文。", voice_id: "zh-neutral-1" });

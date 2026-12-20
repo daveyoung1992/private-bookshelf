@@ -6,7 +6,6 @@
   "scripts": {
     "dev:reader": "dotenv -e .env.private-bookshelf -- next dev --turbo -p 3001",
     "build:reader": "pnpm setup-vendors && dotenv -e .env.private-bookshelf -- next build --webpack",
-    "build:moke-reader": "pnpm setup-vendors && dotenv -e .env.moke-reader -- next build --webpack",
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
     "lint": "biome lint src next.config.mjs vitest.config.mts",

@@ -354,7 +354,6 @@ export type BookCastBindingInput = {
   character_id: string | null;
   voice_id: string | null;
 };
-export type BookCastRegeneration = { start: number; end: number; character_id?: string | null };
 export type BookAudioChapter = {
   chapter_ordinal: number; title: string; status: 'empty' | 'partial' | 'complete' | 'reclaimed' | 'failed';
   segments: number; expected_segments: number | null; bytes: number;
@@ -489,34 +488,6 @@ export type Capabilities = {
   };
 };
 
-export type AnalysisResult = {
-  status: 'queued' | 'running' | 'ready' | 'failed' | 'none';
-  analyzer_version: string;
-  error: string | null;
-  characters: Array<{
-    characterId: string;
-    displayName: string;
-    aliases: string[];
-    genderHint: string;
-    description: string;
-  }>;
-  segments: Array<{
-    chapterId: string;
-    ordinal: number;
-    startOffset: number;
-    endOffset: number;
-    characterId: string | null;
-    textHash: string;
-    isDialogue: boolean;
-  }>;
-};
-
-export type CastBinding = {
-  characterId: string;
-  voiceId: string;
-  rate: number;
-};
-
 export type AiSelection = { account_id: string; model_id: string };
 export type AiModelInput = AiSelection & { enabled: boolean };
 export type AiModelState = AiModelInput & { cooldown_until: string | null; reason: string | null; active: boolean };
@@ -554,7 +525,6 @@ export type AiAccount = {
   last_test: AiProbe | null;
   usage: { quota: 'unknown'; balance: 'unknown'; recorded?: AiUsageRow[]; official?: ProviderUsageSnapshot };
 };
-export type AiBookPolicy = { book_id: string; allowed_account_ids: string[] };
 export type AiJobStatus = 'queued' | 'running' | 'paused' | 'waiting_quota' | 'ready' | 'failed' | 'canceled';
 export type AiJobAction = 'pause' | 'resume' | 'cancel' | 'retry';
 export type AiJob = {
@@ -575,14 +545,6 @@ export type AiDialogue = AiEvidence & { characterId: string | null };
 export type AiResult = { characters: AiCharacter[]; dialogue: AiDialogue[] };
 export type AiRevisionEntry = { id: string; baseRevisionId: string | null; userId: string; createdAt: string; published: boolean; note: string | null };
 export type AiRevision = AiResult & AiRevisionEntry;
-export type AiJobDetail = {
-  job: AiJob;
-  chapters: { chapterId: string; ordinal: number; title?: string }[];
-  candidate: AiResult;
-  revision: AiRevision | null;
-  revisions: AiRevisionEntry[];
-  publishedRevisionId: string | null;
-};
 
 /** Half-open UTF-16 offsets into the server's chapter text or title. */
 type SpeechRange = { chapter_ordinal: number; source: 'text' | 'heading'; start: number; end: number };

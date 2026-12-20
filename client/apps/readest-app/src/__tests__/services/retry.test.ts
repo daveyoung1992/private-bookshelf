@@ -1,8 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
 import { isRetryableStatus, isSafeToRetry, withRetry } from '@/services/privateBookshelf/retry';
-import {
-  attachMediaSession, mediaSessionAvailable, setPlaybackState, updateMediaMetadata,
-} from '@/services/privateBookshelf/mediaSession';
 
 describe('retry policy', () => {
   it('retries only idempotent requests and only retryable statuses', () => {
@@ -46,18 +43,5 @@ describe('retry policy', () => {
     controller.abort();
     await expect(withRetry(vi.fn(), { path: '/api/books', method: 'GET', signal: controller.signal }))
       .rejects.toThrow('aborted');
-  });
-});
-
-describe('media session', () => {
-  it('is feature-detected and degrades to no-ops without support', () => {
-    // jsdom has no navigator.mediaSession.
-    if (mediaSessionAvailable()) return;
-    expect(() => updateMediaMetadata({ title: '章节' })).not.toThrow();
-    expect(() => setPlaybackState('playing')).not.toThrow();
-    const audio = new Audio();
-    const dispose = attachMediaSession(audio, { onPause: () => undefined });
-    expect(typeof dispose).toBe('function');
-    expect(() => dispose()).not.toThrow();
   });
 });

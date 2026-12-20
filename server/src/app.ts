@@ -1,7 +1,5 @@
 import { createServer, type Server } from "node:http";
 import type { DatabaseSync } from "node:sqlite";
-import { RulesAnalyzer } from "./analysis/analyzer.ts";
-import { AnalysisWorker } from "./analysis/worker.ts";
 import { Sessions } from "./auth.ts";
 import { loadConfig } from "./config.ts";
 import { createDatabase, findUserById, withImmediateTransaction } from "./db.ts";
@@ -38,9 +36,8 @@ import { ReadingPlanStore } from './tts/reading-plan-store.ts';
 import { ReadingSessions } from './tts/reading-sessions.ts';
 import { ReadingPlanDiffs } from './tts/reading-plan-diff.ts';
 import { recoverTtsPlanWork } from './tts/plan-work.ts';
-import type { Analyzer } from "./analysis/analyzer.ts";
 
-export function createApp(env: NodeJS.ProcessEnv = process.env, analyzer?: Analyzer): {
+export function createApp(env: NodeJS.ProcessEnv = process.env): {
   server: Server;
   db: DatabaseSync;
   config: ReturnType<typeof loadConfig>;
@@ -52,9 +49,6 @@ export function createApp(env: NodeJS.ProcessEnv = process.env, analyzer?: Analy
   db.exec('DROP TABLE IF EXISTS ai_cast_suggestions');
   initBookCovers(db);
   const sessions = new Sessions(db);
-  // Rule analyzer is the default baseline; an LLM/other Analyzer can be
-  // injected here later. Its version participates in the per-book cache key.
-  const worker = new AnalysisWorker(db, analyzer ?? new RulesAnalyzer(config.analyzerVersion));
   const cleanupProfiles = new CleanupProfiles(db);
   const readingFileGc = new ReadingFileGc(db, config.dbPath);
   const readerState = new ReaderState(db);
@@ -162,7 +156,7 @@ export function createApp(env: NodeJS.ProcessEnv = process.env, analyzer?: Analy
   }
   const server = createServer(createHandler({
     playback, inventory, quality, deliveries, reprocess,
-    db, config, sessions, worker, imports, epubImports, aiSettings, aiJobs, ttsSettings, bookCast, castPlayback,
+    db, config, sessions, imports, epubImports, aiSettings, aiJobs, ttsSettings, bookCast, castPlayback,
     sharedAudio, audioJobs, providerUsage, cleanupProfiles, readingFileGc, readerState, plans, reading, diffs,
     get ttsRouter() { return ttsSettings.managed ? ttsRouter : null; },
     get castAudio() { return ttsSettings.managed ? castAudio : null; },

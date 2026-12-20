@@ -121,6 +121,25 @@ test('partial JSON objects retain grounded results while unrecognized and wholly
   }, (_body, response) => writeCompletion(response, outputs.shift()));
 });
 
+test('reading checkpoint keys preserve the default analyzer version and honor trimmed overrides', () => {
+  const previous = process.env.PBS_ANALYZER_VERSION;
+  const input = () => readingInputs({ id: 'c1', ordinal: 1, title: '站台', text: '站长敲门。' })[0];
+  try {
+    delete process.env.PBS_ANALYZER_VERSION;
+    const original = input();
+    process.env.PBS_ANALYZER_VERSION = ' rules-1 ';
+    assert.equal(input().digest, original.digest);
+    process.env.PBS_ANALYZER_VERSION = '  ';
+    assert.equal(input().digest, original.digest);
+    process.env.PBS_ANALYZER_VERSION = 'new-version';
+    assert.notEqual(input().digest, original.digest);
+    assert.equal(input().sourceDigest, original.sourceDigest);
+  } finally {
+    if (previous === undefined) delete process.env.PBS_ANALYZER_VERSION;
+    else process.env.PBS_ANALYZER_VERSION = previous;
+  }
+});
+
 test('short chunks preserve legacy and short checkpoint coverage and keep the chapter output budget', async () => {
   const text = '甲'.repeat(6_127);
   const empty: AiChunkCandidate = { characters: [], dialogue: [] };

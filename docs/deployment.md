@@ -37,7 +37,7 @@ cp .env.example .env        # 不要提交 .env；模板只有占位值
 | `PBS_SOURCE_URL` | AGPL §13 的源码入口，客户端设置页展示 "Source" 链接 |
 | `PBS_TTS_ACCOUNTS_FILE` | 托管 TTS 账号目录文件，仅在部署机挂载，永不进仓 |
 | `PBS_TTS_MONTHLY_CHAR_LIMIT` | 每用户 UTC 月度字符上限。跨供应商合计，派发时预约，成功时按派发月记账。`0` 为不限，仍记录用量 |
-| `PBS_ANALYZER_VERSION` | 服务端分析器版本，参与按书缓存键（当前 `rules-1`） |
+| `PBS_ANALYZER_VERSION` | 参与 AI 章节分析配置指纹。沿用已有值以复用缓存，修改前评估重新分析成本 |
 
 凭据红线：任何 `.env`、`tts.env`、`tokens.json`、`usage.jsonl`、密钥、
 订阅地址、书源、示例书、封面、模型权重、真实用户数据都**不提交**
@@ -175,11 +175,11 @@ cd client && corepack pnpm typecheck && corepack pnpm test:contract
 cd client && corepack pnpm --filter @readest/readest-app exec vitest run
 node client/tests/boundary.test.mjs   # 从仓库根跑
 # 浏览器端到端（需先起两个本地进程）
-node client/tests/e2e/own-protocol.mjs
-node client/tests/e2e/foliate-render.mjs
-node client/tests/e2e/analysis-cast.mjs
+node client/tests/e2e/reader-host.mjs
+node client/tests/e2e/ai-analysis.mjs
 node client/tests/e2e/admin-crud.mjs
-node client/tests/e2e/media-session.mjs
+node client/tests/e2e/book-cast.mjs
+node client/tests/e2e/mobile-listening.mjs
 ```
 
 ## 5. 运维
@@ -301,8 +301,7 @@ API + 静态服务并用 Playwright chromium 跑五条 e2e 脚本
 - 离线缓存、物理删除 upstream 外部入口、完整 upstream 播放链迁移、
   Tauri 多平台打包：均为**已关闭的正式决策**，理由与重新打开条件见
   [`docs/decisions.md`](decisions.md)。
-- 后台播放实机验收已完成（`media-session.mjs`：metadata / artwork /
-  `playbackState` / handlers 全部通过）。
+- 后台播放验收通过当前 Reader 播放链的 metadata、playback state 和控制处理。
 - CI 四个 job（`server` / `client` / `e2e` / `hygiene`）只做本地校验，
   不部署、不接触线上服务。
 - 仍需人工提供：真实 TTS 凭据、专用联系邮箱（可选）、律师复核、

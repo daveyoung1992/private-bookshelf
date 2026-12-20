@@ -4,6 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
+import { loadConfig } from "../src/config.ts";
+import { createDatabase } from "../src/db.ts";
 import { ProviderConfigStore } from "../src/provider-config-store.ts";
 import { DEFAULT_FORMAT } from "../src/tts/formats.ts";
 import { ManagedTtsRouter } from "../src/tts/managed-router.ts";
@@ -65,6 +67,26 @@ test('provider metering and pronunciation opt-in are scoped to the configured ac
   assert.doesNotMatch(JSON.stringify(settings.publicVoices()), /pronunciation|speech_meters|fish-default/u);
   assert.ok(router.listUsage().attempts.every(({ request_bytes, estimates }) =>
     estimates?.find(({ unit }) => unit === 'credits')?.amount === request_bytes! / 2));
+});
+
+test("database startup skips the old voices table and preserves existing rows without publishing them", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "pbs-voices-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const config = loadConfig({ PBS_DB_PATH: join(dir, "state.db"), PBS_DEMO_MODE: "1" });
+  {
+    using db = createDatabase(config);
+    assert.equal(db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'voices'").get(), undefined);
+    db.exec(`CREATE TABLE voices (id TEXT PRIMARY KEY, label TEXT, language TEXT, gender TEXT,
+      provider TEXT, provider_voice_id TEXT, formats TEXT, enabled INTEGER);
+      INSERT INTO voices VALUES ('old', 'Old', 'zh-CN', 'neutral', 'mock', 'private-old', '["audio/x-wav"]', 1)`);
+  }
+  using reopened = createDatabase(config);
+  const settings = new ManagedTtsSettings(reopened, env([]));
+  assert.deepEqual(settings.publicVoices(), []);
+  assert.equal(settings.resolveTarget("old"), null);
+  assert.deepEqual(reopened.prepare("SELECT * FROM voices").all().map(Object.values), [
+    ["old", "Old", "zh-CN", "neutral", "mock", "private-old", '["audio/x-wav"]', 1],
+  ]);
 });
 
 test("managed TTS requires an explicit catalog and an empty catalog is authoritative", () => {
@@ -202,6 +224,8 @@ test("catalog and management DTOs expose safe fields and immutable deployment st
   assert.deepEqual(settings.publicVoices({ lang: "ZH", gender: "neutral", provider: "azure" }).map(({ id, kind }) => [id, kind]),
     [[azureVoice.id, "voice"]]);
 
+  assert.deepEqual(settings.publicVoices({ gender: "male" }), []);
+
   const cloud = settings.resolveTarget(azureVoice.id)?.candidates[0];
   assert.deepEqual(cloud?.connection, { provider: "azure", region: azure.region, apiKey: key });
   assert.equal(cloud?.account.quotaFile, quotaPath);
@@ -225,6 +249,7 @@ test("catalog and management DTOs expose safe fields and immutable deployment st
   assert.ok(settings.resolveTarget(qwenVoice.id));
   assert.equal(settings.setVoiceVisibility(qwenVoice.id, { visibility: "off" }).enabled, false);
   assert.equal(settings.resolveTarget(qwenVoice.id, { admin: true }), null);
+  assert.deepEqual(settings.publicVoices().map(({ id }) => id), [mockVoice.id]);
 });
 
 test("direct Fish and Speechify support book synthesis, default models and safe catalog entries", () => {

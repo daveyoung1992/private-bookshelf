@@ -33,17 +33,14 @@ test('exports the Reader plus the Private Bookshelf own-protocol pages', () => {
   assert.match(nextConfig, /output: isDev \? undefined : 'export'/);
   assert.match(appPackage.scripts['build:reader'], /setup-vendors/);
   assert.match(appPackage.scripts['build:reader'], /\.env\.private-bookshelf/);
-  assert.match(appPackage.scripts['build:moke-reader'], /\.env\.moke-reader/);
   assert.match(appPackage.scripts['build:reader'], /next build --webpack/);
   assert.match(readerBackend, /http:\/\/localhost:3001\/readest\/reader/);
   assert.match(readerBackend, /WebviewUrl::App\("readest\/reader\.html"\.into\(\)\)/);
   const pages = listFilesRecursive('apps/readest-app/src/pages').filter((path) =>
     /\.(?:js|jsx|ts|tsx)$/.test(path),
   );
-  // The fork adds own-protocol pages for login/book list, chapter reading,
-  // character casting and admin management; upstream Reader stays untouched.
   assert.deepEqual(pages, [
-    '_app.moke.tsx', 'admin.moke.tsx', 'cast.moke.tsx', 'index.moke.tsx', 'read.moke.tsx', 'reader.moke.tsx',
+    '_app.moke.tsx', 'admin.moke.tsx', 'index.moke.tsx', 'reader.moke.tsx',
   ]);
   for (const excluded of [
     'apps/readest-app/src/app/api',
@@ -67,7 +64,7 @@ test('publishes the Private Bookshelf own-protocol contract', () => {
   assert.equal(ownContract.id, 'private-bookshelf.client.v1');
   assert.equal(ownContract.license, 'AGPL-3.0-only');
   assert.equal(ownContract.routes.shelf, '/readest/index.html');
-  assert.equal(ownContract.routes.chapterReader, '/readest/read.html');
+  assert.equal(ownContract.routes.upstreamReader, '/readest/reader.html');
   assert.equal(ownContract.hostConfig.field, 'base_url');
   assert.deepEqual(ownContract.hostConfig.protocols, ['http', 'https']);
   assert.equal(ownContract.auth.credentialsInLaunchUrl, false);
@@ -80,7 +77,7 @@ test('publishes the Private Bookshelf own-protocol contract', () => {
   assert.equal(ownContract.tts.readerTokenExposed, false);
   assert.equal(ownContract.tts.bookSources, false);
   assert.equal(ownContract.tts.upstreamSources, false);
-  assert.match(ownContract.chapterRendering.foliatePath, /TxtToEpubConverter/);
+  assert.match(ownContract.chapterRendering.foliatePath, /FoliateViewer/);
   assert.equal(ownContract.chapterRendering.dynamicImport, true);
   assert.equal(ownContract.progressApi.method, 'PUT');
   assert.equal(ownContract.progressApi.credentials, 'omit');

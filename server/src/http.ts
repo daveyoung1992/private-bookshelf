@@ -11,14 +11,10 @@ import type { AudioInventory } from './tts/audio-inventory.ts';
 import { bearerToken, Sessions } from "./auth.ts";
 import type { Config } from "./config.ts";
 import {
-  getBookContentIdentity, getCast, getChapter, getReadingProgress, getReadingResume,
+  getBookContentIdentity, getChapter, getReadingProgress, getReadingResume,
   listAdminBooks, listChapterSummaries, listChapters, listUsers, parseReadingProgress,
   saveReadingProgress, withImmediateTransaction, withReadTransaction,
 } from "./db.ts";
-import {
-  analysisResult, cachedJob, latestJob,
-} from "./analysis/analyzer.ts";
-import type { AnalysisWorker } from "./analysis/worker.ts";
 import { AiSettingsNotFoundError, type AiSettings } from './analysis/ai-settings.ts';
 import { analysisModelStatus } from './analysis/model-pool.ts';
 import { AiJobError, type AiJobs } from './analysis/ai-jobs.ts';
@@ -101,7 +97,6 @@ type Ctx = {
   playback: PlaybackSessions;
   quality?: PlaybackQuality;
   deliveries?: QualityDeliveries;
-  worker: AnalysisWorker;
   imports: TxtImports;
   cleanupProfiles: CleanupProfiles;
   readingFileGc: ReadingFileGc;
@@ -1323,7 +1318,6 @@ async function route(ctx: Ctx): Promise<void> {
     json(res, ok ? 200 : 503, {
       status: ok ? "ok" : "degraded",
       api_version: API_VERSION,
-      analyzer_version: ctx.worker.version,
     });
     return;
   }
@@ -1339,9 +1333,8 @@ async function route(ctx: Ctx): Promise<void> {
         ...(ctx.playback.enabled && { virtual_chapter_v1: true }),
         ...(ctx.quality && { playback_quality_v1: true }),
         voices: ctx.ttsSettings.publicVoices().length > 0,
-        analysis: true, multi_voice: true, upstream_sources: false, anchor_speech: true, reading_plan_v1: true,
+        multi_voice: true, upstream_sources: false, anchor_speech: true, reading_plan_v1: true,
         tts_provider: 'managed',
-        analyzer_version: ctx.worker.version,
       },
     });
     return;
@@ -1680,7 +1673,7 @@ async function route(ctx: Ctx): Promise<void> {
     return;
   }
 
-  const meMatch = /^\/api\/me\/books\/([^/]+)\/(cast|progress|reader-state|open|resume)$/.exec(path);
+  const meMatch = /^\/api\/me\/books\/([^/]+)\/(progress|reader-state|open|resume)$/.exec(path);
   if (meMatch) {
     const bookId = decodeURIComponent(meMatch[1]);
     const kind = meMatch[2];
@@ -1730,37 +1723,6 @@ async function route(ctx: Ctx): Promise<void> {
           }
         }
         json(res, 200, { state: ctx.readerState.update(user.id, book, delta) });
-        return;
-      }
-    }
-    if (kind === "cast") {
-      if (method === "GET") {
-        json(res, 200, { cast: getCast(ctx.db, user.id, bookId) });
-        return;
-      }
-      if (method === "PUT") {
-        const body = objectBody(ctx);
-        if (!Array.isArray(body.cast)) throw new HttpError(400, "cast must be an array");
-        const insert = ctx.db.prepare(`INSERT INTO user_cast
-          (user_id, book_id, character_id, voice_id, rate) VALUES (?, ?, ?, ?, ?)
-          ON CONFLICT(user_id, book_id, character_id) DO UPDATE SET
-            voice_id = excluded.voice_id, rate = excluded.rate`);
-        for (const entry of body.cast as unknown[]) {
-          if (typeof entry !== "object" || entry === null) throw new HttpError(400, "invalid cast entry");
-          const item = entry as Record<string, unknown>;
-          const characterId = typeof item.character_id === "string" ? item.character_id : "";
-          const voiceId = typeof item.voice_id === "string" ? item.voice_id : "";
-          const rate = typeof item.rate === "number" ? item.rate : 1;
-          if (!characterId || !voiceId || !ctx.ttsSettings.publicVoices().some(voice => voice.id === voiceId) || rate < 0.5 || rate > 2) {
-            throw new HttpError(400, "invalid cast entry");
-          }
-          insert.run(user.id, bookId, characterId, voiceId, rate);
-        }
-        recordAudit(ctx.db, {
-          actor_id: user.id, actor_username: user.username,
-          action: AUDIT_ACTIONS.castUpdate, target: bookId, outcome: "success",
-        });
-        json(res, 200, { cast: getCast(ctx.db, user.id, bookId) });
         return;
       }
     }
@@ -1921,60 +1883,6 @@ async function routeBook(ctx: Ctx, method: string, bookId: string, tail: string)
 
   if (method === "GET" && tail === "cover") {
     sendBookCover(ctx, bookId);
-    return;
-  }
-
-  if (method === "POST" && tail === "analysis:ensure") {
-    const job = await ctx.worker.ensure(bookId, user.id);
-    requireContentVersion(job.contentHash, requireBook(ctx, bookId).book.contentHash);
-    recordAudit(ctx.db, {
-      actor_id: user.id, actor_username: user.username,
-      action: AUDIT_ACTIONS.analysisEnsure, target: bookId,
-      outcome: job.status === "ready" ? "success" : "failure",
-      detail: job.analyzerVersion,
-    });
-    json(res, 200, {
-      status: job.status, job_id: job.id, analyzer_version: job.analyzerVersion,
-      error: job.error,
-    });
-    return;
-  }
-
-  if (method === "POST" && tail === "analysis:retry") {
-    const job = await ctx.worker.retry(bookId, user.id);
-    requireContentVersion(job.contentHash, requireBook(ctx, bookId).book.contentHash);
-    recordAudit(ctx.db, {
-      actor_id: user.id, actor_username: user.username,
-      action: AUDIT_ACTIONS.analysisRetry, target: bookId,
-      outcome: job.status === "ready" ? "success" : "failure",
-    });
-    json(res, 200, {
-      status: job.status, job_id: job.id, analyzer_version: job.analyzerVersion,
-      error: job.error,
-    });
-    return;
-  }
-
-  if (method === "GET" && tail === "analysis") {
-    const job = cachedJob(db, bookId, ctx.worker.version) ?? latestJob(db, bookId, ctx.worker.version);
-    const status = job?.status ?? "none";
-    const ready = status === "ready" && job?.analyzerVersion === ctx.worker.version;
-    json(res, 200, {
-      status,
-      analyzer_version: ctx.worker.version,
-      error: job?.error ?? null,
-      ...(ready ? analysisResult(db, bookId) : { characters: [], segments: [] }),
-    });
-    return;
-  }
-
-  if (method === "GET" && tail === "analysis/status") {
-    const job = cachedJob(db, bookId, ctx.worker.version) ?? latestJob(db, bookId, ctx.worker.version);
-    json(res, 200, {
-      status: job?.status ?? "none",
-      analyzer_version: ctx.worker.version,
-      error: job?.error ?? null,
-    });
     return;
   }
 

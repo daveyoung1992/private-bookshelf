@@ -1,6 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { recordAudit } from './audit.ts';
-import { getAdminBook, withImmediateTransaction } from './db.ts';
+import { cleanLegacyBookData, getAdminBook, withImmediateTransaction } from './db.ts';
 import type { ReadingFileGc } from './reading-file-gc.ts';
 import type { SharedAudio } from './tts/shared-audio.ts';
 import type { User } from './types.ts';
@@ -37,11 +37,9 @@ export function deleteBookPermanently(
     db.prepare(`DELETE FROM cast_audio_lineage WHERE cast_revision_id IN (
       SELECT id FROM book_cast_revisions WHERE book_id = ? UNION SELECT id FROM book_cast_archive WHERE book_id = ?
     )`).run(bookId, bookId);
-    // These legacy and derived tables predate book foreign keys.
-    for (const table of ['allowed_books', 'user_progress', 'user_cast', 'analysis_segments',
-      'analysis_characters', 'analysis_jobs']) {
-      db.prepare(`DELETE FROM ${table} WHERE book_id = ?`).run(bookId);
-    }
+    db.prepare('DELETE FROM allowed_books WHERE book_id = ?').run(bookId);
+    db.prepare('DELETE FROM user_progress WHERE book_id = ?').run(bookId);
+    cleanLegacyBookData(db, bookId, 'delete-book');
     db.prepare('DELETE FROM books WHERE id = ?').run(bookId);
     recordAudit(db, { actor_id: admin.id, actor_username: admin.username, action: 'admin.book.delete_permanent',
       target: bookId, outcome: 'success', detail: `version=${expected_current_version}` });

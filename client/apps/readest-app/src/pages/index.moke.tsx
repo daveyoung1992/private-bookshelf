@@ -14,13 +14,9 @@ import {
   clearSession, saveCurrentUser, loadCurrentUser, type Book, type Capabilities, type PublicUser,
 } from '@/services/privateBookshelf';
 import { nowPlaying as getNowPlaying, useNowPlaying } from '@/services/privateBookshelf/playbackNavigation';
-import { isPrivateReader, privateReaderUrl, privateShelfUrl } from '@/services/privateBookshelf/readerHost';
+import { privateReaderUrl, privateShelfUrl } from '@/services/privateBookshelf/readerHost';
 
 type Stage = 'loading' | 'setup' | 'login' | 'ready';
-
-function bookUrl(id: string) {
-  return isPrivateReader ? privateReaderUrl(id) : `/readest/read.html?book=${encodeURIComponent(id)}`;
-}
 
 function normalizeSearch(text: string) {
   return text.normalize('NFKC').trim().toLowerCase();
@@ -145,7 +141,7 @@ export default function PrivateBookshelfHome() {
     return () => { active = false; };
   }, [api, getShelfSession, stage, booksAttempt]);
 
-  const canPrefetchReader = isPrivateReader && stage === 'ready' && books.length > 0;
+  const canPrefetchReader = stage === 'ready' && books.length > 0;
   useEffect(() => {
     if (!canPrefetchReader) return;
     // Preload the reader's public route assets while the user browses the shelf.
@@ -196,7 +192,7 @@ export default function PrivateBookshelfHome() {
     };
   }, [baseUrl, getShelfSession, loginId]);
 
-  const recentKey = isPrivateReader && user ? `private-bookshelf:recent:${JSON.stringify([baseUrl, user.id])}` : '';
+  const recentKey = user ? `private-bookshelf:recent:${JSON.stringify([baseUrl, user.id])}` : '';
   useEffect(() => {
     try {
       setRecentId(recentKey ? localStorage.getItem(recentKey) : null);
@@ -391,7 +387,7 @@ export default function PrivateBookshelfHome() {
           )}
           {ready && detailId && api && loginId && (
             <ShelfBookDetail key={detailId}
-              bookId={detailId} api={api} loadCover={loadCover} readerHref={bookUrl(detailId)} resumeAvailable={isPrivateReader}
+              bookId={detailId} api={api} loadCover={loadCover} readerHref={privateReaderUrl(detailId)}
               nowPlaying={nowPlaying?.bookId === detailId ? nowPlaying : null} isCurrent={getShelfSession}
               onOpen={() => rememberBook(detailId)} onSessionExpired={reloadBooks} onUnavailable={removeBook} />
           )}
@@ -400,7 +396,7 @@ export default function PrivateBookshelfHome() {
               {featured && api && <ShelfFeatured key={JSON.stringify([recentKey, featured.id])} book={featured}
                 api={api} loadCover={loadCover} nowPlaying={playingBook ? nowPlaying : null} isCurrent={getShelfSession}
                 onSessionExpired={reloadBooks} onUnavailable={removeBook}
-                readerHref={bookUrl(featured.id)} onOpen={() => rememberBook(featured.id)} />}
+                readerHref={privateReaderUrl(featured.id)} onOpen={() => rememberBook(featured.id)} />}
               <div className={s['listHeading']}>
                 <h2 id='books-heading' aria-label='可读书籍'>
                   {categories.find(([id]) => id === categoryFilter)?.[1] ?? '全部书籍'}
@@ -429,7 +425,7 @@ export default function PrivateBookshelfHome() {
                     const metadataId = metadata ? `book-meta-${encodeURIComponent(book.id)}` : undefined;
                     return <li key={book.id}>
                       <a className='book-link' aria-label={book.title} aria-describedby={metadataId}
-                        href={bookUrl(book.id)} onClick={() => rememberBook(book.id)}>
+                        href={privateReaderUrl(book.id)} onClick={() => rememberBook(book.id)}>
                         <ShelfBookCover bookId={book.id} title={book.title} loadCover={book.has_cover ? loadCover : undefined} />
                         <span className={s['label']}>
                           <strong>{book.title}</strong>

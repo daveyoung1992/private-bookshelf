@@ -12,7 +12,7 @@ import {
 } from '../src/tts/managed-router.ts';
 import { TtsProviderError, type SynthesisResult } from '../src/tts/provider.ts';
 import { insertTtsAttempt, recoverExpiredTtsReservations, TTS_RESERVATION_MS, type TtsQuotaFile } from '../src/tts/tts-quota.ts';
-import { listTtsAttemptUsage, trackUnmanagedTtsAttempt, TtsUsageError } from '../src/tts/usage.ts';
+import { listTtsAttemptUsage, TtsUsageError } from '../src/tts/usage.ts';
 import { assertTtsPlanWorkDispatchable, commitTtsPlanWork, failTtsPlanWorkCommit,
   getTtsPlanWork, recoverTtsPlanWork, reserveTtsPlanWork } from '../src/tts/plan-work.ts';
 import { withImmediateTransaction } from '../src/db.ts';
@@ -1039,21 +1039,21 @@ test('uncertain attempts still count toward local usage', async (t) => {
   assert.deepEqual(usage.summary.by_status.uncertain, { requests: 2, chars: 6 });
 });
 
-test('legacy routing records the actual adapter and book without entering managed quota', async (t) => {
+test('direct speech meters successful and rejected sends but skips pre-dispatch cancellation', async (t) => {
   const f = fixture(t, ['a']);
-  f.makeRouter();
-  const attempt = { provider: 'qwen', bookId: 'book-2', voiceId: 'voice-a', userId: 'reader', chars: 3 };
-  const controller = new AbortController();
-  controller.abort();
-  await assert.rejects(trackUnmanagedTtsAttempt(f.db, { ...attempt, signal: controller.signal }, async () => {
-    assert.fail('synthesis invoked after abort');
-  }), { name: 'AbortError' });
-  assert.equal(await trackUnmanagedTtsAttempt(f.db, attempt, async () => audio), audio);
-  await assert.rejects(trackUnmanagedTtsAttempt(f.db, attempt, async () => { throw new TtsProviderError('quota'); }),
-    providerCode('quota'));
-  const usage = listTtsAttemptUsage(f.db, new URLSearchParams('book_id=book-2&provider=qwen'));
-  assert.deepEqual(usage.attempts.map(({ status, book_id, account_id }) => [status, book_id, account_id]), [
-    ['rejected', 'book-2', 'legacy:qwen'], ['succeeded', 'book-2', 'legacy:qwen'],
+  const direct = { ...request, voiceId: 'voice-a' };
+  const router = f.makeRouter(async () => {
+    if (f.calls.length > 1) throw new TtsProviderError('quota');
+    return audio;
+  });
+  await assert.rejects(router.speak({ ...direct, signal: AbortSignal.abort() }), { name: 'AbortError' });
+  assert.deepEqual(f.calls, []);
+  assert.equal(router.listUsage().summary.requests, 0);
+  assert.equal((await router.speak(direct)).audio, audio.audio);
+  await assert.rejects(router.speak(direct), providerCode('quota'));
+  const usage = router.listUsage(new URLSearchParams('book_id=book&provider=mock'));
+  assert.deepEqual(usage.attempts.map(({ status, account_id, voice_id, group_id }) => [status, account_id, voice_id, group_id]), [
+    ['rejected', 'a', 'voice-a', null], ['succeeded', 'a', 'voice-a', null],
   ]);
   assert.equal(usage.summary.chars, 6);
 });
