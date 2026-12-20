@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createBook, createUser, parseUserInput } from '../../../server/src/admin.ts';
 import { createApp } from '../../../server/src/app.ts';
+import mockVoices from './mock-voices.json' with { type: 'json' };
 import { readEpubZip, writeEpubZip } from '../../../server/src/epub-zip.ts';
 import { readerEpub } from '../../../server/src/reader-epub.ts';
 import { saveReadingFile } from '../../../server/src/reading-files.ts';
@@ -234,7 +235,7 @@ function stats(values) {
 
 const directory = await mkdtemp(join(tmpdir(), 'pbs-reader-open-'));
 const dbPath = join(directory, 'benchmark.db');
-const { server, db } = createApp({ PBS_DB_PATH: dbPath, PBS_CORS_ORIGINS: shelf.origin, PBS_DEMO_MODE: '1' });
+const { server, db } = createApp({ PBS_TTS_ACCOUNTS: JSON.stringify(mockVoices), PBS_DB_PATH: dbPath, PBS_CORS_ORIGINS: shelf.origin, PBS_DEMO_MODE: '1' });
 let apiDelay = 0;
 const [handle] = server.listeners('request');
 server.removeListener('request', handle);

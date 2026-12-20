@@ -6,10 +6,11 @@ import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import { chromium } from 'playwright';
 import { createApp } from '../../../server/src/app.ts';
+import mockVoices from './mock-voices.json' with { type: 'json' };
 import { createBook, createUser, parseBookInput, parseUserInput } from '../../../server/src/admin.ts';
 
 const shelf = new URL('/readest/', process.env.PBS_READER_ORIGIN || 'http://127.0.0.1:3001');
-const { server, db } = createApp({ PBS_DB_PATH: ':memory:', PBS_DEMO_MODE: '1', PBS_CORS_ORIGINS: shelf.origin });
+const { server, db } = createApp({ PBS_TTS_ACCOUNTS: JSON.stringify(mockVoices), PBS_DB_PATH: ':memory:', PBS_DEMO_MODE: '1', PBS_CORS_ORIGINS: shelf.origin });
 const passphrase = randomUUID();
 const reader = createUser(db, parseUserInput({ username: 'reader-a', password: passphrase, policy: 'allowlist' }, true));
 const books = ['Alpha', 'Beta', 'Restricted'].map((title) => createBook(db, parseBookInput({

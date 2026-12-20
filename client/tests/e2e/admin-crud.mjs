@@ -7,13 +7,14 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createApp } from '../../../server/src/app.ts';
+import mockVoices from './mock-voices.json' with { type: 'json' };
 import { readEpubZip } from '../../../server/src/epub-zip.ts';
 import { launchBrowser } from './_launch.mjs';
 import { assertAdminNavigation, openAdminSection, openAdminSetting, openBookAction, openBookImport } from './_admin-navigation.mjs';
 
 const shelf = new URL('/readest/', process.env.PBS_READER_ORIGIN || 'http://127.0.0.1:3001');
 const testDirectory = await mkdtemp(join(tmpdir(), 'pbs-admin-e2e-'));
-const { server, db } = createApp({ PBS_CORS_ORIGINS: shelf.origin, PBS_DB_PATH: join(testDirectory, 'books.sqlite'), PBS_DEMO_MODE: '1' });
+const { server, db } = createApp({ PBS_TTS_ACCOUNTS: JSON.stringify(mockVoices), PBS_CORS_ORIGINS: shelf.origin, PBS_DB_PATH: join(testDirectory, 'books.sqlite'), PBS_DEMO_MODE: '1' });
 server.listen(0, '127.0.0.1');
 await once(server, 'listening');
 const api = `http://127.0.0.1:${server.address().port}`;

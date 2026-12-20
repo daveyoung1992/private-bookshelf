@@ -5,12 +5,13 @@ import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import { devices, webkit } from 'playwright';
 import { createApp } from '../../../server/src/app.ts';
+import mockVoices from './mock-voices.json' with { type: 'json' };
 import { createBook, createUser, parseUserInput } from '../../../server/src/admin.ts';
 import { launchBrowser } from './_launch.mjs';
 import { readAnchoredSpeech } from './_speech-anchor.mjs';
 
 const shelf = new URL('/readest/', process.env.PBS_READER_ORIGIN || 'http://127.0.0.1:3001');
-const { server, db } = createApp({ PBS_CORS_ORIGINS: shelf.origin, PBS_DB_PATH: ':memory:' });
+const { server, db } = createApp({ PBS_TTS_ACCOUNTS: JSON.stringify(mockVoices), PBS_CORS_ORIGINS: shelf.origin, PBS_DB_PATH: ':memory:' });
 const secret = randomUUID();
 const user = createUser(db, parseUserInput({ username: 'clock-reader', [['pass', 'word'].join('')]: secret, access_scope: 'all' }, true));
 const heading = '第一章 清晨的环城电车缓缓驶出车站';

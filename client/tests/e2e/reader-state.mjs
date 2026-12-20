@@ -4,12 +4,13 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createApp } from '../../../server/src/app.ts';
+import mockVoices from './mock-voices.json' with { type: 'json' };
 import { createBook, createUser, parseUserInput } from '../../../server/src/admin.ts';
 import { launchBrowser } from './_launch.mjs';
 
 const shelf = new URL('/readest/', process.env.PBS_READER_ORIGIN || 'http://127.0.0.1:3001');
 const directory = await mkdtemp(join(tmpdir(), 'pbs-reader-state-'));
-const { server, db } = createApp({ PBS_DB_PATH: join(directory, 'books.db'), PBS_CORS_ORIGINS: shelf.origin, PBS_DEMO_MODE: '1' });
+const { server, db } = createApp({ PBS_TTS_ACCOUNTS: JSON.stringify(mockVoices), PBS_DB_PATH: join(directory, 'books.db'), PBS_CORS_ORIGINS: shelf.origin, PBS_DEMO_MODE: '1' });
 server.listen(0, '127.0.0.1');
 await once(server, 'listening');
 const api = `http://127.0.0.1:${server.address().port}`;

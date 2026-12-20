@@ -3,12 +3,13 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { createApp } from '../../../server/src/app.ts';
+import mockVoices from './mock-voices.json' with { type: 'json' };
 import { createBook } from '../../../server/src/admin.ts';
 import { launchBrowser } from './_launch.mjs';
 
 const shelf = new URL('/readest/', process.env.PBS_READER_ORIGIN || 'http://127.0.0.1:3001');
 const passphrase = randomUUID();
-const { server, db } = createApp({ PBS_CORS_ORIGINS: shelf.origin, PBS_DB_PATH: ':memory:', PBS_ADMIN_PASSWORD: passphrase });
+const { server, db } = createApp({ PBS_TTS_ACCOUNTS: JSON.stringify(mockVoices), PBS_CORS_ORIGINS: shelf.origin, PBS_DB_PATH: ':memory:', PBS_ADMIN_PASSWORD: passphrase });
 const [original, other] = ['Harbor Notes', 'Valley Notes'].map(title => createBook(db, {
   title, language: 'en', chapters: [1, 2].map(number => ({
     title: `${title} Chapter ${number}`,

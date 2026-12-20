@@ -49,9 +49,12 @@ await page.getByRole('button', { name: '设置', exact: true }).click();
 await page.getByRole('button', { name: '筛选', exact: true }).click();
 const gender = page.getByLabel('性别', { exact: true });
 await gender.selectOption({ label: '女声' });
-await page.waitForTimeout(500);
-const femaleText = await page.locator('body').innerText();
-assert.ok(['CI 女声', '晓晓', 'Serena'].some((label) => femaleText.includes(label)));
+await page.getByRole('status').filter({ hasText: '找到 4 个音色' }).waitFor();
+const results = page.getByRole('listbox').getByRole('option');
+assert.equal(await results.count(), 4);
+for (const label of ['晓晓', '晓伊', 'Serena', 'Aria']) {
+  assert.equal(await results.filter({ hasText: label }).count(), 1);
+}
 step('female voices', 'present');
 await page.getByRole('button', { name: '关闭', exact: true }).click();
 

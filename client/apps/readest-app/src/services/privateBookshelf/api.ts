@@ -710,8 +710,8 @@ export class PrivateBookshelfApi {
   }
 
   async adminAiUsageCalls(filters = new URLSearchParams()): Promise<AiUsageCallsPage> {
-    const query = filters.toString();
-    return this.request<AiUsageCallsPage>(`/api/admin/ai/usage/calls${query ? `?${query}` : ''}`, { cache: 'no-store' });
+    return this.request<AiUsageCallsPage>('/api/admin/ai/usage/calls', { cache: 'no-store' }, true, false,
+      Object.fromEntries(filters));
   }
 
   async adminAiUsageCall(id: string): Promise<AiUsageCall> {

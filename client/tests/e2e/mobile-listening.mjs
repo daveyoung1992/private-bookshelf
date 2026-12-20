@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { createApp } from '../../../server/src/app.ts';
+import mockVoices from './mock-voices.json' with { type: 'json' };
 import { createBook, createUser, parseUserInput } from '../../../server/src/admin.ts';
 import { launchBrowser } from './_launch.mjs';
 import { readAnchoredSpeech } from './_speech-anchor.mjs';
@@ -19,7 +20,7 @@ assert.ok(chapterCodePoints > 2_000, `expected over 2,000 Unicode code points wi
 const before = '守塔人取下墙上的钥匙。';
 const checkpoint = '窗外的海浪拍着石阶，雾里隐约亮起一盏灯。';
 const after = '他推开木门走下台阶。';
-const { server, db } = createApp({ PBS_CORS_ORIGINS: shelf.origin, PBS_DB_PATH: ':memory:' });
+const { server, db } = createApp({ PBS_TTS_ACCOUNTS: JSON.stringify(mockVoices), PBS_CORS_ORIGINS: shelf.origin, PBS_DB_PATH: ':memory:' });
 const passphrase = randomUUID();
 const user = createUser(db, parseUserInput({ username: 'mobile-reader', password: passphrase, access_scope: 'all' }, true));
 const book = createBook(db, { title, author: '本地测试', language: 'zh-CN', chapters: [

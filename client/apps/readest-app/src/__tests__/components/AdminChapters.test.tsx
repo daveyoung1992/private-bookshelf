@@ -363,7 +363,8 @@ test('a running chapter task blocks deletion and shows one task entry', async ()
   const { api, task, remove } = fixture();
   task.mockResolvedValue({ id: 'job', mode: 'analysis', status: 'running', start: 2, end: 2, completed: 0, error: null });
   render(<AdminChapters api={api} book={book} ordinal={2} />);
-  await screen.findByRole('link', { name: /分析章节.*进行中/ });
+  const chapter = (await screen.findByRole('heading', { name: '标题2' })).closest('section')!;
+  await within(chapter).findByRole('link', { name: /分析章节.*进行中/ });
   expect(screen.getAllByText('进行中')).toHaveLength(1);
   expect(button('重新生成音频').matches(':disabled')).toBe(true);
   expect(button('更新音频').matches(':disabled')).toBe(true);
@@ -390,9 +391,11 @@ test('task details are scoped to the chapter and link to its actual audio job', 
     chapters: [{ ordinal: 2, changes: null, audio_job_id: 'audio/job' }] };
   task.mockResolvedValue(job);
   const view = render(<AdminChapters api={api} book={book} ordinal={2} tab='roles' />);
-  await waitFor(() => expect(task).toHaveBeenCalled());
-  fireEvent.click(await screen.findByRole('link', { name: /生成音频.*等待中/ }));
-  expect((await screen.findByRole('link', { name: /生成音频.*等待中/ })).getAttribute('href')).toBe(`#books/${encodeURIComponent(book.id)}/chapters/2/task`);
+  const chapter = (await screen.findByRole('heading', { name: '标题2' })).closest('section')!;
+  const entry = await within(chapter).findByRole('link', { name: /生成音频.*等待中/ });
+  expect(entry.getAttribute('href')).toBe(`${root}/chapters/2/task`);
+  fireEvent.click(entry);
+  await waitFor(() => expect(window.location.hash).toBe(`${root}/chapters/2/task`));
   view.rerender(<AdminChapters api={api} book={book} ordinal={1} tab='roles' />);
   await screen.findByRole('heading', { name: '标题1' });
   expect(screen.queryByText(/等待中/)).toBeNull();

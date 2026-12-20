@@ -165,7 +165,12 @@ try {
     await link('用量与额度').click();
     await page.getByText('20 Token', { exact: true }).waitFor();
     await link('调用明细').click();
-    await link(`${model.id} · ${model === models[0] ? 2 : 1} 次调用`).waitFor();
+    // Chapter usage records carry attribution and token counts, without a response status.
+    const count = model === models[0] ? 2 : 1;
+    await page.getByText(`共 ${count} 次调用`, { exact: true }).waitFor();
+    await page.getByRole('link', { name: new RegExp(`^${model.id} · 章节分析 · `) }).waitFor();
+    if (model === models[0]) await link(`${model.id} · 连接测试 · 成功`).waitFor();
+    assert.equal(await page.getByRole('link', { name: new RegExp(`^${model.id} · `) }).count(), count);
     await openAdminSetting(page, '分析服务');
   }
   await link('分析模型顺序').click();

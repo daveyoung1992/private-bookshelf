@@ -1,0 +1,67 @@
+[
+  {
+    "id": "ci-mock",
+    "label": "CI Mock TTS",
+    "provider": "mock",
+    "local": true,
+    "allow_storage": true,
+    "voices": [
+      {
+        "id": "zh-female-1",
+        "label": "晓晓 · 女声 温柔",
+        "language": "zh-CN",
+        "gender": "female",
+        "provider_voice_id": "zh-female-1"
+      },
+      {
+        "id": "zh-male-1",
+        "label": "云希 · 男声 阳光",
+        "language": "zh-CN",
+        "gender": "male",
+        "provider_voice_id": "zh-male-1"
+      },
+      {
+        "id": "zh-female-2",
+        "label": "晓伊 · 女声 活泼",
+        "language": "zh-CN",
+        "gender": "female",
+        "provider_voice_id": "zh-female-2"
+      },
+      {
+        "id": "zh-neutral-1",
+        "label": "中性 · 旁白（占位）",
+        "language": "zh-CN",
+        "gender": "neutral",
+        "provider_voice_id": "zh-neutral-1"
+      },
+      {
+        "id": "qwen-female-1",
+        "label": "Serena · 温柔女声",
+        "language": "zh-CN",
+        "gender": "female",
+        "provider_voice_id": "qwen-female-1"
+      },
+      {
+        "id": "qwen-male-1",
+        "label": "Dylan · 北京男声",
+        "language": "zh-CN",
+        "gender": "male",
+        "provider_voice_id": "qwen-male-1"
+      },
+      {
+        "id": "en-female-1",
+        "label": "Aria · English",
+        "language": "en-US",
+        "gender": "female",
+        "provider_voice_id": "en-female-1"
+      },
+      {
+        "id": "en-male-1",
+        "label": "Guy · English",
+        "language": "en-US",
+        "gender": "male",
+        "provider_voice_id": "en-male-1"
+      }
+    ]
+  }
+]
