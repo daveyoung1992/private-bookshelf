@@ -96,6 +96,7 @@ jobs:
           cd server
           PBS_CORS_ORIGINS=http://127.0.0.1:3001 \
           PBS_SOURCE_URL=https://example.org/private-bookshelf \
+          PBS_TTS_ACCOUNTS='[{"id":"ci-mock","label":"CI Mock TTS","provider":"mock","local":true,"allow_storage":true,"voices":[{"id":"ci-female","label":"CI 女声","language":"zh-CN","gender":"female","provider_voice_id":"ci-female","formats":["audio/x-wav"]},{"id":"ci-male","label":"CI 男声","language":"zh-CN","gender":"male","provider_voice_id":"ci-male","formats":["audio/x-wav"]}]}]' \
           nohup node src/main.ts > /tmp/pbs-api.log 2>&1 & echo $! > /tmp/pbs-api.pid
           cd ../client
           READEST_READER_DIST=out nohup node scripts/serve-reader.mjs > /tmp/pbs-web.log 2>&1 & echo $! > /tmp/pbs-web.pid

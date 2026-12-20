@@ -48,16 +48,11 @@ step('books listed', (shelfText.match(/示例/g) || []).length);
 await page.getByRole('button', { name: '设置', exact: true }).click();
 await page.getByRole('button', { name: '筛选', exact: true }).click();
 const gender = page.getByLabel('性别', { exact: true });
-const filterOption = await gender.locator('option').evaluateAll((options) => {
-  const match = options.find((option) => option.value);
-  return match ? { value: match.value, label: match.textContent || '' } : null;
-});
-assert.ok(filterOption, 'voice gender filter must expose at least one option');
-await gender.selectOption(filterOption.value);
+await gender.selectOption({ label: '女声' });
 await page.waitForTimeout(500);
-const filteredText = await page.locator('body').innerText();
-assert.ok(filteredText.length > 0);
-step('voice filter', filterOption.label);
+const femaleText = await page.locator('body').innerText();
+assert.ok(femaleText.includes('CI 女声'));
+step('female voices', 'present');
 await page.getByRole('button', { name: '关闭', exact: true }).click();
 
 // 4) Source link (AGPL 13).

@@ -390,6 +390,7 @@ test('task details are scoped to the chapter and link to its actual audio job', 
     chapters: [{ ordinal: 2, changes: null, audio_job_id: 'audio/job' }] };
   task.mockResolvedValue(job);
   const view = render(<AdminChapters api={api} book={book} ordinal={2} tab='roles' />);
+  await waitFor(() => expect(task).toHaveBeenCalled());
   fireEvent.click(await screen.findByRole('link', { name: /生成音频.*等待中/ }));
   expect((await screen.findByRole('link', { name: /生成音频.*等待中/ })).getAttribute('href')).toBe(`#books/${encodeURIComponent(book.id)}/chapters/2/task`);
   view.rerender(<AdminChapters api={api} book={book} ordinal={1} tab='roles' />);
