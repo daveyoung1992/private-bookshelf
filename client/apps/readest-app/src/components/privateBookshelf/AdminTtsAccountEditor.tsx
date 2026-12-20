@@ -363,7 +363,7 @@ export function AdminTtsVoiceCatalog({ api, voices, accounts, disabled, activePr
       offset={offset} onScroll={onScroll} onPageChange={onStop}>
       {(voice) => {
         const summary = [!voice.available && voice.status, voice.visibility === 'group' && '仅组内',
-          search.tags(voice.id) || ttsGenders[voice.gender], voice.language, voice.account?.label].filter(Boolean).join(' · ');
+          search.tags(voice.id) || ttsGenders[voice.gender], languageName(voice.language), voice.account?.label].filter(Boolean).join(' · ');
         return <div style={{ width: '100%', minWidth: 0 }}>
           <div className='pbs-tts-member' style={{ border: 0, minHeight: 76 }}>
             <Button className='pbs-tts-entry' aria-label={accounts ? `音色标签 ${voice.label}` : `编辑音色 ${voice.label}`}

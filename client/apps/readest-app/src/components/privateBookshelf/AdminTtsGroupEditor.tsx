@@ -5,6 +5,7 @@ import { AdminVoiceTags } from './AdminVoiceTags';
 import type { PrivateBookshelfApi, TtsRouting, TtsVisibility, TtsVoiceGroupDraft, Voice } from '@/services/privateBookshelf';
 import { AdminTtsPreviewButton, TtsPreviewVoice, TtsProgress, TtsRows, TtsSearch, useTtsSearch, type PreviewStatus } from './AdminTtsUi';
 import { AdminEmpty } from './AdminUi';
+import { languageName } from './VoiceCatalog';
 
 export const ttsRoutes = {
   order: ['按顺序自动替补', '按下方顺序尝试可用音色。置顶即可更换首选。'],
@@ -220,7 +221,7 @@ export function AdminTtsGroupEditor({ api, group, otherNames, candidates, disabl
               }} /></label>}
             {!voice?.available && <small>{voice?.status ?? '音色已移除'}</small>}
             <DisclosurePanel className='pbs-admin-actions'>
-              {voice && <small>{voice.account} · {voice.language} · {ttsGenders[voice.gender]} · {ttsVisibility[voice.visibility]}</small>}
+              {voice && <small>{voice.account} · {languageName(voice.language)} · {ttsGenders[voice.gender]} · {ttsVisibility[voice.visibility]}</small>}
               {audition(id)}
               <Button className='pbs-admin-button' disabled={!index} aria-label={`上移 ${label}`} onClick={() => move(index, index - 1)}><ArrowUp size={16} />上移</Button>
               <Button className='pbs-admin-button' disabled={index === members.length - 1} aria-label={`下移 ${label}`} onClick={() => move(index, index + 1)}><ArrowDown size={16} />下移</Button>
@@ -240,7 +241,7 @@ export function AdminTtsGroupEditor({ api, group, otherNames, candidates, disabl
       {search.feedback}
       {search.visible.length ? <TtsRows items={search.visible} key={query} onPageChange={onStop}>{(voice) => <>
         <div className='pbs-tts-entry'><strong title={voice.label}>{voice.label}</strong>
-          <small>{!voice.available && `${voice.status} · `}{voice.account} · {voice.language} · {search.tags(voice.id) || ttsGenders[voice.gender]}</small>
+          <small>{!voice.available && `${voice.status} · `}{voice.account} · {languageName(voice.language)} · {search.tags(voice.id) || ttsGenders[voice.gender]}</small>
         </div>
         {audition(voice.id)}
         <Button className='pbs-admin-button' disabled={disabled || !voice.available} aria-label={`加入 ${memberLabel(voice.id)}`}
