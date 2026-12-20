@@ -386,7 +386,6 @@ export function VoiceCatalog({
             {query && <Button type='button' aria-label='清空搜索' onClick={() => { setQuery(''); if (focusSearch) input.current?.focus(); }}>
               <LuCircleX size={18} />
             </Button>}
-            {touch && <Button type='button' className='vc-collapse' onClick={() => input.current?.blur()}>收起</Button>}
           </>}
         />
         {!rolePicker && <div className='vc-tools'>

@@ -34,7 +34,7 @@ export function VoiceFilterPanel({
     <style>{`
       .voice-filter-panel { flex: none; }
       .voice-filter-search { min-height: 48px; display: flex; align-items: center; gap: 8px; padding: 0 12px; background: var(--admin-paper, var(--vc-field)); border: 1px solid var(--admin-line, var(--vc-line)); border-radius: 12px; color: var(--admin-muted, var(--vc-muted)); }
-      .voice-filter-search > input { flex: 1; min-width: 0; padding: 0; border: 0; outline: none; background: transparent; color: var(--admin-ink, var(--vc-ink)); font-size: 16px; }
+      .voice-filter-search > input { flex: 1; min-width: 0; padding: 0; border: 0 !important; outline: none; box-shadow: none; appearance: none; background: transparent !important; color: var(--admin-ink, var(--vc-ink)); font-size: 16px; }
       .voice-filter-search > svg { flex: none; }
       .voice-filter-search > small { flex: none; white-space: nowrap; }
       .voice-filter-search .vc-filter-button { flex: none; }
