@@ -1,0 +1,827 @@
+# books / me 域路徑契約（現狀如實版，2026-12-20 對照 server/src/http.ts 核實）
+# 全部端點需 Bearer；書籍端點另經 ACL：書不存在或不可讀一律 404 book not found
+# （不洩漏存在性），未登入 401。標「現狀差異」處只記錄、不改行為。
+
+/api/books:
+  get:
+    tags: [books]
+    summary: 列出目前使用者可見的書
+    responses:
+      '200':
+        description: 可見書單
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [books]
+              properties:
+                books:
+                  type: array
+                  items: { $ref: '#/components/schemas/PublicBook' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+
+/api/books/{bookId}:
+  get:
+    tags: [books]
+    summary: 書籍詳情
+    parameters:
+      - $ref: '../openapi.yaml#/components/parameters/BookId'
+    responses:
+      '200':
+        description: 書籍詳情
+        headers:
+          X-PBS-Content-Version:
+            schema: { type: string }
+            description: 內容版本令牌 v<version>:<hash>
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [book]
+              properties:
+                book: { $ref: '#/components/schemas/PublicBook' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '404': { $ref: '../openapi.yaml#/components/responses/NotFound' }
+
+/api/books/{bookId}/chapters:
+  get:
+    tags: [books]
+    summary: 章節摘要列表
+    parameters:
+      - $ref: '../openapi.yaml#/components/parameters/BookId'
+    responses:
+      '200':
+        description: 章節摘要（不含正文）
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [chapters]
+              properties:
+                chapters:
+                  type: array
+                  items: { $ref: '#/components/schemas/ChapterSummary' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '404': { $ref: '../openapi.yaml#/components/responses/NotFound' }
+
+/api/books/{bookId}/chapters/{ordinal}:
+  get:
+    tags: [books]
+    summary: 單章全文
+    parameters:
+      - $ref: '../openapi.yaml#/components/parameters/BookId'
+      - name: ordinal
+        in: path
+        required: true
+        schema: { type: integer, minimum: 1 }
+      - $ref: '../openapi.yaml#/components/parameters/ContentVersionQuery'
+    responses:
+      '200':
+        description: 章節全文與內容版本
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [chapter]
+              properties:
+                chapter:
+                  allOf:
+                    - $ref: '#/components/schemas/ChapterSummary'
+                    - type: object
+                      required: [text, content_version]
+                      properties:
+                        text: { type: string }
+                        content_version: { type: string }
+      '400':
+        description: content_version 格式不合法
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '404':
+        description: 書不可讀或章節不存在（chapter not found）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '409': { $ref: '../openapi.yaml#/components/responses/Conflict' }
+
+/api/books/{bookId}/cover:
+  get:
+    tags: [books]
+    summary: 書封面（二進制）
+    parameters:
+      - $ref: '../openapi.yaml#/components/parameters/BookId'
+    responses:
+      '200':
+        description: 封面圖片 bytes
+        content:
+          application/octet-stream:
+            schema: { type: string, format: binary }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '404': { $ref: '../openapi.yaml#/components/responses/NotFound' }
+
+/api/books/{bookId}/file:
+  get:
+    tags: [books]
+    summary: 下載 EPUB 閱讀檔（二進制）
+    parameters:
+      - $ref: '../openapi.yaml#/components/parameters/BookId'
+    responses:
+      '200':
+        description: EPUB bytes
+        headers:
+          X-PBS-File-SHA256:
+            schema: { type: string }
+          X-PBS-Content-Version:
+            schema: { type: string }
+        content:
+          application/epub+zip:
+            schema: { type: string, format: binary }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '404': { $ref: '../openapi.yaml#/components/responses/NotFound' }
+      '409': { $ref: '../openapi.yaml#/components/responses/Conflict' }
+      '422':
+        description: 閱讀檔不可用（reading file unavailable）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+
+/api/books/{bookId}/analysis:
+  get:
+    tags: [books]
+    summary: 分析狀態與結果
+    description: |
+      未就緒時 characters/segments 為空陣列。就緒時 characters/segments
+      欄位為 camelCase（現狀差異：與 API 其餘 snake_case 不一致，客戶端須照此對接）。
+    parameters:
+      - $ref: '../openapi.yaml#/components/parameters/BookId'
+    responses:
+      '200':
+        description: 分析狀態與結果
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AnalysisResult' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '404': { $ref: '../openapi.yaml#/components/responses/NotFound' }
+
+/api/books/{bookId}/analysis/status:
+  get:
+    tags: [books]
+    summary: 只取分析狀態
+    parameters:
+      - $ref: '../openapi.yaml#/components/parameters/BookId'
+    responses:
+      '200':
+        description: 分析狀態
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AnalysisStatus' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '404': { $ref: '../openapi.yaml#/components/responses/NotFound' }
+
+/api/books/{bookId}/analysis:ensure:
+  post:
+    tags: [books]
+    summary: 確保分析任務存在並回狀態
+    parameters:
+      - $ref: '../openapi.yaml#/components/parameters/BookId'
+    responses:
+      '200':
+        description: 任務狀態
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AnalysisJob' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '404': { $ref: '../openapi.yaml#/components/responses/NotFound' }
+      '409': { $ref: '../openapi.yaml#/components/responses/Conflict' }
+
+/api/books/{bookId}/analysis:retry:
+  post:
+    tags: [books]
+    summary: 重試分析任務
+    parameters:
+      - $ref: '../openapi.yaml#/components/parameters/BookId'
+    responses:
+      '200':
+        description: 任務狀態
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AnalysisJob' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '404': { $ref: '../openapi.yaml#/components/responses/NotFound' }
+      '409': { $ref: '../openapi.yaml#/components/responses/Conflict' }
+
+/api/books/{bookId}/speech-plan:
+  post:
+    tags: [books]
+    summary: 依錨點建立單人聲 speech plan
+    description: |
+      請求欄位嚴格白名單，未知欄位回 400（code=invalid_anchor，error 同值）。
+      content_version 不符回 409。
+    parameters:
+      - $ref: '../openapi.yaml#/components/parameters/BookId'
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [voice_id, mode, content_version, playback_id, chapter_ordinal, source, start, end]
+            properties:
+              voice_id: { type: string, minLength: 1 }
+              mode: { type: string, enum: [buffered, pcm] }
+              content_version: { type: string }
+              playback_id: { type: string, format: uuid }
+              chapter_ordinal: { type: integer, minimum: 1 }
+              source: { type: string, enum: [text, heading] }
+              start: { type: number }
+              end: { type: number }
+              plan_revision_id: { type: string }
+            additionalProperties: false
+    responses:
+      '200':
+        description: 分段計劃
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [content_version, chapter_ordinal, source, plan_revision_id, parts, next_offset]
+              properties:
+                content_version: { type: string }
+                chapter_ordinal: { type: integer }
+                source: { type: string, enum: [text, heading] }
+                plan_revision_id: { type: string }
+                parts:
+                  type: array
+                  items:
+                    type: object
+                    required: [start, end]
+                    properties:
+                      start: { type: number }
+                      end: { type: number }
+                      pause_after_ms: { type: number }
+                next_offset: { type: [number, 'null'] }
+      '400':
+        description: 參數不合法或音色不可用
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '404': { $ref: '../openapi.yaml#/components/responses/NotFound' }
+      '409': { $ref: '../openapi.yaml#/components/responses/Conflict' }
+
+/api/books/{bookId}/cast/prepare:
+  get:
+    tags: [books]
+    summary: 查詢章節 cast 是否就緒
+    parameters:
+      - $ref: '../openapi.yaml#/components/parameters/BookId'
+      - name: chapter_ordinal
+        in: query
+        required: true
+        schema: { type: integer, minimum: 1 }
+    responses:
+      '200':
+        description: 就緒狀態
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CastPrepare' }
+      '400':
+        description: chapter_ordinal 不合法（error=invalid_chapter，無 code）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '404': { $ref: '../openapi.yaml#/components/responses/NotFound' }
+  post:
+    tags: [books]
+    summary: 準備/查詢章節 cast（帶用戶上下文）
+    parameters:
+      - $ref: '../openapi.yaml#/components/parameters/BookId'
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [chapter_ordinal]
+            properties:
+              chapter_ordinal: { type: integer, minimum: 1 }
+            additionalProperties: true
+    responses:
+      '200':
+        description: 就緒狀態
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CastPrepare' }
+      '400':
+        description: chapter_ordinal 不合法
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '404': { $ref: '../openapi.yaml#/components/responses/NotFound' }
+
+/api/books/{bookId}/book-cast:
+  get:
+    tags: [books]
+    summary: book-cast 播放可用狀態
+    parameters:
+      - $ref: '../openapi.yaml#/components/parameters/BookId'
+    responses:
+      '200':
+        description: 可用狀態
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/BookCastAvailability' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '404': { $ref: '../openapi.yaml#/components/responses/NotFound' }
+
+/api/books/{bookId}/book-cast/activity:
+  post:
+    tags: [books]
+    summary: 上報 book-cast 播放 activity
+    parameters:
+      - $ref: '../openapi.yaml#/components/parameters/BookId'
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [playback_id, chapter_ordinal, content_version, cast_revision_id, state]
+            properties:
+              playback_id: { type: string, format: uuid }
+              chapter_ordinal: { type: integer, minimum: 1 }
+              content_version: { type: number }
+              cast_revision_id: { type: string }
+              state: { type: string, enum: [playing, paused, completed, ended] }
+              sequence: { type: number }
+              plan_revision_id: { type: string }
+              manifest_id: { type: string }
+            additionalProperties: true
+    responses:
+      '200':
+        description: 已記錄
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Ok' }
+      '400':
+        description: 錨點不合法（code=invalid_anchor）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '404': { $ref: '../openapi.yaml#/components/responses/NotFound' }
+
+/api/books/{bookId}/book-cast/plan:
+  post:
+    tags: [books]
+    summary: 建立 book-cast 播放計劃
+    description: 請求欄位嚴格白名單（見 BookCastRange）；響應為計劃分段，形狀隨 cacheable 狀態變化，過渡期以 additionalProperties 容忍。
+    parameters:
+      - $ref: '../openapi.yaml#/components/parameters/BookId'
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/BookCastRange' }
+    responses:
+      '200':
+        description: 播放計劃（parts 含 start/end/character_id）
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      '400':
+        description: 錨點不合法
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '404': { $ref: '../openapi.yaml#/components/responses/NotFound' }
+      '409': { $ref: '../openapi.yaml#/components/responses/Conflict' }
+
+/api/books/{bookId}/book-cast/speak:
+  post:
+    tags: [books]
+    summary: book-cast 合成/播放（永不自動重試）
+    description: 請求同 BookCastRange，另可帶 rate、sentence_start。客戶端永不自動重試，避免重複計費。
+    parameters:
+      - $ref: '../openapi.yaml#/components/parameters/BookId'
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/BookCastRange'
+              - type: object
+                properties:
+                  rate: { type: number }
+                  sentence_start: { type: number }
+    responses:
+      '200':
+        description: 合成結果/音頻計劃
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      '400':
+        description: 錨點不合法
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '404': { $ref: '../openapi.yaml#/components/responses/NotFound' }
+      '409': { $ref: '../openapi.yaml#/components/responses/Conflict' }
+
+/api/books/{bookId}/book-cast/available-audio:
+  get:
+    tags: [books]
+    summary: 查詢可用 book-cast 音頻
+    description: 輸入經 X-PBS-Cast-Range header（URL-encoded JSON，必填 plan_revision_id、manifest_id）；帶 query string 回 400。
+    parameters:
+      - $ref: '../openapi.yaml#/components/parameters/BookId'
+      - name: X-PBS-Cast-Range
+        in: header
+        required: true
+        schema: { type: string }
+        description: URL-encoded JSON，含 plan_revision_id、manifest_id
+    responses:
+      '200':
+        description: 可用音頻資訊
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      '400':
+        description: header 缺失/不合法
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '404': { $ref: '../openapi.yaml#/components/responses/NotFound' }
+
+/api/me/books/{bookId}/open:
+  get:
+    tags: [me]
+    summary: 開書快照
+    parameters:
+      - $ref: '../openapi.yaml#/components/parameters/BookId'
+    responses:
+      '200':
+        description: 書、內容版本、進度與 reader state
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [book, content_version, progress, state, state_available]
+              properties:
+                book: { $ref: '#/components/schemas/PublicBook' }
+                content_version: { type: string }
+                progress:
+                  oneOf:
+                    - { $ref: '#/components/schemas/ReadingProgress' }
+                    - { type: 'null' }
+                state:
+                  description: reader state 快照（形狀由 reader-state 域定義，過渡期容忍任意物件）
+                  type: [object, 'null']
+                  additionalProperties: true
+                state_available: { type: boolean }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '404': { $ref: '../openapi.yaml#/components/responses/NotFound' }
+
+/api/me/books/{bookId}/resume:
+  get:
+    tags: [me]
+    summary: 續讀位置
+    parameters:
+      - $ref: '../openapi.yaml#/components/parameters/BookId'
+    responses:
+      '200':
+        description: 章節總數與續讀章節
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [chapter_count, chapter, title]
+              properties:
+                chapter_count: { type: integer }
+                chapter: { type: [integer, 'null'] }
+                title: { type: [string, 'null'] }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '404': { $ref: '../openapi.yaml#/components/responses/NotFound' }
+
+/api/me/books/{bookId}/progress:
+  get:
+    tags: [me]
+    summary: 個人閱讀進度
+    parameters:
+      - $ref: '../openapi.yaml#/components/parameters/BookId'
+    responses:
+      '200':
+        description: 進度（無紀錄時 progress=null）
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [progress]
+              properties:
+                progress:
+                  oneOf:
+                    - { $ref: '#/components/schemas/ReadingProgress' }
+                    - { type: 'null' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '404': { $ref: '../openapi.yaml#/components/responses/NotFound' }
+  put:
+    tags: [me]
+    summary: 保存個人閱讀進度
+    parameters:
+      - $ref: '../openapi.yaml#/components/parameters/BookId'
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ReadingProgressInput' }
+    responses:
+      '200':
+        description: 已保存
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Ok' }
+      '400':
+        description: 進度不合法（error=invalid progress）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '404':
+        description: 書不可讀或章節不存在
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+
+/api/me/books/{bookId}/reader-state:
+  get:
+    tags: [me]
+    summary: 個人 reader state
+    parameters:
+      - $ref: '../openapi.yaml#/components/parameters/BookId'
+      - $ref: '../openapi.yaml#/components/parameters/ContentVersionQuery'
+    responses:
+      '200':
+        description: reader state
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [state]
+              properties:
+                state:
+                  type: object
+                  additionalProperties: true
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '404': { $ref: '../openapi.yaml#/components/responses/NotFound' }
+      '409': { $ref: '../openapi.yaml#/components/responses/Conflict' }
+  put:
+    tags: [me]
+    summary: 更新 reader state delta
+    description: |
+      body 為 delta 物件；含 bookmarks 時必須帶 content_version 且相符。
+      voice_id 非 null 時必須是公開音色 id 或 @private-bookshelf/book-cast。
+    parameters:
+      - $ref: '../openapi.yaml#/components/parameters/BookId'
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              content_version: { type: string }
+              bookmarks: { type: array, items: { type: object, additionalProperties: true } }
+              voice_id: { type: [string, 'null'] }
+            additionalProperties: true
+    responses:
+      '200':
+        description: 更新後 state
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [state]
+              properties:
+                state:
+                  type: object
+                  additionalProperties: true
+      '400':
+        description: content_version 缺失或 voice 不可用
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '404': { $ref: '../openapi.yaml#/components/responses/NotFound' }
+      '409': { $ref: '../openapi.yaml#/components/responses/Conflict' }
+
+/api/me/books/{bookId}/cast:
+  get:
+    tags: [me]
+    summary: 個人 cast 設定
+    description: 現狀差異：響應欄位為 camelCase（characterId/voiceId/rate），請求為 snake_case。
+    parameters:
+      - $ref: '../openapi.yaml#/components/parameters/BookId'
+    responses:
+      '200':
+        description: cast 綁定列表
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [cast]
+              properties:
+                cast:
+                  type: array
+                  items: { $ref: '#/components/schemas/CastBindingOut' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '404': { $ref: '../openapi.yaml#/components/responses/NotFound' }
+  put:
+    tags: [me]
+    summary: 更新個人 cast 設定
+    parameters:
+      - $ref: '../openapi.yaml#/components/parameters/BookId'
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [cast]
+            properties:
+              cast:
+                type: array
+                items:
+                  type: object
+                  required: [character_id, voice_id]
+                  properties:
+                    character_id: { type: string, minLength: 1 }
+                    voice_id: { type: string, minLength: 1, description: 必須是公開音色 id }
+                    rate: { type: number, minimum: 0.5, maximum: 2, default: 1 }
+                  additionalProperties: true
+            additionalProperties: true
+    responses:
+      '200':
+        description: 更新後 cast（camelCase，見 GET 說明）
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [cast]
+              properties:
+                cast:
+                  type: array
+                  items: { $ref: '#/components/schemas/CastBindingOut' }
+      '400':
+        description: cast 非陣列或條目不合法
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '404': { $ref: '../openapi.yaml#/components/responses/NotFound' }
+
+components:
+  schemas:
+    PublicBook:
+      type: object
+      required: [id, title, author, summary, language, tags, age_min, has_cover, category_id, category_name, created_at, updated_at]
+      properties:
+        id: { type: string }
+        title: { type: string }
+        author: { type: string }
+        summary: { type: string }
+        language: { type: string }
+        tags: { type: array, items: { type: string } }
+        age_min: { type: [number, 'null'] }
+        has_cover: { type: boolean }
+        category_id: { type: [string, 'null'] }
+        category_name: { type: [string, 'null'] }
+        created_at: { type: string }
+        updated_at: { type: string }
+    ChapterSummary:
+      type: object
+      required: [id, ordinal, title, word_count]
+      properties:
+        id: { type: string }
+        ordinal: { type: integer }
+        title: { type: string }
+        word_count: { type: integer }
+    AnalysisStatus:
+      type: object
+      required: [status, analyzer_version, error]
+      properties:
+        status: { type: string, enum: [queued, running, ready, failed, none] }
+        analyzer_version: { type: string }
+        error: { type: [string, 'null'] }
+    AnalysisJob:
+      type: object
+      required: [status, job_id, analyzer_version, error]
+      properties:
+        status: { type: string, enum: [queued, running, ready, failed, none] }
+        job_id: { type: string }
+        analyzer_version: { type: string }
+        error: { type: [string, 'null'] }
+    AnalysisResult:
+      type: object
+      required: [status, analyzer_version, error, characters, segments]
+      properties:
+        status: { type: string, enum: [queued, running, ready, failed, none] }
+        analyzer_version: { type: string }
+        error: { type: [string, 'null'] }
+        characters:
+          type: array
+          description: camelCase 欄位（現狀）
+          items:
+            type: object
+            required: [characterId, displayName, aliases, genderHint, description]
+            properties:
+              characterId: { type: string }
+              displayName: { type: string }
+              aliases: { type: array, items: { type: string } }
+              genderHint: { type: string }
+              description: { type: string }
+        segments:
+          type: array
+          description: camelCase 欄位（現狀）
+          items:
+            type: object
+            required: [chapterId, ordinal, startOffset, endOffset, characterId, textHash, isDialogue]
+            properties:
+              chapterId: { type: string }
+              ordinal: { type: integer }
+              startOffset: { type: integer }
+              endOffset: { type: integer }
+              characterId: { type: [string, 'null'] }
+              textHash: { type: string }
+              isDialogue: { type: boolean }
+    CastPrepare:
+      type: object
+      required: [ready, state]
+      properties:
+        ready: { type: boolean }
+        state: { type: string, description: prepare 狀態（ready 時 ready=true；不可用時 state=unavailable） }
+    BookCastAvailability:
+      type: object
+      required: [book_id, content_version, analysis_revision_id, cast_revision_id, ready, reason]
+      properties:
+        book_id: { type: string }
+        content_version: { type: number }
+        analysis_revision_id: { type: [string, 'null'] }
+        cast_revision_id: { type: [string, 'null'] }
+        ready: { type: boolean }
+        reason: { type: [string, 'null'], description: 不可用原因 code，ready 時為 null }
+    BookCastRange:
+      type: object
+      required: [chapter_ordinal, source, start, end, content_version]
+      properties:
+        chapter_ordinal: { type: integer }
+        source: { type: string, enum: [heading, text] }
+        start: { type: number }
+        end: { type: number }
+        content_version: { type: number }
+        cast_revision_id: { type: string }
+        playback_id: { type: string, format: uuid }
+        plan_revision_id: { type: string }
+        manifest_id: { type: [string, 'null'] }
+        plan_protocol: { type: integer, const: 1, description: 僅 plan 端點 }
+        listening_process_id: { type: string, description: 僅 plan 端點 }
+      additionalProperties: false
+    ReadingProgress:
+      type: object
+      required: [chapter, position, cfi, chapter_title, book_fraction]
+      properties:
+        chapter: { type: integer, minimum: 1 }
+        position: { type: number }
+        cfi: { type: [string, 'null'] }
+        chapter_title: { type: [string, 'null'] }
+        book_fraction: { type: [number, 'null'], minimum: 0, maximum: 1 }
+    ReadingProgressInput:
+      type: object
+      required: [chapter, position]
+      properties:
+        chapter: { type: integer, minimum: 1 }
+        position: { type: number }
+        cfi: { type: [string, 'null'], description: 不合法時服務端存 null }
+        chapter_title: { type: [string, 'null'] }
+        book_fraction: { type: [number, 'null'], minimum: 0, maximum: 1 }
+      additionalProperties: true
+    CastBindingOut:
+      type: object
+      description: camelCase（現狀，與請求 snake_case 不一致）
+      required: [characterId, voiceId, rate]
+      properties:
+        characterId: { type: string }
+        voiceId: { type: string }
+        rate: { type: number }

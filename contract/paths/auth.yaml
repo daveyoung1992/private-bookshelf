@@ -1,0 +1,199 @@
+# auth 域路徑契約（現狀如實版，2026-12-20 對照 server/src/http.ts 核實）
+# 本文件是 path item 片段集合，配合 contract/openapi.yaml 使用。
+# 標「現狀差異」處為與目標契約不一致之處，本文件只記錄、不改行為。
+
+/api/health:
+  get:
+    tags: [system]
+    summary: 存活檢查（公開）
+    security: []
+    responses:
+      '200':
+        description: 核心表可讀
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [status, api_version, analyzer_version]
+              properties:
+                status: { type: string, const: ok }
+                api_version: { type: string, example: 0.1.0 }
+                analyzer_version: { type: string }
+      '503':
+        description: 核心表不可讀（形狀同 200，status=degraded，非 Error 形狀）
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [status, api_version, analyzer_version]
+              properties:
+                status: { type: string, const: degraded }
+                api_version: { type: string }
+                analyzer_version: { type: string }
+
+/api/capabilities:
+  get:
+    tags: [system]
+    summary: 能力旗標（公開）
+    security: []
+    responses:
+      '200':
+        description: 服務資訊與功能旗標
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, api_version, source_url, license, capabilities]
+              properties:
+                name: { type: string, const: private-bookshelf }
+                api_version: { type: string }
+                source_url: { type: [string, 'null'] }
+                license: { type: string, const: AGPL-3.0-only }
+                capabilities:
+                  type: object
+                  description: 旗標集合；條件旗標（virtual_chapter_v1、playback_quality_v1）僅在啟用時出現
+                  properties:
+                    reader_open_v1: { type: boolean }
+                    virtual_chapter_v1: { type: boolean }
+                    playback_quality_v1: { type: boolean }
+                    voices: { type: boolean }
+                    analysis: { type: boolean }
+                    multi_voice: { type: boolean }
+                    upstream_sources: { type: boolean }
+                    anchor_speech: { type: boolean }
+                    reading_plan_v1: { type: boolean }
+                    tts_provider: { type: string, example: managed }
+                    analyzer_version: { type: string }
+                  additionalProperties: true
+
+/api/auth/login:
+  post:
+    tags: [auth]
+    summary: 登入，換取 access + refresh token 對
+    description: |
+      非冪等（每次成功新建 session family），客戶端不自動重試。
+      登入限流按來源 IP + 用戶名；失敗不區分用戶名/密碼錯誤（防枚舉）。
+      現狀差異：缺欄位或非 string 時按空串處理，最終 401（目標為 400 invalid_input）；
+      錯誤響應無 code 欄位（目標補齊 code）。
+    security: []
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [username, password]
+            properties:
+              username: { type: string, description: 登入名 }
+              password: { type: string, description: 密碼，僅傳輸不落日誌 }
+            additionalProperties: true
+    responses:
+      '200':
+        description: 登入成功
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [access_token, refresh_token, token_type, access_expires_in_ms, user, capabilities]
+              properties:
+                access_token: { type: string, description: Bearer access token，短時效 }
+                refresh_token: { type: string, description: 單次使用、輪換；重放觸發 family 撤銷 }
+                token_type: { type: string, const: Bearer }
+                access_expires_in_ms: { type: number, description: access token 有效毫秒數 }
+                user: { $ref: '#/components/schemas/PublicUser' }
+                capabilities:
+                  type: string
+                  const: /api/capabilities
+                  description: 能力端點路徑字串（非物件），需另行 GET
+      '401':
+        description: 用戶名或密碼錯誤（現狀 error="invalid credentials"，無 code）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '429':
+        description: 觸發登入限流（現狀 error="too many login attempts"，無 code）
+        headers:
+          Retry-After:
+            schema: { type: string }
+            description: 等待秒數
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+
+/api/auth/refresh:
+  post:
+    tags: [auth]
+    summary: 以 refresh token 輪換 token 對
+    description: |
+      不要求有效 access token。refresh token 單次使用；重放觸發 family 撤銷。
+      現狀差異：缺欄位/非 string 按空串處理，最終 401；錯誤無 code。
+    security: []
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [refresh_token]
+            properties:
+              refresh_token: { type: string }
+            additionalProperties: true
+    responses:
+      '200':
+        description: 輪換成功（不含 user 與 capabilities）
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [access_token, refresh_token, token_type, access_expires_in_ms]
+              properties:
+                access_token: { type: string }
+                refresh_token: { type: string }
+                token_type: { type: string, const: Bearer }
+                access_expires_in_ms: { type: number }
+      '401':
+        description: refresh token 無效（現狀 error="invalid refresh token"，無 code）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+
+/api/auth/logout:
+  post:
+    tags: [auth]
+    summary: 撤銷登入族
+    description: |
+      不要求有效 access token（過期 access 也能定位 family）。
+      Bearer access token 與 body refresh_token 任一或兩者都可提供；
+      兩者皆缺時仍回 200（現狀：靜默成功，冪等）。
+    security: []
+    requestBody:
+      required: false
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              refresh_token: { type: string }
+            additionalProperties: true
+    responses:
+      '200':
+        description: 已撤銷（或無可撤銷）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Ok' }
+
+components:
+  schemas:
+    PublicUser:
+      type: object
+      description: 唯一允許離開服務端的用戶形狀（server/src/types.ts PublicUser）
+      required: [id, username, display_name, role, policy, access_scope, age_limit, include_unknown]
+      properties:
+        id: { type: string }
+        username: { type: string }
+        display_name: { type: string }
+        role: { type: string, enum: [admin, member] }
+        policy: { type: string, enum: [all, age, allowlist] }
+        access_scope: { type: string, enum: [all, selected] }
+        age_limit: { type: [number, 'null'] }
+        include_unknown: { type: boolean }
