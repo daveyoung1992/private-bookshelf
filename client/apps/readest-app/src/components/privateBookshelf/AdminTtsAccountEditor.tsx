@@ -1,5 +1,5 @@
 import { Button, Input, Select } from '@headlessui/react';
-import { AudioLines, ChevronRight, Plus, Search } from 'lucide-react';
+import { AudioLines, ChevronRight, Plus } from 'lucide-react';
 import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { AdminEmpty, AdminStatus } from './AdminUi';
 import type { PrivateBookshelfApi, TtsAccount, TtsAccountConfig, TtsAccountConfigInput, TtsBilling, TtsVisibility, TtsVoiceConfigInput, Voice } from '@/services/privateBookshelf';
@@ -340,6 +340,10 @@ export function AdminTtsVoiceCatalog({ api, voices, accounts, disabled, activePr
     <Button className='pbs-admin-button primary pbs-tts-wide' disabled={disabled || accounts?.length === 0}
       onClick={() => open('', 'new')}><Plus size={18} />{accounts ? '添加音色' : '新增音色'}</Button>
     <VoiceFilterPanel
+      query={query}
+      onQueryChange={(value) => { onStop?.(); filter({ query: value }); }}
+      placeholder={accounts ? '搜索音色或标签' : '搜索音色目录'}
+      ariaLabel={accounts ? '搜索音色或标签' : '搜索音色目录'}
       count={search.visible.length}
       loading={search.loading}
       expanded={filterOpen}
@@ -352,10 +356,6 @@ export function AdminTtsVoiceCatalog({ api, voices, accounts, disabled, activePr
         kind: kinds.map((item) => ({ value: item, label: item === 'group' ? '音色组' : '独立音色' })),
       }}
       onChange={(key, value) => { onStop?.(); filter({ [key]: value }); }}
-      search={<><Search size={17} aria-hidden /><Input type='search' aria-label={accounts ? '搜索音色或标签' : '搜索音色目录'}
-        placeholder={accounts ? '搜索音色或标签' : '搜索音色目录'} value={query}
-        onChange={(event) => { onStop?.(); filter({ query: event.target.value }); }}
-        onKeyDown={(event) => { if (event.key === 'Enter') event.preventDefault(); }} /></>}
     />
     {search.feedback}
     {search.visible.length ? <TtsRows key={JSON.stringify([query, language, gender])} items={search.visible} height={accounts ? 88 : 152}

@@ -1,7 +1,6 @@
 import {
   Button,
   Combobox,
-  ComboboxInput,
   ComboboxOption,
   ComboboxOptions,
 } from '@headlessui/react';
@@ -19,11 +18,9 @@ import { VoiceFilterPanel } from './VoiceFilterPanel';
 import type { VoiceFilterOptions } from './VoiceFilterControls';
 import {
   LuCheck,
-  LuCircleX,
   LuLoaderCircle,
   LuPause,
   LuPlay,
-  LuSearch,
   LuSearchX,
   LuX,
 } from 'react-icons/lu';
@@ -123,10 +120,6 @@ function describe(voice: CatalogVoice) {
 }
 
 type CatalogRow = ReturnType<typeof describe>;
-
-function CatalogInput({ 'aria-controls': controls, ...props }: ComponentPropsWithRef<'input'>) {
-  return <input {...props} aria-controls={controls && `${controls}-listbox`} />;
-}
 
 function CatalogOptions({
   id,
@@ -361,6 +354,10 @@ export function VoiceCatalog({
         }}
       >
         <VoiceFilterPanel
+          query={query}
+          onQueryChange={(value) => { setQuery(value); setNavigating(false); }}
+          placeholder={rolePicker ? '搜索音色名称' : '搜索音色、语言或供应商'}
+          ariaLabel={searchLabel}
           count={rolePicker ? undefined : available}
           expanded={expanded}
           onToggle={() => setExpanded(!expanded)}
@@ -370,23 +367,16 @@ export function VoiceCatalog({
             onFilterChange?.();
             setSelected((previous) => ({ ...previous, [key]: value }));
           }}
-          search={<>
-            <LuSearch size={18} aria-hidden='true' />
-            <ComboboxInput as={CatalogInput} ref={input} aria-label={searchLabel}
-              placeholder={rolePicker ? '搜索音色名称' : '搜索音色、语言或供应商'} data-autofocus={focusSearch || undefined}
-              autoComplete='off' spellCheck={false} enterKeyHint='search' displayValue={() => query}
-              onChange={(event) => { setQuery(event.target.value); setNavigating(false); }}
-              onBlur={() => setNavigating(false)}
-              onKeyDownCapture={(event) => {
-                if (event.key === 'ArrowDown' || event.key === 'ArrowUp') setNavigating(true);
-                if (touch && event.key === 'Enter' && !event.nativeEvent.isComposing && !navigating) {
-                  event.preventDefault(); event.stopPropagation(); event.currentTarget.blur();
-                }
-              }} />
-            {query && <Button type='button' aria-label='清空搜索' onClick={() => { setQuery(''); if (focusSearch) input.current?.focus(); }}>
-              <LuCircleX size={18} />
-            </Button>}
-          </>}
+          inputMode='combobox'
+          inputRef={input}
+          autoFocus={focusSearch}
+          onInputBlur={() => setNavigating(false)}
+          onInputKeyDownCapture={(event) => {
+            if (event.key === 'ArrowDown' || event.key === 'ArrowUp') setNavigating(true);
+            if (touch && event.key === 'Enter' && !event.nativeEvent.isComposing && !navigating) {
+              event.preventDefault(); event.stopPropagation(); event.currentTarget.blur();
+            }
+          }}
         />
         {!rolePicker && <div className='vc-tools'>
           <Button
