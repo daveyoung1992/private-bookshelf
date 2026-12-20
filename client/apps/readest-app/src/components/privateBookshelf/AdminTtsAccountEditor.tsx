@@ -1,5 +1,5 @@
 import { Button, Input, Select } from '@headlessui/react';
-import { AudioLines, ChevronRight, Plus } from 'lucide-react';
+import { AudioLines, ChevronRight, Plus, Search } from 'lucide-react';
 import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { AdminEmpty, AdminStatus } from './AdminUi';
 import type { PrivateBookshelfApi, TtsAccount, TtsAccountConfig, TtsAccountConfigInput, TtsBilling, TtsVisibility, TtsVoiceConfigInput, Voice } from '@/services/privateBookshelf';
@@ -7,10 +7,10 @@ import { aiError, useAiRead } from './AdminAiState';
 import { AdminConfigField, AdminConfigForm, AdminCredentialField, configText } from './AdminProviderConfig';
 import { ProviderFlag, ProviderRefresh } from './AdminProviderUi';
 import { ttsGenders, ttsVisibility } from './AdminTtsGroupEditor';
-import { AdminTtsFeedback, AdminTtsPreviewButton, TtsDialog, TtsLink, TtsPreviewVoice, TtsProgress, TtsRows, TtsSearch, ttsAccountHref, ttsBillingLabel, ttsGroupHref, useTtsListPosition, useTtsSearch, type PreviewStatus } from './AdminTtsUi';
+import { AdminTtsFeedback, AdminTtsPreviewButton, TtsDialog, TtsLink, TtsPreviewVoice, TtsProgress, TtsRows, ttsAccountHref, ttsBillingLabel, ttsGroupHref, useTtsListPosition, useTtsSearch, type PreviewStatus } from './AdminTtsUi';
 import { AdminVoiceTags } from './AdminVoiceTags';
 import { languageName } from './VoiceCatalog';
-import { VoiceFilterButton, VoiceFilterFields, type VoiceFilterOptions, type VoiceFilterValues } from './VoiceFilterControls';
+import { VoiceFilterPanel } from './VoiceFilterPanel';
 
 const providerLabels = {
   azure: 'Azure Speech', qwen: 'Qwen TTS', fish: 'Fish Audio', speechify: 'Speechify', mock: 'Mock',
@@ -313,7 +313,6 @@ export function AdminTtsVoiceCatalog({ api, voices, accounts, disabled, activePr
       {onGroups && <Button className='pbs-admin-button pbs-tts-text' disabled={tagBusy} onClick={() => { close(); onGroups(); }}>管理音色组</Button>}
     </TtsDialog>;
   }
-  const filters = language || provider || gender || kind || languages.length > 1 || providers.length > 1 || genders.length > 1 || kinds.length > 1;
   return <>
     {panel === 'new' && <TtsDialog page title='添加音色' busy={disabled} onClose={close}>
       <section className='pbs-admin-panel'>
@@ -340,20 +339,24 @@ export function AdminTtsVoiceCatalog({ api, voices, accounts, disabled, activePr
     {!accounts && <h2>本账号音色目录</h2>}
     <Button className='pbs-admin-button primary pbs-tts-wide' disabled={disabled || accounts?.length === 0}
       onClick={() => open('', 'new')}><Plus size={18} />{accounts ? '添加音色' : '新增音色'}</Button>
-    <TtsSearch label={accounts ? '搜索音色或标签' : '搜索音色目录'} query={query} count={search.visible.length}
-      loading={search.loading} change={(value) => { onStop?.(); filter({ query: value }); }}>
-      {filters && <VoiceFilterButton expanded={filterOpen} onToggle={() => setFilterOpen((value) => !value)} />}
-    </TtsSearch>
-    {filterOpen && <VoiceFilterFields
+    <VoiceFilterPanel
+      count={search.visible.length}
+      loading={search.loading}
+      expanded={filterOpen}
+      onToggle={() => setFilterOpen((value) => !value)}
       values={{ language, provider, gender, kind }}
       options={{
         language: languages.map((item) => ({ value: item, label: languageName(item) })),
         provider: providers.map((item) => ({ value: item, label: ttsProviderLabel(item) })),
         gender: genders.map((item) => ({ value: item, label: ttsGenders[item] })),
         kind: kinds.map((item) => ({ value: item, label: item === 'group' ? '音色组' : '独立音色' })),
-      } satisfies VoiceFilterOptions}
-      onChange={(key, value) => { onStop?.(); filter({ [key]: value } as Partial<VoiceFilterValues>); }}
-    />}
+      }}
+      onChange={(key, value) => { onStop?.(); filter({ [key]: value }); }}
+      search={<><Search size={17} aria-hidden /><Input type='search' aria-label={accounts ? '搜索音色或标签' : '搜索音色目录'}
+        placeholder={accounts ? '搜索音色或标签' : '搜索音色目录'} value={query}
+        onChange={(event) => { onStop?.(); filter({ query: event.target.value }); }}
+        onKeyDown={(event) => { if (event.key === 'Enter') event.preventDefault(); }} /></>}
+    />
     {search.feedback}
     {search.visible.length ? <TtsRows key={JSON.stringify([query, language, gender])} items={search.visible} height={accounts ? 88 : 152}
       offset={offset} onScroll={onScroll} onPageChange={onStop}>

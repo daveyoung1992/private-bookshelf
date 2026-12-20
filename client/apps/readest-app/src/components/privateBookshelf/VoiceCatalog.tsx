@@ -15,7 +15,8 @@ import {
   type ReactNode,
 } from 'react';
 import { createPortal } from 'react-dom';
-import { VoiceFilterButton, VoiceFilterFields, type VoiceFilterOptions } from './VoiceFilterControls';
+import { VoiceFilterPanel } from './VoiceFilterPanel';
+import type { VoiceFilterOptions } from './VoiceFilterControls';
 import {
   LuCheck,
   LuCircleX,
@@ -359,51 +360,35 @@ export function VoiceCatalog({
           if (row && !pending) onSelect(row.voice.id);
         }}
       >
-        <div className='vc-search'>
-          <LuSearch size={18} aria-hidden='true' />
-          <ComboboxInput
-            as={CatalogInput}
-            ref={input}
-            aria-label={searchLabel}
-            placeholder={rolePicker ? '搜索音色名称' : '搜索音色、语言或供应商'}
-            data-autofocus={focusSearch || undefined}
-            autoComplete='off'
-            spellCheck={false}
-            enterKeyHint='search'
-            displayValue={() => query}
-            onChange={(event) => {
-              setQuery(event.target.value);
-              setNavigating(false);
-            }}
-            onBlur={() => setNavigating(false)}
-            onKeyDownCapture={(event) => {
-              if (event.key === 'ArrowDown' || event.key === 'ArrowUp') setNavigating(true);
-              if (touch && event.key === 'Enter' && !event.nativeEvent.isComposing && !navigating) {
-                event.preventDefault();
-                event.stopPropagation();
-                event.currentTarget.blur();
-              }
-            }}
-          />
-          {query && (
-            <Button
-              type='button'
-              aria-label='清空搜索'
-              onClick={() => {
-                setQuery('');
-                if (focusSearch) input.current?.focus();
-              }}
-            >
+        <VoiceFilterPanel
+          count={rolePicker ? undefined : available}
+          expanded={expanded}
+          onToggle={() => setExpanded(!expanded)}
+          values={selected}
+          options={fields.reduce((result, key, index) => ({ ...result, [key]: filterOptions[index]?.map((label) => ({ value: label, label })) ?? [] }), {} as VoiceFilterOptions)}
+          onChange={(key, value) => {
+            onFilterChange?.();
+            setSelected((previous) => ({ ...previous, [key]: value }));
+          }}
+          search={<>
+            <LuSearch size={18} aria-hidden='true' />
+            <ComboboxInput as={CatalogInput} ref={input} aria-label={searchLabel}
+              placeholder={rolePicker ? '搜索音色名称' : '搜索音色、语言或供应商'} data-autofocus={focusSearch || undefined}
+              autoComplete='off' spellCheck={false} enterKeyHint='search' displayValue={() => query}
+              onChange={(event) => { setQuery(event.target.value); setNavigating(false); }}
+              onBlur={() => setNavigating(false)}
+              onKeyDownCapture={(event) => {
+                if (event.key === 'ArrowDown' || event.key === 'ArrowUp') setNavigating(true);
+                if (touch && event.key === 'Enter' && !event.nativeEvent.isComposing && !navigating) {
+                  event.preventDefault(); event.stopPropagation(); event.currentTarget.blur();
+                }
+              }} />
+            {query && <Button type='button' aria-label='清空搜索' onClick={() => { setQuery(''); if (focusSearch) input.current?.focus(); }}>
               <LuCircleX size={18} />
-            </Button>
-          )}
-          {rolePicker && mode === 'book' && <VoiceFilterButton expanded={expanded} onToggle={() => setExpanded(!expanded)} />}
-          {touch && (
-            <Button type='button' className='vc-collapse' onClick={() => input.current?.blur()}>
-              收起
-            </Button>
-          )}
-        </div>
+            </Button>}
+            {touch && <Button type='button' className='vc-collapse' onClick={() => input.current?.blur()}>收起</Button>}
+          </>}
+        />
         {!rolePicker && <div className='vc-tools'>
           <Button
             type='button'
@@ -430,16 +415,7 @@ export function VoiceCatalog({
               音色组
             </Button>
           )}
-          <VoiceFilterButton expanded={expanded} onToggle={() => setExpanded(!expanded)} />
         </div>}
-        {expanded && <VoiceFilterFields
-          values={selected}
-          options={fields.reduce((result, key, index) => ({ ...result, [key]: filterOptions[index]?.map((label) => ({ value: label, label })) ?? [] }), {} as VoiceFilterOptions)}
-          onChange={(key, value) => {
-            onFilterChange?.();
-            setSelected((previous) => ({ ...previous, [key]: value }));
-          }}
-        />}
         {(pending || activeFilters.length > 0 || query.trim() || scope !== 'all') && (
           <div className='vc-chips'>
             {activeFilters.map((key) => (
