@@ -358,7 +358,7 @@ export function VoiceCatalog({
           onQueryChange={(value) => { setQuery(value); setNavigating(false); }}
           placeholder={rolePicker ? '搜索音色名称' : '搜索音色、语言或供应商'}
           ariaLabel={searchLabel}
-          count={rolePicker ? undefined : available}
+          count={available}
           expanded={expanded}
           onToggle={() => setExpanded(!expanded)}
           values={selected}
