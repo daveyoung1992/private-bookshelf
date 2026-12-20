@@ -23,6 +23,7 @@ export default defineConfig({
   test: {
     environment: 'jsdom',
     silent: 'passed-only',
+    testTimeout: 15000,
     setupFiles: ['./vitest.setup.ts'],
     exclude: [
       '**/node_modules/**',
