@@ -1,11 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { AdminInputError } from './admin.ts';
 import { withReadTransaction } from './db.ts';
-import { documentExtension } from './import-staging.ts';
-
-function bookFormat(filename: string) {
-  return /\.txt$/i.test(filename) ? 'TXT' : documentExtension(filename)?.toUpperCase() ?? null;
-}
+import { bookFormat } from './book-format.ts';
 
 type LibraryRow = {
   id: string; title: string; author: string; summary: string; language: string; tags: string;

@@ -2,7 +2,7 @@
 
 > 本清單由逐行核查 `server/src/http.ts`
 > 及其子路由（`admin-tasks.ts`、`admin-book-tasks.ts`、`tts/admin-reading-plan.ts`、
-> `tts/playback-sessions.ts`）得出，共 **178 個端點**（同一路徑不同 method 分開計）。
+> `tts/playback-sessions.ts`）得出，共 **176 個端點**（同一路徑不同 method 分開計）。
 > 認證欄：`公開` 無需 token；`公開*` 不要求有效 access token（見 auth 契約）；
 > `Bearer` 需有效 access token；`Bearer+ACL` 另經書籍 ACL（不可讀回 404）；
 > `admin` 需 Bearer 且 role=admin。
@@ -178,9 +178,7 @@
 | Method | 路徑 | 認證 | 用途 | 契約狀態 |
 |---|---|---|---|---|
 | GET | `/api/admin/playback-quality/overview` | admin | 播放品質 overview | 待契約化 |
-| GET | `/api/admin/playback-quality/overview/{id}` | admin | 播放品質 overview（帶 id） | 待契約化 |
 | GET | `/api/admin/playback-quality/live` | admin | 播放品質 live | 待契約化 |
-| GET | `/api/admin/playback-quality/live/{id}` | admin | 播放品質 live（帶 id） | 待契約化 |
 | GET | `/api/admin/playback-quality/sessions` | admin | 播放品質 sessions | 待契約化 |
 | GET | `/api/admin/playback-quality/sessions/{id}` | admin | 播放品質 sessions（帶 id） | 待契約化 |
 | GET | `/api/admin/playback-quality/incidents` | admin | 播放品質 incidents | 待契約化 |

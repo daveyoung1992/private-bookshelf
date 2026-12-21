@@ -2,6 +2,7 @@ import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { auth, jsonBody, startTestServer, type TestApp } from "./helpers.ts";
+import { findUserByUsername } from "../src/db.ts";
 
 let app: TestApp;
 let adminToken: string;
@@ -245,4 +246,14 @@ test("invalid admin input is rejected without leaking internals", async () => {
   assert.equal(duplicate.status, 409);
   const body = (await badBook.json()) as { error: string };
   assert.ok(!body.error.includes("/Users/") && !body.error.includes("PBS_"));
+});
+
+test("updating a user to an existing username returns a conflict", async () => {
+  const guest = findUserByUsername(app.db, "guest")!;
+  const response = await app.request(`/api/admin/users/${guest.id}`, auth(adminToken, jsonBody({
+    username: "admin",
+  }, { method: "PUT" })));
+  assert.equal(response.status, 409);
+  assert.deepEqual(await response.json(), { error: "username already exists", code: "username_exists" });
+  assert.equal(findUserByUsername(app.db, "guest")?.id, guest.id);
 });

@@ -84,3 +84,42 @@ it('uses no-store for private reads and sends the content guard only for bookmar
     { bookmarks: { upsert: [], remove: ['b'] }, content_version: 'v1:file' },
   ]);
 });
+
+it('keeps extracted API methods on the compatibility prototype', async () => {
+  const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(Response.json({}));
+  const api = client(fetchImpl);
+  expect(Object.hasOwn(api, 'openBook')).toBe(false);
+  expect(Object.hasOwn(api, 'adminBooks')).toBe(false);
+  expect(typeof PrivateBookshelfApi.prototype.openBook).toBe('function');
+  expect(typeof PrivateBookshelfApi.prototype.adminBooks).toBe('function');
+  const spy = vi.spyOn(PrivateBookshelfApi.prototype, 'openBook');
+  await api.openBook('book', signal);
+  expect(spy).toHaveBeenCalledWith('book', signal);
+});
+
+it('passes audio storage mode through structured query parameters', async () => {
+  const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(Response.json({ usage: {} }));
+  const api = new PrivateBookshelfApi({ host: { baseUrl: 'https://reader.example.org' }, fetchImpl,
+    session: () => ({ accessToken: 'access', refreshToken: 'refresh' }) });
+  await api.adminAudioStorage({ selection: true });
+  expect(String(fetchImpl.mock.calls[0]?.[0])).toBe('https://reader.example.org/api/admin/tts/audio-storage?mode=selection');
+});
+
+it('preserves machine-readable error codes across API paths', async () => {
+  const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(Response.json(
+    { error: 'book_changed', code: 'book_changed' }, { status: 409 },
+  ));
+  const api = new PrivateBookshelfApi({ host: { baseUrl: 'https://reader.example.org' }, fetchImpl,
+    session: () => ({ accessToken: 'access', refreshToken: 'refresh' }) });
+  await expect(api.adminDeleteBookPermanently('book', {
+    title: 'Book', expected_current_version: 1, expected_content_hash: 'ab'.repeat(16),
+  })).rejects.toMatchObject({ status: 409, code: 'book_changed' });
+});
+
+it('reads Retry-After from login throttling responses', async () => {
+  const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(new Response(null, {
+    status: 429, headers: { 'Retry-After': '7' },
+  }));
+  const api = client(fetchImpl);
+  await expect(api.login('user', 'password')).rejects.toMatchObject({ status: 429, retryAfterSeconds: 7 });
+});

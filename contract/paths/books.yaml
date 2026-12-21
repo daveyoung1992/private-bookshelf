@@ -603,10 +603,54 @@
           schema:
             type: object
             properties:
-              content_version: { type: string }
-              bookmarks: { type: array, items: { type: object, additionalProperties: true } }
-              voice_id: { type: [string, 'null'] }
-            additionalProperties: true
+              content_version: { type: string, maxLength: 128 }
+              preferences:
+                type: object
+                properties:
+                  defaultFontSize: { type: number, minimum: 1, maximum: 120 }
+                  lineHeight: { type: number, minimum: 0.8, maximum: 3 }
+                  paragraphMargin: { type: number, minimum: 0, maximum: 4 }
+                  textIndent: { type: number, minimum: -2, maximum: 4 }
+                  marginTopPx: { type: number, minimum: -144, maximum: 144 }
+                  marginBottomPx: { type: number, minimum: -144, maximum: 144 }
+                  marginLeftPx: { type: number, minimum: 0, maximum: 144 }
+                  marginRightPx: { type: number, minimum: 0, maximum: 144 }
+                  compactMarginTopPx: { type: number, minimum: -144, maximum: 144 }
+                  compactMarginBottomPx: { type: number, minimum: -144, maximum: 144 }
+                  compactMarginLeftPx: { type: number, minimum: -144, maximum: 144 }
+                  compactMarginRightPx: { type: number, minimum: -144, maximum: 144 }
+                  scrolled: { type: boolean }
+                  overrideFont: { type: boolean }
+                  overrideLayout: { type: boolean }
+                  theme: { type: string, minLength: 1, maxLength: 64, pattern: '^[a-zA-Z0-9_-]+$' }
+                  ttsRate: { type: number, minimum: 0.5, maximum: 3 }
+                  ttsSentenceGap: { type: number, minimum: 0, maximum: 5 }
+                  ttsParagraphGap: { type: number, minimum: 0, maximum: 5 }
+                additionalProperties: false
+              bookmarks:
+                type: object
+                required: [upsert, remove]
+                properties:
+                  upsert:
+                    type: array
+                    maxItems: 200
+                    items:
+                      type: object
+                      required: [id, cfi, chapter]
+                      properties:
+                        id: { type: string, minLength: 1, maxLength: 128, pattern: '^[a-zA-Z0-9_.:-]+$' }
+                        cfi: { type: [string, 'null'] }
+                        chapter: { type: integer, minimum: 1 }
+                        text: { type: string, maxLength: 1024 }
+                        created_at: { type: integer, minimum: 0, maximum: 8640000000000000 }
+                      additionalProperties: false
+                  remove:
+                    type: array
+                    maxItems: 200
+                    items: { type: string, minLength: 1, maxLength: 128, pattern: '^[a-zA-Z0-9_.:-]+$' }
+                additionalProperties: false
+              voice_id: { type: [string, 'null'], maxLength: 128 }
+            additionalProperties: false
     responses:
       '200':
         description: 更新後 state

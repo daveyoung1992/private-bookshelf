@@ -41,6 +41,7 @@ export default function PrivateBookshelfHome() {
   const [passphrase, setPassphrase] = useState('');
   const [loginError, setLoginError] = useState('');
   const [loggingIn, setLoggingIn] = useState(false);
+  const [loginRetryAt, setLoginRetryAt] = useState<number | null>(null);
   const [user, setUser] = useState<PublicUser | null>(null);
   const [capabilities, setCapabilities] = useState<Capabilities | null>(null);
   const [books, setBooks] = useState<Book[]>([]);
@@ -56,6 +57,21 @@ export default function PrivateBookshelfHome() {
   const searchField = useRef<HTMLInputElement>(null);
   const settingsDialog = useRef<HTMLDialogElement>(null);
   const nowPlaying = useNowPlaying();
+  const loginCoolingDown = loginRetryAt !== null && loginRetryAt > Date.now();
+
+  useEffect(() => {
+    if (loginRetryAt === null) return;
+    const remaining = loginRetryAt - Date.now();
+    if (remaining <= 0) {
+      setLoginRetryAt(null);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      const next = loginRetryAt - 1000;
+      setLoginRetryAt(next > Date.now() ? next : null);
+    }, Math.min(remaining, 1000));
+    return () => window.clearTimeout(timer);
+  }, [loginRetryAt]);
 
   const getShelfSession = useCallback(() => {
     if (!loginId || loadHostConfig()?.baseUrl !== baseUrl) return null;
@@ -207,6 +223,7 @@ export default function PrivateBookshelfHome() {
     setBooks([]);
     setLoginId(undefined);
     setLoginError('');
+    setLoginRetryAt(null);
     setStage('login');
   };
 
@@ -226,6 +243,7 @@ export default function PrivateBookshelfHome() {
         return;
       }
       clearSession();
+      setLoginRetryAt(null);
       resetLogin();
       setPassphrase('');
       setCapabilities(null);
@@ -241,7 +259,7 @@ export default function PrivateBookshelfHome() {
 
   const onLogin = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (!api || loggingIn) return;
+    if (!api || loggingIn || loginCoolingDown) return;
     setLoginError('');
     setLoggingIn(true);
     try {
@@ -259,6 +277,7 @@ export default function PrivateBookshelfHome() {
       window.dispatchEvent(new Event('pbs:session'));
       setLoginId(savedId);
       setUser(result.user);
+      setLoginRetryAt(null);
       setPassphrase('');
       setCategoryFilter('');
       setSearch('');
@@ -266,9 +285,15 @@ export default function PrivateBookshelfHome() {
       setBooksError('');
       setStage('ready');
     } catch (error) {
-      setLoginError(error instanceof ApiError && error.status === 429
-        ? '登录尝试过于频繁，请稍后再试。'
-        : '登录失败，请检查账号与后台地址。');
+      if (error instanceof ApiError && error.status === 429) {
+        const retryAt = error.retryAtMs ?? Date.now() + Math.max(1, error.retryAfterSeconds ?? 1) * 1000;
+        setLoginRetryAt(retryAt);
+        const seconds = error.retryAfterSeconds;
+        setLoginError(seconds === undefined ? '登录尝试过于频繁，请稍后再试。'
+          : `登录尝试过于频繁，请 ${Math.max(1, seconds)} 秒后再试。`);
+      } else {
+        setLoginError('登录失败，请检查账号与后台地址。');
+      }
     } finally {
       setLoggingIn(false);
     }
@@ -379,7 +404,9 @@ export default function PrivateBookshelfHome() {
                     onChange={(event) => setUsername(event.target.value)} /></label>
                   <label>密码<Input autoComplete='current-password' type='password' required value={passphrase}
                     onChange={(event) => setPassphrase(event.target.value)} /></label>
-                  <Button className={s['primary']} type='submit' disabled={loggingIn}>{loggingIn ? '登录中…' : '登录'}</Button>
+                  <Button className={s['primary']} type='submit' disabled={loggingIn || loginCoolingDown}>
+                    {loggingIn ? '登录中…' : loginCoolingDown ? '请稍候…' : '登录'}
+                  </Button>
                   {loginError && <p className={s['error']} role='alert'>{loginError}</p>}
                 </form>
               </>}

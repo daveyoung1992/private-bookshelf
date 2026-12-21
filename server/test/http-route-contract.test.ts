@@ -70,6 +70,25 @@ test('OpenAPI resolves local references and covers exactly the marked operations
   assert.deepEqual(operations, new Set(covered.map(r => `${r.method} ${r.path}`)));
 });
 
+test('reader-state schema matches the runtime delta shape', () => {
+  const document = parse(readFileSync(new URL('../../contract/paths/books.yaml', import.meta.url), 'utf8')) as Record<string, any>;
+  const schema = document['/api/me/books/{bookId}/reader-state'].put.requestBody.content['application/json'].schema;
+  assert.equal(schema.additionalProperties, false);
+  assert.equal(schema.properties.preferences.additionalProperties, false);
+  assert.deepEqual(Object.keys(schema.properties.bookmarks.properties).sort(), ['remove', 'upsert']);
+  assert.deepEqual(schema.properties.bookmarks.required.sort(), ['remove', 'upsert']);
+  assert.equal(schema.properties.bookmarks.additionalProperties, false);
+  assert.deepEqual(schema.properties.bookmarks.properties.upsert.items.required.sort(), ['cfi', 'chapter', 'id']);
+  assert.equal(schema.properties.bookmarks.properties.upsert.items.additionalProperties, false);
+});
+
+test('quality inventory lists detail ids only where the service supports them', () => {
+  assert.ok(routes.some(route => route.path === '/api/admin/playback-quality/sessions/{id}'));
+  assert.ok(routes.some(route => route.path === '/api/admin/playback-quality/incidents/{id}'));
+  assert.ok(!routes.some(route => route.path === '/api/admin/playback-quality/overview/{id}'));
+  assert.ok(!routes.some(route => route.path === '/api/admin/playback-quality/live/{id}'));
+});
+
 test('static API paths and book subroutes are listed', () => {
   const source = readFileSync(new URL('../src/http.ts', import.meta.url), 'utf8');
   const paths = new Set(routes.map(r => r.path));
@@ -89,6 +108,14 @@ test('static API paths and book subroutes are listed', () => {
   for (const [, tail] of book.matchAll(/tail === ['"]([^'"]+)['"]/g)) {
     assert.ok(paths.has(`/api/books/{bookId}/${tail}`), tail);
   }
+});
+
+test('malformed URL path encoding is a client error', async t => {
+  const app = await startTestServer();
+  t.after(() => app.close());
+  const token = await app.login('guest', 'dev-password');
+  assert.equal((await app.request('/api/books/%', auth(token))).status, 400);
+  assert.equal((await app.request('/api/admin/books/%/cover', auth(token))).status, 400);
 });
 
 test('reader book routes dispatch with the documented method on an accessible book', async t => {

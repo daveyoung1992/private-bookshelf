@@ -147,6 +147,23 @@ test("POST /api/tts/speak with book_id enforces canRead before synthesis", async
   assert.equal(ok.status, 200);
 });
 
+test("book synthesis checks authorization before reporting missing TTS configuration", async () => {
+  const unavailable = await startTestServer({ PBS_TTS_ACCOUNTS: '[]' });
+  try {
+    const token = await unavailable.login('admin', "test-admin-password");
+    const body = {
+      book_id: 'missing-book', content_version: 'v1:missing', voice_id: 'zh-neutral-1',
+      chapter_ordinal: 1, source: 'text', start: 0, end: 1,
+    };
+    for (const path of ['/api/tts/speak', '/api/tts/stream']) {
+      const response = await unavailable.request(path, auth(token, jsonBody(body)));
+      assert.equal(response.status, 404, path);
+    }
+  } finally {
+    await unavailable.close();
+  }
+});
+
 test("TTS usage is recorded and admin-only", async () => {
   await app.request("/api/tts/speak", auth(kidToken, jsonBody({ text: "用量统计测试", voice_id: "zh-male-1" })));
   const denied = await app.request("/api/tts/usage", auth(kidToken));

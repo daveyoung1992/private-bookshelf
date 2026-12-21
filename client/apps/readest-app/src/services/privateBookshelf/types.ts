@@ -476,13 +476,13 @@ export type Capabilities = {
   source_url: string | null;
   license: string;
   capabilities: {
+    reader_open_v1: boolean;
     voices: boolean;
-    analysis: boolean;
     multi_voice: boolean;
     upstream_sources: boolean;
     tts_provider: string;
-    anchor_speech?: boolean;
-    reading_plan_v1?: boolean;
+    anchor_speech: boolean;
+    reading_plan_v1: boolean;
     playback_quality_v1?: boolean;
     virtual_chapter_v1?: boolean;
   };

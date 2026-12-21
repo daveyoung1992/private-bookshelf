@@ -8,6 +8,14 @@ import type { AccessScope, Book, Policy, Role, User } from "./types.ts";
 
 export class AdminInputError extends Error {}
 
+export class DuplicateUsernameError extends AdminInputError {
+  readonly code = 'username_exists';
+
+  constructor() {
+    super('username already exists');
+  }
+}
+
 export class LastAdminError extends Error {
   readonly code = "last_admin";
 
@@ -325,6 +333,10 @@ export function updateUser(db: DatabaseSync, id: string, input: UserInput): User
   return withImmediateTransaction(db, () => {
     const current = findUserById(db, id);
     if (!current) throw new AdminInputError("user not found");
+    const username = input.username || current.username;
+    if (username !== current.username && db.prepare("SELECT 1 FROM users WHERE username = ? AND id <> ?").get(username, id)) {
+      throw new DuplicateUsernameError();
+    }
     const role = input.role ?? current.role;
     const disabled = input.disabled ?? current.disabled;
     if (current.role === "admin" && !current.disabled && (disabled || role !== "admin")) {
@@ -339,7 +351,7 @@ export function updateUser(db: DatabaseSync, id: string, input: UserInput): User
     }
     db.prepare(`UPDATE users SET username=?, password_hash=?, display_name=?, role=?, disabled=?,
       policy=?, access_scope=?, age_limit=?, include_unknown=? WHERE id=?`)
-      .run(input.username || current.username, passwordHash ?? current.passwordHash,
+      .run(username, passwordHash ?? current.passwordHash,
         input.displayName ?? current.displayName, role, disabled ? 1 : 0,
         access.policy, access.accessScope, access.ageLimit, access.includeUnknown ? 1 : 0, id);
     setUserGrants(db, id, input);

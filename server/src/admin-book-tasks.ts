@@ -1,5 +1,6 @@
 import type { ServerResponse } from 'node:http';
 import type { DatabaseSync } from 'node:sqlite';
+import { readAdminInt } from './admin-query.ts';
 import type { AiJobs } from './analysis/ai-jobs.ts';
 import { jobReason } from './admin-tasks.ts';
 import type { AudioInventory } from './tts/audio-inventory.ts';
@@ -616,16 +617,6 @@ export function bookTaskBoard(
   };
 }
 
-function readInt(params: URLSearchParams, key: string, fallback: number, min: number, max: number): number {
-  const raw = params.get(key);
-  if (raw === null) return fallback;
-  const value = Number(raw);
-  if (!/^\d+$/u.test(raw) || !Number.isSafeInteger(value) || value < min || value > max) {
-    throw new RangeError(`invalid task ${key}`);
-  }
-  return value;
-}
-
 function readBookId(params: URLSearchParams): string | undefined {
   const raw = params.get('book_id');
   if (raw === null || raw === '') return undefined;
@@ -652,8 +643,8 @@ export function routeAdminBookTasks(ctx: RouteContext, json: (res: ServerRespons
   try {
     query = {
       book_id: readBookId(ctx.url.searchParams),
-      limit: readInt(ctx.url.searchParams, 'limit', DEFAULT_PAGE, 1, MAX_PAGE),
-      offset: readInt(ctx.url.searchParams, 'offset', 0, 0, Number.MAX_SAFE_INTEGER),
+      limit: readAdminInt(ctx.url.searchParams, 'limit', DEFAULT_PAGE, 1, MAX_PAGE),
+      offset: readAdminInt(ctx.url.searchParams, 'offset', 0, 0, Number.MAX_SAFE_INTEGER),
     };
   } catch {
     json(ctx.res, 400, { error: 'invalid task filters' });

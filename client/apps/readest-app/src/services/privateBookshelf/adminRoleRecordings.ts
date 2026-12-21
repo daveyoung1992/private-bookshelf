@@ -1,3 +1,5 @@
+import type { Request } from './apiRequest';
+
 export type RoleRecordingsRequest = {
   expected_cast_revision_id: string;
   character_id: string | null;
@@ -26,8 +28,6 @@ export type RoleRecordingsResult = {
   cast_revision_id: string;
   binding_saved: boolean;
 };
-
-type Request = <T>(path: string, init: RequestInit) => Promise<T>;
 
 /** Mount with the authenticated PrivateBookshelfApi request transport. */
 export function createAdminRoleRecordings(request: Request) {

@@ -1,8 +1,6 @@
 import type { Expression } from './readingPlanAdmin';
+import type { Request } from './apiRequest';
 import type { BookAudioChapter, BookAudioPage } from './types';
-
-type Request = <T>(path: string, init?: RequestInit, authenticated?: boolean, retried?: boolean,
-  query?: Record<string, string | undefined>, decode?: (response: Response) => Promise<T>) => Promise<T>;
 
 export type ChapterQuery = {
   q?: string;

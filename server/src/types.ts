@@ -89,5 +89,3 @@ export type UsageRow = {
   chars: number;
   requests: number;
 };
-
-export type HttpErrorShape = { error: string; message: string };

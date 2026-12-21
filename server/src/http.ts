@@ -56,7 +56,7 @@ import { listAdminBookAudio, withAudioBindingStatus } from './tts/admin-book-aud
 import { AiModelCatalogError } from './analysis/ai-model-catalog.ts';
 import { previewAdminTtsImpact } from './tts/admin-impact.ts';
 import {
-  AdminInputError, LastAdminError, createBook, createUser, disableBook,
+  AdminInputError, DuplicateUsernameError, LastAdminError, createBook, createUser, disableBook,
   parseBookInput, parseUserInput, publicAdminUser, updateBook, updateUser,
 } from "./admin.ts";
 import type { Book, User } from "./types.ts";
@@ -65,7 +65,7 @@ import type { ReadingFileGc } from './reading-file-gc.ts';
 import { ReaderStateError, ReaderStateUnavailableError, type ReaderState, type ReaderStateSnapshot } from './reader-state.ts';
 import type { TxtImports } from "./txt-imports.ts";
 import { CleanupProfileError, type CleanupProfiles } from './cleanup-profiles.ts';
-import { documentExtension } from './import-staging.ts';
+import { bookFormat } from './book-format.ts';
 import type { EpubImports } from './epub-imports.ts';
 import { ImportError } from './import-staging.ts';
 import { readerEpub } from "./reader-epub.ts";
@@ -207,6 +207,14 @@ function objectBody(ctx: Ctx): Record<string, unknown> {
   return ctx.body as Record<string, unknown>;
 }
 
+function decodePathSegment(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    throw new HttpError(400, 'invalid URL encoding');
+  }
+}
+
 function requireUser(ctx: Ctx): User {
   if (!ctx.user) throw new HttpError(401, "authentication required");
   return ctx.user;
@@ -328,7 +336,7 @@ export function createHandler(ctxBase: Omit<Ctx, "req" | "res" | "url" | "user" 
       }
       const coverPath = /^\/api\/admin\/books\/([^/]+)\/cover$/.exec(url.pathname);
       if (coverPath) {
-        await routeAdminCover(ctx, decodeURIComponent(coverPath[1]));
+        await routeAdminCover(ctx, decodePathSegment(coverPath[1]));
         return;
       }
       if (req.method === "POST" || req.method === "PUT") {
@@ -495,7 +503,7 @@ function routeAdminLibrary(ctx: Ctx, method: string, category: boolean, encodedI
   const { db, res } = ctx;
   const kind = category ? "category" : "book_group";
   const resource = category ? "category" : "group";
-  const id = encodedId === undefined ? undefined : decodeURIComponent(encodedId);
+  const id = encodedId === undefined ? undefined : decodePathSegment(encodedId);
   let status = 200;
   let verb: string;
   let target: string;
@@ -540,7 +548,7 @@ function enqueueImportedAnalysis(ctx: Ctx, bookId: string, adminId: string) {
 async function routeAiAdmin(ctx: Ctx, method: string, path: string) {
   const admin = requireAdmin(ctx);
   const { aiSettings, aiJobs, db, res } = ctx;
-  const parts = path.split('/').map((part) => decodeURIComponent(part));
+  const parts = path.split('/').map((part) => decodePathSegment(part));
   const [section, id, action, target] = parts;
   function audit(operation: string, resource?: string, outcome: 'success' | 'failure' = 'success') {
     recordAudit(db, { actor_id: admin.id, actor_username: admin.username,
@@ -813,7 +821,7 @@ function serveAdminClip(ctx: Ctx, bookId: string, ordinal: number, clipId: strin
 async function routeTtsAdmin(ctx: Ctx, method: string, path: string) {
   const admin = requireAdmin(ctx);
   const { db, res, ttsSettings, ttsRouter } = ctx;
-  const parts = path.split('/').map((part) => decodeURIComponent(part));
+  const parts = path.split('/').map((part) => decodePathSegment(part));
   const [section, id, action] = parts;
   if (section === 'impact' && parts.length === 1 && method === 'POST') {
     json(res, 200, previewAdminTtsImpact(ctx, objectBody(ctx)));
@@ -1241,7 +1249,7 @@ async function route(ctx: Ctx): Promise<void> {
   if (batch) {
     res.setHeader('Cache-Control', 'no-store');
     if (method !== 'POST') throw new HttpError(405, 'method not allowed');
-    const { user, book } = requireBook(ctx, decodeURIComponent(batch[1]!));
+    const { user, book } = requireBook(ctx, decodePathSegment(batch[1]!));
     if (!ctx.quality) throw new HttpError(503, 'quality reporting unavailable');
     const input = objectBody(ctx);
     if (input.content_version !== (book.contentVersion ?? 1)) throw new HttpError(409, 'book content version changed');
@@ -1265,7 +1273,7 @@ async function route(ctx: Ctx): Promise<void> {
     }
     if (create && method === 'POST') {
       const started = performance.now();
-      const bookId = decodeURIComponent(create[1]!);
+      const bookId = decodePathSegment(create[1]!);
       const opened = await ctx.playback.open(req, bookId, objectBody(ctx), responseSignal(res));
       if (ctx.deliveries && ctx.user && 'sid' in opened) {
         const observation = ctx.deliveries.observe(res, { userId: ctx.user.id, bookId, ordinal: opened.chapter_ordinal }, started);
@@ -1273,7 +1281,7 @@ async function route(ctx: Ctx): Promise<void> {
         json(res, 200, { ...opened, delivery_id: observation.id });
       } else json(res, 200, opened);
     } else if (processPath && (method === 'GET' || method === 'DELETE')) {
-      json(res, 200, ctx.playback.control(req, decodeURIComponent(processPath[1]!), processPath[2]!));
+      json(res, 200, ctx.playback.control(req, decodePathSegment(processPath[1]!), processPath[2]!));
     } else if (media) {
       const result = await ctx.playback.resource(req, res, media[1]!, media[2] ?? '', url, objectBody(ctx));
       if (result) json(res, 200, result);
@@ -1292,7 +1300,7 @@ async function route(ctx: Ctx): Promise<void> {
 
   const usage = /^\/api\/admin\/usage\/(ai|tts)\/([^/]+)(?:\/(config|refresh))?$/.exec(path);
   if (usage) {
-    await routeProviderUsage(ctx, method, usage[1] === 'ai' ? 'ai' : 'tts', decodeURIComponent(usage[2]), usage[3]);
+    await routeProviderUsage(ctx, method, usage[1] === 'ai' ? 'ai' : 'tts', decodePathSegment(usage[2]), usage[3]);
     return;
   }
   if (path.startsWith('/api/admin/tts/')) {
@@ -1406,7 +1414,7 @@ async function route(ctx: Ctx): Promise<void> {
 
   const bookMatch = /^\/api\/books\/([^/]+)(?:\/(.+))?$/.exec(path);
   if (bookMatch) {
-    const bookId = decodeURIComponent(bookMatch[1]);
+    const bookId = decodePathSegment(bookMatch[1]);
     const tail = bookMatch[2] ?? "";
     await routeBook(ctx, method, bookId, tail);
     return;
@@ -1442,7 +1450,7 @@ async function route(ctx: Ctx): Promise<void> {
 
   const cleanupMatch = /^\/api\/admin\/cleanup-profiles(?:\/([^/]+))?$/.exec(path);
   if (cleanupMatch) {
-    routeCleanupProfiles(ctx, method, cleanupMatch[1] === undefined ? undefined : decodeURIComponent(cleanupMatch[1]));
+    routeCleanupProfiles(ctx, method, cleanupMatch[1] === undefined ? undefined : decodePathSegment(cleanupMatch[1]));
     return;
   }
   const libraryMatch = /^\/api\/admin\/(categories|book-groups)(?:\/([^/]+))?$/.exec(path);
@@ -1480,7 +1488,7 @@ async function route(ctx: Ctx): Promise<void> {
     }
     // Admin sees all books including disabled ones (management view only).
     const formats = new Map(ctx.db.prepare('SELECT book_id, original_name FROM reading_files').all().map((row) => [
-      String(row.book_id), /\.txt$/i.test(String(row.original_name)) ? 'TXT' : documentExtension(String(row.original_name))?.toUpperCase() ?? null,
+      String(row.book_id), bookFormat(String(row.original_name)),
     ]));
     json(res, 200, { books: listAdminBooks(ctx.db).map((book) => ({
       ...publicBook(book), enabled: book.enabled, format: formats.get(book.id) ?? null,
@@ -1492,7 +1500,7 @@ async function route(ctx: Ctx): Promise<void> {
   const chapterOperation = /^\/api\/admin\/books\/([^/]+)\/(analysis-inventory|reprocess)$/.exec(path);
   if (chapterOperation) {
     const admin = requireAdmin(ctx);
-    const id = decodeURIComponent(chapterOperation[1]);
+    const id = decodePathSegment(chapterOperation[1]);
     if (!ctx.db.prepare('SELECT 1 FROM books WHERE id=?').get(id)) throw new HttpError(404,'book_not_found');
     if (method === 'GET' && chapterOperation[2] === 'analysis-inventory') {
       json(res,200,ctx.aiJobs.inventory.view(id));
@@ -1518,7 +1526,7 @@ async function route(ctx: Ctx): Promise<void> {
   const bookContent = /^\/api\/admin\/books\/([^/]+)\/content(\/file)?$/.exec(path);
   if (bookContent && method === 'GET') {
     const admin = requireAdmin(ctx);
-    const id = decodeURIComponent(bookContent[1]);
+    const id = decodePathSegment(bookContent[1]);
     if (bookContent[2]) {
       await sendCurrentBookFile(ctx, admin, id);
     } else {
@@ -1533,20 +1541,20 @@ async function route(ctx: Ctx): Promise<void> {
   const txtRevision = /^\/api\/admin\/books\/([^/]+)\/txt-revision$/.exec(path);
   if (txtRevision && method === 'POST') {
     const admin = requireAdmin(ctx);
-    json(res, 201, { import: await ctx.imports.revise(admin, decodeURIComponent(txtRevision[1])) });
+    json(res, 201, { import: await ctx.imports.revise(admin, decodePathSegment(txtRevision[1])) });
     return;
   }
   const epubRevision = /^\/api\/admin\/books\/([^/]+)\/epub-revision$/.exec(path);
   if (epubRevision && method === 'POST') {
     const admin = requireAdmin(ctx);
-    json(res, 201, { import: await ctx.epubImports.revise(admin, decodeURIComponent(epubRevision[1])) });
+    json(res, 201, { import: await ctx.epubImports.revise(admin, decodePathSegment(epubRevision[1])) });
     return;
   }
 
   const deleteBookPath = /^\/api\/admin\/books\/([^/]+)\/delete-permanently$/.exec(path);
   if (deleteBookPath && method === 'POST') {
     const admin = requireAdmin(ctx);
-    const id = decodeURIComponent(deleteBookPath[1]);
+    const id = decodePathSegment(deleteBookPath[1]);
     deleteBookPermanently(ctx.db, ctx.readingFileGc, ctx.sharedAudio, admin, id, objectBody(ctx));
     ctx.aiJobs.abortBook(id);
     ctx.audioJobs.abortBook(id);
@@ -1564,7 +1572,7 @@ async function route(ctx: Ctx): Promise<void> {
   const adminBookMatch = /^\/api\/admin\/books\/([^/]+)$/.exec(path);
   if (adminBookMatch) {
     const admin = requireAdmin(ctx);
-    const bookId = decodeURIComponent(adminBookMatch[1]);
+    const bookId = decodePathSegment(adminBookMatch[1]);
     const exists = ctx.db.prepare("SELECT 1 FROM books WHERE id = ?").get(bookId);
     if (!exists) throw new HttpError(404, "book not found");
     if (method === "PUT") {
@@ -1621,7 +1629,7 @@ async function route(ctx: Ctx): Promise<void> {
   const adminUserMatch = /^\/api\/admin\/users\/([^/]+)$/.exec(path);
   if (adminUserMatch && method === "PUT") {
     const admin = requireAdmin(ctx);
-    const userId = decodeURIComponent(adminUserMatch[1]);
+    const userId = decodePathSegment(adminUserMatch[1]);
     if (!ctx.db.prepare("SELECT 1 FROM users WHERE id = ?").get(userId)) {
       throw new HttpError(404, "user not found");
     }
@@ -1635,6 +1643,14 @@ async function route(ctx: Ctx): Promise<void> {
         recordAudit(ctx.db, {
           actor_id: admin.id, actor_username: admin.username,
           action: "admin.user.update", target: userId, outcome: "denied", detail: error.code,
+        });
+        json(res, 409, { error: error.message, code: error.code });
+        return;
+      }
+      if (error instanceof DuplicateUsernameError) {
+        recordAudit(ctx.db, {
+          actor_id: admin.id, actor_username: admin.username,
+          action: "admin.user.update", target: userId, outcome: "failure", detail: error.code,
         });
         json(res, 409, { error: error.message, code: error.code });
         return;
@@ -1675,7 +1691,7 @@ async function route(ctx: Ctx): Promise<void> {
 
   const meMatch = /^\/api\/me\/books\/([^/]+)\/(progress|reader-state|open|resume)$/.exec(path);
   if (meMatch) {
-    const bookId = decodeURIComponent(meMatch[1]);
+    const bookId = decodePathSegment(meMatch[1]);
     const kind = meMatch[2];
     const { db } = ctx;
     if (method === 'GET' && (kind === 'open' || kind === 'resume' || kind === 'progress')) {
@@ -2144,7 +2160,6 @@ async function routeSpeak(ctx: Ctx, streaming: boolean): Promise<void> {
   const body = objectBody(ctx);
   const bookId = typeof body.book_id === 'string' ? body.book_id : null;
   if (body.book_id !== undefined && !bookId) throw new HttpError(400, 'invalid book_id');
-  if (!ttsRouter) throw new HttpError(503, 'managed TTS is not configured');
   const anchored = streaming || ['chapter_ordinal', 'source', 'start', 'end'].some((key) => Object.hasOwn(body, key));
   const anchor = anchored ? readSpeechAnchor(body) : null;
   const planned=body.playback_id!==undefined || body.plan_revision_id!==undefined;
@@ -2178,6 +2193,7 @@ async function routeSpeak(ctx: Ctx, streaming: boolean): Promise<void> {
     if (binding) ctx.reading.check(binding,{plan_revision_id:body.plan_revision_id});
   };
   checkBook();
+  if (!ttsRouter) throw new HttpError(503, 'managed TTS is not configured');
 
   const maxChars = streaming ? 240 : 2000;
   const text = anchor ? resolveSpeechAnchor(db, anchor, maxChars) : typeof body.text === 'string' ? body.text.trim() : '';
