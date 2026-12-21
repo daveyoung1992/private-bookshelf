@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import { backup, DatabaseSync } from 'node:sqlite';
+import { DatabaseSync } from 'node:sqlite';
 import { InventoryEvents } from '../src/tts/inventory-events.ts';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
@@ -21,7 +21,8 @@ test('upgrade retires the old whole-book producer and restores real listening po
   const dir = mkdtempSync(join(tmpdir(), 'pbs-upgrade-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const file = join(dir, 'upgrade.db');
-  await backup(app.db, file);
+  // Snapshot synchronously so pending playback callbacks cannot reuse the connection mid-copy.
+  app.db.prepare('VACUUM INTO ?').run(file);
   const previous = new DatabaseSync(file);
   previous.exec(`DELETE FROM listening_progress;
     DELETE FROM audio_inventory_books;
