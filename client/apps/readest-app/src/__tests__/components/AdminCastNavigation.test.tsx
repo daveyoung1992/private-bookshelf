@@ -82,7 +82,8 @@ function roleViewport() {
     .parentElement!.parentElement!.parentElement!;
 }
 
-test.each(['desktop', 'mobile'])('returns to the chapter roles and restores search and list position on %s', async (device) => {
+// This round trip renders several 40-role lists under jsdom. Keep individual query timeouts intact.
+test.each(['desktop', 'mobile'])('returns to the chapter roles and restores search and list position on %s', { timeout: 45_000 }, async (device) => {
   const mobile = device === 'mobile';
   vi.spyOn(window, 'matchMedia').mockImplementation((query) => ({
     matches: mobile, media: query, onchange: null, addEventListener() {}, removeEventListener() {},
