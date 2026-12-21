@@ -5,7 +5,7 @@
 ## A. 工程验证
 
 - [ ] `node scripts/scan-hygiene.mjs`
-- [ ] `cd server && npm ci --ignore-scripts && node --test test/*.test.ts`
+- [ ] `cd server && npm ci --ignore-scripts && npm run typecheck && node --test test/*.test.ts`。严格检查覆盖 `server/src/**/*.ts`，包括独立加载的 worker。保留仓库内的 `server/vendor` 和 `client/vendor/foliate-js/mobi.js` 供模块解析。
 - [ ] `cd client && corepack pnpm install --frozen-lockfile && corepack pnpm setup:vendors`
 - [ ] `cd client && corepack pnpm typecheck`
 - [ ] `cd client && corepack pnpm test:contract`

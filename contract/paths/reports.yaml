@@ -1,0 +1,1250 @@
+# 任務看板、供應商用量與播放品質。供 openapi.yaml 以 path item 引用。
+# 管理操作繼承 Bearer 認證，另經 requireAdmin；讀者上報另經書籍 ACL。
+
+/api/admin/tasks:
+  get:
+    operationId: getAdminTasks
+    tags: [admin]
+    summary: 讀取跨類別任務列表
+    description: |
+      管理員可查詢匯入、清理、分析、音頻與回收任務。未發布的匯入草稿只包含當前管理員所有的草稿，其餘任務為全站管理資料。按 updated_at、id 降冪排序。只讀。
+    parameters:
+      - name: category
+        in: query
+        description: 省略或空字串表示全部類別
+        schema:
+          oneOf:
+            - $ref: '#/components/schemas/TaskCategory'
+            - const: ''
+      - name: status
+        in: query
+        description: 省略或空字串表示全部狀態，waiting_quota 歸入 waiting
+        schema:
+          oneOf:
+            - $ref: '#/components/schemas/TaskStatus'
+            - const: ''
+      - name: limit
+        in: query
+        description: 每頁筆數，十進位數字字串，空值不合法
+        schema: { type: integer, minimum: 1, maximum: 100, default: 30 }
+      - $ref: '#/components/parameters/TaskOffset'
+    responses:
+      '200':
+        description: 任務頁面及閱讀檔回收佇列摘要
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/TaskPage' }
+      '400': { $ref: '#/components/responses/TaskFiltersInvalid' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/ReportAdminForbidden' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+/api/admin/tasks/books:
+  get:
+    operationId: getAdminTasksBooks
+    tags: [admin]
+    summary: 讀取按書籍彙整的任務看板
+    description: |
+      以全部書籍為範圍，包含停用書籍。按書籍建立時間及 rowid 降冪排序；分析與批次合成任務限定目前內容版本及雜湊。即時合成和收聽狀態為當下的觀測結果。只讀，查詢未知 book_id 回空頁。
+    parameters:
+      - name: book_id
+        in: query
+        description: 精確書籍 id，省略或空字串表示全部書籍，不得含控制字元 U+0000 至 U+001F 或 U+007F
+        schema: { type: string, maxLength: 200, pattern: '^[^\x00-\x1f\x7f]*$' }
+      - name: limit
+        in: query
+        description: 每頁書籍數，十進位數字字串，空值不合法
+        schema: { type: integer, minimum: 1, maximum: 100, default: 50 }
+      - $ref: '#/components/parameters/TaskOffset'
+    responses:
+      '200':
+        description: 每本書的分析、配音、合成、補充庫存、即時合成及播放狀態
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/BookTaskPage' }
+      '400': { $ref: '#/components/responses/TaskFiltersInvalid' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/ReportAdminForbidden' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+/api/admin/usage/ai/{providerId}:
+  get:
+    operationId: getAdminUsageAiByProviderId
+    tags: [admin]
+    summary: 讀取 AI 帳戶用量快照
+    description: 以托管 AI 帳戶 id 查詢已儲存且符合目前連線設定的快照，不發出遠端查詢。未配置或上游失敗亦可回 200，狀態見 usage。
+    parameters:
+      - $ref: '#/components/parameters/ProviderId'
+    responses:
+      '200': { $ref: '#/components/responses/UsageSnapshot' }
+      '400': { $ref: '#/components/responses/InvalidProviderPath' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/ReportAdminForbidden' }
+      '404': { $ref: '#/components/responses/ProviderNotFound' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+/api/admin/usage/ai/{providerId}/refresh:
+  post:
+    operationId: postAdminUsageAiByProviderIdRefresh
+    tags: [admin]
+    summary: 手動刷新 AI 帳戶用量
+    description: |
+      無需請求體（如傳送，仍須為合法 JSON，最多 64 KiB，內容被忽略）。合併同設定的進行中查詢，每帳戶手動刷新冷卻 10 秒，AI 與 TTS 共用最多 3 個進行中的刷新。無可用來源、冷卻中或達並行上限時直接回快照。遠端查詢失敗以 usage.error 表示，保留同設定的前次成功資料。記錄管理審計。
+    parameters:
+      - $ref: '#/components/parameters/ProviderId'
+    responses:
+      '200': { $ref: '#/components/responses/UsageSnapshot' }
+      '400': { $ref: '#/components/responses/InvalidProviderJson' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/ReportAdminForbidden' }
+      '404': { $ref: '#/components/responses/ProviderNotFound' }
+      '413': { $ref: '../openapi.yaml#/components/responses/BodyTooLarge' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+/api/admin/usage/ai/{providerId}/config:
+  parameters:
+    - $ref: '#/components/parameters/ProviderId'
+  get:
+    operationId: getAdminUsageAiByProviderIdConfig
+    tags: [admin]
+    summary: 讀取 AI 用量查詢設定
+    description: 僅回傳專用憑據是否已配置。gateway 的連線地址與查詢命名空間由服務端管理，回應不含這兩個欄位。
+    responses:
+      '200': { $ref: '#/components/responses/AiUsageConfig' }
+      '400': { $ref: '#/components/responses/InvalidProviderPath' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/ReportAdminForbidden' }
+      '404': { $ref: '#/components/responses/ProviderNotFound' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+  put:
+    operationId: putAdminUsageAiByProviderIdConfig
+    tags: [admin]
+    summary: 儲存 AI 用量查詢設定
+    description: |
+      支援 none、gateway、balance_url。完整替換來源設定，禁止額外欄位。credential 省略時保留原專用憑據；null 或空字串清除。已有專用憑據且切換來源或連線目標時必須顯式提供 credential（選擇 none 自動清除）。gateway 使用 AI 帳戶目前的 base_url，缺少專用憑據時可使用已啟用模型解析出的 API key。儲存成功記錄審計，不立即刷新。
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/AiUsageConfigInput' }
+    responses:
+      '200': { $ref: '#/components/responses/AiUsageConfig' }
+      '400': { $ref: '#/components/responses/UsageConfigInvalid' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/ReportAdminForbidden' }
+      '404': { $ref: '#/components/responses/ProviderNotFound' }
+      '413': { $ref: '../openapi.yaml#/components/responses/BodyTooLarge' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+/api/admin/usage/tts/{providerId}:
+  get:
+    operationId: getAdminUsageTtsByProviderId
+    tags: [admin]
+    summary: 讀取 TTS 帳戶用量快照
+    description: |
+      以 TTS 路由帳戶 id 查詢已儲存快照。Fish、Speechify 使用帳戶連線憑據自動查詢，Azure 使用 azure_monitor 專用設定，其他供應商回 unsupported。
+    parameters:
+      - $ref: '#/components/parameters/ProviderId'
+    responses:
+      '200': { $ref: '#/components/responses/UsageSnapshot' }
+      '400': { $ref: '#/components/responses/InvalidProviderPath' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/ReportAdminForbidden' }
+      '404': { $ref: '#/components/responses/ProviderNotFound' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+/api/admin/usage/tts/{providerId}/refresh:
+  post:
+    operationId: postAdminUsageTtsByProviderIdRefresh
+    tags: [admin]
+    summary: 手動刷新 TTS 帳戶用量
+    description: |
+      無需請求體（如傳送，仍須為合法 JSON，最多 64 KiB，內容被忽略）。合併同設定的進行中查詢，每帳戶手動刷新冷卻 10 秒，AI 與 TTS 共用最多 3 個進行中的刷新。無可用來源、冷卻中或達並行上限時直接回快照。上游失敗以 usage.error 表示，記錄管理審計。
+    parameters:
+      - $ref: '#/components/parameters/ProviderId'
+    responses:
+      '200': { $ref: '#/components/responses/UsageSnapshot' }
+      '400': { $ref: '#/components/responses/InvalidProviderJson' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/ReportAdminForbidden' }
+      '404': { $ref: '#/components/responses/ProviderNotFound' }
+      '413': { $ref: '../openapi.yaml#/components/responses/BodyTooLarge' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+/api/admin/usage/tts/{providerId}/config:
+  parameters:
+    - $ref: '#/components/parameters/ProviderId'
+  get:
+    operationId: getAdminUsageTtsByProviderIdConfig
+    tags: [admin]
+    summary: 讀取 TTS 用量查詢設定
+    description: 讀取已保存的專用查詢設定，無設定時 source 為 none。Fish 與 Speechify 自動查詢使用帳戶原有連線設定，credential_configured 僅表示用量專用憑據是否存在。
+    responses:
+      '200': { $ref: '#/components/responses/TtsUsageConfig' }
+      '400': { $ref: '#/components/responses/InvalidProviderPath' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/ReportAdminForbidden' }
+      '404': { $ref: '#/components/responses/ProviderNotFound' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+  put:
+    operationId: putAdminUsageTtsByProviderIdConfig
+    tags: [admin]
+    summary: 儲存 TTS 用量查詢設定
+    description: |
+      所有 TTS 帳戶可設定 none，只有 Azure 帳戶可設定 azure_monitor。完整替換設定，禁止額外欄位。credential 省略時保留原專用憑據，null 或空字串清除。已有專用憑據且更換來源、tenant_id、client_id 或 resource_id 時須顯式提供 credential（選擇 none 自動清除）。儲存成功記錄審計，不立即刷新。
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/TtsUsageConfigInput' }
+    responses:
+      '200': { $ref: '#/components/responses/TtsUsageConfig' }
+      '400': { $ref: '#/components/responses/UsageConfigInvalid' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/ReportAdminForbidden' }
+      '404': { $ref: '#/components/responses/ProviderNotFound' }
+      '413': { $ref: '../openapi.yaml#/components/responses/BodyTooLarge' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+/api/admin/playback-quality/overview:
+  get:
+    operationId: getAdminPlaybackQualityOverview
+    tags: [admin]
+    summary: 讀取播放品質每日彙總
+    description: |
+      需啟用 playback_quality_v1。依 UTC 日期、來源、模式彙總全站已處理資料，回傳總計、各來源與每日統計。其他品質查詢參數雖會驗證格式，但不影響總覽，亦不分頁。as_of、pending 為全站資料狀態。
+    parameters:
+      - $ref: '#/components/parameters/QualityFrom'
+      - $ref: '#/components/parameters/QualityTo'
+      - $ref: '#/components/parameters/QualitySource'
+      - $ref: '#/components/parameters/QualityMode'
+    responses:
+      '200':
+        description: 全站播放品質彙總
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/QualityOverview' }
+      '400': { $ref: '#/components/responses/QualityQueryInvalid' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/ReportAdminForbidden' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+      '503': { $ref: '#/components/responses/QualityUnavailable' }
+
+/api/admin/playback-quality/live:
+  get:
+    operationId: getAdminPlaybackQualityLive
+    tags: [admin]
+    summary: 查詢近期播放品質會話
+    description: |
+      需啟用 playback_quality_v1。列出最近 30 分鐘更新且原始狀態未終止的會話，日期篩選依 updated_at。starting、playing、waiting 超過 120 秒未更新時映射為 lost；paused 保留。按 updated_at、id 降冪分頁。其他品質查詢參數會驗證格式但不套用。
+    parameters:
+      - $ref: '#/components/parameters/QualityFrom'
+      - $ref: '#/components/parameters/QualityTo'
+      - $ref: '#/components/parameters/QualityBookId'
+      - $ref: '#/components/parameters/QualityUserId'
+      - $ref: '#/components/parameters/QualityMode'
+      - $ref: '#/components/parameters/QualitySource'
+      - $ref: '#/components/parameters/QualityLimit'
+      - $ref: '#/components/parameters/QualityCursor'
+    responses:
+      '200': { $ref: '#/components/responses/QualitySessions' }
+      '400': { $ref: '#/components/responses/QualityQueryInvalid' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/ReportAdminForbidden' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+      '503': { $ref: '#/components/responses/QualityUnavailable' }
+
+/api/admin/playback-quality/sessions:
+  get:
+    operationId: getAdminPlaybackQualitySessions
+    tags: [admin]
+    summary: 查詢播放品質會話歷史
+    description: 需啟用 playback_quality_v1。日期篩選依 started_at，包含已終止及 lost 會話。按 updated_at、id 降冪分頁。kind、recovered、min_ms 僅驗證格式，不參與篩選。
+    parameters:
+      - $ref: '#/components/parameters/QualityFrom'
+      - $ref: '#/components/parameters/QualityTo'
+      - $ref: '#/components/parameters/QualityBookId'
+      - $ref: '#/components/parameters/QualityUserId'
+      - $ref: '#/components/parameters/QualityMode'
+      - $ref: '#/components/parameters/QualitySource'
+      - name: reason
+        in: query
+        description: 不分大小寫的原因碼；lost 另匹配逾 120 秒未更新的活動會話，incomplete 另匹配存在 dropped、missing_batches 或 failed_batches 的會話
+        schema: { $ref: '#/components/schemas/QualityReasonFilter' }
+      - $ref: '#/components/parameters/QualityLimit'
+      - $ref: '#/components/parameters/QualityCursor'
+    responses:
+      '200': { $ref: '#/components/responses/QualitySessions' }
+      '400': { $ref: '#/components/responses/QualityQueryInvalid' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/ReportAdminForbidden' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+      '503': { $ref: '#/components/responses/QualityUnavailable' }
+
+/api/admin/playback-quality/sessions/{id}:
+  get:
+    operationId: getAdminPlaybackQualitySessionsById
+    tags: [admin]
+    summary: 讀取品質會話及事件時間軸
+    description: 需啟用 playback_quality_v1。按品質會話 id 讀取該會話全部種類的事件，按 at、event_id 升冪分頁。其他品質查詢篩選只驗證格式，不影響詳情。
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: 原樣傳送會話列表中的 id（quality_session_id，非媒體 sid），服務端按未解碼的路徑片段精確比對
+        schema: { type: string }
+      - $ref: '#/components/parameters/QualityLimit'
+      - $ref: '#/components/parameters/QualityCursor'
+    responses:
+      '200':
+        description: 品質會話及一頁事件
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/QualitySessionDetail' }
+      '400': { $ref: '#/components/responses/QualityQueryInvalid' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/ReportAdminForbidden' }
+      '404':
+        description: 品質會話不存在（session_not_found）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+      '503': { $ref: '#/components/responses/QualityUnavailable' }
+
+/api/admin/playback-quality/incidents:
+  get:
+    operationId: getAdminPlaybackQualityIncidents
+    tags: [admin]
+    summary: 查詢播放品質異常事件
+    description: |
+      需啟用 playback_quality_v1。日期篩選依事件 at，按 at、event_id 降冪分頁。只含 stall、handover、chapter_change 達 500 毫秒，first_audio 在 shared/inventory 達 2000 毫秒或其他來源達 6000 毫秒，以及 interruption、web_audio_fallback、system_interruption、clock_stall、media_state_desync、prefetch_failure。
+    parameters:
+      - $ref: '#/components/parameters/QualityFrom'
+      - $ref: '#/components/parameters/QualityTo'
+      - $ref: '#/components/parameters/QualityBookId'
+      - $ref: '#/components/parameters/QualityUserId'
+      - $ref: '#/components/parameters/QualityMode'
+      - $ref: '#/components/parameters/QualitySource'
+      - $ref: '#/components/parameters/QualityReason'
+      - $ref: '#/components/parameters/QualityKind'
+      - $ref: '#/components/parameters/QualityRecovered'
+      - $ref: '#/components/parameters/QualityMinMs'
+      - $ref: '#/components/parameters/QualityLimit'
+      - $ref: '#/components/parameters/QualityCursor'
+    responses:
+      '200':
+        description: 一頁異常事件及全站資料狀態
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/QualityIncidentPage' }
+      '400': { $ref: '#/components/responses/QualityQueryInvalid' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/ReportAdminForbidden' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+      '503': { $ref: '#/components/responses/QualityUnavailable' }
+
+/api/admin/playback-quality/incidents/{id}:
+  parameters:
+    - name: id
+      in: path
+      required: true
+      description: 原樣傳送 event_id，服務端按未解碼的路徑片段精確比對
+      schema: { type: string }
+  get:
+    operationId: getAdminPlaybackQualityIncidentsById
+    tags: [admin]
+    summary: 讀取單一品質事件詳情
+    description: 需啟用 playback_quality_v1。可依 id 讀取任一品質事件，包括未達異常門檻的事件。品質查詢參數會驗證格式（cursor 若提供亦須可解碼），但不篩選詳情。
+    responses:
+      '200':
+        description: 事件詳情及全站資料狀態
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/QualityIncidentDetail' }
+      '400': { $ref: '#/components/responses/QualityQueryInvalid' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/ReportAdminForbidden' }
+      '404': { $ref: '#/components/responses/IncidentNotFound' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+      '503': { $ref: '#/components/responses/QualityUnavailable' }
+  put:
+    operationId: putAdminPlaybackQualityIncidentsById
+    tags: [admin]
+    summary: 標記異常事件為已審閱
+    description: 需啟用 playback_quality_v1。僅符合異常列表門檻的事件可標記；首次成功設定 reviewed_at 並寫入審計，重複標記回原時間。無取消審閱操作，query 不使用。
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/IncidentReviewInput' }
+    responses:
+      '200':
+        description: 首次審閱時間
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/IncidentReviewed' }
+      '400':
+        description: JSON 解析失敗或請求體非物件（bad_request），reviewed 不是 true 或含額外欄位（invalid_review）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/ReportAdminForbidden' }
+      '404': { $ref: '#/components/responses/IncidentNotFound' }
+      '413': { $ref: '../openapi.yaml#/components/responses/BodyTooLarge' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+      '503': { $ref: '#/components/responses/QualityUnavailable' }
+
+/api/books/{bookId}/playback-quality/batches:
+  post:
+    operationId: postBooksByBookIdPlaybackQualityBatches
+    tags: [books]
+    summary: 上報一批本人播放品質資料
+    description: |
+      需啟用 playback_quality_v1。讀取 JSON 後重新驗證 Bearer，經書籍 ACL（即使管理員也須書籍已上架），再驗證目前 content_version 與章節存在。quality_session_id 綁定使用者、書籍及內容版本；同一使用者、書籍、會話、generation、batch_seq 的合法重複上報只保留原批次。每使用者滾動 60 秒最多 120 次通過批次格式驗證的請求（含重複及會話衝突）。接受後非同步處理，不觸發語音合成或庫存補充。
+    parameters:
+      - $ref: '../openapi.yaml#/components/parameters/BookId'
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/QualityBatchInput' }
+    responses:
+      '202':
+        description: 已接受或先前已接收同一批次，彙總資料可能尚未更新
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/QualityBatchAccepted' }
+      '400':
+        description: JSON、路徑編碼、物件或章節不合法（bad_request），批次欄位或事件驗證失敗（invalid_batch）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '404':
+        description: 書籍不存在或不可讀（not_found），品質會話屬於另一使用者或書籍（session_not_found）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '409':
+        description: content_version 缺少或不等於目前書籍版本（conflict，底層驗證另有 content_version_mismatch），或既有品質會話屬於舊內容版本（session_conflict）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '413':
+        description: 原始 JSON、重新序列化或正規化後的批次超過 16 KiB（payload_too_large）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '429':
+        description: 超出每使用者的上報頻率限制（rate_limited），無 Retry-After
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+      '503': { $ref: '#/components/responses/QualityUnavailable' }
+
+components:
+  schemas:
+    # 任務資料
+    TaskCategory:
+      type: string
+      enum: [import, cleanup, ai, audio, reclaim]
+    TaskStatus:
+      type: string
+      enum: [queued, running, awaiting_confirmation, paused, waiting, ready, failed, partial, canceled, superseded]
+    TaskReason:
+      type: string
+      description: 經服務端允許清單淨化的錯誤原因，未知非空原因映射為 task_error
+      enum: [book_not_found, book_changed, book_not_authorized, model_not_authorized, model_unavailable, configuration_changed, config_changed, account_disabled, model_disabled, external_transfer_denied, book_ai_disabled, not_configured, quota_exceeded, insufficient_quota, rate_limited, timeout, provider_unavailable, provider_error, invalid_response, invalid_output, invalid_credentials, auth, unsupported_model, network_error, invalid_request, unauthorized, quota, rate_limit, unavailable, chapter_too_large, capacity, no_candidate, storage_full, storage_disabled, storage_incomplete, voice_storage_disabled, content_changed, analysis_changed, cast_changed, cast_superseded, cast_not_published, analysis_not_published, chapter_analysis_pending, chapter_cast_pending, chapter_not_found, layout_mismatch, unsplittable, plan_changed, diff_stale, dispatch_limit, invalid_input, inventory_obsolete, pronunciation_unsupported, speech_too_long, voice_pin_mismatch, voice_replacement_limit, voice_replacement_in_progress, voice_replacement_expired, voice_unavailable, voice_not_found, attempt_interrupted, admin_required, render_failed, task_error]
+    TaskProgress:
+      type: object
+      required: [completed, total]
+      properties:
+        completed: { type: integer, minimum: 0 }
+        total: { type: integer, minimum: 0 }
+    ReadingReclaim:
+      type: object
+      required: [removed, referenced, retrying]
+      properties:
+        removed: { type: integer, minimum: 0, description: 已移除的閱讀檔數 }
+        referenced: { type: integer, minimum: 0, description: 仍被引用的閱讀檔數 }
+        retrying: { type: integer, minimum: 0, description: 回收失敗待重試數 }
+    AudioReclaim:
+      type: object
+      required: [bytes, remaining_bytes, chapters]
+      properties:
+        bytes: { type: integer, minimum: 0, description: 已回收位元組 }
+        remaining_bytes: { type: integer, minimum: 0, description: 剩餘待回收位元組 }
+        chapters: { type: integer, minimum: 0, description: 涉及章節數 }
+    Task:
+      type: object
+      required: [id, category, operation, format, status, book_id, book_title, content_version, updated_at, job_id]
+      properties:
+        id: { type: string, description: 含 version、audit、draft、ai、reading 或 audio 前綴的列表識別碼 }
+        category: { $ref: '#/components/schemas/TaskCategory' }
+        operation:
+          type: string
+          enum: [previewing, publishing, invalid_preview, awaiting_confirmation, imported, revision, restore, analysis, reading_analysis, audio, reading_reclaim, audio_reclaim]
+        format: { type: [string, 'null'], enum: [txt, epub, null], description: 匯入格式，其餘任務為 null }
+        status: { $ref: '#/components/schemas/TaskStatus' }
+        book_id: { type: [string, 'null'] }
+        book_title: { type: [string, 'null'] }
+        content_version: { type: [integer, 'null'] }
+        updated_at: { type: string, format: date-time }
+        job_id: { type: [string, 'null'], description: AI 或音頻等底層任務 id }
+        progress: { $ref: '#/components/schemas/TaskProgress', description: 可取得底層分析或音頻任務時提供 }
+        analysis_revision_id: { type: string, description: 音頻任務的分析版次 }
+        cast_revision_id: { type: string, description: 音頻任務的配音版次 }
+        retry_at: { type: [string, 'null'], format: date-time }
+        reason: { $ref: '#/components/schemas/TaskReason' }
+        reclaim:
+          description: 回收審計詳情可解析時提供，形狀依 operation 決定
+          oneOf:
+            - $ref: '#/components/schemas/ReadingReclaim'
+            - $ref: '#/components/schemas/AudioReclaim'
+      additionalProperties: false
+    ReadingFileQueue:
+      type: object
+      required: [pending, due, next_eligible_at]
+      properties:
+        pending: { type: integer, minimum: 0 }
+        due: { type: integer, minimum: 0, description: 已達回收時間的檔案數 }
+        next_eligible_at: { type: [string, 'null'], format: date-time, description: 最早可回收時間 }
+    TaskPage:
+      type: object
+      required: [tasks, next_offset, reading_file_queue]
+      properties:
+        tasks:
+          type: array
+          maxItems: 100
+          items: { $ref: '#/components/schemas/Task' }
+        next_offset: { type: [integer, 'null'], minimum: 0, description: 下一頁 offset，末頁為 null }
+        reading_file_queue:
+          description: 未篩選類別或 category=reclaim 才提供佇列摘要，其他類別為 null
+          oneOf:
+            - $ref: '#/components/schemas/ReadingFileQueue'
+            - type: 'null'
+    BookAnalysisTask:
+      type: object
+      required: [state, job_id, progress, retry_at, updated_at, stale]
+      properties:
+        state: { type: string, enum: [none, waiting, running, paused, ready, failed, canceled, stale] }
+        job_id: { type: [string, 'null'] }
+        progress:
+          oneOf:
+            - $ref: '#/components/schemas/TaskProgress'
+            - type: 'null'
+        reason: { $ref: '#/components/schemas/TaskReason' }
+        retry_at: { type: [string, 'null'], format: date-time }
+        updated_at: { type: [string, 'null'], format: date-time }
+        stale: { type: boolean, description: 執行中任務已失去有效租約 }
+    BookAnalysis:
+      allOf:
+        - $ref: '#/components/schemas/BookAnalysisTask'
+        - type: object
+          required: [reading]
+          properties:
+            reading:
+              description: 補充朗讀分析任務，無任務時為 null
+              oneOf:
+                - $ref: '#/components/schemas/BookAnalysisTask'
+                - type: 'null'
+    BookCastTask:
+      type: object
+      required: [state, revision_id, updated_at]
+      properties:
+        state: { type: string, enum: [waiting, draft, ready, outdated] }
+        waiting_for: { type: string, enum: [analysis, voice], description: 無配音版次時等待分析或音色 }
+        revision_id: { type: [string, 'null'] }
+        reason: { type: string, enum: [content_changed, analysis_changed] }
+        updated_at: { type: [string, 'null'], format: date-time }
+    BookSynthesisProgress:
+      type: object
+      required: [chapters_completed, chapters_total, segments_completed, segments_total, current_chapter_ordinal]
+      properties:
+        chapters_completed: { type: integer, minimum: 0 }
+        chapters_total: { type: integer, minimum: 0 }
+        segments_completed: { type: integer, minimum: 0 }
+        segments_total: { type: integer, minimum: 0 }
+        current_chapter_ordinal: { type: [integer, 'null'] }
+    BookSynthesis:
+      type: object
+      required: [state, job_id, kind, automatic, progress, retry_at, updated_at, stale]
+      properties:
+        state: { type: string, enum: [idle, queued, running, waiting, paused, failed, stale] }
+        job_id: { type: [string, 'null'] }
+        kind: { type: [string, 'null'], enum: [replenishment, targeted, regeneration, plan_diff, null] }
+        automatic: { type: boolean }
+        progress:
+          oneOf:
+            - $ref: '#/components/schemas/BookSynthesisProgress'
+            - type: 'null'
+        reason: { $ref: '#/components/schemas/TaskReason' }
+        retry_at: { type: [string, 'null'], format: date-time }
+        updated_at: { type: [string, 'null'], format: date-time }
+        stale: { type: boolean }
+    BookReplenishment:
+      type: object
+      description: 音頻庫存補充摘要，沒有庫存資料時 state=none，其餘必備欄位為 null
+      required: [state, paused, target, allocated, continuous_ready, continuous_end, priority, next_ordinal, playable_ms]
+      properties:
+        state: { type: string, enum: [none, paused, running, waiting, failed, pending, satisfied] }
+        paused: { type: [boolean, 'null'] }
+        target: { type: [integer, 'null'], description: 庫存目標章節數 }
+        allocated: { type: [integer, 'null'], description: 已配置補充的章節數 }
+        continuous_ready: { type: [integer, 'null'], description: 連續就緒章節數 }
+        continuous_end: { type: [integer, 'null'], description: 連續就緒終點章序 }
+        priority: { type: [number, 'null'], description: 庫存調度優先值 }
+        next_ordinal: { type: [integer, 'null'], description: 下一個待補充的章序 }
+        playable_ms: { type: [number, 'null'], description: 最短可連續播放毫秒數 }
+        reason: { $ref: '#/components/schemas/TaskReason' }
+    BookImmediate:
+      type: object
+      required: [state, active, stale, updated_at]
+      properties:
+        state: { type: string, enum: [idle, reserved, running, committing, stale] }
+        active: { type: integer, minimum: 0, description: 預留、執行及提交中的合成數 }
+        stale: { type: integer, minimum: 0, description: 失效工作數 }
+        updated_at: { type: [string, 'null'], format: date-time }
+    BookPlaybackSources:
+      type: object
+      required: [shared, live, unknown]
+      properties:
+        shared: { type: integer, minimum: 0 }
+        live: { type: integer, minimum: 0 }
+        unknown: { type: integer, minimum: 0 }
+    BookPlayback:
+      type: object
+      required: [state, report, quality_sessions, stale_quality_sessions, activity_sessions, activity_stale_sessions, stale_sessions, sources, chapters, reported_at, activity_at]
+      properties:
+        state: { type: string, enum: [idle, playing, waiting, starting, paused, stale] }
+        report: { type: string, enum: [none, reported, unreported, stale] }
+        quality_sessions: { type: integer, minimum: 0, description: 有效品質會話數 }
+        stale_quality_sessions: { type: integer, minimum: 0 }
+        activity_sessions: { type: integer, minimum: 0, description: 有效收聽活動數 }
+        activity_stale_sessions: { type: integer, minimum: 0 }
+        stale_sessions: { type: integer, minimum: 0, description: 兩類失效數之和 }
+        sources: { $ref: '#/components/schemas/BookPlaybackSources' }
+        chapters:
+          type: array
+          uniqueItems: true
+          items: { type: integer }
+          description: 兩類有效活動的章序聯集，升冪
+        reported_at: { type: [string, 'null'], format: date-time }
+        activity_at: { type: [string, 'null'], format: date-time }
+    BookTask:
+      type: object
+      required: [book_id, book_title, content_version, enabled, analysis, cast, synthesis, replenishment, immediate, playback]
+      properties:
+        book_id: { type: string }
+        book_title: { type: string }
+        content_version: { type: integer }
+        enabled: { type: boolean }
+        analysis: { $ref: '#/components/schemas/BookAnalysis' }
+        cast: { $ref: '#/components/schemas/BookCastTask' }
+        synthesis: { $ref: '#/components/schemas/BookSynthesis' }
+        replenishment: { $ref: '#/components/schemas/BookReplenishment' }
+        immediate: { $ref: '#/components/schemas/BookImmediate' }
+        playback: { $ref: '#/components/schemas/BookPlayback' }
+    BookTaskPage:
+      type: object
+      required: [books, next_offset, checked_at]
+      properties:
+        books:
+          type: array
+          maxItems: 100
+          items: { $ref: '#/components/schemas/BookTask' }
+        next_offset: { type: [integer, 'null'], minimum: 0 }
+        checked_at: { type: string, format: date-time }
+
+    # 供應商用量資料
+    ReportUsagePeriod:
+      type: string
+      enum: [1h, 5h, day, week, month, other]
+    UsageWindow:
+      type: object
+      required: [period, unit]
+      properties:
+        period: { $ref: '#/components/schemas/ReportUsagePeriod' }
+        unit: { type: string, enum: [characters, seconds, credits, requests, tokens, percent, currency] }
+        currency: { type: string, pattern: '^[A-Z]{3}$' }
+        label: { type: string, description: 視窗顯示名稱，例如 gateway 帳戶序號及期間 }
+        starts_at: { type: string, format: date-time }
+        reset_at: { type: string, format: date-time }
+        used: { type: number, minimum: 0 }
+        limit: { type: number, minimum: 0 }
+        used_percent: { type: number, minimum: 0 }
+        exhausted: { type: boolean }
+      description: 已過 reset_at 的視窗仍可能存在，但 used、used_percent、exhausted 會省略。未知數值省略。
+    UsageBalance:
+      type: object
+      properties:
+        remaining: { type: number, description: 剩餘金額或額度，可為負值 }
+        insufficient: { type: boolean }
+      required: [remaining]
+      oneOf:
+        - required: [currency]
+          properties: { currency: { type: string, pattern: '^[A-Z]{3}$' }, unit: false }
+        - required: [unit]
+          properties: { unit: { type: string, enum: [characters, seconds, credits, requests, tokens] }, currency: false }
+    UsageMetric:
+      type: object
+      required: [id, label, value]
+      properties:
+        id: { type: string, description: 指標 id，例如 spend、calls、package_balance、azure_monitor_metric、chars_<model> }
+        label: { type: string }
+        value: { type: [string, number] }
+        unit: { type: string, enum: [characters, requests, requests/s, credits] }
+        period: { $ref: '#/components/schemas/ReportUsagePeriod' }
+        currency: { type: string, pattern: '^[A-Z]{3}$' }
+    ProviderUsageSnapshot:
+      type: object
+      required: [source, status, as_of, checked_at, next_check_at, windows, balance, metrics, error]
+      properties:
+        source: { type: string, enum: [fish, speechify, azure_monitor, balance_url, gateway, none] }
+        status:
+          type: string
+          enum: [known, partial, stale, unavailable, not_configured, unsupported]
+          description: 完整、部分、舊資料、無讀值、未配置可用來源、不支援。已保存讀值遇查詢錯誤或取得時間滿 15 分鐘時為 stale（須仍有可用查詢來源）。
+        as_of: { type: [string, 'null'], format: date-time, description: 讀值的觀測時間 }
+        checked_at: { type: [string, 'null'], format: date-time, description: 最近一次實際查詢完成時間 }
+        next_check_at: { type: [string, 'null'], format: date-time, description: 下一次自動查詢最早時間 }
+        windows:
+          type: array
+          items: { $ref: '#/components/schemas/UsageWindow' }
+        balance:
+          oneOf:
+            - $ref: '#/components/schemas/UsageBalance'
+            - type: 'null'
+        metrics:
+          type: array
+          items: { $ref: '#/components/schemas/UsageMetric' }
+        error: { type: [string, 'null'], enum: [auth, rate_limit, unavailable, invalid_response, null], description: 最近一次查詢錯誤碼，無錯誤為 null }
+    ProviderUsageResult:
+      type: object
+      required: [usage]
+      properties:
+        usage: { $ref: '#/components/schemas/ProviderUsageSnapshot' }
+    UsageCredential:
+      type: [string, 'null']
+      maxLength: 4096
+      pattern: '^[\x21-\x7e]*$'
+      writeOnly: true
+      description: 省略表示保留，null 或空字串表示清除，非空值只允許可列印 ASCII（不含空格）
+    BalanceUrl:
+      type: string
+      format: uri
+      maxLength: 1024
+      description: HTTPS URL 或 HTTP 的 localhost、回環、私有／覆疊網段 IP 位址，不得有帳密、查詢、片段、空白、控制字元或反斜線，儲存時經 URL 正規化
+      pattern: '^[Hh][Tt][Tt][Pp][Ss]?://[^\s\x00-\x1f\x7f\\?#]+$'
+    UsageUuid:
+      type: string
+      pattern: '^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$'
+    AzureResourceId:
+      type: string
+      description: |
+        /subscriptions/<UUID>/resourceGroups/<group>/providers/Microsoft.CognitiveServices/accounts/<account>。固定路徑段不分大小寫。group 長度 1 至 90，只允許 Unicode 字母、十進位數字、底線、點、圓括號及連字號，結尾不可為點；account 長度 2 至 64，只允許 ASCII 英數字及連字號，首尾須為英數字。
+      pattern: '^/[^/]+/[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}/[^/]+/[^/]+/[^/]+/[^/]+/[^/]+/[a-zA-Z0-9][a-zA-Z0-9-]{0,62}[a-zA-Z0-9]$'
+    NoneUsageInput:
+      type: object
+      required: [source]
+      properties:
+        source: { const: none }
+      additionalProperties: false
+    GatewayUsageInput:
+      type: object
+      required: [source]
+      properties:
+        source: { const: gateway }
+        credential: { $ref: '#/components/schemas/UsageCredential' }
+      additionalProperties: false
+    BalanceUsageInput:
+      type: object
+      required: [source, url]
+      properties:
+        source: { const: balance_url }
+        url: { $ref: '#/components/schemas/BalanceUrl' }
+        credential: { $ref: '#/components/schemas/UsageCredential' }
+      additionalProperties: false
+    AzureUsageInput:
+      type: object
+      required: [source, tenant_id, client_id, resource_id]
+      properties:
+        source: { const: azure_monitor }
+        tenant_id: { $ref: '#/components/schemas/UsageUuid' }
+        client_id: { $ref: '#/components/schemas/UsageUuid' }
+        resource_id: { $ref: '#/components/schemas/AzureResourceId' }
+        monthly_limit: { type: integer, minimum: 1, maximum: 9007199254740991, description: 每 UTC 月字符額度，可省略 }
+        credential: { $ref: '#/components/schemas/UsageCredential', description: Azure 應用程式的 client secret }
+      additionalProperties: false
+    AiUsageConfigInput:
+      oneOf:
+        - $ref: '#/components/schemas/NoneUsageInput'
+        - $ref: '#/components/schemas/GatewayUsageInput'
+        - $ref: '#/components/schemas/BalanceUsageInput'
+    TtsUsageConfigInput:
+      oneOf:
+        - $ref: '#/components/schemas/NoneUsageInput'
+        - $ref: '#/components/schemas/AzureUsageInput'
+    NoneUsageConfig:
+      type: object
+      required: [source, credential_configured]
+      properties:
+        source: { const: none }
+        credential_configured: { type: boolean }
+      additionalProperties: false
+    GatewayUsageConfig:
+      type: object
+      required: [source, credential_configured]
+      properties:
+        source: { const: gateway }
+        credential_configured: { type: boolean }
+      additionalProperties: false
+    BalanceUsageConfig:
+      type: object
+      required: [source, url, credential_configured]
+      properties:
+        source: { const: balance_url }
+        url: { $ref: '#/components/schemas/BalanceUrl' }
+        credential_configured: { type: boolean }
+      additionalProperties: false
+    AzureUsageConfig:
+      type: object
+      required: [source, tenant_id, client_id, resource_id, credential_configured]
+      properties:
+        source: { const: azure_monitor }
+        tenant_id: { $ref: '#/components/schemas/UsageUuid' }
+        client_id: { $ref: '#/components/schemas/UsageUuid' }
+        resource_id: { $ref: '#/components/schemas/AzureResourceId' }
+        monthly_limit: { type: integer, minimum: 1, maximum: 9007199254740991 }
+        credential_configured: { type: boolean }
+      additionalProperties: false
+    AiUsageConfigResult:
+      type: object
+      required: [config]
+      properties:
+        config:
+          oneOf:
+            - $ref: '#/components/schemas/NoneUsageConfig'
+            - $ref: '#/components/schemas/GatewayUsageConfig'
+            - $ref: '#/components/schemas/BalanceUsageConfig'
+    TtsUsageConfigResult:
+      type: object
+      required: [config]
+      properties:
+        config:
+          oneOf:
+            - $ref: '#/components/schemas/NoneUsageConfig'
+            - $ref: '#/components/schemas/AzureUsageConfig'
+
+    # 播放品質資料
+    QualityUuid:
+      $ref: '#/components/schemas/UsageUuid'
+      description: 十六進位 UUID，服務端正規化為小寫
+    QualityMode:
+      type: string
+      enum: [chapter, cast, single, pcm, web_audio]
+    QualityState:
+      type: string
+      enum: [starting, playing, waiting, paused, ended, error]
+    QualitySource:
+      type: string
+      enum: [shared, live, unknown]
+    QualityKind:
+      type: string
+      enum: [start, first_audio, resume, pause, seek, handover, chapter_change, stall, interruption, end, gap, buffer_low, web_audio_fallback, system_interruption, clock_stall, media_state_desync, prefetch_failure, background, foreground, inventory_recovery]
+    QualityReason:
+      type: string
+      enum: [network, decode, provider, capacity, empty, system, auth, unknown, user, completed, canceled, ready, timeout, quota, slow_start]
+    QualityReasonFilter:
+      type: string
+      pattern: '^[A-Za-z][A-Za-z0-9_.:-]{0,127}$'
+    QualityBatchCounter:
+      type: integer
+      minimum: 0
+      maximum: 1000000
+    QualityBatchDuration:
+      type: integer
+      minimum: 0
+      maximum: 86400000
+    QualityOffset:
+      type: integer
+      minimum: 0
+      maximum: 2592000000
+    QualityEventInput:
+      type: object
+      required: [event_id, kind, offset_ms, duration_ms]
+      properties:
+        event_id: { $ref: '#/components/schemas/QualityUuid' }
+        kind: { $ref: '#/components/schemas/QualityKind' }
+        offset_ms: { $ref: '#/components/schemas/QualityOffset', description: 事件開始時相對品質會話的毫秒偏移，不得超過本批 offset_ms }
+        duration_ms: { $ref: '#/components/schemas/QualityOffset', description: 事件偏移加時長不得超過本批 offset_ms 加 1 毫秒 }
+        reason: { $ref: '#/components/schemas/QualityReason' }
+        delivery_id: { $ref: '#/components/schemas/QualityUuid', description: 由音頻交付時提供的觀測 id }
+        recovered: { type: boolean }
+        local_buffer_ms: { $ref: '#/components/schemas/QualityOffset' }
+        request_ms: { $ref: '#/components/schemas/QualityBatchDuration' }
+        decode_ms: { $ref: '#/components/schemas/QualityBatchDuration' }
+        planned_ms: { $ref: '#/components/schemas/QualityBatchDuration' }
+      additionalProperties: false
+      if:
+        properties:
+          kind:
+            enum: [web_audio_fallback, system_interruption, clock_stall, media_state_desync, prefetch_failure, background, foreground, inventory_recovery]
+        required: [kind]
+      then:
+        description: 診斷事件只允許四個必備欄位，時長須為零
+        maxProperties: 4
+        properties:
+          duration_ms: { const: 0 }
+    QualityBatchInput:
+      type: object
+      required: [quality_session_id, generation, batch_seq, content_version, chapter_ordinal, mode, state, rate, source, played_ms, observed_ms, offset_ms, hits, misses, dropped, events]
+      properties:
+        quality_session_id: { $ref: '#/components/schemas/QualityUuid', description: 本次品質觀測的獨立會話 id }
+        generation: { type: integer, minimum: 1, maximum: 1000000, description: 章節或媒體代次 }
+        batch_seq: { type: integer, minimum: 1, maximum: 1000000, description: 同會話跨代次遞增的批次序號 }
+        content_version: { type: integer, minimum: 1, maximum: 1000000000, description: 目前書籍的數字內容版次 }
+        chapter_ordinal: { type: integer, minimum: 1, maximum: 1000000000, description: 已存在的章序 }
+        mode: { $ref: '#/components/schemas/QualityMode' }
+        state: { $ref: '#/components/schemas/QualityState' }
+        rate: { type: number, minimum: 0.25, maximum: 5 }
+        source: { $ref: '#/components/schemas/QualitySource' }
+        played_ms: { $ref: '#/components/schemas/QualityBatchDuration', description: 本批新增實播毫秒數，不得超過 offset_ms }
+        observed_ms: { $ref: '#/components/schemas/QualityBatchDuration', description: 本批新增有來源證據的實播毫秒數，不得超過 played_ms }
+        offset_ms: { $ref: '#/components/schemas/QualityOffset', description: 相對品質會話開始的累計毫秒偏移 }
+        local_buffer_ms: { $ref: '#/components/schemas/QualityOffset' }
+        min_buffer_ms: { $ref: '#/components/schemas/QualityOffset', description: 兩欄位均提供時不得超過 local_buffer_ms }
+        position_ms: { type: integer, minimum: 0, maximum: 1000000000000000, description: 當前媒體位置毫秒數 }
+        hits: { $ref: '#/components/schemas/QualityBatchCounter', description: 本批命中數 }
+        misses: { $ref: '#/components/schemas/QualityBatchCounter', description: 本批未命中數 }
+        dropped: { $ref: '#/components/schemas/QualityBatchCounter', description: 本批丟棄數 }
+        events:
+          type: array
+          maxItems: 32
+          items: { $ref: '#/components/schemas/QualityEventInput' }
+          description: event_id 在本批不得重複（不分大小寫），跨批已寫入的全域 event_id 不重複計入事件
+      additionalProperties: false
+    QualityBatchAccepted:
+      type: object
+      required: [accepted]
+      properties:
+        accepted: { type: boolean, const: true }
+      additionalProperties: false
+    QualityMeta:
+      type: object
+      required: [as_of, pending]
+      properties:
+        as_of: { type: [string, 'null'], format: date-time, description: 全站會話與每日彙總的最大更新時間，空資料為 null }
+        pending: { type: integer, minimum: 0, description: 全站待處理批次數 }
+    QualityStats:
+      type: object
+      required: [played_ms, observed_ms, stalls, waiting_ms, hits, misses, chapter_hits, chapter_misses, first_audio_count, first_audio_p50_ms, first_audio_p95_ms, first_audio_max_ms, handover_p95_ms, chapter_change_p95_ms, interruptions, dropped]
+      properties:
+        played_ms: { type: integer, minimum: 0 }
+        observed_ms: { type: integer, minimum: 0 }
+        stalls: { type: integer, minimum: 0, description: 達 500 毫秒的 stall、handover、chapter_change 次數 }
+        waiting_ms: { type: integer, minimum: 0, description: 上述卡頓事件的等待總毫秒數 }
+        hits: { type: integer, minimum: 0 }
+        misses: { type: integer, minimum: 0 }
+        chapter_hits: { type: integer, minimum: 0, description: chapter 模式命中數 }
+        chapter_misses: { type: integer, minimum: 0, description: chapter 模式未命中數 }
+        first_audio_count: { type: integer, minimum: 0 }
+        first_audio_p50_ms: { type: [integer, 'null'], minimum: 0 }
+        first_audio_p95_ms: { type: [integer, 'null'], minimum: 0 }
+        first_audio_max_ms: { type: [integer, 'null'], minimum: 0 }
+        handover_p95_ms: { type: [integer, 'null'], minimum: 0 }
+        chapter_change_p95_ms: { type: [integer, 'null'], minimum: 0 }
+        interruptions: { type: integer, minimum: 0, description: 未標記 recovered 的 interruption 次數 }
+        dropped: { type: integer, minimum: 0, description: 批次上報的丟棄數之和 }
+      description: 百分位為合併時長直方圖後以最近秩及桶中點估算，無相應樣本時為 null。
+    QualitySourceStats:
+      allOf:
+        - $ref: '#/components/schemas/QualityStats'
+        - type: object
+          required: [source]
+          properties:
+            source: { $ref: '#/components/schemas/QualitySource' }
+    QualityDayStats:
+      allOf:
+        - $ref: '#/components/schemas/QualityStats'
+        - type: object
+          required: [day]
+          properties:
+            day: { type: string, format: date, description: UTC 日期 }
+    QualityOverview:
+      allOf:
+        - $ref: '#/components/schemas/QualityMeta'
+        - type: object
+          required: [totals, sources, days]
+          properties:
+            totals: { $ref: '#/components/schemas/QualityStats' }
+            sources:
+              type: array
+              maxItems: 3
+              items: { $ref: '#/components/schemas/QualitySourceStats' }
+              description: 僅有資料的來源，依 shared、live、unknown 排序
+            days:
+              type: array
+              items: { $ref: '#/components/schemas/QualityDayStats' }
+              description: 僅有資料的 UTC 日，升冪
+    QualitySession:
+      type: object
+      required: [id, book_id, book_title, username, user_id, chapter_ordinal, chapter_title, mode, source, state, rate, started_at, updated_at, played_ms, observed_ms, first_audio_ms, stalls, waiting_ms, dropped, reason, position_ms, local_buffer_ms, server_buffer_ms, min_buffer_ms]
+      properties:
+        id: { type: string, description: 品質會話 id }
+        book_id: { type: string }
+        book_title: { type: string }
+        username: { type: string, description: 優先顯示使用者 display_name，否則 username }
+        user_id: { type: string }
+        chapter_ordinal: { type: integer }
+        chapter_title: { type: string, description: 內容版次不符或無對應章節時為空字串 }
+        mode: { type: string, enum: [chapter, cast, single, pcm, web_audio, unknown] }
+        source: { $ref: '#/components/schemas/QualitySource' }
+        state: { type: string, enum: [starting, playing, waiting, paused, ended, error, lost] }
+        rate: { type: number }
+        started_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+        played_ms: { type: integer, minimum: 0 }
+        observed_ms: { type: integer, minimum: 0 }
+        first_audio_ms: { type: [number, 'null'] }
+        stalls: { type: integer, minimum: 0 }
+        waiting_ms: { type: integer, minimum: 0 }
+        dropped: { type: integer, minimum: 0, description: 上報丟棄數加缺失批次及失敗批次數 }
+        reason: { type: [string, 'null'], description: 最近的結束或中斷原因碼，無原因時為 null }
+        position_ms: { type: [number, 'null'] }
+        local_buffer_ms: { type: [number, 'null'] }
+        server_buffer_ms:
+          type: [number, 'null']
+          description: 有匹配的服務端交付資料和有效位置、語速時，以 max(0, round((交付緩衝毫秒 - position_ms) / rate)) 計算，否則為 null
+        min_buffer_ms: { type: [number, 'null'] }
+    QualityEvent:
+      type: object
+      description: 事件 DTO 同時供會話時間軸與異常報表使用。缺少選填資料時直接省略欄位。
+      required: [event_id, kind, offset_ms, duration_ms, session_id, chapter_ordinal, chapter_title, book_id, book_title, username, at, reviewed_at, mode, source, confidence]
+      properties:
+        event_id: { type: string }
+        kind: { type: string, description: 事件種類，現行上報列舉見 QualityKind，歷史事件保留原值 }
+        offset_ms: { type: integer, minimum: 0 }
+        duration_ms: { type: integer, minimum: 0 }
+        reason: { type: string, description: 事件原因碼，現行上報列舉見 QualityReason }
+        delivery_id: { type: string }
+        recovered: { type: boolean }
+        local_buffer_ms: { type: number }
+        request_ms: { type: number }
+        decode_ms: { type: number }
+        planned_ms: { type: number }
+        session_id: { type: string }
+        chapter_ordinal: { type: integer }
+        chapter_title: { type: string }
+        book_id: { type: string }
+        book_title: { type: string }
+        username: { type: string }
+        at: { type: string, format: date-time }
+        reviewed_at: { type: [string, 'null'], format: date-time }
+        mode: { type: string, enum: [chapter, cast, single, pcm, web_audio, unknown] }
+        source: { $ref: '#/components/schemas/QualitySource' }
+        confidence:
+          type: string
+          enum: [observed, inferred, unknown]
+          description: 原始 observed 且交付匹配或為已知診斷事件時保留 observed，原始 inferred 保留，其餘為 unknown
+        server_ms: { type: number, description: 匹配交付時的服務端耗時 }
+        queue_ms: { type: number, description: 匹配交付時的排隊耗時 }
+        synthesis_ms: { type: number, description: 匹配交付時的合成耗時 }
+        attempt_ids:
+          type: array
+          items: { type: string }
+          description: 匹配交付時可解析的合成嘗試 id
+        account_id: { type: string, description: 匹配交付的托管帳戶 id }
+    QualitySessionPage:
+      allOf:
+        - $ref: '#/components/schemas/QualityMeta'
+        - type: object
+          required: [sessions, next_cursor]
+          properties:
+            sessions:
+              type: array
+              maxItems: 100
+              items: { $ref: '#/components/schemas/QualitySession' }
+            next_cursor: { type: [string, 'null'], description: 下一頁游標，末頁為 null }
+    QualitySessionDetail:
+      allOf:
+        - $ref: '#/components/schemas/QualityMeta'
+        - type: object
+          required: [session, events, next_cursor]
+          properties:
+            session: { $ref: '#/components/schemas/QualitySession' }
+            events:
+              type: array
+              maxItems: 100
+              items: { $ref: '#/components/schemas/QualityEvent' }
+            next_cursor: { type: [string, 'null'] }
+    QualityIncidentPage:
+      allOf:
+        - $ref: '#/components/schemas/QualityMeta'
+        - type: object
+          required: [incidents, next_cursor]
+          properties:
+            incidents:
+              type: array
+              maxItems: 100
+              items: { $ref: '#/components/schemas/QualityEvent' }
+            next_cursor: { type: [string, 'null'] }
+    QualityIncidentDetail:
+      allOf:
+        - $ref: '#/components/schemas/QualityMeta'
+        - type: object
+          required: [incident]
+          properties:
+            incident: { $ref: '#/components/schemas/QualityEvent' }
+    IncidentReviewInput:
+      type: object
+      required: [reviewed]
+      properties:
+        reviewed: { type: boolean, const: true }
+      additionalProperties: false
+    IncidentReviewed:
+      type: object
+      required: [reviewed_at]
+      properties:
+        reviewed_at: { type: string, format: date-time }
+  parameters:
+    TaskOffset:
+      name: offset
+      in: query
+      description: 十進位非負安全整數，空值不合法
+      schema: { type: integer, minimum: 0, maximum: 9007199254740991, default: 0 }
+    ProviderId:
+      name: providerId
+      in: path
+      required: true
+      description: 已存在的 AI 帳戶或 TTS 路由帳戶 id，按 URL 路徑解碼；停用帳戶亦可查詢
+      schema: { type: string }
+    QualityFrom:
+      name: from
+      in: query
+      description: 起始 UTC 日期（含），須為有效曆日且不晚於 to，省略無下限
+      schema: { type: string, format: date, pattern: '^\d{4}-\d{2}-\d{2}$' }
+    QualityTo:
+      name: to
+      in: query
+      description: 結束 UTC 日期（含整日），省略無上限
+      schema: { type: string, format: date, pattern: '^\d{4}-\d{2}-\d{2}$' }
+    QualityBookId:
+      name: book_id
+      in: query
+      description: 精確書籍 id，不可為空或含控制字元
+      schema: { type: string, minLength: 1, maxLength: 200, pattern: '^[^\x00-\x1f\x7f]+$' }
+    QualityUserId:
+      name: user_id
+      in: query
+      description: 精確使用者 id，不可為空或含控制字元
+      schema: { type: string, minLength: 1, maxLength: 200, pattern: '^[^\x00-\x1f\x7f]+$' }
+    QualityMode:
+      name: mode
+      in: query
+      schema: { $ref: '#/components/schemas/QualityMode' }
+    QualitySource:
+      name: source
+      in: query
+      description: shared 另匹配歷史 inventory，live 另匹配歷史 synthesis，unknown 匹配 null、空字串或 unknown
+      schema: { $ref: '#/components/schemas/QualitySource' }
+    QualityReason:
+      name: reason
+      in: query
+      description: 不分大小寫的事件原因碼
+      schema: { $ref: '#/components/schemas/QualityReasonFilter' }
+    QualityKind:
+      name: kind
+      in: query
+      description: 不分大小寫的事件類型篩選
+      schema: { type: string, pattern: '^[A-Za-z][A-Za-z0-9_.:-]{0,63}$' }
+    QualityRecovered:
+      name: recovered
+      in: query
+      description: 僅接受字面 true 或 false，篩選明確具有該值的事件
+      schema: { type: boolean }
+    QualityMinMs:
+      name: min_ms
+      in: query
+      description: 最短事件時長（毫秒），十進位安全整數，0 表示不限
+      schema: { type: integer, minimum: 0, maximum: 9007199254740991 }
+    QualityLimit:
+      name: limit
+      in: query
+      description: 每頁筆數，十進位 1 至 100，拒絕前導零及空值
+      schema: { type: integer, minimum: 1, maximum: 100, default: 50 }
+    QualityCursor:
+      name: cursor
+      in: query
+      description: 原樣傳送同端點上一頁的 next_cursor。為 base64url 編碼的 JSON 陣列 [非負安全整數時間戳, 非空且最多 200 字元的 id]，id 不可含控制字元。
+      schema: { type: string, minLength: 1, maxLength: 320, pattern: '^[A-Za-z0-9_-]+$' }
+  responses:
+    ReportAdminForbidden:
+      description: 需 admin 角色（error 為 admin only，code 為 forbidden）
+      content:
+        application/json:
+          schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+    TaskFiltersInvalid:
+      description: 任務類別、狀態、書籍 id 或分頁參數不合法（error 為 invalid task filters，code 為 bad_request）
+      content:
+        application/json:
+          schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+    InvalidProviderPath:
+      description: 帳戶 id 的 URL 編碼不合法（error 為 invalid URL encoding，code 為 bad_request）
+      content:
+        application/json:
+          schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+    InvalidProviderJson:
+      description: 帳戶 id 的 URL 編碼不合法或 JSON 解析失敗（invalid URL encoding / invalid JSON body，code 為 bad_request）
+      content:
+        application/json:
+          schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+    ProviderNotFound:
+      description: 指定類別的帳戶不存在（error 為 provider account not found，code 為 not_found）
+      content:
+        application/json:
+          schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+    UsageConfigInvalid:
+      description: |
+        code 為 bad_request。error 可為 invalid URL encoding、invalid JSON body、body must be a JSON object、invalid usage source fields、invalid usage credential、usage source is incompatible with this account、use an HTTPS balance URL or an HTTP loopback or private IP, without query or credentials、invalid Azure Monitor configuration 或 enter the usage credential again when changing the connection target。
+      content:
+        application/json:
+          schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+    UsageSnapshot:
+      description: 帳戶用量快照（上游錯誤由 usage.status 與 usage.error 表示）
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ProviderUsageResult' }
+    AiUsageConfig:
+      description: 已儲存的 AI 用量設定及專用憑據配置狀態
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/AiUsageConfigResult' }
+    TtsUsageConfig:
+      description: 已儲存的 TTS 用量設定及專用憑據配置狀態
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/TtsUsageConfigResult' }
+    QualityQueryInvalid:
+      description: 品質報表已知查詢欄位、日期範圍或被使用的游標不合法（error 與 code 同為 invalid_query）
+      content:
+        application/json:
+          schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+    QualitySessions:
+      description: 一頁品質會話及全站資料狀態
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/QualitySessionPage' }
+    IncidentNotFound:
+      description: 品質事件不存在，或標記審閱時事件未達異常列表門檻（error 與 code 同為 incident_not_found）
+      content:
+        application/json:
+          schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+    QualityUnavailable:
+      description: 品質觀測功能未啟用或初始化失敗（error 為 quality reporting unavailable，code 為 service_unavailable）
+      content:
+        application/json:
+          schema: { $ref: '../openapi.yaml#/components/schemas/Error' }

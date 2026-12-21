@@ -1,11 +1,10 @@
-# API 端點清單（盤點版）
+# API 端點清單
 
 > 共 **176 個端點**（同一路徑不同 method 分開計）。
 > 認證欄：`公開` 無需 token；`公開*` 不要求有效 access token（見 auth 契約）；
 > `Bearer` 需有效 access token；`Bearer+ACL` 另經書籍 ACL（不可讀回 404）；
 > `admin` 需 Bearer 且 role=admin。
-> 「契約狀態」：`已契約化` 指已有 OpenAPI schema（見 `contract/paths/`）；
-> `待契約化` 指目前只有本清單一行，schema 待按域補齊。
+> 各操作的請求和響應見 [OpenAPI 入口](openapi.yaml)，使用說明見 [API 文件](../docs/api/README.md)。
 
 ## system（2）
 
@@ -40,7 +39,7 @@
 | POST | `/api/books/{bookId}/book-cast/plan` | Bearer+ACL | 建立 book-cast 播放計劃 | 已契約化 |
 | POST | `/api/books/{bookId}/book-cast/speak` | Bearer+ACL | book-cast 合成/播放（永不自動重試） | 已契約化 |
 | GET | `/api/books/{bookId}/book-cast/available-audio` | Bearer+ACL | 查詢可用 book-cast 音頻 | 已契約化 |
-| POST | `/api/books/{bookId}/playback-quality/batches` | Bearer+ACL | 上報一批播放品質資料 | 待契約化 |
+| POST | `/api/books/{bookId}/playback-quality/batches` | Bearer+ACL | 上報一批播放品質資料 | 已契約化 |
 
 ## me（6）
 
@@ -72,201 +71,201 @@
 
 | Method | 路徑 | 認證 | 用途 | 契約狀態 |
 |---|---|---|---|---|
-| GET | `/api/voices` | Bearer | 公開音色目錄（lang/gender/provider 篩選） | 待契約化 |
-| POST | `/api/tts/speak` | Bearer | 合成語音（永不自動重試） | 待契約化 |
-| POST | `/api/tts/stream` | Bearer | 串流合成語音（永不自動重試） | 待契約化 |
-| GET | `/api/tts/usage` | admin | TTS 用量報告與月份摘要 | 待契約化 |
+| GET | `/api/voices` | Bearer | 公開音色目錄（lang/gender/provider 篩選） | 已契約化 |
+| POST | `/api/tts/speak` | Bearer | 合成語音（永不自動重試） | 已契約化 |
+| POST | `/api/tts/stream` | Bearer | 串流合成語音（永不自動重試） | 已契約化 |
+| GET | `/api/tts/usage` | admin | TTS 用量報告與月份摘要 | 已契約化 |
 
 ## admin-imports（11）
 
 | Method | 路徑 | 認證 | 用途 | 契約狀態 |
 |---|---|---|---|---|
-| POST | `/api/admin/imports` | admin | 上傳 TXT 建立導入草稿 | 待契約化 |
-| GET | `/api/admin/imports/{importId}` | admin | TXT 導入詳情/預覽 | 待契約化 |
-| DELETE | `/api/admin/imports/{importId}` | admin | 丟棄 TXT 導入草稿 | 待契約化 |
-| PUT | `/api/admin/imports/{importId}/preview` | admin | 更新 TXT 導入預覽設定 | 待契約化 |
-| POST | `/api/admin/imports/{importId}/confirm` | admin | 確認 TXT 導入建書 | 待契約化 |
-| POST | `/api/admin/epub-imports` | admin | 上傳 EPUB 建立導入草稿 | 待契約化 |
-| GET | `/api/admin/epub-imports/{importId}` | admin | EPUB 導入詳情/預覽 | 待契約化 |
-| DELETE | `/api/admin/epub-imports/{importId}` | admin | 丟棄 EPUB 導入草稿 | 待契約化 |
-| GET | `/api/admin/epub-imports/{importId}/cover` | admin | EPUB 導入草稿封面（二進制） | 待契約化 |
-| PUT | `/api/admin/epub-imports/{importId}/preview` | admin | 更新 EPUB 導入預覽設定 | 待契約化 |
-| POST | `/api/admin/epub-imports/{importId}/confirm` | admin | 確認 EPUB 導入建書 | 待契約化 |
+| POST | `/api/admin/imports` | admin | 上傳 TXT 建立導入草稿 | 已契約化 |
+| GET | `/api/admin/imports/{importId}` | admin | TXT 導入詳情/預覽 | 已契約化 |
+| DELETE | `/api/admin/imports/{importId}` | admin | 丟棄 TXT 導入草稿 | 已契約化 |
+| PUT | `/api/admin/imports/{importId}/preview` | admin | 更新 TXT 導入預覽設定 | 已契約化 |
+| POST | `/api/admin/imports/{importId}/confirm` | admin | 確認 TXT 導入建書 | 已契約化 |
+| POST | `/api/admin/epub-imports` | admin | 上傳 EPUB 建立導入草稿 | 已契約化 |
+| GET | `/api/admin/epub-imports/{importId}` | admin | EPUB 導入詳情/預覽 | 已契約化 |
+| DELETE | `/api/admin/epub-imports/{importId}` | admin | 丟棄 EPUB 導入草稿 | 已契約化 |
+| GET | `/api/admin/epub-imports/{importId}/cover` | admin | EPUB 導入草稿封面（二進制） | 已契約化 |
+| PUT | `/api/admin/epub-imports/{importId}/preview` | admin | 更新 EPUB 導入預覽設定 | 已契約化 |
+| POST | `/api/admin/epub-imports/{importId}/confirm` | admin | 確認 EPUB 導入建書 | 已契約化 |
 
 ## admin-books（16）
 
 | Method | 路徑 | 認證 | 用途 | 契約狀態 |
 |---|---|---|---|---|
-| GET | `/api/admin/books/{bookId}/cover` | admin | 書封面（二進制） | 待契約化 |
-| PUT | `/api/admin/books/{bookId}/cover` | admin | 以 raw bytes 設定/替換封面 | 待契約化 |
-| DELETE | `/api/admin/books/{bookId}/cover` | admin | 刪除封面 | 待契約化 |
-| POST | `/api/admin/access-preview` | admin | 預覽書籍存取權限配置 | 待契約化 |
-| POST | `/api/admin/books` | admin | 建立書籍記錄 | 待契約化 |
-| GET | `/api/admin/books` | admin | 列出全部書籍（帶 page 時分頁） | 待契約化 |
-| PUT | `/api/admin/books/{bookId}` | admin | 更新書籍記錄 | 待契約化 |
-| DELETE | `/api/admin/books/{bookId}` | admin | 停用書籍 | 待契約化 |
-| GET | `/api/admin/books/{bookId}/analysis-inventory` | admin | 該書分析任務 inventory | 待契約化 |
-| GET | `/api/admin/books/{bookId}/reprocess` | admin | 章節 reprocess 詳情 | 待契約化 |
-| POST | `/api/admin/books/{bookId}/reprocess` | admin | 預覽/啟動 reprocess | 待契約化 |
-| GET | `/api/admin/books/{bookId}/content` | admin | 目前內容資訊與 EPUB 可修訂狀態 | 待契約化 |
-| GET | `/api/admin/books/{bookId}/content/file` | admin | 下載目前內容檔案 | 待契約化 |
-| POST | `/api/admin/books/{bookId}/txt-revision` | admin | 建立 TXT 修訂導入草稿 | 待契約化 |
-| POST | `/api/admin/books/{bookId}/epub-revision` | admin | 建立 EPUB 修訂導入草稿 | 待契約化 |
-| POST | `/api/admin/books/{bookId}/delete-permanently` | admin | 永久刪除書籍 | 待契約化 |
+| GET | `/api/admin/books/{bookId}/cover` | admin | 書封面（二進制） | 已契約化 |
+| PUT | `/api/admin/books/{bookId}/cover` | admin | 以 raw bytes 設定/替換封面 | 已契約化 |
+| DELETE | `/api/admin/books/{bookId}/cover` | admin | 刪除封面 | 已契約化 |
+| POST | `/api/admin/access-preview` | admin | 預覽書籍存取權限配置 | 已契約化 |
+| POST | `/api/admin/books` | admin | 建立書籍記錄 | 已契約化 |
+| GET | `/api/admin/books` | admin | 列出全部書籍（帶 page 時分頁） | 已契約化 |
+| PUT | `/api/admin/books/{bookId}` | admin | 更新書籍記錄 | 已契約化 |
+| DELETE | `/api/admin/books/{bookId}` | admin | 停用書籍 | 已契約化 |
+| GET | `/api/admin/books/{bookId}/analysis-inventory` | admin | 該書分析任務 inventory | 已契約化 |
+| GET | `/api/admin/books/{bookId}/reprocess` | admin | 章節 reprocess 詳情 | 已契約化 |
+| POST | `/api/admin/books/{bookId}/reprocess` | admin | 預覽/啟動 reprocess | 已契約化 |
+| GET | `/api/admin/books/{bookId}/content` | admin | 目前內容資訊與 EPUB 可修訂狀態 | 已契約化 |
+| GET | `/api/admin/books/{bookId}/content/file` | admin | 下載目前內容檔案 | 已契約化 |
+| POST | `/api/admin/books/{bookId}/txt-revision` | admin | 建立 TXT 修訂導入草稿 | 已契約化 |
+| POST | `/api/admin/books/{bookId}/epub-revision` | admin | 建立 EPUB 修訂導入草稿 | 已契約化 |
+| POST | `/api/admin/books/{bookId}/delete-permanently` | admin | 永久刪除書籍 | 已契約化 |
 
 ## admin-users（3）
 
 | Method | 路徑 | 認證 | 用途 | 契約狀態 |
 |---|---|---|---|---|
-| GET | `/api/admin/users` | admin | 列出用戶及 active session 數 | 待契約化 |
-| POST | `/api/admin/users` | admin | 建立用戶 | 待契約化 |
-| PUT | `/api/admin/users/{userId}` | admin | 更新用戶 | 待契約化 |
+| GET | `/api/admin/users` | admin | 列出用戶及 active session 數 | 已契約化 |
+| POST | `/api/admin/users` | admin | 建立用戶 | 已契約化 |
+| PUT | `/api/admin/users/{userId}` | admin | 更新用戶 | 已契約化 |
 
 ## admin（1）
 
 | Method | 路徑 | 認證 | 用途 | 契約狀態 |
 |---|---|---|---|---|
-| GET | `/api/admin/audit` | admin | audit 記錄（paged=1 分頁） | 待契約化 |
+| GET | `/api/admin/audit` | admin | audit 記錄（paged=1 分頁） | 已契約化 |
 
 ## admin-library（8）
 
 | Method | 路徑 | 認證 | 用途 | 契約狀態 |
 |---|---|---|---|---|
-| GET | `/api/admin/categories` | admin | 列出分類 | 待契約化 |
-| POST | `/api/admin/categories` | admin | 建立分類 | 待契約化 |
-| PUT | `/api/admin/categories/{categoryId}` | admin | 更新分類 | 待契約化 |
-| DELETE | `/api/admin/categories/{categoryId}` | admin | 刪除分類 | 待契約化 |
-| GET | `/api/admin/book-groups` | admin | 列出書籍分組 | 待契約化 |
-| POST | `/api/admin/book-groups` | admin | 建立書籍分組 | 待契約化 |
-| PUT | `/api/admin/book-groups/{groupId}` | admin | 更新書籍分組 | 待契約化 |
-| DELETE | `/api/admin/book-groups/{groupId}` | admin | 刪除書籍分組 | 待契約化 |
+| GET | `/api/admin/categories` | admin | 列出分類 | 已契約化 |
+| POST | `/api/admin/categories` | admin | 建立分類 | 已契約化 |
+| PUT | `/api/admin/categories/{categoryId}` | admin | 更新分類 | 已契約化 |
+| DELETE | `/api/admin/categories/{categoryId}` | admin | 刪除分類 | 已契約化 |
+| GET | `/api/admin/book-groups` | admin | 列出書籍分組 | 已契約化 |
+| POST | `/api/admin/book-groups` | admin | 建立書籍分組 | 已契約化 |
+| PUT | `/api/admin/book-groups/{groupId}` | admin | 更新書籍分組 | 已契約化 |
+| DELETE | `/api/admin/book-groups/{groupId}` | admin | 刪除書籍分組 | 已契約化 |
 
 ## admin-cleanup（5）
 
 | Method | 路徑 | 認證 | 用途 | 契約狀態 |
 |---|---|---|---|---|
-| GET | `/api/admin/cleanup-profiles` | admin | 列出文本清理 profile | 待契約化 |
-| GET | `/api/admin/cleanup-profiles/{profileId}` | admin | 單個清理 profile | 待契約化 |
-| POST | `/api/admin/cleanup-profiles` | admin | 建立清理 profile | 待契約化 |
-| PUT | `/api/admin/cleanup-profiles/{profileId}` | admin | 更新清理 profile | 待契約化 |
-| DELETE | `/api/admin/cleanup-profiles/{profileId}` | admin | 刪除清理 profile（帶 revision query） | 待契約化 |
+| GET | `/api/admin/cleanup-profiles` | admin | 列出文本清理 profile | 已契約化 |
+| GET | `/api/admin/cleanup-profiles/{profileId}` | admin | 單個清理 profile | 已契約化 |
+| POST | `/api/admin/cleanup-profiles` | admin | 建立清理 profile | 已契約化 |
+| PUT | `/api/admin/cleanup-profiles/{profileId}` | admin | 更新清理 profile | 已契約化 |
+| DELETE | `/api/admin/cleanup-profiles/{profileId}` | admin | 刪除清理 profile（帶 revision query） | 已契約化 |
 
 ## admin-tasks（2）
 
 | Method | 路徑 | 認證 | 用途 | 契約狀態 |
 |---|---|---|---|---|
-| GET | `/api/admin/tasks` | admin | 跨類別任務列表 | 待契約化 |
-| GET | `/api/admin/tasks/books` | admin | 按書的任務看板 | 待契約化 |
+| GET | `/api/admin/tasks` | admin | 跨類別任務列表 | 已契約化 |
+| GET | `/api/admin/tasks/books` | admin | 按書的任務看板 | 已契約化 |
 
 ## admin-usage（8）
 
 | Method | 路徑 | 認證 | 用途 | 契約狀態 |
 |---|---|---|---|---|
-| GET | `/api/admin/usage/ai/{providerId}` | admin | AI provider 用量快照 | 待契約化 |
-| POST | `/api/admin/usage/ai/{providerId}/refresh` | admin | 刷新 AI provider 用量 | 待契約化 |
-| GET | `/api/admin/usage/ai/{providerId}/config` | admin | AI 用量查詢設定 | 待契約化 |
-| PUT | `/api/admin/usage/ai/{providerId}/config` | admin | 保存 AI 用量查詢設定 | 待契約化 |
-| GET | `/api/admin/usage/tts/{providerId}` | admin | TTS provider 用量快照 | 待契約化 |
-| POST | `/api/admin/usage/tts/{providerId}/refresh` | admin | 刷新 TTS provider 用量 | 待契約化 |
-| GET | `/api/admin/usage/tts/{providerId}/config` | admin | TTS 用量查詢設定 | 待契約化 |
-| PUT | `/api/admin/usage/tts/{providerId}/config` | admin | 保存 TTS 用量查詢設定 | 待契約化 |
+| GET | `/api/admin/usage/ai/{providerId}` | admin | AI provider 用量快照 | 已契約化 |
+| POST | `/api/admin/usage/ai/{providerId}/refresh` | admin | 刷新 AI provider 用量 | 已契約化 |
+| GET | `/api/admin/usage/ai/{providerId}/config` | admin | AI 用量查詢設定 | 已契約化 |
+| PUT | `/api/admin/usage/ai/{providerId}/config` | admin | 保存 AI 用量查詢設定 | 已契約化 |
+| GET | `/api/admin/usage/tts/{providerId}` | admin | TTS provider 用量快照 | 已契約化 |
+| POST | `/api/admin/usage/tts/{providerId}/refresh` | admin | 刷新 TTS provider 用量 | 已契約化 |
+| GET | `/api/admin/usage/tts/{providerId}/config` | admin | TTS 用量查詢設定 | 已契約化 |
+| PUT | `/api/admin/usage/tts/{providerId}/config` | admin | 保存 TTS 用量查詢設定 | 已契約化 |
 
 ## admin-quality（7）
 
 | Method | 路徑 | 認證 | 用途 | 契約狀態 |
 |---|---|---|---|---|
-| GET | `/api/admin/playback-quality/overview` | admin | 播放品質 overview | 待契約化 |
-| GET | `/api/admin/playback-quality/live` | admin | 播放品質 live | 待契約化 |
-| GET | `/api/admin/playback-quality/sessions` | admin | 播放品質 sessions | 待契約化 |
-| GET | `/api/admin/playback-quality/sessions/{id}` | admin | 播放品質 sessions（帶 id） | 待契約化 |
-| GET | `/api/admin/playback-quality/incidents` | admin | 播放品質 incidents | 待契約化 |
-| GET | `/api/admin/playback-quality/incidents/{id}` | admin | 播放品質 incidents（帶 id） | 待契約化 |
-| PUT | `/api/admin/playback-quality/incidents/{id}` | admin | 標記 incident 已審閱 | 待契約化 |
+| GET | `/api/admin/playback-quality/overview` | admin | 播放品質 overview | 已契約化 |
+| GET | `/api/admin/playback-quality/live` | admin | 播放品質 live | 已契約化 |
+| GET | `/api/admin/playback-quality/sessions` | admin | 播放品質 sessions | 已契約化 |
+| GET | `/api/admin/playback-quality/sessions/{id}` | admin | 播放品質 sessions（帶 id） | 已契約化 |
+| GET | `/api/admin/playback-quality/incidents` | admin | 播放品質 incidents | 已契約化 |
+| GET | `/api/admin/playback-quality/incidents/{id}` | admin | 播放品質 incidents（帶 id） | 已契約化 |
+| PUT | `/api/admin/playback-quality/incidents/{id}` | admin | 標記 incident 已審閱 | 已契約化 |
 
 ## admin-ai（22）
 
 | Method | 路徑 | 認證 | 用途 | 契約狀態 |
 |---|---|---|---|---|
-| GET | `/api/admin/ai/catalog` | admin | AI 供應商目錄 | 待契約化 |
-| GET | `/api/admin/ai/usage/calls` | admin | AI 用量呼叫紀錄 | 待契約化 |
-| GET | `/api/admin/ai/usage/calls/{callId}` | admin | 單筆 AI 用量呼叫詳情 | 待契約化 |
-| GET | `/api/admin/ai/accounts` | admin | 列出 AI 帳戶 | 待契約化 |
-| POST | `/api/admin/ai/accounts` | admin | 建立 AI 帳戶 | 待契約化 |
-| GET | `/api/admin/ai/accounts/{accountId}/config` | admin | 讀 AI 帳戶完整配置 | 待契約化 |
-| PUT | `/api/admin/ai/accounts/{accountId}/config` | admin | 儲存 AI 帳戶完整配置 | 待契約化 |
-| GET | `/api/admin/ai/accounts/{accountId}/available-models` | admin | 向供應商查可用模型 | 待契約化 |
-| POST | `/api/admin/ai/accounts/{accountId}/models` | admin | 建立模型 | 待契約化 |
-| PUT | `/api/admin/ai/accounts/{accountId}/models/{modelId}/config` | admin | 儲存模型完整配置 | 待契約化 |
-| PUT | `/api/admin/ai/accounts/{accountId}` | admin | 更新帳戶啟用狀態 | 待契約化 |
-| PUT | `/api/admin/ai/accounts/{accountId}/models/{modelId}` | admin | 更新模型啟用狀態 | 待契約化 |
-| POST | `/api/admin/ai/accounts/{accountId}/test` | admin | 測試帳戶連線 | 待契約化 |
-| GET | `/api/admin/ai/settings` | admin | 目前模型選擇與分析模型狀態 | 待契約化 |
-| PUT | `/api/admin/ai/settings` | admin | 選定分析模型 | 待契約化 |
-| GET | `/api/admin/ai/books/{bookId}/policy` | admin | 該書 AI 分析政策 | 待契約化 |
-| PUT | `/api/admin/ai/books/{bookId}/policy` | admin | 設定該書 AI 分析政策 | 待契約化 |
-| GET | `/api/admin/ai/jobs` | admin | 列出人物分析任務 | 待契約化 |
-| POST | `/api/admin/ai/jobs` | admin | 啟動分析任務（202） | 待契約化 |
-| GET | `/api/admin/ai/jobs/{jobId}` | admin | 任務結果/狀態 | 待契約化 |
-| POST | `/api/admin/ai/jobs/{jobId}/action` | admin | 任務操作 pause/resume/cancel/retry | 待契約化 |
-| PUT | `/api/admin/ai/jobs/{jobId}/result` | admin | 儲存/發布分析結果修訂版 | 待契約化 |
+| GET | `/api/admin/ai/catalog` | admin | AI 供應商目錄 | 已契約化 |
+| GET | `/api/admin/ai/usage/calls` | admin | AI 用量呼叫紀錄 | 已契約化 |
+| GET | `/api/admin/ai/usage/calls/{callId}` | admin | 單筆 AI 用量呼叫詳情 | 已契約化 |
+| GET | `/api/admin/ai/accounts` | admin | 列出 AI 帳戶 | 已契約化 |
+| POST | `/api/admin/ai/accounts` | admin | 建立 AI 帳戶 | 已契約化 |
+| GET | `/api/admin/ai/accounts/{accountId}/config` | admin | 讀 AI 帳戶完整配置 | 已契約化 |
+| PUT | `/api/admin/ai/accounts/{accountId}/config` | admin | 儲存 AI 帳戶完整配置 | 已契約化 |
+| GET | `/api/admin/ai/accounts/{accountId}/available-models` | admin | 向供應商查可用模型 | 已契約化 |
+| POST | `/api/admin/ai/accounts/{accountId}/models` | admin | 建立模型 | 已契約化 |
+| PUT | `/api/admin/ai/accounts/{accountId}/models/{modelId}/config` | admin | 儲存模型完整配置 | 已契約化 |
+| PUT | `/api/admin/ai/accounts/{accountId}` | admin | 更新帳戶啟用狀態 | 已契約化 |
+| PUT | `/api/admin/ai/accounts/{accountId}/models/{modelId}` | admin | 更新模型啟用狀態 | 已契約化 |
+| POST | `/api/admin/ai/accounts/{accountId}/test` | admin | 測試帳戶連線 | 已契約化 |
+| GET | `/api/admin/ai/settings` | admin | 目前模型選擇與分析模型狀態 | 已契約化 |
+| PUT | `/api/admin/ai/settings` | admin | 選定分析模型 | 已契約化 |
+| GET | `/api/admin/ai/books/{bookId}/policy` | admin | 該書 AI 分析政策 | 已契約化 |
+| PUT | `/api/admin/ai/books/{bookId}/policy` | admin | 設定該書 AI 分析政策 | 已契約化 |
+| GET | `/api/admin/ai/jobs` | admin | 列出人物分析任務 | 已契約化 |
+| POST | `/api/admin/ai/jobs` | admin | 啟動分析任務（202） | 已契約化 |
+| GET | `/api/admin/ai/jobs/{jobId}` | admin | 任務結果/狀態 | 已契約化 |
+| POST | `/api/admin/ai/jobs/{jobId}/action` | admin | 任務操作 pause/resume/cancel/retry | 已契約化 |
+| PUT | `/api/admin/ai/jobs/{jobId}/result` | admin | 儲存/發布分析結果修訂版 | 已契約化 |
 
 ## admin-tts（53）
 
 | Method | 路徑 | 認證 | 用途 | 契約狀態 |
 |---|---|---|---|---|
-| POST | `/api/admin/tts/impact` | admin | 預覽 TTS 設定變更影響 | 待契約化 |
-| GET | `/api/admin/tts/tags` | admin | 語音標籤綁定狀態 | 待契約化 |
-| POST | `/api/admin/tts/tags` | admin | 解析/建立語音標籤 | 待契約化 |
-| PUT | `/api/admin/tts/tags` | admin | 設定標籤是否必填 | 待契約化 |
-| PUT | `/api/admin/tts/tags/bindings` | admin | 儲存標籤—音色綁定 | 待契約化 |
-| POST | `/api/admin/tts/books/{bookId}/reading-plan/audition` | admin | 試聽閱讀計劃單段音頻 | 待契約化 |
-| GET | `/api/admin/tts/books/{bookId}/reading-plan` | admin | 閱讀計劃審閱（分頁） | 待契約化 |
-| GET | `/api/admin/tts/books/{bookId}/reading-plan/jobs/{jobId}` | admin | 查閱讀計劃補充分析任務 | 待契約化 |
-| POST | `/api/admin/tts/books/{bookId}/reading-plan/jobs/{jobId}/action` | admin | 操作補充分析任務 | 待契約化 |
-| PUT | `/api/admin/tts/books/{bookId}/reading-plan/annotations` | admin | 儲存閱讀計劃標註草稿 | 待契約化 |
-| POST | `/api/admin/tts/books/{bookId}/reading-plan/diff` | admin | 預覽閱讀計劃差異 | 待契約化 |
-| POST | `/api/admin/tts/books/{bookId}/reading-plan/analyze` | admin | 啟動補充分析（202） | 待契約化 |
-| POST | `/api/admin/tts/books/{bookId}/reading-plan/apply` | admin | 套用閱讀計劃 diff | 待契約化 |
-| POST | `/api/admin/tts/books/{bookId}/reading-plan/rollback` | admin | 回滾閱讀計劃 | 待契約化 |
-| GET | `/api/admin/tts/accounts` | admin | 列出 TTS 帳戶 | 待契約化 |
-| POST | `/api/admin/tts/accounts` | admin | 建立 TTS 帳戶 | 待契約化 |
-| GET | `/api/admin/tts/accounts/{accountId}/config` | admin | 讀 TTS 帳戶完整配置 | 待契約化 |
-| PUT | `/api/admin/tts/accounts/{accountId}/config` | admin | 儲存 TTS 帳戶完整配置 | 待契約化 |
-| POST | `/api/admin/tts/accounts/{accountId}/voices` | admin | 建立音色 | 待契約化 |
-| PUT | `/api/admin/tts/accounts/{accountId}/voices/{voiceId}/config` | admin | 儲存音色完整配置 | 待契約化 |
-| PUT | `/api/admin/tts/accounts/{accountId}` | admin | 更新帳戶啟用狀態 | 待契約化 |
-| PUT | `/api/admin/tts/voices/{voiceId}` | admin | 設定音色可見性 | 待契約化 |
-| GET | `/api/admin/tts/groups` | admin | 列出音色群組 | 待契約化 |
-| POST | `/api/admin/tts/groups` | admin | 建立音色群組 | 待契約化 |
-| PUT | `/api/admin/tts/groups/{groupId}` | admin | 更新音色群組 | 待契約化 |
-| DELETE | `/api/admin/tts/groups/{groupId}` | admin | 刪除音色群組 | 待契約化 |
-| GET | `/api/admin/tts/usage` | admin | TTS 用量（含官方快照） | 待契約化 |
-| GET | `/api/admin/tts/inventory` | admin | 各書音頻庫存進度 | 待契約化 |
-| POST | `/api/admin/tts/inventory/{bookId}/pause` | admin | 暫停該書庫存音頻生成 | 待契約化 |
-| POST | `/api/admin/tts/inventory/{bookId}/resume` | admin | 恢復該書庫存音頻生成 | 待契約化 |
-| GET | `/api/admin/tts/audio-jobs` | admin | 列出音頻生成任務 | 待契約化 |
-| POST | `/api/admin/tts/audio-jobs` | admin | 建立範圍音頻任務（202） | 待契約化 |
-| GET | `/api/admin/tts/audio-jobs/{jobId}` | admin | 單一音頻任務 | 待契約化 |
-| POST | `/api/admin/tts/audio-jobs/{jobId}/action` | admin | 任務操作 pause/resume/cancel/retry | 待契約化 |
-| GET | `/api/admin/tts/audio-storage` | admin | 音頻儲存報告 | 待契約化 |
-| PUT | `/api/admin/tts/audio-storage/policy` | admin | 設定儲存水位政策 | 待契約化 |
-| POST | `/api/admin/tts/audio-storage/cleanup/preview` | admin | 預覽錄音清理 | 待契約化 |
-| POST | `/api/admin/tts/audio-storage/cleanup` | admin | 執行錄音清理 | 待契約化 |
-| GET | `/api/admin/tts/books/{bookId}/audio` | admin | 列出該書音頻 | 待契約化 |
-| GET | `/api/admin/tts/books/{bookId}/audio/{ordinal}` | admin | 該章音頻媒體詳情 | 待契約化 |
-| GET | `/api/admin/tts/books/{bookId}/audio/{ordinal}/clips/{clipId}` | admin | 串流章節音頻片段（Range） | 待契約化 |
-| DELETE | `/api/admin/tts/books/{bookId}/audio/{ordinal}` | admin | 刪除該章音頻媒體 | 待契約化 |
-| GET | `/api/admin/tts/books/{bookId}/cast` | admin | cast 管理檢視與建議 | 待契約化 |
-| PUT | `/api/admin/tts/books/{bookId}/cast` | admin | 存 cast 草稿 | 待契約化 |
-| POST | `/api/admin/tts/books/{bookId}/cast` | admin | 以 draft_id 發布 cast | 待契約化 |
-| PUT | `/api/admin/tts/books/{bookId}/cast/binding` | admin | 儲存角色—音色綁定 | 待契約化 |
-| PUT | `/api/admin/tts/books/{bookId}/cast/fallback` | admin | 設定 cast 備援策略 | 待契約化 |
-| GET | `/api/admin/tts/books/{bookId}/cast/preview` | admin | cast 試聽樣本（文字/角色） | 待契約化 |
-| POST | `/api/admin/tts/books/{bookId}/cast/preview` | admin | 合成 cast 試聽音頻 | 待契約化 |
-| POST | `/api/admin/tts/books/{bookId}/cast/regeneration/preview` | admin | 預覽角色錄音重生成 | 待契約化 |
-| POST | `/api/admin/tts/books/{bookId}/cast/regeneration` | admin | 執行角色錄音重生成（202） | 待契約化 |
-| POST | `/api/admin/tts/books/{bookId}/cast/regenerate` | admin | 重新生成 cast 並排入音頻 | 待契約化 |
-| POST | `/api/admin/tts/preview` | admin | 固定文本音色試聽 | 待契約化 |
+| POST | `/api/admin/tts/impact` | admin | 預覽 TTS 設定變更影響 | 已契約化 |
+| GET | `/api/admin/tts/tags` | admin | 語音標籤綁定狀態 | 已契約化 |
+| POST | `/api/admin/tts/tags` | admin | 解析/建立語音標籤 | 已契約化 |
+| PUT | `/api/admin/tts/tags` | admin | 設定標籤是否必填 | 已契約化 |
+| PUT | `/api/admin/tts/tags/bindings` | admin | 儲存標籤—音色綁定 | 已契約化 |
+| POST | `/api/admin/tts/books/{bookId}/reading-plan/audition` | admin | 試聽閱讀計劃單段音頻 | 已契約化 |
+| GET | `/api/admin/tts/books/{bookId}/reading-plan` | admin | 閱讀計劃審閱（分頁） | 已契約化 |
+| GET | `/api/admin/tts/books/{bookId}/reading-plan/jobs/{jobId}` | admin | 查閱讀計劃補充分析任務 | 已契約化 |
+| POST | `/api/admin/tts/books/{bookId}/reading-plan/jobs/{jobId}/action` | admin | 操作補充分析任務 | 已契約化 |
+| PUT | `/api/admin/tts/books/{bookId}/reading-plan/annotations` | admin | 儲存閱讀計劃標註草稿 | 已契約化 |
+| POST | `/api/admin/tts/books/{bookId}/reading-plan/diff` | admin | 預覽閱讀計劃差異 | 已契約化 |
+| POST | `/api/admin/tts/books/{bookId}/reading-plan/analyze` | admin | 啟動補充分析（202） | 已契約化 |
+| POST | `/api/admin/tts/books/{bookId}/reading-plan/apply` | admin | 套用閱讀計劃 diff | 已契約化 |
+| POST | `/api/admin/tts/books/{bookId}/reading-plan/rollback` | admin | 回滾閱讀計劃 | 已契約化 |
+| GET | `/api/admin/tts/accounts` | admin | 列出 TTS 帳戶 | 已契約化 |
+| POST | `/api/admin/tts/accounts` | admin | 建立 TTS 帳戶 | 已契約化 |
+| GET | `/api/admin/tts/accounts/{accountId}/config` | admin | 讀 TTS 帳戶完整配置 | 已契約化 |
+| PUT | `/api/admin/tts/accounts/{accountId}/config` | admin | 儲存 TTS 帳戶完整配置 | 已契約化 |
+| POST | `/api/admin/tts/accounts/{accountId}/voices` | admin | 建立音色 | 已契約化 |
+| PUT | `/api/admin/tts/accounts/{accountId}/voices/{voiceId}/config` | admin | 儲存音色完整配置 | 已契約化 |
+| PUT | `/api/admin/tts/accounts/{accountId}` | admin | 更新帳戶啟用狀態 | 已契約化 |
+| PUT | `/api/admin/tts/voices/{voiceId}` | admin | 設定音色可見性 | 已契約化 |
+| GET | `/api/admin/tts/groups` | admin | 列出音色群組 | 已契約化 |
+| POST | `/api/admin/tts/groups` | admin | 建立音色群組 | 已契約化 |
+| PUT | `/api/admin/tts/groups/{groupId}` | admin | 更新音色群組 | 已契約化 |
+| DELETE | `/api/admin/tts/groups/{groupId}` | admin | 刪除音色群組 | 已契約化 |
+| GET | `/api/admin/tts/usage` | admin | TTS 用量（含官方快照） | 已契約化 |
+| GET | `/api/admin/tts/inventory` | admin | 各書音頻庫存進度 | 已契約化 |
+| POST | `/api/admin/tts/inventory/{bookId}/pause` | admin | 暫停該書庫存音頻生成 | 已契約化 |
+| POST | `/api/admin/tts/inventory/{bookId}/resume` | admin | 恢復該書庫存音頻生成 | 已契約化 |
+| GET | `/api/admin/tts/audio-jobs` | admin | 列出音頻生成任務 | 已契約化 |
+| POST | `/api/admin/tts/audio-jobs` | admin | 建立範圍音頻任務（202） | 已契約化 |
+| GET | `/api/admin/tts/audio-jobs/{jobId}` | admin | 單一音頻任務 | 已契約化 |
+| POST | `/api/admin/tts/audio-jobs/{jobId}/action` | admin | 任務操作 pause/resume/cancel/retry | 已契約化 |
+| GET | `/api/admin/tts/audio-storage` | admin | 音頻儲存報告 | 已契約化 |
+| PUT | `/api/admin/tts/audio-storage/policy` | admin | 設定儲存水位政策 | 已契約化 |
+| POST | `/api/admin/tts/audio-storage/cleanup/preview` | admin | 預覽錄音清理 | 已契約化 |
+| POST | `/api/admin/tts/audio-storage/cleanup` | admin | 執行錄音清理 | 已契約化 |
+| GET | `/api/admin/tts/books/{bookId}/audio` | admin | 列出該書音頻 | 已契約化 |
+| GET | `/api/admin/tts/books/{bookId}/audio/{ordinal}` | admin | 該章音頻媒體詳情 | 已契約化 |
+| GET | `/api/admin/tts/books/{bookId}/audio/{ordinal}/clips/{clipId}` | admin | 串流章節音頻片段（Range） | 已契約化 |
+| DELETE | `/api/admin/tts/books/{bookId}/audio/{ordinal}` | admin | 刪除該章音頻媒體 | 已契約化 |
+| GET | `/api/admin/tts/books/{bookId}/cast` | admin | cast 管理檢視與建議 | 已契約化 |
+| PUT | `/api/admin/tts/books/{bookId}/cast` | admin | 存 cast 草稿 | 已契約化 |
+| POST | `/api/admin/tts/books/{bookId}/cast` | admin | 以 draft_id 發布 cast | 已契約化 |
+| PUT | `/api/admin/tts/books/{bookId}/cast/binding` | admin | 儲存角色—音色綁定 | 已契約化 |
+| PUT | `/api/admin/tts/books/{bookId}/cast/fallback` | admin | 設定 cast 備援策略 | 已契約化 |
+| GET | `/api/admin/tts/books/{bookId}/cast/preview` | admin | cast 試聽樣本（文字/角色） | 已契約化 |
+| POST | `/api/admin/tts/books/{bookId}/cast/preview` | admin | 合成 cast 試聽音頻 | 已契約化 |
+| POST | `/api/admin/tts/books/{bookId}/cast/regeneration/preview` | admin | 預覽角色錄音重生成 | 已契約化 |
+| POST | `/api/admin/tts/books/{bookId}/cast/regeneration` | admin | 執行角色錄音重生成（202） | 已契約化 |
+| POST | `/api/admin/tts/books/{bookId}/cast/regenerate` | admin | 重新生成 cast 並排入音頻 | 已契約化 |
+| POST | `/api/admin/tts/preview` | admin | 固定文本音色試聽 | 已契約化 |
 
 ## 全域行為（現狀）
 

@@ -1,0 +1,942 @@
+# 管理端匯入與清理設定檔。供 openapi.yaml 引用本文件的 path item。
+# 所有操作繼承入口的 bearerAuth，並要求 role=admin。
+
+/api/admin/imports:
+  post:
+    operationId: postAdminImports
+    tags: [admin]
+    summary: 上傳 TXT 並建立匯入草稿
+    description: |
+      限管理員。以原始檔案位元組上傳，大小為 1 byte 至 20 MiB。filename query 優先於 X-Upload-Filename header，至少須提供一者。
+      初始 revision 為 1，encoding 和 chapter_rule 均為 auto，cleanup_rules 為空。解析失敗仍可建立 status=invalid 的草稿。
+      草稿限原管理員帳號使用。全站最多同時有 4 個 TXT 草稿及準備中的匯入（含修訂）。
+    parameters:
+      - $ref: '#/components/parameters/TxtFilename'
+      - $ref: '#/components/parameters/TxtUploadFilename'
+    requestBody:
+      required: true
+      content:
+        application/octet-stream:
+          schema: { type: string, format: binary }
+    responses:
+      '201': { $ref: '#/components/responses/TxtPreview' }
+      '400':
+        description: 檔名不合法或 TXT upload is empty（bad_request）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/ImportAdminForbidden' }
+      '413':
+        description: TXT upload exceeds 20 MiB（payload_too_large）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '415': { $ref: '#/components/responses/UploadMediaType' }
+      '429':
+        description: too many active TXT imports（too_many_requests）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+/api/admin/imports/{importId}:
+  parameters:
+    - $ref: '#/components/parameters/ImportId'
+  get:
+    operationId: getAdminImportsByImportId
+    tags: [admin]
+    summary: 讀取 TXT 匯入草稿與章節預覽
+    description: |
+      省略 chapter 時使用草稿的起始章（新書為 1，修訂為目前對應起始章）。rule 指定試跑前 N 條清理規則，回傳 sample.trial 及對應 cleanup_trace，不改變草稿 revision 或整書清理結果。
+      未指定 rule 時可重新計算所選章的清理追蹤。解析失敗的草稿可回傳 sample=null。
+    parameters:
+      - $ref: '#/components/parameters/TxtChapter'
+      - $ref: '#/components/parameters/RuleIndex'
+    responses:
+      '200': { $ref: '#/components/responses/TxtPreview' }
+      '400': { $ref: '#/components/responses/InvalidPreviewQuery' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/ImportAdminForbidden' }
+      '404': { $ref: '#/components/responses/ImportPreviewNotFound' }
+      '422':
+        description: 未指定 rule 時重新計算清理追蹤失敗（unprocessable_entity，error 為清理或工作執行錯誤）；指定 rule 的試跑錯誤置於 sample.trial.error
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '429':
+        description: too many active cleanup trials（too_many_requests），全站最多 4 個同時執行的 TXT 試跑或追蹤
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+  delete:
+    operationId: deleteAdminImportsByImportId
+    tags: [admin]
+    summary: 丟棄本人 TXT 匯入草稿
+    description: 草稿更新、確認或試跑期間拒絕刪除。成功後移除草稿及暫存檔。
+    responses:
+      '200': { $ref: '#/components/responses/Discarded' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/ImportAdminForbidden' }
+      '404': { $ref: '#/components/responses/ImportNotFound' }
+      '409': { $ref: '#/components/responses/ImportBusy' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+/api/admin/imports/{importId}/preview:
+  put:
+    operationId: putAdminImportsByImportIdPreview
+    tags: [admin]
+    summary: 更新 TXT 草稿的解碼、分章及清理設定
+    description: |
+      省略的設定沿用草稿值，chapter 省略或超出新章節數時使用起始章。若變更解碼或分章且已有章節範圍規則，須重新提交 cleanup_rules。
+      更新成功後 revision 遞增，包括解析或清理失敗而回傳 status=invalid 的情況。更新不要求舊 revision。
+    parameters:
+      - $ref: '#/components/parameters/ImportId'
+    requestBody:
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/TxtPreviewInput' }
+    responses:
+      '200': { $ref: '#/components/responses/TxtPreview' }
+      '400':
+        description: JSON 或物件格式、encoding、chapter_rule、chapter 或 cleanup_rules 不合法，或變更解析設定時未重送章節範圍規則（bad_request）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/ImportAdminForbidden' }
+      '404': { $ref: '#/components/responses/ImportPreviewNotFound' }
+      '409': { $ref: '#/components/responses/ImportBusy' }
+      '413': { $ref: '../openapi.yaml#/components/responses/BodyTooLarge' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+/api/admin/imports/{importId}/confirm:
+  post:
+    operationId: postAdminImportsByImportIdConfirm
+    tags: [admin]
+    summary: 發布 TXT 預覽為新書或新內容版本
+    description: |
+      使用草稿中已預覽的章節及規則。revision 必須等於當前預覽版次；start_ordinal 起始章之前的內容不入庫，保留章節重新從 1 編號。
+      新書可設定書目資料與 enabled（預設 false）；修訂草稿使用原書資料，只接受起始章及預覽版次控制發布。
+      同帳號成功確認後，依保存的回執及版次回傳原 book，重複確認不再次建書。舊回執缺少預覽版次時不校驗 revision。成功後嘗試排入自動人物分析。
+    parameters:
+      - $ref: '#/components/parameters/ImportId'
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/TxtConfirmInput' }
+    responses:
+      '201':
+        description: 新書已建立
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/TxtBookResponse' }
+      '200':
+        description: 修訂已發布或回傳已確認的回執（含並行確認）
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/TxtBookResponse' }
+      '400':
+        description: JSON 或物件格式、起始章、書目資料不合法，分類不存在，或提交 chapters / cleanup_rules（bad_request）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/ImportAdminForbidden' }
+      '404': { $ref: '#/components/responses/ImportNotFound' }
+      '409':
+        description: |
+          conflict。import preview revision changed（版次不符或更新中）、book content version changed; start a new revision（修訂基礎內容變更）、
+          book metadata changed during publication; retry confirmation、current EPUB is missing or damaged、stored original TXT is missing or damaged、reading files changed; retry confirmation。
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '413': { $ref: '../openapi.yaml#/components/responses/BodyTooLarge' }
+      '422':
+        description: import preview is invalid、EPUB generation timed out 或 EPUB generation worker failed（unprocessable_entity）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+/api/admin/epub-imports:
+  post:
+    operationId: postAdminEpubImports
+    tags: [admin]
+    summary: 上傳 EPUB 或可轉換的文件並建立匯入草稿
+    description: |
+      以 application/octet-stream 上傳 1 byte 至 64 MiB 原件。filename query 優先於 X-Upload-Filename header，至少須提供一者。
+      EPUB 直接解析，其餘支援的副檔名先轉換為 EPUB。產生安全閱讀包、書目建議、章節、警告及可用封面。初始 revision=1、cleanup_rules 為空。
+      草稿限原管理員帳號使用。全站最多 2 個 EPUB 草稿及準備中的匯入（含修訂）。解析或轉換失敗回 422。
+    parameters:
+      - $ref: '#/components/parameters/EpubFilename'
+      - $ref: '#/components/parameters/EpubUploadFilename'
+    requestBody:
+      required: true
+      content:
+        application/octet-stream:
+          schema: { type: string, format: binary }
+    responses:
+      '201': { $ref: '#/components/responses/EpubPreview' }
+      '400':
+        description: 檔名不合法、不支援的副檔名或 EPUB upload is empty（bad_request）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/ImportAdminForbidden' }
+      '413':
+        description: EPUB upload exceeds 64 MiB（payload_too_large）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '415': { $ref: '#/components/responses/UploadMediaType' }
+      '422':
+        description: 文件無法轉換、EPUB 無效或不支援、超過解析限制、工作執行失敗或逾時
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: '../openapi.yaml#/components/schemas/Error'
+                - properties:
+                    code:
+                      type: string
+                      enum: [DOCUMENT_ENCRYPTED, DOCUMENT_LIMIT, DOCUMENT_CONVERSION_FAILED, EPUB_INVALID_XML, EPUB_INVALID_PACKAGE, EPUB_UNSUPPORTED_VERSION, EPUB_DRM, EPUB_FIXED_LAYOUT, EPUB_EXTERNAL_CONTENT, EPUB_MISSING_CHAPTER, EPUB_NO_TEXT, EPUB_UNSUPPORTED_CHAPTER, EPUB_LIMIT_EXCEEDED, EPUB_INVALID_ZIP, EPUB_PARSE_FAILED, unprocessable_entity]
+      '429':
+        description: too many active EPUB imports（too_many_requests）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+/api/admin/epub-imports/{importId}:
+  parameters:
+    - $ref: '#/components/parameters/ImportId'
+  get:
+    operationId: getAdminEpubImportsByImportId
+    tags: [admin]
+    summary: 讀取 EPUB 匯入草稿與章節預覽
+    description: |
+      chapter 預設為 1。rule 指定前 N 條清理規則試跑，結果置於 sample.trial 及 cleanup_trace，不改變草稿版次。
+      試跑使用整書清理流程，取所選章樣本。未指定 rule 時可重新計算所選章追蹤。需要執行清理時，忙碌的草稿回 409。
+    parameters:
+      - $ref: '#/components/parameters/EpubChapter'
+      - $ref: '#/components/parameters/RuleIndex'
+    responses:
+      '200': { $ref: '#/components/responses/EpubPreview' }
+      '400': { $ref: '#/components/responses/InvalidPreviewQuery' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/ImportAdminForbidden' }
+      '404': { $ref: '#/components/responses/ImportPreviewNotFound' }
+      '409': { $ref: '#/components/responses/ImportBusy' }
+      '422':
+        description: 未指定 rule 時重新計算清理追蹤失敗（unprocessable_entity）；指定 rule 時錯誤置於 sample.trial.error
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+  delete:
+    operationId: deleteAdminEpubImportsByImportId
+    tags: [admin]
+    summary: 丟棄本人 EPUB 匯入草稿
+    description: 清理預覽、試跑或確認期間拒絕刪除。成功後移除草稿及暫存檔。
+    responses:
+      '200': { $ref: '#/components/responses/Discarded' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/ImportAdminForbidden' }
+      '404': { $ref: '#/components/responses/ImportNotFound' }
+      '409': { $ref: '#/components/responses/ImportBusy' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+/api/admin/epub-imports/{importId}/cover:
+  get:
+    operationId: getAdminEpubImportsByImportIdCover
+    tags: [admin]
+    summary: 讀取本人 EPUB 草稿的內嵌封面
+    description: 只交付通過圖片格式校驗且不超過 2 MiB 的封面。完整傳輸，不處理 Range。
+    parameters:
+      - $ref: '#/components/parameters/ImportId'
+    responses:
+      '200':
+        description: 封面原始圖片位元組
+        headers:
+          Content-Length:
+            required: true
+            schema: { type: integer, minimum: 1, maximum: 2097152 }
+          Cache-Control:
+            required: true
+            schema: { type: string, const: no-store }
+          X-Content-Type-Options:
+            required: true
+            schema: { type: string, const: nosniff }
+        content:
+          image/png:
+            schema: { type: string, format: binary }
+          image/jpeg:
+            schema: { type: string, format: binary }
+          image/webp:
+            schema: { type: string, format: binary }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/ImportAdminForbidden' }
+      '404':
+        description: import not found（草稿不存在、已過期或屬於其他帳號）或 cover not found（沒有可用封面），code 為 not_found
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+/api/admin/epub-imports/{importId}/preview:
+  put:
+    operationId: putAdminEpubImportsByImportIdPreview
+    tags: [admin]
+    summary: 更新 EPUB 草稿的清理預覽
+    description: |
+      省略 cleanup_rules 時沿用原規則，chapter 預設為 1。以原始正規化 EPUB 重新清理並生成閱讀包，成功更新 revision 遞增，清理執行失敗亦返回更新後的 invalid 預覽。
+      修訂草稿的基礎版本已變更時移除草稿並回 409。更新不要求舊 revision。
+    parameters:
+      - $ref: '#/components/parameters/ImportId'
+    requestBody:
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/EpubPreviewInput' }
+    responses:
+      '200': { $ref: '#/components/responses/EpubPreview' }
+      '400':
+        description: JSON 或物件格式、chapter 或 cleanup_rules 不合法（bad_request）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/ImportAdminForbidden' }
+      '404': { $ref: '#/components/responses/ImportPreviewNotFound' }
+      '409':
+        description: import is busy 或 book content version changed; start a new revision（conflict）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '413': { $ref: '../openapi.yaml#/components/responses/BodyTooLarge' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+/api/admin/epub-imports/{importId}/confirm:
+  post:
+    operationId: postAdminEpubImportsByImportIdConfirm
+    tags: [admin]
+    summary: 發布 EPUB 預覽為新書或新內容版本
+    description: |
+      未更新的新書草稿（revision=1）可直接確認；其餘草稿須傳當前 revision，且修訂至少完成一次 PUT preview。新書使用書目建議作為預設，固定 enabled=false，可用 use_cover=false 略過內嵌封面。
+      修訂使用原書書目資料及封面。成功後依本帳號保存的回執回傳原 book，回執有 preview_revision 時校驗 revision，無版次時可省略。成功確認後嘗試排入自動人物分析。
+    parameters:
+      - $ref: '#/components/parameters/ImportId'
+    requestBody:
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/EpubConfirmInput' }
+    responses:
+      '201':
+        description: 新書已建立（未上架）
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/EpubBookResponse' }
+      '200':
+        description: 修訂已發布或回傳已確認的回執（含並行確認）
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/EpubBookResponse' }
+      '400':
+        description: JSON 或物件格式、書目資料或 use_cover 不合法，分類不存在，或提交 chapters / cleanup_rules（bad_request）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/ImportAdminForbidden' }
+      '404': { $ref: '#/components/responses/ImportNotFound' }
+      '409':
+        description: |
+          conflict。import preview revision changed（版次不符或清理中）、run an EPUB cleanup preview before publishing、
+          book content version changed; start a new revision、staged EPUB hash changed、staged reading EPUB is missing or damaged、
+          stored EPUB original or current reading file is damaged、reading files changed; retry confirmation。
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '413': { $ref: '../openapi.yaml#/components/responses/BodyTooLarge' }
+      '422':
+        description: import preview is invalid（unprocessable_entity）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+/api/admin/cleanup-profiles:
+  get:
+    operationId: getAdminCleanupProfiles
+    tags: [admin]
+    summary: 列出全站清理設定檔
+    description: 包含停用設定檔，按 created_at、id 排序，不分頁。
+    responses:
+      '200':
+        description: 清理設定檔清單
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [profiles]
+              properties:
+                profiles:
+                  type: array
+                  items: { $ref: '#/components/schemas/CleanupProfile' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/ImportAdminForbidden' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+  post:
+    operationId: postAdminCleanupProfiles
+    tags: [admin]
+    summary: 建立全站共用清理設定檔
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/CreateCleanupProfileInput' }
+    responses:
+      '201': { $ref: '#/components/responses/CleanupProfile' }
+      '400': { $ref: '#/components/responses/InvalidCleanupProfile' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/ImportAdminForbidden' }
+      '413': { $ref: '../openapi.yaml#/components/responses/BodyTooLarge' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+/api/admin/cleanup-profiles/{profileId}:
+  parameters:
+    - $ref: '#/components/parameters/ProfileId'
+  get:
+    operationId: getAdminCleanupProfilesByProfileId
+    tags: [admin]
+    summary: 讀取清理設定檔
+    responses:
+      '200': { $ref: '#/components/responses/CleanupProfile' }
+      '400': { $ref: '#/components/responses/InvalidProfilePath' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/ImportAdminForbidden' }
+      '404': { $ref: '#/components/responses/ProfileNotFound' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+  put:
+    operationId: putAdminCleanupProfilesByProfileId
+    tags: [admin]
+    summary: 按版次更新清理設定檔
+    description: revision 必須等於已保存的版次。省略欄位沿用原值，提供 rules 時完整替換。每次成功更新 revision 加 1。
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/UpdateCleanupProfileInput' }
+    responses:
+      '200': { $ref: '#/components/responses/CleanupProfile' }
+      '400':
+        description: JSON、物件、路徑編碼、設定檔欄位、版次或清理規則不合法（bad_request）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/ImportAdminForbidden' }
+      '404': { $ref: '#/components/responses/ProfileNotFound' }
+      '409': { $ref: '#/components/responses/ProfileConflict' }
+      '413': { $ref: '../openapi.yaml#/components/responses/BodyTooLarge' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+  delete:
+    operationId: deleteAdminCleanupProfilesByProfileId
+    tags: [admin]
+    summary: 按版次刪除清理設定檔
+    parameters:
+      - name: revision
+        in: query
+        required: true
+        description: 當前版次的十進位正安全整數，不接受前導零、符號、小數或空白
+        schema: { $ref: '#/components/schemas/ImportPositiveSafeInteger' }
+    responses:
+      '200': { $ref: '#/components/responses/Discarded' }
+      '400':
+        description: invalid cleanup profile revision 或 invalid URL encoding（bad_request），版次不得超過 9007199254740991
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/ImportAdminForbidden' }
+      '404': { $ref: '#/components/responses/ProfileNotFound' }
+      '409': { $ref: '#/components/responses/ProfileConflict' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+components:
+  schemas:
+    ImportPositiveSafeInteger:
+      type: integer
+      minimum: 1
+      maximum: 9007199254740991
+    TxtFilename:
+      type: string
+      description: 去除首尾空白後長度最多 255 個 UTF-16 碼元，須為帶 .txt（大小寫不限）的非空 basename，不含斜線、反斜線或控制字元
+      pattern: '^\s*[^/\\\p{Cc}\s][^/\\\p{Cc}]*\.[tT][xX][tT]\s*$'
+    EpubFilename:
+      type: string
+      description: 去除首尾空白後長度最多 255 個 UTF-16 碼元，須為具支援副檔名的 basename，不含斜線、反斜線或控制字元，副檔名不分大小寫
+      pattern: '^\s*[^/\\\p{Cc}\s][^/\\\p{Cc}\u2028\u2029]*\.(?:[eE][pP][uU][bB]|[mM][oO][bB][iI]|[aA][zZ][wW]3?|[pP][dD][fF]|[cC][bB][zZ]|[fF][bB]2|[mM][dD]|[mM][aA][rR][kK][dD][oO][wW][nN]|[hH][tT][mM][lL]?|[xX][hH][tT][mM][lL]|[dD][oO][cC][xX])\s*$'
+    Encoding:
+      type: string
+      enum: [auto, utf-8, gb18030]
+    ChapterRule:
+      oneOf:
+        - { type: string, enum: [auto, paragraphs, none] }
+        - type: object
+          required: [pattern]
+          properties:
+            pattern:
+              type: string
+              minLength: 1
+              maxLength: 300
+              pattern: '\S'
+              description: 非空白 JavaScript 正規表示式，以 u 旗標比對去除首尾空白後的單行標題，語法錯誤呈現在 parse_error
+    CleanupRule:
+      type: object
+      required: [name, find, replacement, regex, multiline, crossline, enabled, target, chapter_ordinal]
+      description: |
+        規則依序執行。字串須為有效 Unicode，長度限制以 UTF-16 碼元計。匯入預覽忽略規則內的其他欄位。
+        regex=false 為字面比對；regex=true 使用 JavaScript 正規表示式及替換語法。所有比對使用 gu，正規表示式可依 multiline、crossline 加上 m、s。
+        crossline=false 時逐 LF 行比對並保留分隔符；replacement 的 CRLF/CR 轉為 LF。
+      properties:
+        name: { type: string, minLength: 1, maxLength: 80, pattern: '\S' }
+        find: { type: string, minLength: 1, maxLength: 300 }
+        replacement:
+          type: string
+          maxLength: 1000
+          pattern: '^[^\u0000-\u0008\u000b\u000c\u000e-\u001f\ufffe\uffff]*$'
+        regex: { type: boolean }
+        multiline: { type: boolean }
+        crossline: { type: boolean }
+        enabled: { type: boolean }
+        target: { type: string, enum: [text, title] }
+        chapter_ordinal:
+          type: [integer, 'null']
+          minimum: 1
+          maximum: 5000
+          description: null 套用全書，整數指定原預覽的單一章序號
+    CleanupRules:
+      type: array
+      maxItems: 20
+      items: { $ref: '#/components/schemas/CleanupRule' }
+    CleanupStat:
+      type: object
+      required: [rule_index, matches, changed, chapters_changed]
+      properties:
+        rule_index: { type: integer, minimum: 1, maximum: 20 }
+        matches: { type: integer, minimum: 0, maximum: 1000000, description: 規則比對次數（含替換後相同的比對） }
+        changed: { type: integer, minimum: 0, description: 實際替換內容有變化的次數 }
+        chapters_changed: { type: integer, minimum: 0, description: 此規則使目標欄位變化的章節數 }
+    CleanupTrace:
+      type: object
+      required: [rule_index, matches, changed, before, after, before_truncated, after_truncated]
+      properties:
+        rule_index: { type: integer, minimum: 1, maximum: 20 }
+        matches: { type: integer, minimum: 0 }
+        changed: { type: integer, minimum: 0 }
+        before: { type: string, maxLength: 500, description: 執行該規則前的目標文字樣本 }
+        after: { type: string, maxLength: 500, description: 執行該規則後的目標文字樣本 }
+        before_truncated: { type: boolean }
+        after_truncated: { type: boolean }
+    ImportChapterSummary:
+      type: object
+      required: [ordinal, title, word_count]
+      properties:
+        ordinal: { type: integer, minimum: 1, maximum: 5000 }
+        title: { type: string }
+        word_count: { type: integer, minimum: 0, description: 正文 Unicode 碼點數 }
+    TrialSample:
+      type: object
+      required: [title, text, truncated, title_truncated]
+      properties:
+        title: { type: string, description: TXT 最多 2000 個碼點，EPUB 回傳完整章名 }
+        text: { type: string, maxLength: 2000 }
+        truncated: { type: boolean }
+        title_truncated: { type: boolean, description: EPUB 固定 false }
+    CleanupTrial:
+      type: object
+      required: [rule_index, error, sample]
+      properties:
+        rule_index: { type: integer, minimum: 1, maximum: 20 }
+        error: { type: [string, 'null'], description: 試跑失敗時的訊息 }
+        sample:
+          oneOf:
+            - $ref: '#/components/schemas/TrialSample'
+            - type: 'null'
+          description: 試跑失敗時為 null
+    PreviewSample:
+      type: object
+      required: [ordinal, title, text, truncated, original_title, original_text, original_truncated, cleanup_trace, trial]
+      properties:
+        ordinal: { type: integer, minimum: 1, maximum: 5000 }
+        title: { type: string }
+        text: { type: string, maxLength: 2000 }
+        truncated: { type: boolean, description: 清理後正文樣本是否截斷 }
+        original_title: { type: string }
+        original_text: { type: string, maxLength: 2000 }
+        original_truncated: { type: boolean, description: 原始正文樣本是否截斷 }
+        cleanup_trace:
+          type: array
+          items: { $ref: '#/components/schemas/CleanupTrace' }
+          description: 所選章各規則執行前後樣本；試跑時為前 rule_index 條規則的追蹤
+        trial:
+          oneOf:
+            - $ref: '#/components/schemas/CleanupTrial'
+            - type: 'null'
+          description: 一般預覽為 null，指定 rule 且執行試跑時回傳結果
+    TxtPreviewSample:
+      allOf:
+        - $ref: '#/components/schemas/PreviewSample'
+        - type: object
+          required: [cleanup_stats]
+          properties:
+            cleanup_stats:
+              type: array
+              items: { $ref: '#/components/schemas/CleanupStat' }
+              description: 所選章已保存的清理統計，chapters_changed 為 0 或 1
+    ImportPreviewBase:
+      type: object
+      required: [id, filename, size_bytes, sha256, duplicate_book_ids, status, revision, cleanup_rules, cleanup_stats, cleanup_error, error, chapter_count, chapters]
+      properties:
+        id: { type: string, format: uuid, description: 草稿識別碼 }
+        filename: { type: string, description: 原始檔名 }
+        size_bytes: { type: integer, minimum: 1, description: 原件位元組數 }
+        sha256: { type: string, pattern: '^[a-f0-9]{64}$', description: 原件 SHA-256 }
+        book_id: { type: string, description: 修訂草稿才提供的原書 id }
+        base_version: { $ref: '#/components/schemas/ImportPositiveSafeInteger', description: 修訂所依據的內容版本 }
+        duplicate_book_ids:
+          type: array
+          items: { type: string }
+          description: 相同原件 SHA-256 的已入庫書籍 id，按 id 排序（含下架書籍），僅供提示
+        status: { type: string, enum: [ready, invalid] }
+        revision: { $ref: '#/components/schemas/ImportPositiveSafeInteger' }
+        cleanup_rules: { $ref: '#/components/schemas/CleanupRules' }
+        cleanup_stats:
+          type: array
+          items: { $ref: '#/components/schemas/CleanupStat' }
+          description: 全書清理統計；未清理或清理失敗時為空陣列
+        cleanup_error: { type: [string, 'null'] }
+        error: { type: [string, 'null'], description: 預覽失敗原因，成功時為 null }
+        chapter_count: { type: integer, minimum: 0, maximum: 5000 }
+        chapters:
+          type: array
+          maxItems: 5000
+          items: { $ref: '#/components/schemas/ImportChapterSummary' }
+      dependentRequired:
+        book_id: [base_version]
+        base_version: [book_id]
+    TxtImportPreview:
+      description: TXT 回應中 import 屬性的值，亦供 TXT 修訂端點引用
+      allOf:
+        - $ref: '#/components/schemas/ImportPreviewBase'
+        - type: object
+          required: [encoding, chapter_rule, detected_encoding, suggested_author, parse_error, sample]
+          properties:
+            size_bytes: { maximum: 20971520 }
+            encoding: { $ref: '#/components/schemas/Encoding' }
+            chapter_rule: { $ref: '#/components/schemas/ChapterRule' }
+            detected_encoding: { type: [string, 'null'], enum: [utf-8, gb18030, null] }
+            suggested_author: { type: [string, 'null'], description: 從 TXT 開頭辨識出的作者 }
+            start_ordinal: { $ref: '#/components/schemas/ImportPositiveSafeInteger', description: 修訂草稿才提供的起始章 }
+            parse_error: { type: [string, 'null'] }
+            error: { description: 優先為 parse_error，其次 cleanup_error，成功為 null }
+            sample:
+              oneOf:
+                - $ref: '#/components/schemas/TxtPreviewSample'
+                - type: 'null'
+              description: 解析失敗且沒有章節時為 null；清理失敗時仍可看到原始章節
+          dependentRequired:
+            book_id: [start_ordinal]
+            start_ordinal: [book_id, base_version]
+    EpubImportPreview:
+      description: EPUB 回應中 import 屬性的值，亦供 EPUB 修訂端點引用
+      allOf:
+        - $ref: '#/components/schemas/ImportPreviewBase'
+        - type: object
+          required: [suggested_title, suggested_author, language, summary, warnings, trial_required, has_cover, sample]
+          properties:
+            size_bytes: { maximum: 67108864 }
+            suggested_title: { type: string }
+            suggested_author: { type: string }
+            language: { type: string, description: 書籍語言標籤，缺失或無效時為 und }
+            summary: { type: string, description: 無簡介時為空字串 }
+            warnings:
+              type: array
+              items: { type: string }
+              description: 安全淨化、資源、封面、字型及目錄等警告
+            trial_required: { type: boolean, description: 修訂草稿且 revision=1 時為 true，須先更新預覽 }
+            has_cover: { type: boolean, description: 有可用的內嵌封面 }
+            chapter_count: { minimum: 1 }
+            chapters: { minItems: 1 }
+            error: { description: 與 cleanup_error 相同 }
+            sample: { $ref: '#/components/schemas/PreviewSample' }
+    TxtPreviewInput:
+      type: object
+      properties:
+        encoding: { $ref: '#/components/schemas/Encoding' }
+        chapter_rule: { $ref: '#/components/schemas/ChapterRule' }
+        cleanup_rules: { $ref: '#/components/schemas/CleanupRules' }
+        chapter: { $ref: '#/components/schemas/ImportPositiveSafeInteger' }
+      additionalProperties: true
+    EpubPreviewInput:
+      type: object
+      properties:
+        cleanup_rules: { $ref: '#/components/schemas/CleanupRules' }
+        chapter: { $ref: '#/components/schemas/ImportPositiveSafeInteger', default: 1 }
+      additionalProperties: true
+    NewBookMetadata:
+      type: object
+      description: 新書確認時的書目欄位；字串長度按去除首尾空白後的 Unicode 碼點數計，修訂時忽略書目欄位
+      properties:
+        title: { type: [string, 'null'], description: 最終標題必須非空且最多 300 個碼點 }
+        author: { type: [string, 'null'], description: 最多 300 個碼點 }
+        summary: { type: [string, 'null'], description: 最多 5000 個碼點 }
+        language: { type: [string, 'null'], description: 最多 40 個碼點，空字串使用 zh-CN }
+        tags:
+          type: array
+          maxItems: 50
+          items: { type: string, pattern: '\S', description: 去除首尾空白後非空且最多 100 個碼點 }
+        age_min:
+          oneOf:
+            - { type: integer, minimum: 0, maximum: 120 }
+            - { type: 'null' }
+            - { const: '' }
+          description: 空字串或 null 表示未標註年齡
+        category_id: { type: [string, 'null'], pattern: '\S', description: null 表示無分類，字串須為現存分類 id，去除首尾空白後非空且最多 100 個碼點 }
+      additionalProperties: true
+    TxtConfirmInput:
+      allOf:
+        - $ref: '#/components/schemas/NewBookMetadata'
+        - type: object
+          required: [revision]
+          description: 正常發布須提供 revision；只有缺少預覽版次的舊回執可省略。新書省略 title 時使用檔名去掉 .txt，author / summary 預設空字串，language 預設 zh-CN。
+          properties:
+            revision: { $ref: '#/components/schemas/ImportPositiveSafeInteger' }
+            title: { type: string, pattern: '\S', description: 新書顯式指定標題時須為非空白字串 }
+            start_ordinal: { $ref: '#/components/schemas/ImportPositiveSafeInteger', description: 須在預覽章節範圍內，省略使用草稿起始章 }
+            enabled: { type: boolean, default: false }
+            chapters: false
+            cleanup_rules: false
+    EpubConfirmInput:
+      allOf:
+        - $ref: '#/components/schemas/NewBookMetadata'
+        - type: object
+          description: 新書 title、author、language、summary 缺失或為 null 時使用 EPUB 建議值。enabled 即使提供也被覆蓋為 false，其餘未知欄位忽略。
+          properties:
+            revision: { $ref: '#/components/schemas/ImportPositiveSafeInteger', description: 已更新的新書和修訂必須提供當前版次；初始新書無此檢查 }
+            title: { type: [string, 'null'], pattern: '\S', description: 顯式指定非 null 標題時須為非空白字串 }
+            use_cover: { type: boolean, default: true }
+            chapter_rule: { type: [string, 'null'], description: 新書可保存的書目分章規則字串，去除首尾空白後最多 2000 個碼點 }
+            chapters: false
+            cleanup_rules: false
+    BookReceipt:
+      type: object
+      required: [id, title, enabled]
+      properties:
+        id: { type: string }
+        title: { type: string }
+        enabled: { type: boolean }
+        version: { type: integer, minimum: 2, description: 修訂發布後的內容版本；初次建書回執省略 }
+    TxtBookResponse:
+      type: object
+      required: [book]
+      properties:
+        book:
+          allOf:
+            - $ref: '#/components/schemas/BookReceipt'
+            - type: object
+              required: [start_ordinal]
+              properties:
+                start_ordinal: { $ref: '#/components/schemas/ImportPositiveSafeInteger', description: 入庫前原預覽的起始章 }
+    EpubBookResponse:
+      type: object
+      required: [book]
+      properties:
+        book: { $ref: '#/components/schemas/BookReceipt' }
+    ProfileName:
+      type: string
+      minLength: 1
+      maxLength: 100
+      pattern: '^(?=[\s\S]*\S)[^\x00-\x1f\x7f]*$'
+      description: 有效 Unicode，最多 100 個 UTF-16 碼元，不含 ASCII 控制字元，保存時去除首尾空白
+    ProfileDescription:
+      type: string
+      maxLength: 1000
+      pattern: '^[^\u0000]*$'
+      description: 有效 Unicode，最多 1000 個 UTF-16 碼元，不含 NUL
+    ProfileRules:
+      type: array
+      minItems: 1
+      maxItems: 20
+      description: 全書清理規則。每條正規表示式（含停用規則）須能按 gu 及所選 m、s 編譯；正規化後的 rules JSON 不超過 65536 bytes。
+      items:
+        $ref: '#/components/schemas/CleanupRule'
+        properties:
+          chapter_ordinal: { type: 'null' }
+        unevaluatedProperties: false
+    CreateCleanupProfileInput:
+      type: object
+      required: [name, rules]
+      additionalProperties: false
+      properties:
+        name: { $ref: '#/components/schemas/ProfileName' }
+        description: { $ref: '#/components/schemas/ProfileDescription', default: '' }
+        enabled: { type: boolean, default: true }
+        rules: { $ref: '#/components/schemas/ProfileRules' }
+    UpdateCleanupProfileInput:
+      type: object
+      required: [revision]
+      additionalProperties: false
+      properties:
+        revision: { $ref: '#/components/schemas/ImportPositiveSafeInteger' }
+        name: { $ref: '#/components/schemas/ProfileName' }
+        description: { $ref: '#/components/schemas/ProfileDescription' }
+        enabled: { type: boolean }
+        rules: { $ref: '#/components/schemas/ProfileRules' }
+    CleanupProfile:
+      type: object
+      required: [id, name, description, enabled, rules, revision, created_at, updated_at]
+      properties:
+        id: { type: string, format: uuid }
+        name: { $ref: '#/components/schemas/ProfileName' }
+        description: { $ref: '#/components/schemas/ProfileDescription' }
+        enabled: { type: boolean }
+        rules: { $ref: '#/components/schemas/ProfileRules' }
+        revision: { $ref: '#/components/schemas/ImportPositiveSafeInteger' }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+  parameters:
+    ImportId:
+      name: importId
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+      description: 上傳或修訂回傳的草稿 id，路由直接使用此路徑片段，限原管理員帳號
+    ProfileId:
+      name: profileId
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+      description: 清理設定檔 id，路徑片段經 URL 解碼
+    TxtFilename:
+      name: filename
+      in: query
+      schema: { $ref: '#/components/schemas/TxtFilename' }
+      description: 原始 TXT 檔名（URL 編碼），優先於 header；缺少時從 X-Upload-Filename 取得
+    TxtUploadFilename:
+      name: X-Upload-Filename
+      in: header
+      schema: { $ref: '#/components/schemas/TxtFilename' }
+      description: filename query 缺少時使用的原始檔名
+    EpubFilename:
+      name: filename
+      in: query
+      schema: { $ref: '#/components/schemas/EpubFilename' }
+      description: 原始文件檔名（URL 編碼），支援 epub、mobi、azw、azw3、pdf、cbz、fb2、md、markdown、html、htm、xhtml、docx
+    EpubUploadFilename:
+      name: X-Upload-Filename
+      in: header
+      schema: { $ref: '#/components/schemas/EpubFilename' }
+      description: filename query 缺少時使用的原始檔名
+    TxtChapter:
+      name: chapter
+      in: query
+      schema: { $ref: '#/components/schemas/ImportPositiveSafeInteger' }
+      description: 所選章序號；省略時使用草稿起始章，解析成功時超出範圍回 404
+    EpubChapter:
+      name: chapter
+      in: query
+      schema: { $ref: '#/components/schemas/ImportPositiveSafeInteger', default: 1 }
+      description: 所選章序號，超出範圍回 404
+    RuleIndex:
+      name: rule
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 20 }
+      description: 從第一條至指定序號執行清理試跑，須小於等於目前規則數
+  responses:
+    TxtPreview:
+      description: TXT 草稿預覽（可為 ready 或 invalid）
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [import]
+            properties:
+              import: { $ref: '#/components/schemas/TxtImportPreview' }
+    EpubPreview:
+      description: EPUB 草稿預覽（清理失敗時可為 invalid）
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [import]
+            properties:
+              import: { $ref: '#/components/schemas/EpubImportPreview' }
+    CleanupProfile:
+      description: 已保存的清理設定檔
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [profile]
+            properties:
+              profile: { $ref: '#/components/schemas/CleanupProfile' }
+    Discarded:
+      description: 刪除成功
+      content:
+        application/json:
+          schema: { $ref: '../openapi.yaml#/components/schemas/Ok' }
+    ImportAdminForbidden:
+      description: admin only 或非同步處理中 admin session no longer valid（forbidden）
+      content:
+        application/json:
+          schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+    ImportNotFound:
+      description: import not found（not_found），草稿已過期、已確認、已丟棄或屬於其他帳號；確認操作另查保存的本人回執
+      content:
+        application/json:
+          schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+    ImportPreviewNotFound:
+      description: import not found 或 preview chapter not found（not_found）
+      content:
+        application/json:
+          schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+    ImportBusy:
+      description: import is busy（conflict）
+      content:
+        application/json:
+          schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+    InvalidPreviewQuery:
+      description: invalid chapter ordinal 或 invalid cleanup rule index（bad_request）；query 以 Number 轉換後校驗正安全整數
+      content:
+        application/json:
+          schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+    UploadMediaType:
+      description: expected application/octet-stream（unsupported_media_type）
+      content:
+        application/json:
+          schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+    InvalidProfilePath:
+      description: invalid URL encoding（bad_request）
+      content:
+        application/json:
+          schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+    InvalidCleanupProfile:
+      description: JSON、物件、設定檔欄位或清理規則不合法（bad_request），含未知欄位、非全書規則、無效正規表示式或規則 JSON 超出限制
+      content:
+        application/json:
+          schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+    ProfileNotFound:
+      description: cleanup profile not found（not_found）
+      content:
+        application/json:
+          schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+    ProfileConflict:
+      description: cleanup profile revision changed（conflict）
+      content:
+        application/json:
+          schema: { $ref: '../openapi.yaml#/components/schemas/Error' }

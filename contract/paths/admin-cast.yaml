@@ -1,0 +1,1486 @@
+# 管理員朗讀計劃與配音。OpenAPI 3.1 path item，供 openapi.yaml 引用。
+# 所有操作沿用入口 bearerAuth，服務端另以 requireAdmin 校驗角色。
+
+/api/admin/tts/books/{bookId}/reading-plan:
+  get:
+    operationId: getAdminTtsBooksByBookIdReadingPlan
+    tags: [admin]
+    summary: 分頁審閱章節朗讀計劃
+    description: |
+      使用目前正文、分析、標註草稿及音色配置編譯審閱計劃。回傳的版本欄位供後續寫入比對，review_digest 固定本次審閱的片段內容及位置。
+      可審閱尚未發布配音的書籍。此操作不發布計劃或合成音頻。
+    parameters:
+      - $ref: '../openapi.yaml#/components/parameters/BookId'
+      - name: chapter_ordinal
+        in: query
+        description: 章序號，從 1 開始，query 經 Number 轉換後須為安全整數，顯式空字串不合法
+        schema: { $ref: '#/components/schemas/CastPositiveInteger', default: 1 }
+      - name: offset
+        in: query
+        description: 片段索引，超出總數時 parts 為空陣列，顯式空字串經 Number 轉換為 0
+        schema: { $ref: '#/components/schemas/CastNonnegativeInteger', default: 0 }
+      - name: limit
+        in: query
+        schema: { type: integer, minimum: 1, maximum: 100, default: 50 }
+    responses:
+      '200':
+        description: 目前版本、章節計劃分頁、發布及可回滾資訊
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ReadingPlanPage' }
+      '400': { $ref: '#/components/responses/InvalidReadingRequest' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/CastAdminForbidden' }
+      '404': { $ref: '#/components/responses/BookOrChapterNotFound' }
+      '409': { $ref: '#/components/responses/ReadingConflict' }
+      '422': { $ref: '#/components/responses/Unsplittable' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+/api/admin/tts/books/{bookId}/reading-plan/audition:
+  post:
+    operationId: postAdminTtsBooksByBookIdReadingPlanAudition
+    tags: [admin]
+    summary: 合成審閱計劃中單一片段的試聽音頻
+    description: |
+      依正文版本、草稿及 position 取服務端原文與標註，並在供應商請求前及交付前重新校驗管理員會話和版本。建議傳入審閱頁的 review_digest，以防補充分析改變片段位置。
+      使用 1 倍速合成，附加片段設定的停頓。natural 為 true 時停用表達控制，仍套用讀音標註與停頓。試聽計入用量，不寫入共享錄音，客戶端不得自動重發。
+    parameters:
+      - $ref: '../openapi.yaml#/components/parameters/BookId'
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/AuditionInput' }
+    responses:
+      '200':
+        description: 24 kHz 單聲道 PCM16 WAV 試聽音頻
+        headers:
+          X-TTS-Provider: { $ref: '#/components/headers/TtsProvider' }
+          Content-Length: { $ref: '#/components/headers/CastAudioLength' }
+          Cache-Control: { $ref: '#/components/headers/CastNoStore' }
+          X-Content-Type-Options: { $ref: '#/components/headers/CastNoSniff' }
+          X-PBS-Expression:
+            required: true
+            description: 實際套用的 Expression 物件所序列化的 JSON 字串，無表達控制時為 '{}'
+            schema: { type: string, contentMediaType: application/json, contentSchema: { $ref: '#/components/schemas/CastExpression' } }
+          X-PBS-Expression-Reason:
+            description: 表達控制降級原因，以逗號分隔，有原因時才提供
+            schema: { type: string, pattern: '^(quiet_priority|basic_only|voice_style|unsupported|delivery_priority)(,(quiet_priority|basic_only|voice_style|unsupported|delivery_priority))*$' }
+        content:
+          audio/x-wav:
+            schema: { type: string, format: binary }
+      '400':
+        description: JSON、路徑、欄位或片段位置不合法（bad_request、invalid_request、invalid_anchor），音色無效（invalid_voice、voice_not_found）或格式不支援（unsupported_format）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403':
+        description: 角色不足或合成期間管理員會話失效（forbidden）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '404': { $ref: '#/components/responses/BookOrChapterNotFound' }
+      '409': { $ref: '#/components/responses/ReadingConflict' }
+      '413': { $ref: '../openapi.yaml#/components/responses/BodyTooLarge' }
+      '422': { $ref: '#/components/responses/AuditionUnprocessable' }
+      '429': { $ref: '#/components/responses/SpeechLimited' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+      '503': { $ref: '#/components/responses/CastSpeechUnavailable' }
+
+/api/admin/tts/books/{bookId}/reading-plan/jobs/{jobId}:
+  get:
+    operationId: getAdminTtsBooksByBookIdReadingPlanJobsByJobId
+    tags: [admin]
+    summary: 查詢指定書籍的朗讀補充分析任務
+    parameters:
+      - $ref: '../openapi.yaml#/components/parameters/BookId'
+      - $ref: '#/components/parameters/ReadingJobId'
+    responses:
+      '200':
+        description: 任務進度、狀態、重試資訊及可用操作
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ReadingJob' }
+      '400': { $ref: '#/components/responses/CastInvalidPath' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/CastAdminForbidden' }
+      '404': { $ref: '#/components/responses/ReadingJobNotFound' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+/api/admin/tts/books/{bookId}/reading-plan/jobs/{jobId}/action:
+  post:
+    operationId: postAdminTtsBooksByBookIdReadingPlanJobsByJobIdAction
+    tags: [admin]
+    summary: 暫停、恢復、取消或重試朗讀補充分析任務
+    description: 恢復及重試時校驗原任務申請者的管理員資格、正文及分析版本，並檢查有無同版本的活動分析任務。當任務已處於目標狀態時可回傳該狀態，但仍執行適用的前置校驗。
+    parameters:
+      - $ref: '../openapi.yaml#/components/parameters/BookId'
+      - $ref: '#/components/parameters/ReadingJobId'
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [action]
+            properties:
+              action: { $ref: '#/components/schemas/ReadingJobAction' }
+            additionalProperties: false
+    responses:
+      '200':
+        description: 操作後的任務
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ReadingJob' }
+      '400':
+        description: JSON、路徑、請求欄位或 action 不合法（bad_request、invalid_request、invalid_action）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403':
+        description: 角色不足（forbidden）或原任務申請者已無管理員資格（book_not_authorized）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '404': { $ref: '#/components/responses/ReadingJobNotFound' }
+      '409':
+        description: 任務狀態不允許操作（invalid_transition）、正文或分析版本變更（book_changed、revision_conflict），或已有活動任務（active_job_exists）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '413': { $ref: '../openapi.yaml#/components/responses/BodyTooLarge' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+/api/admin/tts/books/{bookId}/reading-plan/annotations:
+  put:
+    operationId: putAdminTtsBooksByBookIdReadingPlanAnnotations
+    tags: [admin]
+    summary: 儲存讀音、停頓及表達標註草稿
+    description: |
+      以審閱頁的五個基礎版本欄位及 expected_draft_id 做並行校驗，原子地套用非空 operations 陣列，建立新的草稿版本。原文、目前發布的計劃與錄音保留原狀。
+      所有標註須與當前章節的原文及字素邊界相符。expression 限完全匹配目前審閱計劃的一個有角色的正文片段。
+    parameters:
+      - $ref: '../openapi.yaml#/components/parameters/BookId'
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/AnnotationsInput' }
+    responses:
+      '200':
+        description: 新草稿 ID 及受影響的章序號（升序、去重）
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [draft_id, affected_chapters]
+              properties:
+                draft_id: { type: string, format: uuid }
+                affected_chapters:
+                  type: array
+                  items: { $ref: '#/components/schemas/CastPositiveInteger' }
+      '400':
+        description: JSON、路徑、欄位、標註或原文錨點有誤（bad_request、invalid_request、invalid_annotation、invalid_anchor）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/CastAdminForbidden' }
+      '404': { $ref: '#/components/responses/BookOrChapterNotFound' }
+      '409': { $ref: '#/components/responses/ReadingConflict' }
+      '413': { $ref: '../openapi.yaml#/components/responses/BodyTooLarge' }
+      '422': { $ref: '#/components/responses/Unsplittable' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+/api/admin/tts/books/{bookId}/reading-plan/diff:
+  post:
+    operationId: postAdminTtsBooksByBookIdReadingPlanDiff
+    tags: [admin]
+    summary: 預覽朗讀計劃發布或重錄差異
+    description: |
+      校驗審閱頁的基礎版本和草稿。依閉區間章序號、目的及可選角色計算新計劃、可復用/替換/缺失/退役錄音數量與合成估算。
+      diff_id 綁定書籍、建立者、版本、草稿、配置與錄音依賴，有效期 15 分鐘。此操作儲存預覽，尚未發布計劃或派發合成。
+    parameters:
+      - $ref: '../openapi.yaml#/components/parameters/BookId'
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/DiffInput' }
+    responses:
+      '200':
+        description: 差異 ID、到期時間及逐章錄音差異與估算
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ReadingDiff' }
+      '400': { $ref: '#/components/responses/InvalidDiffRequest' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/CastAdminForbidden' }
+      '404': { $ref: '#/components/responses/BookOrChapterNotFound' }
+      '409':
+        description: 基礎版本、草稿、計劃已變更（diff_stale、content_changed、plan_changed）、版面不符（layout_mismatch）、章節分析未完成（chapter_analysis_pending）或限定角色範圍與其他錄音有依賴（range_dependency）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '413': { $ref: '../openapi.yaml#/components/responses/BodyTooLarge' }
+      '422': { $ref: '#/components/responses/DiffUnprocessable' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+/api/admin/tts/books/{bookId}/reading-plan/analyze:
+  post:
+    operationId: postAdminTtsBooksByBookIdReadingPlanAnalyze
+    tags: [admin]
+    summary: 建立指定章節範圍的朗讀補充分析任務
+    description: |
+      使用目前選定的 AI 模型池，補充尚缺的朗讀提示。已有相同正文版本的活動人物分析或補充分析任務時拒絕建立。
+      request_id 在管理員、書籍、操作範圍內去重，相同輸入回傳原結果，不同輸入回 diff_stale。補充結果可供審閱，錄音切換仍需差異發布流程。
+    parameters:
+      - $ref: '../openapi.yaml#/components/parameters/BookId'
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/AnalyzeInput' }
+    responses:
+      '202':
+        description: 補充分析任務已接受，使用 reading-plan/jobs/{jobId} 查詢
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/QueuedJob' }
+      '400':
+        description: JSON、路徑、欄位、request_id 或章節範圍無效（bad_request、invalid_request、invalid_range）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403':
+        description: 角色不足（forbidden）或任務申請者已無管理員資格（book_not_authorized）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '404': { $ref: '#/components/responses/CastBookNotFound' }
+      '409':
+        description: 基礎版本或 request_id 輸入衝突（diff_stale）、已有活動分析任務（active_job_exists）、未設定模型（not_configured）或模型不可用（model_unavailable）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '413': { $ref: '../openapi.yaml#/components/responses/BodyTooLarge' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+/api/admin/tts/books/{bookId}/reading-plan/apply:
+  post:
+    operationId: postAdminTtsBooksByBookIdReadingPlanApply
+    tags: [admin]
+    summary: 確認並套用朗讀計劃差異
+    description: |
+      僅建立該 diff_id 的管理員可確認，重新校驗有效期、基礎版本、草稿、章節 generation、配置及錄音依賴。需要補錄時建立 staging 清單並派發音頻任務，逐章驗證完成後切換發布，原有效錄音在切換前仍可使用。
+      無須合成時同步發布。已執行的差異可回傳原 job_id。相同 request_id 與輸入重送回原結果，輸入不同回 diff_stale。
+    parameters:
+      - $ref: '../openapi.yaml#/components/parameters/BookId'
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [request_id, diff_id, confirm]
+            properties:
+              request_id: { $ref: '#/components/schemas/RequestId' }
+              diff_id: { $ref: '#/components/schemas/ReadingId' }
+              confirm: { const: true }
+            additionalProperties: false
+    responses:
+      '200':
+        description: 同步套用或已完成的無合成差異
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [job_id]
+              properties:
+                job_id: { type: 'null' }
+      '202':
+        description: 已建立音頻任務，使用 /api/admin/tts/audio-jobs/{jobId} 查詢
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/QueuedJob' }
+      '400': { $ref: '#/components/responses/InvalidDiffRequest' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/CastAdminForbidden' }
+      '404': { $ref: '#/components/responses/BookOrChapterNotFound' }
+      '409': { $ref: '#/components/responses/DiffConflict' }
+      '413': { $ref: '../openapi.yaml#/components/responses/BodyTooLarge' }
+      '422': { $ref: '#/components/responses/DiffUnprocessable' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+      '503': { $ref: '#/components/responses/CastStorageDisabled' }
+
+/api/admin/tts/books/{bookId}/reading-plan/rollback:
+  post:
+    operationId: postAdminTtsBooksByBookIdReadingPlanRollback
+    tags: [admin]
+    summary: 回滾單章至可用的上一版朗讀計劃
+    description: |
+      使用審閱頁的 rollback 目標與 generation，核對基礎版本、上一版計劃及保留錄音的物件雜湊。無有效配音時只允許回到相容的上一版非 legacy 計劃，manifest_id 必須為 null。
+      成功時 generation 加 1，不派發合成。同一 request_id 及輸入回傳原結果；同一代次的舊請求以新 request_id 重送時會發生版本衝突。
+    parameters:
+      - $ref: '../openapi.yaml#/components/parameters/BookId'
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/RollbackInput' }
+    responses:
+      '200':
+        description: 回滾後的章節代次和計劃/清單 ID
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: '#/components/schemas/PlanRevision'
+                - type: object
+                  required: [generation]
+                  properties:
+                    generation: { $ref: '#/components/schemas/CastPositiveInteger' }
+      '400': { $ref: '#/components/responses/InvalidReadingRequest' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/CastAdminForbidden' }
+      '404': { $ref: '#/components/responses/BookOrChapterNotFound' }
+      '409':
+        description: request_id、基礎版本、代次或回滾目標已變更，保留物件不再完整（diff_stale、plan_changed）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '413': { $ref: '../openapi.yaml#/components/responses/BodyTooLarge' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+/api/admin/tts/books/{bookId}/cast:
+  parameters:
+    - $ref: '../openapi.yaml#/components/parameters/BookId'
+  get:
+    operationId: getAdminTtsBooksByBookIdCast
+    tags: [admin]
+    summary: 讀取全書人物與配音管理檢視及選角建議
+    description: |
+      回傳目前正文與分析狀態、已發布配音及草稿（如存在）、可選音色與音色群組、逐章就緒狀態和錄音音色過時角色。即使尚未分析或發布，書籍存在即可回 200。
+      選角建議保留相容的既有綁定，依語言、共享儲存許可、性別、必選標籤和免費優先等規則匹配，可省略 suggested。讀取不自動發布。
+    responses:
+      '200':
+        description: 配音管理檢視，含過時角色及建議說明
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CastReview' }
+      '400': { $ref: '#/components/responses/CastInvalidPath' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/CastAdminForbidden' }
+      '404': { $ref: '#/components/responses/BookOrChapterNotFound' }
+      '409': { $ref: '#/components/responses/CastConflict' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+  put:
+    operationId: putAdminTtsBooksByBookIdCast
+    tags: [admin]
+    summary: 儲存全書配音草稿，可同時發布
+    description: |
+      校驗正文及人物分析版本、角色和音色 ID。儲存完整配音配置會替換既有草稿，assignments 省略時按空陣列處理。角色 ID 不可重複。
+      publish 為 true 時在同一交易內發布草稿，再嘗試排入自動音頻庫存任務。發布須有可用且允許傳送該書的音色。
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/SaveCastInput' }
+    responses:
+      '200': { $ref: '#/components/responses/CastSaved' }
+      '400': { $ref: '#/components/responses/InvalidCastRequest' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/CastAdminForbidden' }
+      '404': { $ref: '#/components/responses/CastBookNotFound' }
+      '409': { $ref: '#/components/responses/CastConflict' }
+      '413': { $ref: '../openapi.yaml#/components/responses/BodyTooLarge' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+  post:
+    operationId: postAdminTtsBooksByBookIdCast
+    tags: [admin]
+    summary: 發布指定配音草稿
+    description: |
+      以 draft_id 發布目前且相容的草稿，驗證正文、分析、音色可用性及傳送許可。相同 ID 已為目前發布版且音色仍可用時亦回 200。
+      發布後嘗試排入自動音頻庫存任務，回應為配音檢視。
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [draft_id]
+            properties:
+              draft_id: { type: string, minLength: 1, maxLength: 100, pattern: '^\S(?:[\s\S]*\S)?$' }
+            additionalProperties: true
+    responses:
+      '200': { $ref: '#/components/responses/CastSaved' }
+      '400': { $ref: '#/components/responses/InvalidCastRequest' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/CastAdminForbidden' }
+      '404': { $ref: '#/components/responses/CastBookNotFound' }
+      '409': { $ref: '#/components/responses/CastConflict' }
+      '413': { $ref: '../openapi.yaml#/components/responses/BodyTooLarge' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+/api/admin/tts/books/{bookId}/cast/binding:
+  put:
+    operationId: putAdminTtsBooksByBookIdCastBinding
+    tags: [admin]
+    summary: 儲存單一角色或旁白的音色綁定
+    description: |
+      expected_revision_id 優先比對相容的發布版，其次比對相容草稿；兩者均無時用 null。character_id 為 null 代表旁白，須指定非空音色 ID；其他角色可用 voice_id 為 null 指定旁白代讀。
+      有相容發布版時更新發布版及相容草稿，保留繼承錄音與章級配音。否則建立或更新草稿，設定角色前須有可用旁白。回應含既有錄音的過時音色角色。
+    parameters:
+      - $ref: '../openapi.yaml#/components/parameters/BookId'
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/BindingInput' }
+    responses:
+      '200': { $ref: '#/components/responses/CastWithAudioSaved' }
+      '400': { $ref: '#/components/responses/InvalidCastRequest' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/CastAdminForbidden' }
+      '404': { $ref: '#/components/responses/BookOrChapterNotFound' }
+      '409':
+        description: 正文、分析、草稿或發布版已變更（content_changed、analysis_changed、draft_changed、cast_changed）、分析未發布（analysis_not_published）、缺少可用旁白（narrator_required）或發布音色不可用（voice_unavailable）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '413': { $ref: '../openapi.yaml#/components/responses/BodyTooLarge' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+/api/admin/tts/books/{bookId}/cast/fallback:
+  put:
+    operationId: putAdminTtsBooksByBookIdCastFallback
+    tags: [admin]
+    summary: 修改配音的音色切換策略
+    description: |
+      expected_revision_id 比對相容發布版，無相容發布版時比對相容草稿。更新相容草稿及發布版的 fallback 並產生新版本 ID。
+      有相容發布版時重新檢查音色可用性，成功後嘗試排入自動音頻庫存任務。
+    parameters:
+      - $ref: '../openapi.yaml#/components/parameters/BookId'
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [content_version, analysis_revision_id, expected_revision_id, fallback]
+            properties:
+              content_version: { $ref: '#/components/schemas/CastPositiveInteger' }
+              analysis_revision_id: { $ref: '#/components/schemas/CastId' }
+              expected_revision_id: { $ref: '#/components/schemas/CastId' }
+              fallback: { $ref: '#/components/schemas/CastFallback' }
+            additionalProperties: false
+    responses:
+      '200': { $ref: '#/components/responses/CastWithAudioSaved' }
+      '400': { $ref: '#/components/responses/InvalidCastRequest' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/CastAdminForbidden' }
+      '404': { $ref: '#/components/responses/BookOrChapterNotFound' }
+      '409': { $ref: '#/components/responses/CastConflict' }
+      '413': { $ref: '../openapi.yaml#/components/responses/BodyTooLarge' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+/api/admin/tts/books/{bookId}/cast/preview:
+  parameters:
+    - $ref: '../openapi.yaml#/components/parameters/BookId'
+  get:
+    operationId: getAdminTtsBooksByBookIdCastPreview
+    tags: [admin]
+    summary: 取得配音試聽樣本文字
+    description: 省略 character_id 時取最後一章的旁白樣本，提供角色時取有效分析中的最近一段該角色對白。取至多 120 個 Unicode 碼點的首句，無合適文字時提供固定樣本。
+    parameters:
+      - name: character_id
+        in: query
+        description: 角色 ID，省略時試聽旁白，空字串不合法，服務端限制 200 個 UTF-16 單位
+        schema: { type: string, minLength: 1, maxLength: 200 }
+    responses:
+      '200':
+        description: 試聽文字及其來源
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CastPreviewSample' }
+      '400':
+        description: 路徑編碼或角色參數長度有誤（bad_request、invalid_character）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/CastAdminForbidden' }
+      '404': { $ref: '#/components/responses/CastPreviewNotFound' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+  post:
+    operationId: postAdminTtsBooksByBookIdCastPreview
+    tags: [admin]
+    summary: 合成指定音色的配音試聽音頻
+    description: |
+      必須指定站內音色或音色群組 ID。仍校驗書籍及可選角色是否存在，text 省略或去除首尾空白後為空時使用 GET 的樣本。有效文字至多 120 個 Unicode 碼點且須為合法 Unicode，不得含 NUL 等控制字元（允許 tab、LF、CR）。
+      以 1 倍速合成，每次供應商請求前及交付前檢查管理員會話與正文身分。試聽計入用量，不寫入共享錄音，客戶端不得自動重發。
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [voice_id]
+            properties:
+              voice_id: { type: string, minLength: 1, maxLength: 160, description: 站內音色或群組 ID，服務端限制 160 個 UTF-16 單位 }
+              character_id: { type: string, minLength: 1, maxLength: 200, description: 角色 ID，省略時取旁白樣本，服務端限制 200 個 UTF-16 單位 }
+              text: { type: string, description: 去除首尾空白後進行長度與字元校驗，空值字串使用樣本 }
+            additionalProperties: false
+    responses:
+      '200':
+        description: 24 kHz 單聲道 PCM16 WAV 試聽音頻
+        headers:
+          X-TTS-Provider: { $ref: '#/components/headers/TtsProvider' }
+          Content-Length: { $ref: '#/components/headers/CastAudioLength' }
+          Cache-Control: { $ref: '#/components/headers/CastNoStore' }
+          X-Content-Type-Options: { $ref: '#/components/headers/CastNoSniff' }
+          X-PBS-Preview-Voice-Label:
+            description: 實際合成音色的顯示名稱，以 encodeURIComponent 編碼，過長時截斷並附省略號
+            schema: { type: string }
+        content:
+          audio/x-wav:
+            schema: { type: string, format: binary }
+      '400':
+        description: JSON、路徑、請求欄位或文字不合法（bad_request），角色參數無效（invalid_character），音色不存在或格式不支援（voice_not_found、unsupported_format）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/CastAdminForbidden' }
+      '404': { $ref: '#/components/responses/CastPreviewNotFound' }
+      '409':
+        description: 合成期間書籍正文版本或雜湊變更（content_changed）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '413': { $ref: '../openapi.yaml#/components/responses/BodyTooLarge' }
+      '422': { $ref: '#/components/responses/CastSpeechUnprocessable' }
+      '429': { $ref: '#/components/responses/SpeechLimited' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+      '503': { $ref: '#/components/responses/CastSpeechUnavailable' }
+
+/api/admin/tts/books/{bookId}/cast/regeneration/preview:
+  post:
+    operationId: postAdminTtsBooksByBookIdCastRegenerationPreview
+    tags: [admin]
+    summary: 預覽指定角色的既有錄音重生成
+    description: |
+      依目前已就緒的發布配音、角色、音色及章節範圍，選出有效清單中已有的該角色錄音。scope 為 chapter 時省略 chapter_ordinal 則取管理員本人的當前版本最近收聽位置，無位置時回空估算。
+      預覽保留其依賴指紋及建立者，有效期 15 分鐘。不填補缺失片段或修改音色綁定，尚未派發合成。
+    parameters:
+      - $ref: '../openapi.yaml#/components/parameters/BookId'
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/RoleRecordingsInput' }
+    responses:
+      '200':
+        description: 重錄差異 ID、到期時間、錄音數量及成本估算
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RoleRecordingsPreview' }
+      '400': { $ref: '#/components/responses/InvalidRoleRequest' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/CastAdminForbidden' }
+      '404': { $ref: '#/components/responses/BookOrChapterNotFound' }
+      '409':
+        description: 發布版或計劃已變更（cast_changed、diff_stale、plan_changed），配音未就緒（例如 voice_unavailable）、章節分析未完成（chapter_analysis_pending）、音色無符合儲存許可的路由（voice_storage_disabled），或已有重錄暫存清單（regeneration_overlap）。無選中錄音時仍可回 200 空估算
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '413': { $ref: '../openapi.yaml#/components/responses/BodyTooLarge' }
+      '422':
+        description: 合成文字超出所有符合儲存許可的候選限制（speech_too_long）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+/api/admin/tts/books/{bookId}/cast/regeneration:
+  post:
+    operationId: postAdminTtsBooksByBookIdCastRegeneration
+    tags: [admin]
+    summary: 確認角色錄音重生成或按章節範圍重錄
+    description: |
+      帶 diff_id 時確認專用角色錄音預覽，須由原建立者提交 confirm=true。重新計算範圍、版本、配置與錄音指紋；存在同音色錄音時須另帶 confirm_same_voice=true。選定音色有變更時在同一交易內儲存綁定並建立重錄任務，僅替換選中的既有錄音。已確認的 diff_id 回傳原任務及配音版本。
+      省略 diff_id 時接受舊有的章節閉區間請求，校驗發布版本後直接預覽並套用已發布計劃的 regenerate 差異，可補錄缺失片段。此分支固定回 202，即使無需音頻任務而 job_id 為 null。
+    parameters:
+      - $ref: '../openapi.yaml#/components/parameters/BookId'
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            oneOf:
+              - $ref: '#/components/schemas/RoleRecordingsConfirmation'
+              - $ref: '#/components/schemas/RangeRegenerationInput'
+    responses:
+      '202':
+        description: 專用角色錄音任務及配音綁定結果，或章節範圍差異的任務 ID（可空）。非空 job_id 可由 /api/admin/tts/audio-jobs/{jobId} 查詢
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - $ref: '#/components/schemas/RoleRecordingsResult'
+                - $ref: '#/components/schemas/OptionalJob'
+      '400':
+        description: JSON、路徑、欄位、角色、音色或選擇無效（bad_request、invalid_selection、invalid_audio_job、invalid_character、invalid_voice、invalid_anchor），缺少確認（regeneration_confirmation_required、same_voice_confirmation_required）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/CastAdminForbidden' }
+      '404': { $ref: '#/components/responses/BookOrChapterNotFound' }
+      '409': { $ref: '#/components/responses/RoleConflict' }
+      '413': { $ref: '../openapi.yaml#/components/responses/BodyTooLarge' }
+      '422': { $ref: '#/components/responses/DiffUnprocessable' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+      '503': { $ref: '#/components/responses/CastStorageDisabled' }
+
+/api/admin/tts/books/{bookId}/cast/regenerate:
+  post:
+    operationId: postAdminTtsBooksByBookIdCastRegenerate
+    tags: [admin]
+    summary: 重新發布配音版本並安排指定範圍錄音更新
+    description: |
+      需要服務端已啟用共享音頻及至少一個啟用且允許儲存的 TTS 帳戶。校驗目前相容的發布版與章節閉區間，建立新配音版本；範圍內選中的角色錄音不繼承，其他相容錄音可繼承。
+      嘗試排入自動音頻庫存任務，回傳配音檢視。每次成功操作都產生新發布版。
+    parameters:
+      - $ref: '../openapi.yaml#/components/parameters/BookId'
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/RegenerateCastInput' }
+    responses:
+      '200': { $ref: '#/components/responses/CastSaved' }
+      '400': { $ref: '#/components/responses/InvalidCastRequest' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/CastAdminForbidden' }
+      '404': { $ref: '#/components/responses/BookOrChapterNotFound' }
+      '409': { $ref: '#/components/responses/CastConflict' }
+      '413': { $ref: '../openapi.yaml#/components/responses/BodyTooLarge' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+      '503': { $ref: '#/components/responses/CastStorageDisabled' }
+
+components:
+  schemas:
+    CastPositiveInteger:
+      type: integer
+      minimum: 1
+      maximum: 9007199254740991
+    CastNonnegativeInteger:
+      type: integer
+      minimum: 0
+      maximum: 9007199254740991
+    ReadingId:
+      type: string
+      minLength: 1
+      maxLength: 200
+      pattern: '\S'
+      description: 非全空白字串，服務端以 UTF-16 長度（最多 200）校驗並以原值比對
+    CastId:
+      type: string
+      minLength: 1
+      maxLength: 200
+      pattern: '^\S(?:[\s\S]*\S)?$'
+      description: 首尾無空白的站內識別碼，服務端以 UTF-16 長度（最多 200）校驗
+    RequestId:
+      type: string
+      format: uuid
+      pattern: '^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$'
+      description: 管理員、書籍及操作範圍內的命令去重 ID，按原字串區分
+    ReadingBase:
+      type: object
+      description: 五個基礎版本欄位須原樣傳送，無對應版本時傳 null。分析 ID 可能為 progressive:<jobId>
+      required: [content_version, content_hash, analysis_revision_id, cast_revision_id, dictionary_revision_id]
+      properties:
+        content_version: { $ref: '#/components/schemas/CastPositiveInteger' }
+        content_hash: { type: string, description: 當前正文身分雜湊，使用服務端回傳值 }
+        analysis_revision_id: { type: [string, 'null'] }
+        cast_revision_id: { type: [string, 'null'], description: 相容發布配音 ID，無相容發布版時為 null }
+        dictionary_revision_id: { type: [string, 'null'], description: 已發布詞典版本 }
+    Source:
+      type: string
+      enum: [heading, text]
+    TextRange:
+      type: object
+      required: [start, end]
+      properties:
+        start: { $ref: '#/components/schemas/CastNonnegativeInteger', description: 原文 UTF-16 起點（含） }
+        end: { $ref: '#/components/schemas/CastPositiveInteger', description: 原文 UTF-16 終點（不含），須大於 start }
+    SourceRange:
+      allOf:
+        - $ref: '#/components/schemas/TextRange'
+        - type: object
+          required: [source]
+          properties:
+            source: { $ref: '#/components/schemas/Source' }
+    ReadingPronunciation:
+      allOf:
+        - $ref: '#/components/schemas/SourceRange'
+        - type: object
+          required: [original, pinyin, replacement]
+          properties:
+            original: { type: string, minLength: 1, description: 原文中的漢字段落 }
+            pinyin:
+              type: array
+              description: 每字一個數字聲調拼音，ü 以 v 表示
+              items: { type: string }
+            replacement: { type: [string, 'null'], description: 經校驗的替代讀音文字，null 表示無替換 }
+            origin: { type: string, description: 標註來源，如 ai、manual、confirmed、fixed 或 dictionary }
+    CastExpression:
+      type: object
+      description: 可獨立指定的表達維度，服務端會正規化中性值與互相衝突的設定，空物件表示自然表達
+      properties:
+        volume: { type: string, enum: [soft, normal, loud] }
+        delivery: { type: string, enum: [normal, whisper, shout, restrained] }
+        speed: { type: string, enum: [slow, normal, fast] }
+        emotion: { type: string, enum: [neutral, calm, happy, sad, angry, fearful, excited, anxious] }
+      additionalProperties: false
+    PauseDuration:
+      type: [integer, 'null']
+      enum: [0, 200, 600, null]
+      description: 1 倍速下附加的靜音毫秒數，null 恢復自然停頓
+    PauseRule:
+      allOf:
+        - $ref: '#/components/schemas/SourceRange'
+        - type: object
+          required: [original, pause_after_ms, apply_to]
+          properties:
+            original: { type: string, minLength: 1 }
+            pause_after_ms: { $ref: '#/components/schemas/PauseDuration' }
+            apply_to: { type: string, enum: [book, occurrence] }
+            conflict: { type: boolean, const: true, description: 詞尾無法安全切分而產生停頓邊界衝突時提供 }
+    ReadingPart:
+      allOf:
+        - $ref: '#/components/schemas/SourceRange'
+        - type: object
+          required: [position, text, character_id, pronunciations, unresolved_count]
+          properties:
+            position: { $ref: '#/components/schemas/CastNonnegativeInteger', description: 本次審閱計劃的全章片段索引 }
+            text: { type: string, description: source 中的原文切片 }
+            character_id: { type: [string, 'null'], description: 角色 ID，null 表示旁白 }
+            pronunciations:
+              type: array
+              items: { $ref: '#/components/schemas/ReadingPronunciation' }
+            pause_after_ms: { type: integer, enum: [200, 600], description: 片段尾實際附加的停頓毫秒數 }
+            pauses:
+              type: array
+              description: 本片段涵蓋詞尾的標註規則（存在章級停頓規則時提供）
+              items: { $ref: '#/components/schemas/PauseRule' }
+            expression: { $ref: '#/components/schemas/CastExpression' }
+            expressionBoundaryConflict: { type: boolean, const: true, description: 片段含表達邊界衝突時提供 }
+            expressionOrigin: { type: string, enum: [manual, ai, default] }
+            expressionEvidence:
+              type: array
+              description: 表達依據在正文中的 UTF-16 範圍
+              items: { $ref: '#/components/schemas/TextRange' }
+            expressionEvidenceText:
+              type: array
+              description: 與 expressionEvidence 一一對應的原文
+              items: { type: string }
+            unresolved_count:
+              $ref: '#/components/schemas/CastNonnegativeInteger'
+              description: 與有效清單的計劃摘要相同時，該錄音片段尚未落實的讀音標註數，否則為 0
+    PlanRevision:
+      type: object
+      required: [plan_revision_id, manifest_id]
+      properties:
+        plan_revision_id: { type: string }
+        manifest_id: { type: [string, 'null'], description: 無配音清單時為 null }
+    ReadingPlanPage:
+      allOf:
+        - $ref: '#/components/schemas/ReadingBase'
+        - type: object
+          required: [draft_id, chapter_ordinal, review_digest, analysis_pending_audio, chapter_count, generation, plan_revision_id, manifest_id, rollback, status, offset, limit, total, parts]
+          properties:
+            draft_id: { type: [string, 'null'], description: 目前正文版本的標註草稿 ID }
+            chapter_ordinal: { $ref: '#/components/schemas/CastPositiveInteger' }
+            review_digest: { type: string, pattern: '^[0-9a-f]{64}$', description: 目前審閱輸入摘要 }
+            analysis_pending_audio: { type: boolean, description: 最新章節分析修訂尚未套用至有效音頻清單 }
+            chapter_count: { $ref: '#/components/schemas/CastNonnegativeInteger' }
+            generation: { $ref: '#/components/schemas/CastNonnegativeInteger', description: 已發布章節計劃的代次，無 head 時為 0 }
+            plan_revision_id: { type: [string, 'null'], description: 有效清單的計劃 ID 或章節 head，尚無計劃時為 null }
+            manifest_id: { type: [string, 'null'], description: 有效錄音清單，無清單時為 null }
+            rollback:
+              description: 可回滾的上一版計劃與清單，無可用目標時為 null
+              anyOf:
+                - $ref: '#/components/schemas/PlanRevision'
+                - type: 'null'
+            status: { type: string, enum: [missing, partial, ready], description: 朗讀提示的分析完備狀態 }
+            offset: { $ref: '#/components/schemas/CastNonnegativeInteger' }
+            limit: { type: integer, minimum: 1, maximum: 100 }
+            total: { $ref: '#/components/schemas/CastNonnegativeInteger', description: 本章審閱計劃片段總數 }
+            parts:
+              type: array
+              maxItems: 100
+              items: { $ref: '#/components/schemas/ReadingPart' }
+    AuditionInput:
+      allOf:
+        - $ref: '#/components/schemas/ReadingBase'
+        - type: object
+          required: [draft_id, chapter_ordinal, position]
+          properties:
+            draft_id: { type: [string, 'null'] }
+            chapter_ordinal: { $ref: '#/components/schemas/CastPositiveInteger' }
+            position: { $ref: '#/components/schemas/CastNonnegativeInteger' }
+            voice_id:
+              $ref: '#/components/schemas/ReadingId'
+              description: 可選音色或群組 ID，省略時使用有效清單的章級配音或目前發布的角色綁定，未綁定角色使用旁白
+            natural: { type: boolean, default: false }
+            review_digest: { type: string, pattern: '^[0-9a-f]{64}$', description: 審閱頁的摘要，提供時必須完全相同 }
+      unevaluatedProperties: false
+    AnnotationAnchor:
+      allOf:
+        - $ref: '#/components/schemas/SourceRange'
+        - type: object
+          required: [chapter_ordinal, original, op]
+          properties:
+            chapter_ordinal: { $ref: '#/components/schemas/CastPositiveInteger' }
+            original: { type: string, minLength: 1, description: 須完全等於原文切片且不切開字素 }
+            op: { type: string, enum: [set, remove] }
+    PronunciationAnnotation:
+      allOf:
+        - $ref: '#/components/schemas/AnnotationAnchor'
+        - type: object
+          required: [scope, pinyin, replacement]
+          properties:
+            scope: { type: string, enum: [occurrence, book], description: 單一原文位置或全書詞典 }
+            pinyin:
+              type: array
+              description: set 時須每個漢字對應一個服務端已校驗的數字聲調拼音；remove 時仍須提供字串陣列
+              items: { type: string }
+            replacement: { type: [string, 'null'], description: set 時須符合已校驗的等長替代讀音規則，remove 時仍須提供 }
+            context:
+              description: 可省略或為 null；僅 book 規則可指定前後文限定，至少一側非空
+              anyOf:
+                - type: 'null'
+                - type: object
+                  required: [before, after]
+                  properties:
+                    before: { type: string }
+                    after: { type: string }
+                  anyOf:
+                    - properties:
+                        before: { minLength: 1 }
+                    - properties:
+                        after: { minLength: 1 }
+          if:
+            properties:
+              scope: { const: occurrence }
+          then:
+            properties:
+              context: { type: 'null' }
+          else:
+            properties:
+              original: { minLength: 2, description: 至少兩個 Unicode 碼點且符合完整詞語及上下文邊界 }
+    ExpressionAnnotation:
+      allOf:
+        - $ref: '#/components/schemas/AnnotationAnchor'
+        - type: object
+          required: [scope]
+          properties:
+            scope: { const: expression }
+            source: { const: text }
+            original: { pattern: '\S' }
+          if:
+            properties:
+              op: { const: set }
+            required: [op]
+          then:
+            required: [expression]
+            properties:
+              expression: { $ref: '#/components/schemas/CastExpression' }
+    PauseAnnotation:
+      allOf:
+        - $ref: '#/components/schemas/AnnotationAnchor'
+        - type: object
+          required: [scope, apply_to]
+          properties:
+            scope: { const: pause }
+            apply_to: { type: string, enum: [book, occurrence] }
+            original: { minLength: 1, maxLength: 240, pattern: '^\p{Unified_Ideograph}+$', description: 純漢字，須位於完整詞語邊界；book 規則至少兩個 Unicode 碼點 }
+            pinyin: false
+            replacement: false
+            context: false
+          if:
+            properties:
+              op: { const: set }
+            required: [op]
+          then:
+            properties:
+              pause_after_ms: { $ref: '#/components/schemas/PauseDuration' }
+            required: [pause_after_ms]
+          else:
+            properties:
+              pause_after_ms: false
+        - if:
+            properties:
+              apply_to: { const: book }
+          then:
+            properties:
+              original: { minLength: 2 }
+    AnnotationsInput:
+      allOf:
+        - $ref: '#/components/schemas/ReadingBase'
+        - type: object
+          required: [expected_draft_id, operations]
+          properties:
+            expected_draft_id:
+              anyOf:
+                - $ref: '#/components/schemas/ReadingId'
+                - type: 'null'
+            operations:
+              type: array
+              minItems: 1
+              items:
+                oneOf:
+                  - $ref: '#/components/schemas/PronunciationAnnotation'
+                  - $ref: '#/components/schemas/ExpressionAnnotation'
+                  - $ref: '#/components/schemas/PauseAnnotation'
+      unevaluatedProperties: false
+    ChapterRange:
+      type: object
+      required: [start, end]
+      properties:
+        start: { $ref: '#/components/schemas/CastPositiveInteger', description: 起始章序號（含） }
+        end: { $ref: '#/components/schemas/CastPositiveInteger', description: 結束章序號（含），不得小於 start 或超出書籍章節範圍 }
+    DiffInput:
+      allOf:
+        - $ref: '#/components/schemas/ReadingBase'
+        - $ref: '#/components/schemas/ChapterRange'
+        - type: object
+          required: [draft_id, purpose]
+          properties:
+            draft_id: { type: [string, 'null'] }
+            purpose: { type: string, enum: [migrate, regenerate], description: 遷移可復用的錄音或強制重錄選中片段 }
+            character_id:
+              description: 省略選擇所有角色，null 選擇旁白，字串選擇指定角色
+              anyOf:
+                - $ref: '#/components/schemas/ReadingId'
+                - type: 'null'
+      unevaluatedProperties: false
+    CastUnitEstimate:
+      type: object
+      required: [unit, min, max, incomplete]
+      properties:
+        unit: { type: string, description: 供應商計量單位或幣別 }
+        min: { type: number, minimum: 0, description: 可估算的候選下界之和 }
+        max: { type: number, minimum: 0, description: 可估算的候選上界之和 }
+        incomplete: { type: boolean, description: 此單位存在缺失估算的候選 }
+    ChapterDiff:
+      type: object
+      required: [chapter_ordinal, reuse, replace, missing, retire, chars, estimates, unknown_estimates]
+      properties:
+        chapter_ordinal: { $ref: '#/components/schemas/CastPositiveInteger' }
+        reuse: { $ref: '#/components/schemas/CastNonnegativeInteger', description: 可保留的既有片段數 }
+        replace: { $ref: '#/components/schemas/CastNonnegativeInteger', description: 須重錄的既有片段數 }
+        missing: { $ref: '#/components/schemas/CastNonnegativeInteger', description: 須生成的新片段數 }
+        retire: { $ref: '#/components/schemas/CastNonnegativeInteger', description: 新計劃不再引用的舊片段數 }
+        chars: { $ref: '#/components/schemas/CastNonnegativeInteger', description: 須合成的原文 Unicode 碼點數 }
+        estimates:
+          type: array
+          items: { $ref: '#/components/schemas/CastUnitEstimate' }
+        unknown_estimates: { $ref: '#/components/schemas/CastNonnegativeInteger', description: 缺少可靠計費估算的片段數 }
+    DiffIdentity:
+      type: object
+      required: [diff_id, expires_at]
+      properties:
+        diff_id: { type: string, format: uuid }
+        expires_at: { type: integer, description: 預覽到期時間（Unix 毫秒） }
+    ReadingDiff:
+      allOf:
+        - $ref: '#/components/schemas/DiffIdentity'
+        - type: object
+          required: [chapters, estimated_chars, unresolved_count]
+          properties:
+            chapters:
+              type: array
+              minItems: 1
+              items: { $ref: '#/components/schemas/ChapterDiff' }
+            estimated_chars: { $ref: '#/components/schemas/CastNonnegativeInteger', description: 各章 chars 之和 }
+            unresolved_count: { $ref: '#/components/schemas/CastNonnegativeInteger', description: 待合成片段中預估無法落實的讀音標註數 }
+    AnalyzeInput:
+      allOf:
+        - $ref: '#/components/schemas/ReadingBase'
+        - $ref: '#/components/schemas/ChapterRange'
+        - type: object
+          required: [request_id]
+          properties:
+            request_id: { $ref: '#/components/schemas/RequestId' }
+      unevaluatedProperties: false
+    ReadingJobAction:
+      type: string
+      enum: [pause, resume, cancel, retry]
+    ReadingJob:
+      type: object
+      required: [id, book_id, status, completed, total, error, retry_at, retry_count, model_id, actions]
+      properties:
+        id: { type: string, format: uuid }
+        book_id: { type: string }
+        status: { type: string, enum: [queued, running, paused, waiting_quota, ready, failed, canceled] }
+        completed: { $ref: '#/components/schemas/CastNonnegativeInteger', description: 已處理章數 }
+        total: { $ref: '#/components/schemas/CastNonnegativeInteger', description: 本任務範圍內章數 }
+        error: { type: [string, 'null'], description: 任務公開的等待或失敗原因 }
+        retry_at: { type: [string, 'null'], format: date-time }
+        retry_count: { $ref: '#/components/schemas/CastNonnegativeInteger' }
+        model_id: { type: [string, 'null'], description: 最近實際請求的模型 ID，尚未請求時為 null }
+        actions:
+          type: array
+          items: { $ref: '#/components/schemas/ReadingJobAction' }
+    QueuedJob:
+      type: object
+      required: [job_id]
+      properties:
+        job_id: { type: string, format: uuid }
+    OptionalJob:
+      type: object
+      required: [job_id]
+      properties:
+        job_id: { type: [string, 'null'], format: uuid }
+      additionalProperties: false
+    RollbackInput:
+      allOf:
+        - $ref: '#/components/schemas/ReadingBase'
+        - type: object
+          required: [request_id, confirm, expected_generation, chapter_ordinal, plan_revision_id, manifest_id]
+          properties:
+            request_id: { $ref: '#/components/schemas/RequestId' }
+            confirm: { const: true }
+            expected_generation: { $ref: '#/components/schemas/CastPositiveInteger' }
+            chapter_ordinal: { $ref: '#/components/schemas/CastPositiveInteger' }
+            plan_revision_id: { $ref: '#/components/schemas/ReadingId' }
+            manifest_id:
+              anyOf:
+                - $ref: '#/components/schemas/ReadingId'
+                - type: 'null'
+      unevaluatedProperties: false
+    CastFallback:
+      type: string
+      enum: [sentence, hold]
+      description: sentence 允許在句界切換音色，hold 在本章收聽過程中保持已選定的角色音色
+    CastAssignment:
+      type: object
+      required: [character_id, voice_id]
+      properties:
+        character_id: { $ref: '#/components/schemas/CastId' }
+        voice_id:
+          description: 站內音色或群組 ID，null 表示使用旁白音色
+          anyOf:
+            - $ref: '#/components/schemas/CastId'
+            - type: 'null'
+      additionalProperties: false
+    CastDraft:
+      type: object
+      required: [content_version, analysis_revision_id, narration_voice_id, fallback]
+      properties:
+        content_version: { $ref: '#/components/schemas/CastPositiveInteger' }
+        analysis_revision_id: { $ref: '#/components/schemas/CastId' }
+        narration_voice_id: { $ref: '#/components/schemas/CastId' }
+        fallback: { $ref: '#/components/schemas/CastFallback' }
+        assignments:
+          type: array
+          description: 角色 ID 不可重複，未綁定的角色使用旁白音色
+          items: { $ref: '#/components/schemas/CastAssignment' }
+    SaveCastInput:
+      allOf:
+        - $ref: '#/components/schemas/CastDraft'
+        - type: object
+          properties:
+            publish: { type: boolean, default: false }
+            assignments: { default: [] }
+      unevaluatedProperties: false
+    CastRevision:
+      allOf:
+        - $ref: '#/components/schemas/CastDraft'
+        - type: object
+          required: [id, assignments, updated_at, stale_reason]
+          properties:
+            id: { type: string, format: uuid }
+            updated_at: { type: string, format: date-time }
+            stale_reason: { type: [string, 'null'], enum: [content_changed, analysis_changed, null] }
+    CastUnavailable:
+      type: [string, 'null']
+      enum: [content_changed, analysis_changed, analysis_not_published, chapter_analysis_pending, chapter_cast_pending, cast_not_published, voice_unavailable, null]
+      description: 未就緒的領域原因，null 表示就緒
+    CastEvidence:
+      allOf:
+        - $ref: '#/components/schemas/TextRange'
+        - type: object
+          required: [chapterId, paragraphIndex, endParagraphIndex, quote]
+          properties:
+            chapterId: { type: string }
+            paragraphIndex: { $ref: '#/components/schemas/CastNonnegativeInteger', description: 正文非空段落的起始索引（從 0 開始） }
+            endParagraphIndex: { $ref: '#/components/schemas/CastNonnegativeInteger', description: 正文非空段落的結束索引（含） }
+            quote: { type: string, description: 正文中的證據引文 }
+    CastCharacter:
+      type: object
+      required: [id, name, aliases, gender, age, personality, confidence, evidence]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        aliases:
+          type: array
+          items: { type: string }
+        gender: { type: [string, 'null'], description: 分析結果的性別資訊 }
+        age: { type: [string, number, 'null'], minimum: 0, description: 分析結果的年齡資訊 }
+        personality:
+          type: array
+          items: { type: string }
+        confidence: { type: [number, 'null'], minimum: 0, maximum: 1 }
+        evidence:
+          type: array
+          description: 已完成分析的章節證據
+          items: { $ref: '#/components/schemas/CastEvidence' }
+    CastVoiceOption:
+      type: object
+      required: [id, label, kind, language, provider]
+      properties:
+        id: { type: string, description: 站內音色或群組 ID }
+        label: { type: string }
+        kind: { type: string, enum: [voice, group] }
+        language: { type: string }
+        gender: { type: string, enum: [male, female, neutral, unknown] }
+        provider: { type: string, description: 供應商種類，群組為 group }
+    CastChapter:
+      type: object
+      required: [chapter_ordinal, analysis_ready, ready, reason]
+      properties:
+        chapter_ordinal: { $ref: '#/components/schemas/CastPositiveInteger' }
+        analysis_ready: { type: boolean }
+        ready: { type: boolean }
+        reason: { $ref: '#/components/schemas/CastUnavailable' }
+    CastAdmin:
+      type: object
+      required: [book_id, content_version, analysis_revision_id, cast_revision_id, ready, reason, characters, analyzed_chapters, chapter_results, voice_options]
+      properties:
+        book_id: { type: string }
+        content_version: { $ref: '#/components/schemas/CastPositiveInteger' }
+        analysis_revision_id: { type: [string, 'null'] }
+        cast_revision_id: { type: [string, 'null'], description: ready 為 true 時的發布版 ID，未就緒時為 null }
+        ready: { type: boolean }
+        reason: { $ref: '#/components/schemas/CastUnavailable' }
+        role_source:
+          type: object
+          required: [jobId, baseRevisionId]
+          properties:
+            jobId: { type: string }
+            baseRevisionId: { type: [string, 'null'] }
+          description: 目前人物分析的來源任務及基礎發布修訂，存在來源時提供
+        characters:
+          type: array
+          items: { $ref: '#/components/schemas/CastCharacter' }
+        analyzed_chapters:
+          type: array
+          items: { $ref: '#/components/schemas/CastPositiveInteger' }
+        chapter_results:
+          type: array
+          items: { $ref: '#/components/schemas/CastChapter' }
+        voice_options:
+          type: array
+          description: 可分配且有允許傳送本書的路由候選之音色及啟用群組
+          items: { $ref: '#/components/schemas/CastVoiceOption' }
+        published: { $ref: '#/components/schemas/CastRevision', description: 已存在的發布版，可能已過時 }
+        draft: { $ref: '#/components/schemas/CastRevision', description: 已存在的草稿，可能已過時 }
+    CastWithAudioStatus:
+      allOf:
+        - $ref: '#/components/schemas/CastAdmin'
+        - type: object
+          required: [outdated_voice_roles]
+          properties:
+            outdated_voice_roles:
+              type: array
+              description: 目前相容發布版中繼承的錄音實際音色與角色綁定（含群組成員）不一致的角色，null 表示旁白
+              items: { type: [string, 'null'] }
+    CastReview:
+      allOf:
+        - $ref: '#/components/schemas/CastWithAudioStatus'
+        - type: object
+          required: [match_notes]
+          properties:
+            suggested:
+              allOf:
+                - $ref: '#/components/schemas/CastDraft'
+                - required: [assignments]
+              description: 可形成有效旁白選擇時提供的配音配置建議
+            match_notes:
+              type: array
+              items:
+                type: object
+                required: [character_id, reasons]
+                properties:
+                  character_id: { type: string }
+                  reasons:
+                    type: array
+                    items: { type: string }
+    BindingInput:
+      type: object
+      required: [content_version, analysis_revision_id, expected_revision_id, character_id, voice_id]
+      properties:
+        content_version: { $ref: '#/components/schemas/CastPositiveInteger' }
+        analysis_revision_id: { $ref: '#/components/schemas/CastId' }
+        expected_revision_id:
+          anyOf:
+            - $ref: '#/components/schemas/CastId'
+            - type: 'null'
+        character_id:
+          anyOf:
+            - $ref: '#/components/schemas/CastId'
+            - type: 'null'
+        voice_id:
+          anyOf:
+            - $ref: '#/components/schemas/CastId'
+            - type: 'null'
+      if:
+        properties:
+          character_id: { type: 'null' }
+      then:
+        properties:
+          voice_id: { $ref: '#/components/schemas/CastId' }
+      additionalProperties: false
+    CastPreviewSample:
+      type: object
+      required: [text, source]
+      properties:
+        text: { type: string, minLength: 1, maxLength: 120 }
+        source: { type: string, enum: [dialogue, narration, fallback] }
+    RoleRecordingsInput:
+      type: object
+      required: [expected_cast_revision_id, character_id, scope]
+      properties:
+        expected_cast_revision_id: { $ref: '#/components/schemas/CastId' }
+        character_id:
+          description: 指定角色，null 選擇旁白
+          anyOf:
+            - $ref: '#/components/schemas/CastId'
+            - type: 'null'
+        voice_id:
+          description: 省略保留目前綁定，null 表示使用旁白（僅非旁白角色可用）
+          anyOf:
+            - $ref: '#/components/schemas/CastId'
+            - type: 'null'
+        scope: { type: string, enum: [chapter, all] }
+        chapter_ordinal: { $ref: '#/components/schemas/CastPositiveInteger', description: 僅 chapter 範圍可指定，省略時按本人收聽位置 }
+      allOf:
+        - if:
+            properties:
+              scope: { const: all }
+          then:
+            properties:
+              chapter_ordinal: false
+        - if:
+            properties:
+              character_id: { type: 'null' }
+          then:
+            properties:
+              voice_id: { $ref: '#/components/schemas/CastId' }
+      additionalProperties: false
+    RoleRecordingsPreview:
+      allOf:
+        - $ref: '#/components/schemas/DiffIdentity'
+        - type: object
+          required: [chapter_count, segment_count, estimated_chars, estimates, unknown_estimates, same_voice_count]
+          properties:
+            chapter_count: { $ref: '#/components/schemas/CastNonnegativeInteger', description: 有選中既有錄音的章數 }
+            segment_count: { $ref: '#/components/schemas/CastNonnegativeInteger', description: 選中的既有錄音片段數 }
+            estimated_chars: { $ref: '#/components/schemas/CastNonnegativeInteger' }
+            estimates:
+              type: array
+              items: { $ref: '#/components/schemas/CastUnitEstimate' }
+            unknown_estimates: { $ref: '#/components/schemas/CastNonnegativeInteger' }
+            same_voice_count: { $ref: '#/components/schemas/CastNonnegativeInteger', description: 實際錄音音色已等於目標音色或群組成員的片段數 }
+    RoleRecordingsConfirmation:
+      type: object
+      required: [diff_id, confirm]
+      properties:
+        diff_id: { $ref: '#/components/schemas/CastId' }
+        confirm: { const: true }
+        confirm_same_voice: { type: boolean, description: same_voice_count 大於 0 時必須為 true }
+      additionalProperties: false
+    RoleRecordingsResult:
+      type: object
+      required: [job_id, cast_revision_id, binding_saved]
+      properties:
+        job_id: { type: string, format: uuid }
+        cast_revision_id: { type: string, description: 操作後的發布版 ID }
+        binding_saved: { type: boolean, description: 是否同時更新了全書角色音色綁定 }
+      additionalProperties: false
+    RangeRegenerationInput:
+      allOf:
+        - $ref: '#/components/schemas/ChapterRange'
+        - type: object
+          required: [expected_cast_revision_id, confirm]
+          properties:
+            expected_cast_revision_id: { type: string }
+            confirm: { const: true }
+            character_id: { type: [string, 'null'], description: 省略選擇全部，null 選擇旁白，字串選擇指定角色 }
+      unevaluatedProperties: false
+    RegenerateCastInput:
+      allOf:
+        - $ref: '#/components/schemas/ChapterRange'
+        - type: object
+          properties:
+            character_id:
+              description: 省略排除指定範圍的所有舊錄音繼承，null 選擇旁白，字串選擇指定角色
+              anyOf:
+                - $ref: '#/components/schemas/CastId'
+                - type: 'null'
+      unevaluatedProperties: false
+  parameters:
+    ReadingJobId:
+      name: jobId
+      in: path
+      required: true
+      description: 補充分析回傳的 job_id（URL-encoded），須屬於指定書籍
+      schema: { type: string }
+  headers:
+    TtsProvider:
+      required: true
+      description: 實際合成的供應商種類
+      schema: { type: string }
+    CastAudioLength:
+      required: true
+      schema: { type: integer, minimum: 1 }
+    CastNoStore:
+      required: true
+      schema: { type: string, const: no-store }
+    CastNoSniff:
+      required: true
+      schema: { type: string, const: nosniff }
+    CastRetryAfter:
+      description: 供應商或路由提供有效 retryAt 時回傳，距可重試時間的整秒數，最小為 0
+      schema: { type: integer, minimum: 0 }
+  responses:
+    CastAdminForbidden:
+      description: 目前帳號角色不足（forbidden），角色錄音及音頻任務再次校驗管理員資格時亦可回 admin_required
+      content:
+        application/json:
+          schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+    CastInvalidPath:
+      description: 路徑 URL 編碼不合法（bad_request）
+      content:
+        application/json:
+          schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+    CastBookNotFound:
+      description: 書籍不存在（book_not_found）
+      content:
+        application/json:
+          schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+    BookOrChapterNotFound:
+      description: 書籍或指定章節不存在（book_not_found、chapter_not_found）
+      content:
+        application/json:
+          schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+    ReadingJobNotFound:
+      description: 書籍不存在（book_not_found）或無此書的補充分析任務（job_not_found）
+      content:
+        application/json:
+          schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+    CastPreviewNotFound:
+      description: 書籍不存在（book_not_found；合成期間書籍遭刪除時為 not_found）或角色不在當前分析中（invalid_character）
+      content:
+        application/json:
+          schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+    InvalidReadingRequest:
+      description: JSON、路徑編碼或請求欄位、整數及原文錨點不合法（bad_request、invalid_request、invalid_anchor）
+      content:
+        application/json:
+          schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+    ReadingConflict:
+      description: 版本、草稿、審閱摘要或計劃已變更（diff_stale、content_changed、plan_changed），或閱讀檔版面與原文不符（layout_mismatch）
+      content:
+        application/json:
+          schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+    InvalidDiffRequest:
+      description: JSON、路徑、欄位、確認值或範圍不合法（bad_request、invalid_request、invalid_selection、invalid_anchor），或角色不存在（invalid_character）
+      content:
+        application/json:
+          schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+    DiffConflict:
+      description: 基礎版本、草稿、命令 ID 或差異依賴已變更，差異過期或不屬於本人（diff_stale）、計劃已變更（plan_changed）、版面不符（layout_mismatch）、章節分析未完成（chapter_analysis_pending）、選擇範圍與其他錄音有依賴（range_dependency）、已有重錄任務（regeneration_overlap）或儲存未齊（storage_incomplete），亦可能返回 content_changed、analysis_changed、cast_changed、cast_not_published、analysis_not_published
+      content:
+        application/json:
+          schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+    InvalidCastRequest:
+      description: JSON、路徑、配音欄位或範圍不合法（bad_request、invalid_cast），角色或音色不符合要求（invalid_character、invalid_voice）
+      content:
+        application/json:
+          schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+    CastConflict:
+      description: 正文、分析、配音草稿或發布版變更（content_changed、analysis_changed、draft_changed、cast_changed）、分析或配音未就緒（analysis_not_published、cast_not_published、chapter_analysis_pending）、音色不可用（voice_unavailable）或計劃變更（plan_changed）
+      content:
+        application/json:
+          schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+    InvalidRoleRequest:
+      description: JSON、路徑、選擇、角色、音色或錨點無效（bad_request、invalid_selection、invalid_character、invalid_voice、invalid_anchor）
+      content:
+        application/json:
+          schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+    RoleConflict:
+      description: 預覽過期、非原建立者或基礎依賴變動（diff_stale、plan_changed、cast_changed、draft_changed、analysis_changed、content_changed）、尚無有效發布（analysis_not_published、cast_not_published、voice_unavailable、chapter_analysis_pending）、缺少符合共享儲存許可的路由（voice_storage_disabled）、正有重錄或暫存清單（regeneration_overlap）、無可重錄錄音（no_recordings）、旁白未就緒（narrator_required）、範圍依賴衝突（range_dependency）、版面不符（layout_mismatch）或錄音未齊（storage_incomplete）
+      content:
+        application/json:
+          schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+    CastSaved:
+      description: 操作後的配音管理檢視，未就緒時仍可回傳草稿或過時的發布版
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/CastAdmin' }
+    CastWithAudioSaved:
+      description: 操作後的配音管理檢視及與目前角色綁定不一致的繼承錄音角色
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/CastWithAudioStatus' }
+    Unsplittable:
+      description: 章節內容或受保護標註無法安全切分成朗讀片段（unsplittable）
+      content:
+        application/json:
+          schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+    DiffUnprocessable:
+      description: 朗讀片段無法安全切分（unsplittable）或合成文字超出可用候選限制（speech_too_long）
+      content:
+        application/json:
+          schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+    AuditionUnprocessable:
+      description: 朗讀片段無法安全切分（unsplittable）、合成文字過長（speech_too_long）或供應商不支援讀音控制（pronunciation_unsupported）
+      headers:
+        Retry-After: { $ref: '#/components/headers/CastRetryAfter' }
+      content:
+        application/json:
+          schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+    CastSpeechUnprocessable:
+      description: 合成文字超過候選限制（speech_too_long）或供應商不支援讀音控制（pronunciation_unsupported）
+      headers:
+        Retry-After: { $ref: '#/components/headers/CastRetryAfter' }
+      content:
+        application/json:
+          schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+    SpeechLimited:
+      description: 語音供應商或個人用量配額、請求頻率限制（quota、rate_limit）
+      headers:
+        Retry-After: { $ref: '#/components/headers/CastRetryAfter' }
+      content:
+        application/json:
+          schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+    CastSpeechUnavailable:
+      description: 未設定托管 TTS（service_unavailable）、無可用候選或容量不足（no_candidate、capacity），或供應商失敗（例如 auth、unavailable、timeout、invalid_output、invalid_input、invalid_request、voice_unavailable、model_unavailable）
+      headers:
+        Retry-After: { $ref: '#/components/headers/CastRetryAfter' }
+      content:
+        application/json:
+          schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+    CastStorageDisabled:
+      description: 共享音頻儲存或所需錄音任務流程未啟用（storage_disabled）
+      content:
+        application/json:
+          schema: { $ref: '../openapi.yaml#/components/schemas/Error' }

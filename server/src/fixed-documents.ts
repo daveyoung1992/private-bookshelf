@@ -1,6 +1,6 @@
 import { fileURLToPath } from 'node:url';
 import type { Canvas, SKRSContext2D } from '@napi-rs/canvas';
-import type { PDFPageProxy, TextContent } from 'pdfjs-dist';
+import type { PDFPageProxy } from 'pdfjs-dist';
 import { bookCoverType, MAX_COVER_BYTES } from './book-covers.ts';
 import type { ConvertedBook } from './converted-book.ts';
 import { readDocumentZip } from './epub-zip.ts';
@@ -118,6 +118,7 @@ function readCbz(bytes: Buffer): ConvertedBook {
 }
 
 async function readPdfText(page: PDFPageProxy): Promise<string> {
+  type TextContent = Awaited<ReturnType<PDFPageProxy['getTextContent']>>;
   const reader = (page.streamTextContent() as ReadableStream<TextContent>).getReader();
   const parts: string[] = [];
   let length = 0;

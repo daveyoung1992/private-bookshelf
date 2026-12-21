@@ -20,12 +20,15 @@
 
 接口清单、OpenAPI 文档、路由测试与协作说明改编自 youngwawapro 的 PR #6–#9（`feb0117`、`9c5e2cf`、`d321a14`、`958fde3`）。
 
-## 服务端文档转换与契约测试
+## 服务端文档转换、类型检查与契约测试
 
 npm 安装版本及传递依赖见 [server/package-lock.json](server/package-lock.json)。发行时随依赖保留各包许可文件。
 
 | 来源 | 版本 | 许可 | 版权 |
 | --- | --- | --- | --- |
+| [TypeScript](https://github.com/microsoft/TypeScript)（仅开发） | 5.9.3 | Apache-2.0 | Microsoft Corporation |
+| [@types/node、@types/jsdom](https://github.com/DefinitelyTyped/DefinitelyTyped)（仅开发） | 24.19.5、30.0.0 | MIT | Microsoft Corporation |
+| [Ajv](https://github.com/ajv-validator/ajv)（仅测试） | 8.20.0 | MIT | Copyright (c) 2015–2021 Evgeny Poberezkin |
 | [yaml](https://github.com/eemeli/yaml)（仅测试） | 2.9.0 | ISC | Eemeli Aro |
 | [jsdom](https://github.com/jsdom/jsdom) | 31.3.0 | MIT | Elijah Insua and jsdom contributors |
 | [marked](https://github.com/markedjs/marked) | 18.4.2 | MIT | Christopher Jeffrey and Marked contributors |

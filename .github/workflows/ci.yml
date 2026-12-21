@@ -22,6 +22,9 @@ jobs:
           node-version: '24'
       - run: npm ci --ignore-scripts
         working-directory: server
+      - name: Typecheck server sources
+        working-directory: server
+        run: npm run typecheck
       - name: Run node:test suite
         working-directory: server
         run: node --test test/*.test.ts

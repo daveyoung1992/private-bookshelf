@@ -16,7 +16,7 @@ export function hashPassword(password: string, salt = randomBytesHex()): string 
   return `scrypt$${salt}$${scryptSync(password, salt, 64).toString("hex")}`;
 }
 
-const scryptAsync = promisify(scrypt);
+const scryptAsync = promisify<string, string, number, Buffer>(scrypt);
 
 export async function verifyPassword(password: string, stored?: string): Promise<boolean> {
   const parts = stored?.split("$") ?? [];

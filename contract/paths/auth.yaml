@@ -3,6 +3,7 @@
 
 /api/health:
   get:
+    operationId: getHealth
     tags: [system]
     summary: 存活檢查（公開）
     security: []
@@ -31,6 +32,7 @@
 
 /api/capabilities:
   get:
+    operationId: getCapabilities
     tags: [system]
     summary: 能力旗標（公開）
     security: []
@@ -65,6 +67,7 @@
 
 /api/auth/login:
   post:
+    operationId: postAuthLogin
     tags: [auth]
     summary: 登入，換取 access + refresh token 對
     description: |
@@ -123,6 +126,7 @@
 
 /api/auth/refresh:
   post:
+    operationId: postAuthRefresh
     tags: [auth]
     summary: 以 refresh token 輪換 token 對
     description: |
@@ -165,6 +169,7 @@
 
 /api/auth/logout:
   post:
+    operationId: postAuthLogout
     tags: [auth]
     summary: 撤銷登入族
     description: |

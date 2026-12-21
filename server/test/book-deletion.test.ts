@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { backup, DatabaseSync } from 'node:sqlite';
+import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { createBook, createUser, parseUserInput, updateBook } from '../src/admin.ts';
 import { ReadingFileGc } from '../src/reading-file-gc.ts';
@@ -43,7 +43,8 @@ test('startup removes both legacy cast suggestion cache schemas and preserves bo
   for (const withBookId of [false, true]) {
     await t.test(withBookId ? 'cache with book_id' : 'cache before book_id migration', async (sub) => {
       const file = join(directory, withBookId ? 'indexed.db' : 'legacy.db');
-      await backup(db, file);
+      // Keep background callbacks off the shared connection during the fixture copy.
+      db.prepare('VACUUM INTO ?').run(file);
       const previous = new DatabaseSync(file);
       try {
         previous.exec(`CREATE TABLE ai_cast_suggestions (key TEXT PRIMARY KEY, state TEXT NOT NULL,

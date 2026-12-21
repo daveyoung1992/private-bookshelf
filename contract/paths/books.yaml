@@ -3,6 +3,7 @@
 
 /api/books:
   get:
+    operationId: getBooks
     tags: [books]
     summary: 列出目前使用者可見的書
     responses:
@@ -21,6 +22,7 @@
 
 /api/books/{bookId}:
   get:
+    operationId: getBooksByBookId
     tags: [books]
     summary: 書籍詳情
     parameters:
@@ -44,6 +46,7 @@
 
 /api/books/{bookId}/chapters:
   get:
+    operationId: getBooksByBookIdChapters
     tags: [books]
     summary: 章節摘要列表
     parameters:
@@ -65,6 +68,7 @@
 
 /api/books/{bookId}/chapters/{ordinal}:
   get:
+    operationId: getBooksByBookIdChaptersByOrdinal
     tags: [books]
     summary: 單章全文
     parameters:
@@ -106,6 +110,7 @@
 
 /api/books/{bookId}/cover:
   get:
+    operationId: getBooksByBookIdCover
     tags: [books]
     summary: 書封面（二進制）
     parameters:
@@ -121,6 +126,7 @@
 
 /api/books/{bookId}/file:
   get:
+    operationId: getBooksByBookIdFile
     tags: [books]
     summary: 下載 EPUB 閱讀檔（二進制）
     parameters:
@@ -147,6 +153,7 @@
 
 /api/books/{bookId}/speech-plan:
   post:
+    operationId: postBooksByBookIdSpeechPlan
     tags: [books]
     summary: 依錨點建立單人聲 speech plan
     description: |
@@ -206,6 +213,7 @@
 
 /api/books/{bookId}/cast/prepare:
   get:
+    operationId: getBooksByBookIdCastPrepare
     tags: [books]
     summary: 查詢章節 cast 是否就緒
     parameters:
@@ -228,6 +236,7 @@
       '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
       '404': { $ref: '../openapi.yaml#/components/responses/NotFound' }
   post:
+    operationId: postBooksByBookIdCastPrepare
     tags: [books]
     summary: 準備/查詢章節 cast（帶用戶上下文）
     parameters:
@@ -258,6 +267,7 @@
 
 /api/books/{bookId}/book-cast:
   get:
+    operationId: getBooksByBookIdBookCast
     tags: [books]
     summary: book-cast 播放可用狀態
     parameters:
@@ -273,6 +283,7 @@
 
 /api/books/{bookId}/book-cast/activity:
   post:
+    operationId: postBooksByBookIdBookCastActivity
     tags: [books]
     summary: 上報 book-cast 播放 activity
     description: 有效播放計劃租約下，帶 sequence 的上報會計入收聽進度。
@@ -327,6 +338,7 @@
 
 /api/books/{bookId}/book-cast/plan:
   post:
+    operationId: postBooksByBookIdBookCastPlan
     tags: [books]
     summary: 建立 book-cast 播放計劃
     description: |
@@ -369,6 +381,7 @@
 
 /api/books/{bookId}/book-cast/speak:
   post:
+    operationId: postBooksByBookIdBookCastSpeak
     tags: [books]
     summary: book-cast 合成/播放（永不自動重試）
     description: 依座標回傳單一片段的音頻。客戶端永不自動重試，避免重複計費。
@@ -426,6 +439,7 @@
 
 /api/books/{bookId}/book-cast/available-audio:
   get:
+    operationId: getBooksByBookIdBookCastAvailableAudio
     tags: [books]
     summary: 查詢可用 book-cast 音頻
     description: 僅查詢共享錄音庫存。帶查詢字串回 400。
@@ -464,6 +478,7 @@
 
 /api/me/books/{bookId}/open:
   get:
+    operationId: getMeBooksByBookIdOpen
     tags: [me]
     summary: 開書快照
     parameters:
@@ -493,6 +508,7 @@
 
 /api/me/books/{bookId}/resume:
   get:
+    operationId: getMeBooksByBookIdResume
     tags: [me]
     summary: 續讀位置
     parameters:
@@ -514,6 +530,7 @@
 
 /api/me/books/{bookId}/progress:
   get:
+    operationId: getMeBooksByBookIdProgress
     tags: [me]
     summary: 個人閱讀進度
     parameters:
@@ -534,6 +551,7 @@
       '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
       '404': { $ref: '../openapi.yaml#/components/responses/NotFound' }
   put:
+    operationId: putMeBooksByBookIdProgress
     tags: [me]
     summary: 保存個人閱讀進度
     parameters:
@@ -563,6 +581,7 @@
 
 /api/me/books/{bookId}/reader-state:
   get:
+    operationId: getMeBooksByBookIdReaderState
     tags: [me]
     summary: 個人 reader state
     parameters:
@@ -589,6 +608,7 @@
       '404': { $ref: '../openapi.yaml#/components/responses/NotFound' }
       '409': { $ref: '../openapi.yaml#/components/responses/Conflict' }
   put:
+    operationId: putMeBooksByBookIdReaderState
     tags: [me]
     summary: 更新 reader state delta
     description: |

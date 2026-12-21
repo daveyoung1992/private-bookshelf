@@ -1,0 +1,1596 @@
+# 托管音色、合成、標籤、帳戶、音色群組與用量。由 openapi.yaml 引用各 path item。
+
+/api/voices:
+  get:
+    operationId: getVoices
+    tags: [tts]
+    summary: 讀取登入使用者可選的音色目錄
+    description: 僅包含啟用帳戶的 public 音色及 enabled 且 listed 的群組。群組沒有可用成員時仍可列出，enabled 為 false。目錄不包含供應商連線或原始音色識別碼。
+    parameters:
+      - name: lang
+        in: query
+        description: 不區分大小寫的語言前綴比對，空值不篩選
+        schema: { type: string }
+      - name: gender
+        in: query
+        description: 精確比對，空值不篩選，未知值回空陣列
+        schema: { type: string }
+      - name: provider
+        in: query
+        description: 精確比對供應商或 group，空值不篩選，未知值回空陣列
+        schema: { type: string }
+    responses:
+      '200':
+        description: 淨化後的目錄及預設合成格式
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [voices, default_format]
+              properties:
+                voices:
+                  type: array
+                  items: { $ref: '#/components/schemas/PublicVoice' }
+                default_format: { const: riff-24khz-16bit-mono-pcm }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+/api/tts/speak:
+  post:
+    operationId: postTtsSpeak
+    tags: [tts]
+    summary: 緩衝式單音色或群組語音合成
+    description: |
+      接受直接文字或章節錨點。帶 book_id 時檢查當前書籍 ACL 及正文版本，每次供應商派發及交付前再驗證登入與書籍權限。
+      直接文字上限 2000 Unicode code points（先 trim）。錨點按 UTF-16 取原文，最多 2000 code points。實際音色與渲染限制可能更小。
+      錨點模式固定使用預設 WAV，帶 playback_id 時須同時提供 plan_revision_id 並符合已開啟的單人聲計劃。兩種模式均計入個人用量（含無書籍的試聽）。客戶端永不自動重發。
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            oneOf:
+              - $ref: '#/components/schemas/TextSpeechInput'
+              - $ref: '#/components/schemas/AnchoredSpeechInput'
+    responses:
+      '200':
+        description: 完整音頻，格式由請求與音色決定，預設為 24 kHz 單聲道 PCM16 WAV
+        headers:
+          X-TTS-Provider: { $ref: '#/components/headers/AudioProvider' }
+          Content-Length: { $ref: '#/components/headers/TtsAudioLength' }
+          Cache-Control: { $ref: '#/components/headers/TtsNoStore' }
+          X-Content-Type-Options: { $ref: '#/components/headers/TtsNoSniff' }
+          X-PBS-Delivery-Id: { $ref: '#/components/headers/DeliveryId' }
+        content:
+          audio/x-wav:
+            schema: { type: string, format: binary }
+          audio/mpeg:
+            schema: { type: string, format: binary }
+          'audio/webm; codec=opus':
+            schema: { type: string, format: binary }
+          'audio/ogg; codecs=opus; rate=16000':
+            schema: { type: string, format: binary }
+          'audio/ogg; codecs=opus; rate=24000':
+            schema: { type: string, format: binary }
+          'audio/ogg; codecs=opus; rate=48000':
+            schema: { type: string, format: binary }
+      '400': { $ref: '#/components/responses/SpeechBadRequest' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '404': { $ref: '#/components/responses/SpeechNotFound' }
+      '409': { $ref: '#/components/responses/SpeechConflict' }
+      '413': { $ref: '../openapi.yaml#/components/responses/BodyTooLarge' }
+      '422': { $ref: '#/components/responses/TtsSpeechUnprocessable' }
+      '429': { $ref: '#/components/responses/SpeechLimit' }
+      '503': { $ref: '#/components/responses/TtsSpeechUnavailable' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+/api/tts/stream:
+  post:
+    operationId: postTtsStream
+    tags: [tts]
+    summary: 串流單音色 PCM 合成
+    description: |
+      只接受章節錨點（最多 240 Unicode code points），且只能使用可公開直接選取的 Azure 音色（目錄 stream_format 為 pcm_s16le_24000_mono）。
+      與 speak 相同的書籍 ACL、正文版本、計劃與個人用量校驗。傳輸開始前、每次讀取上游資料後（寫出前）及 EOF 時重新驗證；開始傳輸後故障或撤權會中斷連線。客戶端永不自動重發。
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/StreamingSpeechInput' }
+    responses:
+      '200':
+        description: 無容器標頭的 24 kHz 單聲道 little-endian signed PCM16 位元組流，長度未知，最多 16 MiB，成功結束時總位元組數為正偶數
+        headers:
+          X-PBS-Audio-Format: { required: true, schema: { const: pcm_s16le_24000_mono } }
+          X-Accel-Buffering: { required: true, schema: { const: 'no' } }
+          Cache-Control: { $ref: '#/components/headers/TtsNoStore' }
+          X-TTS-Provider: { required: true, schema: { const: azure } }
+          X-PBS-Delivery-Id: { $ref: '#/components/headers/DeliveryId' }
+        content:
+          application/octet-stream:
+            schema: { type: string, format: binary }
+      '400': { $ref: '#/components/responses/SpeechBadRequest' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '404': { $ref: '#/components/responses/SpeechNotFound' }
+      '409': { $ref: '#/components/responses/SpeechConflict' }
+      '413': { $ref: '../openapi.yaml#/components/responses/BodyTooLarge' }
+      '422': { $ref: '#/components/responses/TtsSpeechUnprocessable' }
+      '429': { $ref: '#/components/responses/SpeechLimit' }
+      '503': { $ref: '#/components/responses/TtsSpeechUnavailable' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+/api/tts/usage:
+  get:
+    operationId: getTtsUsage
+    tags: [tts]
+    summary: 管理員讀取個人 TTS 用量報告
+    description: 需 admin 角色。usage 永遠包含所有月份的個人成功合成用量，month 僅篩選 summary。讀取記錄審計。
+    parameters:
+      - name: month
+        in: query
+        description: 精確月份比對（YYYY-MM），空值或省略為全部月份，其他非空值照常查詢
+        schema: { type: string }
+    responses:
+      '200':
+        description: 個人用量明細及彙總
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PersonalUsageReport' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/TtsAdminForbidden' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+/api/admin/tts/impact:
+  post:
+    operationId: postAdminTtsImpact
+    tags: [admin]
+    summary: 預覽音色設定變更的影響
+    description: 需 admin 角色。以同一 SQLite 讀取快照試算停用帳戶、音色可見性或群組變更與刪除對候選、讀者目錄及已發布和草稿配音綁定的影響，不寫入設定、不派發合成。
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ImpactInput' }
+    responses:
+      '200':
+        description: 受影響的群組與綁定各最多 50 筆，計數涵蓋全部受影響項目
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ImpactReport' }
+      '400': { $ref: '#/components/responses/InvalidSettings' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/TtsAdminForbidden' }
+      '404': { $ref: '#/components/responses/SettingsNotFound' }
+      '413': { $ref: '../openapi.yaml#/components/responses/BodyTooLarge' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+/api/admin/tts/tags:
+  get:
+    operationId: getAdminTtsTags
+    tags: [admin]
+    summary: 查詢目標的音色標籤綁定
+    description: 需 admin 角色。角色目標須提供書籍及當前分析修訂識別碼，使用管理檢視。查詢僅接受相應目標的欄位，非角色目標不可帶 book_id 或 analysis_revision_id。
+    parameters:
+      - name: kind
+        in: query
+        required: true
+        schema: { type: string, enum: [account, voice, group, character] }
+      - name: id
+        in: query
+        required: true
+        schema: { $ref: '#/components/schemas/TagTargetId' }
+      - name: book_id
+        in: query
+        description: kind=character 時必填
+        schema: { $ref: '#/components/schemas/TagTargetId' }
+      - name: analysis_revision_id
+        in: query
+        description: kind=character 時必填，須為當前分析修訂
+        schema: { $ref: '#/components/schemas/TagTargetId' }
+    responses:
+      '200': { $ref: '#/components/responses/TagBindings' }
+      '400': { $ref: '#/components/responses/InvalidTag' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/TtsAdminForbidden' }
+      '404': { $ref: '#/components/responses/TagNotFound' }
+      '409': { $ref: '#/components/responses/StaleTag' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+  post:
+    operationId: postAdminTtsTags
+    tags: [admin]
+    summary: 解析已知標籤、建立標籤或登記同義名稱
+    description: 需 admin 角色，返回前重新驗證管理員身份。名稱正規化後先查既有名稱，未知名稱可由服務端 AI 分類並判定嚴格同義，無可用判斷時建立其他類別標籤。寫入審計。
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [name]
+            additionalProperties: false
+            properties:
+              name:
+                type: string
+                minLength: 1
+                maxLength: 128
+                description: 原始名稱最多 128 UTF-16 單元，拒絕控制及 Unicode 其他類字元、段落及行分隔符。NFKC、trim 並合併空白後為 1–32 code points，首字為字母或數字，其餘可含字母、組合符號、數字、空格、底線、中點及連字號
+    responses:
+      '200': { $ref: '#/components/responses/VoiceTag' }
+      '400': { $ref: '#/components/responses/InvalidTag' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/TtsAdminForbidden' }
+      '413': { $ref: '../openapi.yaml#/components/responses/BodyTooLarge' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+  put:
+    operationId: putAdminTtsTags
+    tags: [admin]
+    summary: 設定標籤是否為必要匹配條件
+    description: 需 admin 角色。性別標籤固定為 required，不能取消。寫入審計。
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [id, required]
+            additionalProperties: false
+            properties:
+              id: { type: string, pattern: '^[a-z0-9-]{1,64}$' }
+              required: { type: boolean }
+    responses:
+      '200': { $ref: '#/components/responses/VoiceTag' }
+      '400': { $ref: '#/components/responses/InvalidTag' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/TtsAdminForbidden' }
+      '409': { $ref: '#/components/responses/StaleTag' }
+      '413': { $ref: '../openapi.yaml#/components/responses/BodyTooLarge' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+/api/admin/tts/tags/bindings:
+  put:
+    operationId: putAdminTtsTagsBindings
+    tags: [admin]
+    summary: 以當前修訂保存標籤綁定
+    description: 需 admin 角色。以 added、removed 完整取代目標的自訂增減集合。兩者須互斥，帳戶不可新增性別或年齡標籤，其他目標每類最多新增一個性別及年齡標籤。交易內校驗 revision 並回傳新修訂。寫入審計。
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/TagBindingInput' }
+    responses:
+      '200': { $ref: '#/components/responses/TagBindings' }
+      '400': { $ref: '#/components/responses/InvalidTag' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/TtsAdminForbidden' }
+      '404': { $ref: '#/components/responses/TagNotFound' }
+      '409': { $ref: '#/components/responses/StaleTag' }
+      '413': { $ref: '../openapi.yaml#/components/responses/BodyTooLarge' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+/api/admin/tts/accounts:
+  get:
+    operationId: getAdminTtsAccounts
+    tags: [admin]
+    summary: 列出托管 TTS 帳戶和音色
+    description: 需 admin 角色。包含停用帳戶與各種可見性的音色。managed 表示是否配置托管目錄或已建立帳戶。
+    responses:
+      '200':
+        description: 淨化後的帳戶清單
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [managed, accounts]
+              properties:
+                managed: { type: boolean }
+                accounts:
+                  type: array
+                  items: { $ref: '#/components/schemas/TtsAccount' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/TtsAdminForbidden' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+  post:
+    operationId: postAdminTtsAccounts
+    tags: [admin]
+    summary: 建立 TTS 帳戶
+    description: 需 admin 角色及可用的服務端配置儲存。建立後預設啟用，可從空目錄開始。依供應商驗證連線、憑據及計費設定。寫入審計。
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/CreateAccountInput' }
+    responses:
+      '201': { $ref: '#/components/responses/TtsAccountConfig' }
+      '400': { $ref: '#/components/responses/InvalidSettings' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/TtsAdminForbidden' }
+      '404': { $ref: '#/components/responses/SettingsNotFound' }
+      '413': { $ref: '../openapi.yaml#/components/responses/BodyTooLarge' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+/api/admin/tts/accounts/{accountId}/config:
+  parameters:
+    - $ref: '#/components/parameters/TtsAccountId'
+  get:
+    operationId: getAdminTtsAccountsByAccountIdConfig
+    tags: [admin]
+    summary: 讀取帳戶的管理配置
+    description: 需 admin 角色。只回傳淨化後的配置，包含 credential_configured，省略 base_url、憑據及內部渲染限制和計量設定。
+    responses:
+      '200': { $ref: '#/components/responses/TtsAccountConfig' }
+      '400': { $ref: '#/components/responses/InvalidSettings' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/TtsAdminForbidden' }
+      '404': { $ref: '#/components/responses/SettingsNotFound' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+  put:
+    operationId: putAdminTtsAccountsByAccountIdConfig
+    tags: [admin]
+    summary: 儲存 TTS 帳戶配置
+    description: 需 admin 角色及配置儲存。部分更新，省略的設定及 api_key 保留現值。已有憑據的帳戶變更連線目標時必須重新提供 api_key。provider、id 及 enabled 不可由此操作修改。寫入審計。
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/AccountPatch' }
+    responses:
+      '200': { $ref: '#/components/responses/TtsAccountConfig' }
+      '400': { $ref: '#/components/responses/InvalidSettings' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/TtsAdminForbidden' }
+      '404': { $ref: '#/components/responses/SettingsNotFound' }
+      '413': { $ref: '../openapi.yaml#/components/responses/BodyTooLarge' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+/api/admin/tts/accounts/{accountId}/voices:
+  parameters:
+    - $ref: '#/components/parameters/TtsAccountId'
+  post:
+    operationId: postAdminTtsAccountsByAccountIdVoices
+    tags: [admin]
+    summary: 在指定帳戶建立音色
+    description: 需 admin 角色。音色 id 全域唯一，供應商繼承帳戶。寫入審計。
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/CreateVoiceInput' }
+    responses:
+      '201': { $ref: '#/components/responses/AdminVoice' }
+      '400': { $ref: '#/components/responses/InvalidSettings' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/TtsAdminForbidden' }
+      '404': { $ref: '#/components/responses/SettingsNotFound' }
+      '413': { $ref: '../openapi.yaml#/components/responses/BodyTooLarge' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+/api/admin/tts/accounts/{accountId}/voices/{voiceId}/config:
+  parameters:
+    - $ref: '#/components/parameters/TtsAccountId'
+    - $ref: '#/components/parameters/VoiceId'
+  put:
+    operationId: putAdminTtsAccountsByAccountIdVoicesByVoiceIdConfig
+    tags: [admin]
+    summary: 儲存帳戶下的音色配置
+    description: 需 admin 角色。部分更新，省略欄位保留原配置，pronunciation 為 null 清除發音能力設定。須屬於路徑中的帳戶。回傳淨化後的音色。寫入審計。
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/VoicePatch' }
+    responses:
+      '200': { $ref: '#/components/responses/AdminVoice' }
+      '400': { $ref: '#/components/responses/InvalidSettings' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/TtsAdminForbidden' }
+      '404': { $ref: '#/components/responses/SettingsNotFound' }
+      '413': { $ref: '../openapi.yaml#/components/responses/BodyTooLarge' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+/api/admin/tts/accounts/{accountId}:
+  parameters:
+    - $ref: '#/components/parameters/TtsAccountId'
+  put:
+    operationId: putAdminTtsAccountsByAccountId
+    tags: [admin]
+    summary: 啟用或停用 TTS 帳戶
+    description: 需 admin 角色及托管 TTS。停用使帳戶音色退出後續合成候選。可先用 impact 試算影響。寫入審計。
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/AccountEnabledInput' }
+    responses:
+      '200':
+        description: 更新後的帳戶及音色
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [account]
+              properties:
+                account: { $ref: '#/components/schemas/TtsAccount' }
+      '400': { $ref: '#/components/responses/InvalidSettings' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/TtsAdminForbidden' }
+      '404': { $ref: '#/components/responses/SettingsNotFound' }
+      '413': { $ref: '../openapi.yaml#/components/responses/BodyTooLarge' }
+      '503': { $ref: '#/components/responses/ManagedUnavailable' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+/api/admin/tts/voices/{voiceId}:
+  parameters:
+    - $ref: '#/components/parameters/VoiceId'
+  put:
+    operationId: putAdminTtsVoicesByVoiceId
+    tags: [admin]
+    summary: 設定音色可見性
+    description: 需 admin 角色及托管 TTS。public 可直接選取也可作為群組成員，group 只供群組及管理員試聽，off 停用。寫入審計。
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/VoiceVisibilityInput' }
+    responses:
+      '200': { $ref: '#/components/responses/AdminVoice' }
+      '400': { $ref: '#/components/responses/InvalidSettings' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/TtsAdminForbidden' }
+      '404': { $ref: '#/components/responses/SettingsNotFound' }
+      '413': { $ref: '../openapi.yaml#/components/responses/BodyTooLarge' }
+      '503': { $ref: '#/components/responses/ManagedUnavailable' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+/api/admin/tts/groups:
+  get:
+    operationId: getAdminTtsGroups
+    tags: [admin]
+    summary: 列出所有音色群組
+    description: 需 admin 角色。按 label、id 排序，包含隱藏和停用群組。未配置托管 TTS 時回空陣列。
+    responses:
+      '200':
+        description: 群組及依設定次序排列的成員
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [groups]
+              properties:
+                groups:
+                  type: array
+                  items: { $ref: '#/components/schemas/Group' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/TtsAdminForbidden' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+  post:
+    operationId: postAdminTtsGroups
+    tags: [admin]
+    summary: 建立音色群組
+    description: 需 admin 角色及托管 TTS。服務端分配 group:<uuid> 識別碼，預設啟用及列出，允許空成員陣列。寫入審計。
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/CreateGroupInput' }
+    responses:
+      '201': { $ref: '#/components/responses/Group' }
+      '400': { $ref: '#/components/responses/InvalidSettings' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/TtsAdminForbidden' }
+      '413': { $ref: '../openapi.yaml#/components/responses/BodyTooLarge' }
+      '503': { $ref: '#/components/responses/ManagedUnavailable' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+/api/admin/tts/groups/{groupId}:
+  parameters:
+    - $ref: '#/components/parameters/GroupId'
+  put:
+    operationId: putAdminTtsGroupsByGroupId
+    tags: [admin]
+    summary: 更新音色群組
+    description: 需 admin 角色及托管 TTS。部分更新，省略欄位保留現值，提供 members 時整體替換，原有已失去配置的成員可保留。寫入審計。
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/GroupPatch' }
+    responses:
+      '200': { $ref: '#/components/responses/Group' }
+      '400': { $ref: '#/components/responses/InvalidSettings' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/TtsAdminForbidden' }
+      '404': { $ref: '#/components/responses/SettingsNotFound' }
+      '413': { $ref: '../openapi.yaml#/components/responses/BodyTooLarge' }
+      '503': { $ref: '#/components/responses/ManagedUnavailable' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+  delete:
+    operationId: deleteAdminTtsGroupsByGroupId
+    tags: [admin]
+    summary: 刪除音色群組
+    description: 需 admin 角色及托管 TTS。刪除群組及成員關聯，可先用 impact 試算對既有配音綁定的影響。再次刪除已不存在的群組回 404。寫入審計。
+    responses:
+      '200':
+        description: 群組已刪除
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Ok' }
+      '400': { $ref: '#/components/responses/InvalidSettings' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/TtsAdminForbidden' }
+      '404': { $ref: '#/components/responses/SettingsNotFound' }
+      '503': { $ref: '#/components/responses/ManagedUnavailable' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+/api/admin/tts/usage:
+  get:
+    operationId: getAdminTtsUsage
+    tags: [admin]
+    summary: 查詢托管 TTS 派發明細、配額及官方用量快照
+    description: |
+      需 admin 角色。attempts 只包含已派發的嘗試，按派發時間及資料列識別碼倒序分頁。summary 涵蓋全部符合篩選的嘗試，不受 cursor 或 limit 影響。
+      accounts 包含當前所有托管帳戶（沒有目錄時為空），不受明細篩選影響。配額快照合併可信的外部用量與本地估算及預留，official 為服務端已取得的官方快照。此操作不即時查詢供應商、不修改預留或封鎖狀態。
+      未知 query 欄位忽略。識別碼與 provider 精確比對，最多 128 UTF-16 單元且不可含控制字元。空 provider/book_id/group_id 或相應的 _missing=1 查 NULL。
+    parameters:
+      - name: limit
+        in: query
+        description: 十進位整數 1–100，無前導零
+        schema: { type: integer, minimum: 1, maximum: 100, default: 100 }
+      - name: cursor
+        in: query
+        description: 使用上一頁 next_cursor，base64url 編碼的派發毫秒與 rowid 二元陣列
+        schema: { type: string, pattern: '^[A-Za-z0-9_-]{1,96}$' }
+      - name: account_id
+        in: query
+        schema: { type: string, minLength: 1, maxLength: 128 }
+      - name: provider
+        in: query
+        schema: { type: string, maxLength: 128 }
+      - name: book_id
+        in: query
+        schema: { type: string, maxLength: 128 }
+      - name: group_id
+        in: query
+        schema: { type: string, maxLength: 128 }
+      - name: provider_missing
+        in: query
+        description: 與非空 provider 互斥
+        schema: { type: string, const: '1' }
+      - name: book_id_missing
+        in: query
+        description: 與非空 book_id 互斥
+        schema: { type: string, const: '1' }
+      - name: group_id_missing
+        in: query
+        description: 與非空 group_id 互斥
+        schema: { type: string, const: '1' }
+      - name: status
+        in: query
+        schema: { $ref: '#/components/schemas/AttemptStatus' }
+      - name: source
+        in: query
+        schema: { $ref: '#/components/schemas/AttemptSource' }
+      - name: budget
+        in: query
+        schema: { $ref: '#/components/schemas/AttemptBudget' }
+      - name: month
+        in: query
+        description: UTC 月份，與 from、to 互斥
+        schema: { type: string, pattern: '^[0-9]{4}-(0[1-9]|1[0-2])$' }
+      - name: from
+        in: query
+        description: 含起點，與 month 互斥，日期按 UTC 零時，須早於 to
+        schema: { $ref: '#/components/schemas/PeriodBoundary' }
+      - name: to
+        in: query
+        description: 不含終點，與 month 互斥，日期按 UTC 零時
+        schema: { $ref: '#/components/schemas/PeriodBoundary' }
+    responses:
+      '200':
+        description: 帳戶用量快照、分頁派發明細、篩選彙總與下一頁游標
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ManagedUsageReport' }
+      '400':
+        description: 不合法的查詢欄位、游標或時間範圍（invalid_tts_usage_query）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/TtsAdminForbidden' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+/api/admin/tts/preview:
+  post:
+    operationId: postAdminTtsPreview
+    tags: [admin]
+    summary: 固定文本音色試聽
+    description: |
+      需 admin 角色及托管 TTS，派發與交付前重新驗證管理員身份。可試聽 group 可見性的音色及未列出的啟用群組。
+      服務端固定文本「这是私有书架的语音试听。」、rate=1、預設 WAV，忽略其他請求欄位。此操作使用 admin 預算，計入供應商派發用量，不使用讀者個人字數限額。寫入審計，客戶端永不自動重發。
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [voice_id]
+            properties:
+              voice_id: { type: string, minLength: 1, maxLength: 160 }
+            additionalProperties: true
+    responses:
+      '200':
+        description: 24 kHz 單聲道 PCM16 WAV 試聽音頻
+        headers:
+          X-TTS-Provider: { $ref: '#/components/headers/AudioProvider' }
+          Content-Length: { $ref: '#/components/headers/TtsAudioLength' }
+          Cache-Control: { $ref: '#/components/headers/TtsNoStore' }
+          X-Content-Type-Options: { $ref: '#/components/headers/TtsNoSniff' }
+          X-PBS-Preview-Voice-Label:
+            description: 實際合成音色的顯示名稱（群組為所選成員），超過 256 UTF-16 單元時截短並加省略號，再修正 Unicode 並作 URI component 編碼
+            schema: { type: string }
+        content:
+          audio/x-wav:
+            schema: { type: string, format: binary }
+      '400': { $ref: '#/components/responses/SpeechBadRequest' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/TtsAdminForbidden' }
+      '413': { $ref: '../openapi.yaml#/components/responses/BodyTooLarge' }
+      '422': { $ref: '#/components/responses/TtsSpeechUnprocessable' }
+      '429': { $ref: '#/components/responses/SpeechLimit' }
+      '503': { $ref: '#/components/responses/TtsSpeechUnavailable' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+components:
+  schemas:
+    Provider:
+      type: string
+      enum: [qwen, azure, mock, fish, speechify]
+    Gender:
+      type: string
+      enum: [male, female, neutral, unknown]
+    Visibility:
+      type: string
+      enum: [public, group, 'off']
+    Billing:
+      type: string
+      enum: [auto, plan, payg]
+    Routing:
+      type: string
+      enum: [smart, order, rotate, usage, pace, weight, fast, manual, free]
+      description: smart 優先近期已知配額重設，order 依成員次序，rotate 輪轉，usage 優先較低配額使用率，pace 依週配額剩餘消耗速度，weight 平滑加權輪轉，fast 依近期延遲並有限探索，manual 固定成員，free 優先已知免費模型
+    DeploymentId:
+      type: string
+      pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'
+    NonemptyText:
+      type: string
+      pattern: '\S'
+      not: { pattern: '[\x00-\x1f\x7f]' }
+      description: 非空白字串，不含控制字元，服務端 trim
+    Language:
+      $ref: '#/components/schemas/NonemptyText'
+      description: Intl.Locale 可解析的語言標籤
+    TtsPositiveSafeInteger:
+      type: integer
+      minimum: 1
+      maximum: 9007199254740991
+    TtsNonnegativeSafeInteger:
+      type: integer
+      minimum: 0
+      maximum: 9007199254740991
+    AudioFormat:
+      type: string
+      enum:
+        - riff-16khz-16bit-mono-pcm
+        - riff-24khz-16bit-mono-pcm
+        - riff-48khz-16bit-mono-pcm
+        - audio-16khz-32kbitrate-mono-mp3
+        - audio-16khz-64kbitrate-mono-mp3
+        - audio-16khz-128kbitrate-mono-mp3
+        - audio-24khz-48kbitrate-mono-mp3
+        - audio-24khz-96kbitrate-mono-mp3
+        - audio-24khz-160kbitrate-mono-mp3
+        - audio-48khz-96kbitrate-mono-mp3
+        - audio-48khz-192kbitrate-mono-mp3
+        - webm-16khz-16bit-mono-opus
+        - webm-24khz-16bit-mono-opus
+        - ogg-16khz-16bit-mono-opus
+        - ogg-24khz-16bit-mono-opus
+        - ogg-48khz-16bit-mono-opus
+    VoiceFields:
+      type: object
+      required: [id, label, language, gender, provider, kind, enabled, formats, max_text_codepoints]
+      properties:
+        id: { type: string, description: 本站音色或群組識別碼 }
+        label: { type: string }
+        language: { type: string }
+        gender: { $ref: '#/components/schemas/Gender' }
+        provider: { type: string, enum: [qwen, azure, mock, fish, speechify, group] }
+        kind: { type: string, enum: [voice, group] }
+        enabled: { type: boolean }
+        formats:
+          type: array
+          items: { $ref: '#/components/schemas/AudioFormat' }
+          description: Azure 支援全部緩衝格式，mock 支援三種 riff 格式，qwen、fish、speechify 僅支援預設 WAV。群組目錄宣告可用成員的格式交集，無候選時為預設 WAV
+        max_text_codepoints:
+          type: integer
+          enum: [240, 500, 2000]
+          description: Qwen 240，Fish 和 Speechify 500，Azure 和 mock 2000；群組取可用成員最小值，無候選時為 2000
+    PublicVoice:
+      allOf:
+        - $ref: '#/components/schemas/VoiceFields'
+        - type: object
+          if:
+            properties:
+              kind: { const: voice }
+          then:
+            properties:
+              provider: { $ref: '#/components/schemas/Provider' }
+              enabled: { const: true }
+            if:
+              properties:
+                provider: { const: azure }
+            then:
+              required: [stream_format]
+              properties:
+                stream_format: { type: string, const: pcm_s16le_24000_mono, description: 僅直接公開 Azure 音色提供 }
+            else:
+              properties: { stream_format: false }
+          else:
+            properties:
+              provider: { const: group }
+              stream_format: false
+      unevaluatedProperties: false
+    AdminVoice:
+      allOf:
+        - $ref: '#/components/schemas/VoiceFields'
+        - type: object
+          required: [visibility]
+          properties:
+            kind: { const: voice }
+            provider: { $ref: '#/components/schemas/Provider' }
+            visibility: { $ref: '#/components/schemas/Visibility' }
+      unevaluatedProperties: false
+    TextSpeechInput:
+      type: object
+      required: [voice_id, text]
+      properties:
+        voice_id: { type: string, minLength: 1 }
+        text: { type: string, minLength: 1, description: trim 後為 1–2000 Unicode code points，不能全為空白 }
+        book_id: { type: string, minLength: 1, description: 提供時必須通過書籍 ACL }
+        content_version: { type: string, minLength: 1, maxLength: 128, description: v<version>:<hash>，書籍版本大於 1 時必填 }
+        rate: { type: number, minimum: 0.5, maximum: 2, default: 1 }
+        format:
+          $ref: '#/components/schemas/AudioFormat'
+          default: riff-24khz-16bit-mono-pcm
+        chapter_ordinal: false
+        source: false
+        start: false
+        end: false
+        playback_id: false
+        plan_revision_id: false
+      dependentRequired:
+        content_version: [book_id]
+      additionalProperties: true
+      description: 相容直接文字模式，無錨點欄位。其他未知欄位忽略，非數字 rate 或非字串 format 使用預設值
+    AnchoredSpeechInput:
+      type: object
+      required: [book_id, content_version, voice_id, chapter_ordinal, source, start, end]
+      properties:
+        book_id: { type: string, minLength: 1 }
+        content_version: { type: string, minLength: 1, maxLength: 128, description: 正文版本令牌 v<version>:<hash> }
+        voice_id: { type: string, minLength: 1 }
+        rate: { type: number, minimum: 0.5, maximum: 2, default: 1 }
+        chapter_ordinal: { $ref: '#/components/schemas/TtsPositiveSafeInteger' }
+        source: { type: string, enum: [heading, text] }
+        start:
+          $ref: '#/components/schemas/TtsNonnegativeSafeInteger'
+          description: 章標題或正文內的 UTF-16 起點（含），不可切開代理對
+        end:
+          $ref: '#/components/schemas/TtsPositiveSafeInteger'
+          description: UTF-16 終點（不含），大於 start 且不超過原文長度，end-start 最多 4000，片段最多 2000 code points；有計劃綁定時須符合計劃片段
+        playback_id:
+          type: string
+          pattern: '^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$'
+          description: speech-plan 建立的本人收聽識別碼
+        plan_revision_id: { type: string, description: speech-plan 回傳的計劃修訂碼 }
+      dependentRequired:
+        playback_id: [plan_revision_id]
+        plan_revision_id: [playback_id]
+      additionalProperties: false
+    StreamingSpeechInput:
+      $ref: '#/components/schemas/AnchoredSpeechInput'
+      description: 與錨點合成欄位相同，end-start 最多 480 UTF-16 單元，片段最多 240 code points，voice_id 必須為直接公開的 Azure 音色
+    UsageCounts:
+      type: object
+      required: [chars, requests]
+      properties:
+        chars: { type: integer, minimum: 0 }
+        requests: { type: integer, minimum: 0 }
+    PersonalUsageReport:
+      type: object
+      required: [usage, summary]
+      properties:
+        usage:
+          type: array
+          items:
+            allOf:
+              - $ref: '#/components/schemas/UsageCounts'
+              - type: object
+                required: [user_id, username, provider, month]
+                properties:
+                  user_id: { type: string }
+                  username: { type: string }
+                  provider: { type: string }
+                  month: { type: string }
+        summary:
+          type: object
+          required: [total_chars, total_requests, by_user, by_provider, by_month]
+          properties:
+            total_chars: { type: integer, minimum: 0 }
+            total_requests: { type: integer, minimum: 0 }
+            by_user:
+              type: array
+              items:
+                allOf:
+                  - $ref: '#/components/schemas/UsageCounts'
+                  - type: object
+                    required: [username]
+                    properties:
+                      username: { type: string }
+            by_provider:
+              type: array
+              items:
+                allOf:
+                  - $ref: '#/components/schemas/UsageCounts'
+                  - type: object
+                    required: [provider]
+                    properties:
+                      provider: { type: string }
+            by_month:
+              type: array
+              items:
+                allOf:
+                  - $ref: '#/components/schemas/UsageCounts'
+                  - type: object
+                    required: [month]
+                    properties:
+                      month: { type: string }
+    AccountEnabledInput:
+      type: object
+      required: [enabled]
+      properties:
+        enabled: { type: boolean }
+      additionalProperties: false
+    VoiceVisibilityInput:
+      type: object
+      required: [visibility]
+      properties:
+        visibility: { $ref: '#/components/schemas/Visibility' }
+      additionalProperties: false
+    GroupRoutingFields:
+      type: object
+      properties:
+        enabled: { type: boolean }
+        listed: { type: boolean, description: 列入讀者目錄 }
+        routing: { $ref: '#/components/schemas/Routing' }
+        members:
+          type: array
+          description: 成員順序有意義，voice_id 不可重複，須參照已配置音色（更新可保留原有失去配置的成員）
+          items: { $ref: '#/components/schemas/GroupMemberInput' }
+        manual_voice_id:
+          type: [string, 'null']
+          description: null 或群組內成員識別碼，manual 路由時須指定（更新時合併現值後校驗）
+      if:
+        required: [routing]
+        properties:
+          routing: { const: manual }
+      then:
+        properties:
+          manual_voice_id: { type: string }
+    ImpactInput:
+      oneOf:
+        - type: object
+          required: [kind, id, enabled]
+          additionalProperties: false
+          properties:
+            kind: { const: account }
+            id: { type: string, minLength: 1, maxLength: 200 }
+            enabled: { type: boolean }
+        - type: object
+          required: [kind, id, visibility]
+          additionalProperties: false
+          properties:
+            kind: { const: voice }
+            id: { type: string, minLength: 1, maxLength: 200 }
+            visibility: { $ref: '#/components/schemas/Visibility' }
+        - type: object
+          required: [kind, id, delete]
+          additionalProperties: false
+          properties:
+            kind: { const: group }
+            id: { type: string, minLength: 1, maxLength: 200 }
+            delete: { const: true }
+        - allOf:
+            - $ref: '#/components/schemas/GroupRoutingFields'
+            - type: object
+              minProperties: 3
+              required: [kind, id]
+              properties:
+                kind: { const: group }
+                id: { type: string, minLength: 1, maxLength: 200 }
+          unevaluatedProperties: false
+    ImpactEffect:
+      type: string
+      enum: [unavailable, already_unavailable, routing_changed, routing_unchanged]
+    ImpactReport:
+      type: object
+      required: [reader_targets_hidden, groups, group_count, bindings, book_count, binding_counts]
+      properties:
+        reader_targets_hidden: { type: integer, minimum: 0, description: 變更後從讀者目錄隱藏的目標數 }
+        groups:
+          type: array
+          maxItems: 50
+          items:
+            type: object
+            required: [id, label, effect, candidates_before, candidates_after, reader_visible_before, reader_visible_after]
+            properties:
+              id: { type: string }
+              label: { type: string }
+              effect: { $ref: '#/components/schemas/ImpactEffect' }
+              candidates_before: { type: integer, minimum: 0 }
+              candidates_after: { type: integer, minimum: 0 }
+              reader_visible_before: { type: boolean }
+              reader_visible_after: { type: boolean }
+        group_count: { type: integer, minimum: 0 }
+        bindings:
+          type: array
+          maxItems: 50
+          items:
+            type: object
+            required: [book_id, book_title, state, voice_id, character_id, target_label, effect, character_name]
+            properties:
+              book_id: { type: string }
+              book_title: { type: string }
+              state: { type: string, enum: [published, draft] }
+              voice_id: { type: string }
+              character_id: { type: [string, 'null'], description: null 表示旁白 }
+              target_label: { type: string }
+              effect: { $ref: '#/components/schemas/ImpactEffect' }
+              character_name: { type: [string, 'null'], description: 無匹配的當前分析修訂或旁白時為 null }
+        book_count: { type: integer, minimum: 0, description: 受影響書籍去重後的總數 }
+        binding_counts:
+          type: object
+          required: [published, draft]
+          properties:
+            published: { type: integer, minimum: 0 }
+            draft: { type: integer, minimum: 0 }
+    VoiceTag:
+      type: object
+      required: [id, name, category, required, aliases, builtin]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        category:
+          type: string
+          enum: [性别, 年龄, 音高, 音质, 性格, 气质, 表达, 用途, 其他]
+          description: 傳輸值保留服務端簡體中文
+        required: { type: boolean, description: 是否為必要匹配條件 }
+        aliases:
+          type: array
+          items: { type: string }
+        builtin: { type: boolean }
+    TagTargetId:
+      type: string
+      minLength: 1
+      maxLength: 256
+      pattern: '\S'
+    TagTarget:
+      type: object
+      required: [kind, id]
+      properties:
+        kind: { type: string, enum: [account, voice, group, character] }
+        id: { $ref: '#/components/schemas/TagTargetId' }
+      if:
+        properties:
+          kind: { const: character }
+      then:
+        required: [book_id, analysis_revision_id]
+        properties:
+          book_id: { $ref: '#/components/schemas/TagTargetId' }
+          analysis_revision_id: { $ref: '#/components/schemas/TagTargetId' }
+      unevaluatedProperties: false
+    TagIdList:
+      type: array
+      uniqueItems: true
+      items: { type: string }
+    TagChangeList:
+      $ref: '#/components/schemas/TagIdList'
+      maxItems: 256
+      description: 只接受目錄現存的標籤 id
+    TagBindingInput:
+      type: object
+      required: [target, revision, added, removed]
+      properties:
+        target: { $ref: '#/components/schemas/TagTarget' }
+        revision: { type: string, description: 原樣傳入 GET 回傳的 revision }
+        added: { $ref: '#/components/schemas/TagChangeList' }
+        removed: { $ref: '#/components/schemas/TagChangeList' }
+      additionalProperties: false
+    TagBindings:
+      type: object
+      required: [tags, effective, inherited, added, removed, revision]
+      properties:
+        tags:
+          type: array
+          items: { $ref: '#/components/schemas/VoiceTag' }
+          description: 完整標籤目錄
+        effective:
+          $ref: '#/components/schemas/TagIdList'
+          description: 繼承標籤套用自訂增減後的有效標籤
+        inherited:
+          $ref: '#/components/schemas/TagIdList'
+          description: 由帳戶、性別、官方標籤、群組成員或角色分析推導的標籤
+        added: { $ref: '#/components/schemas/TagIdList' }
+        removed: { $ref: '#/components/schemas/TagIdList' }
+        revision: { type: string, pattern: '^[0-9a-f]{64}$', description: 綁定狀態雜湊，用於並行寫入校驗 }
+        official:
+          $ref: '#/components/schemas/TagIdList'
+          description: 僅 voice 目標提供，官方音色標籤識別碼
+    SpeechUnit:
+      type: string
+      enum: [characters, seconds, credits, requests, tokens, percent, currency]
+    SpeechMeter:
+      type: object
+      required: [unit, basis, multiplier]
+      properties:
+        unit: { type: string, enum: [characters, seconds, credits, requests, tokens, currency] }
+        basis: { type: string, enum: [text_codepoints, request_bytes, requests] }
+        multiplier: { type: number, exclusiveMinimum: 0, maximum: 9007199254740991 }
+      if:
+        properties:
+          unit: { const: currency }
+      then:
+        required: [currency]
+        properties:
+          currency: { type: string, pattern: '^[A-Z]{3}$' }
+      unevaluatedProperties: false
+    AccountConfigFields:
+      type: object
+      properties:
+        label: { $ref: '#/components/schemas/NonemptyText' }
+        local: { type: boolean }
+        base_url:
+          type: string
+          format: uri
+          writeOnly: true
+          description: 僅 Qwen，絕對 HTTP(S) URL，禁止 userinfo、空白、反斜線、query 及 fragment。外部帳戶須 HTTPS，本地帳戶須 localhost 或私有 IP
+        region: { type: string, pattern: '^[a-z0-9]+(?:-[a-z0-9]+)*$', maxLength: 63, description: 僅 Azure }
+        model: { $ref: '#/components/schemas/DeploymentId', description: 僅 Fish 或 Speechify }
+        model_label: { $ref: '#/components/schemas/NonemptyText' }
+        max_parallel: { $ref: '#/components/schemas/TtsPositiveSafeInteger' }
+        allow_storage: { type: boolean, description: 是否允許該帳戶合成結果保存為共享錄音 }
+        billing: { $ref: '#/components/schemas/Billing' }
+        free:
+          type: boolean
+          description: 免費帳戶政策，已知付費模型不可設為 true（例如 Fish s3-pro、Speechify simba-3.5 或 simba-3.2）
+        background_reserve_chars: { $ref: '#/components/schemas/TtsNonnegativeSafeInteger' }
+        max_rendered_chars:
+          type: [integer, 'null']
+          minimum: 1
+          maximum: 9007199254740991
+          description: 渲染後字數上限，null 清除自訂限制
+        max_request_bytes:
+          type: [integer, 'null']
+          minimum: 1
+          maximum: 9007199254740991
+          description: 供應商請求位元組上限，null 清除自訂限制
+        speech_meters:
+          type: [array, 'null']
+          maxItems: 16
+          items: { $ref: '#/components/schemas/SpeechMeter' }
+          description: 自訂用量估算，unit 或貨幣不可重複，null 清除設定
+        api_key:
+          type: string
+          pattern: '^[\x21-\x7e]{1,4096}$'
+          writeOnly: true
+          description: 僅寫入的供應商憑據。不得包含空白或控制字元，不回傳。省略時沿用現有憑據（建立時依供應商決定是否必填）
+    AccountPatch:
+      $ref: '#/components/schemas/AccountConfigFields'
+      unevaluatedProperties: false
+      description: 依既有 provider 校驗合併後的完整配置，無法以此欄位清除 api_key 或修改 provider
+    CreateAccountInput:
+      allOf:
+        - $ref: '#/components/schemas/AccountConfigFields'
+        - type: object
+          required: [id, provider, label, local]
+          properties:
+            id: { $ref: '#/components/schemas/DeploymentId' }
+            provider: { $ref: '#/components/schemas/Provider' }
+          oneOf:
+            - properties:
+                provider: { const: qwen }
+                region: false
+                model: false
+              required: [base_url]
+            - properties:
+                provider: { const: azure }
+                local: { const: false }
+                base_url: false
+                model: false
+              required: [region, api_key]
+            - properties:
+                provider: { enum: [fish, speechify] }
+                local: { const: false }
+                base_url: false
+                region: false
+              required: [api_key]
+            - properties:
+                provider: { const: mock }
+                base_url: false
+                region: false
+                model: false
+                api_key: false
+      unevaluatedProperties: false
+      description: max_parallel 預設 1，allow_storage/free 預設 false，billing 預設 auto，background_reserve_chars 預設 0；Fish model 預設 s3-pro-free，Speechify 預設 simba-3.5
+    AccountSummary:
+      type: object
+      required: [id, label, provider, local, enabled, max_parallel, free, billing, allow_storage]
+      properties:
+        id: { type: string }
+        label: { type: string }
+        provider: { $ref: '#/components/schemas/Provider' }
+        local: { type: boolean }
+        enabled: { type: boolean }
+        max_parallel: { $ref: '#/components/schemas/TtsPositiveSafeInteger' }
+        free: { type: boolean }
+        billing: { $ref: '#/components/schemas/Billing' }
+        model_label: { type: string }
+        allow_storage: { type: boolean }
+    TtsAccount:
+      allOf:
+        - $ref: '#/components/schemas/AccountSummary'
+        - type: object
+          required: [voices]
+          properties:
+            voices:
+              type: array
+              items: { $ref: '#/components/schemas/AdminVoice' }
+      unevaluatedProperties: false
+    TtsAccountConfig:
+      allOf:
+        - $ref: '#/components/schemas/AccountSummary'
+        - type: object
+          required: [background_reserve_chars, credential_configured]
+          properties:
+            region: { type: string, description: Azure 帳戶提供 }
+            model: { type: string, description: Fish 或 Speechify 帳戶提供 }
+            background_reserve_chars: { $ref: '#/components/schemas/TtsNonnegativeSafeInteger' }
+            credential_configured: { type: boolean }
+      unevaluatedProperties: false
+    Pronunciation:
+      type: object
+      required: [mode, model, language, voice]
+      properties:
+        mode: { type: string, enum: [azure-ipa, fish-pinyin, speechify-sub], description: 須與帳戶供應商相符 }
+        model: { $ref: '#/components/schemas/DeploymentId' }
+        language: { $ref: '#/components/schemas/Language' }
+        voice: { $ref: '#/components/schemas/NonemptyText', description: 發音能力所匹配的供應商音色 }
+      additionalProperties: false
+    VoiceConfigFields:
+      type: object
+      properties:
+        label: { $ref: '#/components/schemas/NonemptyText' }
+        language: { $ref: '#/components/schemas/Language' }
+        gender: { $ref: '#/components/schemas/Gender' }
+        provider_voice_id:
+          $ref: '#/components/schemas/NonemptyText'
+          writeOnly: true
+          description: 供應商原始音色識別碼，僅寫入
+        visibility: { $ref: '#/components/schemas/Visibility' }
+        pronunciation:
+          oneOf:
+            - $ref: '#/components/schemas/Pronunciation'
+            - type: 'null'
+          writeOnly: true
+          description: 供應商發音能力的適用範圍，null 清除
+    VoicePatch:
+      $ref: '#/components/schemas/VoiceConfigFields'
+      unevaluatedProperties: false
+    CreateVoiceInput:
+      allOf:
+        - $ref: '#/components/schemas/VoiceConfigFields'
+        - type: object
+          required: [id, label, language, gender, provider_voice_id]
+          properties:
+            id: { $ref: '#/components/schemas/DeploymentId' }
+      unevaluatedProperties: false
+      description: visibility 省略時預設 public
+    GroupMemberInput:
+      type: object
+      required: [voice_id]
+      properties:
+        voice_id: { type: string }
+        weight: { type: number, exclusiveMinimum: 0, maximum: 9007199254740991, default: 1 }
+      additionalProperties: false
+    GroupPatch:
+      allOf:
+        - $ref: '#/components/schemas/GroupRoutingFields'
+        - type: object
+          properties:
+            label: { $ref: '#/components/schemas/NonemptyText' }
+            language: { $ref: '#/components/schemas/Language' }
+            gender: { $ref: '#/components/schemas/Gender' }
+      unevaluatedProperties: false
+    CreateGroupInput:
+      allOf:
+        - $ref: '#/components/schemas/GroupPatch'
+        - required: [label, language, gender]
+          if:
+            required: [routing]
+            properties:
+              routing: { const: manual }
+          then:
+            required: [manual_voice_id, members]
+            properties:
+              manual_voice_id: { type: string }
+              members: { minItems: 1 }
+      description: enabled/listed 預設 true，routing 預設 smart，members 預設空陣列，manual_voice_id 預設 null
+    Group:
+      type: object
+      required: [id, label, language, gender, enabled, listed, routing, members, manual_voice_id]
+      properties:
+        id: { type: string, description: group:<uuid> }
+        label: { type: string }
+        language: { type: string }
+        gender: { $ref: '#/components/schemas/Gender' }
+        enabled: { type: boolean }
+        listed: { type: boolean }
+        routing: { $ref: '#/components/schemas/Routing' }
+        members:
+          type: array
+          items:
+            allOf:
+              - $ref: '#/components/schemas/GroupMemberInput'
+              - required: [weight]
+        manual_voice_id: { type: [string, 'null'] }
+    AttemptStatus:
+      type: string
+      enum: [pending, succeeded, rejected, uncertain]
+    AttemptSource:
+      type: string
+      enum: [immediate, background, preview]
+    AttemptBudget:
+      type: string
+      enum: [personal, public, admin]
+    TtsFailure:
+      type: string
+      enum: [rate_limit, quota, auth, unavailable, timeout, invalid_output, pronunciation_unsupported, invalid_input, invalid_request, voice_unavailable, model_unavailable]
+    PeriodBoundary:
+      type: string
+      description: YYYY-MM-DD 或帶時區的 ISO 8601 時間（秒必填，小數秒 1–3 位）
+      pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}(T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,3})?(Z|[+-][0-9]{2}:[0-9]{2}))?$'
+    Estimate:
+      type: object
+      required: [unit, amount]
+      properties:
+        unit: { $ref: '#/components/schemas/SpeechUnit' }
+        amount: { type: [number, 'null'], description: null 表示無法估算 }
+        currency: { type: string }
+    UsageAttempt:
+      type: object
+      required: [id, account_id, voice_id, group_id, book_id, provider, source, budget, requested_chars, work_key, request_bytes, estimates, render_digest, status, error, started_at, finished_at]
+      properties:
+        id: { type: string }
+        account_id: { type: string }
+        voice_id: { type: string, description: 實際派發的本站音色識別碼 }
+        group_id: { type: [string, 'null'] }
+        book_id: { type: [string, 'null'] }
+        provider: { type: [string, 'null'] }
+        source:
+          oneOf:
+            - $ref: '#/components/schemas/AttemptSource'
+            - type: 'null'
+        budget:
+          oneOf:
+            - $ref: '#/components/schemas/AttemptBudget'
+            - type: 'null'
+        requested_chars: { type: integer, minimum: 0, description: 原文 Unicode code points 數 }
+        work_key: { type: [string, 'null'] }
+        request_bytes: { type: [integer, 'null'], minimum: 0 }
+        estimates:
+          type: [array, 'null']
+          items: { $ref: '#/components/schemas/Estimate' }
+        render_digest: { type: [string, 'null'] }
+        status: { $ref: '#/components/schemas/AttemptStatus' }
+        error:
+          oneOf:
+            - $ref: '#/components/schemas/TtsFailure'
+            - const: canceled
+            - type: 'null'
+        started_at: { type: string, format: date-time, description: 實際派發時間 }
+        finished_at: { type: [string, 'null'], format: date-time }
+    WindowPeriod:
+      type: string
+      enum: [1h, 5h, day, week, month, other]
+    QuotaWindow:
+      type: object
+      required: [period, unit, currency, starts_at, reset_at, used, limit, used_percent, exhausted, local_chars, reserved_chars, effective_used, local_usage, reserved_usage, usage_unknown]
+      properties:
+        period: { $ref: '#/components/schemas/WindowPeriod' }
+        unit: { $ref: '#/components/schemas/SpeechUnit' }
+        currency: { type: [string, 'null'] }
+        starts_at: { type: [string, 'null'], format: date-time }
+        reset_at: { type: [string, 'null'], format: date-time }
+        used: { type: [number, 'null'] }
+        limit: { type: [number, 'null'] }
+        used_percent: { type: [number, 'null'], minimum: 0, maximum: 100 }
+        exhausted: { type: [boolean, 'null'] }
+        local_chars: { type: [number, 'null'], description: 字數窗口的本地用量 }
+        reserved_chars: { type: [number, 'null'], description: 字數窗口的預留量 }
+        effective_used: { type: [number, 'null'], description: 已知用量加本地用量及預留 }
+        local_usage: { type: [number, 'null'] }
+        reserved_usage: { type: [number, 'null'] }
+        usage_unknown: { type: boolean, description: 是否存在無法計量的本地嘗試 }
+    QuotaBalance:
+      type: object
+      required: [currency, unit, remaining, insufficient, effective_remaining, usage_unknown]
+      properties:
+        currency: { type: [string, 'null'] }
+        unit: { type: [string, 'null'], enum: [characters, seconds, credits, requests, tokens, null] }
+        remaining: { type: [number, 'null'] }
+        insufficient: { type: [boolean, 'null'] }
+        effective_remaining: { type: [number, 'null'], description: 扣除本地用量及預留後的餘額，可為負數 }
+        usage_unknown: { type: boolean }
+    OfficialWindow:
+      type: object
+      required: [period, unit]
+      properties:
+        period: { $ref: '#/components/schemas/WindowPeriod' }
+        unit: { $ref: '#/components/schemas/SpeechUnit' }
+        label: { type: string }
+        currency: { type: string }
+        starts_at: { type: string, format: date-time }
+        reset_at: { type: string, format: date-time }
+        used: { type: number }
+        limit: { type: number }
+        used_percent: { type: number }
+        exhausted: { type: boolean }
+      description: 可選欄位由供應商資料決定，窗口已過重設時間時省略 used、used_percent 和 exhausted
+    OfficialBalance:
+      type: object
+      properties:
+        currency: { type: string }
+        unit: { type: string, enum: [characters, seconds, credits, requests, tokens] }
+        remaining: { type: number }
+        insufficient: { type: boolean }
+      description: 餘額可按貨幣或供應商額度單位提供，只有取得的資料才出現
+    OfficialMetric:
+      type: object
+      required: [id, label, value]
+      properties:
+        id: { type: string }
+        label: { type: string }
+        value: { type: [string, number] }
+        unit: { type: string }
+        period: { $ref: '#/components/schemas/WindowPeriod' }
+        currency: { type: string }
+    OfficialUsage:
+      type: object
+      required: [source, status, as_of, checked_at, next_check_at, windows, balance, metrics, error]
+      properties:
+        source: { type: string, enum: [fish, speechify, azure_monitor, none] }
+        status: { type: string, enum: [known, partial, stale, unavailable, not_configured, unsupported] }
+        as_of: { type: [string, 'null'], format: date-time }
+        checked_at: { type: [string, 'null'], format: date-time }
+        next_check_at: { type: [string, 'null'], format: date-time }
+        windows:
+          type: array
+          items: { $ref: '#/components/schemas/OfficialWindow' }
+        balance:
+          oneOf:
+            - $ref: '#/components/schemas/OfficialBalance'
+            - type: 'null'
+        metrics:
+          type: array
+          items: { $ref: '#/components/schemas/OfficialMetric' }
+        error: { type: [string, 'null'], enum: [auth, rate_limit, unavailable, invalid_response, null] }
+    AccountQuota:
+      type: object
+      required: [account_id, billing, status, as_of, windows, balance, holds, official]
+      properties:
+        account_id: { type: string }
+        billing: { $ref: '#/components/schemas/Billing' }
+        status: { type: string, enum: [known, unknown] }
+        as_of: { type: [string, 'null'], format: date-time }
+        windows:
+          type: array
+          items: { $ref: '#/components/schemas/QuotaWindow' }
+        balance:
+          oneOf:
+            - $ref: '#/components/schemas/QuotaBalance'
+            - type: 'null'
+        holds:
+          type: array
+          items:
+            type: object
+            required: [code, retry_at]
+            properties:
+              code: { $ref: '#/components/schemas/TtsFailure' }
+              retry_at: { type: [string, 'null'], format: date-time }
+        official: { $ref: '#/components/schemas/OfficialUsage' }
+    ManagedUsageReport:
+      type: object
+      required: [accounts, attempts, summary, next_cursor]
+      properties:
+        accounts:
+          type: array
+          items: { $ref: '#/components/schemas/AccountQuota' }
+        attempts:
+          type: array
+          maxItems: 100
+          items: { $ref: '#/components/schemas/UsageAttempt' }
+        summary:
+          allOf:
+            - $ref: '#/components/schemas/UsageCounts'
+            - type: object
+              required: [by_status]
+              properties:
+                by_status:
+                  type: object
+                  required: [pending, succeeded, rejected, uncertain]
+                  properties:
+                    pending: { $ref: '#/components/schemas/UsageCounts' }
+                    succeeded: { $ref: '#/components/schemas/UsageCounts' }
+                    rejected: { $ref: '#/components/schemas/UsageCounts' }
+                    uncertain: { $ref: '#/components/schemas/UsageCounts' }
+        next_cursor: { type: [string, 'null'], description: 末頁為 null }
+  parameters:
+    TtsAccountId:
+      name: accountId
+      in: path
+      required: true
+      schema: { type: string }
+      description: URL-encoded 本站 TTS 帳戶識別碼
+    VoiceId:
+      name: voiceId
+      in: path
+      required: true
+      schema: { type: string }
+      description: URL-encoded 本站音色識別碼
+    GroupId:
+      name: groupId
+      in: path
+      required: true
+      schema: { type: string }
+      description: URL-encoded 群組識別碼（group:<uuid>）
+  headers:
+    AudioProvider:
+      required: true
+      schema: { $ref: '#/components/schemas/Provider' }
+      description: 實際合成的供應商
+    TtsAudioLength:
+      required: true
+      schema: { type: integer, minimum: 0 }
+    TtsNoStore:
+      required: true
+      schema: { type: string, const: no-store }
+    TtsNoSniff:
+      required: true
+      schema: { type: string, const: nosniff }
+    DeliveryId:
+      schema: { type: string, format: uuid }
+      description: 啟用播放品質觀測且使用書籍錨點時提供，僅用於觀測關聯
+    TtsRetryAfter:
+      schema: { type: integer, minimum: 0 }
+      description: 供應商或路由錯誤有可解析的 retryAt 時提供，向上取整的等待秒數（最小 0）
+  responses:
+    TtsAccountConfig:
+      description: 淨化後的帳戶配置
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [config]
+            properties:
+              config: { $ref: '#/components/schemas/TtsAccountConfig' }
+    AdminVoice:
+      description: 已儲存的淨化音色資訊（含 visibility）
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [voice]
+            properties:
+              voice: { $ref: '#/components/schemas/AdminVoice' }
+    Group:
+      description: 儲存後的群組
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [group]
+            properties:
+              group: { $ref: '#/components/schemas/Group' }
+    VoiceTag:
+      description: 解析或儲存後的標籤物件
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/VoiceTag' }
+    TagBindings:
+      description: 完整標籤目錄及目標的綁定狀態
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/TagBindings' }
+    TtsAdminForbidden:
+      description: 角色不足（admin only），或試聽/標籤解析時管理員身份失效（admin session no longer valid），code 為 forbidden
+      content:
+        application/json:
+          schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+    InvalidSettings:
+      description: JSON、路徑編碼、欄位、識別碼或設定值不合法，包含重複識別碼與不允許的供應商配置（bad_request）
+      content:
+        application/json:
+          schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+    SettingsNotFound:
+      description: 帳戶、音色或群組不存在、音色不屬於帳戶，或帳戶配置儲存不可用（not_found）
+      content:
+        application/json:
+          schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+    InvalidTag:
+      description: 無效 JSON、標籤名稱、標籤識別碼、目標欄位或增減陣列（bad_request），領域校驗的 error 為 invalid or stale voice tag
+      content:
+        application/json:
+          schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+    TagNotFound:
+      description: 目標不存在（invalid or stale voice tag，code 為 not_found），角色目標的書籍不存在時為 book_not_found
+      content:
+        application/json:
+          schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+    StaleTag:
+      description: 綁定 revision 或分析修訂已變更，或試圖取消性別必要標籤（invalid or stale voice tag，code 為 conflict）
+      content:
+        application/json:
+          schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+    SpeechBadRequest:
+      description: JSON、文字、速率、書籍或版本欄位、錨點不合法（bad_request），計劃錨點錯誤為 invalid_anchor，音色不可選為 voice_not_found，格式不支援為 unsupported_format（後兩者 error 為 speech unavailable）
+      headers:
+        Retry-After: { $ref: '#/components/headers/TtsRetryAfter' }
+      content:
+        application/json:
+          schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+    SpeechNotFound:
+      description: 書籍不存在或不可讀（book not found），或章節不存在（chapter not found），code 為 not_found
+      content:
+        application/json:
+          schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+    SpeechConflict:
+      description: 正文版本不符（book content version changed，code 為 conflict），或計劃修訂、綁定或租約失效（plan_changed 等領域碼）
+      content:
+        application/json:
+          schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+    TtsSpeechUnprocessable:
+      description: speech unavailable，code 為 speech_too_long 或 pronunciation_unsupported
+      headers:
+        Retry-After: { $ref: '#/components/headers/TtsRetryAfter' }
+      content:
+        application/json:
+          schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+    SpeechLimit:
+      description: speech unavailable，code 為 rate_limit 或 quota（含個人月度字數上限）
+      headers:
+        Retry-After: { $ref: '#/components/headers/TtsRetryAfter' }
+      content:
+        application/json:
+          schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+    TtsSpeechUnavailable:
+      description: 未配置托管 TTS（managed TTS is not configured，code 為 service_unavailable），或供應商/路由故障（speech unavailable，code 如 no_candidate、capacity、auth、unavailable、timeout、invalid_output、invalid_input、invalid_request、voice_unavailable、model_unavailable）
+      headers:
+        Retry-After: { $ref: '#/components/headers/TtsRetryAfter' }
+      content:
+        application/json:
+          schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+    ManagedUnavailable:
+      description: 未配置托管 TTS（managed TTS is not configured，code 為 service_unavailable）
+      content:
+        application/json:
+          schema: { $ref: '../openapi.yaml#/components/schemas/Error' }

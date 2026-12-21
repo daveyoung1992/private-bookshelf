@@ -1,0 +1,1447 @@
+# AI 供應商、用量、模型設定與人物分析。由 openapi.yaml 引用本文件的 path item。
+# 所有操作均繼承主文件的 Bearer 認證，且要求 admin 角色。
+
+/api/admin/ai/catalog:
+  get:
+    operationId: getAdminAiCatalog
+    tags: [admin]
+    summary: 查詢 AI 帳戶及供應商模型目錄
+    description: |
+      查詢各帳戶的 /models，最多並行 8 個供應商請求，回應前重新驗證管理員會話。
+      單一帳戶查詢失敗仍回 200，該帳戶帶 error 並補入部署及已儲存的目錄項目。保留已選定但目錄缺失的模型，標記為停用。
+    responses:
+      '200':
+        description: 各帳戶的模型目錄及個別查詢結果
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [accounts]
+              properties:
+                accounts:
+                  type: array
+                  items: { $ref: '#/components/schemas/CatalogAccount' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '../openapi.yaml#/components/responses/Forbidden' }
+      '404': { $ref: '../openapi.yaml#/components/responses/NotFound' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+/api/admin/ai/usage/calls:
+  get:
+    operationId: getAdminAiUsageCalls
+    tags: [admin]
+    summary: 分頁查詢 AI 用量呼叫紀錄
+    description: |
+      篩選條件以 AND 合併。按 at、內部 ledger 及 row id 降序排列，cursor 使用上一頁的 next_cursor。
+      month 與 from/to 互斥。日期使用 UTC，from 含當日，to 不含當日。book_id_missing 與 book_id 互斥。
+      summary 對所有符合篩選條件的紀錄計算，不受 limit 和 cursor 影響。
+    parameters:
+      - name: limit
+        in: query
+        description: 每頁筆數，須為 1 至 100 的十進位整數字串，不接受前導零
+        schema: { type: integer, minimum: 1, maximum: 100, default: 25 }
+      - name: cursor
+        in: query
+        schema: { $ref: '#/components/schemas/UsageCursor' }
+      - name: month
+        in: query
+        description: UTC 月份，不可與 from 或 to 一同提供
+        schema: { $ref: '#/components/schemas/Month' }
+      - name: from
+        in: query
+        description: 包含此 UTC 日期，須為有效日曆日期
+        schema: { type: string, format: date, pattern: '^\d{4}-\d{2}-\d{2}$' }
+      - name: to
+        in: query
+        description: 排除此 UTC 日期，與 from 同用時須大於 from
+        schema: { type: string, format: date, pattern: '^\d{4}-\d{2}-\d{2}$' }
+      - name: account_id
+        in: query
+        description: 帳戶 id，精確比對
+        schema: { $ref: '#/components/schemas/UsageFilter' }
+      - name: model_id
+        in: query
+        description: 模型 id，精確比對
+        schema: { $ref: '#/components/schemas/UsageFilter' }
+      - name: book_id
+        in: query
+        description: 書籍 id，精確比對
+        schema: { $ref: '#/components/schemas/UsageFilter' }
+      - name: book_id_missing
+        in: query
+        description: 值為 1 時只取 book_id 為 null 的紀錄
+        schema: { type: string, const: '1' }
+      - name: chapter_id
+        in: query
+        schema: { $ref: '#/components/schemas/UsageFilter' }
+      - name: job_id
+        in: query
+        schema: { $ref: '#/components/schemas/UsageFilter' }
+      - name: source
+        in: query
+        schema: { $ref: '#/components/schemas/UsageSource' }
+      - name: status
+        in: query
+        schema: { $ref: '#/components/schemas/UsageStatus' }
+    responses:
+      '200':
+        description: 呼叫紀錄、分帳本用量摘要與下一頁游標
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UsageCallsPage' }
+      '400':
+        description: 篩選欄位、日期範圍、limit 或 cursor 不合法（bad_request）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '../openapi.yaml#/components/responses/Forbidden' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+/api/admin/ai/usage/calls/{callId}:
+  parameters:
+    - name: callId
+      in: path
+      required: true
+      description: 列表回傳的 id（URL-encoded），analysis:<row id> 或 request:<row id>
+      schema: { $ref: '#/components/schemas/UsageCallId' }
+  get:
+    operationId: getAdminAiUsageCallsByCallId
+    tags: [admin]
+    summary: 讀取單筆 AI 用量紀錄
+    responses:
+      '200':
+        description: 單筆呼叫或歷史彙總紀錄
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [call]
+              properties:
+                call: { $ref: '#/components/schemas/UsageCall' }
+      '400': { $ref: '#/components/responses/AiInvalidPath' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '../openapi.yaml#/components/responses/Forbidden' }
+      '404':
+        description: id 格式錯誤、超出安全整數範圍或紀錄不存在（not_found）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+/api/admin/ai/accounts:
+  get:
+    operationId: getAdminAiAccounts
+    tags: [admin]
+    summary: 列出 AI 帳戶、已配置模型及用量
+    description: 讀取已部署與管理後台儲存的帳戶設定，附上本月本地用量和最近的官方用量快照。此操作不主動刷新官方用量。
+    responses:
+      '200':
+        description: 帳戶列表（不含連線地址及憑據）
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [accounts]
+              properties:
+                accounts:
+                  type: array
+                  items: { $ref: '#/components/schemas/AccountWithUsage' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '../openapi.yaml#/components/responses/Forbidden' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+  post:
+    operationId: postAdminAiAccounts
+    tags: [admin]
+    summary: 建立 AI 帳戶
+    description: 新帳戶預設啟用，模型列表初始為空。成功時喚醒分析排程並寫入審計。
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/AccountConfigInput'
+              - required: [id]
+    responses:
+      '201': { $ref: '#/components/responses/AccountCreated' }
+      '400':
+        description: 欄位、連線地址、憑據格式不合法，id 已存在或設定儲存區不可用（bad_request）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '../openapi.yaml#/components/responses/Forbidden' }
+      '413': { $ref: '../openapi.yaml#/components/responses/BodyTooLarge' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+/api/admin/ai/accounts/{accountId}/config:
+  parameters:
+    - $ref: '#/components/parameters/AiAccountId'
+  get:
+    operationId: getAdminAiAccountsByAccountIdConfig
+    tags: [admin]
+    summary: 讀取 AI 帳戶連線設定
+    responses:
+      '200': { $ref: '#/components/responses/AiAccountConfig' }
+      '400': { $ref: '#/components/responses/AiInvalidPath' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '../openapi.yaml#/components/responses/Forbidden' }
+      '404': { $ref: '../openapi.yaml#/components/responses/NotFound' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+  put:
+    operationId: putAdminAiAccountsByAccountIdConfig
+    tags: [admin]
+    summary: 儲存 AI 帳戶連線設定
+    description: |
+      label、local、base_url 均須提供，id 可省略，提供時須與路徑一致。
+      省略 api_key 保留既有設定，null 或空字串清除。在連線目的地或 local 變更且原先有憑據設定時，必須明確提供或清除 api_key。
+      目的地或憑據存在性變更會使舊授權、連線測試及綁定舊連線的任務失效。成功後喚醒分析排程並審計。
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/AccountConfigInput' }
+    responses:
+      '200': { $ref: '#/components/responses/AiAccountConfig' }
+      '400':
+        description: 路徑、JSON、設定欄位不合法，id 與路徑不符、變更目的地未明確處理憑據或設定儲存區不可用（bad_request）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '../openapi.yaml#/components/responses/Forbidden' }
+      '404': { $ref: '../openapi.yaml#/components/responses/NotFound' }
+      '413': { $ref: '../openapi.yaml#/components/responses/BodyTooLarge' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+/api/admin/ai/accounts/{accountId}/available-models:
+  get:
+    operationId: getAdminAiAccountsByAccountIdAvailableModels
+    tags: [admin]
+    summary: 查詢指定 AI 帳戶的即時模型目錄
+    description: 以服務端帳戶設定向供應商查詢，帳戶停用時亦可讀取目錄。回應前重新驗證管理員會話。目錄讀取可能更新已儲存模型的 lowEffort 能力及短期快取。
+    parameters:
+      - $ref: '#/components/parameters/AiAccountId'
+    responses:
+      '200':
+        description: 供應商模型列表（去除不合法或重複 id）
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [models]
+              properties:
+                models:
+                  type: array
+                  items: { $ref: '#/components/schemas/CatalogModel' }
+      '400': { $ref: '#/components/responses/AiInvalidPath' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '../openapi.yaml#/components/responses/Forbidden' }
+      '404': { $ref: '../openapi.yaml#/components/responses/NotFound' }
+      '502': { $ref: '#/components/responses/CatalogUnavailable' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+/api/admin/ai/accounts/{accountId}/models:
+  post:
+    operationId: postAdminAiAccountsByAccountIdModels
+    tags: [admin]
+    summary: 建立 AI 帳戶的模型設定
+    description: 在指定帳戶中建立本地模型設定，id 在帳戶內須唯一。成功後喚醒分析排程並審計。
+    parameters:
+      - $ref: '#/components/parameters/AiAccountId'
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/ModelConfigInput'
+              - required: [id]
+    responses:
+      '201': { $ref: '#/components/responses/Model' }
+      '400':
+        description: 路徑、JSON 或模型欄位不合法、id 已存在或設定儲存區不可用（bad_request）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '../openapi.yaml#/components/responses/Forbidden' }
+      '404': { $ref: '../openapi.yaml#/components/responses/NotFound' }
+      '413': { $ref: '../openapi.yaml#/components/responses/BodyTooLarge' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+/api/admin/ai/accounts/{accountId}/models/{modelId}/config:
+  put:
+    operationId: putAdminAiAccountsByAccountIdModelsByModelIdConfig
+    tags: [admin]
+    summary: 儲存模型完整設定
+    description: |
+      label 和 structured 均須提供。省略 id 使用路徑中的模型 id。提供不同 id 時，建立新模型並保留舊 id 與其啟用狀態供既有引用使用。
+      新 id 必須符合目錄模型 id 規則且未被使用。若舊模型是已選定的非目錄模型，分析模型選擇一併遷移，新模型須支援結構化輸出且尚未選定。
+      成功後喚醒分析排程並審計。
+    parameters:
+      - $ref: '#/components/parameters/AiAccountId'
+      - $ref: '#/components/parameters/ModelId'
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ModelConfigInput' }
+    responses:
+      '200': { $ref: '#/components/responses/Model' }
+      '400':
+        description: 路徑、JSON 或模型欄位不合法、替換 id 不合法或重複、替換分析模型不符合要求或設定儲存區不可用（bad_request）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '../openapi.yaml#/components/responses/Forbidden' }
+      '404': { $ref: '../openapi.yaml#/components/responses/NotFound' }
+      '413': { $ref: '../openapi.yaml#/components/responses/BodyTooLarge' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+/api/admin/ai/accounts/{accountId}:
+  put:
+    operationId: putAdminAiAccountsByAccountId
+    tags: [admin]
+    summary: 更新 AI 帳戶的啟用狀態
+    description: 不改動各模型儲存的 enabled。成功後喚醒分析排程並審計。
+    parameters:
+      - $ref: '#/components/parameters/AiAccountId'
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/EnabledInput' }
+    responses:
+      '200':
+        description: 更新後的帳戶（usage 僅含 quota 和 balance）
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [account]
+              properties:
+                account: { $ref: '#/components/schemas/AiAccount' }
+      '400': { $ref: '#/components/responses/AiInvalidInput' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '../openapi.yaml#/components/responses/Forbidden' }
+      '404': { $ref: '../openapi.yaml#/components/responses/NotFound' }
+      '413': { $ref: '../openapi.yaml#/components/responses/BodyTooLarge' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+/api/admin/ai/accounts/{accountId}/models/{modelId}:
+  put:
+    operationId: putAdminAiAccountsByAccountIdModelsByModelId
+    tags: [admin]
+    summary: 更新已配置模型的啟用狀態
+    description: 修改帳戶內模型的本地啟用設定。分析模型有獨立的有序選擇列表及啟用狀態，見 settings。成功後喚醒分析排程並審計。
+    parameters:
+      - $ref: '#/components/parameters/AiAccountId'
+      - $ref: '#/components/parameters/ModelId'
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/EnabledInput' }
+    responses:
+      '200': { $ref: '#/components/responses/Model' }
+      '400': { $ref: '#/components/responses/AiInvalidInput' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '../openapi.yaml#/components/responses/Forbidden' }
+      '404': { $ref: '../openapi.yaml#/components/responses/NotFound' }
+      '413': { $ref: '../openapi.yaml#/components/responses/BodyTooLarge' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+/api/admin/ai/accounts/{accountId}/test:
+  post:
+    operationId: postAdminAiAccountsByAccountIdTest
+    tags: [admin]
+    summary: 測試 AI 帳戶連線
+    description: |
+      無須請求體（若提供則須為合法 JSON，內容忽略）。帳戶須啟用。
+      選取該帳戶第一個已啟用的分析模型，若可解析連線，以固定短句測試 JSON 回應並紀錄用量；否則查詢模型目錄。
+      測試不傳送書籍內容。供應商失敗亦回 200，使用 result.status 和 reason 表示。回應及儲存測試狀態前重新驗證管理員會話，連線已變更時不覆蓋新連線的測試狀態。可能產生供應商費用，禁止自動重發。
+    parameters:
+      - $ref: '#/components/parameters/AiAccountId'
+    responses:
+      '200':
+        description: 已完成的連線測試結果（成功或失敗）
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [result]
+              properties:
+                result: { $ref: '#/components/schemas/ProbeResult' }
+      '400': { $ref: '#/components/responses/AiInvalidInput' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '../openapi.yaml#/components/responses/Forbidden' }
+      '404': { $ref: '../openapi.yaml#/components/responses/NotFound' }
+      '409':
+        description: 帳戶已停用（conflict）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '413': { $ref: '../openapi.yaml#/components/responses/BodyTooLarge' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+/api/admin/ai/settings:
+  get:
+    operationId: getAdminAiSettings
+    tags: [admin]
+    summary: 讀取有序分析模型選擇及目前狀態
+    responses:
+      '200': { $ref: '#/components/responses/Settings' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '../openapi.yaml#/components/responses/Forbidden' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+  put:
+    operationId: putAdminAiSettings
+    tags: [admin]
+    summary: 儲存有序分析模型選擇
+    description: |
+      接受 models 有序列表、舊版單一 account_id/model_id 物件，或 JSON null（清除列表）；空列表也可清除。
+      帳戶與模型組合不得重複。新增、重新啟用或單一模型選擇時，校驗帳戶啟用狀態與模型能力，必要時向供應商查詢目錄。
+      保留或停用列表內模型可在原帳戶或目錄不可用時完成。模型若明確不支援結構化輸出則拒絕加入；目錄未回報該能力時允許選擇。
+      交易提交前重新驗證管理員、選擇列表與已校驗的連線，設定有實際變更時喚醒分析排程，成功時審計。
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/SettingsInput' }
+    responses:
+      '200': { $ref: '#/components/responses/Settings' }
+      '400':
+        description: JSON 或欄位不合法、重複模型、帳戶未配置或停用、模型不可選或不支援結構化輸出、並行設定或連線變更（bad_request）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '../openapi.yaml#/components/responses/Forbidden' }
+      '404': { $ref: '../openapi.yaml#/components/responses/NotFound' }
+      '413': { $ref: '../openapi.yaml#/components/responses/BodyTooLarge' }
+      '502': { $ref: '#/components/responses/CatalogUnavailable' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+/api/admin/ai/books/{bookId}/policy:
+  parameters:
+    - $ref: '../openapi.yaml#/components/parameters/BookId'
+  get:
+    operationId: getAdminAiBooksByBookIdPolicy
+    tags: [admin]
+    summary: 讀取書籍的外部 AI 帳戶授權政策
+    description: 校驗書籍存在性，讀取仍符合帳戶目前連線目的地的授權。管理員可查詢任何存在的書籍。
+    responses:
+      '200': { $ref: '#/components/responses/BookPolicy' }
+      '400': { $ref: '#/components/responses/AiInvalidPath' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '../openapi.yaml#/components/responses/Forbidden' }
+      '404': { $ref: '../openapi.yaml#/components/responses/NotFound' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+  put:
+    operationId: putAdminAiBooksByBookIdPolicy
+    tags: [admin]
+    summary: 儲存書籍的外部 AI 帳戶授權政策
+    description: |
+      完整替換書籍的 allowed_account_ids，重複 id 合併，空陣列清除授權。僅接受已配置的外部帳戶（local 為 false），帳戶停用與否不影響儲存。
+      授權綁定目前連線目的地，成功時審計。當前人物分析及補充分析排程使用站點啟用的模型池，這份逐書政策仍可管理，但排程不以此政策篩選模型。
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [allowed_account_ids]
+            properties:
+              allowed_account_ids:
+                type: array
+                items: { type: string }
+            additionalProperties: false
+    responses:
+      '200': { $ref: '#/components/responses/BookPolicy' }
+      '400':
+        description: 路徑、JSON 或欄位不合法，或授權含未配置或本地帳戶（bad_request）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '../openapi.yaml#/components/responses/Forbidden' }
+      '404': { $ref: '../openapi.yaml#/components/responses/NotFound' }
+      '413': { $ref: '../openapi.yaml#/components/responses/BodyTooLarge' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+/api/admin/ai/jobs:
+  get:
+    operationId: getAdminAiJobs
+    tags: [admin]
+    summary: 列出人物分析任務
+    description: 依建立時間及資料列降序排列，未提供 book_id 時列出所有任務（含舊正文版本），不分頁。
+    parameters:
+      - name: book_id
+        in: query
+        description: 精確篩選書籍 id，無符合項目回空陣列
+        schema: { type: string }
+    responses:
+      '200':
+        description: 人物分析任務列表
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [jobs]
+              properties:
+                jobs:
+                  type: array
+                  items: { $ref: '#/components/schemas/Job' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '../openapi.yaml#/components/responses/Forbidden' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+  post:
+    operationId: postAdminAiJobs
+    tags: [admin]
+    summary: 啟動指定書籍的人物分析任務
+    description: |
+      任務固定書籍的目前內容版本，按章持久化結果。若已有同版本活動任務可直接回傳該任務；未完成的自動庫存分析亦可轉為手動全書分析。
+      建立或取得任務後喚醒排程並審計，202 僅表示接受請求。實際模型由排程在分段呼叫時選擇，可能產生供應商費用。
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [book_id]
+            properties:
+              book_id: { type: string, minLength: 1, maxLength: 100 }
+            additionalProperties: true
+    responses:
+      '202': { $ref: '#/components/responses/JobAccepted' }
+      '400':
+        description: JSON 或 book_id 不合法（bad_request）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '../openapi.yaml#/components/responses/Forbidden' }
+      '404':
+        description: 書籍不存在（book_not_found）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '409':
+        description: 同版本已有互斥活動任務（active_job_exists）、無章節（no_chapters）、尚未選定模型（not_configured）或模型不可用（model_unavailable）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '413': { $ref: '../openapi.yaml#/components/responses/BodyTooLarge' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+/api/admin/ai/jobs/{jobId}:
+  get:
+    operationId: getAdminAiJobsByJobId
+    tags: [admin]
+    summary: 查詢人物分析任務狀態或結果
+    description: |
+      省略 view 回完整任務、各章候選、合併候選及修訂歷史。view=status 回輕量狀態及結果版本令牌。
+      view=review 回供審閱的全書結果、已完成章節摘要與修訂元資料。view=page 回每頁最多 20 段對白、人物索引及一位人物詳情。
+      審閱及分頁均使用最新修訂（若無則使用合併候選），可包含後續已完成章節。任務舊版本亦可查詢，job.current 表示是否仍符合書籍目前內容版本。
+    parameters:
+      - $ref: '#/components/parameters/AiJobId'
+      - name: view
+        in: query
+        schema: { type: string, enum: [status, page, review] }
+      - name: page
+        in: query
+        description: 僅 view=page 時校驗並使用，由 0 開始，超過末頁時回末頁，無對白時為 0
+        schema: { type: integer, minimum: 0, maximum: 9007199254740991, default: 0 }
+      - name: character
+        in: query
+        description: 僅 view=page 時使用，選定人物 id。省略或找不到時採用第一位，無人物時回 null
+        schema: { type: string }
+    responses:
+      '200':
+        description: 依 view 回傳對應的四種結果之一
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - $ref: '#/components/schemas/JobDetail'
+                - $ref: '#/components/schemas/JobStatusView'
+                - $ref: '#/components/schemas/JobReviewView'
+                - $ref: '#/components/schemas/JobPageView'
+      '400':
+        description: 路徑編碼、view 或 page 不合法（bad_request）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '../openapi.yaml#/components/responses/Forbidden' }
+      '404': { $ref: '../openapi.yaml#/components/responses/NotFound' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+/api/admin/ai/jobs/{jobId}/action:
+  post:
+    operationId: postAdminAiJobsByJobIdAction
+    tags: [admin]
+    summary: 暫停、恢復、取消或重試人物分析任務
+    description: |
+      pause 可由 queued、running、waiting_quota 進入 paused。resume 可由 paused、waiting_quota 回 queued。
+      cancel 可由 queued、running、paused、waiting_quota、failed 進入 canceled。retry 可由 failed、waiting_quota 回 queued 並重置重試次數。
+      已處於目標狀態時回傳原任務（resume/retry 仍先檢查版本與互斥任務）。暫停或取消會中止本程序中的活動呼叫，取消清除閱讀檢查點。成功時喚醒排程並審計。
+    parameters:
+      - $ref: '#/components/parameters/AiJobId'
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [action]
+            properties:
+              action: { type: string, enum: [pause, resume, cancel, retry] }
+            additionalProperties: true
+    responses:
+      '200': { $ref: '#/components/responses/Job' }
+      '400':
+        description: 路徑、JSON 或 action 不合法（bad_request）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '../openapi.yaml#/components/responses/Forbidden' }
+      '404': { $ref: '../openapi.yaml#/components/responses/NotFound' }
+      '409':
+        description: 正文版本已變更（book_changed）、已有互斥活動任務（active_job_exists）或狀態不允許該操作（invalid_transition）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '413': { $ref: '../openapi.yaml#/components/responses/BodyTooLarge' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+/api/admin/ai/jobs/{jobId}/result:
+  put:
+    operationId: putAdminAiJobsByJobIdResult
+    tags: [admin]
+    summary: 儲存或發布人物分析結果修訂
+    description: |
+      接受完整 characters/dialogue 或 patch。一般修訂要求目前正文版本且全書分析已 ready、全部章節已完成。
+      已完成至少一章時，可發布狹義角色編輯（單一人物的 aliases 或 mergeInto，無對白變更），須符合目前分析來源、最新修訂、現行已發布配音及可選的已完成章數；合併人物時另校驗草稿配音版本。
+      baseRevisionId 須等於最新修訂 id（無修訂時省略或 null）。publish 為 true 時原子替換此正文版本的發布結果。合併會遷移對白及適用的配音綁定，後續章節仍可併入已審閱的角色資料。修訂作者取自登入管理員，成功時審計。
+    parameters:
+      - $ref: '#/components/parameters/AiJobId'
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/RevisionInput' }
+    responses:
+      '200':
+        description: 新儲存的修訂（含人物、對白及修訂元資料）
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [revision]
+              properties:
+                revision: { $ref: '#/components/schemas/Revision' }
+      '400':
+        description: 路徑或 JSON 不合法（bad_request），或修訂欄位、人物引用、原文證據、對白範圍、合併目標不合法（invalid_revision）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '../openapi.yaml#/components/responses/Forbidden' }
+      '404': { $ref: '../openapi.yaml#/components/responses/NotFound' }
+      '409':
+        description: 正文已變更（book_changed）、任務未就緒（job_not_ready）、修訂或分析進度衝突（revision_conflict）、名稱或別名衝突（alias_conflict）、配音或草稿版本衝突（cast_changed、draft_changed）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '413': { $ref: '../openapi.yaml#/components/responses/BodyTooLarge' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+components:
+  parameters:
+    AiAccountId:
+      name: accountId
+      in: path
+      required: true
+      description: AI 帳戶 id（URL-encoded）
+      schema: { type: string }
+    ModelId:
+      name: modelId
+      in: path
+      required: true
+      description: 帳戶內已配置的模型 id（URL-encoded，含斜線時須編碼）
+      schema: { type: string }
+    AiJobId:
+      name: jobId
+      in: path
+      required: true
+      description: 人物分析任務 id（URL-encoded）
+      schema: { type: string, format: uuid }
+  schemas:
+    CatalogErrorCode:
+      type: string
+      enum: [auth, rate_limit, unavailable, invalid_response]
+    CatalogModel:
+      type: object
+      required: [id, label]
+      properties:
+        id: { type: string, maxLength: 256, pattern: '^[A-Za-z0-9_][A-Za-z0-9._:@+-]*(/[A-Za-z0-9_][A-Za-z0-9._:@+-]*)*$' }
+        label: { type: string, minLength: 1, maxLength: 256, description: 供應商顯示名稱（最多 160 字元），缺失或不合法時使用 id }
+        structured: { type: boolean, description: 省略表示供應商未回報結構化輸出能力 }
+        lowEffort: { type: boolean, const: true, description: 提供時表示供應商支援 low reasoning effort }
+    CatalogAccount:
+      type: object
+      required: [account_id, label, enabled, models, error]
+      properties:
+        account_id: { type: string }
+        label: { type: string }
+        enabled: { type: boolean }
+        models:
+          type: array
+          items:
+            type: object
+            required: [id, label, enabled]
+            properties:
+              id: { type: string, description: 供應商目錄 id 或保留的部署及已儲存模型 id }
+              label: { type: string }
+              structured: { type: boolean }
+              lowEffort: { type: boolean, const: true }
+              enabled: { type: boolean, description: 此目錄項目目前可選；已選但目錄缺失時為 false }
+              source: { type: string, enum: [deployment, saved], description: 降級或保留的模型來源，即時目錄項目省略此欄位 }
+        error:
+          oneOf:
+            - $ref: '#/components/schemas/CatalogErrorCode'
+            - type: 'null'
+    UsageFilter:
+      type: string
+      minLength: 1
+      maxLength: 512
+      pattern: '^[^\x00-\x1f\x7f]*\S[^\x00-\x1f\x7f]*$'
+      description: 非空且不得含控制字元，按原值精確比對
+    UsageCursor:
+      type: string
+      pattern: '^[A-Za-z0-9_-]{1,96}$'
+      description: 服務端產生的 base64url 游標，內含時間戳、帳本及資料列 id；使用上一頁的 next_cursor
+    Month:
+      type: string
+      pattern: '^\d{4}-(0[1-9]|1[0-2])$'
+    UsageCallId:
+      type: string
+      pattern: '^(analysis|request):[1-9][0-9]*$'
+      description: 冒號後的資料列 id 須為正的安全整數
+    UsageSource:
+      type: string
+      enum: [chapter_analysis, reading_supplement, analysis_unknown, connection_test, voice_tag_classification]
+    UsageStatus:
+      type: string
+      enum: [unknown, succeeded, failed, canceled]
+    UsageCall:
+      type: object
+      required: [id, at, account_id, model_id, source, status, error, job_id, book_id, chapter_id, input_tokens, output_tokens, total_tokens, calls, granularity]
+      properties:
+        id: { $ref: '#/components/schemas/UsageCallId' }
+        at: { type: string, format: date-time }
+        account_id: { type: string }
+        model_id: { type: string }
+        source: { $ref: '#/components/schemas/UsageSource' }
+        status: { $ref: '#/components/schemas/UsageStatus' }
+        error: { type: [string, 'null'], description: 淨化後的失敗原因；無原因或歷史分析帳本為 null }
+        job_id: { type: [string, 'null'] }
+        book_id: { type: [string, 'null'], description: 獨立呼叫或原任務已刪除時為 null }
+        chapter_id: { type: [string, 'null'] }
+        input_tokens: { type: [integer, 'null'], minimum: 0, description: 未回報時為 null，歷史分析帳本的零亦視為未回報 }
+        output_tokens: { type: [integer, 'null'], minimum: 0 }
+        total_tokens: { type: [integer, 'null'], minimum: 0 }
+        calls: { type: integer, minimum: 0 }
+        granularity: { type: string, enum: [call, aggregate], description: calls 等於 1 為 call，其餘為 aggregate }
+    UsageTotals:
+      type: object
+      required: [input_tokens, output_tokens, total_tokens, calls]
+      properties:
+        input_tokens: { type: integer, minimum: 0 }
+        output_tokens: { type: integer, minimum: 0 }
+        total_tokens: { type: integer, minimum: 0 }
+        calls: { type: integer, minimum: 0 }
+    UsageSummary:
+      type: object
+      required: [detailed, analysis_batches, monthly]
+      properties:
+        detailed:
+          $ref: '#/components/schemas/UsageTotals'
+          description: 獨立呼叫帳本（連線測試、語音標籤分類）合計
+        analysis_batches:
+          $ref: '#/components/schemas/UsageTotals'
+          description: 分析用量帳本合計，可能為批次紀錄
+        monthly:
+          $ref: '#/components/schemas/UsageTotals'
+          description: 相容的月份帳本合計，與 detailed 可能重疊。僅有月份、帳戶、模型篩選或無篩選時統計，其他日期或細粒度篩選時為四欄皆零
+    UsageCallsPage:
+      type: object
+      required: [calls, summary, next_cursor]
+      properties:
+        calls:
+          type: array
+          maxItems: 100
+          items: { $ref: '#/components/schemas/UsageCall' }
+        summary: { $ref: '#/components/schemas/UsageSummary' }
+        next_cursor:
+          oneOf:
+            - $ref: '#/components/schemas/UsageCursor'
+            - type: 'null'
+    UsageRow:
+      allOf:
+        - $ref: '#/components/schemas/UsageTotals'
+        - type: object
+          required: [account_id, model_id, month]
+          properties:
+            account_id: { type: string }
+            model_id: { type: string }
+            month: { $ref: '#/components/schemas/Month' }
+    ConfigText:
+      type: string
+      minLength: 1
+      pattern: '^[^\x00-\x1f\x7f]*\S[^\x00-\x1f\x7f]*$'
+      description: 不含控制字元的非空字串，儲存時去除首尾空白
+    AccountConfigInput:
+      type: object
+      required: [label, local, base_url]
+      properties:
+        id: { $ref: '#/components/schemas/ConfigText' }
+        label: { $ref: '#/components/schemas/ConfigText' }
+        local: { type: boolean }
+        base_url:
+          type: string
+          format: uri
+          description: 絕對 HTTP(S) URL，不含 userinfo、query、fragment、空白或反斜線。外部帳戶須為 HTTPS；本地帳戶須為 localhost 或回環、私有、overlay IP（HTTP 或 HTTPS）。儲存時移除尾端斜線
+        api_key:
+          type: [string, 'null']
+          maxLength: 4096
+          pattern: '^[\x21-\x7e]*$'
+          writeOnly: true
+          description: 供應商憑據，僅寫入。省略保留，null 或空字串明確清除，非空值須為可列印 ASCII（不含空格）
+      additionalProperties: false
+    AiAccountConfig:
+      type: object
+      required: [id, label, base_url, local, credential_configured]
+      properties:
+        id: { type: string }
+        label: { type: string }
+        base_url: { type: string, format: uri }
+        local: { type: boolean }
+        credential_configured: { type: boolean, description: 服務端目前有符合格式要求的憑據值，實際供應商認證是否成功由連線測試檢查 }
+    ModelConfigInput:
+      type: object
+      required: [label, structured]
+      properties:
+        id: { $ref: '#/components/schemas/ConfigText' }
+        label: { $ref: '#/components/schemas/ConfigText' }
+        structured: { type: boolean, description: 是否支援結構化輸出 }
+      additionalProperties: false
+    Model:
+      type: object
+      required: [id, label, structured, enabled]
+      properties:
+        id: { type: string }
+        label: { type: string }
+        structured: { type: boolean }
+        enabled: { type: boolean, description: 帳戶內模型本身的啟用設定 }
+    EnabledInput:
+      type: object
+      required: [enabled]
+      properties:
+        enabled: { type: boolean }
+      additionalProperties: false
+    TestStatus:
+      type: object
+      required: [status, checked_at]
+      properties:
+        status: { type: string, enum: [ok, failed] }
+        checked_at: { type: string, format: date-time }
+    ProbeResult:
+      allOf:
+        - $ref: '#/components/schemas/TestStatus'
+        - oneOf:
+            - type: object
+              required: [latency_ms]
+              properties:
+                status: { const: ok }
+                latency_ms: { type: integer, minimum: 0 }
+            - type: object
+              required: [reason]
+              properties:
+                status: { const: failed }
+                reason:
+                  type: string
+                  enum: [auth, quota, rate_limit, unavailable, timeout, invalid_request, invalid_output, output_limit, chapter_too_large, invalid_response]
+                  description: 淨化後的供應商或目錄查詢失敗碼
+    AccountUsage:
+      type: object
+      required: [quota, balance]
+      properties:
+        quota: { type: string, const: unknown }
+        balance: { type: string, const: unknown }
+    AiAccount:
+      type: object
+      required: [id, label, local, enabled, models, last_test, usage]
+      properties:
+        id: { type: string }
+        label: { type: string }
+        local: { type: boolean }
+        enabled: { type: boolean }
+        models:
+          type: array
+          items: { $ref: '#/components/schemas/Model' }
+        last_test:
+          description: 符合目前連線設定的最後測試狀態；無紀錄或連線目的地已變更時為 null
+          oneOf:
+            - $ref: '#/components/schemas/TestStatus'
+            - type: 'null'
+        usage: { $ref: '#/components/schemas/AccountUsage' }
+    AccountWithUsage:
+      allOf:
+        - $ref: '#/components/schemas/AiAccount'
+        - type: object
+          properties:
+            usage:
+              type: object
+              required: [recorded, official]
+              properties:
+                recorded:
+                  type: array
+                  description: UTC 本月按模型統計本地用量，包含分析帳本與月份帳本，避免重算已有月份紀錄的獨立呼叫
+                  items: { $ref: '#/components/schemas/UsageRow' }
+                official: { $ref: '#/components/schemas/OfficialUsageSnapshot' }
+    AiUsagePeriod:
+      type: string
+      enum: ['1h', '5h', day, week, month, other]
+    OfficialUsageWindow:
+      type: object
+      required: [period, unit]
+      properties:
+        period: { $ref: '#/components/schemas/AiUsagePeriod' }
+        unit: { type: string, enum: [characters, seconds, credits, requests, tokens, percent, currency] }
+        label: { type: string }
+        currency: { type: string }
+        starts_at: { type: string, format: date-time }
+        reset_at: { type: string, format: date-time }
+        used: { type: number, minimum: 0 }
+        limit: { type: number, minimum: 0 }
+        used_percent: { type: number, minimum: 0 }
+        exhausted: { type: boolean }
+      description: 已到重置時間的視窗省略 used、used_percent、exhausted
+    OfficialUsageBalance:
+      type: object
+      properties:
+        remaining: { type: number }
+        insufficient: { type: boolean }
+      required: [remaining]
+      oneOf:
+        - required: [currency]
+          properties: { currency: { type: string }, unit: false }
+        - required: [unit]
+          properties: { unit: { type: string, enum: [characters, seconds, credits, requests, tokens] }, currency: false }
+    OfficialUsageMetric:
+      type: object
+      required: [id, label, value]
+      properties:
+        id: { type: string }
+        label: { type: string }
+        value: { type: [number, string] }
+        unit: { type: string }
+        period: { $ref: '#/components/schemas/AiUsagePeriod' }
+        currency: { type: string }
+    OfficialUsageSnapshot:
+      type: object
+      required: [status, source, as_of, checked_at, next_check_at, windows, balance, metrics, error]
+      properties:
+        status: { type: string, enum: [known, partial, stale, unavailable, not_configured, unsupported] }
+        source: { type: string, enum: [gateway, balance_url, none] }
+        as_of: { type: [string, 'null'], format: date-time }
+        checked_at: { type: [string, 'null'], format: date-time }
+        next_check_at: { type: [string, 'null'], format: date-time }
+        windows:
+          type: array
+          items: { $ref: '#/components/schemas/OfficialUsageWindow' }
+        balance:
+          oneOf:
+            - $ref: '#/components/schemas/OfficialUsageBalance'
+            - type: 'null'
+        metrics:
+          type: array
+          items: { $ref: '#/components/schemas/OfficialUsageMetric' }
+        error:
+          oneOf:
+            - $ref: '#/components/schemas/CatalogErrorCode'
+            - type: 'null'
+    Selection:
+      type: object
+      required: [account_id, model_id]
+      properties:
+        account_id: { type: string }
+        model_id: { type: string }
+    SettingsInput:
+      oneOf:
+        - type: 'null'
+        - type: object
+          required: [account_id, model_id]
+          properties:
+            account_id: { type: string }
+            model_id: { type: string }
+          additionalProperties: false
+        - type: object
+          required: [models]
+          properties:
+            models:
+              type: array
+              items:
+                type: object
+                required: [account_id, model_id, enabled]
+                properties:
+                  account_id: { type: string }
+                  model_id: { type: string }
+                  enabled: { type: boolean }
+                additionalProperties: false
+              description: 按優先順序排列，account_id 與 model_id 的組合須唯一
+          additionalProperties: false
+    AnalysisModelStatus:
+      allOf:
+        - $ref: '#/components/schemas/Selection'
+        - type: object
+          required: [enabled, active, cooldown_until, reason]
+          properties:
+            enabled: { type: boolean, description: 在分析模型列表中的啟用設定 }
+            active: { type: boolean, description: 首個可解析且未冷卻的啟用模型為 true }
+            cooldown_until: { type: [string, 'null'], format: date-time }
+            reason: { type: [string, 'null'], description: 冷卻原因碼，或已啟用但無法解析時的 model_unavailable }
+    Settings:
+      type: object
+      required: [selection, models]
+      properties:
+        selection:
+          description: 列表中首個 enabled 的已儲存選擇，可能暫時不可用；無選擇時為 null
+          oneOf:
+            - $ref: '#/components/schemas/Selection'
+            - type: 'null'
+        models:
+          type: array
+          items: { $ref: '#/components/schemas/AnalysisModelStatus' }
+    BookPolicy:
+      type: object
+      required: [book_id, allowed_account_ids]
+      properties:
+        book_id: { type: string }
+        allowed_account_ids:
+          type: array
+          uniqueItems: true
+          description: 依帳戶 id 排序的有效外部帳戶授權
+          items: { type: string }
+    Job:
+      type: object
+      required: [id, bookId, contentHash, contentVersion, accountId, modelId, status, error, retryAt, retryCount, maxRetry, chapterResponseTimeoutMs, requestedBy, createdAt, updatedAt, finishedAt, totalChapters, completedChapters, current]
+      properties:
+        id: { type: string, format: uuid }
+        bookId: { type: string }
+        contentHash: { type: string, description: 建立任務時的正文雜湊 }
+        contentVersion: { type: integer, minimum: 1 }
+        accountId: { type: string, description: 最近一次呼叫使用的帳戶，尚未配置模型的自動任務可為空字串 }
+        modelId: { type: string, description: 最近一次呼叫使用的模型，尚未配置模型的自動任務可為空字串 }
+        status: { type: string, enum: [queued, running, paused, waiting_quota, ready, failed, canceled] }
+        error: { type: [string, 'null'], description: 淨化後的錯誤或等待原因碼，例如 not_configured、model_unavailable、timeout、quota、book_changed }
+        retryAt: { type: [string, 'null'], format: date-time }
+        retryCount: { type: integer, minimum: 0, description: 目前未完成分段的自動重試次數 }
+        maxRetry: { type: integer, const: 10 }
+        chapterResponseTimeoutMs: { type: integer, minimum: 90000, maximum: 180000, description: 按當前重試次數計算的單次呼叫回應逾時毫秒，首輪 90 秒，每次重試乘 1.25 後取整秒，上限 180 秒 }
+        requestedBy: { type: string }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+        finishedAt: { type: [string, 'null'], format: date-time }
+        totalChapters: { type: integer, minimum: 0 }
+        completedChapters: { type: integer, minimum: 0 }
+        current: { type: boolean, description: 任務的內容版本及雜湊是否仍符合書籍 }
+    Evidence:
+      type: object
+      required: [chapterId, start, end, quote, paragraphIndex, endParagraphIndex]
+      properties:
+        chapterId: { type: string }
+        start: { type: integer, minimum: 0, description: 章節原文 UTF-16 起點（含） }
+        end: { type: integer, minimum: 1, description: 章節原文 UTF-16 終點（不含） }
+        quote: { type: string, description: 原文在 start、end 範圍內的字串 }
+        paragraphIndex: { type: integer, minimum: 0, description: 起點所在非空白段落的零起始索引 }
+        endParagraphIndex: { type: integer, minimum: 0, description: 終點前一字元所在非空白段落的零起始索引 }
+    CharacterFields:
+      type: object
+      required: [name, aliases, gender, age, personality, confidence, evidence]
+      properties:
+        name: { type: string }
+        aliases:
+          type: array
+          items: { type: string }
+        gender: { type: [string, 'null'] }
+        age: { type: [string, number, 'null'], minimum: 0 }
+        personality:
+          type: array
+          items: { type: string }
+        confidence: { type: [number, 'null'], minimum: 0, maximum: 1 }
+        evidence:
+          type: array
+          items: { $ref: '#/components/schemas/Evidence' }
+    Character:
+      allOf:
+        - $ref: '#/components/schemas/CharacterFields'
+        - type: object
+          required: [id]
+          properties:
+            id: { type: string, description: 全書合併人物 id，原始候選以任務 id 加序號生成 }
+    Dialogue:
+      allOf:
+        - $ref: '#/components/schemas/Evidence'
+        - type: object
+          required: [characterId]
+          properties:
+            characterId: { type: [string, 'null'], description: 全書人物 id，未能歸屬時為 null }
+    Candidate:
+      type: object
+      required: [characters, dialogue]
+      properties:
+        characters:
+          type: array
+          items: { $ref: '#/components/schemas/Character' }
+        dialogue:
+          type: array
+          items: { $ref: '#/components/schemas/Dialogue' }
+    ChapterCandidate:
+      type: object
+      required: [chapterId, ordinal, characters, dialogue]
+      properties:
+        chapterId: { type: string }
+        ordinal: { type: integer, minimum: 1 }
+        characters:
+          type: array
+          items: { $ref: '#/components/schemas/CharacterFields' }
+        dialogue:
+          type: array
+          items:
+            allOf:
+              - $ref: '#/components/schemas/Evidence'
+              - type: object
+                required: [speaker]
+                properties:
+                  speaker: { type: [string, 'null'], description: 單章候選中的發言者姓名 }
+    RevisionMetadata:
+      type: object
+      required: [id, baseRevisionId, userId, createdAt, published, note]
+      properties:
+        id: { type: string, format: uuid }
+        baseRevisionId: { type: [string, 'null'], description: 直接父修訂 id，初次修訂為 null }
+        userId: { type: string }
+        createdAt: { type: string, format: date-time }
+        published: { type: boolean, description: 此修訂建立時是否發布；目前生效版本另見 publishedRevisionId 或 publishedRevision }
+        note: { type: [string, 'null'] }
+    Revision:
+      allOf:
+        - $ref: '#/components/schemas/RevisionMetadata'
+        - $ref: '#/components/schemas/Candidate'
+    JobDetail:
+      type: object
+      required: [job, chapters, candidate, revision, revisions, publishedRevisionId]
+      properties:
+        job: { $ref: '#/components/schemas/Job' }
+        chapters:
+          type: array
+          description: 已完成分析的章節候選，依章序排列
+          items: { $ref: '#/components/schemas/ChapterCandidate' }
+        candidate: { $ref: '#/components/schemas/Candidate' }
+        revision:
+          description: 最新修訂，角色修訂可即時合併後續完成章節；無修訂為 null
+          oneOf:
+            - $ref: '#/components/schemas/Revision'
+            - type: 'null'
+        revisions:
+          type: array
+          description: 修訂元資料，依建立順序降序排列
+          items: { $ref: '#/components/schemas/RevisionMetadata' }
+        publishedRevisionId: { type: [string, 'null'], description: 目前正文版本由此任務發布的修訂 id，否則為 null }
+    JobStatusView:
+      type: object
+      required: [job, completedSequence, latestRevisionId, publishedRevisionId, resultVersion]
+      properties:
+        job: { $ref: '#/components/schemas/Job' }
+        completedSequence: { type: integer, minimum: 0, description: 已完成章節的最大完成序號，未完成任何章節時為 0 }
+        latestRevisionId: { type: [string, 'null'] }
+        publishedRevisionId: { type: [string, 'null'] }
+        resultVersion: { $ref: '#/components/schemas/ResultVersion' }
+    ResultVersion:
+      type: string
+      description: 服務端依正文雜湊、版本、完成序號、任務狀態、更新時間和修訂等生成的 JSON 字串令牌，供客戶端按原值比對結果是否更新
+    ReviewChapter:
+      type: object
+      required: [chapterId, ordinal, title]
+      properties:
+        chapterId: { type: string }
+        ordinal: { type: integer, minimum: 1 }
+        title: { type: string, description: 章節名稱，缺失或空白時由章序生成預設名稱 }
+    ReviewBase:
+      type: object
+      required: [resultVersion, chapters, revision, publishedRevision]
+      properties:
+        resultVersion: { $ref: '#/components/schemas/ResultVersion' }
+        chapters:
+          type: array
+          description: 已完成分析的章節摘要，依章序排列
+          items: { $ref: '#/components/schemas/ReviewChapter' }
+        revision:
+          oneOf:
+            - $ref: '#/components/schemas/RevisionMetadata'
+            - type: 'null'
+        publishedRevision:
+          oneOf:
+            - $ref: '#/components/schemas/RevisionMetadata'
+            - type: 'null'
+    JobReviewView:
+      allOf:
+        - $ref: '#/components/schemas/ReviewBase'
+        - type: object
+          required: [result]
+          properties:
+            result: { $ref: '#/components/schemas/Candidate' }
+    JobPageView:
+      allOf:
+        - $ref: '#/components/schemas/ReviewBase'
+        - type: object
+          required: [page, pageSize, dialogueCount, character, characters, dialogue]
+          properties:
+            page: { type: integer, minimum: 0 }
+            pageSize: { type: integer, const: 20 }
+            dialogueCount: { type: integer, minimum: 0, description: 全書對白總數 }
+            character:
+              oneOf:
+                - $ref: '#/components/schemas/Character'
+                - type: 'null'
+            characters:
+              type: array
+              items:
+                type: object
+                required: [id, name]
+                properties:
+                  id: { type: string }
+                  name: { type: string }
+            dialogue:
+              type: array
+              maxItems: 20
+              items: { $ref: '#/components/schemas/Dialogue' }
+    ReviewText:
+      type: string
+      minLength: 1
+      maxLength: 200
+      pattern: '\S'
+      description: 非空白字串，服務端去除首尾空白
+    ReviewTrait:
+      type: string
+      minLength: 1
+      maxLength: 500
+      pattern: '\S'
+    EvidenceInput:
+      type: object
+      required: [chapterId, start, end]
+      properties:
+        chapterId: { $ref: '#/components/schemas/ReviewText' }
+        start: { type: integer, minimum: 0, maximum: 9007199254740991 }
+        end: { type: integer, minimum: 1, maximum: 9007199254740991 }
+        quote: { type: string }
+        paragraphIndex: { type: integer, description: 客戶端可帶回原欄位，服務端重新計算 }
+        endParagraphIndex: { type: integer, description: 客戶端可帶回原欄位，服務端重新計算 }
+      description: 章節須屬於任務且正文雜湊吻合；UTF-16 範圍須在原文內、start 小於 end、首尾位於非空白段落且截取字串須完整。提供 quote 時須與原文完全相等
+      additionalProperties: true
+    CharacterInputFields:
+      type: object
+      properties:
+        name: { $ref: '#/components/schemas/ReviewText' }
+        aliases:
+          type: [array, 'null']
+          items: { $ref: '#/components/schemas/ReviewText' }
+        gender:
+          oneOf:
+            - $ref: '#/components/schemas/ReviewText'
+            - type: 'null'
+        age:
+          oneOf:
+            - $ref: '#/components/schemas/ReviewText'
+            - type: number
+              minimum: 0
+            - type: 'null'
+        personality:
+          oneOf:
+            - $ref: '#/components/schemas/ReviewTrait'
+            - type: array
+              items: { $ref: '#/components/schemas/ReviewTrait' }
+            - type: 'null'
+        confidence: { type: [number, 'null'], minimum: 0, maximum: 1 }
+        evidence:
+          type: [array, 'null']
+          items: { $ref: '#/components/schemas/EvidenceInput' }
+      description: 完整修訂中省略或以 null 提供 aliases、personality、evidence 時轉空陣列；gender、age、confidence 預設 null
+    CharacterInput:
+      allOf:
+        - $ref: '#/components/schemas/CharacterInputFields'
+        - type: object
+          required: [id, name]
+          properties:
+            id: { $ref: '#/components/schemas/ReviewText' }
+    CharacterPatch:
+      allOf:
+        - $ref: '#/components/schemas/CharacterInputFields'
+        - type: object
+          required: [id]
+          properties:
+            id: { $ref: '#/components/schemas/ReviewText' }
+            mergeInto: { $ref: '#/components/schemas/ReviewText' }
+            aliases:
+              type: array
+              items: { $ref: '#/components/schemas/ReviewText' }
+          description: id 必須為基礎結果內既有人物且不可重複編輯。未提供的欄位沿用；mergeInto 合併至另一既有人物，禁止自我或鏈式合併，合併後移除來源人物並遷移對白
+      unevaluatedProperties: false
+    DialogueInput:
+      allOf:
+        - $ref: '#/components/schemas/EvidenceInput'
+        - type: object
+          required: [characterId]
+          properties:
+            characterId:
+              oneOf:
+                - $ref: '#/components/schemas/ReviewText'
+                - type: 'null'
+    DialoguePatch:
+      type: object
+      required: [chapterId, start, end, characterId]
+      properties:
+        chapterId: { $ref: '#/components/schemas/ReviewText' }
+        start: { type: integer, minimum: 0 }
+        end: { type: integer, minimum: 1 }
+        characterId:
+          oneOf:
+            - $ref: '#/components/schemas/ReviewText'
+            - type: 'null'
+      description: chapterId、start、end 必須精確匹配基礎結果的既有對白且不可重複，characterId 須為合併後人物 id 或 null
+      additionalProperties: false
+    ResultPatch:
+      type: object
+      properties:
+        characters:
+          type: [array, 'null']
+          items: { $ref: '#/components/schemas/CharacterPatch' }
+        dialogue:
+          type: [array, 'null']
+          items: { $ref: '#/components/schemas/DialoguePatch' }
+      additionalProperties: false
+      description: 增量修訂，以最新修訂或全書候選為基礎。名稱、別名及合併後的人物名稱以 NFKC、小寫及 trim 校驗衝突，涉及編輯的人物不得與其他姓名或別名衝突
+    RevisionInput:
+      type: object
+      properties:
+        baseRevisionId: { type: [string, 'null'], default: null }
+        publish: { type: boolean, default: false }
+        note: { type: [string, 'null'], minLength: 1, maxLength: 2000, pattern: '\S' }
+        expectedCastRevisionId: { type: [string, 'null'], description: 狹義角色發布時必須提供目前已發布配音 id 或 null }
+        expectedDraftRevisionId: { type: [string, 'null'], description: 狹義角色合併發布時須符合目前配音草稿 id，無草稿時可省略或 null }
+        expectedCompletedChapters: { type: integer, minimum: 0, description: 狹義角色發布選填的已完成章數，提供時須符合目前進度 }
+        characters:
+          type: array
+          items: { $ref: '#/components/schemas/CharacterInput' }
+          description: 完整修訂的人物列表，id 須唯一
+        dialogue:
+          type: array
+          items: { $ref: '#/components/schemas/DialogueInput' }
+          description: 完整修訂的對白列表，非 null 的 characterId 必須指向本次人物列表的 id
+        patch: { $ref: '#/components/schemas/ResultPatch' }
+      oneOf:
+        - required: [characters, dialogue]
+          properties: { patch: false }
+        - required: [patch]
+          properties: { characters: false, dialogue: false }
+      additionalProperties: true
+      description: |
+        一般修訂使用完整結果或 patch。狹義角色發布使用 publish=true、patch.characters 恰有一項，該項恰有 id 與 aliases 陣列或 id 與 mergeInto，並省略 patch.dialogue 或傳空陣列。
+        此模式必須提供 expectedCastRevisionId（含 null），可在分析尚未全部完成時發布。其他修訂須待全書分析完成。頂層未知欄位忽略，userId 概以登入管理員覆蓋。
+  responses:
+    AiInvalidPath:
+      description: 路徑 URL 編碼不合法（bad_request）
+      content:
+        application/json:
+          schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+    AiInvalidInput:
+      description: JSON、路徑編碼或請求欄位不合法（bad_request）
+      content:
+        application/json:
+          schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+    CatalogUnavailable:
+      description: 'AI model catalog unavailable（code 為 auth、rate_limit、unavailable 或 invalid_response）'
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: '../openapi.yaml#/components/schemas/Error'
+              - properties:
+                  error: { const: 'AI model catalog unavailable' }
+                  code: { $ref: '#/components/schemas/CatalogErrorCode' }
+    AiAccountConfig:
+      description: 帳戶完整連線設定（憑據僅回傳 credential_configured）
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [config]
+            properties:
+              config: { $ref: '#/components/schemas/AiAccountConfig' }
+    AccountCreated:
+      description: 已建立的帳戶連線設定
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [config]
+            properties:
+              config: { $ref: '#/components/schemas/AiAccountConfig' }
+    Model:
+      description: 已儲存的模型設定及啟用狀態
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [model]
+            properties:
+              model: { $ref: '#/components/schemas/Model' }
+    Settings:
+      description: 已儲存的首選模型及有序分析模型狀態
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Settings' }
+    BookPolicy:
+      description: 書籍目前有效的 AI 政策
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [policy]
+            properties:
+              policy: { $ref: '#/components/schemas/BookPolicy' }
+    Job:
+      description: 任務目前狀態
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [job]
+            properties:
+              job: { $ref: '#/components/schemas/Job' }
+    JobAccepted:
+      description: 已接受分析任務，回傳新建或既有任務
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [job]
+            properties:
+              job: { $ref: '#/components/schemas/Job' }

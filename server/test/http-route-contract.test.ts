@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
 import test from 'node:test';
-import { parse } from 'yaml';
+import { checkJson, documents, entry, main, operationBody, resolve } from './openapi.ts';
 import { auth, jsonBody, startTestServer } from './helpers.ts';
 import { expectStatus, playbackFixture } from './playback-fixture.ts';
+import { FORMAT_CONTENT_TYPE } from '../src/tts/formats.ts';
 
 const root = new URL('../../contract/', import.meta.url);
 const inventory = readFileSync(new URL('endpoints.md', root), 'utf8');
@@ -22,29 +23,6 @@ test('inventory counts distinct method/path pairs', () => {
   assert.equal(keys.size, Number(inventory.match(/\*\*(\d+) 個端點/)?.[1]));
 });
 
-const files = ['openapi.yaml', ...readdirSync(new URL('paths/', root))
-  .filter(name => name.endsWith('.yaml')).map(name => `paths/${name}`)];
-const documents = new Map(files.map(file => {
-  const url = new URL(file, root);
-  return [url.href, parse(readFileSync(url, 'utf8'))];
-}));
-const entry = new URL('openapi.yaml', root).href;
-const main = documents.get(entry);
-
-function resolve(ref: string, base: string) {
-  const url = new URL(ref, base);
-  const pointer = decodeURIComponent(url.hash.slice(1));
-  url.hash = '';
-  let value = documents.get(url.href);
-  assert.match(pointer, /^\//);
-  for (const token of pointer.slice(1).split('/')) {
-    const key = token.replaceAll('~1', '/').replaceAll('~0', '~');
-    assert.ok(value && Object.hasOwn(value, key), `unresolved ${ref} in ${base}`);
-    value = value[key];
-  }
-  return value;
-}
-
 function checkRefs(node: unknown, base: string) {
   if (!node || typeof node !== 'object') return;
   if ('$ref' in node) resolve(String(node.$ref), base);
@@ -53,30 +31,47 @@ function checkRefs(node: unknown, base: string) {
 
 test('OpenAPI resolves local references and covers exactly the marked operations', () => {
   const operations = new Set<string>();
+  const operationIds = new Set<string>();
   for (const [file, doc] of documents) {
     checkRefs(doc, file);
     for (const path of Object.keys(doc).filter(k => k.startsWith('/api/'))) {
       assert.ok(main.paths[path], `missing OpenAPI path ${path}`);
       assert.equal(resolve(main.paths[path].$ref, entry), doc[path], `wrong reference for ${path}`);
-      for (const [method, operation] of Object.entries(doc[path])) {
+      for (const method of Object.keys(doc[path])) {
+        const operation = doc[path][method];
         if (!/^(get|put|post|patch|delete|head)$/.test(method)) continue;
         const key = `${method.toUpperCase()} ${path}`;
         assert.ok(!operations.has(key), `duplicate OpenAPI operation ${key}`);
         operations.add(key);
+        assert.ok(operation.operationId && !operationIds.has(operation.operationId), `missing or duplicate operationId: ${key}`);
+        operationIds.add(operation.operationId);
         const route = routes.find(r => `${r.method} ${r.path}` === key);
         assert.ok(route, key);
-        const security = (operation as { security?: unknown[] }).security ?? main.security;
-        assert.equal(security.length === 0, route.access.startsWith('公開'), key);
+        const security = operation.security ?? main.security;
+        assert.deepEqual(security, route.access.startsWith('公開') ? [] : [{ bearerAuth: [] }], key);
+        const parameters = [...(doc[path].parameters ?? []), ...(operation.parameters ?? [])]
+          .map(parameter => parameter.$ref ? resolve(parameter.$ref, file) : parameter);
+        const pathParams = parameters.filter(parameter => parameter.in === 'path');
+        assert.deepEqual(pathParams.map(parameter => parameter.name).sort(),
+          [...path.matchAll(/\{([^}]+)\}/g)].map(match => match[1]).sort(), key);
+        assert.ok(pathParams.every(parameter => parameter.required === true), key);
+        if (operation.requestBody) operationBody(method, path);
+        const statuses = Object.keys(operation.responses);
+        assert.ok(statuses.some(status => /^2\d\d$/.test(status)), `missing success response: ${key}`);
+        for (const status of statuses) {
+          if (/^\d{3}$/.test(status)) operationBody(method, path, Number(status));
+        }
       }
     }
   }
   const covered = routes.filter(r => r.covered);
+  assert.equal(covered.length, routes.length, 'every listed operation needs an OpenAPI definition');
   assert.deepEqual(new Set(Object.keys(main.paths)), new Set(covered.map(r => r.path)));
   assert.deepEqual(operations, new Set(covered.map(r => `${r.method} ${r.path}`)));
 });
 
 test('reader-state schema matches the runtime delta shape', () => {
-  const document = parse(readFileSync(new URL('../../contract/paths/books.yaml', import.meta.url), 'utf8')) as Record<string, any>;
+  const document = documents.get(new URL('paths/books.yaml', root).href);
   const schema = document['/api/me/books/{bookId}/reader-state'].put.requestBody.content['application/json'].schema;
   assert.equal(schema.additionalProperties, false);
   assert.equal(schema.properties.preferences.additionalProperties, false);
@@ -162,18 +157,49 @@ test('static route scan catches unlisted paths, methods, regex branches and book
 
 async function documentedResponse(method: string, path: string, response: Response, status: number) {
   await expectStatus(response, status);
-  const ref = new URL(main.paths[path].$ref, entry).href;
-  const definition = resolve(ref, entry)[method.toLowerCase()].responses[status];
-  assert.ok(definition, `${method} ${path}: undocumented ${status}`);
-  const spec = definition.$ref ? resolve(definition.$ref, ref) : definition;
+  const { spec } = operationBody(method, path, status);
   if (spec.content) {
-    const contentType = response.headers.get('content-type')?.split(';')[0] ?? '';
-    assert.ok(Object.hasOwn(spec.content, contentType), `${method} ${path}: undocumented ${contentType}`);
+    const contentType = response.headers.get('content-type') ?? '';
+    const media = contentType.split(';')[0].trim();
+    assert.ok(Object.hasOwn(spec.content, contentType) || Object.hasOwn(spec.content, media),
+      `${method} ${path}: undocumented ${contentType}`);
+    if (media === 'application/json') checkJson(method, path, await response.clone().json(), status);
   } else {
     assert.equal((await response.arrayBuffer()).byteLength, 0, `${method} ${path}: response must be empty`);
   }
   return response;
 }
+
+test('speech requests and media types match the contract, including parameterized Opus formats', async t => {
+  const path = '/api/tts/speak';
+  const input = { voice_id: 'test-voice', text: '试听。' };
+  for (const [format, contentType] of FORMAT_CONTENT_TYPE) {
+    checkJson('POST', path, { ...input, format });
+    await documentedResponse('POST', path, new Response(null, { headers: { 'Content-Type': contentType } }), 200);
+  }
+  const app = await startTestServer();
+  t.after(() => app.close());
+  const reader = await app.login('guest', 'dev-password');
+  const response = await app.request(path, auth(reader, jsonBody(input)));
+  await documentedResponse('POST', path, response, 200);
+  assert.equal(Buffer.from(await response.arrayBuffer()).toString('ascii', 0, 4), 'RIFF');
+});
+
+test('every administrator operation rejects anonymous and ordinary readers', async t => {
+  const app = await startTestServer();
+  t.after(() => app.close());
+  const reader = await app.login('guest', 'dev-password');
+  for (const { path, access, method } of routes) {
+    if (path.startsWith('/api/admin/')) assert.equal(access, 'admin', path);
+    if (access !== 'admin') continue;
+    const url = path.replace(/\{[^}]+\}/g, '1');
+    for (const [status, init] of [[401, { method }], [403, auth(reader, { method })]] as const) {
+      const response = await app.request(url, init);
+      assert.equal(response.status, status, `${method} ${path}`);
+      checkJson(method, path, await response.json(), status);
+    }
+  }
+});
 
 test('malformed URL path encoding is a client error', async t => {
   const app = await startTestServer();

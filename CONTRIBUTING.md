@@ -51,14 +51,14 @@ CI、README 零引用；还需单独评估 GPL-3.0 与 AGPL 的组合边界。
 ## 4. 代码约定
 
 - 后端使用 Node.js 24 和 TypeScript，优先使用 `node:test`、`node:sqlite` 和原生 TS 类型剥离。
-  在 `server/` 运行 `npm ci --ignore-scripts`，保留契约测试所需的开发依赖。
+  在 `server/` 运行 `npm ci --ignore-scripts`，保留类型检查和契约测试所需的开发依赖。
 - 所有书籍相关接口统一走 `visibleBooks(user)` / `canRead(user, book)`。
 - `/api/tts/speak` 带 `book_id` 时必须先过 ACL；供应商凭据只从服务端环境变量读取。
 - 客户端响应不得包含 endpoint、密钥、内部模型路径、Token 或原始供应商
   `voiceName`；音色目录按公开字段净化后返回。
 - 章节分析、提示词和模型调用保留在服务端。正文变更时使旧分析和派生计划失效。
 - 中文回复与中文文档；代码标识符、路径、日志保持原样。
-- 提交前：`cd server && node --test test/*.test.ts`；改动文件前按
+- 提交前：`cd server && npm run typecheck && node --test test/*.test.ts`；改动文件前按
   `solve-workflow`（核查 → 方案 → 确认 → 执行）与维护者确认。
 - **git commit 需要维护者明确要求**，agent 不要自行提交。
 
@@ -71,9 +71,8 @@ CI、README 零引用；还需单独评估 GPL-3.0 与 AGPL 的组合边界。
 
 - `client/contract/private-bookshelf.v1.json` 记录客户端行为与产品边界；
   HTTP 接口的权限、隐私等原则以此为准。
-- `contract/openapi.yaml` 和 `contract/paths/` 描述其中已有覆盖的 HTTP 接口；
-  不要求一次性把所有接口迁入 OpenAPI。`contract/endpoints.md` 维护全量端点清单，
-  新增或移除端点时同步更新。`docs/api/` 提供补充说明。
+- `contract/openapi.yaml` 和 `contract/paths/` 描述已实现的 HTTP 接口。
+  新增或移除操作时同步更新 `contract/endpoints.md`、OpenAPI 入口与分域文件。`docs/api/` 提供补充说明。
 - 文档描述现状时应与实现相符。提案或尚未实现的设计须明确标为提案，
   不得列作已实现接口或行为。
 
@@ -92,7 +91,7 @@ CI、README 零引用；还需单独评估 GPL-3.0 与 AGPL 的组合边界。
 - [ ] 响应和日志不泄漏正文、Token、供应商凭据或内部音色信息；审计只记元数据
 - [ ] 已考虑兼容性、客户端影响及必要的迁移方式
 - [ ] 客户端仅对幂等 GET 做有界重试，合成请求不会自动重试
-- [ ] 实现接口变更时，相关 OpenAPI（如已覆盖）、端点清单和测试已同步更新；提案已标明未实现且未列作现状
+- [ ] 实现接口变更时，相关 OpenAPI、端点清单和测试已同步更新；提案已标明未实现且未列作现状
 
 ## 6. 报告问题
 

@@ -2,6 +2,7 @@
 
 /api/books/{bookId}/playback-sessions:
   post:
+    operationId: postBooksByBookIdPlaybackSessions
     tags: [playback]
     summary: 建立或取得整章播放會話
     description: |
@@ -48,8 +49,8 @@
         content:
           application/json:
             schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
-      '413': { $ref: '#/components/responses/BodyTooLarge' }
-      '500': { $ref: '#/components/responses/InternalError' }
+      '413': { $ref: '../openapi.yaml#/components/responses/BodyTooLarge' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
 
 /api/books/{bookId}/listening-processes/{processId}:
   parameters:
@@ -60,6 +61,7 @@
       description: 建立整章會話時的 playback_id，亦即逐段計劃使用的 listening_process_id
       schema: { type: string, format: uuid }
   get:
+    operationId: getBooksByBookIdListeningProcessesByProcessId
     tags: [playback]
     summary: 查詢本人當前登入族的收聽過程
     responses:
@@ -72,8 +74,9 @@
       '401': { $ref: '#/components/responses/PlaybackUnauthorized' }
       '403': { $ref: '#/components/responses/OriginDenied' }
       '404': { $ref: '#/components/responses/PlaybackNotFound' }
-      '500': { $ref: '#/components/responses/InternalError' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
   delete:
+    operationId: deleteBooksByBookIdListeningProcessesByProcessId
     tags: [playback]
     summary: 以當前代次關閉整個收聽過程
     description: 同一代次已關閉時仍回 200。因代次不符回 412 時，可重新讀取狀態確認當前代次。
@@ -107,12 +110,13 @@
         content:
           application/json:
             schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
-      '500': { $ref: '#/components/responses/InternalError' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
 
 /api/playback-sessions/{sessionId}:
   parameters:
     - $ref: '#/components/parameters/SessionId'
   get:
+    operationId: getPlaybackSessionsBySessionId
     tags: [playback]
     summary: 讀取整章播放會話綁定
     responses:
@@ -125,8 +129,9 @@
       '403': { $ref: '#/components/responses/OriginDenied' }
       '404': { $ref: '#/components/responses/PlaybackNotFound' }
       '409': { $ref: '#/components/responses/PlaybackConflict' }
-      '500': { $ref: '#/components/responses/InternalError' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
   delete:
+    operationId: deletePlaybackSessionsBySessionId
     tags: [playback]
     summary: 關閉本人單章播放會話
     description: 仍持有書籍權限且會話記錄仍存在時，重複關閉也回 200。整個收聽過程由獨立的 listening-processes 端點關閉。
@@ -139,10 +144,11 @@
       '401': { $ref: '#/components/responses/PlaybackUnauthorized' }
       '403': { $ref: '#/components/responses/OriginDenied' }
       '404': { $ref: '#/components/responses/PlaybackNotFound' }
-      '500': { $ref: '#/components/responses/InternalError' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
 
 /api/playback-sessions/{sessionId}/timeline:
   get:
+    operationId: getPlaybackSessionsBySessionIdTimeline
     tags: [playback]
     summary: 分頁讀取整章播放時間軸
     parameters:
@@ -175,12 +181,13 @@
       '403': { $ref: '#/components/responses/OriginDenied' }
       '404': { $ref: '#/components/responses/PlaybackNotFound' }
       '409': { $ref: '#/components/responses/PlaybackConflict' }
-      '500': { $ref: '#/components/responses/InternalError' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
 
 /api/playback-sessions/{sessionId}/audio:
   parameters:
     - $ref: '#/components/parameters/SessionId'
   get:
+    operationId: getPlaybackSessionsBySessionIdAudio
     tags: [playback]
     summary: 讀取整章 WAV
     description: 回傳 24 kHz 單聲道 PCM16 WAV，起播時間由綁定的 start_position_ms 指定。傳輸中若授權或版本失效，已開始的傳輸會中斷。
@@ -195,8 +202,9 @@
       '404': { $ref: '#/components/responses/PlaybackNotFound' }
       '409': { $ref: '#/components/responses/PlaybackConflict' }
       '416': { $ref: '#/components/responses/UnsatisfiableRange' }
-      '500': { $ref: '#/components/responses/InternalError' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
   head:
+    operationId: headPlaybackSessionsBySessionIdAudio
     tags: [playback]
     summary: 讀取完整整章 WAV 的響應頭
     description: 與 GET 相同的權限及版本校驗。忽略 Range，所有狀態均無響應體。
@@ -215,6 +223,7 @@
 
 /api/playback-sessions/{sessionId}/next-audio:
   get:
+    operationId: getPlaybackSessionsBySessionIdNextAudio
     tags: [playback]
     summary: 預取下一章的完整錄音
     description: 從當前有效會話讀取下一章已發布的錄音。預取期間持續校驗權限及版本，並保留當前播放位置及租約。
@@ -232,10 +241,11 @@
       '404': { $ref: '#/components/responses/PlaybackNotFound' }
       '409': { $ref: '#/components/responses/PlaybackConflict' }
       '416': { $ref: '#/components/responses/UnsatisfiableRange' }
-      '500': { $ref: '#/components/responses/InternalError' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
 
 /api/playback-sessions/{sessionId}/activity:
   post:
+    operationId: postPlaybackSessionsBySessionIdActivity
     tags: [playback]
     summary: 上報播放狀態和實際收聽進度
     description: |
@@ -271,8 +281,8 @@
         content:
           application/json:
             schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
-      '413': { $ref: '#/components/responses/BodyTooLarge' }
-      '500': { $ref: '#/components/responses/InternalError' }
+      '413': { $ref: '../openapi.yaml#/components/responses/BodyTooLarge' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
 
 components:
   schemas:
@@ -475,16 +485,6 @@ components:
           schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
     PlaybackConflict:
       description: 會話失效、版本不符、模式停用或錄音損壞（例如 session_expired、revision_changed、mode_disabled、audio_corrupt）
-      content:
-        application/json:
-          schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
-    BodyTooLarge:
-      description: JSON 請求超過 64 KiB（payload_too_large）
-      content:
-        application/json:
-          schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
-    InternalError:
-      description: 服務端內部錯誤（internal_error）
       content:
         application/json:
           schema: { $ref: '../openapi.yaml#/components/schemas/Error' }

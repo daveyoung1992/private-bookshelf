@@ -85,6 +85,220 @@ paths:
     $ref: './paths/playback.yaml#/~1api~1playback-sessions~1%7BsessionId%7D~1next-audio'
   /api/playback-sessions/{sessionId}/activity:
     $ref: './paths/playback.yaml#/~1api~1playback-sessions~1%7BsessionId%7D~1activity'
+  /api/books/{bookId}/playback-quality/batches:
+    $ref: './paths/reports.yaml#/~1api~1books~1%7BbookId%7D~1playback-quality~1batches'
+  /api/admin/tasks:
+    $ref: './paths/reports.yaml#/~1api~1admin~1tasks'
+  /api/admin/tasks/books:
+    $ref: './paths/reports.yaml#/~1api~1admin~1tasks~1books'
+  /api/admin/usage/ai/{providerId}:
+    $ref: './paths/reports.yaml#/~1api~1admin~1usage~1ai~1%7BproviderId%7D'
+  /api/admin/usage/ai/{providerId}/refresh:
+    $ref: './paths/reports.yaml#/~1api~1admin~1usage~1ai~1%7BproviderId%7D~1refresh'
+  /api/admin/usage/ai/{providerId}/config:
+    $ref: './paths/reports.yaml#/~1api~1admin~1usage~1ai~1%7BproviderId%7D~1config'
+  /api/admin/usage/tts/{providerId}:
+    $ref: './paths/reports.yaml#/~1api~1admin~1usage~1tts~1%7BproviderId%7D'
+  /api/admin/usage/tts/{providerId}/refresh:
+    $ref: './paths/reports.yaml#/~1api~1admin~1usage~1tts~1%7BproviderId%7D~1refresh'
+  /api/admin/usage/tts/{providerId}/config:
+    $ref: './paths/reports.yaml#/~1api~1admin~1usage~1tts~1%7BproviderId%7D~1config'
+  /api/admin/playback-quality/overview:
+    $ref: './paths/reports.yaml#/~1api~1admin~1playback-quality~1overview'
+  /api/admin/playback-quality/live:
+    $ref: './paths/reports.yaml#/~1api~1admin~1playback-quality~1live'
+  /api/admin/playback-quality/sessions:
+    $ref: './paths/reports.yaml#/~1api~1admin~1playback-quality~1sessions'
+  /api/admin/playback-quality/sessions/{id}:
+    $ref: './paths/reports.yaml#/~1api~1admin~1playback-quality~1sessions~1%7Bid%7D'
+  /api/admin/playback-quality/incidents:
+    $ref: './paths/reports.yaml#/~1api~1admin~1playback-quality~1incidents'
+  /api/admin/playback-quality/incidents/{id}:
+    $ref: './paths/reports.yaml#/~1api~1admin~1playback-quality~1incidents~1%7Bid%7D'
+  /api/voices:
+    $ref: './paths/voices.yaml#/~1api~1voices'
+  /api/tts/speak:
+    $ref: './paths/voices.yaml#/~1api~1tts~1speak'
+  /api/tts/stream:
+    $ref: './paths/voices.yaml#/~1api~1tts~1stream'
+  /api/tts/usage:
+    $ref: './paths/voices.yaml#/~1api~1tts~1usage'
+  /api/admin/tts/impact:
+    $ref: './paths/voices.yaml#/~1api~1admin~1tts~1impact'
+  /api/admin/tts/tags:
+    $ref: './paths/voices.yaml#/~1api~1admin~1tts~1tags'
+  /api/admin/tts/tags/bindings:
+    $ref: './paths/voices.yaml#/~1api~1admin~1tts~1tags~1bindings'
+  /api/admin/tts/accounts:
+    $ref: './paths/voices.yaml#/~1api~1admin~1tts~1accounts'
+  /api/admin/tts/accounts/{accountId}/config:
+    $ref: './paths/voices.yaml#/~1api~1admin~1tts~1accounts~1%7BaccountId%7D~1config'
+  /api/admin/tts/accounts/{accountId}/voices:
+    $ref: './paths/voices.yaml#/~1api~1admin~1tts~1accounts~1%7BaccountId%7D~1voices'
+  /api/admin/tts/accounts/{accountId}/voices/{voiceId}/config:
+    $ref: './paths/voices.yaml#/~1api~1admin~1tts~1accounts~1%7BaccountId%7D~1voices~1%7BvoiceId%7D~1config'
+  /api/admin/tts/accounts/{accountId}:
+    $ref: './paths/voices.yaml#/~1api~1admin~1tts~1accounts~1%7BaccountId%7D'
+  /api/admin/tts/voices/{voiceId}:
+    $ref: './paths/voices.yaml#/~1api~1admin~1tts~1voices~1%7BvoiceId%7D'
+  /api/admin/tts/groups:
+    $ref: './paths/voices.yaml#/~1api~1admin~1tts~1groups'
+  /api/admin/tts/groups/{groupId}:
+    $ref: './paths/voices.yaml#/~1api~1admin~1tts~1groups~1%7BgroupId%7D'
+  /api/admin/tts/usage:
+    $ref: './paths/voices.yaml#/~1api~1admin~1tts~1usage'
+  /api/admin/tts/preview:
+    $ref: './paths/voices.yaml#/~1api~1admin~1tts~1preview'
+  /api/admin/imports:
+    $ref: './paths/admin-imports.yaml#/~1api~1admin~1imports'
+  /api/admin/imports/{importId}:
+    $ref: './paths/admin-imports.yaml#/~1api~1admin~1imports~1%7BimportId%7D'
+  /api/admin/imports/{importId}/preview:
+    $ref: './paths/admin-imports.yaml#/~1api~1admin~1imports~1%7BimportId%7D~1preview'
+  /api/admin/imports/{importId}/confirm:
+    $ref: './paths/admin-imports.yaml#/~1api~1admin~1imports~1%7BimportId%7D~1confirm'
+  /api/admin/epub-imports:
+    $ref: './paths/admin-imports.yaml#/~1api~1admin~1epub-imports'
+  /api/admin/epub-imports/{importId}:
+    $ref: './paths/admin-imports.yaml#/~1api~1admin~1epub-imports~1%7BimportId%7D'
+  /api/admin/epub-imports/{importId}/cover:
+    $ref: './paths/admin-imports.yaml#/~1api~1admin~1epub-imports~1%7BimportId%7D~1cover'
+  /api/admin/epub-imports/{importId}/preview:
+    $ref: './paths/admin-imports.yaml#/~1api~1admin~1epub-imports~1%7BimportId%7D~1preview'
+  /api/admin/epub-imports/{importId}/confirm:
+    $ref: './paths/admin-imports.yaml#/~1api~1admin~1epub-imports~1%7BimportId%7D~1confirm'
+  /api/admin/cleanup-profiles:
+    $ref: './paths/admin-imports.yaml#/~1api~1admin~1cleanup-profiles'
+  /api/admin/cleanup-profiles/{profileId}:
+    $ref: './paths/admin-imports.yaml#/~1api~1admin~1cleanup-profiles~1%7BprofileId%7D'
+  /api/admin/books/{bookId}/cover:
+    $ref: './paths/admin-library.yaml#/~1api~1admin~1books~1%7BbookId%7D~1cover'
+  /api/admin/access-preview:
+    $ref: './paths/admin-library.yaml#/~1api~1admin~1access-preview'
+  /api/admin/books:
+    $ref: './paths/admin-library.yaml#/~1api~1admin~1books'
+  /api/admin/books/{bookId}:
+    $ref: './paths/admin-library.yaml#/~1api~1admin~1books~1%7BbookId%7D'
+  /api/admin/books/{bookId}/analysis-inventory:
+    $ref: './paths/admin-library.yaml#/~1api~1admin~1books~1%7BbookId%7D~1analysis-inventory'
+  /api/admin/books/{bookId}/reprocess:
+    $ref: './paths/admin-library.yaml#/~1api~1admin~1books~1%7BbookId%7D~1reprocess'
+  /api/admin/books/{bookId}/content:
+    $ref: './paths/admin-library.yaml#/~1api~1admin~1books~1%7BbookId%7D~1content'
+  /api/admin/books/{bookId}/content/file:
+    $ref: './paths/admin-library.yaml#/~1api~1admin~1books~1%7BbookId%7D~1content~1file'
+  /api/admin/books/{bookId}/txt-revision:
+    $ref: './paths/admin-library.yaml#/~1api~1admin~1books~1%7BbookId%7D~1txt-revision'
+  /api/admin/books/{bookId}/epub-revision:
+    $ref: './paths/admin-library.yaml#/~1api~1admin~1books~1%7BbookId%7D~1epub-revision'
+  /api/admin/books/{bookId}/delete-permanently:
+    $ref: './paths/admin-library.yaml#/~1api~1admin~1books~1%7BbookId%7D~1delete-permanently'
+  /api/admin/users:
+    $ref: './paths/admin-library.yaml#/~1api~1admin~1users'
+  /api/admin/users/{userId}:
+    $ref: './paths/admin-library.yaml#/~1api~1admin~1users~1%7BuserId%7D'
+  /api/admin/audit:
+    $ref: './paths/admin-library.yaml#/~1api~1admin~1audit'
+  /api/admin/categories:
+    $ref: './paths/admin-library.yaml#/~1api~1admin~1categories'
+  /api/admin/categories/{categoryId}:
+    $ref: './paths/admin-library.yaml#/~1api~1admin~1categories~1%7BcategoryId%7D'
+  /api/admin/book-groups:
+    $ref: './paths/admin-library.yaml#/~1api~1admin~1book-groups'
+  /api/admin/book-groups/{groupId}:
+    $ref: './paths/admin-library.yaml#/~1api~1admin~1book-groups~1%7BgroupId%7D'
+  /api/admin/ai/catalog:
+    $ref: './paths/admin-ai.yaml#/~1api~1admin~1ai~1catalog'
+  /api/admin/ai/usage/calls:
+    $ref: './paths/admin-ai.yaml#/~1api~1admin~1ai~1usage~1calls'
+  /api/admin/ai/usage/calls/{callId}:
+    $ref: './paths/admin-ai.yaml#/~1api~1admin~1ai~1usage~1calls~1%7BcallId%7D'
+  /api/admin/ai/accounts:
+    $ref: './paths/admin-ai.yaml#/~1api~1admin~1ai~1accounts'
+  /api/admin/ai/accounts/{accountId}/config:
+    $ref: './paths/admin-ai.yaml#/~1api~1admin~1ai~1accounts~1%7BaccountId%7D~1config'
+  /api/admin/ai/accounts/{accountId}/available-models:
+    $ref: './paths/admin-ai.yaml#/~1api~1admin~1ai~1accounts~1%7BaccountId%7D~1available-models'
+  /api/admin/ai/accounts/{accountId}/models:
+    $ref: './paths/admin-ai.yaml#/~1api~1admin~1ai~1accounts~1%7BaccountId%7D~1models'
+  /api/admin/ai/accounts/{accountId}/models/{modelId}/config:
+    $ref: './paths/admin-ai.yaml#/~1api~1admin~1ai~1accounts~1%7BaccountId%7D~1models~1%7BmodelId%7D~1config'
+  /api/admin/ai/accounts/{accountId}:
+    $ref: './paths/admin-ai.yaml#/~1api~1admin~1ai~1accounts~1%7BaccountId%7D'
+  /api/admin/ai/accounts/{accountId}/models/{modelId}:
+    $ref: './paths/admin-ai.yaml#/~1api~1admin~1ai~1accounts~1%7BaccountId%7D~1models~1%7BmodelId%7D'
+  /api/admin/ai/accounts/{accountId}/test:
+    $ref: './paths/admin-ai.yaml#/~1api~1admin~1ai~1accounts~1%7BaccountId%7D~1test'
+  /api/admin/ai/settings:
+    $ref: './paths/admin-ai.yaml#/~1api~1admin~1ai~1settings'
+  /api/admin/ai/books/{bookId}/policy:
+    $ref: './paths/admin-ai.yaml#/~1api~1admin~1ai~1books~1%7BbookId%7D~1policy'
+  /api/admin/ai/jobs:
+    $ref: './paths/admin-ai.yaml#/~1api~1admin~1ai~1jobs'
+  /api/admin/ai/jobs/{jobId}:
+    $ref: './paths/admin-ai.yaml#/~1api~1admin~1ai~1jobs~1%7BjobId%7D'
+  /api/admin/ai/jobs/{jobId}/action:
+    $ref: './paths/admin-ai.yaml#/~1api~1admin~1ai~1jobs~1%7BjobId%7D~1action'
+  /api/admin/ai/jobs/{jobId}/result:
+    $ref: './paths/admin-ai.yaml#/~1api~1admin~1ai~1jobs~1%7BjobId%7D~1result'
+  /api/admin/tts/books/{bookId}/reading-plan/audition:
+    $ref: './paths/admin-cast.yaml#/~1api~1admin~1tts~1books~1%7BbookId%7D~1reading-plan~1audition'
+  /api/admin/tts/books/{bookId}/reading-plan:
+    $ref: './paths/admin-cast.yaml#/~1api~1admin~1tts~1books~1%7BbookId%7D~1reading-plan'
+  /api/admin/tts/books/{bookId}/reading-plan/jobs/{jobId}:
+    $ref: './paths/admin-cast.yaml#/~1api~1admin~1tts~1books~1%7BbookId%7D~1reading-plan~1jobs~1%7BjobId%7D'
+  /api/admin/tts/books/{bookId}/reading-plan/jobs/{jobId}/action:
+    $ref: './paths/admin-cast.yaml#/~1api~1admin~1tts~1books~1%7BbookId%7D~1reading-plan~1jobs~1%7BjobId%7D~1action'
+  /api/admin/tts/books/{bookId}/reading-plan/annotations:
+    $ref: './paths/admin-cast.yaml#/~1api~1admin~1tts~1books~1%7BbookId%7D~1reading-plan~1annotations'
+  /api/admin/tts/books/{bookId}/reading-plan/diff:
+    $ref: './paths/admin-cast.yaml#/~1api~1admin~1tts~1books~1%7BbookId%7D~1reading-plan~1diff'
+  /api/admin/tts/books/{bookId}/reading-plan/analyze:
+    $ref: './paths/admin-cast.yaml#/~1api~1admin~1tts~1books~1%7BbookId%7D~1reading-plan~1analyze'
+  /api/admin/tts/books/{bookId}/reading-plan/apply:
+    $ref: './paths/admin-cast.yaml#/~1api~1admin~1tts~1books~1%7BbookId%7D~1reading-plan~1apply'
+  /api/admin/tts/books/{bookId}/reading-plan/rollback:
+    $ref: './paths/admin-cast.yaml#/~1api~1admin~1tts~1books~1%7BbookId%7D~1reading-plan~1rollback'
+  /api/admin/tts/books/{bookId}/cast:
+    $ref: './paths/admin-cast.yaml#/~1api~1admin~1tts~1books~1%7BbookId%7D~1cast'
+  /api/admin/tts/books/{bookId}/cast/binding:
+    $ref: './paths/admin-cast.yaml#/~1api~1admin~1tts~1books~1%7BbookId%7D~1cast~1binding'
+  /api/admin/tts/books/{bookId}/cast/fallback:
+    $ref: './paths/admin-cast.yaml#/~1api~1admin~1tts~1books~1%7BbookId%7D~1cast~1fallback'
+  /api/admin/tts/books/{bookId}/cast/preview:
+    $ref: './paths/admin-cast.yaml#/~1api~1admin~1tts~1books~1%7BbookId%7D~1cast~1preview'
+  /api/admin/tts/books/{bookId}/cast/regeneration/preview:
+    $ref: './paths/admin-cast.yaml#/~1api~1admin~1tts~1books~1%7BbookId%7D~1cast~1regeneration~1preview'
+  /api/admin/tts/books/{bookId}/cast/regeneration:
+    $ref: './paths/admin-cast.yaml#/~1api~1admin~1tts~1books~1%7BbookId%7D~1cast~1regeneration'
+  /api/admin/tts/books/{bookId}/cast/regenerate:
+    $ref: './paths/admin-cast.yaml#/~1api~1admin~1tts~1books~1%7BbookId%7D~1cast~1regenerate'
+  /api/admin/tts/inventory:
+    $ref: './paths/admin-audio.yaml#/~1api~1admin~1tts~1inventory'
+  /api/admin/tts/inventory/{bookId}/pause:
+    $ref: './paths/admin-audio.yaml#/~1api~1admin~1tts~1inventory~1%7BbookId%7D~1pause'
+  /api/admin/tts/inventory/{bookId}/resume:
+    $ref: './paths/admin-audio.yaml#/~1api~1admin~1tts~1inventory~1%7BbookId%7D~1resume'
+  /api/admin/tts/audio-jobs:
+    $ref: './paths/admin-audio.yaml#/~1api~1admin~1tts~1audio-jobs'
+  /api/admin/tts/audio-jobs/{jobId}:
+    $ref: './paths/admin-audio.yaml#/~1api~1admin~1tts~1audio-jobs~1%7BjobId%7D'
+  /api/admin/tts/audio-jobs/{jobId}/action:
+    $ref: './paths/admin-audio.yaml#/~1api~1admin~1tts~1audio-jobs~1%7BjobId%7D~1action'
+  /api/admin/tts/audio-storage:
+    $ref: './paths/admin-audio.yaml#/~1api~1admin~1tts~1audio-storage'
+  /api/admin/tts/audio-storage/policy:
+    $ref: './paths/admin-audio.yaml#/~1api~1admin~1tts~1audio-storage~1policy'
+  /api/admin/tts/audio-storage/cleanup/preview:
+    $ref: './paths/admin-audio.yaml#/~1api~1admin~1tts~1audio-storage~1cleanup~1preview'
+  /api/admin/tts/audio-storage/cleanup:
+    $ref: './paths/admin-audio.yaml#/~1api~1admin~1tts~1audio-storage~1cleanup'
+  /api/admin/tts/books/{bookId}/audio:
+    $ref: './paths/admin-audio.yaml#/~1api~1admin~1tts~1books~1%7BbookId%7D~1audio'
+  /api/admin/tts/books/{bookId}/audio/{ordinal}:
+    $ref: './paths/admin-audio.yaml#/~1api~1admin~1tts~1books~1%7BbookId%7D~1audio~1%7Bordinal%7D'
+  /api/admin/tts/books/{bookId}/audio/{ordinal}/clips/{clipId}:
+    $ref: './paths/admin-audio.yaml#/~1api~1admin~1tts~1books~1%7BbookId%7D~1audio~1%7Bordinal%7D~1clips~1%7BclipId%7D'
 components:
   securitySchemes:
     bearerAuth:
@@ -129,8 +343,18 @@ components:
       schema: { type: string, maxLength: 128 }
       description: 內容版本令牌（形如 v<version>:<hash>）；不符回 409，格式不合法回 400
   responses:
+    BodyTooLarge:
+      description: JSON 請求超過 64 KiB（payload_too_large）
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    InternalError:
+      description: 服務端內部錯誤（internal_error）
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
     Unauthorized:
-      description: 未登入或 access token 無效或過期。通用 code 為 unauthorized
+      description: 缺少有效的 Bearer 會話、會話已失效或帳號已停用。通用 code 為 unauthorized
       content:
         application/json:
           schema: { $ref: '#/components/schemas/Error' }

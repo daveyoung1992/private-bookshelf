@@ -420,7 +420,7 @@ type Boundary = { element: Element; title?: string };
 function bodyOf(doc: Document): Element {
   const body = doc.body ?? doc.getElementsByTagNameNS("*", "body")[0];
   check(body);
-  const pending = [{ element: body, depth: 0 }];
+  const pending: { element: Element; depth: number }[] = [{ element: body, depth: 0 }];
   while (pending.length) {
     const { element, depth } = pending.pop()!;
     if (depth > MAX_DEPTH) limit();
@@ -439,7 +439,7 @@ function chapterParts(body: Element, boundaries: Boundary[], image: AssetLookup)
   const range = body.ownerDocument.createRange();
   range.selectNodeContents(body);
   let title: string | undefined;
-  const chapters = [];
+  const chapters: (Chapter & { hasContent: boolean })[] = [];
   function add(root: DocumentFragment) {
     const part = serializeFragment(root, image);
     if (Buffer.byteLength(part.html) >= MAX_SECTION) limit();

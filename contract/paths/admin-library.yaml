@@ -1,0 +1,1373 @@
+# 管理書庫、帳號與審計。沿用 openapi.yaml 的 bearerAuth，所有操作均須 admin 角色。
+
+/api/admin/books/{bookId}/cover:
+  parameters:
+    - $ref: '../openapi.yaml#/components/parameters/BookId'
+  get:
+    operationId: getAdminBooksByBookIdCover
+    tags: [admin]
+    summary: 讀取管理用封面
+    description: 可讀取已下架書籍的封面。依儲存時辨識的格式傳回完整圖片。
+    responses:
+      '200':
+        description: 封面原始位元組
+        headers:
+          Content-Length: { $ref: '#/components/headers/ByteLength' }
+          Cache-Control: { $ref: '#/components/headers/LibraryNoStore' }
+          X-Content-Type-Options: { $ref: '#/components/headers/LibraryNoSniff' }
+        content:
+          image/png:
+            schema: { $ref: '#/components/schemas/Binary' }
+          image/jpeg:
+            schema: { $ref: '#/components/schemas/Binary' }
+          image/webp:
+            schema: { $ref: '#/components/schemas/Binary' }
+      '400': { $ref: '#/components/responses/LibraryInvalidPath' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/AdminOnly' }
+      '404':
+        description: 書籍或封面不存在（not_found）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+  put:
+    operationId: putAdminBooksByBookIdCover
+    tags: [admin]
+    summary: 設定或替換封面
+    description: 先確認管理員和書籍，再讀取最多 2 MiB 的原始圖片，讀完後重新驗證管理員。按位元組檢查 PNG、JPEG 或 WebP 結構，不依賴宣告的媒體類型。
+    requestBody:
+      required: true
+      content:
+        application/octet-stream:
+          schema: { $ref: '#/components/schemas/Binary' }
+        image/png:
+          schema: { $ref: '#/components/schemas/Binary' }
+        image/jpeg:
+          schema: { $ref: '#/components/schemas/Binary' }
+        image/webp:
+          schema: { $ref: '#/components/schemas/Binary' }
+    responses:
+      '200': { $ref: '#/components/responses/Success' }
+      '400': { $ref: '#/components/responses/LibraryInvalidPath' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/AdminOnly' }
+      '404': { $ref: '#/components/responses/LibraryBookNotFound' }
+      '413':
+        description: 圖片超過 2097152 位元組（payload_too_large）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '415':
+        description: 空檔或無效的 PNG、JPEG、WebP 圖片（unsupported_media_type）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+  delete:
+    operationId: deleteAdminBooksByBookIdCover
+    tags: [admin]
+    summary: 移除封面
+    description: 書籍存在但已無封面時仍回 200。
+    responses:
+      '200': { $ref: '#/components/responses/Success' }
+      '400': { $ref: '#/components/responses/LibraryInvalidPath' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/AdminOnly' }
+      '404': { $ref: '#/components/responses/LibraryBookNotFound' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+/api/admin/access-preview:
+  post:
+    operationId: postAdminAccessPreview
+    tags: [admin]
+    summary: 試算帳號對每本書的閱讀權限
+    description: 用所給欄位覆蓋指定帳號的權限，保留其角色與停用狀態。省略 user_id 時以啟用、無年齡限制、可讀全部上架書籍的成員為基礎。忽略 policy、role、disabled 等其他欄位。只試算，不寫入授權。
+    requestBody:
+      required: false
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/AccessPreviewInput' }
+    responses:
+      '200':
+        description: 全部書籍（含下架書籍）的 ACL 判定與授權來源
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [books]
+              properties:
+                books:
+                  type: array
+                  items: { $ref: '#/components/schemas/AccessDecision' }
+      '400': { $ref: '#/components/responses/LibraryInvalidInput' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/AdminOnly' }
+      '404': { $ref: '#/components/responses/UserNotFound' }
+      '413': { $ref: '../openapi.yaml#/components/responses/BodyTooLarge' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+/api/admin/books:
+  post:
+    operationId: postAdminBooks
+    tags: [admin]
+    summary: 以章節文字建立本機書籍
+    description: 依序寫入章節，預設上架。此操作不建立匯入原件或閱讀檔案。
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/BookCreate' }
+    responses:
+      '201':
+        description: 新書的管理資料，含 enabled
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [book]
+              properties:
+                book: { $ref: '#/components/schemas/AdminBook' }
+      '400': { $ref: '#/components/responses/LibraryInvalidInput' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/AdminOnly' }
+      '413': { $ref: '../openapi.yaml#/components/responses/BodyTooLarge' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+  get:
+    operationId: getAdminBooks
+    tags: [admin]
+    summary: 列出管理書目或查詢一頁書籍
+    description: 含下架書籍，按建立時間及資料列順序升冪排列。只有查詢含 page 才會驗證及套用其他篩選條件。條件取交集，超出末頁回傳空陣列。
+    parameters:
+      - name: page
+        in: query
+        description: 由 1 開始的十進位整數，不可留空或有前導零
+        schema: { type: integer, minimum: 1, maximum: 9999999 }
+      - name: per_page
+        in: query
+        description: 每頁筆數，不接受前導零
+        schema: { type: integer, minimum: 1, maximum: 100, default: 32 }
+      - name: id
+        in: query
+        description: 精確比對書籍 ID，只可出現一次，不能全為空白
+        schema: { type: string, minLength: 1, maxLength: 200, pattern: '\S' }
+      - name: q
+        in: query
+        description: 去除首尾空白後在書名或作者中搜尋，不分大小寫，百分號及底線按字面比對
+        schema: { type: string, maxLength: 300 }
+      - name: status
+        in: query
+        schema: { type: string, enum: [listed, unlisted, ''] }
+      - name: category
+        in: query
+        description: 分類 ID 或 uncategorized（未分類）
+        schema: { type: string, maxLength: 100 }
+      - name: age
+        in: query
+        description: unknown 只選未標註者，整數只選 age_min 不大於該值的已標註書籍
+        schema: { type: string, pattern: '^(unknown|0|[1-9][0-9]?|1[01][0-9]|120|)$' }
+      - name: format
+        in: query
+        description: 原件副檔名，不分大小寫。空值不篩選。
+        schema:
+          type: string
+          pattern: '^([Tt][Xx][Tt]|[Ee][Pp][Uu][Bb]|[Mm][Oo][Bb][Ii]|[Aa][Zz][Ww]3?|[Pp][Dd][Ff]|[Cc][Bb][Zz]|[Ff][Bb]2|[Mm][Dd]|[Mm][Aa][Rr][Kk][Dd][Oo][Ww][Nn]|[Hh][Tt][Mm][Ll]?|[Xx][Hh][Tt][Mm][Ll]|[Dd][Oo][Cc][Xx])?$'
+    responses:
+      '200':
+        description: 全量清單或含章節數與分頁資訊的清單
+        headers:
+          Cache-Control: { $ref: '#/components/headers/LibraryNoStore' }
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - $ref: '#/components/schemas/BookList'
+                - $ref: '#/components/schemas/BookPage'
+      '400':
+        description: 分頁或篩選參數無效（bad_request，invalid library query）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/AdminOnly' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+/api/admin/books/{bookId}:
+  parameters:
+    - $ref: '../openapi.yaml#/components/parameters/BookId'
+  put:
+    operationId: putAdminBooksByBookId
+    tags: [admin]
+    summary: 更新書籍資料、上架狀態或本機章節
+    description: 省略的欄位保留原值。chapters 按整本替換，只有章名或正文改變才重算 content_hash。已有閱讀檔案的書籍須經匯入修訂才能變更章節。
+    requestBody:
+      required: false
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/BookUpdate' }
+    responses:
+      '200':
+        description: 更新結果與內容雜湊
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: '../openapi.yaml#/components/schemas/Ok'
+                - type: object
+                  required: [book]
+                  properties:
+                    book: { $ref: '#/components/schemas/UpdatedBook' }
+      '400':
+        description: 路徑、JSON、書籍資料或分類無效，或直接改寫匯入書籍的章節（bad_request）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/AdminOnly' }
+      '404': { $ref: '#/components/responses/LibraryBookNotFound' }
+      '413': { $ref: '../openapi.yaml#/components/responses/BodyTooLarge' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+  delete:
+    operationId: deleteAdminBooksByBookId
+    tags: [admin]
+    summary: 下架書籍
+    description: 保留授權與閱讀狀態。重複下架仍回 200，可用 PUT 設定 enabled 為 true 恢復上架。
+    responses:
+      '200': { $ref: '#/components/responses/Success' }
+      '400': { $ref: '#/components/responses/LibraryInvalidPath' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/AdminOnly' }
+      '404': { $ref: '#/components/responses/LibraryBookNotFound' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+/api/admin/books/{bookId}/analysis-inventory:
+  get:
+    operationId: getAdminBooksByBookIdAnalysisInventory
+    tags: [admin]
+    summary: 查詢收聽位置、庫存目標與已分析章節
+    parameters:
+      - $ref: '../openapi.yaml#/components/parameters/BookId'
+    responses:
+      '200':
+        description: 目前目標及符合內容版本和雜湊的最新分析任務進度
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AnalysisInventory' }
+      '400': { $ref: '#/components/responses/LibraryInvalidPath' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/AdminOnly' }
+      '404': { $ref: '#/components/responses/MissingBook' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+/api/admin/books/{bookId}/reprocess:
+  parameters:
+    - $ref: '../openapi.yaml#/components/parameters/BookId'
+  get:
+    operationId: getAdminBooksByBookIdReprocess
+    tags: [admin]
+    summary: 讀取本書最近一次章節重處理的進度與明細
+    responses:
+      '200':
+        description: 直接回傳任務物件，沒有任務時回傳 JSON null
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - $ref: '#/components/schemas/ReprocessDetails'
+                - type: 'null'
+      '400': { $ref: '#/components/responses/LibraryInvalidPath' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/AdminOnly' }
+      '404': { $ref: '#/components/responses/MissingBook' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+  post:
+    operationId: postAdminBooksByBookIdReprocess
+    tags: [admin]
+    summary: 預覽或確認章節重處理
+    description: |
+      只有 confirm 嚴格等於布林 true 才啟動。預覽按管理員、書籍與選取條件保留 15 分鐘。
+      確認須沿用同一選取條件，所有章節都須已有分析，涉及錄音時還須有已發布的配音。相同條件可接續符合重試資格的失敗任務。
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ReprocessInput' }
+    responses:
+      '200':
+        description: 預覽範圍、逐章估算與缺少分析的章節
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ReprocessPreview' }
+      '202':
+        description: 已啟動或接續任務，未包含章節明細
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: '#/components/schemas/ReprocessJob'
+                - properties:
+                    status: { const: running }
+                    error: { type: 'null' }
+      '400':
+        description: 路徑或 JSON 有誤（bad_request），章節範圍、模式、強制選項或欄位無效（invalid_selection）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403':
+        description: 非管理員（forbidden）或操作時管理員身分失效（admin_required）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '404': { $ref: '#/components/responses/MissingBook' }
+      '409':
+        description: 缺少預覽（confirmation_required）、預覽過期或依據變更（diff_stale）、任務重疊（regeneration_overlap）、分析未完成（chapter_analysis_pending）、配音未發布（cast_not_published）或計劃與錄音狀態衝突
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '413': { $ref: '../openapi.yaml#/components/responses/BodyTooLarge' }
+      '422':
+        description: 預估錄音時無法分段（unsplittable）或超出合成長度（speech_too_long）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+      '503':
+        description: 重處理服務已關閉（service_closed）或重試時儲存服務不可用（storage_disabled）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+
+/api/admin/books/{bookId}/content:
+  get:
+    operationId: getAdminBooksByBookIdContent
+    tags: [admin]
+    summary: 查詢目前內容版本、章數與檔案可用性
+    parameters:
+      - $ref: '../openapi.yaml#/components/parameters/BookId'
+    responses:
+      '200':
+        description: 同一讀取交易內的版本與可用性判定
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CurrentContent' }
+      '400': { $ref: '#/components/responses/LibraryInvalidPath' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/AdminOnly' }
+      '404': { $ref: '#/components/responses/LibraryBookNotFound' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+/api/admin/books/{bookId}/content/file:
+  get:
+    operationId: getAdminBooksByBookIdContentFile
+    tags: [admin]
+    summary: 下載目前版次的閱讀 EPUB
+    description: 開啟儲存的閱讀檔後再次驗證管理員。忽略 Range，完整傳輸後記錄下載審計。傳輸開始後發生錯誤會中斷連線。
+    parameters:
+      - $ref: '../openapi.yaml#/components/parameters/BookId'
+    responses:
+      '200':
+        description: 完整閱讀 EPUB
+        headers:
+          Content-Disposition: { required: true, schema: { type: string, const: 'attachment; filename="book.epub"' } }
+          Content-Length: { $ref: '#/components/headers/ByteLength' }
+          Cache-Control: { $ref: '#/components/headers/LibraryNoStore' }
+          X-Content-Type-Options: { $ref: '#/components/headers/LibraryNoSniff' }
+        content:
+          application/epub+zip:
+            schema: { $ref: '#/components/schemas/Binary' }
+      '400': { $ref: '#/components/responses/LibraryInvalidPath' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/AdminOnly' }
+      '404':
+        description: 書籍不存在、閱讀檔缺失或與內容雜湊不符（not_found）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '409':
+        description: 取得檔案指標後開啟失敗，或檔案已空或不再是一般檔案（conflict）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+/api/admin/books/{bookId}/txt-revision:
+  post:
+    operationId: postAdminBooksByBookIdTxtRevision
+    tags: [admin]
+    summary: 以已儲存的 TXT 原件重建修訂草稿
+    description: 無須請求體，若提供則須為合法 JSON，解析後忽略。重現現有章節並再次驗證管理員後建立個人草稿，從原匯入起始章預覽。
+    parameters:
+      - $ref: '../openapi.yaml#/components/parameters/BookId'
+    responses:
+      '201':
+        description: TXT 修訂草稿，含 book_id、base_version、start_ordinal，revision 為 1
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [import]
+              properties:
+                import:
+                  $ref: './admin-imports.yaml#/components/schemas/TxtImportPreview'
+                  required: [book_id, base_version, start_ordinal]
+                  properties:
+                    revision: { const: 1 }
+                    status: { const: ready }
+      '400': { $ref: '#/components/responses/InvalidRevisionRequest' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/AdminOnly' }
+      '404': { $ref: '#/components/responses/LibraryBookNotFound' }
+      '409': { $ref: '#/components/responses/RevisionConflict' }
+      '413': { $ref: '../openapi.yaml#/components/responses/BodyTooLarge' }
+      '429': { $ref: '#/components/responses/ImportLimit' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+/api/admin/books/{bookId}/epub-revision:
+  post:
+    operationId: postAdminBooksByBookIdEpubRevision
+    tags: [admin]
+    summary: 以 EPUB 或可轉換文件的原件建立修訂草稿
+    description: 無須請求體，若提供則須為合法 JSON，解析後忽略。重新轉換並預覽首章，再次驗證管理員。須先執行一次清理預覽才能發布。
+    parameters:
+      - $ref: '../openapi.yaml#/components/parameters/BookId'
+    responses:
+      '201':
+        description: 文件修訂草稿，含 book_id、base_version，revision 為 1，trial_required 為 true。清理規則失敗時 status 為 invalid
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [import]
+              properties:
+                import:
+                  $ref: './admin-imports.yaml#/components/schemas/EpubImportPreview'
+                  required: [book_id, base_version, trial_required]
+                  properties:
+                    revision: { const: 1 }
+                    trial_required: { const: true }
+      '400': { $ref: '#/components/responses/InvalidRevisionRequest' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/AdminOnly' }
+      '404': { $ref: '#/components/responses/LibraryBookNotFound' }
+      '409': { $ref: '#/components/responses/RevisionConflict' }
+      '413': { $ref: '../openapi.yaml#/components/responses/BodyTooLarge' }
+      '422':
+        description: 文件轉換、解壓或解析失敗、預覽逾時或無可讀章節（如 DOCUMENT_LIMIT、EPUB_INVALID_ZIP、EPUB_PARSE_FAILED、unprocessable_entity）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '429': { $ref: '#/components/responses/ImportLimit' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+/api/admin/books/{bookId}/delete-permanently:
+  post:
+    operationId: postAdminBooksByBookIdDeletePermanently
+    tags: [admin]
+    summary: 核對書名、版本與雜湊後永久刪除書籍
+    description: 無須預先下架。移除線上資料與媒體引用，停止分析及錄音工作。草稿與無引用媒體另行清理。
+    parameters:
+      - $ref: '../openapi.yaml#/components/parameters/BookId'
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/DeleteBookInput' }
+    responses:
+      '200': { $ref: '#/components/responses/Success' }
+      '400':
+        description: 路徑或 JSON 物件無效（bad_request），確認欄位缺漏、多餘或格式錯誤（invalid_book_confirmation）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/AdminOnly' }
+      '404': { $ref: '#/components/responses/MissingBook' }
+      '409':
+        description: 書名、版本或內容雜湊已變更（book_changed）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '413': { $ref: '../openapi.yaml#/components/responses/BodyTooLarge' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+/api/admin/users:
+  get:
+    operationId: getAdminUsers
+    tags: [admin]
+    summary: 列出全部帳號、授權及有效登入族數
+    description: 含已停用帳號，按建立時間及資料列順序升冪排列。
+    responses:
+      '200':
+        description: 每個帳號附 active_session_count
+        headers:
+          Cache-Control: { $ref: '#/components/headers/LibraryNoStore' }
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [users]
+              properties:
+                users:
+                  type: array
+                  items:
+                    allOf:
+                      - $ref: '#/components/schemas/AdminUser'
+                      - type: object
+                        required: [active_session_count]
+                        properties:
+                          active_session_count:
+                            type: integer
+                            minimum: 0
+                            description: 同一登入族只要 access 或 refresh 仍有效即計一次。已停用帳號為 0
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/AdminOnly' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+  post:
+    operationId: postAdminUsers
+    tags: [admin]
+    summary: 建立帳號及初始授權
+    description: 預設為啟用的 member，顯示名稱預設為登入名。admin 須為 all 且無年齡上限。
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/UserCreate' }
+    responses:
+      '201':
+        description: 新帳號與實際儲存的授權
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UserResult' }
+      '400': { $ref: '#/components/responses/LibraryInvalidInput' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/AdminOnly' }
+      '409':
+        description: 登入名已存在（conflict）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '413': { $ref: '../openapi.yaml#/components/responses/BodyTooLarge' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+/api/admin/users/{userId}:
+  put:
+    operationId: putAdminUsersByUserId
+    tags: [admin]
+    summary: 修改帳號、角色、密碼或授權
+    description: 省略欄位保留原值。變更角色、範圍或年齡上限時檢查管理員須無限制。提供新密碼或更新後處於停用狀態時撤銷該帳號全部會話。
+    parameters:
+      - name: userId
+        in: path
+        required: true
+        schema: { type: string }
+        description: 經 URL 編碼的帳號 ID
+    requestBody:
+      required: false
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/UserUpdate' }
+    responses:
+      '200':
+        description: 更新後的帳號及授權
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: '../openapi.yaml#/components/schemas/Ok'
+                - $ref: '#/components/schemas/UserResult'
+      '400': { $ref: '#/components/responses/LibraryInvalidInput' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/AdminOnly' }
+      '404': { $ref: '#/components/responses/UserNotFound' }
+      '409':
+        description: 登入名重複（username_exists）或停用、降級最後一位啟用中的管理員（last_admin）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '413': { $ref: '../openapi.yaml#/components/responses/BodyTooLarge' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+/api/admin/audit:
+  get:
+    operationId: getAdminAudit
+    tags: [admin]
+    summary: 查詢最近審計記錄或依游標分頁
+    description: |
+      依時間及資料列順序降冪排列。只有 paged=1 會驗證分頁條件並回傳記錄 ID。其餘模式只讀取 limit。
+      分頁先查詢再記錄 audit.read，非分頁先記錄再查詢。搜尋與輸出均使用已遮蔽的欄位。
+    parameters:
+      - name: paged
+        in: query
+        description: 字串 1 啟用分頁，省略或其他值使用最近記錄模式
+        schema: { type: string }
+      - name: limit
+        in: query
+        description: 分頁預設 50，限 1 至 100 的整數。非分頁轉為數值並截去小數，零或非數值時用 100，最後限制在 1 至 500
+        schema: { type: integer, minimum: 1, maximum: 500 }
+      - name: cursor
+        in: query
+        description: 分頁時原樣傳入上一頁的 next_cursor，首頁省略
+        schema: { $ref: '#/components/schemas/AuditCursor' }
+      - name: category
+        in: query
+        description: 分頁時依 action 前綴分類，system 包含其他類別以外的動作
+        schema: { type: string, enum: [account, books, ai, tts, system, ''] }
+      - name: outcome
+        in: query
+        description: 分頁時篩選結果，空值不篩選
+        schema: { type: string, enum: [success, denied, failure, ''] }
+      - name: query
+        in: query
+        description: 分頁時比對 actor_username、action 或 target 的字面子字串，去除首尾空白後不得含 ASCII 控制字元
+        schema: { type: string, maxLength: 120, pattern: '^[^\x00-\x1f\x7f]*$' }
+      - name: from
+        in: query
+        description: 分頁起始時間（含），須早於 to
+        schema: { $ref: '#/components/schemas/AuditDate' }
+      - name: to
+        in: query
+        description: 分頁結束時間（不含）
+        schema: { $ref: '#/components/schemas/AuditDate' }
+    responses:
+      '200':
+        description: 最近記錄或附下一頁游標的審計記錄
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - $ref: '#/components/schemas/AuditReport'
+                - $ref: '#/components/schemas/AuditPage'
+      '400':
+        description: 分頁筆數、游標、分類、結果、搜尋字串、日期或時間範圍無效（bad_request）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/AdminOnly' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+/api/admin/categories:
+  get:
+    operationId: getAdminCategories
+    tags: [admin]
+    summary: 按名稱及 ID 列出分類
+    responses:
+      '200':
+        description: 所有分類
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [categories]
+              properties:
+                categories:
+                  type: array
+                  items: { $ref: '#/components/schemas/Category' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/AdminOnly' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+  post:
+    operationId: postAdminCategories
+    tags: [admin]
+    summary: 建立書籍分類
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/CategoryInput'
+            required: [name]
+    responses:
+      '201': { $ref: '#/components/responses/CategoryResult' }
+      '400': { $ref: '#/components/responses/LibraryInvalidInput' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/AdminOnly' }
+      '413': { $ref: '../openapi.yaml#/components/responses/BodyTooLarge' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+/api/admin/categories/{categoryId}:
+  parameters:
+    - name: categoryId
+      in: path
+      required: true
+      schema: { type: string }
+      description: 經 URL 編碼的分類 ID
+  put:
+    operationId: putAdminCategoriesByCategoryId
+    tags: [admin]
+    summary: 修改分類名稱，省略 name 時保留原名
+    requestBody:
+      required: false
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/CategoryInput' }
+    responses:
+      '200': { $ref: '#/components/responses/CategoryResult' }
+      '400': { $ref: '#/components/responses/LibraryInvalidInput' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/AdminOnly' }
+      '404': { $ref: '#/components/responses/CategoryNotFound' }
+      '413': { $ref: '../openapi.yaml#/components/responses/BodyTooLarge' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+  delete:
+    operationId: deleteAdminCategoriesByCategoryId
+    tags: [admin]
+    summary: 刪除分類並將原屬書籍設為未分類
+    responses:
+      '200': { $ref: '#/components/responses/Success' }
+      '400': { $ref: '#/components/responses/LibraryInvalidPath' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/AdminOnly' }
+      '404': { $ref: '#/components/responses/CategoryNotFound' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+/api/admin/book-groups:
+  get:
+    operationId: getAdminBookGroups
+    tags: [admin]
+    summary: 按名稱及 ID 列出書籍分組及成員
+    responses:
+      '200':
+        description: 所有分組，含空分組
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [groups]
+              properties:
+                groups:
+                  type: array
+                  items: { $ref: '#/components/schemas/BookGroup' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/AdminOnly' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+  post:
+    operationId: postAdminBookGroups
+    tags: [admin]
+    summary: 建立書籍分組，省略 book_ids 時建立空分組
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/BookGroupInput'
+            required: [name]
+    responses:
+      '201': { $ref: '#/components/responses/GroupResult' }
+      '400': { $ref: '#/components/responses/LibraryInvalidInput' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/AdminOnly' }
+      '413': { $ref: '../openapi.yaml#/components/responses/BodyTooLarge' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+/api/admin/book-groups/{groupId}:
+  parameters:
+    - name: groupId
+      in: path
+      required: true
+      schema: { type: string }
+      description: 經 URL 編碼的分組 ID
+  put:
+    operationId: putAdminBookGroupsByGroupId
+    tags: [admin]
+    summary: 修改分組名稱或替換書籍成員
+    description: 省略欄位保留原值。傳入空陣列會移除全部成員，原分組授權仍保留。
+    requestBody:
+      required: false
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/BookGroupInput' }
+    responses:
+      '200': { $ref: '#/components/responses/GroupResult' }
+      '400': { $ref: '#/components/responses/LibraryInvalidInput' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/AdminOnly' }
+      '404': { $ref: '#/components/responses/GroupNotFound' }
+      '413': { $ref: '../openapi.yaml#/components/responses/BodyTooLarge' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+  delete:
+    operationId: deleteAdminBookGroupsByGroupId
+    tags: [admin]
+    summary: 刪除分組、成員關聯及該組的帳號授權
+    responses:
+      '200': { $ref: '#/components/responses/Success' }
+      '400': { $ref: '#/components/responses/LibraryInvalidPath' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/AdminOnly' }
+      '404': { $ref: '#/components/responses/GroupNotFound' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+components:
+  schemas:
+    Binary:
+      type: string
+      format: binary
+    Count:
+      type: integer
+      minimum: 0
+    LibraryPositiveInteger:
+      type: integer
+      minimum: 1
+      maximum: 9007199254740991
+    NonEmptyName:
+      type: string
+      minLength: 1
+      maxLength: 100
+      pattern: '\S'
+      description: 去除首尾空白後須為 1 至 100 個 Unicode 碼點
+    IdListInput:
+      type: array
+      maxItems: 500
+      items: { $ref: '#/components/schemas/NonEmptyName' }
+      description: 各 ID 須存在。先限制筆數，再去除首尾空白並去重。提供時整批替換，空陣列清空
+    IdList:
+      type: array
+      items: { type: string }
+      uniqueItems: true
+      description: 依 ID 升冪排列
+    Age:
+      type: [integer, 'null']
+      minimum: 0
+      maximum: 120
+    AgeInput:
+      description: 整數 0 至 120，null 或空字串清除設定
+      oneOf:
+        - $ref: '#/components/schemas/Age'
+        - const: ''
+    ChapterInput:
+      type: object
+      required: [text]
+      properties:
+        title: { type: [string, 'null'], maxLength: 300, description: 空白、null 或省略時自動填入「第 N 章」 }
+        text: { type: string, minLength: 1, maxLength: 100000, pattern: '\S', description: 去除首尾空白後的章節正文，仍受整體 64 KiB 限制 }
+    BookUpdate:
+      type: object
+      description: 文字欄位去除首尾空白後檢查長度，未知欄位忽略。省略欄位保留原值。
+      properties:
+        title: { type: [string, 'null'], maxLength: 300, description: 更新時空白或 null 保留原書名 }
+        author: { type: [string, 'null'], maxLength: 300, description: null 清為空字串 }
+        summary: { type: [string, 'null'], maxLength: 5000, description: null 清為空字串 }
+        language: { type: [string, 'null'], maxLength: 40, description: 空白或 null 設為 zh-CN }
+        tags:
+          type: array
+          maxItems: 50
+          items: { $ref: '#/components/schemas/NonEmptyName' }
+        age_min: { $ref: '#/components/schemas/AgeInput' }
+        category_id:
+          description: 既有分類 ID，null 取消分類
+          oneOf:
+            - $ref: '#/components/schemas/NonEmptyName'
+            - type: 'null'
+        chapter_rule: { type: [string, 'null'], maxLength: 2000 }
+        enabled: { type: boolean }
+        chapters:
+          type: array
+          minItems: 1
+          maxItems: 500
+          items: { $ref: '#/components/schemas/ChapterInput' }
+    BookCreate:
+      allOf:
+        - $ref: '#/components/schemas/BookUpdate'
+        - type: object
+          required: [title, chapters]
+          properties:
+            title: { type: string, minLength: 1, maxLength: 300, pattern: '\S' }
+            author: { default: '' }
+            summary: { default: '' }
+            language: { default: zh-CN }
+            tags: { default: [] }
+            age_min: { default: null }
+            category_id: { default: null }
+            chapter_rule: { default: null }
+            enabled: { default: true }
+    AdminBook:
+      type: object
+      required: [id, title, author, summary, language, tags, age_min, has_cover, category_id, category_name, created_at, updated_at, enabled]
+      properties:
+        id: { type: string }
+        title: { type: string }
+        author: { type: string }
+        summary: { type: string }
+        language: { type: string }
+        tags:
+          type: array
+          items: { type: string }
+        age_min: { $ref: '#/components/schemas/Age' }
+        has_cover: { type: boolean }
+        category_id: { type: [string, 'null'] }
+        category_name: { type: [string, 'null'] }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+        enabled: { type: boolean }
+    UpdatedBook:
+      allOf:
+        - $ref: '#/components/schemas/AdminBook'
+        - type: object
+          required: [content_hash]
+          properties:
+            content_hash: { type: string, description: 目前書籍的內容雜湊，永久刪除時須原樣比對 }
+    ListedBook:
+      allOf:
+        - $ref: '#/components/schemas/UpdatedBook'
+        - type: object
+          required: [format, content_version]
+          properties:
+            format:
+              type: [string, 'null']
+              enum: [TXT, EPUB, MOBI, AZW, AZW3, PDF, CBZ, FB2, MD, MARKDOWN, HTML, HTM, XHTML, DOCX, null]
+              description: 依原件檔名判定，無原件記錄或無法辨識時為 null
+            content_version: { $ref: '#/components/schemas/LibraryPositiveInteger' }
+    BookList:
+      type: object
+      required: [books]
+      additionalProperties: false
+      properties:
+        books:
+          type: array
+          items: { $ref: '#/components/schemas/ListedBook' }
+    BookPage:
+      type: object
+      required: [books, total, page, per_page]
+      properties:
+        books:
+          type: array
+          maxItems: 100
+          items:
+            allOf:
+              - $ref: '#/components/schemas/ListedBook'
+              - type: object
+                required: [chapter_count]
+                properties:
+                  chapter_count: { $ref: '#/components/schemas/Count' }
+        total: { $ref: '#/components/schemas/Count', description: 符合條件的書籍總數 }
+        page: { type: integer, minimum: 1, maximum: 9999999 }
+        per_page: { type: integer, minimum: 1, maximum: 100 }
+    CurrentContent:
+      type: object
+      required: [content_version, chapter_count, can_download, can_revise_txt, can_revise_epub]
+      properties:
+        content_version: { $ref: '#/components/schemas/LibraryPositiveInteger' }
+        chapter_count: { $ref: '#/components/schemas/Count' }
+        can_download: { type: boolean, description: 儲存的閱讀檔存在、非空且其記錄對應目前內容雜湊 }
+        can_revise_txt: { type: boolean, description: 具備 TXT 原件、閱讀檔與相符的規則來源或第一版舊匯入依據 }
+        can_revise_epub: { type: boolean, description: 具備支援的文件原件、閱讀檔與可讀取的版本規則，舊第一版允許無規則 }
+    DeleteBookInput:
+      type: object
+      additionalProperties: false
+      required: [title, expected_current_version, expected_content_hash]
+      properties:
+        title: { type: string, minLength: 1, maxLength: 300, pattern: '\S', description: 非空白，最多 300 個 UTF-16 碼元，原樣比對書名 }
+        expected_current_version: { $ref: '#/components/schemas/LibraryPositiveInteger' }
+        expected_content_hash: { type: string, pattern: '^[a-f0-9]{32,64}$' }
+    Ordinals:
+      type: array
+      items: { $ref: '#/components/schemas/LibraryPositiveInteger' }
+      description: 由 1 開始的章序號
+    AnalysisInventory:
+      type: object
+      required: [active, current, audio, analysis, ready]
+      properties:
+        active: { type: boolean, description: 是否有目前收聽位置 }
+        current: { $ref: '#/components/schemas/Ordinals', description: 目前收聽章節 }
+        audio: { $ref: '#/components/schemas/Ordinals', description: 錄音庫存目標，無排程視窗時取首章 }
+        analysis: { $ref: '#/components/schemas/Ordinals', description: 分析目標，無排程視窗時取前四章或至書末 }
+        ready: { $ref: '#/components/schemas/Ordinals', description: 最新相符任務已有分析候選結果的章節，無任務時為空陣列 }
+    ReprocessMode:
+      type: string
+      enum: [update, analysis, audio]
+      description: update 重新分析並更新錄音，analysis 只更新分析，audio 使用現有分析更新錄音
+    ReprocessRange:
+      type: object
+      required: [start, end, mode, force]
+      properties:
+        start: { $ref: '#/components/schemas/LibraryPositiveInteger', description: 起始章序號（含） }
+        end: { $ref: '#/components/schemas/LibraryPositiveInteger', description: 末章序號（含），不可小於 start，範圍內章節須全部存在 }
+        mode: { $ref: '#/components/schemas/ReprocessMode' }
+        force: { type: boolean, description: 強制重錄，analysis 模式只能為 false }
+      if:
+        properties:
+          mode: { const: analysis }
+      then:
+        properties:
+          force: { const: false }
+    ReprocessInput:
+      type: object
+      allOf:
+        - $ref: '#/components/schemas/ReprocessRange'
+      properties:
+        confirm:
+          description: 客戶端傳布林值。只有 true 啟動，省略或其他值均進入預覽
+          default: false
+          oneOf:
+            - const: true
+              description: 確認啟動或接續工作
+            - not: { const: true }
+              description: 只建立預覽
+      unevaluatedProperties: false
+    LibraryUnitEstimate:
+      type: object
+      required: [unit, min, max, incomplete]
+      properties:
+        unit: { type: string, description: 計量單位或幣別 }
+        min: { type: number }
+        max: { type: number }
+        incomplete: { type: boolean, description: 部分候選缺少此單位的估算 }
+    AudioEstimate:
+      type: object
+      required: [chars, estimates, unknown_estimates]
+      properties:
+        chars: { $ref: '#/components/schemas/Count', description: 待合成字元數 }
+        estimates:
+          type: array
+          items: { $ref: '#/components/schemas/LibraryUnitEstimate' }
+        unknown_estimates: { $ref: '#/components/schemas/Count', description: 無法完整估算用量的片段數 }
+    AudioChanges:
+      allOf:
+        - $ref: '#/components/schemas/AudioEstimate'
+        - type: object
+          required: [chapter_ordinal, reuse, replace, missing, retire]
+          properties:
+            chapter_ordinal: { $ref: '#/components/schemas/LibraryPositiveInteger' }
+            reuse: { $ref: '#/components/schemas/Count', description: 可沿用片段數 }
+            replace: { $ref: '#/components/schemas/Count', description: 須替換片段數 }
+            missing: { $ref: '#/components/schemas/Count', description: 缺少錄音的片段數 }
+            retire: { $ref: '#/components/schemas/Count', description: 將移除的舊片段數 }
+    PreviewChapter:
+      type: object
+      required: [ordinal, ai_chars, conflict]
+      unevaluatedProperties: false
+      properties:
+        ordinal: { $ref: '#/components/schemas/LibraryPositiveInteger' }
+        ai_chars: { $ref: '#/components/schemas/Count', description: 預計送交分析的標題與正文字元數 }
+        conflict: { type: boolean, description: 有重疊任務或暫存錄音 }
+      oneOf:
+        - description: 僅分析、缺少分析、工作衝突或尚無配音時省略錄音估算
+          properties: { chars: false }
+        - description: 接續失敗任務時，已完成的章節只附零用量
+          allOf:
+            - $ref: '#/components/schemas/AudioEstimate'
+            - properties:
+                chapter_ordinal: false
+                chars: { const: 0 }
+                estimates: { maxItems: 0 }
+                unknown_estimates: { const: 0 }
+        - $ref: '#/components/schemas/AudioChanges'
+    ReprocessPreview:
+      allOf:
+        - $ref: '#/components/schemas/ReprocessRange'
+        - type: object
+          required: [chapters, missing, expires_at, unknown_usage]
+          properties:
+            chapters:
+              type: array
+              minItems: 1
+              items: { $ref: '#/components/schemas/PreviewChapter' }
+            missing: { $ref: '#/components/schemas/Ordinals', description: 尚無已完成分析的章節 }
+            expires_at: { type: integer, description: 預覽到期時間（Unix 毫秒） }
+            unknown_usage: { type: boolean, description: 需要分析或有章節估算缺失、不確定時為 true }
+    ReprocessJob:
+      type: object
+      required: [id, status, start, end, mode, completed, error]
+      properties:
+        id: { type: string, format: uuid }
+        status: { type: string, enum: [running, waiting, ready, failed] }
+        start: { $ref: '#/components/schemas/LibraryPositiveInteger' }
+        end: { $ref: '#/components/schemas/LibraryPositiveInteger' }
+        mode: { $ref: '#/components/schemas/ReprocessMode' }
+        completed: { $ref: '#/components/schemas/Count', description: 已完成章節數 }
+        error: { type: [string, 'null'], description: 任務錯誤碼，無錯誤時為 null }
+    ReprocessDetails:
+      allOf:
+        - $ref: '#/components/schemas/ReprocessJob'
+        - type: object
+          required: [chapters]
+          properties:
+            chapters:
+              type: array
+              items: { $ref: '#/components/schemas/ReprocessChapter' }
+    AnalysisUsage:
+      type: object
+      required: [input_tokens, output_tokens, total_tokens, calls]
+      properties:
+        input_tokens: { $ref: '#/components/schemas/Count' }
+        output_tokens: { $ref: '#/components/schemas/Count' }
+        total_tokens: { $ref: '#/components/schemas/Count' }
+        calls: { $ref: '#/components/schemas/Count' }
+    DialogueChanges:
+      type: object
+      required: [added, reassigned, unresolved]
+      properties:
+        added: { $ref: '#/components/schemas/Count', description: 新增對白數 }
+        reassigned: { $ref: '#/components/schemas/Count', description: 改變角色歸屬的對白數 }
+        unresolved: { $ref: '#/components/schemas/Count', description: 角色仍未確定的對白數 }
+    ReprocessChapter:
+      type: object
+      required: [ordinal, status, error, diff_id, audio_job_id, expires_at, usage, changes]
+      properties:
+        ordinal: { $ref: '#/components/schemas/LibraryPositiveInteger' }
+        status: { type: string, enum: [pending, running, waiting, ready, failed] }
+        error: { type: [string, 'null'] }
+        diff_id: { type: [string, 'null'], description: 本章錄音差異 ID }
+        audio_job_id: { type: [string, 'null'] }
+        expires_at: { type: [integer, 'null'], description: 錄音差異到期時間（Unix 毫秒） }
+        usage:
+          oneOf:
+            - $ref: '#/components/schemas/AnalysisUsage'
+            - type: 'null'
+        changes:
+          description: 依處理進度可能只有對白或錄音差異，兩者都有時合併於同一物件
+          anyOf:
+            - $ref: '#/components/schemas/DialogueChanges'
+            - $ref: '#/components/schemas/AudioChanges'
+            - type: 'null'
+    Role:
+      type: string
+      enum: [admin, member]
+    Policy:
+      type: string
+      enum: [all, age, allowlist]
+    AccessScope:
+      type: string
+      enum: [all, selected]
+      description: 全部上架書籍或直接授權與分組授權的聯集
+    AccessInput:
+      type: object
+      properties:
+        access_scope: { $ref: '#/components/schemas/AccessScope' }
+        age_limit: { $ref: '#/components/schemas/AgeInput' }
+        include_unknown: { type: boolean, description: 有年齡上限時是否允許未標註 age_min 的書籍 }
+        allowed_book_ids: { $ref: '#/components/schemas/IdListInput' }
+        allowed_group_ids: { $ref: '#/components/schemas/IdListInput' }
+    AccessPreviewInput:
+      allOf:
+        - $ref: '#/components/schemas/AccessInput'
+        - type: object
+          properties:
+            user_id: { $ref: '#/components/schemas/NonEmptyName', description: 作為試算基礎的既有帳號 ID }
+    AccessDecision:
+      type: object
+      required: [book_id, readable, sources, reason]
+      properties:
+        book_id: { type: string }
+        readable: { type: boolean }
+        sources:
+          type: array
+          description: 先計算授權來源，故即使遭拒也可能非空
+          items:
+            oneOf:
+              - type: string
+                enum: [admin, all, direct]
+              - type: string
+                pattern: '^group:.+$'
+        reason:
+          type: [string, 'null']
+          enum: [account_disabled, unpublished, not_granted, age_unknown, age_limit, null]
+          description: 依列出次序取第一個拒絕原因，可讀時為 null
+    UserUpdate:
+      allOf:
+        - $ref: '#/components/schemas/AccessInput'
+        - type: object
+          properties:
+            username: { type: [string, 'null'], maxLength: 100, description: 更新時空白或 null 保留原登入名 }
+            password: { type: string, format: password, writeOnly: true, minLength: 8, maxLength: 200, description: 去除首尾空白後驗證長度並設定密碼 }
+            display_name: { type: [string, 'null'], maxLength: 100, description: null 清為空字串 }
+            role: { $ref: '#/components/schemas/Role' }
+            disabled: { type: boolean }
+            policy:
+              $ref: '#/components/schemas/Policy'
+              description: 僅未傳 access_scope 時套用舊策略。all 與 allowlist 分別選全部與指定書籍並清除年齡上限。age 選全部並使用指定或既有上限，若為空則設為 0
+    UserCreate:
+      allOf:
+        - $ref: '#/components/schemas/UserUpdate'
+        - type: object
+          required: [username, password]
+          properties:
+            username: { $ref: '#/components/schemas/NonEmptyName' }
+            role: { default: member }
+            disabled: { default: false }
+            include_unknown: { default: false }
+            allowed_book_ids: { default: [] }
+            allowed_group_ids: { default: [] }
+    AdminUser:
+      type: object
+      required: [id, username, display_name, role, policy, access_scope, age_limit, include_unknown, disabled, allowed_book_ids, allowed_group_ids]
+      properties:
+        id: { type: string }
+        username: { type: string }
+        display_name: { type: string }
+        role: { $ref: '#/components/schemas/Role' }
+        policy: { $ref: '#/components/schemas/Policy' }
+        access_scope: { $ref: '#/components/schemas/AccessScope' }
+        age_limit: { $ref: '#/components/schemas/Age' }
+        include_unknown: { type: boolean }
+        disabled: { type: boolean }
+        allowed_book_ids: { $ref: '#/components/schemas/IdList' }
+        allowed_group_ids: { $ref: '#/components/schemas/IdList' }
+    UserResult:
+      type: object
+      required: [user]
+      properties:
+        user: { $ref: '#/components/schemas/AdminUser' }
+    AuditDate:
+      type: string
+      format: date-time
+      pattern: '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$'
+      description: 須與 Date.toISOString() 完全相同，使用 UTC 並保留三位毫秒
+    AuditCursor:
+      type: string
+      minLength: 1
+      maxLength: 160
+      pattern: '^[a-zA-Z0-9_-]+$'
+      description: 由末筆時間與資料列序號編成的無填充 base64url 游標
+    AuditEntry:
+      type: object
+      required: [at, actor_id, actor_username, action, target, outcome, detail]
+      properties:
+        at: { type: string, format: date-time }
+        actor_id: { type: [string, 'null'] }
+        actor_username: { type: [string, 'null'], description: 未識別帳號的登入失敗記錄隱去登入名 }
+        action: { type: string, description: 操作名稱，例如 admin.book.update }
+        target: { type: [string, 'null'], description: book.denied 或 tts.denied 指向不存在的書籍時為 null }
+        outcome: { type: string, enum: [success, denied, failure] }
+        detail: { type: [string, 'null'], description: 新記錄最多保留 200 個 UTF-16 碼元，usage.read 僅顯示符合年月格式的詳情 }
+    AuditReport:
+      type: object
+      required: [entries]
+      additionalProperties: false
+      properties:
+        entries:
+          type: array
+          maxItems: 500
+          items: { $ref: '#/components/schemas/AuditEntry' }
+    AuditPage:
+      type: object
+      required: [entries, next_cursor]
+      properties:
+        entries:
+          type: array
+          maxItems: 100
+          items:
+            allOf:
+              - $ref: '#/components/schemas/AuditEntry'
+              - type: object
+                required: [id]
+                properties:
+                  id: { type: string }
+        next_cursor:
+          description: 有更多記錄時為下一頁游標，末頁為 null
+          oneOf:
+            - $ref: '#/components/schemas/AuditCursor'
+            - type: 'null'
+    CategoryInput:
+      type: object
+      properties:
+        name: { $ref: '#/components/schemas/NonEmptyName' }
+    BookGroupInput:
+      allOf:
+        - $ref: '#/components/schemas/CategoryInput'
+        - type: object
+          properties:
+            book_ids: { $ref: '#/components/schemas/IdListInput' }
+    Category:
+      type: object
+      required: [id, name]
+      properties:
+        id: { type: string }
+        name: { type: string }
+    BookGroup:
+      allOf:
+        - $ref: '#/components/schemas/Category'
+        - type: object
+          required: [book_ids]
+          properties:
+            book_ids: { $ref: '#/components/schemas/IdList' }
+  headers:
+    ByteLength:
+      required: true
+      schema: { type: integer, minimum: 1 }
+    LibraryNoStore:
+      required: true
+      schema: { type: string, const: no-store }
+    LibraryNoSniff:
+      required: true
+      schema: { type: string, const: nosniff }
+  responses:
+    Success:
+      description: 操作成功
+      content:
+        application/json:
+          schema: { $ref: '../openapi.yaml#/components/schemas/Ok' }
+    CategoryResult:
+      description: 儲存後的分類
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [category]
+            properties:
+              category: { $ref: '#/components/schemas/Category' }
+    GroupResult:
+      description: 儲存後的分組及書籍成員
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [group]
+            properties:
+              group: { $ref: '#/components/schemas/BookGroup' }
+    AdminOnly:
+      description: 非管理員，或下載及建立修訂草稿時再次驗證管理員失敗（forbidden）
+      content:
+        application/json:
+          schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+    LibraryInvalidPath:
+      description: 路徑參數 URL 編碼無效（bad_request）
+      content:
+        application/json:
+          schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+    LibraryInvalidInput:
+      description: 路徑編碼、JSON 物件或欄位無效，或引用的分類、書籍或分組 ID 不存在（bad_request）
+      content:
+        application/json:
+          schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+    InvalidRevisionRequest:
+      description: 路徑編碼無效或非空請求體無法解析為 JSON（bad_request）
+      content:
+        application/json:
+          schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+    LibraryBookNotFound:
+      description: 書籍不存在（not_found，book not found）
+      content:
+        application/json:
+          schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+    MissingBook:
+      description: 庫存、重處理或永久刪除找不到書籍（error 與 code 均為 book_not_found）
+      content:
+        application/json:
+          schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+    UserNotFound:
+      description: 帳號不存在（not_found）
+      content:
+        application/json:
+          schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+    CategoryNotFound:
+      description: 分類不存在（not_found）
+      content:
+        application/json:
+          schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+    GroupNotFound:
+      description: 書籍分組不存在（not_found）
+      content:
+        application/json:
+          schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+    RevisionConflict:
+      description: 原件、閱讀檔或匯入規則不可用，無法重現目前章節，或建立草稿期間版本變更（conflict）
+      content:
+        application/json:
+          schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+    ImportLimit:
+      description: 同格式草稿及準備中的匯入已達上限（TXT 4 個，文件匯入 2 個，too_many_requests）
+      content:
+        application/json:
+          schema: { $ref: '../openapi.yaml#/components/schemas/Error' }

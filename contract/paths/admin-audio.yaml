@@ -1,0 +1,985 @@
+# 管理後台音頻庫存、任務、儲存與章節媒體。OpenAPI 3.1 path item，供 openapi.yaml 引用。
+# 全部操作須有效 Bearer 且 role=admin，使用管理員書籍檢視，可管理未上架書籍。
+
+/api/admin/tts/inventory:
+  get:
+    operationId: getAdminTtsInventory
+    tags: [admin]
+    summary: 查詢各書自動音頻庫存
+    description: 回傳目前有效的庫存登記及收聽需求、連續錄音和分配情形。沒有登記的書不出現在清單中。
+    responses:
+      '200': { $ref: '#/components/responses/InventoryList' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/AudioAdminForbidden' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+/api/admin/tts/inventory/{bookId}/pause:
+  post:
+    operationId: postAdminTtsInventoryByBookIdPause
+    tags: [admin]
+    summary: 暫停指定書籍的自動庫存補充
+    description: |
+      儲存暫停意圖，並將該書 queued、running、waiting 的自動庫存任務設為 paused（舊式整書任務除外）。手動範圍任務不受影響。記錄管理審計，回傳全部庫存。
+      不需要請求體。有傳送時仍會先按 JSON 解析，內容不參與操作。
+    parameters:
+      - $ref: '../openapi.yaml#/components/parameters/BookId'
+    responses:
+      '200': { $ref: '#/components/responses/InventoryList' }
+      '400': { $ref: '#/components/responses/BadRequest' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/AudioAdminForbidden' }
+      '404': { $ref: '#/components/responses/InventoryNotFound' }
+      '413': { $ref: '../openapi.yaml#/components/responses/BodyTooLarge' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+/api/admin/tts/inventory/{bookId}/resume:
+  post:
+    operationId: postAdminTtsInventoryByBookIdResume
+    tags: [admin]
+    summary: 恢復指定書籍的自動庫存補充
+    description: |
+      清除暫停意圖，將暫停的自動庫存任務按執行租約、重試時間恢復為 running、waiting 或 queued（舊式整書任務除外），喚醒排程器並記錄審計。
+      不需要請求體。有傳送時仍會先按 JSON 解析，內容不參與操作。
+    parameters:
+      - $ref: '../openapi.yaml#/components/parameters/BookId'
+    responses:
+      '200': { $ref: '#/components/responses/InventoryList' }
+      '400': { $ref: '#/components/responses/BadRequest' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/AudioAdminForbidden' }
+      '404': { $ref: '#/components/responses/InventoryNotFound' }
+      '413': { $ref: '../openapi.yaml#/components/responses/BodyTooLarge' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+/api/admin/tts/audio-jobs:
+  get:
+    operationId: getAdminTtsAudioJobs
+    tags: [admin]
+    summary: 列出音頻生成任務
+    description: 按建立順序倒序回傳任務，包含歷史及自動建立的任務，無分頁。指定 book_id 時按值篩選。
+    parameters:
+      - name: book_id
+        in: query
+        schema: { type: string }
+        description: 省略時列出全部任務，查無符合任務時回空陣列
+    responses:
+      '200':
+        description: 音頻任務清單
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [jobs]
+              properties:
+                jobs:
+                  type: array
+                  items: { $ref: '#/components/schemas/AudioJob' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/AudioAdminForbidden' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+  post:
+    operationId: postAdminTtsAudioJobs
+    tags: [admin]
+    summary: 建立指定章節範圍的音頻生成任務
+    description: |
+      僅接受 range 選擇。固定當前內容、分析與已發布配音版本，起訖章序號須存在。須有已啟用且允許儲存的托管 TTS 帳戶。
+      建立 queued 任務並喚醒排程器。202 表示已受理，生成及單章分析就緒檢查在背景進行。每次成功建立新任務，客戶端不可自動重送。
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/CreateAudioJobInput' }
+    responses:
+      '202': { $ref: '#/components/responses/AudioJobResult' }
+      '400':
+        description: JSON 或物件格式錯誤（bad_request）、書籍欄位或未知欄位無效（invalid_audio_job）、範圍或選擇無效（invalid_selection）、格式不支援（unsupported_format）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403':
+        description: 角色不足（forbidden），或建立時原管理員已失效（admin_required）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '404': { $ref: '#/components/responses/AudioBookNotFound' }
+      '409':
+        description: 分析或配音尚未發布（analysis_not_published、cast_not_published），或發布版本已失效（content_changed、analysis_changed）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '413': { $ref: '../openapi.yaml#/components/responses/BodyTooLarge' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+      '503': { $ref: '#/components/responses/AudioStorageDisabled' }
+
+/api/admin/tts/audio-jobs/{jobId}:
+  get:
+    operationId: getAdminTtsAudioJobsByJobId
+    tags: [admin]
+    summary: 查詢單一音頻生成任務
+    parameters:
+      - $ref: '#/components/parameters/AudioJobId'
+    responses:
+      '200': { $ref: '#/components/responses/AudioJobResult' }
+      '400': { $ref: '#/components/responses/BadRequest' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/AudioAdminForbidden' }
+      '404': { $ref: '#/components/responses/AudioJobNotFound' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+/api/admin/tts/audio-jobs/{jobId}/action:
+  post:
+    operationId: postAdminTtsAudioJobsByJobIdAction
+    tags: [admin]
+    summary: 暫停、恢復、取消或重試音頻任務
+    description: |
+      以最新任務的 actions 為可用操作依據。取消會丟棄任務的 staging 資源並中止執行。重試重置重試計數及嘗試狀態。
+      對自動任務操作 pause、resume、cancel 亦更新該書庫存暫停意圖。恢復可能回 waiting 或 running。恢復和重試均檢查儲存許可，重生成及差異任務還會立即重新核對原請求人、發布版本及工作範圍。普通生成任務在背景執行時校驗版本。成功後記錄審計。
+    parameters:
+      - $ref: '#/components/parameters/AudioJobId'
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [action]
+            properties:
+              action: { $ref: '#/components/schemas/AudioJobAction' }
+            additionalProperties: true
+    responses:
+      '200': { $ref: '#/components/responses/AudioJobResult' }
+      '400':
+        description: JSON、路徑或物件格式錯誤（bad_request），action 值無效（invalid_audio_job_action），或重新校驗版本令牌失敗（invalid_cast、invalid_anchor）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403':
+        description: 角色不足（forbidden），或重新校驗任務原請求人時其管理員身分已失效（admin_required）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '404':
+        description: 任務不存在（audio_job_not_found），或重啟替換／校驗任務時書籍或章節不存在（book_not_found、chapter_not_found）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '409':
+        description: 當前狀態不允許該操作（invalid_audio_job_action），差異預覽已失效（diff_stale），或恢復、重試時版本、配音、重生成範圍或替換錄音發生衝突（如 content_changed、analysis_changed、cast_changed、analysis_not_published、cast_not_published、chapter_analysis_pending、chapter_cast_pending、regeneration_overlap、plan_changed、voice_replacement_limit、voice_replacement_expired、voice_pin_mismatch、storage_incomplete）。
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '413': { $ref: '../openapi.yaml#/components/responses/BodyTooLarge' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+      '503': { $ref: '#/components/responses/AudioStorageDisabled' }
+
+/api/admin/tts/audio-storage:
+  get:
+    operationId: getAdminTtsAudioStorage
+    tags: [admin]
+    summary: 查詢共享音頻儲存報告
+    description: 預設按目前水位及主機空間計算清理目標和候選錄音。mode=selection 列出可供手動選擇的候選錄音，無須達到高水位。兩者均列出受保護錄音及用量。
+    parameters:
+      - name: mode
+        in: query
+        schema: { type: string }
+        description: 僅 selection 啟用手動選擇模式，其餘值與省略均使用自動清理政策
+    responses:
+      '200': { $ref: '#/components/responses/StorageReportResult' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/AudioAdminForbidden' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+/api/admin/tts/audio-storage/policy:
+  put:
+    operationId: putAdminTtsAudioStoragePolicy
+    tags: [admin]
+    summary: 儲存音頻高低水位政策
+    description: 以容量比例設定水位，修改後依新政策重新計算報告及清理目標，並記錄審計。
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/AudioWatermarks' }
+    responses:
+      '200': { $ref: '#/components/responses/StorageReportResult' }
+      '400':
+        description: JSON 或物件格式錯誤（bad_request），或高低水位不合法、有缺漏或額外欄位（invalid_audio_watermarks）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/AudioAdminForbidden' }
+      '413': { $ref: '../openapi.yaml#/components/responses/BodyTooLarge' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+/api/admin/tts/audio-storage/cleanup/preview:
+  post:
+    operationId: postAdminTtsAudioStorageCleanupPreview
+    tags: [admin]
+    summary: 預覽指定錄音的清理
+    description: |
+      使用 mode=selection 報告中的 recording_id，重新核對所有錄音、引用、檔案及保護狀態。保存與當前管理員綁定的五分鐘預覽令牌，估算實際可釋放位元組數。此操作不刪除錄音。
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [recording_ids]
+            properties:
+              recording_ids:
+                type: array
+                minItems: 1
+                maxItems: 100
+                uniqueItems: true
+                items: { $ref: '#/components/schemas/Sha256' }
+            additionalProperties: false
+    responses:
+      '200':
+        description: 可供同一管理員單次執行的預覽
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CleanupPreview' }
+      '400':
+        description: JSON 或物件格式錯誤（bad_request），錄音識別碼清單不合法（invalid_audio_recordings）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/AudioAdminForbidden' }
+      '409':
+        description: 選定錄音已變更、不再是候選錄音或受保護（audio_recordings_changed）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '413': { $ref: '../openapi.yaml#/components/responses/BodyTooLarge' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+/api/admin/tts/audio-storage/cleanup:
+  post:
+    operationId: postAdminTtsAudioStorageCleanup
+    tags: [admin]
+    summary: 執行自動政策或已確認的選擇清理
+    description: |
+      空 JSON 物件或省略請求體時依最新政策清理。提供 preview_id 時只清理該預覽選中的錄音，重新確認管理員、有效期、錄音引用、檔案及保護狀態，成功移除引用後消耗令牌。
+      只移除無其他引用或保護的實體檔案，實際釋放量可能小於估算，成功時記錄審計。客戶端不可自動重送。
+    requestBody:
+      required: false
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/CleanupInput' }
+    responses:
+      '200':
+        description: 實際清理結果及最新儲存用量
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CleanupResult' }
+      '400':
+        description: JSON 或物件格式錯誤（bad_request），或 preview_id 欄位、長度、額外欄位不合法（invalid_audio_cleanup_preview）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/AudioAdminForbidden' }
+      '409':
+        description: 預覽不存在、已使用、已過期、屬於其他管理員或錄音／保護狀態已變更（audio_cleanup_preview_stale）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '413': { $ref: '../openapi.yaml#/components/responses/BodyTooLarge' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+/api/admin/tts/books/{bookId}/audio:
+  get:
+    operationId: getAdminTtsBooksByBookIdAudio
+    tags: [admin]
+    summary: 分頁查詢書籍章節音頻庫存
+    description: 按章序號升序回傳當前內容及已發布配音版本的章節引用索引，包括缺少錄音的章節。配音分析已過時時仍可檢視當前內容版本的已發布錄音。查詢超過末頁時回空陣列。
+    parameters:
+      - $ref: '../openapi.yaml#/components/parameters/BookId'
+      - name: page
+        in: query
+        description: 十進位正整數，最多七位，不接受前置零或空值
+        schema: { type: integer, minimum: 1, maximum: 9999999, default: 1 }
+      - name: per_page
+        in: query
+        description: 十進位正整數，不接受前置零或空值
+        schema: { type: integer, minimum: 1, maximum: 100, default: 50 }
+      - name: status
+        in: query
+        description: 按錄音狀態篩選，省略或空字串表示全部
+        schema: { type: string, enum: ['', empty, partial, complete, reclaimed, failed] }
+      - name: q
+        in: query
+        description: 章名子字串搜尋，NFKC 正規化、移除空白、轉小寫後最多 300 個 UTF-16 code unit。省略或正規化後為空表示全部
+        schema: { type: string }
+    responses:
+      '200':
+        description: 整書章節數、篩選結果總數及本頁庫存
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/BookAudioPage' }
+      '400':
+        description: 路徑編碼錯誤（bad_request），或分頁、搜尋、狀態篩選不合法（invalid_cast）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/AudioAdminForbidden' }
+      '404': { $ref: '#/components/responses/AudioBookNotFound' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+/api/admin/tts/books/{bookId}/audio/{ordinal}:
+  parameters:
+    - $ref: '../openapi.yaml#/components/parameters/BookId'
+    - $ref: '#/components/parameters/ChapterOrdinal'
+  get:
+    operationId: getAdminTtsBooksByBookIdAudioByOrdinal
+    tags: [admin]
+    summary: 查詢單章已錄音頻、分析行及配音角色
+    description: |
+      讀取當前內容版本的錄音清單並檢查實體媒體，另取得最新分析及朗讀計劃的審閱結果。已錄片段及分析行的座標各自對應其版本。無錄音也可取得詳情。
+      can_delete 反映當前章節引用與工作保護狀態，media_revision 用於刪除確認。此查詢不派發分析或合成請求。
+    responses:
+      '200':
+        description: 單章媒體詳情
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ChapterMedia' }
+      '400':
+        description: 路徑編碼錯誤（bad_request）、章序號不合法（invalid_request）或朗讀計劃錨點無效（invalid_anchor）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/AudioAdminForbidden' }
+      '404': { $ref: '#/components/responses/ChapterNotFound' }
+      '409':
+        description: 內容或計劃已變更，或審閱計劃衝突（content_changed、plan_changed、diff_stale、layout_mismatch、audio_corrupt）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '422':
+        description: 朗讀計劃無法按約束切分（unsplittable）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+  delete:
+    operationId: deleteAdminTtsBooksByBookIdAudioByOrdinal
+    tags: [admin]
+    summary: 刪除當前內容版本的整章錄音
+    description: |
+      讀取 JSON 後重新驗證原管理員身分。以 media_revision 確認章節的錄音及引用狀態，校驗收聽、任務、staging 及媒體租約等保護。
+      移除該章當前內容版本所有配音／清單版本的錄音引用（含保留版本），保存回收標記、清除音色固定與庫存狀態，再回收沒有其他引用的實體檔案。記錄審計。已回收的章節使用最新匹配的 media_revision 且無保護時仍可成功回 200，removed_segments 可為 0。
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [confirm, media_revision]
+            properties:
+              confirm: { type: boolean, const: true }
+              media_revision: { $ref: '#/components/schemas/Sha256' }
+            additionalProperties: false
+    responses:
+      '200':
+        description: 已回收章節錄音，統計移除引用及實際釋放位元組數
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ChapterDeletion' }
+      '400':
+        description: 路徑或 JSON／物件格式錯誤（bad_request），或章序號、確認欄位、媒體版本不合法（invalid_request）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/AudioAdminForbidden' }
+      '404':
+        description: 書籍或章節不存在（chapter_not_found），或沒有錄音引用且未曾回收（audio_not_found）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '409':
+        description: media_revision 已變更（media_changed），或章節正被收聽、工作或租約保護（chapter_audio_conflict）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '413': { $ref: '../openapi.yaml#/components/responses/BodyTooLarge' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+/api/admin/tts/books/{bookId}/audio/{ordinal}/clips/{clipId}:
+  get:
+    operationId: getAdminTtsBooksByBookIdAudioByOrdinalClipsByClipId
+    tags: [admin]
+    summary: 讀取單章已儲存音頻片段
+    description: |
+      使用詳情中 ready=true 的片段 audio_path，服務端核對當前錄音及片段識別碼並驗證檔案，持有讀取租約至回應結束。直接回傳原始錄音的媒體類型及位元組，無合成、分析或收聽庫存上報。
+      Range 支援單段位元組範圍。此管理端點在 Range 無效時回標準 JSON 錯誤。
+    parameters:
+      - $ref: '../openapi.yaml#/components/parameters/BookId'
+      - $ref: '#/components/parameters/ChapterOrdinal'
+      - name: clipId
+        in: path
+        required: true
+        schema: { $ref: '#/components/schemas/ClipId' }
+        description: 詳情回傳的 id，綁定原文範圍及當前音頻物件
+      - name: Range
+        in: header
+        schema: { type: string }
+        description: 單段 byte range，例如 bytes=0-1023、bytes=1024- 或 bytes=-512，首尾均包含，超過尾端時截至檔案結尾
+    responses:
+      '200': { $ref: '#/components/responses/FullClip' }
+      '206': { $ref: '#/components/responses/PartialClip' }
+      '400':
+        description: 路徑編碼錯誤（bad_request）、章序號不合法（invalid_request），或 Range 格式錯誤（invalid_range，例如多段、倒序或超過安全整數）。Range 錯誤帶 Accept-Ranges
+        headers:
+          Accept-Ranges:
+            schema: { type: string, const: bytes }
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/AudioAdminForbidden' }
+      '404':
+        description: 書籍或章節不存在（chapter_not_found），或片段識別碼無效、錄音已變更／缺失／損壞（audio_not_found）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '416':
+        description: 起點超出檔案範圍或後綴長度為零（invalid_range），JSON 錯誤
+        headers:
+          Accept-Ranges: { $ref: '#/components/headers/AudioAcceptRanges' }
+          Content-Range:
+            required: true
+            schema: { type: string, pattern: '^bytes \*/[0-9]+$' }
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
+components:
+  schemas:
+    AudioPositiveSafeInteger:
+      type: integer
+      minimum: 1
+      maximum: 9007199254740991
+    AudioNonnegativeInteger:
+      type: integer
+      minimum: 0
+    NullableOrdinal:
+      type: [integer, 'null']
+      minimum: 1
+      maximum: 9007199254740991
+    Sha256:
+      type: string
+      pattern: '^[0-9a-f]{64}$'
+    InventoryItem:
+      type: object
+      required: [book_id, priority, positions, continuous_ready, continuous_end, focus_ordinal, target, allocated, playable_ms, next_ordinal, paused, reason, chapter_titles]
+      properties:
+        book_id: { type: string }
+        priority: { type: integer, minimum: 0, description: 收聽庫存不足警示形成的排程優先級 }
+        positions:
+          type: array
+          uniqueItems: true
+          items: { $ref: '#/components/schemas/AudioPositiveSafeInteger' }
+          description: 收聽需求視窗所依據的章序號，去重後升序
+        continuous_ready: { type: integer, minimum: 0, description: 各需求視窗從位置之後連續完整的章數取最小值 }
+        continuous_end:
+          $ref: '#/components/schemas/NullableOrdinal'
+          description: 從焦點位置之後（無焦點時從首章）連續完整錄音的末章
+        focus_ordinal:
+          $ref: '#/components/schemas/NullableOrdinal'
+          description: 最近有效收聽位置，無位置時為 null
+        target: { type: integer, minimum: 0, description: 所有需求視窗去重後的目標章數 }
+        allocated: { type: integer, minimum: 0, description: 容量分配下可供應的目標章數 }
+        playable_ms: { type: [number, 'null'], minimum: 0, description: 各可估算需求視窗的最短可收聽時間（毫秒，已按播放倍率換算） }
+        next_ordinal:
+          $ref: '#/components/schemas/NullableOrdinal'
+          description: 下一個可排程生成的章序號，無候選時為 null
+        paused: { type: boolean }
+        reason:
+          type: [string, 'null']
+          description: 暫停為 paused；被任務阻擋時為該任務的 error 或 status；缺少容量為 capacity；缺少錄音且候選均失敗為 failed；可執行或沒有缺口時為 null
+        chapter_titles:
+          type: object
+          propertyNames: { pattern: '^[1-9][0-9]*$' }
+          additionalProperties: { type: string }
+          description: positions、continuous_end、next_ordinal 中可查得的章序號對應原始章名，以序號字串為鍵
+    InventoryList:
+      type: object
+      required: [inventory]
+      properties:
+        inventory:
+          type: array
+          items: { $ref: '#/components/schemas/InventoryItem' }
+    RangeSelection:
+      type: object
+      required: [kind, start, end]
+      properties:
+        kind: { type: string, const: range }
+        start: { $ref: '#/components/schemas/AudioPositiveSafeInteger' }
+        end: { $ref: '#/components/schemas/AudioPositiveSafeInteger' }
+      additionalProperties: false
+      description: 含起訖章，start 不大於 end，建立任務時兩者均須對應現存章節
+    CreateAudioJobInput:
+      type: object
+      required: [book_id, selection]
+      properties:
+        book_id: { type: string, minLength: 1, maxLength: 200, description: 非空且首尾不可含空白，長度按 UTF-16 計 }
+        selection: { $ref: '#/components/schemas/RangeSelection' }
+        format: { type: string, const: riff-24khz-16bit-mono-pcm, default: riff-24khz-16bit-mono-pcm }
+      additionalProperties: false
+    AudioJobSelection:
+      description: 既有任務可能使用歷史 first 或 all、選擇錄音的 recordings，或 range。新建範圍任務只接受 range
+      oneOf:
+        - $ref: '#/components/schemas/RangeSelection'
+        - type: object
+          required: [kind, count]
+          properties:
+            kind: { type: string, enum: [first, recordings] }
+            count: { $ref: '#/components/schemas/AudioPositiveSafeInteger' }
+        - type: object
+          required: [kind]
+          properties:
+            kind: { type: string, const: all }
+    AudioJobAction:
+      type: string
+      enum: [pause, resume, cancel, retry]
+    AudioJobProgress:
+      type: object
+      required: [chapters_total, chapters_planned, chapters_completed, segments_total, segments_completed, current_chapter_ordinal]
+      properties:
+        chapters_total: { $ref: '#/components/schemas/AudioNonnegativeInteger' }
+        chapters_planned: { $ref: '#/components/schemas/AudioNonnegativeInteger' }
+        chapters_completed: { $ref: '#/components/schemas/AudioNonnegativeInteger' }
+        segments_total: { $ref: '#/components/schemas/AudioNonnegativeInteger' }
+        segments_completed: { $ref: '#/components/schemas/AudioNonnegativeInteger' }
+        current_chapter_ordinal:
+          $ref: '#/components/schemas/NullableOrdinal'
+          description: 尚未完成的優先已規劃章節，否則最早未完成章節。等待單章分析或配音、無剩餘章節等情形為 null
+    AudioJobReplacement:
+      type: object
+      required: [chapter_ordinal, completed_segments, total_segments]
+      properties:
+        chapter_ordinal: { $ref: '#/components/schemas/AudioPositiveSafeInteger' }
+        completed_segments: { $ref: '#/components/schemas/AudioNonnegativeInteger' }
+        total_segments: { $ref: '#/components/schemas/AudioNonnegativeInteger' }
+      description: 尚未發布的音色／錄音替換進度
+    AudioJob:
+      type: object
+      required: [id, book_id, content_version, analysis_revision_id, cast_revision_id, format, selection, status, error, retry_at, created_at, updated_at, finished_at, actions, progress]
+      properties:
+        id: { type: string, format: uuid }
+        book_id: { type: string }
+        content_version: { $ref: '#/components/schemas/AudioPositiveSafeInteger' }
+        analysis_revision_id: { type: string }
+        cast_revision_id: { type: string }
+        format: { type: string, description: 任務固定的合成格式，目前新任務為 riff-24khz-16bit-mono-pcm }
+        selection: { $ref: '#/components/schemas/AudioJobSelection' }
+        status: { type: string, enum: [queued, running, paused, waiting, ready, failed, canceled, superseded] }
+        error:
+          type: [string, 'null']
+          description: 任務等待或失敗的領域碼，例如 chapter_analysis_pending、chapter_cast_pending、capacity、no_candidate、quota、rate_limit、storage_full、storage_disabled、render_failed、diff_stale、dispatch_limit、attempt_interrupted、inventory_obsolete、cast_superseded；無錯誤時為 null
+        retry_at: { type: [string, 'null'], format: date-time, description: 下次可重試時間，無排定時間為 null }
+        retry_count: { type: integer, minimum: 1, description: 生成或發布重試計數的較大值，大於零才提供 }
+        max_retries: { type: integer, const: 10 }
+        dispatch_count: { type: integer, minimum: 1, description: 當前工作鍵已派發的嘗試數，大於零才提供 }
+        max_dispatches_per_segment: { type: integer, const: 11 }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+        finished_at: { type: [string, 'null'], format: date-time }
+        actions:
+          type: array
+          uniqueItems: true
+          items: { $ref: '#/components/schemas/AudioJobAction' }
+          description: 當前任務允許的操作；已完成或已淘汰的任務可能為空陣列
+        regeneration:
+          type: object
+          properties:
+            character_id: { type: [string, 'null'], description: 省略為全部角色，null 表示旁白 }
+          description: 原有重生成任務才提供
+        diff_id: { type: string, description: 由朗讀計劃差異建立的任務才提供 }
+        replacement: { $ref: '#/components/schemas/AudioJobReplacement' }
+        progress: { $ref: '#/components/schemas/AudioJobProgress' }
+      dependentRequired:
+        retry_count: [max_retries]
+        max_retries: [retry_count]
+        dispatch_count: [max_dispatches_per_segment]
+        max_dispatches_per_segment: [dispatch_count]
+      if:
+        properties:
+          selection:
+            properties:
+              kind: { const: recordings }
+      then:
+        properties: { chapter_start: false, chapter_end: false }
+      else:
+        required: [chapter_start, chapter_end]
+        properties:
+          chapter_start: { $ref: '#/components/schemas/AudioPositiveSafeInteger', description: 起始章序號 }
+          chapter_end: { $ref: '#/components/schemas/AudioPositiveSafeInteger', description: 結束章序號 }
+    AudioWatermarks:
+      type: object
+      required: [high_watermark, low_watermark]
+      properties:
+        high_watermark: { type: number, exclusiveMinimum: 0, maximum: 1 }
+        low_watermark: { type: number, minimum: 0, exclusiveMaximum: 1 }
+      additionalProperties: false
+      description: 容量比例，須滿足 0 <= low_watermark < high_watermark <= 1。預設值由站點設定（未另設時高 0.85、低 0.7）
+    StorageChapterRef:
+      type: object
+      required: [book_id, content_version, cast_revision_id, chapter_ordinal, chapter_title]
+      properties:
+        book_id: { type: string }
+        content_version: { $ref: '#/components/schemas/AudioPositiveSafeInteger' }
+        cast_revision_id: { type: string }
+        chapter_ordinal: { $ref: '#/components/schemas/AudioPositiveSafeInteger' }
+        chapter_title: { type: string, description: 當前內容版本且具有非空章名時提供原章名，其餘為空字串 }
+        plan_revision_id: { type: string, description: 具版本化媒體清單的錄音才提供 }
+        manifest_id: { type: string }
+        format: { type: string }
+      dependentRequired:
+        plan_revision_id: [manifest_id, format]
+        manifest_id: [plan_revision_id, format]
+        format: [plan_revision_id, manifest_id]
+    AudioCounts:
+      type: object
+      required: [segments, expected_segments, bytes]
+      properties:
+        segments: { $ref: '#/components/schemas/AudioNonnegativeInteger' }
+        expected_segments: { type: [integer, 'null'], minimum: 0, description: 預期錄音片段數，未知為 null }
+        bytes: { type: integer, minimum: 0, description: 本章錄音物件去重後的位元組數 }
+    StorageChapterUsage:
+      allOf:
+        - $ref: '#/components/schemas/StorageChapterRef'
+        - $ref: '#/components/schemas/AudioCounts'
+        - type: object
+          required: [status]
+          properties:
+            status: { type: string, enum: [empty, partial, complete, reclaimed] }
+    StorageUsage:
+      type: object
+      required: [storage_available, capacity_bytes, high_watermark_bytes, low_watermark_bytes, host_free_bytes, minimum_free_bytes, reserved_bytes, used_bytes, orphan_bytes, objects, needs_cleanup, playback_30_days, chapters]
+      properties:
+        storage_available: { type: boolean, description: 是否能取得主機磁碟空間資訊 }
+        capacity_bytes: { type: integer, minimum: 0, description: 音頻儲存容量上限 }
+        high_watermark_bytes: { $ref: '#/components/schemas/AudioNonnegativeInteger' }
+        low_watermark_bytes: { $ref: '#/components/schemas/AudioNonnegativeInteger' }
+        host_free_bytes: { type: [integer, 'null'], minimum: 0, description: 主機可用位元組，無法取得時為 null }
+        minimum_free_bytes: { type: integer, minimum: 0, description: 須保留的主機可用空間 }
+        reserved_bytes: { type: integer, minimum: 0, description: 執行中的租約及寫入預留位元組 }
+        used_bytes: { type: integer, minimum: 0, description: 參照中的實體物件與孤立檔案佔用量，按檔案去重 }
+        orphan_bytes: { type: integer, minimum: 0, description: 孤立檔案佔用量，已計入 used_bytes }
+        objects: { type: integer, minimum: 0, description: 有引用或租約保護的實體音頻物件數 }
+        needs_cleanup: { type: boolean, description: 需要釋放空間、存在孤立檔案或過期播放快照 }
+        playback_30_days:
+          type: object
+          required: [shared_requests, live_requests]
+          properties:
+            shared_requests: { type: integer, minimum: 0, description: 最近 30 個 UTC 日的共享錄音播放次數 }
+            live_requests: { type: integer, minimum: 0, description: 最近 30 個 UTC 日的即時合成播放次數 }
+        chapters:
+          type: array
+          description: 儲存章節記錄，含歷史版本，排除播放快照
+          items: { $ref: '#/components/schemas/StorageChapterUsage' }
+    StorageCandidate:
+      allOf:
+        - $ref: '#/components/schemas/StorageChapterRef'
+        - type: object
+          required: [recording_id, reason, bytes, reclaimable_bytes]
+          properties:
+            recording_id:
+              $ref: '#/components/schemas/Sha256'
+              description: 錄音章節儲存識別碼的雜湊，用於選擇清理，涵蓋錄音版本
+            reason: { type: string, enum: [cold_book, completed_chapter] }
+            bytes: { type: integer, minimum: 0, description: 本筆錄音去重後的位元組數 }
+            reclaimable_bytes: { type: integer, minimum: 0, description: 按候選清理次序移除引用後估計可額外釋放的實體位元組數 }
+    StorageProtection:
+      allOf:
+        - $ref: '#/components/schemas/StorageChapterRef'
+        - type: object
+          required: [reason]
+          properties:
+            reason: { type: string, enum: [pinned, read_lease, write_reservation, active_window, playback_incomplete, staging, rollback, inventory] }
+    StorageReport:
+      type: object
+      required: [usage, target_bytes, reclaimable_bytes, candidates, protected, policy, selection_limit]
+      properties:
+        usage: { $ref: '#/components/schemas/StorageUsage' }
+        target_bytes: { type: integer, minimum: 0, description: 按高低水位與主機剩餘空間計算當前應釋放的位元組數 }
+        reclaimable_bytes: { type: integer, minimum: 0, description: 候選錄音可釋放的總位元組數，政策模式另包含孤立檔案 }
+        candidates:
+          type: array
+          items: { $ref: '#/components/schemas/StorageCandidate' }
+        protected:
+          type: array
+          items: { $ref: '#/components/schemas/StorageProtection' }
+        policy: { $ref: '#/components/schemas/AudioWatermarks' }
+        selection_limit: { type: integer, const: 100, description: 每次手動清理預覽的錄音數上限 }
+    CleanupPreview:
+      type: object
+      required: [preview_id, expires_at, reclaimable_bytes]
+      properties:
+        preview_id: { type: string, format: uuid }
+        expires_at: { type: integer, description: Unix 毫秒，建立預覽後五分鐘 }
+        reclaimable_bytes: { $ref: '#/components/schemas/AudioNonnegativeInteger' }
+    CleanupInput:
+      oneOf:
+        - type: object
+          maxProperties: 0
+          description: 依目前政策自動清理
+        - type: object
+          required: [preview_id]
+          properties:
+            preview_id: { type: string, minLength: 36, maxLength: 36, description: 預覽回傳的 UUID，原樣傳送 }
+          additionalProperties: false
+    CleanupResult:
+      type: object
+      required: [reclaimed_bytes, remaining_target_bytes, reclaimed, usage]
+      properties:
+        reclaimed_bytes: { type: integer, minimum: 0, description: 實際釋放的實體位元組數 }
+        remaining_target_bytes: { type: integer, minimum: 0, description: 仍未達成的政策回收目標，選擇清理固定為 0 }
+        reclaimed:
+          type: array
+          items: { $ref: '#/components/schemas/StorageChapterRef' }
+        usage: { $ref: '#/components/schemas/StorageUsage' }
+    BookAudioChapter:
+      allOf:
+        - $ref: '#/components/schemas/AudioCounts'
+        - type: object
+          required: [chapter_ordinal, title, status]
+          properties:
+            chapter_ordinal: { $ref: '#/components/schemas/AudioPositiveSafeInteger' }
+            title: { type: string, description: 原章名，空白章名以「第 N 章」顯示 }
+            status: { type: string, enum: [empty, partial, complete, reclaimed, failed] }
+    BookAudioPage:
+      type: object
+      required: [content_version, cast_revision_id, total_chapters, filtered_total, page, per_page, chapters]
+      properties:
+        content_version: { $ref: '#/components/schemas/AudioPositiveSafeInteger' }
+        cast_revision_id: { type: [string, 'null'], description: 當前內容的已發布配音版本，無對應版本為 null }
+        total_chapters: { $ref: '#/components/schemas/AudioNonnegativeInteger' }
+        filtered_total: { $ref: '#/components/schemas/AudioNonnegativeInteger' }
+        page: { type: integer, minimum: 1, maximum: 9999999 }
+        per_page: { type: integer, minimum: 1, maximum: 100 }
+        chapters:
+          type: array
+          maxItems: 100
+          items: { $ref: '#/components/schemas/BookAudioChapter' }
+    ChapterPassage:
+      type: object
+      required: [position, source, start, end, text, character_id]
+      properties:
+        position: { $ref: '#/components/schemas/AudioNonnegativeInteger' }
+        source: { type: string, enum: [heading, text] }
+        start: { type: integer, minimum: 0, description: source 中原文起點（UTF-16，含） }
+        end: { type: integer, minimum: 1, description: source 中原文終點（UTF-16，不含） }
+        text: { type: string, description: 該範圍的原文 }
+        character_id: { type: [string, 'null'], description: 角色識別碼，旁白或未知角色為 null }
+    ClipId:
+      type: string
+      pattern: '^(heading|text)-[0-9]{1,16}-[0-9]{1,16}-[a-f0-9]{64}$'
+    ChapterClip:
+      allOf:
+        - $ref: '#/components/schemas/ChapterPassage'
+        - type: object
+          required: [id, actual_voice_id, ready, bytes, duration_ms, audio_path]
+          properties:
+            id: { $ref: '#/components/schemas/ClipId' }
+            actual_voice_id: { type: [string, 'null'], description: 實際錄音使用的站內音色識別碼，可能缺少歷史資料 }
+            ready: { type: boolean, description: 有可讀取的錄音 }
+            bytes: { $ref: '#/components/schemas/AudioNonnegativeInteger' }
+            duration_ms: { type: [integer, 'null'], minimum: 0, description: 已驗證媒體時長四捨五入為毫秒，未知時為 null }
+            audio_path: { type: [string, 'null'], description: 可讀取錄音的本站管理 API 路徑，缺少錄音時為 null，仍須 Bearer admin }
+          if:
+            properties:
+              ready: { const: false }
+          then:
+            properties:
+              actual_voice_id: { type: 'null' }
+              bytes: { const: 0 }
+              duration_ms: { type: 'null' }
+              audio_path: { type: 'null' }
+          else:
+            properties:
+              audio_path: { type: string }
+    AudioExpression:
+      type: object
+      properties:
+        volume: { type: string, enum: [soft, normal, loud] }
+        delivery: { type: string, enum: [normal, whisper, shout, restrained] }
+        speed: { type: string, enum: [slow, normal, fast] }
+        emotion: { type: string, enum: [neutral, calm, happy, sad, angry, fearful, excited, anxious] }
+      additionalProperties: false
+    AnalysisLine:
+      allOf:
+        - $ref: '#/components/schemas/ChapterPassage'
+        - type: object
+          required: [expression]
+          properties:
+            expression:
+              oneOf:
+                - $ref: '#/components/schemas/AudioExpression'
+                - type: 'null'
+    ChapterAnalysis:
+      type: object
+      required: [ready, lines]
+      properties:
+        ready: { type: boolean, description: 單章有已發布分析結果 }
+        lines:
+          type: array
+          description: 按最新審閱計劃排列的行，ready=false 時為空
+          items: { $ref: '#/components/schemas/AnalysisLine' }
+    ChapterRole:
+      type: object
+      required: [character_id, name, voice_id, actual_voice_ids]
+      properties:
+        character_id: { type: string }
+        name: { type: string }
+        voice_id: { type: [string, 'null'], description: 目前媒體清單或發布配音的綁定音色／群組，無獨立綁定時可用旁白，無綁定為 null }
+        actual_voice_ids:
+          type: array
+          uniqueItems: true
+          items: { type: string }
+          description: 此角色已有錄音的實際站內音色識別碼
+    ChapterMedia:
+      allOf:
+        - $ref: '#/components/schemas/BookAudioChapter'
+        - type: object
+          required: [book_id, content_version, cast_revision_id, manifest_id, media_revision, can_delete, clips, last_generated_at, analysis, roles, analysis_pending_audio, analysis_changed]
+          properties:
+            book_id: { type: string }
+            content_version: { $ref: '#/components/schemas/AudioPositiveSafeInteger' }
+            cast_revision_id: { type: [string, 'null'] }
+            manifest_id: { type: [string, 'null'], description: 當前錄音清單識別碼，舊式錄音或沒有清單時可為 null }
+            media_revision:
+              $ref: '#/components/schemas/Sha256'
+              description: 當前內容版本的章節錄音及引用狀態摘要，供刪除時確認
+            can_delete: { type: boolean, description: 存在錄音引用且當前無工作或收聽保護 }
+            clips:
+              type: array
+              items: { $ref: '#/components/schemas/ChapterClip' }
+            last_generated_at: { type: [string, 'null'], format: date-time, description: 可用錄音中最後生成時間，無記錄為 null }
+            analysis: { $ref: '#/components/schemas/ChapterAnalysis' }
+            roles:
+              type: array
+              items: { $ref: '#/components/schemas/ChapterRole' }
+            analysis_pending_audio: { type: boolean, description: 最新單章分析修訂尚未進入當前錄音計劃 }
+            analysis_changed: { type: boolean, description: 具有錄音及已存計劃且其輸入摘要與最新審閱計劃不同 }
+    ChapterDeletion:
+      type: object
+      required: [chapter_ordinal, status, removed_segments, reclaimed_bytes]
+      properties:
+        chapter_ordinal: { $ref: '#/components/schemas/AudioPositiveSafeInteger' }
+        status: { type: string, const: reclaimed }
+        removed_segments: { $ref: '#/components/schemas/AudioNonnegativeInteger' }
+        reclaimed_bytes: { $ref: '#/components/schemas/AudioNonnegativeInteger' }
+  parameters:
+    AudioJobId:
+      name: jobId
+      in: path
+      required: true
+      schema: { type: string, minLength: 1 }
+      description: 音頻任務 id（URL-encoded，由服務端建立）
+    ChapterOrdinal:
+      name: ordinal
+      in: path
+      required: true
+      schema: { $ref: '#/components/schemas/AudioPositiveSafeInteger' }
+      description: 十進位章序號，須為正安全整數且不可有前置零
+  headers:
+    AudioAcceptRanges:
+      required: true
+      schema: { type: string, const: bytes }
+    AudioMediaLength:
+      required: true
+      schema: { type: integer, minimum: 0 }
+    AudioNoStore:
+      required: true
+      schema: { type: string, const: no-store }
+    AudioNoSniff:
+      required: true
+      schema: { type: string, const: nosniff }
+  responses:
+    InventoryList:
+      description: 全部有效書籍庫存登記與章名
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/InventoryList' }
+    AudioJobResult:
+      description: 當前音頻任務及進度
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [job]
+            properties:
+              job: { $ref: '#/components/schemas/AudioJob' }
+    StorageReportResult:
+      description: 儲存用量、水位政策、清理候選和保護清單
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/StorageReport' }
+    FullClip:
+      description: 完整片段原始錄音，常見 Content-Type 為 audio/x-wav 或 audio/wav，歷史錄音亦可為其他 audio/* 類型
+      headers:
+        Accept-Ranges: { $ref: '#/components/headers/AudioAcceptRanges' }
+        Content-Length: { $ref: '#/components/headers/AudioMediaLength' }
+        Cache-Control: { $ref: '#/components/headers/AudioNoStore' }
+        X-Content-Type-Options: { $ref: '#/components/headers/AudioNoSniff' }
+      content:
+        audio/*:
+          schema: { type: string, format: binary }
+    PartialClip:
+      description: 片段原始錄音的請求位元組範圍，Content-Type 與完整錄音一致
+      headers:
+        Accept-Ranges: { $ref: '#/components/headers/AudioAcceptRanges' }
+        Content-Length: { $ref: '#/components/headers/AudioMediaLength' }
+        Cache-Control: { $ref: '#/components/headers/AudioNoStore' }
+        X-Content-Type-Options: { $ref: '#/components/headers/AudioNoSniff' }
+        Content-Range:
+          required: true
+          schema: { type: string, pattern: '^bytes [0-9]+-[0-9]+/[0-9]+$' }
+      content:
+        audio/*:
+          schema: { type: string, format: binary }
+    BadRequest:
+      description: URL 編碼或 JSON 格式不合法（bad_request）
+      content:
+        application/json:
+          schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+    AudioAdminForbidden:
+      description: 須為管理員，角色不足或原管理員身分已變更（forbidden，error 為 admin only 或 administrator required）
+      content:
+        application/json:
+          schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+    InventoryNotFound:
+      description: 指定書籍沒有有效庫存登記（not_found，error 為 inventory not found）
+      content:
+        application/json:
+          schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+    AudioJobNotFound:
+      description: 任務不存在（audio_job_not_found）
+      content:
+        application/json:
+          schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+    AudioBookNotFound:
+      description: 書籍不存在（book_not_found）
+      content:
+        application/json:
+          schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+    ChapterNotFound:
+      description: 書籍或章節不存在（chapter_not_found），或書籍審閱資訊已不存在（book_not_found）
+      content:
+        application/json:
+          schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+    AudioStorageDisabled:
+      description: 共享音頻儲存未啟用或無已啟用且允許儲存的托管 TTS 帳戶（storage_disabled）
+      content:
+        application/json:
+          schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
