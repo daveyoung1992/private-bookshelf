@@ -38,6 +38,6 @@
 | `/api/books/{id}/playback-sessions`、`/api/playback-sessions/{id}/*` | 受保护的整章媒体会话 |
 | `/api/admin/*` | 书库、成员、AI、配音、任务、存储、用量和审计 |
 
-完整接口及响应字段见[自有协议](../client/contract/private-bookshelf.v1.json)。部署通过 TLS 同源提供 `/readest/` 和 `/api/`。跨源时只允许精确 origin，读者会话用 Bearer。审计仅记录操作元数据。数据库、书籍、凭据和共享音频独立保管，恢复以备份清单为准。 [部署与恢复](deployment.md)
+[接口清单](../contract/endpoints.md)标明各操作的覆盖状态。已覆盖的请求和响应见 [OpenAPI](../contract/openapi.yaml)，客户端行为和权限约定见[自有协议](../client/contract/private-bookshelf.v1.json)。部署通过 TLS 同源提供 `/readest/` 和 `/api/`。跨源时只允许精确 origin，读者会话用 Bearer。审计仅记录操作元数据。数据库、书籍、凭据和共享音频独立保管，恢复以备份清单为准。 [部署与恢复](deployment.md)
 
 整套软件采用 **AGPL-3.0-only**，网络实例通过 **Source** 提供对应源码。客户端及仓库不提供公开书城、书源订阅或第三方阅读器配置。 [许可证](../LICENSE) · [第三方声明](../NOTICE.md)

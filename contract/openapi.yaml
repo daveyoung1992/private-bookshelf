@@ -1,0 +1,140 @@
+openapi: 3.1.0
+info:
+  title: private-bookshelf API
+  version: 0.1.0
+  description: |
+    已覆盖的 HTTP 接口见 paths，完整清单与覆盖状态见 contract/endpoints.md。
+    客户端行为与权限约定见 client/contract/private-bookshelf.v1.json。
+  license:
+    name: AGPL-3.0-only
+    identifier: AGPL-3.0-only
+servers:
+  - url: /
+    description: 同源或反向代理後的 API 根路徑（瀏覽器跨源時以部署的 API origin 為準）
+tags:
+  - name: system
+    description: 健康檢查與能力旗標（公開）
+  - name: auth
+    description: 登入、登出、token 輪換
+  - name: books
+    description: 讀者書架、章節、配音、朗讀計劃（書籍 ACL）
+  - name: me
+    description: 個人閱讀狀態（進度、reader state）
+  - name: playback
+    description: 播放 session 資源
+  - name: tts
+    description: 音色目錄與合成（speak 永不自動重試）
+  - name: admin
+    description: 管理後台（admin 角色）
+paths:
+  /api/health:
+    $ref: './paths/auth.yaml#/~1api~1health'
+  /api/capabilities:
+    $ref: './paths/auth.yaml#/~1api~1capabilities'
+  /api/auth/login:
+    $ref: './paths/auth.yaml#/~1api~1auth~1login'
+  /api/auth/logout:
+    $ref: './paths/auth.yaml#/~1api~1auth~1logout'
+  /api/auth/refresh:
+    $ref: './paths/auth.yaml#/~1api~1auth~1refresh'
+  /api/books:
+    $ref: './paths/books.yaml#/~1api~1books'
+  /api/books/{bookId}:
+    $ref: './paths/books.yaml#/~1api~1books~1%7BbookId%7D'
+  /api/books/{bookId}/chapters:
+    $ref: './paths/books.yaml#/~1api~1books~1%7BbookId%7D~1chapters'
+  /api/books/{bookId}/chapters/{ordinal}:
+    $ref: './paths/books.yaml#/~1api~1books~1%7BbookId%7D~1chapters~1%7Bordinal%7D'
+  /api/books/{bookId}/cover:
+    $ref: './paths/books.yaml#/~1api~1books~1%7BbookId%7D~1cover'
+  /api/books/{bookId}/file:
+    $ref: './paths/books.yaml#/~1api~1books~1%7BbookId%7D~1file'
+  /api/books/{bookId}/speech-plan:
+    $ref: './paths/books.yaml#/~1api~1books~1%7BbookId%7D~1speech-plan'
+  /api/books/{bookId}/cast/prepare:
+    $ref: './paths/books.yaml#/~1api~1books~1%7BbookId%7D~1cast~1prepare'
+  /api/books/{bookId}/book-cast:
+    $ref: './paths/books.yaml#/~1api~1books~1%7BbookId%7D~1book-cast'
+  /api/books/{bookId}/book-cast/activity:
+    $ref: './paths/books.yaml#/~1api~1books~1%7BbookId%7D~1book-cast~1activity'
+  /api/books/{bookId}/book-cast/plan:
+    $ref: './paths/books.yaml#/~1api~1books~1%7BbookId%7D~1book-cast~1plan'
+  /api/books/{bookId}/book-cast/speak:
+    $ref: './paths/books.yaml#/~1api~1books~1%7BbookId%7D~1book-cast~1speak'
+  /api/books/{bookId}/book-cast/available-audio:
+    $ref: './paths/books.yaml#/~1api~1books~1%7BbookId%7D~1book-cast~1available-audio'
+  /api/me/books/{bookId}/open:
+    $ref: './paths/books.yaml#/~1api~1me~1books~1%7BbookId%7D~1open'
+  /api/me/books/{bookId}/resume:
+    $ref: './paths/books.yaml#/~1api~1me~1books~1%7BbookId%7D~1resume'
+  /api/me/books/{bookId}/progress:
+    $ref: './paths/books.yaml#/~1api~1me~1books~1%7BbookId%7D~1progress'
+  /api/me/books/{bookId}/reader-state:
+    $ref: './paths/books.yaml#/~1api~1me~1books~1%7BbookId%7D~1reader-state'
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: |
+        登入取得的 access token，放在 Authorization: Bearer <token>。
+        不用 cookie。refresh token 單次使用、輪換，重放觸發整個登入族撤銷；
+        服務端只存 token 的 SHA-256 hash。
+  schemas:
+    Error:
+      type: object
+      description: |
+        目標統一錯誤形狀。現狀：多種形狀並存（{error}、{error, code}、
+        {error: code, code} 等），code 欄位不保證存在；客戶端過渡期應同時
+        容忍缺 code 與 error 本身是 code 兩種情況。形狀收斂屬行為變更，另行處理。
+      required: [error]
+      properties:
+        error:
+          type: string
+          description: 人類可讀訊息（現狀部分端點此欄位本身是機器 code）
+        code:
+          type: string
+          description: 機器可讀錯誤碼（目標必填；現狀可缺）
+    Ok:
+      type: object
+      required: [ok]
+      properties:
+        ok:
+          type: boolean
+          const: true
+  parameters:
+    BookId:
+      name: bookId
+      in: path
+      required: true
+      schema: { type: string }
+      description: 書籍 id（URL-encoded）
+    ContentVersionQuery:
+      name: content_version
+      in: query
+      required: false
+      schema: { type: string, maxLength: 128 }
+      description: 內容版本令牌（形如 v<version>:<hash>）；不符回 409，格式不合法回 400
+  responses:
+    Unauthorized:
+      description: 未登入或 access token 無效/過期
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    Forbidden:
+      description: 角色不足（admin 端點）
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    NotFound:
+      description: 資源不存在，或書籍不可讀（ACL 不洩漏存在性）
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    Conflict:
+      description: 狀態或內容版本衝突
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+security:
+  - bearerAuth: []

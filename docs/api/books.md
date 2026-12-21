@@ -1,0 +1,42 @@
+# books / me 域契約（人類閱讀版）
+
+機器版見 `contract/paths/books.yaml`，以 `16f0cf8` 的服務端行為為基準。
+全部端點需 Bearer。書籍端點經 ACL，書不存在或不可讀一律回 `404`。
+
+## 端點
+
+| 端點 | 說明 |
+|---|---|
+| `GET /api/books` | 可見書單（PublicBook 列表） |
+| `GET /api/books/{bookId}` | 詳情；header `X-PBS-Content-Version` |
+| `GET /api/books/{bookId}/chapters` | 章節摘要 |
+| `GET /api/books/{bookId}/chapters/{ordinal}` | 單章全文；可帶 `content_version` 校驗（不符 409） |
+| `GET /api/books/{bookId}/cover` | 封面 bytes |
+| `GET /api/books/{bookId}/file` | EPUB bytes；header 帶 SHA256 與內容版本；不可用 422 |
+| `POST /api/books/{bookId}/speech-plan` | 單人聲計劃，請求欄位採白名單 |
+| `GET/POST /api/books/{bookId}/cast/prepare` | 章節共用配音就緒查詢與準備 |
+| `GET /api/books/{bookId}/book-cast` | book-cast 可用狀態 |
+| `POST /api/books/{bookId}/book-cast/activity` | 播放狀態上報，版本或播放會話衝突回 `409` |
+| `POST /api/books/{bookId}/book-cast/plan` | book-cast 計劃，請求欄位採白名單 |
+| `POST /api/books/{bookId}/book-cast/speak` | 回傳單一片段的音頻，永不自動重試 |
+| `GET /api/books/{bookId}/book-cast/available-audio` | 以 `X-PBS-Cast-Range` 查庫存，命中回 `200` 音頻，未命中回 `204` |
+| `GET /api/me/books/{bookId}/open` | 開書快照（書、版本、進度、state） |
+| `GET /api/me/books/{bookId}/resume` | 續讀位置 |
+| `GET/PUT /api/me/books/{bookId}/progress` | 閱讀進度 |
+| `GET/PUT /api/me/books/{bookId}/reader-state` | 讀取或更新 reader state，更新 `bookmarks` 時須帶 `content_version` |
+
+## 共用配音的播放請求
+
+- `plan` 與 `speak` 都需要 `chapter_ordinal`、`source`、`start`、`end`、`content_version`。
+  `[start, end)` 採 UTF-16 偏移。`plan_protocol: 1` 只用於 `plan`，且要求 `playback_id`。
+  此時若指定 `cast_revision_id`，還須帶 `plan_revision_id`，否則回 `409`。
+- `speak` 另須提供 `cast_revision_id`、UUID `playback_id`、`rate`（0.5 至 2）及 `sentence_start`
+  （小於 `end` 的非負整數）。`plan_revision_id` 和 `manifest_id` 可用來指定播放計劃與錄音清單。
+  `200` 回傳音頻 bytes，`X-PBS-Audio-Source` 為 `shared` 或 `live`，`X-PBS-Audio-Rate` 為 `client`。
+- `available-audio` 將 `speak` 請求物件用 `encodeURIComponent(JSON.stringify(input))` 編入
+  `X-PBS-Cast-Range`，並要求 `plan_revision_id`、`manifest_id` 均為非空字串。帶查詢字串回 `400`。
+  命中時回共享錄音 bytes，`X-PBS-Audio-Source` 為 `shared`。庫存查詢不觸發合成或計費。
+- `activity` 接受 `playing`、`paused`、`completed`、`ended`。帶 `sequence` 且有有效播放計劃租約時會計入收聽進度。
+  內容、分析、配音、播放計劃版本衝突或播放會話過期時可能回 `409`。
+
+錯誤響應含 `error`，部分響應另帶 `code`。

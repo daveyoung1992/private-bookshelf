@@ -18,12 +18,15 @@
 
 本仓吸收并调整了 [youngwawapro 的同项目分支](https://github.com/youngwawapro/private-bookshelf)中的贡献。© youngwawapro，AGPL-3.0-only。听书与音频任务对应 `1ade90a`、`401a775`、`3ab2508`、`90ae16a`。登录与会话部分参考或改编自 `91be83e`、`d8af3ea`、`4e94a20`。
 
-## 服务端文档转换
+接口清单、OpenAPI 文档、路由测试与协作说明改编自 youngwawapro 的 PR #6–#9（`feb0117`、`9c5e2cf`、`d321a14`、`958fde3`）。
+
+## 服务端文档转换与契约测试
 
 npm 安装版本及传递依赖见 [server/package-lock.json](server/package-lock.json)。发行时随依赖保留各包许可文件。
 
 | 来源 | 版本 | 许可 | 版权 |
 | --- | --- | --- | --- |
+| [yaml](https://github.com/eemeli/yaml)（仅测试） | 2.9.0 | ISC | Eemeli Aro |
 | [jsdom](https://github.com/jsdom/jsdom) | 31.3.0 | MIT | Elijah Insua and jsdom contributors |
 | [marked](https://github.com/markedjs/marked) | 18.4.2 | MIT | Christopher Jeffrey and Marked contributors |
 | [pdfjs-dist](https://github.com/mozilla/pdf.js) | 6.5.438 | Apache-2.0 | Mozilla Foundation and PDF.js contributors |
