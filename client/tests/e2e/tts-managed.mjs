@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import { createApp } from '../../../server/src/app.ts';
 import { createUser, parseUserInput } from '../../../server/src/admin.ts';
 import { buildSineWav } from '../../../server/src/tts/wav.ts';
-import { finishTtsAttempt, insertTtsAttempt } from '../../../server/src/tts/tts-quota.ts';
+import { TtsQuota } from '../../../server/src/tts/tts-quota.ts';
 import { launchBrowser } from './_launch.mjs';
 import { openAdminSetting, openVoiceGroups } from './_admin-navigation.mjs';
 
@@ -143,9 +143,11 @@ try {
   const userId = db.prepare("SELECT id FROM users WHERE username='voice-reader'").get().id;
   const attemptId = 'fixture-unknown-charge';
   const now = Date.now();
-  insertTtsAttempt(db, { id: attemptId, accountId: 'backup', voiceId: 'backup-voice', groupId: group.id,
-    bookId, provider: 'qwen', userId, chars: 17 }, now, true);
-  finishTtsAttempt(db, attemptId, 'uncertain', 'timeout', now + 1);
+  const quota = new TtsQuota(db);
+  quota.reserve({ id: attemptId, accountId: 'backup', voiceId: 'backup-voice', groupId: group.id,
+    bookId, provider: 'qwen', userId, chars: 17 }, now);
+  assert.equal(quota.dispatch(attemptId, now), true);
+  quota.finish(attemptId, 'uncertain', 'timeout', now + 1);
   await setting('语音用量与额度');
   await link('调用明细').click();
   await admin.getByRole('combobox', { name: /^书籍/ }).selectOption(`value:${bookId}`);
