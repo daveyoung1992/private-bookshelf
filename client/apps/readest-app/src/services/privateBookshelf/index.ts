@@ -20,7 +20,6 @@ export {
   unregisterPrivateBookshelfBookIdResolver,
   resolvePrivateBookshelfBookId,
   createPrivateBookshelfTTSClient,
-  useDefaultPrivateBookshelfTTSClient,
 } from './registerTTSClient';
 export type {
   PrivateBookshelfTTSBook,

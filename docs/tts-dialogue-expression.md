@@ -1,6 +1,6 @@
 # 多人听书的对白表达、自动配音与人物形态
 
-设计基线 `95849c0`。本文整理需求、技术取舍、试听证据与实施顺序。第一阶段已在本地实现，第二、三阶段尚未实施。早期人工标注试听与本次自动化验证分别记录，尚未对新流程进行真实供应商听感验收。阅读计划、库存和发布仍按[朗读计划](tts-reading-plan.md)、[操作说明](tts-reading-plan-operations.md)及[音频库存设计](tts-audio-inventory.md)运行。
+设计基线 `95849c0`。本文整理需求、技术取舍、试听证据与实施顺序。第一阶段的对白表达和第二阶段的标签匹配、音色组筛选与增量选角已实现。第三阶段的同一人物多形态切换仍待实施。早期人工标注试听与本次自动化验证分别记录，尚未对新流程进行真实供应商听感验收。阅读计划、库存和发布仍按[朗读计划](tts-reading-plan.md)、[操作说明](tts-reading-plan-operations.md)及[音频库存设计](tts-audio-inventory.md)运行。
 
 ## 1. 要解决的听感问题
 
@@ -192,11 +192,11 @@
 | 一 B　分段和供应商 | 已实现，Qwen 沿用纯文本合成 | `tts/reading-plan.ts`、`book-cast.ts`、`prepare-speech.ts`、`ssml.ts`、`managed-router.ts`。先 Fish，再 Azure、Speechify，Qwen 有条件接入。验证纠音共存、特殊字符、长度限制、降级和替补 |
 | 一 C　库存和发布 | 已实现，临时库验证 | `tts/reading-plan-store.ts`、`reading-plan-diff.ts`、`cast-audio.ts`、`audio-jobs.ts`。改一处仅重建依赖范围，未生效参数不重复计费，旧会话不中断，失败保留旧库存 |
 | 一 D　后台与试听 | 已实现，真实听感待验 | 复用现有预览、修订与差异页面。检查即时与预生成一致、禁读撤权、日志脱敏和同句对照试听 |
-| 二　自动选角 | 待实施 | `analysis/cast-suggestions.ts`、`tts/default-book-cast.ts`、`managed-settings.ts` 和后台。验证三角色四声、稀缺声线、重叠组耗额、新人物、显式旁白、人工修正和同输入结果稳定 |
+| 二　自动选角 | 核心流程已实现 | `analysis/cast-suggestions.ts` 负责推荐，`tts/default-book-cast.ts` 负责自动发布和增量补配。`cast-suggestions.test.ts`、`voice-tags.test.ts`、`default-book-cast.test.ts` 覆盖音色去重、稀缺复用、组成员资格、人工绑定及自动发布 |
 | 三　形态覆盖 | 待实施 | 从章节观察到清单全链路。验证同章成年→少年→成年、重分析身份漂移、形态独立替补和定向重录 |
 
 **本地验证入口**　从 `server/` 运行 `node --test --test-concurrency=4 test/*.test.ts`。`dialogue-expression-http.test.ts` 覆盖后置证据、同句试听、实时与共享命中、手动恢复和单音色隔离。`reading-plan-expression-inventory.test.ts` 覆盖按实际请求复用、字节限制、旧会话、换声及拒绝错误候选。`ai-reading-jobs.test.ts`、`reading-hints.test.ts`、`reading-plan.test.ts`、`reading-drafts.test.ts` 和 `tts-prepare-speech.test.ts` 分别覆盖断点、锚点、分段、手动草稿和编码。客户端运行 `pnpm typecheck`、`pnpm test:contract` 与应用 Vitest。使用自拟文本、临时数据库和模拟供应商。实际供应商试听单独记录，不放入 CI。
 
-**本轮本地结果**　服务端 750 项、客户端 614 项通过，客户端类型检查和静态构建通过。协议测试 40 项通过，1 项因未安装 nginx 跳过。`client/tests/e2e/reading-plan.mjs` 在 1120 × 900 下验证后置证据、两版比较与重播，在 390 × 844 下验证编辑、指定自然与恢复 AI。浏览器试听响应为本地模拟，真实服务端请求编码另由集成测试覆盖。额外使用客户端 TypeScript 工具对服务端 `src/app.ts` 做严格检查，和基线均有相同的 29 条既有诊断。未部署、未对真实书籍发起补分析或合成。
+**第一阶段首次本地验证记录**　服务端 750 项、客户端 614 项通过，客户端类型检查和静态构建通过。协议测试 40 项通过，1 项因未安装 nginx 跳过。`client/tests/e2e/reading-plan.mjs` 在 1120 × 900 下验证后置证据、两版比较与重播，在 390 × 844 下验证编辑、指定自然与恢复 AI。浏览器试听响应为本地模拟，真实服务端请求编码另由集成测试覆盖。额外使用客户端 TypeScript 工具对服务端 `src/app.ts` 做严格检查，和基线均有相同的 29 条既有诊断。未部署、未对真实书籍发起补分析或合成。
 
 **听感验收**　固定模型、音色、分段、速度和音量，用同一句台词比较无标签、人工标签、自动识别三版，随机播放顺序。先听轻声与喊叫是否可辨，再听是否仍像同一人物、是否误读标签、是否有情绪串句和突兀停顿。随后听连续场景，观察旁白与人物响度、首声等待、请求次数、计费量、降级比例和重建片段数。人工有效而自动无效时先排查上下文和区间，人工也无效时再查实际音色与供应商能力。明显反向表达、标签被朗读、越权发送、未知扣费自动重发或错用旧音频均需解决后再发布。

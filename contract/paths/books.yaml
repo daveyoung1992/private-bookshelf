@@ -1,4 +1,4 @@
-# books / me 域路徑契約（對照 16f0cf8 的 server/src/http.ts）
+# books / me 域路徑契約
 # 所有端點需 Bearer，未登入回 401。書籍端點另經 ACL，書不存在或不可讀皆回 404 book not found。
 
 /api/books:
@@ -140,7 +140,7 @@
       '404': { $ref: '../openapi.yaml#/components/responses/NotFound' }
       '409': { $ref: '../openapi.yaml#/components/responses/Conflict' }
       '422':
-        description: 閱讀檔不可用（reading file unavailable）
+        description: 閱讀檔不可用（error 為 reading file unavailable，code 為 unprocessable_entity）
         content:
           application/json:
             schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
@@ -221,7 +221,7 @@
           application/json:
             schema: { $ref: '#/components/schemas/CastPrepare' }
       '400':
-        description: chapter_ordinal 不合法（error=invalid_chapter，無 code）
+        description: chapter_ordinal 不合法（error 和 code 均為 invalid_chapter）
         content:
           application/json:
             schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
@@ -249,7 +249,7 @@
           application/json:
             schema: { $ref: '#/components/schemas/CastPrepare' }
       '400':
-        description: chapter_ordinal 不合法
+        description: chapter_ordinal 不合法（invalid_chapter），或 JSON 有誤（bad_request）
         content:
           application/json:
             schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
@@ -406,7 +406,7 @@
           application/json:
             schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
       '429':
-        description: 合成限流或額度不足
+        description: 合成限流或額度不足（error 為 speech unavailable，code 為 rate_limit 或 quota）
         headers:
           Retry-After:
             schema: { type: integer, minimum: 0 }
@@ -415,7 +415,7 @@
           application/json:
             schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
       '503':
-        description: 托管合成不可用
+        description: 托管合成不可用。供應商及路由領域碼優先，通用碼為 service_unavailable
         headers:
           Retry-After:
             schema: { type: integer, minimum: 0 }
@@ -550,7 +550,7 @@
           application/json:
             schema: { $ref: '../openapi.yaml#/components/schemas/Ok' }
       '400':
-        description: 進度不合法（error=invalid progress）
+        description: 進度或 JSON 不合法（bad_request），無效進度的 error 為 invalid progress
         content:
           application/json:
             schema: { $ref: '../openapi.yaml#/components/schemas/Error' }

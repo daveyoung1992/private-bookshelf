@@ -424,7 +424,7 @@ try {
   await fresh.waitForURL(readerUrl(books[2]));
   const refusal = await denied;
   assert.equal(refusal.status(), 404);
-  assert.deepEqual(await refusal.json(), { error: 'book not found' });
+  assert.deepEqual(await refusal.json(), { error: 'book not found', code: 'not_found' });
   await fresh.getByRole('status').filter({ hasText: '登录已失效或书籍已不可读。' }).waitFor();
   assert.equal(await fresh.locator('foliate-view').count(), 0);
   assert.equal(restrictedFiles, 0);

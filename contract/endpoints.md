@@ -1,8 +1,6 @@
 # API 端點清單（盤點版）
 
-> 本清單由逐行核查 `server/src/http.ts`
-> 及其子路由（`admin-tasks.ts`、`admin-book-tasks.ts`、`tts/admin-reading-plan.ts`、
-> `tts/playback-sessions.ts`）得出，共 **176 個端點**（同一路徑不同 method 分開計）。
+> 共 **176 個端點**（同一路徑不同 method 分開計）。
 > 認證欄：`公開` 無需 token；`公開*` 不要求有效 access token（見 auth 契約）；
 > `Bearer` 需有效 access token；`Bearer+ACL` 另經書籍 ACL（不可讀回 404）；
 > `admin` 需 Bearer 且 role=admin。
@@ -24,7 +22,7 @@
 | POST | `/api/auth/logout` | 公開* | 以 Bearer 和/或 body refresh token 撤銷登入族 | 已契約化 |
 | POST | `/api/auth/refresh` | 公開* | 以 refresh token 輪換 access/refresh token | 已契約化 |
 
-## books（18）
+## books（15）
 
 | Method | 路徑 | 認證 | 用途 | 契約狀態 |
 |---|---|---|---|---|
@@ -43,9 +41,6 @@
 | POST | `/api/books/{bookId}/book-cast/speak` | Bearer+ACL | book-cast 合成/播放（永不自動重試） | 已契約化 |
 | GET | `/api/books/{bookId}/book-cast/available-audio` | Bearer+ACL | 查詢可用 book-cast 音頻 | 已契約化 |
 | POST | `/api/books/{bookId}/playback-quality/batches` | Bearer+ACL | 上報一批播放品質資料 | 待契約化 |
-| POST | `/api/books/{bookId}/playback-sessions` | Bearer+ACL | 建立/開啟播放 session | 待契約化 |
-| GET | `/api/books/{bookId}/listening-processes/{processId}` | Bearer+ACL | 查詢 listening process 狀態 | 待契約化 |
-| DELETE | `/api/books/{bookId}/listening-processes/{processId}` | Bearer+ACL | 關閉 listening process | 待契約化 |
 
 ## me（6）
 
@@ -58,17 +53,20 @@
 | GET | `/api/me/books/{bookId}/reader-state` | Bearer+ACL | 個人 reader state | 已契約化 |
 | PUT | `/api/me/books/{bookId}/reader-state` | Bearer+ACL | 更新 reader state delta | 已契約化 |
 
-## playback（7）
+## playback（10）
 
 | Method | 路徑 | 認證 | 用途 | 契約狀態 |
 |---|---|---|---|---|
-| GET | `/api/playback-sessions/{sessionId}` | Bearer | 播放 session 綁定資訊 | 待契約化 |
-| DELETE | `/api/playback-sessions/{sessionId}` | Bearer | 關閉播放 session | 待契約化 |
-| GET | `/api/playback-sessions/{sessionId}/timeline` | Bearer | 播放 session timeline | 待契約化 |
-| GET | `/api/playback-sessions/{sessionId}/audio` | Bearer | 播放 session 音頻（支援 Range） | 待契約化 |
-| HEAD | `/api/playback-sessions/{sessionId}/audio` | Bearer | 播放 session 音頻頭（支援 Range） | 待契約化 |
-| GET | `/api/playback-sessions/{sessionId}/next-audio` | Bearer | 播放 session 下一段音頻 | 待契約化 |
-| POST | `/api/playback-sessions/{sessionId}/activity` | Bearer | 上報播放 session activity | 待契約化 |
+| POST | `/api/books/{bookId}/playback-sessions` | Bearer+ACL | 建立整章播放會話或回傳逐段播放模式 | 已契約化 |
+| GET | `/api/books/{bookId}/listening-processes/{processId}` | Bearer+ACL | 查詢收聽過程及其代次 | 已契約化 |
+| DELETE | `/api/books/{bookId}/listening-processes/{processId}` | Bearer+ACL | 按 If-Match 代次關閉收聽過程 | 已契約化 |
+| GET | `/api/playback-sessions/{sessionId}` | Bearer+ACL | 整章播放會話綁定資訊 | 已契約化 |
+| DELETE | `/api/playback-sessions/{sessionId}` | Bearer+ACL | 關閉單章播放會話 | 已契約化 |
+| GET | `/api/playback-sessions/{sessionId}/timeline` | Bearer+ACL | 分頁讀取整章時間軸 | 已契約化 |
+| GET | `/api/playback-sessions/{sessionId}/audio` | Bearer+ACL | 讀取整章 WAV（支援單段 Range） | 已契約化 |
+| HEAD | `/api/playback-sessions/{sessionId}/audio` | Bearer+ACL | 讀取完整 WAV 的響應頭（忽略 Range） | 已契約化 |
+| GET | `/api/playback-sessions/{sessionId}/next-audio` | Bearer+ACL | 預取下一章 WAV | 已契約化 |
+| POST | `/api/playback-sessions/{sessionId}/activity` | Bearer+ACL | 上報整章播放進度與狀態 | 已契約化 |
 
 ## tts（4）
 
@@ -173,7 +171,7 @@
 | GET | `/api/admin/usage/tts/{providerId}/config` | admin | TTS 用量查詢設定 | 待契約化 |
 | PUT | `/api/admin/usage/tts/{providerId}/config` | admin | 保存 TTS 用量查詢設定 | 待契約化 |
 
-## admin-quality（9）
+## admin-quality（7）
 
 | Method | 路徑 | 認證 | 用途 | 契約狀態 |
 |---|---|---|---|---|
@@ -273,7 +271,7 @@
 ## 全域行為（現狀）
 
 - OPTIONS：任何路徑直接回 204，不做認證。CORS 只對 allowlist 內完全相等的 Origin 生效，不用 cookie，憑證走 `Authorization` header。
-- 未匹配路由：未登入先回 401（全域 requireUser 在分發中段），已登入回 404 `not found`；只有三處顯式 405（admin playback-quality、playback-quality batches、playback create/process），其餘 method 不匹配多落到 404。無 `Allow` header。
-- 錯誤形狀現狀不統一：`{error: message}`、`{error: message, code}`、`{error: code, code}`、`{error: "speech unavailable", code}` 等並存（出口在 http.ts 的 catch）。目標形狀為 `{error, code}`，見 `contract/openapi.yaml` 的 `Error` 組件；收斂屬行為變更，另行處理，本清單不改行為。
+- 未匹配路由通常在未登入時回 401，已登入時回 404，`error` 為 `not found`。admin playback-quality、playback-quality batches 和播放會話建立與收聽過程路徑明確回應不支援的方法為 405，沒有 `Allow` header。
+- 標準 JSON 錯誤必含字串 `error` 和 `code`。保留原 `error`，`code` 優先取領域錯誤碼，否則取 HTTP 狀態對應的穩定碼。健康檢查降級時的 503 使用 `status` 和 `api_version`。播放媒體的部分狀態以空響應體表示，見[播放契約](../docs/api/playback.md)。
 - JSON body 上限一般 64 KiB（playback-quality batches 16 KiB）；imports/epub-imports/cover 走 raw body。
 - `/api/tts/speak`、`/api/tts/stream` 與 book-cast speak 永不自動重試（避免重複計費）。

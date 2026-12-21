@@ -143,7 +143,7 @@
     },
     "confirmStatus": { "created": 201, "replayed": 200, "revisionConflict": 409, "invalidPreview": 422 },
     "confirmResponse": { "book": { "id": "string", "title": "string", "enabled": "boolean" } },
-    "errorResponse": { "error": "string" }
+    "errorResponse": { "error": "string", "code": "string" }
   },
   "epubImportApi": {
     "upload": "application/octet-stream, .epub/.mobi/.azw/.azw3/.pdf/.cbz/.fb2/.md/.markdown/.html/.htm/.xhtml/.docx basename, 64 MiB; admin-owned preview, expires after one hour",

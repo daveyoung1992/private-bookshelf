@@ -17,7 +17,7 @@
 - [ ] 在已部署的测试站运行 `node client/tests/e2e/shelf-details.mjs`、`reader-state.mjs`、`admin-crud.mjs`、`admin-audit.mjs`、`reading-plan.mjs`、`admin-chapter-workspace.mjs`、`epub-import.mjs`、`ai-analysis.mjs`、`tts-managed.mjs`、`book-cast.mjs`、`playback-prefetch.mjs`、`continuous-listening.mjs`、`continuous-cast.mjs`、`mobile-listening.mjs`、`playback-quality.mjs`、`virtual-chapter.mjs`、`progressive-chapter.mjs`、`tts-native-stream.mjs` 和 `provider-config.mjs`
 - [ ] 验证 `docker compose config`。镜像构建在有 Docker daemon 的机器执行，CI 不构建镜像也不部署。
 
-CI 只执行本地 server 测试、`client` 的 `build:reader`、静态类型检查、合约和边界检查、单元测试、浏览器脚本检查与卫生扫描。CI 不接触真实站点、书源、供应商凭据、模型或媒体。
+CI 只执行本地 server 测试、`client` 的 `build:reader`、静态类型检查、合约和边界检查、单元测试、Playwright 浏览器测试（Chromium 和 WebKit）与卫生扫描。CI 不接触真实站点、书源、供应商凭据、模型或媒体。
 
 ## B. 维护者提供的配置和验收
 

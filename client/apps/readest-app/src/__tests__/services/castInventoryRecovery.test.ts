@@ -58,6 +58,34 @@ describe('read-only recovery while background audio is being published', () => {
     expect(fetchImpl.mock.calls.map(([, init]) => init?.method)).toEqual(['POST', 'GET']);
   });
 
+  it('refreshes a denied inventory read and repeats only the identical GET', async () => {
+    let session = { loginId: 'reader', accessToken: 'old', refreshToken: 'once' };
+    const fetchImpl = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ code: 'capacity' }, { status: 503 }))
+      .mockResolvedValueOnce(new Response(null, { status: 401 }))
+      .mockResolvedValueOnce(Response.json({ access_token: 'new', refresh_token: 'rotated' }))
+      .mockResolvedValueOnce(new Response('wav', { headers: { 'x-pbs-audio-source': 'shared' } }));
+    const api = new PrivateBookshelfApi({ host: { baseUrl: 'https://books.example.org' }, fetchImpl,
+      session: () => session, onSessionRefreshed: updated => { session = { ...session, ...updated }; } });
+    const dispatch = vi.fn();
+    const result = api.speakBookCast('book', range, new AbortController().signal, dispatch);
+    await vi.advanceTimersByTimeAsync(500);
+    await expect(result).resolves.toMatchObject({ cacheHit: true });
+    expect(dispatch).toHaveBeenCalledOnce();
+    const calls = fetchImpl.mock.calls;
+    expect(calls.map(([url, init]) => [init?.method, new URL(String(url)).pathname])).toEqual([
+      ['POST', '/api/books/book/book-cast/speak'],
+      ['GET', '/api/books/book/book-cast/available-audio'],
+      ['POST', '/api/auth/refresh'],
+      ['GET', '/api/books/book/book-cast/available-audio'],
+    ]);
+    const reads = [1, 3].map(i => new Headers(calls[i]?.[1]?.headers));
+    expect(reads.map(headers => headers.get('authorization'))).toEqual(['Bearer old', 'Bearer new']);
+    for (const headers of reads) {
+      expect(JSON.parse(decodeURIComponent(headers.get('X-PBS-Cast-Range')!))).toEqual(range);
+    }
+  });
+
   it('does not mask a 429 quota rejection', async () => {
     const { start, fetchImpl } = setup(miss, 'quota', 429);
     await expect(start()).rejects.toMatchObject({ status: 429, code: 'quota' });

@@ -1,4 +1,4 @@
-# system / auth 域路徑契約（對照 16f0cf8 的 server/src/http.ts）
+# system / auth 域路徑契約
 # 本文件是 path item 片段集合，配合 contract/openapi.yaml 使用。
 
 /api/health:
@@ -18,12 +18,13 @@
                 status: { type: string, const: ok }
                 api_version: { type: string, example: 0.1.0 }
       '503':
-        description: 核心表不可讀（status=degraded）
+        description: 核心表不可讀，回傳健康狀態（status=degraded）
         content:
           application/json:
             schema:
               type: object
               required: [status, api_version]
+              additionalProperties: false
               properties:
                 status: { type: string, const: degraded }
                 api_version: { type: string }
@@ -69,8 +70,7 @@
     description: |
       非冪等（每次成功新建 session family），客戶端不自動重試。
       登入限流按來源 IP + 用戶名；失敗不區分用戶名/密碼錯誤（防枚舉）。
-      現狀差異：缺欄位或非 string 時按空串處理，最終 401（目標為 400 invalid_input）；
-      錯誤響應無 code 欄位（目標補齊 code）。
+      缺少憑證欄位或值非字串時按空字串處理，回 401 unauthorized。
     security: []
     requestBody:
       required: true
@@ -102,17 +102,17 @@
                   const: /api/capabilities
                   description: 能力端點路徑字串，需另行 GET
       '400':
-        description: JSON 格式錯誤或 body 非物件
+        description: JSON 格式錯誤或 body 非物件（bad_request）
         content:
           application/json:
             schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
       '401':
-        description: 用戶名或密碼錯誤（現狀 error="invalid credentials"，無 code）
+        description: 憑證無效（error 為 invalid credentials，code 為 unauthorized）
         content:
           application/json:
             schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
       '429':
-        description: 觸發登入限流（現狀 error="too many login attempts"，無 code）
+        description: 觸發登入限流（error 為 too many login attempts，code 為 too_many_requests）
         headers:
           Retry-After:
             schema: { type: string }
@@ -127,7 +127,7 @@
     summary: 以 refresh token 輪換 token 對
     description: |
       不要求有效 access token。refresh token 單次使用；重放觸發 family 撤銷。
-      現狀差異：缺欄位/非 string 按空串處理，最終 401；錯誤無 code。
+      缺少 refresh_token 或值非字串時按空字串處理，回 401 unauthorized。
     security: []
     requestBody:
       required: true
@@ -153,12 +153,12 @@
                 token_type: { type: string, const: Bearer }
                 access_expires_in_ms: { type: number }
       '400':
-        description: JSON 格式錯誤或 body 非物件
+        description: JSON 格式錯誤或 body 非物件（bad_request）
         content:
           application/json:
             schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
       '401':
-        description: refresh token 無效（現狀 error="invalid refresh token"，無 code）
+        description: refresh token 無效（error 為 invalid refresh token，code 為 unauthorized）
         content:
           application/json:
             schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
@@ -188,7 +188,7 @@
           application/json:
             schema: { $ref: '../openapi.yaml#/components/schemas/Ok' }
       '400':
-        description: JSON 格式錯誤
+        description: JSON 格式錯誤（bad_request）
         content:
           application/json:
             schema: { $ref: '../openapi.yaml#/components/schemas/Error' }

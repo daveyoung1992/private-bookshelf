@@ -1,5 +1,3 @@
-import type { AdminPreviewAudio } from './apiTransport';
-import { readAdminPreviewAudio } from './apiTransport';
 import type { Request } from './apiRequest';
 import type {
   TtsAccount, TtsAccountConfig, TtsAccountConfigInput, TtsTag, TtsTagBindings, TtsTagBindingsInput, TtsTagTarget,
@@ -95,12 +93,6 @@ export function createAdminVoicesApi(request: Request) {
       return request('/api/admin/tts/tags/bindings', {
         method: 'PUT', body: JSON.stringify(input), signal, redirect: 'error',
       });
-    },
-
-    adminTtsPreview(voiceId: string, signal?: AbortSignal): Promise<AdminPreviewAudio> {
-      return request('/api/admin/tts/preview', {
-        method: 'POST', body: JSON.stringify({ voice_id: voiceId }), signal, redirect: 'error',
-      }, true, false, {}, readAdminPreviewAudio);
     },
 
     adminTtsImpact(input: AdminTtsImpactInput): Promise<AdminTtsImpact> {

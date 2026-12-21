@@ -1,6 +1,6 @@
 # books / me 域契約（人類閱讀版）
 
-機器版見 `contract/paths/books.yaml`，以 `16f0cf8` 的服務端行為為基準。
+[OpenAPI 路徑契約](../../contract/paths/books.yaml)以服務端行為為準。
 全部端點需 Bearer。書籍端點經 ACL，書不存在或不可讀一律回 `404`。
 
 ## 端點
@@ -39,4 +39,4 @@
 - `activity` 接受 `playing`、`paused`、`completed`、`ended`。帶 `sequence` 且有有效播放計劃租約時會計入收聽進度。
   內容、分析、配音、播放計劃版本衝突或播放會話過期時可能回 `409`。
 
-錯誤響應含 `error`，部分響應另帶 `code`。
+標準 JSON 錯誤保留原 `error` 並帶 `code`。例如章節準備請求的無效章節序號回 `400 invalid_chapter`，無效閱讀進度回 `400 bad_request`，`error` 為 `invalid progress`。 [通用錯誤碼](README.md)

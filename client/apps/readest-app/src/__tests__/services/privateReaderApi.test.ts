@@ -25,6 +25,19 @@ it('parses the administrator preview member label from both preview routes', asy
   expect(fetchImpl).toHaveBeenCalledTimes(2);
 });
 
+it.each(['voice', 'cast'])('never resends a %s preview after an authentication failure', async kind => {
+  const fetchImpl = vi.fn<typeof fetch>(async url => String(url).endsWith('/auth/refresh')
+    ? Response.json({ access_token: 'renewed', refresh_token: 'rotated' })
+    : new Response(null, { status: 401 }));
+  let session = { accessToken: 'access', refreshToken: 'refresh', accessExpiresAt: Date.now() + 60_000 };
+  const api = new PrivateBookshelfApi({ host: { baseUrl: 'https://reader.example.org' }, fetchImpl,
+    session: () => session, onSessionRefreshed: updated => { session = { ...session, ...updated }; } });
+  const preview = kind === 'voice' ? api.adminTtsPreview('voice', signal)
+    : api.adminPreviewBookCast('book', { voice_id: 'voice' }, signal);
+  await expect(preview).rejects.toMatchObject({ status: 401 });
+  expect(fetchImpl.mock.calls.filter(([url]) => String(url).endsWith('/preview'))).toHaveLength(1);
+});
+
 it('posts the chapter once and reads its preparation status from the same path', async () => {
   const fetchImpl = vi.fn<typeof fetch>()
     .mockResolvedValueOnce(Response.json({ ready: false, state: 'preparing' }))
@@ -88,13 +101,37 @@ it('uses no-store for private reads and sends the content guard only for bookmar
 it('keeps extracted API methods on the compatibility prototype', async () => {
   const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(Response.json({}));
   const api = client(fetchImpl);
-  expect(Object.hasOwn(api, 'openBook')).toBe(false);
-  expect(Object.hasOwn(api, 'adminBooks')).toBe(false);
-  expect(typeof PrivateBookshelfApi.prototype.openBook).toBe('function');
-  expect(typeof PrivateBookshelfApi.prototype.adminBooks).toBe('function');
+  for (const name of [
+    'openBook', 'adminBooks', 'login', 'logout', 'withPlaybackLock', 'playbackLoginId',
+    'createPlaybackSession', 'playbackTimeline', 'playbackSource', 'playbackAudio', 'nextChapterAudio',
+    'postPlaybackActivity', 'deletePlaybackSession', 'playbackProcessState', 'closePlaybackProcess',
+    'reportPlaybackQuality', 'adminPlaybackQuality', 'adminMarkPlaybackIncidentReviewed',
+    'voices', 'speak', 'planSpeech', 'streamSpeech', 'bookCast', 'prepareBookCast',
+    'bookCastPreparationStatus', 'planBookCast', 'updateBookCastActivity', 'speakBookCast', 'readingPlanAudition',
+  ] as const) {
+    expect(Object.hasOwn(api, name), name).toBe(false);
+    expect(Object.getOwnPropertyDescriptor(PrivateBookshelfApi.prototype, name), name).toMatchObject({
+      value: expect.any(Function), enumerable: false, configurable: true, writable: true,
+    });
+  }
   const spy = vi.spyOn(PrivateBookshelfApi.prototype, 'openBook');
   await api.openBook('book', signal);
   expect(spy).toHaveBeenCalledWith('book', signal);
+  spy.mockRestore();
+});
+
+it('rechecks the original login after the playback audio override resolves', async () => {
+  let loginId = 'original';
+  const fetchImpl = vi.fn<typeof fetch>();
+  const api = new PrivateBookshelfApi({ host: { baseUrl: 'https://reader.example.org' }, fetchImpl,
+    session: () => ({ loginId, accessToken: 'access', refreshToken: 'refresh' }) });
+  const audio = vi.spyOn(api, 'playbackAudio').mockImplementation(async () => {
+    loginId = 'replacement';
+    return new Blob(['wav']);
+  });
+  await expect(api.playbackSource('sid', 3, signal)).rejects.toThrow();
+  expect(audio).toHaveBeenCalledExactlyOnceWith('sid', signal);
+  expect(fetchImpl).not.toHaveBeenCalled();
 });
 
 it('passes audio storage mode through structured query parameters', async () => {

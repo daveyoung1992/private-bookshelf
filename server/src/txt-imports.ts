@@ -267,7 +267,7 @@ export class TxtImports {
     return { hash, version: state.content_version };
   }
 
-  async revise(admin: User, bookId: string): Promise<TxtImportPreview> {
+  async revise(admin: User, bookId: string, assertAdmin?: () => void): Promise<TxtImportPreview> {
     const source = this.versionState(bookId);
     if (!source) throw new ImportError(404, "book not found");
     if (!this.canRevise(source)) throw new ImportError(409, "book has no usable original TXT and import baseline");
@@ -280,6 +280,7 @@ export class TxtImports {
       this.checkBase(bookId, source);
       const current = readChapterText(this.db, bookId);
       const baseline = await this.reproduce(path, source, current);
+      assertAdmin?.();
       this.checkBase(bookId, source);
       const { settings, parsed, start, cleanup } = baseline;
       const task: Task = {
@@ -304,7 +305,7 @@ export class TxtImports {
     }
   }
 
-  async upload(req: IncomingMessage, url: URL, admin: User) {
+  async upload(req: IncomingMessage, url: URL, admin: User, assertAdmin?: () => void) {
     const filename = importFilename(req, url, 'TXT');
     if (this.tasks.size + this.uploads >= MAX_TASKS) throw new ImportError(429, "too many active TXT imports");
     this.uploads++;
@@ -315,6 +316,7 @@ export class TxtImports {
       const source = await stageImport(req, path, 'TXT');
       const settings: PreviewSettings = { encoding: "auto", chapter_rule: "auto", cleanup_rules: [] };
       const parsed = await this.parse(path, settings);
+      assertAdmin?.();
       const task: Task = {
         ...source, id: randomUUID(), owner: admin.id, directory, path, filename,
         revision: 1, updatedAt: new Date().toISOString(), settings, parsed, cleanup: null,
@@ -375,7 +377,7 @@ export class TxtImports {
     return preview;
   }
 
-  async update(admin: User, id: string, body: Record<string, unknown>) {
+  async update(admin: User, id: string, body: Record<string, unknown>, assertAdmin?: () => void) {
     const task = this.task(admin, id);
     if (task.confirmation || task.updating) throw new ImportError(409, "import is busy");
     const settings = settingsFrom(body, task.settings);
@@ -388,20 +390,24 @@ export class TxtImports {
         ? chapterAtLine(parsed.source_spans, task.base.startLine) : 1;
       const ordinal = requested !== null && requested <= parsed.chapters.length ? requested : startOrdinal;
       const cleanup = await this.clean(parsed, settings, ordinal);
+      assertAdmin?.();
+      if (!this.tasks.has(id)) throw new ImportError(404, "import not found");
       const revision = task.revision + 1;
+      const update = { parsed, settings, cleanup, traceOrdinal: ordinal, startOrdinal, revision };
+      const preview = this.preview({ ...task, ...update }, ordinal);
       recordAudit(this.db, {
         actor_id: admin.id, actor_username: admin.username, action: "admin.import.preview",
         target: id, outcome: "success", detail: `revision=${revision}`,
       });
-      Object.assign(task, { parsed, settings, cleanup, traceOrdinal: ordinal, startOrdinal, revision });
-      return this.preview(task, ordinal);
+      Object.assign(task, update);
+      return preview;
     } finally {
       task.updating = false;
-      this.expireLater(task);
+      if (this.tasks.has(id)) this.expireLater(task);
     }
   }
 
-  async confirm(admin: User, id: string, body: Record<string, unknown>) {
+  async confirm(admin: User, id: string, body: Record<string, unknown>, beforeCommit?: () => void) {
     const receipt = this.db.prepare(`SELECT r.book_id AS id, r.title, r.enabled, r.start_ordinal, r.version,
       NULLIF(s.preview_revision, 0) AS preview_revision
       FROM txt_import_receipts r LEFT JOIN txt_import_rule_sets s ON s.book_id = r.book_id AND s.version = r.version
@@ -417,7 +423,7 @@ export class TxtImports {
     if (task.confirmation) return { created: false, book: await task.confirmation };
     if (task.parsed.error || task.cleanup?.error) throw new ImportError(422, "import preview is invalid");
     task.updatedAt = new Date().toISOString();
-    task.confirmation = this.publish(task, admin, body);
+    task.confirmation = this.publish(task, admin, body, beforeCommit);
     try {
       const book = await task.confirmation;
       await this.removeTask(task);
@@ -596,11 +602,13 @@ export class TxtImports {
     };
   }
 
-  private async publish(task: Task, admin: User, body: Record<string, unknown>): Promise<BookReceipt> {
+  private async publish(
+    task: Task, admin: User, body: Record<string, unknown>, beforeCommit?: () => void,
+  ): Promise<BookReceipt> {
     if ("chapters" in body || "cleanup_rules" in body) throw new ImportError(400, "confirm uses the previewed chapters and rules");
     const start = body.start_ordinal === undefined ? task.startOrdinal : chapterOrdinal(body.start_ordinal);
     const chapters = publishedChapters(task, start);
-    if (task.base) return this.publishRevision(task, task.base, admin, start, chapters);
+    if (task.base) return this.publishRevision(task, task.base, admin, start, chapters, beforeCommit);
     let input;
     try {
       input = parseBookInput({
@@ -617,14 +625,22 @@ export class TxtImports {
     const now = new Date().toISOString();
     const version = { id, title: input.title, author: input.author ?? '', language: input.language ?? 'zh-CN', updatedAt: now };
     const epub = await workInThread<Uint8Array>({ action: "epub", book: version, chapters });
-    const originalHash = await saveReadingFile(this.dbPath, await readFile(task.path));
-    if (originalHash !== task.sha256) throw new Error("staged TXT hash changed");
-    const epubHash = await saveReadingFile(this.dbPath, epub);
+    const original = await readFile(task.path);
+    if (createHash("sha256").update(original).digest("hex") !== task.sha256) throw new Error("staged TXT hash changed");
+    beforeCommit?.();
+    queuePendingReadingFile(this.db, task.sha256);
+    queuePendingReadingFile(this.db, createHash("sha256").update(epub).digest("hex"));
+    const [originalHash, epubHash] = await Promise.all([
+      saveReadingFile(this.dbPath, original), saveReadingFile(this.dbPath, epub),
+    ]);
+    beforeCommit?.();
     const book = createBook(this.db, { ...input, chapters: chapters.map(({ title, text }) => ({ title, text })) }, {
       id, now, onCreate: (created) => {
         if (!hasReadingFiles(this.dbPath, originalHash, epubHash)) throw new ImportError(409, 'reading files changed; retry confirmation');
         this.db.prepare(`INSERT INTO reading_files (book_id, original_hash, epub_hash, original_name, content_hash)
           VALUES (?, ?, ?, ?, ?)`).run(id, originalHash, epubHash, task.filename, created.contentHash);
+        retainPublishedFile(this.db, originalHash);
+        retainPublishedFile(this.db, epubHash);
         this.writeReceipt(task, id, created.title, created.enabled, start, 1);
         this.onNewBook?.(id, admin.id);
         this.writeRuleSet(id, 1, task.revision, originalHash, task.settings, task.parsed.detected_encoding, start, now);
@@ -638,7 +654,7 @@ export class TxtImports {
   }
 
   private async publishRevision(
-    publication: Task, base: RevisionBase, admin: User, start: number, chapters: ParsedChapter[],
+    publication: Task, base: RevisionBase, admin: User, start: number, chapters: ParsedChapter[], beforeCommit?: () => void,
   ): Promise<BookReceipt> {
     const { bookId, source } = base;
     this.checkBase(bookId, source);
@@ -654,6 +670,7 @@ export class TxtImports {
     ]);
     if (!previousFileIntact) throw new ImportError(409, "current EPUB is missing or damaged");
     if (!originalIntact) throw new ImportError(409, "stored original TXT is missing or damaged");
+    beforeCommit?.();
     this.checkBase(bookId, source);
     queuePendingReadingFile(this.db, createHash("sha256").update(epub).digest("hex"));
     const epubHash = await saveReadingFile(this.dbPath, epub);
@@ -661,6 +678,7 @@ export class TxtImports {
     const chapterRule = rawChapterRule(publication.settings.chapter_rule);
 
     return withImmediateTransaction(this.db, () => {
+      beforeCommit?.();
       this.checkBase(bookId, source);
       if (!hasReadingFiles(this.dbPath, source.original_hash, epubHash)) throw new ImportError(409, 'reading files changed; retry confirmation');
       const current = getAdminBook(this.db, bookId)!;

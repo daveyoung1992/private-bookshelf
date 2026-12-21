@@ -1,24 +1,9 @@
 /**
- * Opt-in bridge from the own protocol into upstream's TTSController — NEW CODE.
- *
- * The fork's shelf/reader pages use `PrivateBookshelfApi.speak` directly. This
- * module is for a build that wants the upstream controller's sentence queue,
- * highlighting and playback machinery to drive the own server instead.
- *
- * Nothing is registered by default: `TTSController.init()` keeps its original
- * Edge / Native / WebSpeech behaviour unless a caller explicitly invokes
- * `registerPrivateBookshelfTTSClient()` or `useDefaultPrivateBookshelfTTSClient()`.
- * No global state is mutated at import time. No credential or endpoint is accepted here.
- *
- * Book identity: the Reader's book hash is not necessarily the server book id.
- * A host that owns that mapping registers an explicit resolver. The resolver
- * receives only the stable Reader hash; the temporary per-view `bookKey` is
- * passed through for diagnostics and is never used as the server id.
+ * ReaderHost explicitly registers the private TTS factory and book resolver.
+ * No credential or endpoint is accepted here. Importing this module registers nothing.
+ * Only the stable Reader hash is resolved. The view key stays local to the host.
  */
 import type { TTSClient } from '../tts/TTSClient';
-import { PrivateBookshelfApi } from './api';
-import { loadHostConfig } from './config';
-import { loadSession } from './session';
 import { PrivateBookshelfTTSClient, type PlaybackQualityIntent } from './PrivateBookshelfTTSClient';
 
 export type PrivateBookshelfTTSBook = {
@@ -41,8 +26,7 @@ export type PrivateBookshelfTTSFactory = (
 /**
  * Explicit Reader-hash -> server-book-id mapping owned by the host.
  *
- * Return `null`/`undefined` when the book is not mapped; the default factory
- * then refuses to synthesize book text rather than guessing from `bookKey`.
+ * Return null or undefined for unmapped books. ReaderHost rejects missing mappings.
  */
 export type PrivateBookshelfBookIdResolver = (
   bookHash: string,
@@ -99,11 +83,6 @@ export async function resolvePrivateBookshelfBookId(
   return normalizeBookId(await bookIdResolver(bookHash));
 }
 
-function readerHashFromBookKey(bookKey: string | undefined): string | undefined {
-  if (!bookKey) return undefined;
-  return bookKey.split('-')[0] || undefined;
-}
-
 /**
  * Creates the explicitly registered client. Returns null when no factory is
  * registered (the upstream engine chain then remains untouched).
@@ -117,37 +96,11 @@ export async function createPrivateBookshelfTTSClient(
 ): Promise<TTSClient | null> {
   if (!factory || options.signal?.aborted) return null;
   const currentFactory = factory;
-  const bookHash = options.bookHash ?? readerHashFromBookKey(options.bookKey);
-  const bookId = normalizeBookId(options.bookId)
-    ?? (await resolvePrivateBookshelfBookId(bookHash));
+  const { bookId: explicitId, ...resolved } = options;
+  const { bookHash } = resolved;
+  const resolver = bookIdResolver;
+  const bookId = normalizeBookId(explicitId) ?? (await resolvePrivateBookshelfBookId(bookHash));
+  if (resolver !== bookIdResolver) return null;
   if (factory !== currentFactory || options.signal?.aborted) return null;
-  const resolved: PrivateBookshelfTTSBook = { ...options };
-  if (bookHash) resolved.bookHash = bookHash;
-  if (bookId) resolved.bookId = bookId;
-  return currentFactory(resolved);
-}
-
-/**
- * Registers a client backed by the configured own-server origin. Call this
- * only from an explicit opt-in path (e.g. a private host build); it never
- * exposes the base URL, session or provider internals to the controller.
- *
- * Passing a resolver is the preferred host integration: the default factory
- * then receives the full server book id for the Reader hash. Without a book
- * id it refuses to create a client, so book text can never be synthesized
- * without the server's ACL gate.
- */
-export function useDefaultPrivateBookshelfTTSClient(
-  resolver?: PrivateBookshelfBookIdResolver,
-): void {
-  if (resolver) registerPrivateBookshelfBookIdResolver(resolver);
-  registerPrivateBookshelfTTSClient(async (options) => {
-    const host = loadHostConfig();
-    if (!host || !options.bookId || !loadSession()) return null;
-    const api = new PrivateBookshelfApi({ host, session: loadSession });
-    const client = new PrivateBookshelfTTSClient(api, {
-      bookId: options.bookId, contentVersion: options.contentVersion, qualityIntent: options.qualityIntent,
-    });
-    return (await client.init(options.signal)) ? client : null;
-  });
+  return currentFactory(bookId ? { ...resolved, bookId } : resolved);
 }

@@ -1,0 +1,490 @@
+# 整章播放與收聽過程。由 openapi.yaml 引用本文件的 path item。
+
+/api/books/{bookId}/playback-sessions:
+  post:
+    tags: [playback]
+    summary: 建立或取得整章播放會話
+    description: |
+      先檢查請求體大小並解析 JSON，再檢查 Origin、路徑與物件結構，建立會話前驗證登入和書籍 ACL。virtual_chapter_v1 啟用時驗證版本、錨點和錄音完整性。
+      同一使用者在同一登入族內以相同 request_id 和輸入取得仍有效的原會話。缺少可用的整章錄音時回傳逐段播放模式。此操作不觸發合成。
+    parameters:
+      - $ref: '../openapi.yaml#/components/parameters/BookId'
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/OpenPlaybackInput' }
+    responses:
+      '200':
+        description: 整章播放綁定或逐段播放模式
+        headers:
+          X-PBS-Delivery-Id:
+            description: 啟用播放品質觀測並回傳整章綁定時提供，值與 delivery_id 相同
+            schema: { type: string, format: uuid }
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - allOf:
+                    - $ref: '#/components/schemas/VirtualBinding'
+                    - type: object
+                      properties:
+                        delivery_id: { type: string, format: uuid }
+                - $ref: '#/components/schemas/SegmentedPlayback'
+      '400':
+        description: JSON、路徑編碼、請求欄位或錨點不合法（bad_request、invalid_playback 或 invalid_anchor）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '401': { $ref: '#/components/responses/PlaybackUnauthorized' }
+      '403': { $ref: '#/components/responses/OriginDenied' }
+      '404':
+        description: 書籍不存在或不可讀（not_found），或章節不存在（chapter_not_found）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '409':
+        description: 版本或代次變更、配音未就緒、request_id 已用於不同輸入（request_conflict），或會話已失效（session_expired）。版本欄位按值比對，型別錯誤也可能回 content_changed 或 plan_changed
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '413': { $ref: '#/components/responses/BodyTooLarge' }
+      '500': { $ref: '#/components/responses/InternalError' }
+
+/api/books/{bookId}/listening-processes/{processId}:
+  parameters:
+    - $ref: '../openapi.yaml#/components/parameters/BookId'
+    - name: processId
+      in: path
+      required: true
+      description: 建立整章會話時的 playback_id，亦即逐段計劃使用的 listening_process_id
+      schema: { type: string, format: uuid }
+  get:
+    tags: [playback]
+    summary: 查詢本人當前登入族的收聽過程
+    responses:
+      '200':
+        description: 收聽過程狀態及當前代次
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ProcessState' }
+      '400': { $ref: '#/components/responses/InvalidBookPath' }
+      '401': { $ref: '#/components/responses/PlaybackUnauthorized' }
+      '403': { $ref: '#/components/responses/OriginDenied' }
+      '404': { $ref: '#/components/responses/PlaybackNotFound' }
+      '500': { $ref: '#/components/responses/InternalError' }
+  delete:
+    tags: [playback]
+    summary: 以當前代次關閉整個收聽過程
+    description: 同一代次已關閉時仍回 200。因代次不符回 412 時，可重新讀取狀態確認當前代次。
+    parameters:
+      - name: If-Match
+        in: header
+        required: true
+        description: 原樣傳送 process_generation，包含雙引號
+        schema: { $ref: '#/components/schemas/ProcessGeneration' }
+    responses:
+      '200':
+        description: 已關閉的過程及其代次
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: '#/components/schemas/ProcessState'
+                - properties:
+                    state: { const: closed }
+      '400': { $ref: '#/components/responses/InvalidBookPath' }
+      '401': { $ref: '#/components/responses/PlaybackUnauthorized' }
+      '403': { $ref: '#/components/responses/OriginDenied' }
+      '404': { $ref: '#/components/responses/PlaybackNotFound' }
+      '412':
+        description: If-Match 與當前代次不符（generation_changed）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '428':
+        description: 缺少 If-Match（generation_required）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '500': { $ref: '#/components/responses/InternalError' }
+
+/api/playback-sessions/{sessionId}:
+  parameters:
+    - $ref: '#/components/parameters/SessionId'
+  get:
+    tags: [playback]
+    summary: 讀取整章播放會話綁定
+    responses:
+      '200':
+        description: 綁定版本、音頻路徑及租約到期時間
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/VirtualBinding' }
+      '401': { $ref: '#/components/responses/PlaybackUnauthorized' }
+      '403': { $ref: '#/components/responses/OriginDenied' }
+      '404': { $ref: '#/components/responses/PlaybackNotFound' }
+      '409': { $ref: '#/components/responses/PlaybackConflict' }
+      '500': { $ref: '#/components/responses/InternalError' }
+  delete:
+    tags: [playback]
+    summary: 關閉本人單章播放會話
+    description: 仍持有書籍權限且會話記錄仍存在時，重複關閉也回 200。整個收聽過程由獨立的 listening-processes 端點關閉。
+    responses:
+      '200':
+        description: 已釋放單章資源
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Ok' }
+      '401': { $ref: '#/components/responses/PlaybackUnauthorized' }
+      '403': { $ref: '#/components/responses/OriginDenied' }
+      '404': { $ref: '#/components/responses/PlaybackNotFound' }
+      '500': { $ref: '#/components/responses/InternalError' }
+
+/api/playback-sessions/{sessionId}/timeline:
+  get:
+    tags: [playback]
+    summary: 分頁讀取整章播放時間軸
+    parameters:
+      - $ref: '#/components/parameters/SessionId'
+      - name: cursor
+        in: query
+        description: 十進位片段索引，省略時從 0 開始，顯式空值回 400，須小於片段總數
+        schema: { type: integer, minimum: 0, default: 0 }
+    responses:
+      '200':
+        description: 最多 128 個片段，末頁的 next_cursor 為 null
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [parts, next_cursor]
+              properties:
+                parts:
+                  type: array
+                  minItems: 1
+                  maxItems: 128
+                  items: { $ref: '#/components/schemas/TimelinePart' }
+                next_cursor: { type: [integer, 'null'], minimum: 1 }
+      '400':
+        description: 游標格式不合法或超出範圍（invalid_playback）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '401': { $ref: '#/components/responses/PlaybackUnauthorized' }
+      '403': { $ref: '#/components/responses/OriginDenied' }
+      '404': { $ref: '#/components/responses/PlaybackNotFound' }
+      '409': { $ref: '#/components/responses/PlaybackConflict' }
+      '500': { $ref: '#/components/responses/InternalError' }
+
+/api/playback-sessions/{sessionId}/audio:
+  parameters:
+    - $ref: '#/components/parameters/SessionId'
+  get:
+    tags: [playback]
+    summary: 讀取整章 WAV
+    description: 回傳 24 kHz 單聲道 PCM16 WAV，起播時間由綁定的 start_position_ms 指定。傳輸中若授權或版本失效，已開始的傳輸會中斷。
+    parameters:
+      - $ref: '#/components/parameters/MediaRange'
+    responses:
+      '200': { $ref: '#/components/responses/FullAudio' }
+      '206': { $ref: '#/components/responses/PartialAudio' }
+      '400': { $ref: '#/components/responses/MalformedRange' }
+      '401': { $ref: '#/components/responses/PlaybackUnauthorized' }
+      '403': { $ref: '#/components/responses/OriginDenied' }
+      '404': { $ref: '#/components/responses/PlaybackNotFound' }
+      '409': { $ref: '#/components/responses/PlaybackConflict' }
+      '416': { $ref: '#/components/responses/UnsatisfiableRange' }
+      '500': { $ref: '#/components/responses/InternalError' }
+  head:
+    tags: [playback]
+    summary: 讀取完整整章 WAV 的響應頭
+    description: 與 GET 相同的權限及版本校驗。忽略 Range，所有狀態均無響應體。
+    responses:
+      '200':
+        description: 完整 WAV 的響應頭，Content-Type 為 audio/wav
+        headers:
+          Accept-Ranges: { $ref: '#/components/headers/AcceptRanges' }
+          Content-Length: { $ref: '#/components/headers/MediaLength' }
+          Cache-Control: { $ref: '#/components/headers/MediaCacheControl' }
+      '401': { description: 登入無效或已失效 }
+      '403': { description: 來源 Origin 未獲允許 }
+      '404': { description: 資源不存在、非當前登入族所有或無書籍權限 }
+      '409': { description: 會話失效、模式停用、版本不符或錄音損壞 }
+      '500': { description: 服務端內部錯誤 }
+
+/api/playback-sessions/{sessionId}/next-audio:
+  get:
+    tags: [playback]
+    summary: 預取下一章的完整錄音
+    description: 從當前有效會話讀取下一章已發布的錄音。預取期間持續校驗權限及版本，並保留當前播放位置及租約。
+    parameters:
+      - $ref: '#/components/parameters/SessionId'
+      - $ref: '#/components/parameters/MediaRange'
+    responses:
+      '200': { $ref: '#/components/responses/FullAudio' }
+      '204':
+        description: 無可交付的下一章 WAV（例如沒有下一章、錄音未齊或超出預取上限），無響應體
+      '206': { $ref: '#/components/responses/PartialAudio' }
+      '400': { $ref: '#/components/responses/MalformedRange' }
+      '401': { $ref: '#/components/responses/PlaybackUnauthorized' }
+      '403': { $ref: '#/components/responses/OriginDenied' }
+      '404': { $ref: '#/components/responses/PlaybackNotFound' }
+      '409': { $ref: '#/components/responses/PlaybackConflict' }
+      '416': { $ref: '#/components/responses/UnsatisfiableRange' }
+      '500': { $ref: '#/components/responses/InternalError' }
+
+/api/playback-sessions/{sessionId}/activity:
+  post:
+    tags: [playback]
+    summary: 上報播放狀態和實際收聽進度
+    description: |
+      sequence 由 1 開始遞增。會話仍有效時，較舊或重複的序號回傳已確認的序號和租約時間。
+      結束或完成上報會釋放單章會話。客戶端只在 401 確認請求被拒後，以同一登入族刷新的憑證重發。
+    parameters:
+      - $ref: '#/components/parameters/SessionId'
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ActivityInput' }
+    responses:
+      '200':
+        description: 已確認的序號，並帶租約到期時間或完成結果
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ActivityAck' }
+      '400':
+        description: JSON 有誤（bad_request），或上報欄位、進度或已聽區間不合法（invalid_playback）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '401': { $ref: '#/components/responses/PlaybackUnauthorized' }
+      '403': { $ref: '#/components/responses/OriginDenied' }
+      '404': { $ref: '#/components/responses/PlaybackNotFound' }
+      '409':
+        description: 會話租約失效或版本衝突
+        headers:
+          X-Playback-Error:
+            description: 租約或版本校驗回 409 時提供領域碼，例如 session_expired
+            schema: { type: string }
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '413': { $ref: '#/components/responses/BodyTooLarge' }
+      '500': { $ref: '#/components/responses/InternalError' }
+
+components:
+  schemas:
+    PositiveSafeInteger:
+      type: integer
+      minimum: 1
+      maximum: 9007199254740991
+    NonnegativeSafeInteger:
+      type: integer
+      minimum: 0
+      maximum: 9007199254740991
+    ProcessGeneration:
+      type: string
+      pattern: '^"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}"$'
+      description: 帶雙引號的收聽過程代次
+    MediaRevision:
+      type: string
+      pattern: '^[0-9a-f]{64}$'
+    OpenPlaybackInput:
+      type: object
+      required: [request_id, playback_id, chapter_ordinal, content_version, reader_version, cast_revision_id, source, offset]
+      properties:
+        request_id: { type: string, format: uuid }
+        playback_id: { type: string, format: uuid, description: 本次收聽過程的識別碼 }
+        chapter_ordinal: { $ref: '#/components/schemas/PositiveSafeInteger' }
+        content_version: { $ref: '#/components/schemas/PositiveSafeInteger' }
+        reader_version: { type: string, description: 書籍的內容版本令牌 v<version>:<hash> }
+        cast_revision_id: { type: string, format: uuid }
+        plan_revision_id: { type: string }
+        manifest_id: { type: string }
+        source: { type: string, enum: [text, heading] }
+        offset:
+          $ref: '#/components/schemas/NonnegativeSafeInteger'
+          description: 在 source 內的 UTF-16 偏移，必須落在字串內且不可切開代理對
+      dependentRequired:
+        plan_revision_id: [manifest_id]
+        manifest_id: [plan_revision_id]
+      additionalProperties: false
+    VirtualBinding:
+      type: object
+      required: [mode, sid, process_generation, playback_id, book_id, chapter_ordinal, content_version, cast_revision_id, manifest_id, plan_revision_id, media_revision, duration_ms, start_position_ms, audio_path, seekable, timeline_available, expires_at]
+      properties:
+        mode: { type: string, const: virtual }
+        sid: { type: string, format: uuid }
+        process_generation: { $ref: '#/components/schemas/ProcessGeneration' }
+        playback_id: { type: string, format: uuid }
+        book_id: { type: string }
+        chapter_ordinal: { $ref: '#/components/schemas/PositiveSafeInteger' }
+        content_version: { $ref: '#/components/schemas/PositiveSafeInteger' }
+        cast_revision_id: { type: string, format: uuid }
+        manifest_id: { type: string }
+        plan_revision_id: { type: string }
+        media_revision: { $ref: '#/components/schemas/MediaRevision' }
+        duration_ms: { type: number, exclusiveMinimum: 0 }
+        start_position_ms: { type: number, minimum: 0 }
+        audio_path: { type: string, description: 站內音頻路徑，仍需 Bearer }
+        seekable: { type: boolean, const: true }
+        timeline_available: { type: boolean, const: true }
+        expires_at: { type: integer, description: Unix 毫秒 }
+    SegmentedPlayback:
+      type: object
+      required: [mode, reason]
+      properties:
+        mode: { type: string, const: segmented }
+        reason: { type: string, enum: [mode_disabled, no_manifest, incomplete_audio] }
+      additionalProperties: false
+    ProcessState:
+      type: object
+      required: [state, process_generation]
+      properties:
+        state: { type: string, enum: [open, closed] }
+        process_generation: { $ref: '#/components/schemas/ProcessGeneration' }
+    TimelinePart:
+      type: object
+      required: [index, source, start, end, sentence_start, start_sample, end_sample]
+      properties:
+        index: { type: integer, minimum: 0 }
+        source: { type: string, enum: [heading, text] }
+        start: { type: integer, minimum: 0, description: 原文起點（UTF-16，含） }
+        end: { type: integer, minimum: 1, description: 原文終點（UTF-16，不含） }
+        sentence_start: { type: integer, minimum: 0, description: 原句起點（UTF-16） }
+        start_sample: { type: integer, minimum: 0, description: WAV 採樣起點（含） }
+        end_sample: { type: integer, minimum: 1, description: WAV 採樣終點（不含） }
+    ActivityInput:
+      type: object
+      required: [sequence, state, position_sample, played_ms, intervals]
+      properties:
+        sequence: { $ref: '#/components/schemas/PositiveSafeInteger' }
+        state: { type: string, enum: [playing, paused, completed, ended] }
+        position_sample:
+          $ref: '#/components/schemas/NonnegativeSafeInteger'
+          description: 當前採樣位置，不能超過 WAV 的總採樣數
+        played_ms:
+          $ref: '#/components/schemas/NonnegativeSafeInteger'
+          description: 會話累計實播毫秒，不可倒退，服務端校驗實播時間與區間覆蓋
+        intervals:
+          type: array
+          maxItems: 256
+          items:
+            type: array
+            minItems: 2
+            maxItems: 2
+            items: { $ref: '#/components/schemas/NonnegativeSafeInteger' }
+            description: 已聽採樣區間 [start, end)，start < end 且 end 不超過總採樣數
+        rate: { type: number, minimum: 0.25, maximum: 5, default: 1 }
+      additionalProperties: true
+    ActivityAck:
+      type: object
+      required: [ok, sequence]
+      properties:
+        ok: { type: boolean, const: true }
+        sequence: { $ref: '#/components/schemas/PositiveSafeInteger' }
+        expires_at: { type: integer, description: 播放或暫停時的租約到期時間（Unix 毫秒），也是重複序號的回應欄位 }
+        completed: { type: boolean, description: 只有上報 completed 且達到音頻終點並確認正文已完整收聽時為 true }
+      oneOf:
+        - required: [expires_at]
+        - required: [completed]
+  parameters:
+    SessionId:
+      name: sessionId
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+      description: 建立會話所取得的 sid，限原登入族且每次校驗書籍 ACL
+    MediaRange:
+      name: Range
+      in: header
+      required: false
+      schema: { type: string }
+      description: 單段 byte range，例如 bytes=0-1023、bytes=1024- 或 bytes=-512，端點含首尾位元組
+  headers:
+    AcceptRanges:
+      required: true
+      schema: { type: string, const: bytes }
+    MediaLength:
+      required: true
+      schema: { type: integer, minimum: 0 }
+    MediaCacheControl:
+      required: true
+      schema: { type: string, const: 'private, no-store, no-transform' }
+  responses:
+    FullAudio:
+      description: 完整 WAV
+      headers:
+        Accept-Ranges: { $ref: '#/components/headers/AcceptRanges' }
+        Content-Length: { $ref: '#/components/headers/MediaLength' }
+        Cache-Control: { $ref: '#/components/headers/MediaCacheControl' }
+        X-Playback-Revision:
+          required: true
+          schema: { $ref: '#/components/schemas/MediaRevision' }
+      content:
+        audio/wav:
+          schema: { type: string, format: binary }
+    PartialAudio:
+      description: 所請求的 WAV 位元組範圍
+      headers:
+        Accept-Ranges: { $ref: '#/components/headers/AcceptRanges' }
+        Content-Length: { $ref: '#/components/headers/MediaLength' }
+        Cache-Control: { $ref: '#/components/headers/MediaCacheControl' }
+        Content-Range:
+          required: true
+          schema: { type: string, pattern: '^bytes [0-9]+-[0-9]+/[0-9]+$' }
+      content:
+        audio/wav:
+          schema: { type: string, format: binary }
+    MalformedRange:
+      description: Range 格式不合法（例如多段、倒序或數值超出安全整數範圍），Content-Type 為 audio/wav，響應體為空
+      headers:
+        Accept-Ranges: { $ref: '#/components/headers/AcceptRanges' }
+        Content-Length: { required: true, schema: { type: integer, const: 0 } }
+        Cache-Control: { $ref: '#/components/headers/MediaCacheControl' }
+    UnsatisfiableRange:
+      description: Range 超出可用位元組或後綴長度為零，Content-Type 為 audio/wav，響應體為空
+      headers:
+        Accept-Ranges: { $ref: '#/components/headers/AcceptRanges' }
+        Content-Length: { required: true, schema: { type: integer, const: 0 } }
+        Cache-Control: { $ref: '#/components/headers/MediaCacheControl' }
+        Content-Range:
+          required: true
+          schema: { type: string, pattern: '^bytes \*/[0-9]+$' }
+    InvalidBookPath:
+      description: 書籍路徑編碼不合法（bad_request）
+      content:
+        application/json:
+          schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+    PlaybackUnauthorized:
+      description: 登入無效或已失效（authentication_required）
+      content:
+        application/json:
+          schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+    OriginDenied:
+      description: 來源 Origin 未獲允許（forbidden）
+      content:
+        application/json:
+          schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+    PlaybackNotFound:
+      description: 資源不存在、非當前登入族所有或無書籍權限（not_found）
+      content:
+        application/json:
+          schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+    PlaybackConflict:
+      description: 會話失效、版本不符、模式停用或錄音損壞（例如 session_expired、revision_changed、mode_disabled、audio_corrupt）
+      content:
+        application/json:
+          schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+    BodyTooLarge:
+      description: JSON 請求超過 64 KiB（payload_too_large）
+      content:
+        application/json:
+          schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+    InternalError:
+      description: 服務端內部錯誤（internal_error）
+      content:
+        application/json:
+          schema: { $ref: '../openapi.yaml#/components/schemas/Error' }

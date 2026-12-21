@@ -159,7 +159,10 @@ test('unified book task board reports real server states and never exposes inter
 
   const waitingCast = bookWithChapters(app, '等待配音');
   const draftCast = bookWithChapters(app, '待发布配音');
+  insertCast(app, draftCast, 'published', { analysis_revision_id: 'previous-analysis' });
   const draftRevision = insertCast(app, draftCast, 'draft', { analysis_revision_id: 'analysis-draft' });
+  const oldDraft = bookWithChapters(app, '旧分析的配音草稿');
+  const oldDraftId = insertCast(app, oldDraft, 'draft', { analysis_revision_id: 'previous-analysis' });
   const readyCast = bookWithChapters(app, '配音已发布');
   const readyRevision = insertCast(app, readyCast, 'published', { analysis_revision_id: 'analysis-ready' });
   const outdatedCast = bookWithChapters(app, '旧配音');
@@ -215,6 +218,7 @@ test('unified book task board reports real server states and never exposes inter
   const analysisIds = new Map<string, string>([
     [waitingCast.id, 'analysis-waiting'],
     [draftCast.id, 'analysis-draft'],
+    [oldDraft.id, 'analysis-changed'],
     [readyCast.id, 'analysis-ready'],
     [outdatedCast.id, 'analysis-changed'],
   ]);
@@ -245,6 +249,9 @@ test('unified book task board reports real server states and never exposes inter
   assert.equal(get(waitingCast.id).cast.waiting_for, 'voice');
   assert.equal(get(draftCast.id).cast.state, 'draft');
   assert.equal(get(draftCast.id).cast.revision_id, draftRevision);
+  assert.equal(get(oldDraft.id).cast.state, 'outdated');
+  assert.equal(get(oldDraft.id).cast.revision_id, oldDraftId);
+  assert.equal(get(oldDraft.id).cast.reason, 'analysis_changed');
   assert.equal(get(readyCast.id).cast.state, 'ready');
   assert.equal(get(readyCast.id).cast.revision_id, readyRevision);
   assert.equal(get(outdatedCast.id).cast.state, 'outdated');

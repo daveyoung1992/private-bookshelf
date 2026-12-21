@@ -208,8 +208,7 @@ node server/scripts/backup.mjs "$PBS_DB_PATH" ./backups
 章节正文，以及用户与 `all` / `age` / `allowlist` 三种策略。
 对应接口 `GET|POST /api/admin/books`、`PUT|DELETE /api/admin/books/{id}`、
 `GET|POST /api/admin/users`、`PUT /api/admin/users/{id}`，**全部仅管理员**。
-章节变更会更新 `content_hash` 并失效该书分析缓存；停用书籍会清理派生的
-分析、配音与进度数据。只录入自有或已授权书籍，不提供书源/订阅/示例内容。
+章节变更会更新 `content_hash` 并使旧分析失效。下架后拒绝新的读者请求，保留授权、进度、分析和配音供重新上架使用。只录入自有或已授权书籍，不提供书源/订阅/示例内容。
 
 「书库 → 书籍详情 → 资料 → 永久删除书籍」需要输入完整书名。删除会立即移除在线书籍和关联记录，停止本书的后台分析与预生成。阅读原件和历史 EPUB 在最后一个引用移除后至少保留一小时，给已经开始的备份留出复制时间。回收队列随 SQLite 保留，重启后继续检查。已有备份按原保留策略处理。
 
@@ -248,7 +247,7 @@ node server/scripts/backup.mjs "$PBS_DB_PATH" ./backups
 
 ## 5a. 自托管示例
 
-设置 `PBS_VM_HOST` 为 SSH 主机，设置 `PBS_SITE_HOST` 为站点域名，`PBS_CERT_NAME` 默认为同一域名。在服务器准备证书和 `/srv/private-bookshelf/.env`，配置管理员密码、`PBS_CORS_ORIGINS` 与 `PBS_SOURCE_URL`。
+设置 `PBS_VM_HOST` 为 SSH 主机，设置 `PBS_SITE_HOST` 为站点域名，`PBS_CERT_NAME` 默认为同一域名。在服务器准备证书和 `/srv/private-bookshelf/.env`，配置管理员密码、`PBS_CORS_ORIGINS` 与 `PBS_SOURCE_URL`。发布脚本保留现有 `.env`，不会随 Git 分支自动更新源码链接。发布前将 `PBS_SOURCE_URL` 指向本次构建对应的可访问源码。修改该值后需重新创建 API 容器，仅发布网页不会加载新值。发布后核对 `GET /api/capabilities` 返回的 `source_url`。
 
 更新流程（遵循「先改本地源再部署」）：
 
@@ -290,11 +289,7 @@ docker compose config          # 先验证配置
 docker compose up --build      # 需本机 Docker daemon 运行
 ```
 
-开发机当前 Docker CLI 可用但 **daemon 未运行**，因此 `docker compose config`
-已验证通过，`docker build` 需维护者在有 daemon 的机器上执行。
-CI 不构建镜像：`.github/workflows/ci.yml` 的 `e2e` job 会启动本地
-API + 静态服务并用 Playwright chromium 跑五条 e2e 脚本
-（`PBS_E2E_CHANNEL=chromium`，本地默认用系统 Chrome）。
+镜像构建需要可用的 Docker daemon。CI 不构建镜像，也不部署。`.github/workflows/ci.yml` 的浏览器作业在隔离的本地 API 和静态服务上运行 Playwright，使用 Chromium 验证阅读器与后台，并使用 WebKit 验证连续播放。
 
 ## 6. 明确不在本阶段
 

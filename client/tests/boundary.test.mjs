@@ -122,17 +122,18 @@ test('own-protocol layer never exposes provider internals or reads URL params', 
   for (const file of ownFiles) {
     const text = readFileSync(join(OWN_DIR, file), 'utf8');
     assert.ok(!/[?&]token=/.test(text), `${file} must not put a token in a query string`);
+    if (/^api.*\.ts$/.test(file)) {
+      assert.doesNotMatch(text, /https?:\/\//i, `${file} must not hardcode an absolute remote URL`);
+    }
   }
   const config = read('apps/readest-app/src/services/privateBookshelf/config.ts');
   assert.match(config, /parsed\.protocol !== 'http:'/);
   assert.match(config, /parsed\.username \|\| parsed\.password/);
   assert.match(config, /pathname !== '\/'/);
   assert.match(config, /only \/api\/\* paths are allowed/);
-  const api = read('apps/readest-app/src/services/privateBookshelf/api.ts');
-  assert.match(api, /\/api\/tts\/speak/);
-  assert.match(api, /with `bookId`|book_id/);
-  assert.ok(!/https?:\/\/(?!.*example)/.test(api.replace(/example\.org/g, 'example')),
-    'API layer must not hardcode an absolute remote URL');
+  const tts = readFileSync(join(OWN_DIR, 'apiTts.ts'), 'utf8');
+  assert.match(tts, /['"]\/api\/tts\/speak['"]/);
+  assert.match(tts, /body\[['"]book_id['"]\]\s*=\s*options\.bookId/);
 });
 
 test('own-protocol TTS client only accepts server-provided voice ids', () => {
@@ -204,7 +205,7 @@ test('Step 3b: own TTS client plays audio and the controller bridge is opt-in on
   const bridge = read('apps/readest-app/src/services/privateBookshelf/registerTTSClient.ts');
   assert.match(bridge, /let factory: .*\| null = null/);
   assert.match(bridge, /if \(!factory \|\| options\.signal\?\.aborted\) return null/);
-  assert.match(bridge, /await resolvePrivateBookshelfBookId\(bookHash\)[\s\S]*?if \(factory !== currentFactory \|\| options\.signal\?\.aborted\) return null;/);
+  assert.match(bridge, /await resolvePrivateBookshelfBookId\(bookHash\)[\s\S]*?resolver !== bookIdResolver[\s\S]*?if \(factory !== currentFactory \|\| options\.signal\?\.aborted\) return null;/);
   assert.match(bridge, /No credential or endpoint is accepted|no credential or endpoint is accepted/);
   const controller = read('apps/readest-app/src/services/tts/TTSController.ts');
   assert.match(controller, /createPrivateBookshelfTTSClient\(/);
@@ -284,7 +285,10 @@ test('Admin CRUD: server-side enforcement, shared ACL, no book sources', () => {
   assert.ok(!/bookSource|subscription|legado|订阅|书源/i.test(admin), 'no book-source logic');
 
   const routes = read('../server/src/http.ts');
-  assert.match(routes, /requireAdmin\(ctx\)/);
+  for (const module of ['admin-library', 'admin-users']) {
+    const handler = read(`../server/src/routes/${module}.ts`);
+    assert.match(handler, /requireAdmin\(ctx\)/);
+  }
   assert.match(routes, /\/api\/admin\/books/);
   assert.match(routes, /\/api\/admin\/users/);
 

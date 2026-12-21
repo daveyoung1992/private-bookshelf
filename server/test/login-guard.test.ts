@@ -134,6 +134,7 @@ test("HTTP login isolates readers behind a trusted proxy and preserves audit his
   const fail = await asReader(sourceA, "unknown-fixture", "wrong");
   assert.equal(fail.status, 401);
   const failureBody = await fail.json();
+  assert.deepEqual(failureBody, { error: 'invalid credentials', code: 'unauthorized' });
   const attempts = await Promise.all(Array.from({ length: 9 }, () => asReader(sourceA, "admin", "wrong")));
   assert.equal(attempts.filter((res) => res.status === 401).length, 5);
   assert.equal(attempts.filter((res) => res.status === 429).length, 4);
@@ -141,7 +142,7 @@ test("HTTP login isolates readers behind a trusted proxy and preserves audit his
   const blocked = await asReader(sourceA, "admin", app.config.adminPassword);
   assert.equal(blocked.status, 429);
   assert.ok(Number(blocked.headers.get("retry-after")) > 0);
-  assert.deepEqual(await blocked.json(), { error: "too many login attempts" });
+  assert.deepEqual(await blocked.json(), { error: 'too many login attempts', code: 'too_many_requests' });
   const failures = app.db.prepare("SELECT actor_id, actor_username, detail FROM audit_log WHERE action = 'auth.login' AND outcome = 'failure'").all();
   assert.equal(failures.length, 6);
   for (const row of failures) {

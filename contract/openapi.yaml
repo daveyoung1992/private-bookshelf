@@ -21,7 +21,7 @@ tags:
   - name: me
     description: 個人閱讀狀態（進度、reader state）
   - name: playback
-    description: 播放 session 資源
+    description: 整章播放會話、媒體與收聽過程
   - name: tts
     description: 音色目錄與合成（speak 永不自動重試）
   - name: admin
@@ -71,6 +71,20 @@ paths:
     $ref: './paths/books.yaml#/~1api~1me~1books~1%7BbookId%7D~1progress'
   /api/me/books/{bookId}/reader-state:
     $ref: './paths/books.yaml#/~1api~1me~1books~1%7BbookId%7D~1reader-state'
+  /api/books/{bookId}/playback-sessions:
+    $ref: './paths/playback.yaml#/~1api~1books~1%7BbookId%7D~1playback-sessions'
+  /api/books/{bookId}/listening-processes/{processId}:
+    $ref: './paths/playback.yaml#/~1api~1books~1%7BbookId%7D~1listening-processes~1%7BprocessId%7D'
+  /api/playback-sessions/{sessionId}:
+    $ref: './paths/playback.yaml#/~1api~1playback-sessions~1%7BsessionId%7D'
+  /api/playback-sessions/{sessionId}/timeline:
+    $ref: './paths/playback.yaml#/~1api~1playback-sessions~1%7BsessionId%7D~1timeline'
+  /api/playback-sessions/{sessionId}/audio:
+    $ref: './paths/playback.yaml#/~1api~1playback-sessions~1%7BsessionId%7D~1audio'
+  /api/playback-sessions/{sessionId}/next-audio:
+    $ref: './paths/playback.yaml#/~1api~1playback-sessions~1%7BsessionId%7D~1next-audio'
+  /api/playback-sessions/{sessionId}/activity:
+    $ref: './paths/playback.yaml#/~1api~1playback-sessions~1%7BsessionId%7D~1activity'
 components:
   securitySchemes:
     bearerAuth:
@@ -84,17 +98,16 @@ components:
     Error:
       type: object
       description: |
-        目標統一錯誤形狀。現狀：多種形狀並存（{error}、{error, code}、
-        {error: code, code} 等），code 欄位不保證存在；客戶端過渡期應同時
-        容忍缺 code 與 error 本身是 code 兩種情況。形狀收斂屬行為變更，另行處理。
-      required: [error]
+        標準 JSON 錯誤。保留原有 error，code 優先使用領域錯誤碼，否則按 HTTP 狀態給出穩定碼。
+      required: [error, code]
       properties:
         error:
           type: string
-          description: 人類可讀訊息（現狀部分端點此欄位本身是機器 code）
+          description: 原有錯誤訊息或領域錯誤碼
         code:
           type: string
-          description: 機器可讀錯誤碼（目標必填；現狀可缺）
+          minLength: 1
+          description: 機器可讀的錯誤碼
     Ok:
       type: object
       required: [ok]
@@ -117,22 +130,22 @@ components:
       description: 內容版本令牌（形如 v<version>:<hash>）；不符回 409，格式不合法回 400
   responses:
     Unauthorized:
-      description: 未登入或 access token 無效/過期
+      description: 未登入或 access token 無效或過期。通用 code 為 unauthorized
       content:
         application/json:
           schema: { $ref: '#/components/schemas/Error' }
     Forbidden:
-      description: 角色不足（admin 端點）
+      description: 角色不足（admin 端點）。通用 code 為 forbidden
       content:
         application/json:
           schema: { $ref: '#/components/schemas/Error' }
     NotFound:
-      description: 資源不存在，或書籍不可讀（ACL 不洩漏存在性）
+      description: 資源不存在，或書籍不可讀（ACL 不洩漏存在性）。通用 code 為 not_found
       content:
         application/json:
           schema: { $ref: '#/components/schemas/Error' }
     Conflict:
-      description: 狀態或內容版本衝突
+      description: 狀態或內容版本衝突。通用 code 為 conflict
       content:
         application/json:
           schema: { $ref: '#/components/schemas/Error' }

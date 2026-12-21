@@ -1,6 +1,6 @@
 # 按需人物分析、音频库存与章节重建
 
-**状态**　已在本地接通调度、阅读器和管理端。尚未部署。本文记录目标行为和验收条件，实施差异见第 7 节。现有音频调度见[按收听需求补充音频库存](tts-audio-inventory.md)，对白与选角规则见[多人听书设计](tts-dialogue-expression.md)，现有操作见[朗读计划使用说明](tts-reading-plan-operations.md)。
+**状态**　调度、阅读器和管理端均已接入，相关代码已随 `21941c6` 发布至测试站。本文记录目标行为和验收条件，实施差异见第 7 节。现有音频调度见[按收听需求补充音频库存](tts-audio-inventory.md)，对白与选角规则见[多人听书设计](tts-dialogue-expression.md)，现有操作见[朗读计划使用说明](tts-reading-plan-operations.md)。
 
 ## 1. 产品决策
 

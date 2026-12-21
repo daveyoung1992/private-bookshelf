@@ -3,6 +3,7 @@ import { readFileSync, readdirSync } from 'node:fs';
 import test from 'node:test';
 import { parse } from 'yaml';
 import { auth, jsonBody, startTestServer } from './helpers.ts';
+import { expectStatus, playbackFixture } from './playback-fixture.ts';
 
 const root = new URL('../../contract/', import.meta.url);
 const inventory = readFileSync(new URL('endpoints.md', root), 'utf8');
@@ -21,42 +22,46 @@ test('inventory counts distinct method/path pairs', () => {
   assert.equal(keys.size, Number(inventory.match(/\*\*(\d+) 個端點/)?.[1]));
 });
 
+const files = ['openapi.yaml', ...readdirSync(new URL('paths/', root))
+  .filter(name => name.endsWith('.yaml')).map(name => `paths/${name}`)];
+const documents = new Map(files.map(file => {
+  const url = new URL(file, root);
+  return [url.href, parse(readFileSync(url, 'utf8'))];
+}));
+const entry = new URL('openapi.yaml', root).href;
+const main = documents.get(entry);
+
+function resolve(ref: string, base: string) {
+  const url = new URL(ref, base);
+  const pointer = decodeURIComponent(url.hash.slice(1));
+  url.hash = '';
+  let value = documents.get(url.href);
+  assert.match(pointer, /^\//);
+  for (const token of pointer.slice(1).split('/')) {
+    const key = token.replaceAll('~1', '/').replaceAll('~0', '~');
+    assert.ok(value && Object.hasOwn(value, key), `unresolved ${ref} in ${base}`);
+    value = value[key];
+  }
+  return value;
+}
+
+function checkRefs(node: unknown, base: string) {
+  if (!node || typeof node !== 'object') return;
+  if ('$ref' in node) resolve(String(node.$ref), base);
+  for (const child of Object.values(node)) checkRefs(child, base);
+}
+
 test('OpenAPI resolves local references and covers exactly the marked operations', () => {
-  const files = ['openapi.yaml', ...readdirSync(new URL('paths/', root))
-    .filter(name => name.endsWith('.yaml')).map(name => `paths/${name}`)];
-  const documents = new Map(files.map(file => {
-    const url = new URL(file, root);
-    return [url.href, parse(readFileSync(url, 'utf8'))];
-  }));
-  function resolve(ref: string, base: string) {
-    const url = new URL(ref, base);
-    const pointer = decodeURIComponent(url.hash.slice(1));
-    url.hash = '';
-    let value = documents.get(url.href);
-    assert.match(pointer, /^\//);
-    for (const token of pointer.slice(1).split('/')) {
-      const key = token.replaceAll('~1', '/').replaceAll('~0', '~');
-      assert.ok(value && Object.hasOwn(value, key), `unresolved ${ref} in ${base}`);
-      value = value[key];
-    }
-    return value;
-  }
-  function checkRefs(node: unknown, base: string) {
-    if (!node || typeof node !== 'object') return;
-    if ('$ref' in node) resolve(String(node.$ref), base);
-    for (const child of Object.values(node)) checkRefs(child, base);
-  }
-  const base = new URL('openapi.yaml', root).href;
-  const main = documents.get(base);
   const operations = new Set<string>();
   for (const [file, doc] of documents) {
     checkRefs(doc, file);
     for (const path of Object.keys(doc).filter(k => k.startsWith('/api/'))) {
       assert.ok(main.paths[path], `missing OpenAPI path ${path}`);
-      assert.equal(resolve(main.paths[path].$ref, base), doc[path], `wrong reference for ${path}`);
+      assert.equal(resolve(main.paths[path].$ref, entry), doc[path], `wrong reference for ${path}`);
       for (const [method, operation] of Object.entries(doc[path])) {
         if (!/^(get|put|post|patch|delete|head)$/.test(method)) continue;
         const key = `${method.toUpperCase()} ${path}`;
+        assert.ok(!operations.has(key), `duplicate OpenAPI operation ${key}`);
         operations.add(key);
         const route = routes.find(r => `${r.method} ${r.path}` === key);
         assert.ok(route, key);
@@ -89,26 +94,86 @@ test('quality inventory lists detail ids only where the service supports them', 
   assert.ok(!routes.some(route => route.path === '/api/admin/playback-quality/live/{id}'));
 });
 
-test('static API paths and book subroutes are listed', () => {
-  const source = readFileSync(new URL('../src/http.ts', import.meta.url), 'utf8');
-  const paths = new Set(routes.map(r => r.path));
+const inventoryPaths = new Set(routes.map(route => route.path));
+const inventoryOperations = new Set(routes.map(route => `${route.method} ${route.path}`));
+const samplePaths = [...inventoryPaths].map(path => path.replace(/\{[^}]+\}/g, '1'));
+
+function checkRouteSource(source: string, file: string) {
   for (const [, path] of source.matchAll(/['"`](\/api\/[\w./:-]+)['"`]/g)) {
-    if (path.endsWith('/')) assert.ok(routes.some(r => r.path.startsWith(path)), path);
-    else assert.ok(paths.has(path), path);
+    const listed = path.endsWith('/') ? routes.some(route => route.path.startsWith(path)) : inventoryPaths.has(path);
+    assert.ok(listed, `${file}: unlisted path ${path}`);
   }
-  for (const [, path, method] of source.matchAll(/path === ['"](\/api\/[^'"]+)['"] && method === ['"]([A-Z]+)['"]/g)) {
-    assert.ok(routes.some(r => r.path === path && r.method === method), method + ' ' + path);
-  }
-  // Dynamic route regexes expose only a static prefix before the first capture.
+  // Preserve prefix checks and also check the literal branches of anchored regex routes.
   for (const [, prefix] of source.matchAll(/\\\/(api(?:\\\/[\w.:-]+)+)/g)) {
     const path = '/' + prefix.replaceAll('\\/', '/');
-    assert.ok(routes.some(r => r.path === path || r.path.startsWith(path + '/')), path);
+    assert.ok(routes.some(route => route.path === path || route.path.startsWith(path + '/')), `${file}: unlisted prefix ${path}`);
   }
-  const book = source.split('async function routeBook(')[1].split('\n}')[0];
-  for (const [, tail] of book.matchAll(/tail === ['"]([^'"]+)['"]/g)) {
-    assert.ok(paths.has(`/api/books/{bookId}/${tail}`), tail);
+  for (const [, pattern] of source.matchAll(/\/(\^\\\/api\\\/[^\n]*?\$)\//g)) {
+    const matcher = new RegExp(pattern);
+    const matchingPaths = samplePaths.filter(path => matcher.test(path));
+    const segments = pattern.replace(/\[[^\]]*\]|\\[dDsSwW]/g, '').match(/[\w-]+/g) ?? [];
+    assert.ok(matchingPaths.length, `${file}: no inventory path matches /${pattern}/`);
+    for (const segment of segments) {
+      assert.ok(matchingPaths.some(path => path.split('/').includes(segment)), `${file}: unlisted segment ${segment} in /${pattern}/`);
+    }
+  }
+  for (const [, path, method] of source.matchAll(/\bpath\s*===\s*['"](\/api\/[^'"]+)['"]\s*&&\s*method\s*===\s*['"]([A-Z]+)['"]/g)) {
+    assert.ok(inventoryOperations.has(`${method} ${path}`), `${file}: unlisted operation ${method} ${path}`);
+  }
+  for (const [, condition] of source.matchAll(/\bif\s*\(([^\n]*)\)\s*(?=\{|return\b|throw\b)/g)) {
+    const methods = [...condition.matchAll(/\bmethod\s*===\s*['"]([A-Z]+)['"]/g)].map(([, method]) => method);
+    const paths = [...condition.matchAll(/\bpath(?:name)?\s*===\s*['"](\/api\/[^'"]+)['"]/g)].map(([, path]) => path);
+    // Import tails are selected by the anchored regex above and branch on req.method.
+    if (!/\breq\.method\b/.test(condition)) {
+      for (const [, tail] of condition.matchAll(/\btail\s*===\s*['"]([^'"]*)['"]/g)) {
+        const path = tail ? `/api/books/{bookId}/${tail}` : '/api/books/{bookId}';
+        assert.ok(inventoryPaths.has(path), `${file}: unlisted book path ${path}`);
+        paths.push(path);
+      }
+    }
+    for (const path of paths) {
+      for (const method of methods) {
+        assert.ok(inventoryOperations.has(`${method} ${path}`), `${file}: unlisted operation ${method} ${path}`);
+      }
+    }
+  }
+}
+
+test('static API routes are listed in the inventory', () => {
+  const serverSource = new URL('../src/', import.meta.url);
+  const routeFiles = readdirSync(new URL('routes/', serverSource), { recursive: true })
+    .filter(file => file.endsWith('.ts')).map(file => `routes/${file}`);
+  for (const file of ['http.ts', ...routeFiles]) {
+    checkRouteSource(readFileSync(new URL(file, serverSource), 'utf8'), file);
   }
 });
+
+test('static route scan catches unlisted paths, methods, regex branches and book tails', () => {
+  for (const [source, expected] of [
+    ["if (path === '/api/new-route') return handle();", /unlisted path.*new-route/],
+    ["if (method === 'PATCH' && path === '/api/health') return handle();", /unlisted operation.*PATCH/],
+    [String.raw`const media = /^\/api\/playback-sessions\/([^/]+)\/(audio|extra)$/;`, /unlisted segment extra/],
+    ["if (tail === 'new-tail') return handle();", /unlisted book path.*new-tail/],
+    ["if (method === 'PATCH' && tail === 'cast/prepare') return handle();", /unlisted operation.*PATCH.*cast\/prepare/],
+  ] as const) {
+    assert.throws(() => checkRouteSource(source, 'fixture.ts'), expected);
+  }
+});
+
+async function documentedResponse(method: string, path: string, response: Response, status: number) {
+  await expectStatus(response, status);
+  const ref = new URL(main.paths[path].$ref, entry).href;
+  const definition = resolve(ref, entry)[method.toLowerCase()].responses[status];
+  assert.ok(definition, `${method} ${path}: undocumented ${status}`);
+  const spec = definition.$ref ? resolve(definition.$ref, ref) : definition;
+  if (spec.content) {
+    const contentType = response.headers.get('content-type')?.split(';')[0] ?? '';
+    assert.ok(Object.hasOwn(spec.content, contentType), `${method} ${path}: undocumented ${contentType}`);
+  } else {
+    assert.equal((await response.arrayBuffer()).byteLength, 0, `${method} ${path}: response must be empty`);
+  }
+  return response;
+}
 
 test('malformed URL path encoding is a client error', async t => {
   const app = await startTestServer();
@@ -116,6 +181,46 @@ test('malformed URL path encoding is a client error', async t => {
   const token = await app.login('guest', 'dev-password');
   assert.equal((await app.request('/api/books/%', auth(token))).status, 400);
   assert.equal((await app.request('/api/admin/books/%/cover', auth(token))).status, 400);
+});
+
+test('standard JSON errors retain the message and include a stable or domain code', async t => {
+  const app = await startTestServer({ PBS_PLAYBACK_QUALITY_ENABLED: 'false' });
+  t.after(() => app.close());
+  assert.deepEqual(new Set(main.components.schemas.Error.required), new Set(['error', 'code']));
+
+  const loginPath = '/api/auth/login';
+  const invalid = await documentedResponse('POST', loginPath, await app.request(loginPath, jsonBody([])), 400);
+  assert.deepEqual(await invalid.json(), { error: 'body must be a JSON object', code: 'bad_request' });
+  const rejected = await documentedResponse('POST', loginPath, await app.request(loginPath, jsonBody({ username: 'missing' })), 401);
+  assert.deepEqual(await rejected.json(), { error: 'invalid credentials', code: 'unauthorized' });
+
+  const token = await app.login('guest', 'dev-password');
+  const forbidden = await expectStatus(await app.request('/api/admin/users', auth(token)), 403);
+  assert.deepEqual(await forbidden.json(), { error: 'admin only', code: 'forbidden' });
+  const unknown = await expectStatus(await app.request('/api/unknown-contract-route', auth(token)), 404);
+  assert.deepEqual(await unknown.json(), { error: 'not found', code: 'not_found' });
+
+  const { books } = await (await app.request('/api/books', auth(token))).json();
+  const book = `/api/books/${encodeURIComponent(books[0].id)}`;
+  const chapter = await expectStatus(await app.request(`${book}/cast/prepare?chapter_ordinal=0`, auth(token)), 400);
+  assert.deepEqual(await chapter.json(), { error: 'invalid_chapter', code: 'invalid_chapter' });
+  const stale = await expectStatus(await app.request(`${book}/chapters/1?content_version=stale`, auth(token)), 409);
+  assert.deepEqual(await stale.json(), { error: 'book content version changed', code: 'conflict' });
+
+  const admin = await app.login(app.config.adminUsername, app.config.adminPassword);
+  const unavailable = await expectStatus(await app.request('/api/admin/playback-quality/overview', auth(admin)), 503);
+  assert.deepEqual(await unavailable.json(), { error: 'quality reporting unavailable', code: 'service_unavailable' });
+});
+
+test('degraded health reports status and version without a standard JSON error', async t => {
+  const app = await startTestServer();
+  t.after(() => app.close());
+  const live = await documentedResponse('GET', '/api/health', await app.request('/api/health'), 200);
+  const { api_version } = await live.json();
+  assert.equal(typeof api_version, 'string');
+  app.db.exec('ALTER TABLE audit_log RENAME TO unavailable_audit_log');
+  const degraded = await documentedResponse('GET', '/api/health', await app.request('/api/health'), 503);
+  assert.deepEqual(await degraded.json(), { status: 'degraded', api_version });
 });
 
 test('reader book routes dispatch with the documented method on an accessible book', async t => {
@@ -135,4 +240,117 @@ test('reader book routes dispatch with the documented method on an accessible bo
     assert.ok(response.status < 500 && ![401, 403, 405].includes(response.status), `${key}: ${response.status}`);
     if (response.status === 404) assert.notEqual(JSON.parse(body).error, 'not found', key);
   }
+});
+
+test('playback routes match the documented JSON and media responses', { timeout: 20_000 }, async t => {
+  const { app, book, reader, other, calls, createBody } = await playbackFixture(t);
+  const synthesisCalls = calls.slice();
+  const input = createBody();
+  const opening = '/api/books/{bookId}/playback-sessions';
+  const process = '/api/books/{bookId}/listening-processes/{processId}';
+  const session = '/api/playback-sessions/{sessionId}';
+  const timeline = `${session}/timeline`;
+  const audio = `${session}/audio`;
+  const next = `${session}/next-audio`;
+  const activity = `${session}/activity`;
+  const ids: Record<string, string> = { bookId: book.id, processId: input.playback_id };
+  const request = async (method: string, path: string, status: number, init: RequestInit = {}, token = reader) => {
+    const [template, query] = path.split('?');
+    const url = template.replace(/\{(\w+)\}/g, (_, key) => encodeURIComponent(ids[key]!));
+    const response = await app.request(query ? `${url}?${query}` : url, auth(token, { ...init, method }));
+    return documentedResponse(method, template, response, status);
+  };
+
+  const malformed = await app.request(`/api/books/${encodeURIComponent(book.id)}/playback-sessions`, { method: 'POST', body: '{' });
+  assert.equal(malformed.status, 400);
+  for (const [fields, code] of [
+    [{ content_version: String(input.content_version) }, 'content_changed'],
+    [{ reader_version: 5 }, 'content_changed'],
+    [{ manifest_id: null, plan_revision_id: null }, 'plan_changed'],
+  ] as const) {
+    const mismatch = await request('POST', opening, 409, jsonBody({ ...input, ...fields }));
+    assert.equal((await mismatch.json()).code, code);
+  }
+  const unavailable = await request('POST', opening, 200, jsonBody({ ...input, chapter_ordinal: 3 }));
+  assert.deepEqual(await unavailable.json(), { mode: 'segmented', reason: 'incomplete_audio' });
+  const invalid = await request('POST', opening, 400, jsonBody({ ...input, manifest_id: 'missing-plan' }));
+  assert.deepEqual(await invalid.json(), { error: 'invalid_playback', code: 'invalid_playback' });
+  const stale = await request('POST', opening, 409, jsonBody({ ...input, reader_version: 'stale' }));
+  assert.deepEqual(await stale.json(), { error: 'book content version changed', code: 'content_changed' });
+
+  const created = await request('POST', opening, 200, jsonBody(input));
+  const { delivery_id, ...binding } = await created.json();
+  assert.equal(binding.mode, 'virtual');
+  assert.equal(binding.playback_id, input.playback_id);
+  assert.equal(typeof delivery_id, 'string');
+  assert.equal(created.headers.get('X-PBS-Delivery-Id'), delivery_id);
+  const declaredBinding = resolve('./paths/playback.yaml#/components/schemas/VirtualBinding', entry);
+  assert.deepEqual(new Set(Object.keys(binding)), new Set(declaredBinding.required));
+  ids.sessionId = binding.sid;
+  assert.equal(binding.audio_path, audio.replace('{sessionId}', binding.sid));
+  assert.deepEqual(await (await request('GET', session, 200)).json(), binding);
+  const hidden = await request('GET', session, 404, {}, other);
+  assert.deepEqual(await hidden.json(), { error: 'not_found', code: 'not_found' });
+  const denied = await request('GET', session, 403, { headers: { origin: 'https://denied.example' } });
+  assert.deepEqual(await denied.json(), { error: 'origin denied', code: 'forbidden' });
+
+  const page = await (await request('GET', timeline, 200)).json();
+  assert.equal(page.next_cursor, null);
+  assert.deepEqual(page.parts.map((part: { index: number }) => part.index), [0, 1, 2]);
+  assert.deepEqual(await (await request('GET', `${timeline}?cursor=1`, 200)).json(), {
+    parts: page.parts.slice(1), next_cursor: null,
+  });
+  await request('GET', `${timeline}?cursor=`, 400);
+  const invalidCursor = await request('GET', `${timeline}?cursor=3`, 400);
+  assert.deepEqual(await invalidCursor.json(), { error: 'invalid_playback', code: 'invalid_playback' });
+
+  const whole = await request('GET', audio, 200);
+  assert.equal(whole.headers.get('X-Playback-Revision'), binding.media_revision);
+  const bytes = Buffer.from(await whole.arrayBuffer());
+  assert.equal(bytes.toString('ascii', 0, 4), 'RIFF');
+  const range = { headers: { range: 'bytes=0-3' } };
+  const head = await request('HEAD', audio, 200, range);
+  assert.equal(head.headers.get('content-type'), 'audio/wav');
+  assert.equal(head.headers.get('content-length'), String(bytes.length));
+  assert.equal(head.headers.get('content-range'), null);
+  const partial = await request('GET', audio, 206, range);
+  assert.equal(partial.headers.get('content-range'), `bytes 0-3/${bytes.length}`);
+  assert.equal(partial.headers.get('X-Playback-Revision'), null);
+  assert.deepEqual(Buffer.from(await partial.arrayBuffer()), bytes.subarray(0, 4));
+  await request('GET', audio, 400, { headers: { range: 'bytes=0-3,6-7' } });
+  await request('GET', audio, 400, { headers: { range: 'bytes=9007199254740992-' } });
+  const outOfRange = await request('GET', audio, 416, { headers: { range: `bytes=${bytes.length}-` } });
+  assert.equal(outOfRange.headers.get('content-range'), `bytes */${bytes.length}`);
+
+  const prefetched = await request('GET', next, 200);
+  const revision = prefetched.headers.get('X-Playback-Revision');
+  assert.match(revision ?? '', /^[0-9a-f]{64}$/);
+  assert.equal(Buffer.from(await prefetched.arrayBuffer()).toString('ascii', 0, 4), 'RIFF');
+
+  const progress = { sequence: 1, state: 'playing', position_sample: 0, played_ms: 0, intervals: [] };
+  const ack = await (await request('POST', activity, 200, jsonBody(progress))).json();
+  assert.deepEqual(ack, { ok: true, sequence: 1, expires_at: ack.expires_at });
+  assert.ok(Number.isInteger(ack.expires_at));
+  const finish = jsonBody({ ...progress, sequence: 2, state: 'ended' });
+  assert.deepEqual(await (await request('POST', activity, 200, finish)).json(), { ok: true, sequence: 2, completed: false });
+  const expired = await request('POST', activity, 409, finish);
+  assert.equal(expired.headers.get('X-Playback-Error'), 'session_expired');
+  assert.deepEqual(await expired.json(), { error: 'session_expired', code: 'session_expired' });
+  assert.deepEqual(await (await request('DELETE', session, 200)).json(), { ok: true });
+
+  const processState = await (await request('GET', process, 200)).json();
+  assert.deepEqual(processState, { state: 'open', process_generation: binding.process_generation });
+  const missing = await request('DELETE', process, 428);
+  assert.deepEqual(await missing.json(), { error: 'generation_required', code: 'generation_required' });
+  const changed = await request('DELETE', process, 412, { headers: { 'if-match': '"stale"' } });
+  assert.deepEqual(await changed.json(), { error: 'generation_changed', code: 'generation_changed' });
+  const closed = await request('DELETE', process, 200, { headers: { 'if-match': processState.process_generation } });
+  assert.deepEqual(await closed.json(), { ...processState, state: 'closed' });
+
+  const second = await request('POST', opening, 200, jsonBody({ ...createBody(), chapter_ordinal: 2 }));
+  const secondBinding = await second.json();
+  assert.equal(secondBinding.media_revision, revision);
+  ids.sessionId = secondBinding.sid;
+  await request('GET', next, 204);
+  assert.deepEqual(calls, synthesisCalls);
 });

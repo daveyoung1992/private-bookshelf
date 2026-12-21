@@ -115,6 +115,56 @@ describe('shared login lifecycle', () => {
     expect(fetchImpl).toHaveBeenCalledTimes(6);
   });
 
+  it('does not refresh or retry rejected playback telemetry', async () => {
+    saveSession(login);
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValueOnce(expired());
+    const api = new PrivateBookshelfApi({ host, session: loadSession, fetchImpl });
+    await expect(api.reportPlaybackQuality('book/id', {
+      quality_session_id: 'session', generation: 1, batch_seq: 1, content_version: 1, chapter_ordinal: 1,
+      mode: 'cast', state: 'playing', rate: 1, source: 'shared', played_ms: 1, observed_ms: 1, offset_ms: 0,
+      hits: 1, misses: 0, dropped: 0, events: [],
+    }, true)).rejects.toMatchObject({ status: 401 });
+    expect(fetchImpl).toHaveBeenCalledExactlyOnceWith(`${host.baseUrl}/api/books/book%2Fid/playback-quality/batches`,
+      expect.objectContaining({ method: 'POST', keepalive: true, cache: 'no-store', redirect: 'error' }));
+    expect(auth(fetchImpl.mock.calls[0]?.[1])).toBe('Bearer old');
+    expect(loadSession()).toEqual(login);
+  });
+
+  it('shares one pending rotation across speech, preparation, playback activity and reader requests', async () => {
+    saveSession({ ...login, accessExpiresAt: Date.now() - 1 });
+    const pending = Promise.withResolvers<Response>();
+    const fetchImpl = vi.fn<typeof fetch>(async (url, init) => {
+      const path = new URL(String(url)).pathname;
+      if (path === '/api/auth/refresh') return pending.promise;
+      if (auth(init) === 'Bearer old') return expired();
+      if (path === '/api/books') return books();
+      if (path.endsWith('/activity')) return Response.json({ ok: true });
+      if (path.endsWith('/prepare')) return Response.json({ ready: true, state: 'ready' });
+      return new Response('audio');
+    });
+    const api = new PrivateBookshelfApi({ host, session: loadSession, fetchImpl });
+    const dispatch = vi.fn();
+    const work = Promise.all([
+      api.speak({ text: '试读。', voiceId: 'voice' }, dispatch),
+      api.prepareBookCast('book', 1, new AbortController().signal),
+      api.postPlaybackActivity('sid', {
+        sequence: 1, state: 'playing', position_sample: 0, played_ms: 0, intervals: [], rate: 1,
+      }),
+      api.books(),
+    ]);
+    const paths = () => fetchImpl.mock.calls.map(([url]) => new URL(String(url)).pathname);
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(paths().sort()).toEqual(['/api/auth/refresh', '/api/books', '/api/playback-sessions/sid/activity']);
+    expect(dispatch).not.toHaveBeenCalled();
+    pending.resolve(rotation());
+    await work;
+    expect(paths().slice(3).sort()).toEqual([
+      '/api/books', '/api/books/book/cast/prepare', '/api/playback-sessions/sid/activity', '/api/tts/speak',
+    ]);
+    for (const [, init] of fetchImpl.mock.calls.slice(3)) expect(auth(init)).toBe('Bearer new');
+    expect(dispatch).toHaveBeenCalledOnce();
+  });
+
   it('renews a migrated login after a speech 401 and leaves the next POST to the user', async () => {
     saveHostConfig(host.baseUrl);
     localStorage.setItem(access, login.accessToken);

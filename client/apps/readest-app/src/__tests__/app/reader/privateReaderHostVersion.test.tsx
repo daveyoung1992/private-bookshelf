@@ -230,7 +230,8 @@ it('stops mismatched speech and keeps the authorized reader and chapter progress
     render(<ReaderHost />);
     const entry = await waitForBook();
     const bookKey = `${entry.book.hash}-view`;
-    const registered = await createPrivateBookshelfTTSClient({ bookKey });
+    const options = { bookKey, bookHash: entry.book.hash };
+    const registered = await createPrivateBookshelfTTSClient(options);
     const client = registered && getPrivateBookshelfTTSClient(registered);
     expect(client).toBeTruthy();
     const doc = new DOMParser().parseFromString('<p>正文</p>', 'text/html');
@@ -242,7 +243,7 @@ it('stops mismatched speech and keeps the authorized reader and chapter progress
     expect(stop).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ detail: { bookKey } }));
     expect(screen.getByRole('button', { name: '重新打开书籍' })).toBeTruthy();
     expect(privateReaderBooks.get(entry.book.hash)).toBe(entry);
-    expect(await createPrivateBookshelfTTSClient({ bookKey })).toBeNull();
+    expect(await createPrivateBookshelfTTSClient(options)).toBeNull();
     await act(async () => { entry.relocate(newCfi, 1, 'page'); await entry.flush(); });
     expect(JSON.parse(String(writes()[0]?.body))).toEqual({ chapter: 2, position: 0, cfi: null });
     expect(paths().filter(path => path === '/api/tts/speak')).toHaveLength(1);

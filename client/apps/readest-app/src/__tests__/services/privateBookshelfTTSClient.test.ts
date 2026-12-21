@@ -13,7 +13,6 @@ import {
   registerPrivateBookshelfBookIdResolver,
   unregisterPrivateBookshelfBookIdResolver,
   resolvePrivateBookshelfBookId,
-  useDefaultPrivateBookshelfTTSClient,
 } from '@/services/privateBookshelf/registerTTSClient';
 import { saveHostConfig } from '@/services/privateBookshelf/config';
 import { clearSession, loadSession, saveSession } from '@/services/privateBookshelf/session';
@@ -2310,7 +2309,7 @@ describe('Reader book hash -> server book id resolver', () => {
     expect(chunks.join('')).toBe(text);
   });
 
-  it('passes the resolved full server id to the factory, never the view key', async () => {
+  it('resolves only the explicit reader hash and passes the view key through unchanged', async () => {
     const created = { name: 'private-bookshelf' };
     const resolver = vi.fn((hash: string) =>
       hash === 'readerhash' ? 'server-book-123' : null,
@@ -2319,9 +2318,12 @@ describe('Reader book hash -> server book id resolver', () => {
     const factory = vi.fn().mockResolvedValue(created);
     registerPrivateBookshelfTTSClient(factory);
 
+    await createPrivateBookshelfTTSClient({ bookKey: 'readerhash-a1b2c3d' });
+    expect(resolver).not.toHaveBeenCalled();
+    expect(factory).toHaveBeenLastCalledWith({ bookKey: 'readerhash-a1b2c3d' });
     expect(await resolvePrivateBookshelfBookId('readerhash')).toBe('server-book-123');
     expect(await createPrivateBookshelfTTSClient({
-      bookKey: 'readerhash-a1b2c3d',
+      bookHash: 'readerhash', bookKey: 'readerhash-a1b2c3d',
     })).toBe(created);
     expect(factory).toHaveBeenCalledWith({
       bookKey: 'readerhash-a1b2c3d',
@@ -2344,6 +2346,20 @@ describe('Reader book hash -> server book id resolver', () => {
     unregisterPrivateBookshelfBookIdResolver();
     await createPrivateBookshelfTTSClient({ bookHash: 'readerhash' });
     expect(factory.mock.calls[1]?.[0]).not.toHaveProperty('bookId');
+    await createPrivateBookshelfTTSClient({ bookHash: 'readerhash', bookId: '   ' });
+    expect(factory.mock.calls[2]?.[0]).not.toHaveProperty('bookId');
+  });
+
+  it('discards stale book mappings when only the resolver changes', async () => {
+    const factory = vi.fn();
+    registerPrivateBookshelfTTSClient(factory);
+    const book = Promise.withResolvers<string>();
+    registerPrivateBookshelfBookIdResolver(() => book.promise);
+    const pending = createPrivateBookshelfTTSClient({ bookHash: 'readerhash' });
+    registerPrivateBookshelfBookIdResolver(() => 'replacement');
+    book.resolve('previous');
+    expect(await pending).toBeNull();
+    expect(factory).not.toHaveBeenCalled();
   });
 
   it('drops an old book resolution if the host changes while it is pending', async () => {
@@ -2374,7 +2390,7 @@ describe('Reader book hash -> server book id resolver', () => {
     expect(factory).not.toHaveBeenCalled();
   });
 
-  it.each(['rotate', 'switch', 'logout', 'host'])('checks the default client login before speech (%s)', async (change) => {
+  it.each(['rotate', 'switch', 'logout', 'host'])('checks the private client login before speech (%s)', async (change) => {
     saveHostConfig('https://shelf.example');
     const initial = saveSession({ accessToken: 'token-a', refreshToken: 'refresh-a' });
     const contentVersion = 'a'.repeat(64);
@@ -2397,11 +2413,9 @@ describe('Reader book hash -> server book id resolver', () => {
       }
       return new Response('not found', { status: 404 });
     }));
-    registerPrivateBookshelfBookIdResolver(() => 'server-book-123');
-    useDefaultPrivateBookshelfTTSClient();
-
-    const client = await createPrivateBookshelfTTSClient({ bookHash: 'readerhash', contentVersion });
-    expect(client).not.toBeNull();
+    const api = new PrivateBookshelfApi({ host: { baseUrl: 'https://shelf.example' }, session: loadSession });
+    const client = new PrivateBookshelfTTSClient(api, { bookId: 'server-book-123', contentVersion });
+    expect(await client.init()).toBe(true);
     expect(calls[0]?.auth).toBe('Bearer token-a');
 
     if (change === 'logout') clearSession();

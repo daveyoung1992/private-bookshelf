@@ -138,6 +138,9 @@ export class MockTtsProvider implements TtsProvider {
   }
 }
 
+type AzureOptions = { azureSpeechKey: string; azureSpeechRegion: string };
+type QwenOptions = { qwenUrl: string; qwenToken: string };
+
 /**
  * Real Azure Speech provider, adapted from TTS core's WS-based `synthesis.ts`
  * to the documented REST endpoint. The key and region are read ONLY from
@@ -145,9 +148,9 @@ export class MockTtsProvider implements TtsProvider {
  */
 export class AzureTtsProvider implements TtsProvider {
   readonly id = "azure";
-  private readonly config: Pick<Config, 'azureSpeechKey' | 'azureSpeechRegion'>;
+  private readonly config: AzureOptions;
 
-  constructor(config: Pick<Config, 'azureSpeechKey' | 'azureSpeechRegion'>) {
+  constructor(config: AzureOptions) {
     this.config = config;
   }
 
@@ -196,9 +199,9 @@ export class AzureTtsProvider implements TtsProvider {
 
 export class QwenTtsProvider implements TtsProvider {
   readonly id = 'qwen';
-  private readonly config: Pick<Config, 'qwenUrl' | 'qwenToken'>;
+  private readonly config: QwenOptions;
 
-  constructor(config: Pick<Config, 'qwenUrl' | 'qwenToken'>) {
+  constructor(config: QwenOptions) {
     this.config = config;
   }
 

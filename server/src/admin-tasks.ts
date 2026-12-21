@@ -1,5 +1,6 @@
 import type { ServerResponse } from 'node:http';
 import { readAdminInt } from './admin-query.ts';
+import { requireAdmin } from './routes/access.ts';
 import type { DatabaseSync } from 'node:sqlite';
 import type { AiJobs } from './analysis/ai-jobs.ts';
 import type { EpubImports } from './epub-imports.ts';
@@ -198,10 +199,7 @@ function readFilter<T extends string>(params: URLSearchParams, key: string, allo
 
 /** Called at GET /api/admin/tasks after the shared HTTP layer has authenticated the current session. */
 export function routeAdminTasks(ctx: RouteContext, json: (res: ServerResponse, status: number, value: unknown) => void): void {
-  if (!ctx.user || ctx.user.role !== 'admin') {
-    json(ctx.res, ctx.user ? 403 : 401, { error: ctx.user ? 'admin only' : 'authentication required' });
-    return;
-  }
+  const admin = requireAdmin(ctx);
   let query;
   try {
     query = {
@@ -214,7 +212,7 @@ export function routeAdminTasks(ctx: RouteContext, json: (res: ServerResponse, s
     json(ctx.res, 400, { error: 'invalid task filters' });
     return;
   }
-  const drafts = [...ctx.imports.taskSnapshots(ctx.user.id), ...ctx.epubImports.taskSnapshots(ctx.user.id)];
+  const drafts = [...ctx.imports.taskSnapshots(admin.id), ...ctx.epubImports.taskSnapshots(admin.id)];
   const rows = ctx.db.prepare(taskRows).all({ ...query, drafts: JSON.stringify(drafts), limit: query.limit + 1 }) as TaskRow[];
   json(ctx.res, 200, {
     tasks: rows.slice(0, query.limit).map((row) => publicTask(ctx, row)),

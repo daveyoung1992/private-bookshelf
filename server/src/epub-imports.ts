@@ -154,9 +154,9 @@ export class EpubImports {
     }));
   }
 
-  async upload(req: IncomingMessage, url: URL, admin: User) {
+  async upload(req: IncomingMessage, url: URL, admin: User, assertAdmin?: () => void) {
     const filename = importFilename(req, url, 'EPUB');
-    return this.prepare(admin, filename, (path) => stageImport(req, path, 'EPUB'));
+    return this.prepare(admin, filename, (path) => stageImport(req, path, 'EPUB'), assertAdmin);
   }
 
   canRevise(bookId: string): boolean {
@@ -171,7 +171,7 @@ export class EpubImports {
     }
   }
 
-  async revise(admin: User, bookId: string) {
+  async revise(admin: User, bookId: string, assertAdmin?: () => void) {
     const source = this.versionSource(bookId);
     if (!source) throw new ImportError(404, 'book not found');
     const rules = this.currentRules(source);
@@ -181,7 +181,7 @@ export class EpubImports {
         throw new ImportError(409, 'current EPUB is missing or damaged');
       }
       return original;
-    }, rules, { bookId, source });
+    }, assertAdmin, rules, { bookId, source });
   }
 
   async get(admin: User, id: string, chapter: string | null, rule?: string | null) {
@@ -213,7 +213,7 @@ export class EpubImports {
     }
   }
 
-  async update(admin: User, id: string, body: Record<string, unknown>) {
+  async update(admin: User, id: string, body: Record<string, unknown>, assertAdmin?: () => void) {
     const task = this.task(admin, id);
     let rules = task.rules;
     if (body.cleanup_rules !== undefined) {
@@ -230,15 +230,20 @@ export class EpubImports {
     const readerPath = join(task.directory, `reader-${revision}.epub`);
     try {
       const parsed = await this.tryCleanup(task, rules, ordinal, readerPath);
+      assertAdmin?.();
       if (!this.tasks.has(id)) throw new ImportError(404, 'import not found');
       if (task.base) this.checkBase(task.base);
+      const previousReaderPath = task.readerPath;
+      const update = { readerPath, parsed, rules, revision, traceOrdinal: ordinal };
+      const preview = this.preview({ ...task, ...update }, ordinal);
       recordAudit(this.db, {
         actor_id: admin.id, actor_username: admin.username, action: 'admin.epub.preview',
         target: id, outcome: parsed.cleanup?.error ? 'failure' : 'success', detail: `revision=${revision}`,
       });
-      await rm(task.readerPath, { force: true });
-      Object.assign(task, { readerPath, parsed, rules, revision, traceOrdinal: ordinal });
-      return this.preview(task, ordinal);
+      Object.assign(task, update);
+      // Draft removal will reclaim any old reader file left behind.
+      void rm(previousReaderPath, { force: true }).catch(() => {});
+      return preview;
     } catch (error) {
       if (error instanceof StaleEpubRevision) await this.remove(task);
       else await rm(readerPath, { force: true });
@@ -317,7 +322,7 @@ export class EpubImports {
 
   private async prepare(
     admin: User, filename: string, stage: (path: string) => Promise<{ size: number; sha256: string }>,
-    rules: CleanupRule[] = [], base?: RevisionBase,
+    assertAdmin?: () => void, rules: CleanupRule[] = [], base?: RevisionBase,
   ) {
     this.reserveSlot();
     let directory: string | undefined;
@@ -330,6 +335,7 @@ export class EpubImports {
       const { originals, ...parsed } = await previewInWorker({
         ...normalized, readerPath, rules, traceOrdinal: 1, includeOriginals: true,
       });
+      assertAdmin?.();
       if (!parsed.chapters.length) throw new ImportError(422, 'EPUB does not contain readable chapters');
       if (base) {
         this.checkBase(base);
@@ -475,11 +481,13 @@ export class EpubImports {
       summary: body.summary ?? parsed.summary, enabled: false,
     }, false);
     if (!input.title) throw new ImportError(400, 'title is required');
-    const original = await readFile(task.sourcePath);
+    const [original, { reader, readerHash }] = await Promise.all([readFile(task.sourcePath), this.readReader(task)]);
     if (digest(original) !== task.sha256) throw new ImportError(409, 'staged EPUB hash changed');
+    beforeCommit?.();
     queuePendingReadingFile(this.db, task.sha256);
+    queuePendingReadingFile(this.db, readerHash);
     const [originalHash, epubHash] = await Promise.all([
-      saveReadingFile(this.dbPath, original), this.saveReader(task),
+      saveReadingFile(this.dbPath, original), saveReadingFile(this.dbPath, reader),
     ]);
     const id = `book-${randomUUID()}`;
     const now = new Date().toISOString();
@@ -504,11 +512,11 @@ export class EpubImports {
     return this.receipt(book.id, book.title, book.enabled, 1);
   }
 
-  private async saveReader(task: Task): Promise<string> {
+  private async readReader(task: Task) {
     const reader = await readFile(task.readerPath).catch(() => null);
-    if (!reader || digest(reader) !== task.parsed.readerHash) throw new ImportError(409, 'staged reading EPUB is missing or damaged');
-    queuePendingReadingFile(this.db, task.parsed.readerHash);
-    return saveReadingFile(this.dbPath, reader);
+    const readerHash = task.parsed.readerHash;
+    if (!reader || !readerHash || digest(reader) !== readerHash) throw new ImportError(409, 'staged reading EPUB is missing or damaged');
+    return { reader, readerHash };
   }
 
   private async publishRevision(
@@ -524,10 +532,13 @@ export class EpubImports {
     if (!originalIntact || !readerIntact) {
       throw new ImportError(409, 'stored EPUB original or current reading file is damaged');
     }
-    this.checkBase(base);
-    const epubHash = await this.saveReader(task);
+    const { reader, readerHash } = await this.readReader(task);
     beforeCommit?.();
+    this.checkBase(base);
+    queuePendingReadingFile(this.db, readerHash);
+    const epubHash = await saveReadingFile(this.dbPath, reader);
     return withImmediateTransaction(this.db, () => {
+      beforeCommit?.();
       this.checkBase(base);
       if (!hasReadingFiles(this.dbPath, source.original_hash, epubHash)) throw new ImportError(409, 'reading files changed; retry confirmation');
       const book = getAdminBook(this.db, bookId)!;

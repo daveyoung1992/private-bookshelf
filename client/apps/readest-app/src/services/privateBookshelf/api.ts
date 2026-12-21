@@ -8,118 +8,46 @@
  *  - with `bookId`, the server enforces its shared book-permission gate first.
  */
 
-import { apiUrl, type HostConfig } from './config';
+import { createAdminChapterMedia } from './adminChapterMedia';
+import { createAdminRoleRecordings } from './adminRoleRecordings';
+import { createAdminLibraryApi, type AdminLibraryApi } from './apiAdminLibrary';
+import { createAdminTasksApi, type AdminTasksApi } from './apiAdminTasks';
+import { createAdminVoicesApi, type AdminVoicesApi } from './apiAdminVoices';
+import { ApiAuth, type ApiClientOptions } from './apiAuth';
+import { PlaybackApi, type PlaybackActivityInput, type PlaybackSessionCreateInput } from './apiPlayback';
 import { createReaderApi, type ReaderApi } from './apiReader';
-export type { ReadingProgress } from './apiReader';
-import type { QualityBatch, QualityQuery, QualityReport, QualitySection } from './qualityTypes';
-import { openProgressiveAudio } from './progressiveAudio';
-import { capturePlaybackDiagnosticEmitter } from './playbackQuality';
-import { clearSession, loadSession, saveSession, type Session } from './session';
-import { isRetryableStatus, isSafeToRetry, withRetry } from './retry';
-import { PCM_STREAM_FORMAT } from './types';
-import {
-  apiError, ApiError, PCM_STREAM_PATH, readAdminPreviewAudio, readBoundedWav, withRetryAfter,
-} from './apiTransport';
-export {
-  ApiError, MAX_VIRTUAL_AUDIO_BYTES, PCM_STREAM_PATH, VirtualAudioLimitError,
-  type AdminPreviewAudio,
-} from './apiTransport';
+import type { Request } from './apiRequest';
+import type { AdminPreviewAudio } from './apiTransport';
+import { TtsApi, type SpeakBookCastInput } from './apiTts';
+import type { QualityBatch, QualityQuery, QualitySection } from './qualityTypes';
 import type {
   Book, Capabilities, Chapter, ChapterRef,
   CleanupProfile, CleanupProfileInput,
   AiAccount, AiAccountConfig, AiAccountConfigInput, AiCatalogAccount, AiCharacter, AiJob, AiJobAction, AiModelInput, AiProbe, AiResult, AiRevision, AiRevisionEntry, AiSettings, AiUsageCall, AiUsageCallsPage,
-  BookCastActivity, BookCastAdmin, BookCastAvailability, BookCastBindingInput, BookCastDraftInput, BookCastPlan, BookCastPlanInput, BookCastRangeInput,
+  BookCastActivity, BookCastAdmin, BookCastBindingInput, BookCastDraftInput, BookCastPlanInput,
   EpubImportPreview, ImportedBook, ProviderUsageConfig, ProviderUsageConfigInput, ProviderUsageSnapshot,
-  PublicUser, SpeakOptions, SpeechPlan, SpeechPlanInput, TxtCleanupRule, TxtImportPreview, TxtPreviewSettings, Voice,
-  VirtualPart,
+  SpeakOptions, SpeechPlanInput, TxtCleanupRule, TxtImportPreview, TxtPreviewSettings,
 } from './types';
+
+export type { ApiClientOptions } from './apiAuth';
+export type { PlaybackProcessState, PlaybackSessionCreateInput, PlaybackSessionCreateResponse } from './apiPlayback';
+export type { ReadingProgress } from './apiReader';
+export { abortableDelay, type BookCastPreparation } from './apiTts';
+export {
+  ApiError, MAX_VIRTUAL_AUDIO_BYTES, PCM_STREAM_PATH, VirtualAudioLimitError,
+  type AdminPreviewAudio,
+} from './apiTransport';
 
 const privateApiModules = Symbol('private-bookshelf-api-modules');
 type PrivateApiModules = ReaderApi & AdminTasksApi & AdminVoicesApi & AdminLibraryApi;
 
-export type ApiClientOptions = {
-  host: HostConfig;
-  session: () => Session | null;
-  onSessionRefreshed?: (session: Session) => void;
-  fetchImpl?: typeof fetch;
-};
-
-export function abortableDelay(ms: number, signal: AbortSignal): Promise<void> {
-  return new Promise((resolve, reject) => {
-    signal.throwIfAborted();
-    const onAbort = () => { clearTimeout(timer); reject(signal.reason); };
-    const timer = setTimeout(() => { signal.removeEventListener('abort', onAbort); resolve(); }, ms);
-    signal.addEventListener('abort', onAbort, { once: true });
-  });
-}
-
-export type PlaybackSessionCreateInput = {
-  playback_id: string; request_id: string; chapter_ordinal: number; content_version: number;
-  reader_version: string; cast_revision_id: string; source: 'heading' | 'text'; offset: number;
-  plan_revision_id?: string; manifest_id?: string;
-};
-export type PlaybackSessionCreateResponse = {
-  delivery_id?: string;
-  mode: string; reason?: string; sid?: string; process_generation?: string; duration_ms?: number; start_position_ms?: number;
-  media_revision?: string;
-  playback_id?: string; book_id?: string; chapter_ordinal?: number; content_version?: number; cast_revision_id?: string;
-  plan_revision_id?: string; manifest_id?: string;
-};
-export type PlaybackProcessState = { state: string; process_generation: string };
-export type BookCastPreparation = { ready: boolean; state: 'ready' | 'preparing' | 'unavailable' };
-
-async function readBookCastPreparation(response: Response): Promise<BookCastPreparation> {
-  const result: BookCastPreparation | null = await response.json().catch(() => null);
-  if (!result || !['ready', 'preparing', 'unavailable'].includes(result.state) ||
-      result.ready !== (result.state === 'ready')) {
-    throw new ApiError(502, 'invalid cast preparation response');
-  }
-  return result;
-}
-
-function speechBody(options: SpeakOptions): Record<string, unknown> {
-  const body: Record<string, unknown> = {
-    ...(options.anchor ? {
-      chapter_ordinal: options.anchor.chapter_ordinal,
-      source: options.anchor.source,
-      start: options.anchor.start,
-      end: options.anchor.end,
-      ...(options.anchor.playback_id !== undefined ? {
-        playback_id: options.anchor.playback_id,
-        plan_revision_id: options.anchor.plan_revision_id,
-      } : {}),
-    } : { text: options.text }),
-    voice_id: options.voiceId,
-    rate: options.rate ?? 1,
-  };
-  if (options.bookId) body['book_id'] = options.bookId;
-  if (options.contentVersion) body['content_version'] = options.contentVersion;
-  return body;
-}
-
-type SessionResponse = { access_token: string; refresh_token: string; access_expires_in_ms?: number };
-
-function sessionFromResponse(body: SessionResponse, loginId?: string): Session {
-  return {
-    accessToken: body.access_token,
-    refreshToken: body.refresh_token,
-    loginId,
-    accessExpiresAt: typeof body.access_expires_in_ms === 'number'
-      ? Date.now() + body.access_expires_in_ms : undefined,
-  };
-}
-
-import type { AdminPreviewAudio } from './apiTransport';
-import { createAdminTasksApi, type AdminTasksApi } from './apiAdminTasks';
-import { createAdminVoicesApi, type AdminVoicesApi } from './apiAdminVoices';
-import { createAdminLibraryApi, type AdminLibraryApi } from './apiAdminLibrary';
-import type { Request } from './apiRequest';
-import { createAdminChapterMedia } from './adminChapterMedia';
-import { createAdminRoleRecordings } from './adminRoleRecordings';
-
 export class PrivateBookshelfApi {
-  readonly adminChapterMedia = createAdminChapterMedia(this.request.bind(this));
-  readonly adminRoleRecordings = createAdminRoleRecordings(this.request.bind(this));
+  private readonly auth: ApiAuth;
+  private readonly playback: PlaybackApi;
+  private readonly tts: TtsApi;
+  private readonly request: Request;
+  readonly adminChapterMedia: ReturnType<typeof createAdminChapterMedia>;
+  readonly adminRoleRecordings: ReturnType<typeof createAdminRoleRecordings>;
   declare bookContentVersion: ReaderApi['bookContentVersion'];
   declare openBook: ReaderApi['openBook'];
   declare resumeBook: ReaderApi['resumeBook'];
@@ -159,7 +87,6 @@ export class PrivateBookshelfApi {
   declare adminCreateVoiceTag: AdminVoicesApi['adminCreateVoiceTag'];
   declare adminUpdateVoiceTag: AdminVoicesApi['adminUpdateVoiceTag'];
   declare adminSaveVoiceTagBindings: AdminVoicesApi['adminSaveVoiceTagBindings'];
-  declare adminTtsPreview: AdminVoicesApi['adminTtsPreview'];
   declare adminTtsImpact: AdminVoicesApi['adminTtsImpact'];
   declare adminBookContent: AdminLibraryApi['adminBookContent'];
   declare adminCurrentBookFile: AdminLibraryApi['adminCurrentBookFile'];
@@ -187,231 +114,33 @@ export class PrivateBookshelfApi {
   declare adminUsers: AdminLibraryApi['adminUsers'];
   declare adminCreateUser: AdminLibraryApi['adminCreateUser'];
   declare adminUpdateUser: AdminLibraryApi['adminUpdateUser'];
-  private readonly host: HostConfig;
-  private readonly readSession: () => Session | null;
-  private loginId?: string;
-  private stored: boolean;
-  private readonly onSessionRefreshed?: (session: Session) => void;
-  private readonly fetchImpl: typeof fetch;
-  private refreshInFlight?: Promise<Session | null>;
 
   constructor(options: ApiClientOptions) {
-    this.host = options.host;
-    this.readSession = options.session;
-    this.stored = options.session === loadSession;
-    this.getSession();
-    this.onSessionRefreshed = options.onSessionRefreshed;
-    this.fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
-    const request = this.request.bind(this);
+    this.auth = new ApiAuth(options);
+    this.playback = new PlaybackApi(this.auth);
+    this.tts = new TtsApi(this.auth);
+    const request = this.auth.request.bind(this.auth);
+    this.request = request;
+    this.adminChapterMedia = createAdminChapterMedia(request);
+    this.adminRoleRecordings = createAdminRoleRecordings(request);
     const modules = Object.assign(
-      createReaderApi({ host: this.host, request }), createAdminTasksApi(request),
+      createReaderApi({ host: this.auth.host, request }), createAdminTasksApi(request),
       createAdminVoicesApi(request), createAdminLibraryApi(request),
     );
     Object.defineProperty(this, privateApiModules, { value: modules, enumerable: false });
   }
 
-  // Bind at construction or on the first login, never on subsequent account switches.
-  private getSession(): Session | null {
-    const own = this.readSession();
-    if (!own || (this.loginId && own.loginId !== this.loginId)) return null;
-    if (!this.loginId && own.loginId) {
-      this.loginId = own.loginId;
-      // A view may supply a snapshot. Once bound to storage, never fall back to it.
-      this.stored ||= !!own.baseUrl || !!loadSession();
-    }
-    if (own.baseUrl && own.baseUrl !== this.host.baseUrl) return null;
-    return this.stored && this.readSession !== loadSession ? this.storedSession() : own;
-  }
-
-  private storedSession() {
-    const current = loadSession();
-    return current && current.loginId === this.loginId &&
-      (!current.baseUrl || current.baseUrl === this.host.baseUrl) ? current : null;
-  }
-
-  /** Run playback work only when this login has a stable cross-tab lock identity. */
-  async withPlaybackLock<T>(key: string, work: (loginId: string) => Promise<T>): Promise<T | null> {
-    const session = this.getSession();
-    const locks = typeof navigator === 'undefined' ? undefined : navigator.locks;
-    if (!session?.loginId || !locks || typeof locks.request !== 'function') return null;
-    const loginId = session.loginId;
-    return await locks.request(`private-bookshelf:playback:${this.host.baseUrl}:${loginId}:${key}`, async () => {
-      if (this.getSession()?.loginId !== loginId) return null;
-      return await work(loginId);
-    });
-  }
-
-  playbackLoginId(): string | null {
-    const id = this.getSession()?.loginId;
-    return typeof id === 'string' && id.length > 0 ? id : null;
-  }
-
-  private async request<T>(
-    path: string,
-    init: RequestInit = {},
-    authenticated = true,
-    retried = false,
-    query: Record<string, string | undefined> = {},
-    decode: (response: Response) => Promise<T> = (response) => response.json(),
-  ): Promise<T> {
-    const headers = new Headers(init.headers);
-    if (init.body !== undefined && !headers.has('content-type')) {
-      headers.set('content-type', 'application/json');
-    }
-    let session: Session | null = null;
-    const url = apiUrl(this.host, path, query);
-    // `withRetry` sees the status by translating a retryable response into a
-    // temporary ApiError; non-retryable responses pass straight through.
-    const send = async (): Promise<Response> => {
-      session = authenticated ? this.getSession() : null;
-      if (authenticated && !session && (this.loginId || this.stored ||
-        path === '/api/admin/tts/tags' || path === '/api/admin/tts/tags/bindings')) {
-        throw new ApiError(401, '请重新登录');
-      }
-      if (session) headers.set('authorization', `Bearer ${session.accessToken}`);
-      const attemptResponse = await this.fetchImpl(url, { ...init, headers });
-      if (isRetryableStatus(attemptResponse.status) && isSafeToRetry(init.method, path)) {
-        throw new ApiError(attemptResponse.status, 'retryable');
-      }
-      return attemptResponse;
-    };
-    let response: Response;
-    try {
-      response = await withRetry(send, {
-        path, method: init.method,
-        getStatus: (error) => (error instanceof ApiError ? error.status : null),
-        signal: init.signal ?? undefined,
-      });
-    } catch (error) {
-      if (error instanceof ApiError) {
-        // All retries exhausted: return the last response-like status so the
-        // caller gets a normal HTTP error path below.
-        response = new Response(null, { status: error.status });
-      } else {
-        throw error;
-      }
-    }
-
-    if (response.status === 401 && authenticated && !retried && session) {
-      const refreshed = await this.refresh(session);
-      if (refreshed) return this.request<T>(path, init, authenticated, true, query, decode);
-    }
-    if (!response.ok) {
-      // Server errors are deliberately generic; never surface upstream detail.
-      throw await apiError(response, 'request failed', path);
-    }
-    return decode(response);
-  }
-
-  private async refresh(session: Session): Promise<Session | null> {
-    if (!this.refreshInFlight) {
-      const renew = async () => {
-        const latest = this.getSession();
-        if (!latest || latest.loginId !== session.loginId) return null;
-        if (latest.refreshToken !== session.refreshToken) return latest.loginId ? latest : null;
-        return this.rotate(latest);
-      };
-      const locks = typeof navigator === 'undefined' ? undefined : navigator.locks;
-      const pending = locks && session.loginId
-        ? locks.request(`private-bookshelf:refresh:${this.host.baseUrl}:${session.loginId}`, renew)
-        : renew();
-      this.refreshInFlight = pending.then((result) => result).finally(() => {
-        this.refreshInFlight = undefined;
-      });
-    }
-    const renewed = await this.refreshInFlight;
-    return renewed && this.getSession()?.refreshToken === renewed.refreshToken ? renewed : null;
-  }
-
-  private async rotate(session: Session): Promise<Session | null> {
-    const response = await this.fetchImpl(apiUrl(this.host, '/api/auth/refresh'), {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ refresh_token: session.refreshToken }),
-    });
-    const body: SessionResponse | null = response.ok ? await response.json().catch(() => null) : null;
-    // The view may have closed during rotation. Only the original login and
-    // exact token generation may be replaced or cleared.
-    const current = this.stored ? this.storedSession() : this.getSession();
-    if (current?.refreshToken !== session.refreshToken || current.loginId !== session.loginId) return null;
-    if (typeof body?.access_token !== 'string' || !body.access_token ||
-        typeof body.refresh_token !== 'string' || !body.refresh_token) {
-      if (this.stored && (response.ok || response.status === 401 || response.status === 403)) clearSession();
-      return null;
-    }
-    const updated = sessionFromResponse(body, session.loginId);
-    if (this.stored) {
-      try { saveSession({ ...updated, baseUrl: current.baseUrl }); }
-      catch {
-        // The old refresh token was consumed. Never retry it or retain a second copy.
-        if (this.storedSession()?.refreshToken === session.refreshToken) clearSession();
-        throw new ApiError(401, '登录已失效，请重新登录。');
-      }
-    }
-    try { this.onSessionRefreshed?.(updated); }
-    catch (error) { if (!this.stored) throw error; }
-    return updated;
-  }
-
-  async logout(): Promise<void> {
-    const session = this.getSession();
-    if (!session) return;
-    // Invalidate all local clients immediately, before a later login can take over.
-    if (this.stored) clearSession();
-    await this.fetchImpl(apiUrl(this.host, '/api/auth/logout'), {
-      method: 'POST', redirect: 'error',
-      headers: { 'content-type': 'application/json', authorization: `Bearer ${session.accessToken}` },
-      body: JSON.stringify({ refresh_token: session.refreshToken }),
-    }).catch(() => undefined);
-  }
-
-  /** Public; also the AGPL §13 source entry the settings UI must display. */
-  /** Telemetry must never refresh a login, retry a POST, or expose a bearer in a URL. */
-  async reportPlaybackQuality(bookId: string, batch: QualityBatch, keepalive = false): Promise<void> {
-    const session = this.getSession();
-    if (!session) return;
-    const body = JSON.stringify(batch);
-    if (new TextEncoder().encode(body).byteLength > 16 * 1024) throw new Error('quality batch too large');
-    const response = await this.fetchImpl(apiUrl(this.host, `/api/books/${encodeURIComponent(bookId)}/playback-quality/batches`), {
-      method: 'POST', redirect: 'error', cache: 'no-store', keepalive, signal: AbortSignal.timeout(5000),
-      headers: { 'content-type': 'application/json', authorization: `Bearer ${session.accessToken}` }, body,
-    });
-    if (!response.ok) throw new ApiError(response.status, 'quality report unavailable');
-  }
-
-  adminPlaybackQuality(section: QualitySection, query: QualityQuery = {}, id?: string): Promise<QualityReport> {
-    const params = Object.fromEntries(Object.entries(query).filter(([, value]) => value !== undefined && value !== '')
-      .map(([key, value]) => [key, String(value)]));
-    const suffix = id ? '/' + encodeURIComponent(id) : '';
-    return this.request(`/api/admin/playback-quality/${section}${suffix}`, { cache: 'no-store' }, true, false, params);
-  }
-
-  adminMarkPlaybackIncidentReviewed(id: string): Promise<{ reviewed_at: string }> {
-    return this.request(`/api/admin/playback-quality/incidents/${encodeURIComponent(id)}`, {
-      method: 'PUT', cache: 'no-store', redirect: 'error', body: JSON.stringify({ reviewed: true }),
-    });
-  }
-
+  /** Public AGPL §13 source entry displayed in settings. */
   capabilities(): Promise<Capabilities> {
     return this.request<Capabilities>('/api/capabilities', {}, false);
   }
 
-  async login(username: string, password: string): Promise<{ session: Session; user: PublicUser }> {
-    const response = await this.fetchImpl(apiUrl(this.host, '/api/auth/login'), {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ username, password }),
-    });
-    if (!response.ok) {
-      throw withRetryAfter(await apiError(response, 'login failed', '/api/auth/login'), response);
-    }
-    const body = (await response.json()) as {
-      user: PublicUser;
-    } & SessionResponse;
-    return {
-      session: sessionFromResponse(body, globalThis.crypto?.randomUUID?.()),
-      user: body.user,
-    };
+  login(username: string, password: string) {
+    return this.auth.login(username, password);
+  }
+
+  logout() {
+    return this.auth.logout();
   }
 
   async books(): Promise<Book[]> {
@@ -434,88 +163,100 @@ export class PrivateBookshelfApi {
     )).chapter;
   }
 
-  async voices(filters: { lang?: string; gender?: string; provider?: string } = {}): Promise<Voice[]> {
-    // Query values are explicit filter fields only; no endpoint, key or token
-    // can enter a request through this path.
-    return (await this.request<{ voices: Voice[] }>('/api/voices', {}, true, false, filters)).voices;
+  withPlaybackLock<T>(key: string, work: (loginId: string) => Promise<T>) {
+    return this.playback.withPlaybackLock(key, work);
   }
 
-  /** Returns audio bytes + content type. Never returns provider internals. */
-  speak(options: SpeakOptions, onDispatch?: () => void): Promise<{ audio: ArrayBuffer; contentType: string; provider?: string }> {
-    const body = speechBody(options);
-    if (options.segmentId) body['segment_id'] = options.segmentId;
-    return this.synthesize('/api/tts/speak', body, options.signal, onDispatch);
+  playbackLoginId(): string | null {
+    return this.playback.playbackLoginId();
   }
 
-  planSpeech(bookId: string, input: SpeechPlanInput, signal: AbortSignal): Promise<SpeechPlan> {
-    const { content_version, playback_id, chapter_ordinal, source, start, end, voice_id, mode, plan_revision_id } = input;
-    return this.request(`/api/books/${encodeURIComponent(bookId)}/speech-plan`, {
-      method: 'POST', signal, body: JSON.stringify({
-        content_version, playback_id, chapter_ordinal, source, start, end, voice_id, mode, plan_revision_id,
-      }),
-    });
+  reportPlaybackQuality(bookId: string, batch: QualityBatch, keepalive = false) {
+    return this.playback.reportPlaybackQuality(bookId, batch, keepalive);
   }
 
-  async streamSpeech(options: SpeakOptions): Promise<ReadableStream<Uint8Array> & { deliveryId?: string }> {
-    const response = await this.synthesisResponse(PCM_STREAM_PATH, speechBody(options), options.signal);
-    const contentType = response.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase();
-    if (!response.body || contentType !== 'application/octet-stream' ||
-      response.headers.get('x-pbs-audio-format') !== PCM_STREAM_FORMAT) {
-      void response.body?.cancel().catch(() => undefined);
-      throw new Error('invalid PCM stream response');
-    }
-    const deliveryId = response.headers.get('x-pbs-delivery-id');
-    if (deliveryId && Object.isExtensible(response.body)) Object.assign(response.body, { deliveryId });
-    return response.body;
+  adminPlaybackQuality(section: QualitySection, query: QualityQuery = {}, id?: string) {
+    return this.playback.adminPlaybackQuality(section, query, id);
   }
 
-  private async synthesisResponse(path: string, body: Record<string, unknown>, signal?: AbortSignal, onDispatch?: () => void) {
-    let session = this.getSession();
-    if (session?.accessExpiresAt && session.accessExpiresAt - Date.now() < 5000) {
-      session = await this.refresh(session);
-    }
-    if (!session) throw new ApiError(401, 'authentication required');
-    signal?.throwIfAborted();
-    onDispatch?.();
-    const response = await this.fetchImpl(apiUrl(this.host, path), {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        authorization: `Bearer ${session.accessToken}`,
-      },
-      body: JSON.stringify(body),
-      signal,
-      redirect: 'error',
-    });
-    if (!response.ok) {
-      const error = withRetryAfter(await apiError(response, 'synthesis failed', path), response);
-      // Legacy sessions lack an expiry. Renew for the next manual attempt only.
-      if (response.status === 401 && this.stored && session.accessExpiresAt === undefined) {
-        await this.refresh(session).catch(() => null);
-      }
-      error.deliveryId = response.headers.get('x-pbs-delivery-id') ?? undefined;
-      throw error;
-    }
-    return response;
+  adminMarkPlaybackIncidentReviewed(id: string) {
+    return this.playback.adminMarkPlaybackIncidentReviewed(id);
   }
 
-  private async synthesize(path: string, body: Record<string, unknown>, signal?: AbortSignal, onDispatch?: () => void) {
-    return this.audioResult(await this.synthesisResponse(path, body, signal, onDispatch));
+  createPlaybackSession(bookId: string, input: PlaybackSessionCreateInput, signal: AbortSignal) {
+    return this.playback.createPlaybackSession(bookId, input, signal);
   }
 
-  private async audioResult(response: Response) {
-    const provider = response.headers.get('x-tts-provider');
-    const localRate = response.headers.get('x-pbs-audio-rate') === 'client';
-    const audioSource = response.headers.get('x-pbs-audio-source');
-    const deliveryId = response.headers.get('x-pbs-delivery-id');
-    return {
-      ...(deliveryId ? { deliveryId } : {}),
-      audio: await response.arrayBuffer(),
-      contentType: response.headers.get('content-type') ?? 'application/octet-stream',
-      ...(provider ? { provider } : {}),
-      ...(localRate ? { localRate } : {}),
-      ...(audioSource === 'shared' || audioSource === 'live' ? { cacheHit: audioSource === 'shared' } : {}),
-    };
+  playbackTimeline(sid: string, cursor: number | undefined, signal: AbortSignal) {
+    return this.playback.playbackTimeline(sid, cursor, signal);
+  }
+
+  playbackSource(sid: string, size: number, signal: AbortSignal) {
+    return this.playback.playbackSource(sid, size, signal, this);
+  }
+
+  playbackAudio(sid: string, signal: AbortSignal) {
+    return this.playback.playbackAudio(sid, signal);
+  }
+
+  nextChapterAudio(sid: string, signal: AbortSignal) {
+    return this.playback.nextChapterAudio(sid, signal);
+  }
+
+  postPlaybackActivity(sid: string, input: PlaybackActivityInput, signal?: AbortSignal) {
+    return this.playback.postPlaybackActivity(sid, input, signal);
+  }
+
+  deletePlaybackSession(sid: string, signal?: AbortSignal) {
+    return this.playback.deletePlaybackSession(sid, signal);
+  }
+
+  playbackProcessState(bookId: string, playbackId: string, signal?: AbortSignal) {
+    return this.playback.playbackProcessState(bookId, playbackId, signal);
+  }
+
+  closePlaybackProcess(bookId: string, playbackId: string, generation: string, signal?: AbortSignal) {
+    return this.playback.closePlaybackProcess(bookId, playbackId, generation, signal);
+  }
+
+  updateBookCastActivity(bookId: string, input: BookCastActivity, signal: AbortSignal) {
+    return this.playback.updateBookCastActivity(bookId, input, signal);
+  }
+
+  voices(filters: { lang?: string; gender?: string; provider?: string } = {}) {
+    return this.tts.voices(filters);
+  }
+
+  speak(options: SpeakOptions, onDispatch?: () => void) {
+    return this.tts.speak(options, onDispatch);
+  }
+
+  planSpeech(bookId: string, input: SpeechPlanInput, signal: AbortSignal) {
+    return this.tts.planSpeech(bookId, input, signal);
+  }
+
+  streamSpeech(options: SpeakOptions) {
+    return this.tts.streamSpeech(options);
+  }
+
+  bookCast(bookId: string, signal?: AbortSignal) {
+    return this.tts.bookCast(bookId, signal);
+  }
+
+  prepareBookCast(bookId: string, chapter: number, signal: AbortSignal) {
+    return this.tts.prepareBookCast(bookId, chapter, signal);
+  }
+
+  bookCastPreparationStatus(bookId: string, chapter: number, signal: AbortSignal) {
+    return this.tts.bookCastPreparationStatus(bookId, chapter, signal);
+  }
+
+  planBookCast(bookId: string, input: BookCastPlanInput, signal: AbortSignal) {
+    return this.tts.planBookCast(bookId, input, signal);
+  }
+
+  speakBookCast(bookId: string, input: SpeakBookCastInput, signal: AbortSignal, onDispatch?: () => void) {
+    return this.tts.speakBookCast(bookId, input, signal, onDispatch);
   }
 
   // --- Admin-only management (original requirements 1 & 2) -----------------
@@ -754,231 +495,12 @@ export class PrivateBookshelfApi {
     })).revision;
   }
 
-  bookCast(bookId: string, signal?: AbortSignal): Promise<BookCastAvailability> {
-    return this.request(`/api/books/${encodeURIComponent(bookId)}/book-cast`, { signal, cache: 'no-store' });
-  }
-
-  async prepareBookCast(bookId: string, chapter: number, signal: AbortSignal): Promise<BookCastPreparation> {
-    // Renew before dispatch if needed. An ambiguous POST must never be resent,
-    // including after an authentication error.
-    signal.throwIfAborted();
-    let session = this.getSession();
-    if (session?.accessExpiresAt && session.accessExpiresAt - Date.now() < 5000) session = await this.refresh(session);
-    if (!session) throw new ApiError(401, 'authentication required');
-    signal.throwIfAborted();
-    return this.request(`/api/books/${encodeURIComponent(bookId)}/cast/prepare`, {
-      method: 'POST', body: JSON.stringify({ chapter_ordinal: chapter }), signal, cache: 'no-store', redirect: 'error',
-    }, true, true, {}, readBookCastPreparation);
-  }
-
-  async bookCastPreparationStatus(bookId: string, chapter: number, signal: AbortSignal): Promise<BookCastPreparation> {
-    signal.throwIfAborted();
-    if (!this.getSession()) throw new ApiError(401, 'authentication required');
-    return this.request(`/api/books/${encodeURIComponent(bookId)}/cast/prepare`, {
-      method: 'GET', signal, cache: 'no-store', redirect: 'error',
-    }, true, false, { chapter_ordinal: String(chapter) }, readBookCastPreparation);
-  }
-
-  planBookCast(bookId: string, input: BookCastPlanInput, signal: AbortSignal): Promise<BookCastPlan> {
-    return this.request(`/api/books/${encodeURIComponent(bookId)}/book-cast/plan`, {
-      method: 'POST', body: JSON.stringify(input), signal,
-    });
-  }
-
-  createPlaybackSession(bookId: string, input: PlaybackSessionCreateInput, signal: AbortSignal): Promise<PlaybackSessionCreateResponse> {
-    return this.request(`/api/books/${encodeURIComponent(bookId)}/playback-sessions`, {
-      method: 'POST', body: JSON.stringify(input), signal, cache: 'no-store', redirect: 'error',
-    });
-  }
-
-  playbackTimeline(sid: string, cursor: number | undefined, signal: AbortSignal): Promise<{
-    parts: VirtualPart[]; next_cursor: number | null;
-  }> {
-    return this.request(`/api/playback-sessions/${encodeURIComponent(sid)}/timeline`, {
-      signal, cache: 'no-store', redirect: 'error',
-    }, true, false, { cursor: cursor === undefined ? undefined : String(cursor) });
-  }
-
-  async playbackSource(sid: string, size: number, signal: AbortSignal) {
-    const login = this.playbackLoginId();
-    const fetchBlob = async (request: AbortSignal) => {
-      if (login !== this.playbackLoginId()) throw new Error('登录状态已变化。');
-      const audio = await this.playbackAudio(sid, request);
-      if (login !== this.playbackLoginId() || audio.size !== size) throw new Error('章节音频长度与时间轴不一致。');
-      return audio;
-    };
-    if (login && typeof location !== 'undefined' && this.host.baseUrl === location.origin) {
-      const stream = await openProgressiveAudio(sid, size, signal, async refresh => {
-        if (login !== this.playbackLoginId()) return;
-        if (refresh) {
-          // Only the page's normal API client can refresh a login. A stale chapter cannot bind another login.
-          await this.request(`/api/playback-sessions/${encodeURIComponent(sid)}`, {
-            cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(4500),
-          });
-        }
-        const current = this.getSession();
-        return current?.loginId === login ? current.accessToken : undefined;
-      }, fetchBlob);
-      if (stream) return stream;
-    }
-    return fetchBlob(signal);
-  }
-
-  playbackAudio(sid: string, signal: AbortSignal): Promise<Blob> {
-    return this.request(`/api/playback-sessions/${encodeURIComponent(sid)}/audio`, {
-      signal, cache: 'no-store', redirect: 'error',
-    }, true, false, {}, readBoundedWav);
-  }
-
-  nextChapterAudio(sid: string, signal: AbortSignal): Promise<{ revision: string; audio: Blob } | null> {
-    return this.request(`/api/playback-sessions/${encodeURIComponent(sid)}/next-audio`, {
-      signal, cache: 'no-store', redirect: 'error',
-    }, true, false, {}, async response => {
-      if (response.status === 204) return null;
-      const revision = response.headers.get('X-Playback-Revision');
-      if (!revision) {
-        await response.body?.cancel();
-        return null;
-      }
-      return { revision, audio: await readBoundedWav(response) };
-    });
-  }
-
-  async postPlaybackActivity(sid: string, input: {
-    sequence: number; state: 'playing' | 'paused' | 'completed' | 'ended';
-    position_sample: number; played_ms: number; intervals: number[][]; rate: number;
-  }, signal?: AbortSignal): Promise<{ ok: true; sequence?: number; expires_at?: number; completed?: boolean }> {
-    // The generic request helper discards Retry-After on errors. Only a rejected
-    // credential can be refreshed here, never replay an uncertain delivery.
-    const path = `/api/playback-sessions/${encodeURIComponent(sid)}/activity`;
-    const session = this.getSession();
-    if (!session) throw new ApiError(401, 'authentication required');
-    const send = (current: Session) => {
-      signal?.throwIfAborted();
-      if (current.loginId !== session.loginId || this.getSession()?.loginId !== session.loginId) {
-        throw new ApiError(401, 'login changed');
-      }
-      return this.fetchImpl(apiUrl(this.host, path), {
-        method: 'POST', body: JSON.stringify(input), signal, cache: 'no-store', redirect: 'error',
-        headers: { 'content-type': 'application/json', authorization: `Bearer ${current.accessToken}` },
-      });
-    };
-    let response = await send(session);
-    if (response.status === 401) {
-      const refreshed = await this.refresh(session);
-      if (refreshed) response = await send(refreshed);
-    }
-    if (!response.ok) {
-      // A stalled error body must not turn a known denial into an ambiguous timeout.
-      const code = response.status === 409 ? response.headers.get('X-Playback-Error') : null;
-      const error = new ApiError(response.status, 'activity failed', code && /^[a-z_]{1,40}$/.test(code) ? code : undefined);
-      void response.body?.cancel().catch(() => undefined);
-      const retry = response.headers.get('retry-after')?.trim();
-      if (retry) {
-        const at = /^\d+$/.test(retry) ? Date.now() + Number(retry) * 1000 : Date.parse(retry);
-        if (Number.isSafeInteger(at)) error.retryAtMs = at;
-      }
-      throw error;
-    }
-    return response.json();
-  }
-
-  async deletePlaybackSession(sid: string, signal?: AbortSignal): Promise<void> {
-    await this.request(`/api/playback-sessions/${encodeURIComponent(sid)}`, {
-      method: 'DELETE', signal, cache: 'no-store', redirect: 'error',
-    });
-  }
-
-  playbackProcessState(bookId: string, playbackId: string, signal?: AbortSignal): Promise<PlaybackProcessState> {
-    return this.request(`/api/books/${encodeURIComponent(bookId)}/listening-processes/${encodeURIComponent(playbackId)}`, {
-      signal, cache: 'no-store', redirect: 'error',
-    });
-  }
-
-  async closePlaybackProcess(bookId: string, playbackId: string, generation: string, signal?: AbortSignal): Promise<void> {
-    await this.request(`/api/books/${encodeURIComponent(bookId)}/listening-processes/${encodeURIComponent(playbackId)}`, {
-      method: 'DELETE', headers: { 'if-match': generation }, signal, cache: 'no-store', redirect: 'error',
-    });
-  }
-
-  async updateBookCastActivity(bookId: string, input: BookCastActivity, signal: AbortSignal): Promise<void> {
-    await this.request(`/api/books/${encodeURIComponent(bookId)}/book-cast/activity`, {
-      method: 'POST', body: JSON.stringify(input), signal,
-    });
-  }
-
-  async speakBookCast(bookId: string, input: BookCastRangeInput & {
-    cast_revision_id: string; playback_id: string; sentence_start: number; rate: number;
-  }, signal: AbortSignal, onDispatch?: () => void) {
-    const { content_version, chapter_ordinal, source, start, end, cast_revision_id, playback_id,
-      sentence_start, rate, plan_revision_id, manifest_id } = input;
-    const path = `/api/books/${encodeURIComponent(bookId)}/book-cast`;
-    const body = { content_version, chapter_ordinal, source, start, end, cast_revision_id, playback_id,
-      sentence_start, rate, plan_revision_id, manifest_id };
-    const login = this.getSession();
-    const diagnostic = capturePlaybackDiagnosticEmitter();
-    try {
-      return await this.synthesize(`${path}/speak`, body, signal, onDispatch);
-    } catch (error) {
-      if (!login || !plan_revision_id || !manifest_id || !(error instanceof ApiError)) throw error;
-      const limited = error.status === 429 && error.code === 'rate_limit';
-      const unavailable = error.status === 503 &&
-        ['no_candidate', 'unavailable', 'capacity', 'provider_unavailable', 'timeout'].includes(error.code ?? '');
-      if (!limited && !unavailable) throw error;
-      // A background job may publish this exact clip while the provider cools down.
-      // No second synthesis POST, including when the first dispatch was uncertain.
-      signal.throwIfAborted();
-      diagnostic?.('prefetch_failure');
-      const deadline = Date.now() + 24_000;
-      const retryAt = Date.now() + Math.min(18, error.retryAfterSeconds ?? 0) * 1000;
-      const range = encodeURIComponent(JSON.stringify(body));
-      for (const backoff of [500, 1000, 2000, 3000, 3000, 3000, 3000, 3000, 3000, 2000]) {
-        signal.throwIfAborted();
-        const untilReady = retryAt - Date.now();
-        const delay = untilReady > 0 ? Math.min(backoff, untilReady + 150) : backoff;
-        if (Date.now() + delay >= deadline) break;
-        await abortableDelay(delay, signal);
-        const remaining = deadline - Date.now();
-        if (remaining <= 0) break;
-        const current = this.getSession();
-        if (!current || (login.loginId ? current.loginId !== login.loginId : current.refreshToken !== login.refreshToken)) {
-          throw new ApiError(401, 'authentication required');
-        }
-        const readSignal = AbortSignal.any([signal, AbortSignal.timeout(Math.min(remaining, 5000))]);
-        try {
-          const result = await this.request(`${path}/available-audio`, {
-            method: 'GET', cache: 'no-store', redirect: 'error', signal: readSignal,
-            headers: { 'X-PBS-Cast-Range': range },
-          }, true, false, {}, async response => {
-            if (response.status === 204) return null;
-            if (response.status !== 200 || response.headers.get('x-pbs-audio-source') !== 'shared') throw error;
-            return this.audioResult(response);
-          });
-          signal.throwIfAborted();
-          if (result?.audio.byteLength) {
-            diagnostic?.('inventory_recovery');
-            return result;
-          }
-        } catch (readError) {
-          signal.throwIfAborted();
-          if (readError instanceof ApiError && [401, 403, 409].includes(readError.status)) throw readError;
-          if (!readSignal.aborted) break;
-        }
-      }
-      throw error;
-    }
-  }
-
   readingPlanAdmin<T>(bookId: string, tail: string, init: RequestInit = {}, query?: Record<string, string>): Promise<T> {
     return this.request(`/api/admin/tts/books/${encodeURIComponent(bookId)}/reading-plan${tail}`, init, true, false, query);
   }
 
-  async readingPlanAudition(bookId: string, body: Record<string, unknown>, signal?: AbortSignal): Promise<{
-    audio: Blob; expressionHeader: string | null; expressionReasonHeader: string | null;
-  }> {
-    const response = await this.synthesisResponse(`/api/admin/tts/books/${encodeURIComponent(bookId)}/reading-plan/audition`, body, signal);
-    return { audio: await response.blob(), expressionHeader: response.headers.get('X-PBS-Expression'),
-      expressionReasonHeader: response.headers.get('X-PBS-Expression-Reason') };
+  readingPlanAudition(bookId: string, body: Record<string, unknown>, signal?: AbortSignal) {
+    return this.tts.readingPlanAudition(bookId, body, signal);
   }
 
   adminBookCastPreviewSample(bookId: string, characterId: string | null, signal?: AbortSignal): Promise<{
@@ -988,10 +510,12 @@ export class PrivateBookshelfApi {
       { character_id: characterId ?? undefined });
   }
 
+  adminTtsPreview(voiceId: string, signal?: AbortSignal): Promise<AdminPreviewAudio> {
+    return this.tts.preview('/api/admin/tts/preview', { voice_id: voiceId }, signal);
+  }
+
   adminPreviewBookCast(bookId: string, input: { voice_id: string; character_id?: string; text?: string }, signal?: AbortSignal): Promise<AdminPreviewAudio> {
-    return this.request(`/api/admin/tts/books/${encodeURIComponent(bookId)}/cast/preview`, {
-      method: 'POST', body: JSON.stringify(input), signal, redirect: 'error',
-    }, true, false, {}, readAdminPreviewAudio);
+    return this.tts.preview(`/api/admin/tts/books/${encodeURIComponent(bookId)}/cast/preview`, input, signal);
   }
 
   adminBookCast(bookId: string, signal?: AbortSignal): Promise<BookCastAdmin> {

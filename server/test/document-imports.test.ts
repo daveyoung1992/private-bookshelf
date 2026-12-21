@@ -49,7 +49,7 @@ test('document upload keeps the exact source across cleanup and publication', as
   assert.match(preview.sample.text, /清晨的雨/);
   const gc = new ReadingFileGc(app.db, app.config.dbPath, { now: () => Date.now() + 7200000 });
   await assert.rejects(imports.confirm(admin, next.id, { revision: preview.revision }, () => {
-    throw new Error('publication cancelled');
+    if (gc.queueStatus().pending) throw new Error('publication cancelled');
   }), /publication cancelled/);
   assert.deepEqual(stored(), before);
   assert.equal(gc.collect().removed, 1);
