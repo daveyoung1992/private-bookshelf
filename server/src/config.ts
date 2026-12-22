@@ -2,6 +2,7 @@ import { isIP, SocketAddress } from "node:net";
 
 /** Server configuration. Credentials only ever enter here, never in responses. */
 export type Config = {
+  auth?: AuthConfig;
   host: string;
   port: number;
   dbPath: string;
@@ -33,6 +34,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   }
   const demoMode = configuredDemoMode ? configuredDemoMode === '1' : dbPath === ':memory:';
   const config: Config = {
+    auth: authConfig(env),
     host: env.HOST?.trim() || "127.0.0.1",
     port: num("PORT", 8787),
     dbPath,
@@ -70,6 +72,30 @@ function parseOrigins(raw: string | undefined): string[] {
     }
   }
   return entries;
+}
+
+export type AuthConfig = {
+  publicUrl: string; rpId: string; rpName: string; origins: string[];
+  issuer: string; clientId: string; clientSecret: string; oidcLabel: string; oidcMaxMs: number;
+};
+
+function authConfig(env: NodeJS.ProcessEnv): AuthConfig {
+  const raw = env.PBS_PUBLIC_URL?.trim() ?? '';
+  const publicUrl = raw ? new URL(raw).origin : '';
+  if (raw && (parseOrigins(raw).length !== 1 || ![publicUrl, publicUrl + '/'].includes(raw))) {
+    throw new Error('PBS_PUBLIC_URL must be a single origin');
+  }
+  const origins = parseOrigins(env.PBS_WEBAUTHN_ORIGINS || publicUrl).map(o => new URL(o).origin);
+  const oidcMaxMs = Number(env.PBS_OIDC_MAX_HOURS || 24) * 3600000;
+  if (!Number.isSafeInteger(oidcMaxMs) || oidcMaxMs < 60000 || oidcMaxMs > 365 * 86400000) {
+    throw new Error('invalid PBS_OIDC_MAX_HOURS');
+  }
+  return {
+    publicUrl, origins, rpId: env.PBS_WEBAUTHN_RP_ID?.trim() || (publicUrl ? new URL(publicUrl).hostname : ''),
+    rpName: env.PBS_WEBAUTHN_RP_NAME?.trim() || '私有书架', issuer: env.PBS_OIDC_ISSUER?.trim() || '',
+    clientId: env.PBS_OIDC_CLIENT_ID?.trim() || '', clientSecret: env.PBS_OIDC_CLIENT_SECRET || '',
+    oidcLabel: env.PBS_OIDC_LABEL?.trim() || '统一账号', oidcMaxMs,
+  };
 }
 
 /** Canonicalize IPv6 and IPv4-mapped peers before comparing addresses. */

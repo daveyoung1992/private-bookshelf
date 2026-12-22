@@ -16,8 +16,10 @@
   },
   "dependencies": {
     "@napi-rs/canvas": "1.2.1",
+    "@simplewebauthn/server": "14.2.1",
     "jsdom": "31.3.0",
     "marked": "18.4.2",
+    "openid-client": "6.9.1",
     "pdfjs-dist": "6.5.438"
   },
   "devDependencies": {

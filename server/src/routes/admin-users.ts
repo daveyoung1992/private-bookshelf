@@ -1,4 +1,5 @@
-import { listUsers } from '../db.ts';
+import { findUserById, listUsers } from '../db.ts';
+import { atomic, methods, requireRecent } from '../auth/common.ts';
 import { AUDIT_ACTIONS, auditPage, auditReport, AuditQueryError, recordAudit } from '../audit.ts';
 import {
   AdminInputError, DuplicateUsernameError, LastAdminError, createUser, parseUserInput,
@@ -6,7 +7,7 @@ import {
 } from '../admin.ts';
 import type { Ctx } from './context.ts';
 import { HttpError, json, objectBody, decodePathSegment } from './io.ts';
-import { requireAdmin } from './access.ts';
+import { refreshAdmin, requireAdmin } from './access.ts';
 
 export function routeAdminUsers(ctx: Ctx) {
   const { res } = ctx;
@@ -21,17 +22,17 @@ export function routeAdminUsers(ctx: Ctx) {
 
 export function routeCreateUser(ctx: Ctx) {
   const { res } = ctx;
-  const admin = requireAdmin(ctx);
-  let input;
-  try { input = parseUserInput(objectBody(ctx), true); }
-  catch (error) { throw new HttpError(400, error instanceof AdminInputError ? error.message : "invalid user"); }
-  if (ctx.db.prepare("SELECT 1 FROM users WHERE username = ?").get(input.username)) {
-    throw new HttpError(409, "username already exists");
-  }
-  const user = createUser(ctx.db, input);
-  recordAudit(ctx.db, {
-    actor_id: admin.id, actor_username: admin.username,
-    action: "admin.user.create", target: user.id, outcome: "success",
+  requireAdmin(ctx);
+  const input = parseUserInput(objectBody(ctx), true);
+  const user = atomic(ctx.db, () => {
+    const admin = refreshAdmin(ctx);
+    if (input.role === 'admin') requireRecent(ctx);
+    const created = createUser(ctx.db, input);
+    recordAudit(ctx.db, {
+      actor_id: admin.id, actor_username: admin.username,
+      action: 'admin.user.create', target: created.id, outcome: 'success',
+    });
+    return created;
   });
   json(res, 201, { user: publicAdminUser(user) });
 }
@@ -40,14 +41,28 @@ export function routeUpdateUser(ctx: Ctx, encodedId: string) {
   const { res } = ctx;
   const admin = requireAdmin(ctx);
   const userId = decodePathSegment(encodedId);
-  if (!ctx.db.prepare("SELECT 1 FROM users WHERE id = ?").get(userId)) {
-    throw new HttpError(404, "user not found");
-  }
-  let input;
   let user;
   try {
-    input = parseUserInput(objectBody(ctx), false);
-    user = updateUser(ctx.db, userId, input);
+    const input = parseUserInput(objectBody(ctx), false);
+    user = atomic(ctx.db, () => {
+      refreshAdmin(ctx);
+      const current = findUserById(ctx.db, userId);
+      if (!current) throw new HttpError(404, 'user not found');
+      if (input.password !== undefined || (input.role !== undefined && input.role !== current.role) ||
+          (current.role === 'admin' && input.disabled !== undefined && input.disabled !== current.disabled) ||
+          (input.username && input.username !== current.username)) requireRecent(ctx);
+      if (current.disabled && input.disabled === false && methods(ctx.db).every(method => method === 'oidc') &&
+          !ctx.db.prepare('SELECT 1 FROM user_oidc_identities WHERE user_id=? AND issuer=?')
+            .get(userId, ctx.config.auth?.issuer ?? '')) {
+        throw new HttpError(409, 'no available login method');
+      }
+      const updated = updateUser(ctx.db, userId, input, ctx.config);
+      recordAudit(ctx.db, {
+        actor_id: admin.id, actor_username: admin.username,
+        action: 'admin.user.update', target: userId, outcome: 'success',
+      });
+      return updated;
+    });
   } catch (error) {
     if (error instanceof LastAdminError) {
       recordAudit(ctx.db, {
@@ -68,10 +83,6 @@ export function routeUpdateUser(ctx: Ctx, encodedId: string) {
     if (error instanceof AdminInputError) throw new HttpError(400, error.message);
     throw error;
   }
-  recordAudit(ctx.db, {
-    actor_id: admin.id, actor_username: admin.username,
-    action: "admin.user.update", target: userId, outcome: "success",
-  });
   json(res, 200, { ok: true, user: publicAdminUser(user) });
 }
 

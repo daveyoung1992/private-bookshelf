@@ -12,6 +12,7 @@
 - [ ] `node --test client/tests/boundary.test.mjs`
 - [ ] `cd client && corepack pnpm --filter @readest/readest-app exec vitest run`
 - [ ] `cd client && corepack pnpm build`，确认静态导出包含 `/readest/`、`reader.html`、`admin.html`
+- [ ] 静态导出后运行 `node client/tests/e2e/authentication.mjs`。使用隔离内存库和 Chromium 虚拟认证器，覆盖管理员过渡、邀请开户、用户名与无密码登录。
 - [ ] 启动本地 API 和静态站后运行 `node client/tests/e2e/mobile-listening.mjs`
 - [ ] 在已部署的测试站运行 `node client/tests/e2e/reader-host.mjs`，检查登录、书籍授权、Reader 打开、书签、进度和 Source 链接
 - [ ] 在已部署的测试站运行 `node client/tests/e2e/shelf-details.mjs`、`reader-state.mjs`、`admin-crud.mjs`、`admin-audit.mjs`、`reading-plan.mjs`、`admin-chapter-workspace.mjs`、`epub-import.mjs`、`ai-analysis.mjs`、`tts-managed.mjs`、`book-cast.mjs`、`playback-prefetch.mjs`、`continuous-listening.mjs`、`continuous-cast.mjs`、`mobile-listening.mjs`、`playback-quality.mjs`、`virtual-chapter.mjs`、`progressive-chapter.mjs`、`tts-native-stream.mjs` 和 `provider-config.mjs`
@@ -20,6 +21,9 @@
 CI 只执行本地 server 测试、`client` 的 `build:reader`、静态类型检查、合约和边界检查、单元测试、Playwright 浏览器测试（Chromium 和 WebKit）与卫生扫描。CI 不接触真实站点、书源、供应商凭据、模型或媒体。
 
 ## B. 维护者提供的配置和验收
+
+- [ ] 首次部署新认证结构前按[认证部署说明](deployment.md#认证方式与首次发布)备份和演练恢复，核对唯一管理员 ID、权限、进度和业务数据。未准备好目标结构时停止发布。
+- [ ] 在授权测试站点核对 HTTPS、回调地址和日志脱敏，实测标准 OIDC、iPhone Safari、Mac Touch ID 和 Bitwarden。保留可用管理员入口直至目标方式验证成功。
 
 1. 在部署机配置真实 AI/TTS 账号、音色目录和凭据引用。真实 TTS 供应商凭据只存在站点环境或受限文件，禁止写入 `.env.example`、CI、Dockerfile、Compose 和 Git。用普通读者验证章节分析、角色配音、共享录音、即时朗读、供应商路由和用量，确认响应不暴露凭据、地址、模型路径或原始音色标识。
 2. 更换管理员密码，设置持久 `PBS_DB_PATH`、精确 `PBS_CORS_ORIGINS`、`PBS_SOURCE_URL` 和 TLS 反向代理。容器仅绑定回环地址，API 不能直接暴露公网。

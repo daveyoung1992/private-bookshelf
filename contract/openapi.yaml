@@ -15,7 +15,9 @@ tags:
   - name: system
     description: 健康檢查與能力旗標（公開）
   - name: auth
-    description: 登入、登出、token 輪換
+    description: 認證方式、登入、登出、token 輪換及邀請
+  - name: account
+    description: 本人認證憑據、登入族和安全資料
   - name: books
     description: 讀者書架、章節、配音、朗讀計劃（書籍 ACL）
   - name: me
@@ -37,6 +39,64 @@ paths:
     $ref: './paths/auth.yaml#/~1api~1auth~1logout'
   /api/auth/refresh:
     $ref: './paths/auth.yaml#/~1api~1auth~1refresh'
+  /api/auth/methods:
+    $ref: './paths/authentication.yaml#/~1api~1auth~1methods'
+  /api/auth/passkeys/options:
+    $ref: './paths/authentication.yaml#/~1api~1auth~1passkeys~1options'
+  /api/auth/passkeys/verify:
+    $ref: './paths/authentication.yaml#/~1api~1auth~1passkeys~1verify'
+  /api/auth/oidc/start:
+    $ref: './paths/authentication.yaml#/~1api~1auth~1oidc~1start'
+  /api/auth/oidc/callback:
+    $ref: './paths/authentication.yaml#/~1api~1auth~1oidc~1callback'
+  /api/auth/oidc/exchange:
+    $ref: './paths/authentication.yaml#/~1api~1auth~1oidc~1exchange'
+  /api/auth/oidc/complete-profile:
+    $ref: './paths/authentication.yaml#/~1api~1auth~1oidc~1complete-profile'
+  /api/auth/invitations/resolve:
+    $ref: './paths/authentication.yaml#/~1api~1auth~1invitations~1resolve'
+  /api/auth/invitations/options:
+    $ref: './paths/authentication.yaml#/~1api~1auth~1invitations~1options'
+  /api/auth/invitations/complete:
+    $ref: './paths/authentication.yaml#/~1api~1auth~1invitations~1complete'
+  /api/account/security:
+    $ref: './paths/account.yaml#/~1api~1account~1security'
+  /api/account/reauth:
+    $ref: './paths/account.yaml#/~1api~1account~1reauth'
+  /api/account/local-credentials:
+    $ref: './paths/account.yaml#/~1api~1account~1local-credentials'
+  /api/account/passkeys/rename:
+    $ref: './paths/account.yaml#/~1api~1account~1passkeys~1rename'
+  /api/account/passkeys/delete:
+    $ref: './paths/account.yaml#/~1api~1account~1passkeys~1delete'
+  /api/account/oidc/unlink:
+    $ref: './paths/account.yaml#/~1api~1account~1oidc~1unlink'
+  /api/account/sessions/revoke:
+    $ref: './paths/account.yaml#/~1api~1account~1sessions~1revoke'
+  /api/admin/auth/settings:
+    $ref: './paths/admin-auth.yaml#/~1api~1admin~1auth~1settings'
+  /api/admin/auth/oidc:
+    $ref: './paths/admin-auth.yaml#/~1api~1admin~1auth~1oidc'
+  /api/admin/auth/oidc/test:
+    $ref: './paths/admin-auth.yaml#/~1api~1admin~1auth~1oidc~1test'
+  /api/admin/auth/preview:
+    $ref: './paths/admin-auth.yaml#/~1api~1admin~1auth~1preview'
+  /api/admin/auth/transition:
+    $ref: './paths/admin-auth.yaml#/~1api~1admin~1auth~1transition'
+  /api/admin/auth/approve:
+    $ref: './paths/admin-auth.yaml#/~1api~1admin~1auth~1approve'
+  /api/admin/auth/clear-passwords:
+    $ref: './paths/admin-auth.yaml#/~1api~1admin~1auth~1clear-passwords'
+  /api/admin/auth/revoke:
+    $ref: './paths/admin-auth.yaml#/~1api~1admin~1auth~1revoke'
+  /api/admin/auth/member:
+    $ref: './paths/admin-auth.yaml#/~1api~1admin~1auth~1member'
+  /api/admin/invitations:
+    $ref: './paths/admin-auth.yaml#/~1api~1admin~1invitations'
+  /api/admin/invitations/create:
+    $ref: './paths/admin-auth.yaml#/~1api~1admin~1invitations~1create'
+  /api/admin/invitations/revoke:
+    $ref: './paths/admin-auth.yaml#/~1api~1admin~1invitations~1revoke'
   /api/books:
     $ref: './paths/books.yaml#/~1api~1books'
   /api/books/{bookId}:
@@ -354,7 +414,7 @@ components:
         application/json:
           schema: { $ref: '#/components/schemas/Error' }
     Unauthorized:
-      description: 缺少有效的 Bearer 會話、會話已失效或帳號已停用。通用 code 為 unauthorized
+      description: 缺少有效的 Bearer 會話、會話已失效或帳號已停用、待審批。通用 code 為 unauthorized
       content:
         application/json:
           schema: { $ref: '#/components/schemas/Error' }

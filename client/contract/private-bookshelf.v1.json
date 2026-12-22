@@ -39,14 +39,130 @@
   "auth": {
     "transport": "Authorization: Bearer",
     "endpoints": {
+      "methods": "GET /api/auth/methods",
       "login": "POST /api/auth/login",
       "refresh": "POST /api/auth/refresh",
-      "logout": "POST /api/auth/logout"
+      "logout": "POST /api/auth/logout",
+      "passkeyOptions": "POST /api/auth/passkeys/options",
+      "passkeyVerify": "POST /api/auth/passkeys/verify",
+      "oidcStart": "POST /api/auth/oidc/start",
+      "oidcCallback": "GET /api/auth/oidc/callback",
+      "oidcExchange": "POST /api/auth/oidc/exchange",
+      "oidcCompleteProfile": "POST /api/auth/oidc/complete-profile",
+      "invitationResolve": "POST /api/auth/invitations/resolve",
+      "invitationOptions": "POST /api/auth/invitations/options",
+      "invitationComplete": "POST /api/auth/invitations/complete"
     },
-    "logoutBody": "Optional JSON {refresh_token} for revoking the current login when its access token has expired. Never put credentials in URLs.",
+    "methods": ["password", "passkey", "oidc"],
+    "policy": "Initial policy enables only the local password method. Show enabled methods from the server, never infer an enabled method from installed libraries or provider configuration. At least one method remains enabled. Disabled methods cannot authenticate, register, bind, recover or reauthenticate.",
+    "methodsResponse": { "methods": "Method[]", "oidc_label": "string", "auto_redirect": "boolean", "target": "Method[] | null" },
+    "loginResponse": { "access_token": "string", "refresh_token": "string", "token_type": "Bearer", "access_expires_in_ms": "number", "user": "PublicUser", "capabilities": "/api/capabilities" },
+    "loginLifecycle": "Use the same login acceptance and cross-tab refresh coordination for all methods and invitation completion. Clear old reader and playback state when switching accounts or losing the current login family. Pending or disabled accounts have no business session; book ACL and administrator checks still apply to every login method.",
+    "logoutBody": "Optional JSON {refresh_token} for revoking the current login when its access token has expired. Access and refresh tokens are never placed in URLs.",
     "loginThrottle": "HTTP 429 with Retry-After in seconds. Wait before another login attempt.",
+    "passkeys": {
+      "optionsBody": { "purpose": "login | register | reauth" },
+      "optionsResponse": { "transaction": "string", "options": "PublicKeyCredentialCreationOptionsJSON | PublicKeyCredentialRequestOptionsJSON" },
+      "verifyBody": { "transaction": "string", "response": "RegistrationResponseJSON | AuthenticationResponseJSON", "name?": "string" },
+      "verifyResult": "LoginResponse for login; {ok:true} for register or reauth. Registration and reauth use the original family's Bearer, and registration requires recent verification of an existing login method. Browser library handles WebAuthn JSON. Discoverable credentials and user verification are required. Login supports conditional autofill and an explicit button. Registration alone does not establish verification readiness."
+    },
+    "oidc": {
+      "startBody": { "purpose": "login | bind | reauth", "return_to?": "admin | shelf" },
+      "startResponse": { "url": "string (provider authorization URL)" },
+      "callback": "Same-origin top-level GET from the provider returns 303 to /readest/#oidc=<one-time code> or /readest/#oidc_error=<generic error> with an empty body. Immediately remove the fragment before exchanging the code. Provider tokens stay server-side. Temporary Secure, HttpOnly, SameSite=Lax Cookie binds the browser. Request POST exchange with {code}; bind and reauth retain the original family's Bearer.",
+      "exchangeResult": "LoginResponse | {ok:true,return_to:'admin'|'shelf'} | {status:'pending'|'disabled'} | {status:'profile',transaction:string}",
+      "completeProfileBody": { "transaction": "string", "username": "string (required, unique)", "display_name?": "string" },
+      "completeProfileResult": "LoginResponse | {status:'pending'}",
+      "profile": "An unlinked verified identity offers explicit first-join or existing-account association flows. Existing members authenticate their existing account and start a separate bind transaction from account security. All mapped identities retain their existing member ID, username, role and permissions. New members are pending by default and have no book grants, even if auto approval is enabled.",
+      "redirect": "Only apply auto_redirect in OIDC-only mode. Suppress on invitation, callback, logout, cancellation, pending, disabled or failed authentication. Return only to the server-validated admin or shelf destination. Refresh preserves the original OIDC absolute session expiry."
+    },
+    "invitations": {
+      "entry": "/readest/#invite=<token>",
+      "resolveBody": { "token": "string" },
+      "resolveResponse": { "transaction": "string", "purpose": "new | activate | recover", "methods": "(password | passkey)[]", "display_name": "string", "username?": "string (existing target)" },
+      "optionsBody": { "transaction": "string", "username?": "string", "display_name?": "string" },
+      "optionsResponse": { "transaction": "string", "options": "PublicKeyCredentialCreationOptionsJSON" },
+      "completeBody": { "transaction": "string", "method": "password | passkey", "username?": "string", "display_name?": "string", "password?": "string", "response?": "RegistrationResponseJSON", "name?": "string" },
+      "completeResult": "LoginResponse. Password completion uses the resolve transaction with a new password; Passkey completion uses the options transaction with the registration response.",
+      "handling": "Prioritize invitation entry over automatic OIDC and immediately remove the fragment. Resolve binds a short-lived transaction to the current browser, using a Secure HttpOnly SameSite=Strict Cookie. Preview, resolve and options do not consume the invitation. New members provide a required unique username and optional display name; activate and recover retain the original account and grants. Confirm before replacing an unrelated signed-in account. A successful completion consumes the invitation atomically, and recovery revokes all old sessions plus the replaced credentials. Reopen the original link for another attempt after a cancelled or failed flow."
+    },
     "credentialsInLaunchUrl": false,
-    "readerTokenDistribution": false
+    "readerTokenDistribution": false,
+    "noAutomaticWriteRetry": true
+  },
+  "accountSecurity": {
+    "endpoints": {
+      "security": "GET /api/account/security",
+      "reauth": "POST /api/account/reauth",
+      "localCredentials": "POST /api/account/local-credentials",
+      "renamePasskey": "POST /api/account/passkeys/rename",
+      "deletePasskey": "POST /api/account/passkeys/delete",
+      "unlinkOidc": "POST /api/account/oidc/unlink",
+      "revokeSessions": "POST /api/account/sessions/revoke"
+    },
+    "bearerRequired": true,
+    "securityResponse": {
+      "methods": "Method[]",
+      "target": "Method[] | null",
+      "verified": "Method[] (verified current credentials for the configured RP ID and issuer; may include disabled methods; intersect with methods or target to determine readiness)",
+      "oidc_label": "string",
+      "auto_redirect": "boolean",
+      "username": "string",
+      "has_password": "boolean",
+      "passkeys": "Array<{id:string, name:string, created_at:number, last_used_at:number|null}>",
+      "oidc": "boolean",
+      "sessions": "Array<{id:string, method:Method, current:boolean, created_at:number}>",
+      "history": "Array<{created_at:string, outcome:string}>"
+    },
+    "timestamps": "Unix milliseconds except history.created_at, which is a date-time string. Session IDs are opaque display identifiers, without any authority to authenticate.",
+    "reauthBody": { "password": "string" },
+    "reauthentication": "Sensitive changes require a real verification of an enabled credential in the same login family and current policy version, valid for five minutes. Use the password reauth endpoint or Passkey/OIDC purpose=reauth. HTTP 403 with expired or absent proof requires an explicit user reauthentication before retrying the operation. Refresh is never reauthentication.",
+    "localCredentialsBody": { "password": "string | null (null removes the existing password)" },
+    "renamePasskeyBody": { "id": "string", "name": "string" },
+    "deletePasskeyBody": { "id": "string" },
+    "unlinkOidcBody": {},
+    "revokeSessionsBody": "{id:string} | {others:true}",
+    "writeResult": { "ok": true },
+    "protection": "Check ownership and preserve at least one currently available login method for credential deletion, including the administrator access guard. Deleting a Passkey or OIDC identity revokes its own login families. Replacing or removing an existing password revokes all previous families of the member. Revoking a family invalidates its access and refresh chain and closes associated playback. Clear client login and playback when the current family is revoked."
+  },
+  "adminAuthentication": {
+    "endpoints": {
+      "settings": "GET /api/admin/auth/settings",
+      "oidcSettings": "GET /api/admin/auth/oidc",
+      "oidcTest": "POST /api/admin/auth/oidc/test",
+      "oidcSave": "POST /api/admin/auth/oidc",
+      "preview": "POST /api/admin/auth/preview",
+      "transition": "POST /api/admin/auth/transition",
+      "approve": "POST /api/admin/auth/approve",
+      "clearPasswords": "POST /api/admin/auth/clear-passwords",
+      "revoke": "POST /api/admin/auth/revoke",
+      "member": "GET /api/admin/auth/member?id=",
+      "invitations": "GET /api/admin/invitations",
+      "createInvitation": "POST /api/admin/invitations/create",
+      "revokeInvitation": "POST /api/admin/invitations/revoke"
+    },
+    "adminOnly": true,
+    "settingsResponse": { "methods": "Method[]", "target": "Method[] | null", "version": "number", "auto_approve": "boolean", "auto_redirect": "boolean", "passkey_ready": "boolean", "oidc_ready": "boolean", "members": "Array<{id:string, username:string, role:'admin'|'member', status:'ready'|'unverified'|'missing'|'disabled'|'pending', methods:Method[]}>" },
+    "oidcSettingsResponse": { "version": "number", "issuer": "string", "client_id": "string", "has_secret": "boolean", "label": "string", "max_hours": "number", "redirect_uri": "string", "locked": "boolean" },
+    "oidcBody": { "version": "number (current version)", "issuer": "string (HTTPS URI, at most 2048 characters, no userinfo, query or fragment)", "client_id": "string (1-512 characters)", "client_secret?": "string | null (printable ASCII excluding spaces, 1-4096 characters if a string)", "label": "string (1-60 characters)", "max_hours": "number (1 minute to 8760 hours, millisecond precision)" },
+    "oidcConfiguration": "All three endpoints require admin Bearer authorization. Use the read version for both POST bodies. While OIDC is enabled or included in the authentication transition target, locked is true. Keep issuer and client_id unchanged and omit client_secret in both POST bodies. Label and max_hours remain editable. Omit client_secret to retain the stored secret, send a string to replace it or null to remove it. When changing issuer or client_id with a stored secret, explicitly supply a new secret or null. The secret is write-only; never put it in client storage, URLs, logs, responses or audit events. Return has_secret as the only secret metadata. Provider errors must be sanitized.",
+    "oidcTest": "Submit oidcBody for server-side Discovery and provider metadata compatibility checks without recent reauthentication. Return {ok:true} on success. The test performs no login, secret verification, configuration save or policy change.",
+    "oidcSave": "Submit the same oidcBody with recent authentication of an enabled method in the current login family and policy version (valid for five minutes). Saving performs its own Discovery and checks version and lock before committing. Return {ok:true} on success. Saving does not enable OIDC. Use the authentication policy endpoints to enable it explicitly. Reload the configuration after a successful save or version conflict. Never automatically retry either POST.",
+    "previewBody": { "methods": "Method[]" },
+    "previewResponse": "SettingsResponse plus {snapshot:string, affected_sessions:number, affected_invitations:number}; member readiness is evaluated against the proposed methods.",
+    "transitionBody": { "action": "start | finish | cancel | save", "methods": "Method[]", "version": "number", "snapshot": "string", "confirmed_ids?": "string[]", "auto_approve?": "boolean", "auto_redirect?": "boolean" },
+    "transition": "Use save for additions without readiness checks. Only targets removing an existing method allow start, which enables the union of current and target methods; finish commits the target; cancel clears the target while retaining current methods; save applies a directly previewed policy. Require a recent real authentication using a retained method (current method for start). Re-preview after stale version, snapshot or credential changes. Never skip a non-ready active administrator; confirm outstanding ordinary members individually only if target methods permit activation or recovery. A pure OIDC target requires every active member to be ready. Keep IDs, usernames, approval and existing grants throughout. Closing methods revokes their families, rejects stale authentication transactions and removes disabled methods from existing invitations. Historical credentials remain disabled until explicitly re-enabled or cleared.",
+    "approveBody": { "id": "string" },
+    "clearPasswordsBody": { "confirm": true },
+    "revokeBody": { "user_id": "string", "method?": "passkey | oidc", "credential_id?": "string (required when method is supplied)" },
+    "revoke": "Without method, revoke all of the member's login families. With method and credential_id, revoke the specified Passkey or OIDC identity and its families. Protect administrator access. Sensitive writes require recent authentication and all administrator writes record metadata-only audit events.",
+    "memberResponse": { "passkeys": "Array<{id:string, name:string, created_at?:number, last_used_at?:number|null}>", "oidc": "Array<{id:string}>", "has_password": "boolean" },
+    "invitationsResponse": { "invitations": "Array<{id:string, purpose:'new'|'activate'|'recover', user_id:string|null, display_name:string, methods:('password'|'passkey')[], created_by:string, expires_at:number, status:'active'|'used'|'revoked'|'expired'}>" },
+    "createInvitationBody": { "purpose": "new | activate | recover", "user_id?": "string", "methods": "(password | passkey)[]", "display_name?": "string", "ttl_minutes?": "integer", "access_scope?": "all | selected", "allowed_book_ids?": "string[]", "allowed_group_ids?": "string[]", "age_limit?": "integer | null", "include_unknown?": "boolean", "replace_id?": "string" },
+    "createInvitationResponse": { "id": "string", "url": "string (shown once)", "expires_at": "number (Unix ms)" },
+    "revokeInvitationBody": { "id": "string" },
+    "invitationRules": "New invitations default to an ordinary member, selected with empty book and group grants, and 24 hours. Activate and recover target one existing enabled approved ordinary member and one local method, default 15 minutes. They accept no new grants or profile fields. Reissue invalidates the old link and derived transactions. Show the URL only on creation and generate its QR code locally. Never log tokens or invitation URLs. Administrator recovery uses the local maintenance command.",
+    "writeResult": { "ok": true }
   },
   "api": {
     "capabilities": "GET /api/capabilities",
@@ -70,9 +186,9 @@
     "audit": "GET /api/admin/audit",
     "auditPagination": "Use paged=1 for {entries,next_cursor}; optional cursor, limit (1–100), category, outcome, query, from (inclusive UTC ISO date-time) and to (exclusive UTC ISO date-time). Each successful read is recorded and search includes only displayable metadata.",
     "adminBooks": "GET|POST /api/admin/books, PUT|DELETE /api/admin/books/{id}. GET with page (1-based), per_page (1–100), q, id, status, age, category and format returns {books,total,page,per_page}. Each paged book includes chapter_count.",
-    "adminGuard": "Disabling or demoting the last enabled administrator returns 409 last_admin.",
+    "adminGuard": "Disabling or demoting the last administrator with an available login method returns 409 last_admin.",
     "adminImports": "POST /api/admin/imports?filename=, GET /api/admin/imports/{id}?chapter=, DELETE /api/admin/imports/{id}, PUT /api/admin/imports/{id}/preview, POST /api/admin/imports/{id}/confirm",
-    "adminUsers": "GET|POST /api/admin/users, PUT /api/admin/users/{id}",
+    "adminUsers": "GET|POST /api/admin/users, PUT /api/admin/users/{id}. Admin user responses include pending:boolean, disabled:boolean and grants; list entries also have active_session_count. Pending members are approved via POST /api/admin/auth/approve. Direct password account creation requires the password method to be enabled; ordinary members default to selected with empty book and group grants. Changing profile fields preserves omitted grants. Existing password resets require password enabled and recent authentication. Adding a missing credential uses the account or activation flow.",
     "adminCategories": "GET|POST /api/admin/categories, PUT|DELETE /api/admin/categories/{id}",
     "adminBookGroups": "GET|POST /api/admin/book-groups, PUT|DELETE /api/admin/book-groups/{id}",
     "adminAccessPreview": "POST /api/admin/access-preview",
@@ -353,7 +469,7 @@
     "playback": "Server prepares chapter plans using the shared book cast and the current publication."
   },
   "operations": {
-    "sessions": "SQLite-backed; only token hashes stored; single-use refresh rotation with family revocation on replay",
+    "sessions": "SQLite-backed; only token hashes stored; single-use refresh rotation with family revocation on replay. Each family retains its original method, credential, authentication time and OIDC absolute expiry. Member state, credentials and the enabled policy govern every authenticated request.",
     "audit": "metadata-only, admin-only, stored in the local database",
     "backup": "VACUUM INTO snapshot + sha256 manifest; output is gitignored",
     "retry": "bounded, idempotent GETs only; /api/tts/speak is never auto-retried",
@@ -378,10 +494,10 @@
     "transport": "browser fetch with Authorization header"
   },
   "securityBoundaries": [
-    "Launch URLs never carry credentials or tokens.",
+    "Reader launch URLs never carry login credentials or access/refresh tokens. Invitation tokens and one-time OIDC exchange codes travel in the dedicated authentication entry's fragment and are removed immediately.",
     "Only exact http(s) origins are accepted as base_url.",
     "All book, chapter, cover, analysis, cast and synthesis reads pass the server ACL.",
-    "Browser CORS origins are an explicit server-side allowlist; no wildcard, no cookies.",
-    "No endpoint, provider key, internal model path or reader token appears in any API response."
+    "Browser CORS origins are an explicit server-side allowlist. Business sessions use Bearer; temporary browser-binding Cookies are limited to invitation and OIDC ceremonies. OIDC uses same-origin authentication.",
+    "Provider secrets, model paths, original voice IDs, OIDC tokens and third-party reader tokens stay on the server. Authentication audit data is metadata only; do not log credentials, raw invitation URLs, provider callbacks or temporary transaction values."
   ]
 }

@@ -11,7 +11,7 @@ export function visibleBooks(user: User, books: Book[] = []): Book[] {
   return books.filter((book) => canRead(user, book));
 }
 
-type AccessSubject = Pick<User, "role" | "disabled" | "accessScope" | "policy" | "ageLimit" |
+type AccessSubject = Pick<User, "role" | "disabled" | "pending" | "accessScope" | "policy" | "ageLimit" |
   "includeUnknown" | "allowedBookIds" | "allowedGroupIds">;
 
 type AccessDeniedReason = "account_disabled" | "unpublished" | "not_granted" | "age_unknown" | "age_limit";
@@ -32,7 +32,7 @@ export function evaluateBookAccess(user: AccessSubject, book: Book) {
 
   const ageLimit = user.accessScope === undefined ? legacyAgeLimit(user.policy, user.ageLimit) : user.ageLimit;
   let reason: AccessDeniedReason | null = null;
-  if (user.disabled) reason = "account_disabled";
+  if (user.disabled || user.pending) reason = "account_disabled";
   else if (!book.enabled) reason = "unpublished";
   else if (sources.length === 0) reason = "not_granted";
   else if (user.role !== "admin" && ageLimit !== null) {

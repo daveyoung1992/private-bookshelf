@@ -57,7 +57,12 @@ test('OpenAPI resolves local references and covers exactly the marked operations
         assert.ok(pathParams.every(parameter => parameter.required === true), key);
         if (operation.requestBody) operationBody(method, path);
         const statuses = Object.keys(operation.responses);
-        assert.ok(statuses.some(status => /^2\d\d$/.test(status)), `missing success response: ${key}`);
+        if (key === 'GET /api/auth/oidc/callback') {
+          const redirect = operationBody(method, path, 303).spec;
+          assert.equal(redirect.headers?.Location?.schema?.type, 'string', 'OIDC callback redirects to the web client');
+        } else {
+          assert.ok(statuses.some(status => /^2\d\d$/.test(status)), `missing success response: ${key}`);
+        }
         for (const status of statuses) {
           if (/^\d{3}$/.test(status)) operationBody(method, path, Number(status));
         }

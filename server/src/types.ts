@@ -8,10 +8,11 @@ export type Gender = "male" | "female" | "neutral" | "unknown";
 export type User = {
   id: string;
   username: string;
-  passwordHash: string;
+  passwordHash: string | null;
   displayName: string;
   role: Role;
   disabled: boolean;
+  pending?: boolean;
   policy: Policy;
   accessScope?: AccessScope;
   ageLimit: number | null;

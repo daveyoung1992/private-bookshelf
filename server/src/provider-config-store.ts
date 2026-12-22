@@ -4,8 +4,9 @@ import { resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 
 export type ProviderKind = 'ai' | 'tts';
-const configTables = ['provider_configs', 'provider_usage_configs'] as const;
+const configTables = ['provider_configs', 'provider_usage_configs', 'auth_oidc_config'] as const;
 const memoryKeys = new WeakMap<DatabaseSync, Buffer>();
+type StoredKind = ProviderKind | 'oidc';
 type ConfigTable = typeof configTables[number];
 type StoredConfig = { id: string; config: string; credential: string | null; credential_cleared: number };
 export type ProviderConfig = { id: string; config: unknown; credential: string | null | undefined };
@@ -19,12 +20,12 @@ export class ProviderConfigStore {
   readonly #table: ConfigTable;
   #key?: Buffer;
 
-  constructor(db: DatabaseSync, dbPath: string, purpose: 'connection' | 'usage' = 'connection') {
+  constructor(db: DatabaseSync, dbPath: string, purpose: 'connection' | 'usage' | 'oidc' = 'connection') {
     this.#db = db;
-    this.#table = purpose === 'usage' ? 'provider_usage_configs' : 'provider_configs';
+    this.#table = purpose === 'oidc' ? 'auth_oidc_config' : purpose === 'usage' ? 'provider_usage_configs' : 'provider_configs';
     this.#keyPath = dbPath === ':memory:' ? null : providerKeyPath(dbPath);
     db.exec(`CREATE TABLE IF NOT EXISTS ${this.#table} (
-      kind TEXT NOT NULL CHECK (kind IN ('ai', 'tts')),
+      kind TEXT NOT NULL CHECK (kind IN (${purpose === 'oidc' ? "'oidc'" : "'ai', 'tts'"})),
       id TEXT NOT NULL,
       config TEXT NOT NULL,
       credential TEXT,
@@ -33,20 +34,20 @@ export class ProviderConfigStore {
     )`);
   }
 
-  list(kind: ProviderKind): ProviderConfig[] {
+  list(kind: StoredKind): ProviderConfig[] {
     const rows = this.#db.prepare(`SELECT id,config,credential,credential_cleared FROM ${this.#table} WHERE kind=? ORDER BY rowid`)
       .all(kind) as StoredConfig[];
     return rows.map((row) => this.#read(kind, row));
   }
 
-  get(kind: ProviderKind, id: string): ProviderConfig | null {
+  get(kind: StoredKind, id: string): ProviderConfig | null {
     const row = this.#db.prepare(`SELECT id,config,credential,credential_cleared FROM ${this.#table} WHERE kind=? AND id=?`)
       .get(kind, id) as StoredConfig | undefined;
     return row ? this.#read(kind, row) : null;
   }
 
   /** Undefined preserves the previous key. Null explicitly clears it. */
-  set(kind: ProviderKind, id: string, config: unknown, credential?: string | null): void {
+  set(kind: StoredKind, id: string, config: unknown, credential?: string | null): void {
     const serialized = JSON.stringify(config);
     if (typeof serialized !== 'string' || Buffer.byteLength(serialized) > 4 * 1024 * 1024) {
       throw new Error('invalid provider configuration size');
@@ -65,13 +66,13 @@ export class ProviderConfigStore {
         credential_cleared=excluded.credential_cleared`).run(kind, id, serialized, encrypted, Number(credential === null));
   }
 
-  #read(kind: ProviderKind, row: StoredConfig): ProviderConfig {
+  #read(kind: StoredKind, row: StoredConfig): ProviderConfig {
     const credential = row.credential !== null ? this.#unseal(kind, row.id, row.credential)
       : row.credential_cleared ? null : undefined;
     return { id: row.id, config: JSON.parse(row.config), credential };
   }
 
-  #seal(kind: ProviderKind, id: string, credential: string): string {
+  #seal(kind: StoredKind, id: string, credential: string): string {
     const nonce = randomBytes(12);
     const cipher = createCipheriv('aes-256-gcm', this.#encryptionKey(true), nonce);
     cipher.setAAD(this.#credentialContext(kind, id));
@@ -79,7 +80,7 @@ export class ProviderConfigStore {
     return Buffer.concat([nonce, cipher.getAuthTag(), ciphertext]).toString('base64');
   }
 
-  #unseal(kind: ProviderKind, id: string, encrypted: string): string {
+  #unseal(kind: StoredKind, id: string, encrypted: string): string {
     const key = this.#encryptionKey(false);
     try {
       const bytes = Buffer.from(encrypted, 'base64');
@@ -92,7 +93,7 @@ export class ProviderConfigStore {
     }
   }
 
-  #credentialContext(kind: ProviderKind, id: string): Buffer {
+  #credentialContext(kind: StoredKind, id: string): Buffer {
     return Buffer.from(JSON.stringify(this.#table === 'provider_configs' ? [kind, id] : [this.#table, kind, id]));
   }
 

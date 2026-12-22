@@ -1,0 +1,159 @@
+// Requires a local build:reader export. All users, credentials and keys live in this test only.
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { readFile } from 'node:fs/promises';
+import { extname } from 'node:path';
+import { createApp } from '../../../server/src/app.ts';
+import { launchBrowser } from './_launch.mjs';
+
+const secret = randomUUID();
+const { server, db, config } = createApp({ PBS_DB_PATH: ':memory:', PBS_DEMO_MODE: '1',
+  PBS_ADMIN_PASSWORD: secret, PBS_PUBLIC_URL: 'http://localhost' });
+server.listen(0, '127.0.0.1');
+await once(server, 'listening');
+const origin = `http://localhost:${server.address().port}`;
+config.auth.publicUrl = origin;
+config.auth.origins = [origin];
+const browser = await launchBrowser();
+const page = await browser.newPage({ viewport: { width: 390, height: 844 }, locale: 'zh-CN' });
+const errors = [];
+page.on('pageerror', error => errors.push(error.name));
+page.setDefaultTimeout(10000);
+const staticRoot = new URL('../../out/', import.meta.url);
+const mime = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.svg': 'image/svg+xml' };
+await page.route('**/*', async route => {
+  const url = new URL(route.request().url());
+  if (url.origin !== origin) return route.abort();
+  if (url.pathname.startsWith('/api/')) return route.continue();
+  const file = new URL('.' + url.pathname + (url.pathname.endsWith('/') ? 'index.html' : ''), staticRoot);
+  if (!file.href.startsWith(staticRoot.href)) return route.abort();
+  const body = await readFile(file).catch(() => null);
+  return body ? route.fulfill({ body, contentType: mime[extname(file.pathname)] }) : route.fulfill({ status: 404 });
+});
+await page.addInitScript(() => {
+  if (location.hostname !== 'localhost') return;
+  localStorage.setItem('private-bookshelf:base-url', location.origin);
+});
+const cdp = await page.context().newCDPSession(page);
+await cdp.send('WebAuthn.enable');
+await cdp.send('WebAuthn.addVirtualAuthenticator', { options: {
+  protocol: 'ctap2', transport: 'internal', hasResidentKey: true, hasUserVerification: true,
+  isUserVerified: true, automaticPresenceSimulation: true,
+} });
+let token;
+async function api(path, body) {
+  const headers = { 'content-type': 'application/json' };
+  if (token) headers.authorization = `Bearer ${token}`;
+  const res = await fetch(origin.replace('localhost', '127.0.0.1') + '/api/' + path, {
+    method: body ? 'POST' : 'GET', headers, body: body && JSON.stringify(body),
+  });
+  assert.ok(res.ok, `${path} HTTP ${res.status}`);
+  return res.json();
+}
+const button = name => page.getByRole('button', { name, exact: true });
+try {
+  await page.goto(origin + '/readest/');
+  await page.getByLabel('用户名', { exact: true }).waitFor();
+  assert.equal(await button('使用通行密钥登录').count(), 0);
+  await page.getByLabel('用户名', { exact: true }).fill('admin');
+  await page.getByLabel('密码', { exact: true }).fill(secret);
+  await button('登录').click();
+  await button('退出登录').waitFor();
+  await page.setViewportSize({ width: 1200, height: 900 });
+  await page.goto(origin + '/readest/admin.html#auth');
+  // Exercise the real admin UI and server with isolated discovery metadata only.
+  const issuer = 'https://identity.example.invalid';
+  const originalFetch = globalThis.fetch;
+  const publicUrl = config.auth.publicUrl;
+  config.auth.publicUrl = 'https://shelf.example.invalid';
+  globalThis.fetch = async (request, init) => {
+    if (String(request) === issuer + '/.well-known/openid-configuration') return Response.json({
+      issuer, authorization_endpoint: issuer + '/authorize', token_endpoint: issuer + '/token',
+      jwks_uri: issuer + '/jwks', code_challenge_methods_supported: ['S256'],
+      response_types_supported: ['code'], id_token_signing_alg_values_supported: ['RS256'],
+    });
+    return originalFetch(request, init);
+  };
+  try {
+    await button('配置 OIDC').click();
+    await page.getByLabel(/Issuer/).fill(issuer);
+    await page.getByLabel('Client ID', { exact: true }).fill('books');
+    await page.getByLabel(/Client Secret/).fill(randomUUID());
+    await button('测试连接').click();
+    await page.getByText(/Discovery 测试成功/).waitFor();
+    await button('确认保存 OIDC').click();
+    await page.getByLabel('管理员密码').fill(secret);
+    await page.getByLabel('管理员密码').press('Enter');
+    await button('配置 OIDC').waitFor();
+    assert.equal(await page.getByRole('checkbox', { name: /OIDC/ }).getAttribute('aria-checked'), 'false');
+    assert.deepEqual((await api('auth/methods')).methods, ['password']);
+    await button('配置 OIDC').click();
+    assert.equal(await page.getByLabel(/Client Secret/).inputValue(), '');
+    assert.equal(await page.getByLabel('Client ID', { exact: true }).inputValue(), 'books');
+    await button('返回认证与安全').click();
+  } finally {
+    globalThis.fetch = originalFetch;
+    config.auth.publicUrl = publicUrl;
+  }
+  await page.reload();
+  await page.getByRole('checkbox', { name: '通行密钥', exact: true }).click();
+  assert.equal(await button('预检分步切换').count(), 0);
+  assert.equal(await page.getByLabel('管理员密码').count(), 0);
+  await button('确认保存').click();
+  await page.getByLabel('管理员密码').fill(randomUUID());
+  await button('验证并执行').click();
+  await page.getByText(/验证失败/).waitFor();
+  await page.getByRole('dialog').getByRole('button', { name: '取消', exact: true }).click();
+  assert.deepEqual((await api('auth/methods')).methods, ['password']);
+  await button('确认保存').click();
+  await page.getByLabel('管理员密码').fill(secret);
+  const saved = page.waitForResponse(r => r.url().endsWith('/api/admin/auth/transition') && r.ok());
+  await page.getByLabel('管理员密码').press('Enter');
+  await saved;
+  const active = await api('auth/methods');
+  assert.equal(active.target, null);
+  assert.deepEqual(active.methods, ['password', 'passkey']);
+  await page.getByRole('checkbox', { name: '密码', exact: true }).click();
+  await button('预检分步切换').click();
+  await button('确认开始准备').click();
+  await page.getByLabel('管理员密码').fill(secret);
+  await button('验证并执行').click();
+  await button('完成切换').waitFor();
+  assert.deepEqual((await api('auth/methods')).target, ['passkey']);
+  await page.goto(origin + '/readest/');
+  await button('退出登录').click();
+  await button('登录').waitFor();
+  await page.setViewportSize({ width: 390, height: 844 });
+  token = (await api('auth/login', { username: 'admin', password: secret })).access_token;
+  const methods = ['passkey'];
+  await api('account/reauth', { password: secret });
+  const { url } = await api('admin/invitations/create', { methods, purpose: 'new' });
+  await page.goto('about:blank');
+  await page.goto(url);
+  const join = button('创建通行密钥并加入书架');
+  await join.waitFor();
+  assert.equal(new URL(page.url()).hash, '');
+  assert.equal(await page.locator('input[type=password]').count(), 0);
+  await page.getByLabel('用户名', { exact: true }).fill('virtual-reader');
+  await join.click();
+  await button('退出登录').waitFor();
+  const user = db.prepare('SELECT id, password_hash, access_scope FROM users WHERE username=?').get('virtual-reader');
+  assert.equal(user.password_hash, null);
+  assert.equal(user.access_scope, 'selected');
+  assert.equal(db.prepare('SELECT count(*) AS n FROM user_passkeys WHERE user_id=?').get(user.id).n, 1);
+  await button('退出登录').click();
+  await button('使用通行密钥登录').click();
+  await button('退出登录').waitFor();
+  assert.ok(db.prepare('SELECT last_used_at FROM user_passkeys WHERE user_id=?').get(user.id).last_used_at);
+  assert.deepEqual(errors, []);
+  console.log('Admin transition, Passkey invitation, username, restricted ACL and discoverable login passed');
+} catch (error) {
+  console.error('Visible controls', await page.locator('button:visible, h2:visible').allTextContents(), errors);
+  throw error;
+} finally {
+  await browser.close();
+  server.closeAllConnections();
+  await new Promise(resolve => server.close(resolve));
+  db.close();
+}

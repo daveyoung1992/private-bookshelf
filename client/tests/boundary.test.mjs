@@ -277,7 +277,8 @@ test('Admin CRUD: server-side enforcement, shared ACL, no book sources', () => {
   assert.match(contract.api.adminUsers, /POST \/api\/admin\/users/);
 
   const admin = read('../server/src/admin.ts');
-  assert.match(admin, /hashPassword/);
+  assert.match(admin, /passwordHash\(input\.password\)/);
+  assert.match(read('../server/src/auth/common.ts'), /return hashPassword\(value\.trim\(\)\)/);
   assert.match(admin, /bookContentHash|contentHash/);
   const analysis = read('../server/src/analysis/ai-jobs.ts');
   assert.match(analysis, /b.content_hash = j.content_hash AND b.content_version = j.content_version/);

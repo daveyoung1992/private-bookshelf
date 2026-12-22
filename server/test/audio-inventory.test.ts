@@ -579,7 +579,7 @@ test('revoked accounts, version replacement and book deletion discard stale dema
   const f = fixture(t, { catalog: true });
   const book = String(f.db.prepare('SELECT id FROM books ORDER BY id LIMIT 1').get()?.id);
   const admin = String(f.db.prepare("SELECT id FROM users WHERE role='admin'").get()?.id);
-  const user = createUser(f.db, { username: 'inventory-reader', password: 'test-fixture-password' });
+  const user = createUser(f.db, { accessScope: 'selected', allowedBookIds: [book], username: 'inventory-reader', password: 'test-fixture-password' });
   f.inventory.register(f.target(book, 1, 1, admin));
   f.event(book, 1, { user_id: user.id });
   assert.deepEqual(f.protected(book), [1]);

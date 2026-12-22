@@ -101,6 +101,7 @@ test("create/update a user with all three policies; child accounts cannot be adm
   const books = (await (await app.request("/api/books", auth(studentToken))).json()) as { books: Array<{ age_min: number | null }> };
   assert.ok(books.books.every((b) => b.age_min !== null && b.age_min <= 8));
 
+  assert.equal((await app.request('/api/account/reauth', auth(adminToken, jsonBody({ password: app.config.adminPassword })))).status, 200);
   // Admin role requires policy=all.
   const denied = await app.request(`/api/admin/users/${user.id}`, auth(adminToken, jsonBody({
     role: "admin", policy: "allowlist",
@@ -119,7 +120,8 @@ test("create/update a user with all three policies; child accounts cannot be adm
   assert.ok(listed);
   assert.equal(listed.role, "admin");
   assert.equal(listed.policy, "all");
-  assert.equal(listed.active_session_count, 1);
+  assert.equal(listed.active_session_count, 0);
+  assert.equal((await app.request('/api/admin/users', auth(studentToken))).status, 401);
   assert.equal(Object.hasOwn(listed, 'access_token'), false);
   assert.equal(Object.hasOwn(listed, 'refresh_token'), false);
 });
@@ -139,6 +141,7 @@ test("last enabled administrator survives suspension, demotion and concurrent up
   const deniedAudit = isolated.db.prepare(`SELECT actor_id, target, detail FROM audit_log
     WHERE action = 'admin.user.update' AND outcome = 'denied' ORDER BY rowid`);
 
+  assert.equal((await isolated.request('/api/account/reauth', auth(token, jsonBody({ password: credential })))).status, 200);
   const backupCredential = randomUUID();
   const backup = await isolated.request(usersPath, auth(token, jsonBody({
     username: "backup-admin", password: backupCredential, role: "admin", disabled: true,
@@ -173,6 +176,7 @@ test("last enabled administrator survives suspension, demotion and concurrent up
 
   assert.equal((await update(token, backupId, { disabled: false })).status, 200);
   const otherToken = await isolated.login("backup-admin", backupCredential);
+  assert.equal((await isolated.request('/api/account/reauth', auth(otherToken, jsonBody({ password: backupCredential })))).status, 200);
   const responses = await Promise.all([
     update(token, admin.id, { disabled: true }),
     update(otherToken, backupId, { disabled: true }),
@@ -250,6 +254,7 @@ test("invalid admin input is rejected without leaking internals", async () => {
 
 test("updating a user to an existing username returns a conflict", async () => {
   const guest = findUserByUsername(app.db, "guest")!;
+  assert.equal((await app.request('/api/account/reauth', auth(adminToken, jsonBody({ password: app.config.adminPassword })))).status, 200);
   const response = await app.request(`/api/admin/users/${guest.id}`, auth(adminToken, jsonBody({
     username: "admin",
   }, { method: "PUT" })));

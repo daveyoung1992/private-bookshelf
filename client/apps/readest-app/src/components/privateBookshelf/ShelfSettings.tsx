@@ -1,11 +1,12 @@
 import { Button, Disclosure, DisclosureButton, DisclosurePanel } from '@headlessui/react';
-import { AudioLines, ChevronRight, CircleUserRound, CodeXml, Headphones, LayoutGrid, LogOut, Server } from 'lucide-react';
+import { AudioLines, ChevronRight, CircleUserRound, CodeXml, Headphones, LayoutGrid, LogOut, Server, ShieldCheck } from 'lucide-react';
 import { useEffect, useState, type ReactNode } from 'react';
 import type { Capabilities, PrivateBookshelfApi, PublicUser, Voice } from '@/services/privateBookshelf';
 import { expandNowPlaying } from '@/services/privateBookshelf/playbackNavigation';
 import { usePreviewClip } from './AdminTtsUi';
 import { VoiceCatalog } from './VoiceCatalog';
 import { SourceLink } from './SourceLink';
+import AccountSecurity from './AccountSecurity';
 import s from './Shelf.module.css';
 
 export function ShelfAccountLinks({ ready, admin, sourceUrl, onLogout }: {
@@ -32,11 +33,12 @@ type SettingsProps = {
   connectionError: string;
   hostForm: ReactNode;
   hasPlayer: boolean;
+  security?: 'setup' | 'verified' | null;
   onClose: () => void;
   children: ReactNode;
 };
 
-export function ShelfSettings({ api, user, capabilities, connectionError, hostForm, hasPlayer, onClose, children }: SettingsProps) {
+export function ShelfSettings({ api, user, capabilities, connectionError, hostForm, hasPlayer, security, onClose, children }: SettingsProps) {
   return <>
     {user && <div className={s['account']}>
       <CircleUserRound size={34} />
@@ -46,6 +48,14 @@ export function ShelfSettings({ api, user, capabilities, connectionError, hostFo
         expandNowPlaying();
       }}><Headphones size={18} />打开播放器</Button>}
     </div>}
+    {api && <Disclosure defaultOpen={!!security}>
+      <DisclosureButton className={s['service']}>
+        <ShieldCheck /><span>账号与安全<small>登录方式、会话与登录记录</small></span><ChevronRight size={18} />
+      </DisclosureButton>
+      <DisclosurePanel className={s['panel']}>
+        <AccountSecurity api={api} verified={security === 'verified'} onClose={onClose} />
+      </DisclosurePanel>
+    </Disclosure>}
     <h3>书架服务</h3>
     <Disclosure defaultOpen={!api || !!connectionError}>
       <DisclosureButton className={s['service']}>
@@ -58,7 +68,7 @@ export function ShelfSettings({ api, user, capabilities, connectionError, hostFo
         {capabilities && <p role='status'>已连接 {capabilities.name} · API {capabilities.api_version} · TTS {capabilities.capabilities.tts_provider}</p>}
       </DisclosurePanel>
     </Disclosure>
-    {api && <Disclosure defaultOpen>
+    {api && <Disclosure defaultOpen={!security}>
       <DisclosureButton className={s['service']}>
         <AudioLines /><span>音色试听<small>按语言、性别浏览可用音色</small></span><ChevronRight size={18} />
       </DisclosureButton>

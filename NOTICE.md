@@ -14,6 +14,14 @@
 
 客户端还使用 PDF.js（Apache-2.0）、zip.js（BSD-3-Clause）、fflate、React、Next.js、Tauri、daisyUI 和 marked（MIT）。管理后台使用 [`@headlessui/react` 2.2.10](https://github.com/tailwindlabs/headlessui/tree/d13526d02a2de92c4ad7b62c15cd980636543fe2)，MIT，Copyright (c) 2020 Tailwind Labs。
 
+## 身份认证依赖
+
+| 包与版本 | 来源 | 许可与版权 |
+| --- | --- | --- |
+| `@simplewebauthn/server` 14.2.1、`@simplewebauthn/browser` 14.2.0 | [SimpleWebAuthn](https://github.com/MasterKale/SimpleWebAuthn) | MIT，Copyright (c) 2020 Matthew Miller |
+| `openid-client` 6.9.1 | [openid-client](https://github.com/panva/openid-client) | MIT，Copyright (c) 2016 Filip Skokan |
+| `qrcode.react` 4.2.0 | [qrcode.react](https://github.com/zpao/qrcode.react) | ISC，Copyright (c) 2015, Paul O’Shannessy。内含 MIT 许可的 QR Code Generator |
+
 ## 同项目贡献
 
 本仓吸收并调整了 [youngwawapro 的同项目分支](https://github.com/youngwawapro/private-bookshelf)中的贡献。© youngwawapro，AGPL-3.0-only。听书与音频任务对应 `1ade90a`、`401a775`、`3ab2508`、`90ae16a`。登录与会话部分参考或改编自 `91be83e`、`d8af3ea`、`4e94a20`。

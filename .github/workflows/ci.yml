@@ -104,6 +104,7 @@ jobs:
         env:
           PBS_E2E_CHANNEL: chromium
         run: |
+          node tests/e2e/authentication.mjs
           node tests/e2e/reader-host.mjs
           node tests/e2e/shelf-details.mjs
           node tests/e2e/reader-state.mjs

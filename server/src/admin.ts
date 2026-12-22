@@ -1,7 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { publicUser, revokeUserSessions } from "./auth.ts";
-import { cleanLegacyBookData, findUserById, getAdminBook, hashPassword, legacyAccessScope, legacyAgeLimit, withImmediateTransaction } from "./db.ts";
+import { cleanLegacyBookData, findUserById, getAdminBook, legacyAccessScope, legacyAgeLimit, withImmediateTransaction } from "./db.ts";
+import { assertAdminAccess, atomic, newMember, passwordHash, requireMethod, username as normalizeUsername } from './auth/common.ts';
+import { HttpError } from './routes/io.ts';
 import type { AccessScope, Book, Policy, Role, User } from "./types.ts";
 
 /** Admin-side mutations. All callers must pass `requireAdmin` first. */
@@ -253,14 +255,14 @@ export function readChapterText(db: DatabaseSync, bookId: string): Array<{ title
 
 export function parseUserInput(body: Record<string, unknown>, creating: boolean): UserInput {
   const input: UserInput = {
-    username: str(body.username, "username", 100, creating),
+    username: creating || body.username !== undefined ? normalizeUsername(body.username) : '',
   };
-  if (creating && !body.password) throw new AdminInputError("password is required");
-  if (body.password !== undefined) {
-    const password = str(body.password, "password", 200, true);
-    if ([...password].length < 8) throw new AdminInputError("password must be at least 8 characters");
+  if (creating || body.password !== undefined) {
+    const password = str(body.password, 'password', 200, true);
+    if ([...password].length < 8) throw new AdminInputError('password must be at least 8 characters');
     input.password = password;
   }
+  if (body.pending !== undefined) throw new AdminInputError('use the approval endpoint to approve members');
   if (body.display_name !== undefined) input.displayName = str(body.display_name, "display_name", 100);
   if (body.role !== undefined) {
     if (!ROLES.includes(body.role as Role)) throw new AdminInputError("invalid role");
@@ -294,7 +296,7 @@ export function resolveAccess(input: UserInput, current?: User) {
   const legacyPolicy = input.accessScope === undefined ? input.policy : undefined;
   const requestedAge = input.ageLimit === undefined ? current?.ageLimit ?? null : input.ageLimit;
   const accessScope = legacyPolicy === undefined
-    ? input.accessScope ?? current?.accessScope ?? (current ? legacyAccessScope(current.policy) : "all")
+    ? input.accessScope ?? current?.accessScope ?? (current ? legacyAccessScope(current.policy) : input.role === 'admin' ? 'all' : 'selected')
     : legacyAccessScope(legacyPolicy);
   const ageLimit = legacyPolicy === undefined ? requestedAge : legacyAgeLimit(legacyPolicy, requestedAge);
   const includeUnknown = input.includeUnknown ?? current?.includeUnknown ?? false;
@@ -310,52 +312,58 @@ function validateAdminRole(role: Role, accessScope: AccessScope, ageLimit: numbe
 }
 
 export function createUser(db: DatabaseSync, input: UserInput): User {
-  const id = `user-${randomUUID().slice(0, 8)}`;
-  const now = new Date().toISOString();
-  const role = input.role ?? "member";
+  const role = input.role ?? 'member';
   const access = resolveAccess(input);
   validateAdminRole(role, access.accessScope, access.ageLimit);
-  const passwordHash = hashPassword(input.password!);
-  return withImmediateTransaction(db, () => {
-    db.prepare(`INSERT INTO users
-      (id,username,password_hash,display_name,role,disabled,policy,access_scope,age_limit,include_unknown,created_at)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?)`)
-      .run(id, input.username, passwordHash, input.displayName ?? input.username,
-        role, input.disabled ? 1 : 0, access.policy, access.accessScope, access.ageLimit,
-        access.includeUnknown ? 1 : 0, now);
+  return atomic(db, () => {
+    requireMethod(db, 'password');
+    const id = newMember(db, normalizeUsername(input.username), input.displayName ?? '', passwordHash(input.password), false);
+    db.prepare(`UPDATE users SET role=?, disabled=?, policy=?, access_scope=?, age_limit=?, include_unknown=? WHERE id=?`)
+      .run(role, input.disabled ? 1 : 0, access.policy, access.accessScope, access.ageLimit, access.includeUnknown ? 1 : 0, id);
     setUserGrants(db, id, input);
     return findUserById(db, id)!;
   });
 }
 
-export function updateUser(db: DatabaseSync, id: string, input: UserInput): User {
-  const passwordHash = input.password === undefined ? undefined : hashPassword(input.password);
-  return withImmediateTransaction(db, () => {
+export function updateUser(db: DatabaseSync, id: string, input: UserInput, config?: import('./config.ts').Config): User {
+  return atomic(db, () => {
     const current = findUserById(db, id);
     if (!current) throw new AdminInputError("user not found");
-    const username = input.username || current.username;
+    const resetting = input.password !== undefined;
+    let hash = current.passwordHash;
+    if (resetting) {
+      requireMethod(db, 'password');
+      if (!hash) throw new AdminInputError('use account activation to register a new credential');
+      hash = passwordHash(input.password);
+    }
+    const username = input.username ? normalizeUsername(input.username) : current.username;
     if (username !== current.username && db.prepare("SELECT 1 FROM users WHERE username = ? AND id <> ?").get(username, id)) {
       throw new DuplicateUsernameError();
     }
     const role = input.role ?? current.role;
     const disabled = input.disabled ?? current.disabled;
-    if (current.role === "admin" && !current.disabled && (disabled || role !== "admin")) {
-      const otherAdmin = db.prepare("SELECT 1 FROM users WHERE role = 'admin' AND disabled = 0 AND id <> ? LIMIT 1").get(id);
-      if (!otherAdmin) throw new LastAdminError();
-    }
+    if (role === 'admin' && current.pending) throw new AdminInputError('approve the member before assigning an administrator role');
     const access = resolveAccess(input, current);
-    // A legacy admin may already have had a restricted policy. Its account can
-    // still be reset or suspended, while new restrictions and promotions are checked.
+    // Preserve existing administrator policies while checking new restrictions and promotions.
     if (role !== current.role || access.accessScope !== current.accessScope || access.ageLimit !== current.ageLimit) {
       validateAdminRole(role, access.accessScope, access.ageLimit);
     }
-    db.prepare(`UPDATE users SET username=?, password_hash=?, display_name=?, role=?, disabled=?,
+    const renamed = username !== current.username;
+    db.prepare(`UPDATE users SET username=?, display_name=?, role=?, disabled=?, password_hash=?,
+      password_verified_at=CASE WHEN ? THEN NULL ELSE password_verified_at END,
       policy=?, access_scope=?, age_limit=?, include_unknown=? WHERE id=?`)
-      .run(username, passwordHash ?? current.passwordHash,
-        input.displayName ?? current.displayName, role, disabled ? 1 : 0,
+      .run(username, input.displayName === undefined ? current.displayName : input.displayName || username,
+        role, disabled ? 1 : 0, hash, Number(renamed || resetting),
         access.policy, access.accessScope, access.ageLimit, access.includeUnknown ? 1 : 0, id);
     setUserGrants(db, id, input);
-    if (passwordHash !== undefined || disabled) revokeUserSessions(db, id);
+    if (current.role === 'admin' || role === 'admin') {
+      try { assertAdminAccess(db, config); }
+      catch (error) {
+        if (error instanceof HttpError && error.status === 409) throw new LastAdminError();
+        throw error;
+      }
+    }
+    if (disabled || role !== current.role || renamed || resetting) revokeUserSessions(db, id);
     return findUserById(db, id)!;
   });
 }
@@ -379,6 +387,7 @@ export function publicAdminUser(user: User) {
   return {
     ...publicUser(user),
     disabled: user.disabled,
+    pending: user.pending ?? false,
     allowed_book_ids: user.allowedBookIds,
     allowed_group_ids: user.allowedGroupIds ?? [],
   };

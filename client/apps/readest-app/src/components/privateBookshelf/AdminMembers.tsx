@@ -1,11 +1,14 @@
 import { Button, Input, Select } from '@headlessui/react';
 import { Plus } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   ApiError, PrivateBookshelfApi, loadHostConfig, loadSession,
   type AccessPreview, type AccessSettings, type AdminBook, type AdminUser, type BookGroup,
 } from '@/services/privateBookshelf';
 import { AdminEmpty, AdminStatus, matchesSearch, type AdminMutation } from './AdminUi';
+import { AdminConfirm, localMethods, methodNames, type AuthSettings } from './AdminAuth';
+import { AdminMemberSecurity } from './AdminMemberSecurity';
+import { InviteForm } from './AdminInvitations';
 import { SettingsPage, SettingsRow, SettingsCheck, SettingsOptions, SettingsWindow } from './AdminSettingsSection';
 
 export function memberHref(id: string) { return `#users/${encodeURIComponent(id)}`; }
@@ -20,14 +23,14 @@ export function accessSettings(user: AdminUser): AccessSettings {
   };
 }
 
-const memberName = (user: AdminUser) => user.display_name || user.username;
+const memberName = (user: AdminUser) => user.display_name && user.display_name !== user.username ? `${user.display_name}（${user.username}）` : user.username;
 const backToMembers = <a className='set-text' href='#users'>返回成员</a>;
 const defaultAccess: AccessSettings = {
   access_scope: 'selected', age_limit: null, include_unknown: false, allowed_book_ids: [], allowed_group_ids: [],
 };
 
 // The list route supplies users only. Fetch the supplemental counts via the same authenticated API.
-export function AdminMembers({ users, api: suppliedApi }: { users: AdminUser[]; api?: PrivateBookshelfApi }) {
+export function AdminMembers({ users, settings, api: suppliedApi }: { users: AdminUser[]; settings: AuthSettings; api?: PrivateBookshelfApi }) {
   const [api] = useState(() => {
     if (suppliedApi) return suppliedApi;
     const host = loadHostConfig();
@@ -64,24 +67,33 @@ export function AdminMembers({ users, api: suppliedApi }: { users: AdminUser[]; 
     return () => controller.abort();
   }, [api, users, retry]);
   const [search, setSearch] = useState('');
-  const visible = users.filter((user) => matchesSearch(search, user.username, user.display_name));
+  const byId = new Map(settings.members.map((item) => [item.id, item]));
+  const [pendingOnly, setPendingOnly] = useState(false);
+  const pending = settings.members.filter((item) => item.status === 'pending').length;
+  const visible = users.filter((user) => (!pendingOnly || byId.get(user.id)?.status === 'pending') && matchesSearch(search, user.username, user.display_name));
   const trial = users.find((user) => user.role === 'member') ?? users[0];
   return <SettingsPage title='成员与权限'>
     <section className='set-panel' aria-label='成员列表'>
-      <div className='set-spread'><h2>成员</h2><a href='#new-user' className='set-text'><Plus size={18} aria-hidden />添加</a></div>
-      {users.length > 10 && <label className='set-field'><Input type='search' aria-label='搜索成员' placeholder='搜索账号或称呼'
-        value={search} onChange={(event) => setSearch(event.target.value)} /></label>}
+      <div className='set-spread'><h2>成员</h2>{settings.methods.includes('password') && <a href='#new-user' className='set-text'><Plus size={18} aria-hidden />添加</a>}</div>
+      {!!localMethods(settings.methods).length && <div className='set-spread'><a href='#invite' className='set-text'>邀请成员</a>
+        <a href='#invitations' className='set-text'>邀请管理</a></div>}
+      {settings.methods.includes('oidc') && <small>统一账号用户首次登录后填写用户名，{settings.auto_approve ? '自动加入' : '等待审批'}。书籍需单独授权。</small>}
+      <label className='set-field'><Input type='search' aria-label='搜索成员' placeholder='搜索用户名或称呼'
+        value={search} onChange={(event) => setSearch(event.target.value)} /></label>
+      {(pending > 0 || pendingOnly) && <SettingsCheck checked={pendingOnly} onChange={setPendingOnly}>仅显示待审批（{pending}）</SettingsCheck>}
       {visible.map((user) => <div className='set-item set-spread' key={user.id}>
-        <div><strong>{memberName(user)}</strong>{user.display_name && user.display_name !== user.username && <small>{user.username}</small>}
-          <small>{user.disabled ? '停用' : '启用'}{user.role === 'admin' ? ' · 管理员' : ''} · {counts[user.id] !== undefined ? `${counts[user.id]} 本可读` : failed || !api ? '可读数量待查询' : '计算中…'}</small>
+        <div><strong>{memberName(user)}</strong>
+          <small>{methodNames(byId.get(user.id)?.methods.filter((method) => settings.methods.includes(method)) ?? []) || '暂无可用登录方式'}</small>
+          <small>{user.disabled ? '停用' : byId.get(user.id)?.status === 'pending' ? '待审批' : '启用'}{user.role === 'admin' ? ' · 管理员' : ''} · {counts[user.id] !== undefined ? `${counts[user.id]} 本可读` : failed || !api ? '可读数量待查询' : '计算中…'}</small>
         </div>
         <div className='set-actions'><a className='set-text' href={memberHref(user.id)} aria-label={`${memberName(user)} 权限`}>权限</a>
-          <a className='set-text neutral' href={`${memberHref(user.id)}/account`} aria-label={`${memberName(user)} 账号`}>账号</a></div>
+          <a className='set-text neutral' href={`${memberHref(user.id)}/account`} aria-label={`${memberName(user)} 账号`}>{byId.get(user.id)?.status === 'pending' ? '审批' : '账号'}</a></div>
       </div>)}
       {!visible.length && <AdminEmpty>{users.length ? '没有符合条件的成员。' : '暂无成员。'}</AdminEmpty>}
       {failed && <Button className='set-text' onClick={() => setRetry((value) => value + 1)}>重试读取可读数量</Button>}
     </section>
     <section className='set-panel'>
+      <SettingsRow title='认证与安全' sub={settings.target ? `正在切换到${methodNames(settings.target)} · 查看进度` : methodNames(settings.methods)} href='#auth' />
       <SettingsRow title='书籍分组' sub={groupCount === undefined ? '管理授权分组' : `${groupCount} 个授权分组`} href='#collections' />
       <SettingsRow title='权限试算' sub='按成员查看命中来源与排除原因' href={trial ? `${memberHref(trial.id)}/trial` : undefined} disabled={!trial} />
     </section>
@@ -233,10 +245,13 @@ function MemberTrial({ api, user, books, groups }: { api: PrivateBookshelfApi; u
   </SettingsPage>;
 }
 
-function AccountSecurity({ api, user, busy, mutate }: { api: PrivateBookshelfApi; user: AdminUser; busy: boolean; mutate: AdminMutation }) {
-  const [confirm, setConfirm] = useState(false);
-  const [password, setPassword] = useState('');
-  const [feedback, setFeedback] = useState<{ target: 'account' | 'credential'; message: string } | null>(null);
+function AccountSecurity({ api, user, busy, mutate, settings, reload }: DetailProps & { user: AdminUser }) {
+  const [confirm, setConfirm] = useState<'status' | 'role' | null>(null);
+  const member = settings.members.find((item) => item.id === user.id);
+  const admin = user.role === 'admin';
+  const roleLabel = admin ? '降为普通成员' : '设为管理员';
+  const statusLabel = user.disabled ? '启用账号' : '停用并撤销会话';
+  const [feedback, setFeedback] = useState<string | null>(null);
   const [sessionCount, setSessionCount] = useState<number | null>();
   const [sessionRevision, setSessionRevision] = useState(0);
   useEffect(() => {
@@ -255,57 +270,55 @@ function AccountSecurity({ api, user, busy, mutate }: { api: PrivateBookshelfApi
   }
 
   const [refused, setRefused] = useState(false);
-  async function changeAccount() {
+  async function changeAccount(change: 'role' | 'status') {
     setFeedback(null); setRefused(false);
     const disabled = !user.disabled;
+    const input = change === 'status' ? { disabled } : admin ? { role: 'member', access_scope: 'selected' }
+      : { role: 'admin', access_scope: 'all', age_limit: null };
     let lastAdmin = false;
     const saved = await mutate(async () => {
-      try { await api.adminUpdateUser(user.id, { disabled }); }
+      try { await api.adminUpdateUser(user.id, input); }
       catch (failure) {
         if (!(failure instanceof ApiError) || failure.code !== 'last_admin') throw failure;
         lastAdmin = true;
       }
     }, '');
     if (saved) {
-      setConfirm(false);
-      setPassword('');
+      setConfirm(null);
       setRefused(lastAdmin);
       if (!lastAdmin) {
         refreshSessionCount();
-        setFeedback({ target: 'account', message: disabled ? '账号已停用并撤销会话。' : '账号已启用。' });
+        setFeedback(change === 'role' ? '角色已修改。' : disabled ? '账号已停用并撤销会话。' : '账号已启用。');
+        reload();
       }
     }
   }
   return <SettingsPage title={`${memberName(user)} · 账号安全`} back={backToMembers}>
     <section className='set-panel'>
-      <p>{user.disabled ? '已停用' : '已启用'}</p>
+      <p>{admin ? '管理员' : '普通成员'} · {user.disabled ? '已停用' : member?.status === 'pending' ? '待审批' : '已启用'}</p>
       <p role='status'>{sessionCount === undefined ? '正在读取有效会话数…' : sessionCount === null
         ? '有效会话数暂不可用。' : `${sessionCount} 个有效会话`}</p>
       {sessionCount === null && <Button className='set-text' onClick={refreshSessionCount}>重新读取有效会话数</Button>}
-      <Button className={user.disabled ? 'set-primary' : 'set-text danger'} disabled={busy}
-        onClick={() => {
-          if (user.disabled) void changeAccount();
-          else { setConfirm(true); setRefused(false); setFeedback(null); }
-        }}>{user.disabled ? '启用账号' : '停用并撤销会话'}</Button>
-      {confirm && !user.disabled && <><p>停用「{memberName(user)}」并撤销所有有效会话？</p>
-        <Button className='set-primary red' disabled={busy} onClick={() => void changeAccount()}>确认停用并撤销会话</Button>
-        <Button className='set-text neutral' disabled={busy} onClick={() => setConfirm(false)}>取消</Button></>}
-      {refused && <p role='alert' className='set-feedback error'>至少需要保留一名启用的管理员，无法停用此账号。</p>}
-      {feedback?.target === 'account' && <small role='status' className='set-feedback'>{feedback.message}</small>}
+      {user.disabled && !localMethods(settings.methods).length && !member?.methods.includes('oidc')
+        ? <p>该成员未关联统一账号。请先开启本地登录方式，再启用原账号并补办。</p>
+        : <Button className={user.disabled ? 'set-primary' : 'set-text danger'} disabled={busy}
+          onClick={() => {
+            if (user.disabled && !admin) void changeAccount('status');
+            else { setConfirm('status'); setRefused(false); setFeedback(null); }
+          }}>{statusLabel}</Button>}
+      {!user.disabled && member?.status !== 'pending' && <Button className='set-text' disabled={busy}
+        onClick={() => { setConfirm('role'); setRefused(false); setFeedback(null); }}>{roleLabel}</Button>}
+      {confirm && <>
+        <p>{confirm === 'role' ? (admin ? '降级后仅保留指定书籍和分组的阅读权限。' : '管理员可管理全站并阅读全部上架书籍，适龄限制将移除。') + '角色变更将撤销全部会话。'
+          : `${statusLabel} · ${memberName(user)}`}</p>
+        {admin || confirm === 'role'
+          ? <AdminConfirm api={api} allowed={settings.methods} className='set-primary red' disabled={busy} onConfirm={() => changeAccount(confirm)}>确认{confirm === 'role' ? roleLabel : statusLabel}</AdminConfirm>
+          : <Button className='set-primary red' disabled={busy} onClick={() => void changeAccount(confirm)}>确认{statusLabel}</Button>}
+        <Button className='set-text neutral' disabled={busy} onClick={() => setConfirm(null)}>取消</Button></>}
+      {refused && <p role='alert' className='set-feedback error'>至少需要保留一名启用的管理员，无法执行此操作。</p>}
+      {feedback && <small role='status' className='set-feedback'>{feedback}</small>}
     </section>
-    <form className='set-panel' onSubmit={async (event) => {
-      event.preventDefault();
-      if (password.length < 8 || busy) return;
-      if (await mutate(() => api.adminUpdateUser(user.id, { password }), '')) {
-        refreshSessionCount();
-        setPassword(''); setConfirm(false); setRefused(false); setFeedback({ target: 'credential', message: '重置口令并撤销会话成功。' });
-      }
-    }}>
-      <label className='set-field'>新口令（至少 8 字符）<Input type='password' autoComplete='new-password' value={password}
-        maxLength={200} disabled={busy} onChange={(e) => { setPassword(e.target.value); setFeedback(null); setConfirm(false); }} /></label>
-      <Button type='submit' className='set-primary' disabled={busy || password.length < 8}>重置口令</Button>
-      {feedback?.target === 'credential' && <small role='status' className='set-feedback'>{feedback.message}</small>}
-    </form>
+    {!confirm && <AdminMemberSecurity api={api} user={user} settings={settings} reload={reload} mutate={mutate} busy={busy} />}
   </SettingsPage>;
 }
 
@@ -315,20 +328,24 @@ const ageOptions = [6, 12, 16, 18];
 type DetailProps = {
   api: PrivateBookshelfApi; user?: AdminUser; books: AdminBook[]; groups: BookGroup[];
   initialBookId?: string; busy: boolean; mutate: AdminMutation;
-  onCreate: (input: Record<string, unknown>) => void;
+  settings: AuthSettings; reload: () => void; invite?: boolean;
+  onCreate: (input: Record<string, unknown>) => void | Promise<void>;
 };
 
 export function MemberDetail(props: DetailProps) {
-  const { user, api, books, groups, busy, mutate } = props;
+  const { user, api, books, groups, settings, invite } = props;
+  if (!user && !(invite ? localMethods(settings.methods).length : settings.methods.includes('password'))) {
+    return <SettingsPage title='成员与权限' back={backToMembers}><p>当前登录方式不支持此开户操作。</p></SettingsPage>;
+  }
   const hash = typeof window !== 'undefined' ? window.location.hash : '';
   const prefix = user ? `${memberHref(user.id)}/` : '';
   const page = prefix && hash.startsWith(prefix) ? hash.slice(prefix.length) : undefined;
-  if (user && page === 'account') return <AccountSecurity api={api} user={user} busy={busy} mutate={mutate} />;
+  if (user && page === 'account') return <AccountSecurity {...props} user={user} />;
   if (user && page === 'trial') return <MemberTrial api={api} user={user} books={books} groups={groups} />;
   return <MemberEditor {...props} />;
 }
 
-function MemberEditor({ api, user, books, groups, initialBookId, busy, mutate, onCreate }: DetailProps) {
+function MemberEditor({ api, user, books, groups, initialBookId, busy, mutate, onCreate, invite, settings }: DetailProps) {
   const initial = user ? accessSettings(user) : initialBookId ? { ...defaultAccess, allowed_book_ids: [initialBookId] } : defaultAccess;
   const [access, setAccess] = useState<AccessSettings>(initial);
   const [ageEnabled, setAgeEnabled] = useState(initial.age_limit !== null);
@@ -341,43 +358,57 @@ function MemberEditor({ api, user, books, groups, initialBookId, busy, mutate, o
   const [onlySelected, setOnlySelected] = useState(false);
   const [feedback, setFeedback] = useState('');
   const { users } = useMemberDirectory(api, user);
-  const admin = user?.role === 'admin';
+  const [createAdmin, setCreateAdmin] = useState(false);
+  const admin = user?.role === 'admin' || createAdmin;
+  const renamed = user && user.username !== username.trim();
+  const needsConfirmation = createAdmin || renamed;
+  const formRef = useRef<HTMLFormElement>(null);
   const validAge = admin || !ageEnabled || (age !== '' && Number.isInteger(Number(age)) && Number(age) >= 0 && Number(age) <= 120);
   const authorization: AccessSettings = {
     ...access, age_limit: ageEnabled ? Number(age) : null, include_unknown: ageEnabled && access.include_unknown,
   };
-  const preview = validAge ? { ...(admin ? initial : authorization), user_id: user?.id } : null;
-  const dirty = username !== (user?.username ?? '') || displayName !== (user?.display_name ?? '') || !!password ||
+  const preview = validAge ? { ...(createAdmin ? { ...defaultAccess, access_scope: 'all' as const } : admin ? initial : authorization), user_id: user?.id } : null;
+  const dirty = createAdmin || username !== (user?.username ?? '') || displayName !== (user?.display_name ?? '') || !!password ||
     JSON.stringify(authorization) !== JSON.stringify(initial);
   const duplicate = users.some((item) => item.id !== user?.id && item.username === username.trim());
   const valid = !!username.trim() && !duplicate && validAge && (!!user || password.length >= 8);
   const set = (patch: Partial<AccessSettings>) => { setAccess((old) => ({ ...old, ...patch })); setFeedback(''); };
   const reset = () => {
-    setAccess(initial); setAgeEnabled(initial.age_limit !== null); setAge(initial.age_limit?.toString() ?? '12');
+    setCreateAdmin(false); setAccess(initial); setAgeEnabled(initial.age_limit !== null); setAge(initial.age_limit?.toString() ?? '12');
     setCustomAge(initial.age_limit !== null && !ageOptions.includes(initial.age_limit));
     setUsername(user?.username ?? ''); setDisplayName(user?.display_name ?? ''); setPassword(''); setFeedback('');
   };
-  return <SettingsPage title={user ? '编辑成员' : '添加成员'} back={backToMembers}>
-    <form className='set-stack' onSubmit={async (event) => {
+  async function saveMember() {
+    if (invite || !valid || busy || !formRef.current?.reportValidity()) return;
+    const identity = { username: username.trim(), display_name: displayName.trim() || username.trim() };
+    if (user) {
+      const accessChanged = !admin && JSON.stringify(authorization) !== JSON.stringify(initial);
+      if (await mutate(() => api.adminUpdateUser(user.id, accessChanged ? { ...identity, ...authorization } : identity), '')) {
+        setUsername(identity.username); setDisplayName(identity.display_name);
+        setFeedback('保存成员成功。');
+      }
+    } else await onCreate({ ...identity, ...(createAdmin ? { role: 'admin' } : authorization), password });
+  }
+  return <SettingsPage title={user ? '编辑成员' : invite ? '邀请成员' : '添加成员'} back={backToMembers}>
+    {invite && <p>邀请将创建普通成员。可预设阅读权限，用户名由受邀人填写。</p>}
+    {!user && !invite && <section className='set-panel'>
+      <SettingsCheck checked={createAdmin} disabled={busy} onChange={setCreateAdmin}>创建管理员账号</SettingsCheck>
+      {createAdmin && <p className='set-feedback error'>该账号将有权管理全站并访问全部上架书籍。</p>}
+    </section>}
+    {renamed && <p>修改用户名会撤销该账号的所有会话。</p>}
+    <form ref={formRef} className='set-stack' onSubmit={(event) => {
       event.preventDefault();
-      if (!valid || busy) return;
-      const identity = { username: username.trim(), display_name: displayName.trim() || username.trim() };
-      if (user) {
-        if (await mutate(() => api.adminUpdateUser(user.id, admin ? identity : { ...identity, ...authorization }), '')) {
-          setUsername(identity.username); setDisplayName(identity.display_name);
-          setFeedback('保存成员成功。');
-        }
-      } else onCreate({ ...identity, ...authorization, password });
+      if (!needsConfirmation) void saveMember();
     }}>
       <fieldset disabled={busy} className='set-stack'>
         <section className='set-panel'>
-          <label className='set-field'>账号名称<Input autoComplete='off' name='username' required maxLength={100} value={username} onChange={(e) => { setUsername(e.target.value); setFeedback(''); }} /></label>
+          {!invite && <label className='set-field'>账号名称<Input autoComplete='off' name='username' required maxLength={100} value={username} onChange={(e) => { setUsername(e.target.value); setFeedback(''); }} /></label>}
           {duplicate && <small role='alert' className='set-feedback error'>账号名称已存在。</small>}
           {admin ? <p>管理员可访问全部上架书籍。</p> : <label className='set-field'>访问范围<Select value={access.access_scope} onChange={(e) => set({ access_scope: e.target.value === 'all' ? 'all' : 'selected' })}>
             <option value='all'>全部</option><option value='selected'>指定</option></Select></label>}
-          <SettingsOptions title='显示名称' defaultOpen={!!user?.display_name && user.display_name !== user.username}>
+          {!invite && <SettingsOptions title='显示名称' defaultOpen={!!user?.display_name && user.display_name !== user.username}>
             <label className='set-field'>显示名称<Input name='display_name' maxLength={100} value={displayName} onChange={(e) => { setDisplayName(e.target.value); setFeedback(''); }} /></label>
-          </SettingsOptions>
+          </SettingsOptions>}
         </section>
         {!admin && access.access_scope === 'selected' && <section className='set-panel'>
           <h2>书籍分组</h2>
@@ -400,14 +431,17 @@ function MemberEditor({ api, user, books, groups, initialBookId, busy, mutate, o
           }}>{ageOptions.map((value) => <option key={value} value={value}>{value}</option>)}<option value='custom'>自定义</option></Select></label>
             {customAge && <label className='set-field'>自定义年龄上限<Input type='number' min={0} max={120} required value={age} onChange={(e) => { setAge(e.target.value); setFeedback(''); }} /></label>}
             <SettingsCheck checked={access.include_unknown} disabled={busy} onChange={(checked) => set({ include_unknown: checked })}>允许未标注适龄的书</SettingsCheck></>}
-          {!user && <label className='set-field'>初始口令（至少 8 字符）<Input name='password' type='password' autoComplete='new-password' maxLength={200} value={password} onChange={(e) => setPassword(e.target.value)} /></label>}
         </section>}
+        {!invite && !user && <section className='set-panel'><label className='set-field'>初始口令（至少 8 字符）<Input name='password' type='password' autoComplete='new-password' maxLength={200} value={password} onChange={(e) => setPassword(e.target.value)} /></label></section>}
         <MemberPreview api={api} input={preview} books={books} groups={groups} />
-        <Button type='submit' className='set-primary' disabled={!valid || busy}>保存成员</Button>
+        {!invite && (needsConfirmation
+          ? <AdminConfirm api={api} allowed={settings.methods} className='set-primary' disabled={!valid || busy} onConfirm={saveMember}>保存成员</AdminConfirm>
+          : <Button type='submit' className='set-primary' disabled={!valid || busy}>保存成员</Button>)}
         {feedback && <small role='status' className='set-feedback'>{feedback}</small>}
         {dirty && <Button type='button' className='set-text' onClick={reset}>放弃草稿</Button>}
       </fieldset>
     </form>
+    {invite && <InviteForm api={api} settings={settings} access={validAge ? authorization : null} close={() => { window.location.hash = 'invitations'; }} />}
     {user && <a href={`${memberHref(user.id)}/account`} className='set-text'>账号安全</a>}
   </SettingsPage>;
 }

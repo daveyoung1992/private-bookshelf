@@ -1,7 +1,8 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, expect, test, vi } from 'vitest';
 import { AdminMembers, BookAccess, MemberDetail, accessSettings } from '@/components/privateBookshelf/AdminMembers';
-import { ApiError, type AccessPreview, type AdminBook, type AdminUser, type BookGroup, type PrivateBookshelfApi } from '@/services/privateBookshelf';
+import { ApiError, type AccessPreview, type AdminBook, type AdminUser, type BookGroup, PrivateBookshelfApi } from '@/services/privateBookshelf';
+import type { AuthSettings } from '@/components/privateBookshelf/AdminAuth';
 import type { AdminMutation } from '@/components/privateBookshelf/AdminUi';
 
 const member: AdminUser = {
@@ -21,23 +22,33 @@ const rows: AccessPreview[] = [
   { book_id: 'allowed', readable: true, sources: ['group:family'], reason: null },
   { book_id: 'hidden', readable: false, sources: [], reason: 'unpublished' },
 ];
+const settings: AuthSettings = { methods: ['password'], target: null, version: 1, auto_approve: false, auto_redirect: false, passkey_ready: true, oidc_ready: true,
+  members: [admin, member].map(({ id, username, role }) => ({ id, username, role, methods: ['password'], status: 'ready' })) };
 const button = (name: string) => screen.getByRole('button', { name });
 function fixture() {
   const adminAccessPreview = vi.fn(async () => rows);
   const adminUpdateUser = vi.fn(async () => undefined);
   const adminUsers = vi.fn(async () => [{ ...admin, active_session_count: 2 }, { ...member, active_session_count: 0 }]);
   const adminBookGroups = vi.fn(async () => groups);
-  const api = { adminAccessPreview, adminUpdateUser, adminUsers, adminBookGroups } as unknown as PrivateBookshelfApi;
+  const requests = vi.fn(async (input: RequestInfo | URL, _init?: RequestInit) => {
+    const path = new URL(String(input)).pathname;
+    if (path === '/api/account/security') return Response.json({ username: admin.username, methods: ['password'], has_password: true });
+    if (path === '/api/admin/auth/member') return Response.json({ passkeys: [], oidc: [], has_password: true });
+    if (path === '/api/account/reauth') return Response.json({ ok: true });
+    throw new Error(`unexpected request ${path}`);
+  });
+  const api = Object.assign(new PrivateBookshelfApi({ host: { baseUrl: 'https://test.invalid' }, session: () => ({ accessToken: 'test-access', refreshToken: 'test-refresh' }), fetchImpl: requests }),
+    { adminAccessPreview, adminUpdateUser, adminUsers, adminBookGroups });
   const mutate: AdminMutation = async (work) => { await work(); return true; };
   const onCreate = vi.fn();
-  return { api, adminAccessPreview, adminUpdateUser, adminUsers, adminBookGroups, mutate, onCreate };
+  return { api, requests, adminAccessPreview, adminUpdateUser, adminUsers, adminBookGroups, mutate, onCreate, settings, reload: vi.fn() };
 }
 const props = () => ({ ...fixture(), books, groups, busy: false });
 afterEach(() => { cleanup(); window.history.replaceState(null, '', '/'); vi.restoreAllMocks(); });
 
 test('58 shows member summary, separate permission/account links, groups and trial entry using server counts', async () => {
   const { api, adminAccessPreview } = fixture();
-  render(<AdminMembers users={[admin, member]} api={api} />);
+  render(<AdminMembers users={[admin, member]} api={api} settings={settings} />);
   expect(screen.getByRole('heading', { name: '成员与权限' })).toBeTruthy();
   expect(screen.getByRole('link', { name: '添加' }).getAttribute('href')).toBe('#new-user');
   expect(screen.getByRole('link', { name: '小满 权限' }).getAttribute('href')).toBe('#users/child');
@@ -113,17 +124,28 @@ test('61 separates account state and credential changes, confirms revocation and
   expect(screen.getByRole('heading', { name: '林秋 · 账号安全' })).toBeTruthy();
   expect(await screen.findByText('2 个有效会话')).toBeTruthy();
   expect(screen.queryByLabelText('访问范围')).toBeNull();
-  expect(button('重置口令')).toHaveProperty('disabled', true);
+  expect(screen.queryByLabelText(/新口令/)).toBeNull();
   fireEvent.click(button('停用并撤销会话'));
-  expect(fixture.adminUpdateUser).not.toHaveBeenCalled();
+  expect(screen.queryByLabelText('管理员密码')).toBeNull();
   fireEvent.click(button('确认停用并撤销会话'));
+  expect(fixture.adminUpdateUser).not.toHaveBeenCalled();
+  await reauthenticate();
   expect((await screen.findByRole('alert')).textContent).toContain('至少需要保留一名启用的管理员');
   expect(fixture.adminUpdateUser).toHaveBeenCalledWith(admin.id, { disabled: true });
+  fireEvent.click(await screen.findByRole('button', { name: '修改密码' }));
+  expect(button('确认修改密码并撤销会话')).toHaveProperty('disabled', true);
   fireEvent.change(screen.getByLabelText(/新口令/), { target: { value: 'test-reset-123' } });
-  fireEvent.click(button('重置口令'));
+  fireEvent.click(button('确认修改密码并撤销会话'));
+  expect(fixture.adminUpdateUser).toHaveBeenCalledTimes(1);
+  await reauthenticate();
   await waitFor(() => expect(fixture.adminUpdateUser).toHaveBeenLastCalledWith(admin.id, { password: 'test-reset-123' }));
   await waitFor(() => expect(screen.getByLabelText(/新口令/)).toHaveProperty('value', ''));
 });
+
+async function reauthenticate() {
+  fireEvent.change(await screen.findByLabelText('管理员密码'), { target: { value: 'test-current' } });
+  fireEvent.click(button('验证并执行'));
+}
 
 test('61 enables a disabled member independently of grants and preserves administrator access policy', async () => {
   window.history.replaceState(null, '', '#users/child/account');
@@ -137,8 +159,53 @@ test('61 enables a disabled member independently of grants and preserves adminis
   expect(screen.queryByLabelText('访问范围')).toBeNull();
   expect(screen.queryByRole('checkbox', { name: '开启年龄限制' })).toBeNull();
   fireEvent.change(screen.getByLabelText('账号名称'), { target: { value: '新管理员名' } });
+  const form = screen.getByLabelText('账号名称').closest('form')!;
+  fireEvent.submit(form);
+  expect(fixture.adminUpdateUser).toHaveBeenCalledTimes(1);
+  expect(screen.queryByLabelText('管理员密码')).toBeNull();
   fireEvent.click(button('保存成员'));
+  expect(fixture.adminUpdateUser).toHaveBeenCalledTimes(1);
+  await reauthenticate();
   await waitFor(() => expect(fixture.adminUpdateUser).toHaveBeenLastCalledWith(admin.id, { username: '新管理员名', display_name: admin.display_name }));
+});
+
+test('creating an administrator requires confirmation and reauthentication and omits member grants', async () => {
+  const fixture = props();
+  render(<MemberDetail {...fixture} />);
+  fireEvent.click(screen.getByRole('checkbox', { name: '创建管理员账号' }));
+  expect(screen.queryByLabelText('访问范围')).toBeNull();
+  expect(button('保存成员')).toHaveProperty('disabled', true);
+  fireEvent.change(screen.getByLabelText('账号名称'), { target: { value: 'newadmin' } });
+  fireEvent.change(screen.getByLabelText(/初始口令/), { target: { value: 'new-admin-test' } });
+  fireEvent.submit(screen.getByLabelText('账号名称').closest('form')!);
+  expect(fixture.onCreate).not.toHaveBeenCalled();
+  expect(screen.queryByLabelText('管理员密码')).toBeNull();
+  fireEvent.click(button('保存成员'));
+  expect(fixture.onCreate).not.toHaveBeenCalled();
+  await reauthenticate();
+  await waitFor(() => expect(fixture.onCreate).toHaveBeenCalledWith({ username: 'newadmin', role: 'admin', display_name: 'newadmin', password: 'new-admin-test' }));
+});
+
+test.each([{ user: member, title: '设为管理员', patch: { role: 'admin', access_scope: 'all', age_limit: null } },
+  { user: admin, title: '降为普通成员', patch: { role: 'member', access_scope: 'selected' } }])('confirms $title and executes after reauthentication', async ({ user, title, patch }) => {
+  window.history.replaceState(null, '', `#users/${user.id}/account`);
+  const fixture = props();
+  render(<MemberDetail {...fixture} user={user} />);
+  fireEvent.click(button(title));
+  expect(screen.queryByLabelText('管理员密码')).toBeNull();
+  fireEvent.click(button(`确认${title}`));
+  expect(fixture.adminUpdateUser).not.toHaveBeenCalled();
+  await reauthenticate();
+  await waitFor(() => expect(fixture.adminUpdateUser).toHaveBeenCalledWith(user.id, patch));
+});
+
+test('editing a display name omits unchanged permissions', async () => {
+  const fixture = props();
+  render(<MemberDetail {...fixture} user={member} />);
+  fireEvent.click(button('显示名称'));
+  fireEvent.change(screen.getByLabelText('显示名称'), { target: { value: '小明' } });
+  fireEvent.click(button('保存成员'));
+  expect(fixture.adminUpdateUser).toHaveBeenCalledWith(member.id, { username: member.username, display_name: '小明' });
 });
 
 test('62 trial switches members and uses the server response, including excluded reasons', async () => {

@@ -291,7 +291,7 @@ test("prune cleans expired families and consumed rows while keeping active login
   assert.equal(sessions.authenticateSession(activeNext.accessToken), null);
 });
 
-test("upgrading keeps tracked logins and rejects incomplete login chains consistently", async (t) => {
+test("restart preserves verified login provenance and rejects incomplete login chains consistently", async (t) => {
   const db = setup(t);
   const initial = new Sessions(db);
   const good = await adminLogin(initial);
@@ -300,7 +300,9 @@ test("upgrading keeps tracked logins and rejects incomplete login chains consist
   const old = initial.rotate(untracked.refreshToken)!;
   const family = initial.authenticateSession(current.accessToken)!.family;
   db.prepare('DELETE FROM session_families WHERE family=?').run(sha256(untracked.refreshToken));
-  db.exec('ALTER TABLE session_families RENAME TO session_media_families');
+  const source = db.prepare('SELECT method,credential_id,authenticated_at FROM session_families WHERE family=?');
+  const provenance = source.get(family);
+  assert.equal(provenance?.method, 'password');
 
   const sessions = new Sessions(db);
   assert.equal(sessions.authenticate(old.accessToken), null);
@@ -310,6 +312,7 @@ test("upgrading keeps tracked logins and rejects incomplete login chains consist
   assert.ok(sessions.authenticate(current.accessToken));
   const next = sessions.rotate(current.refreshToken)!;
   assert.equal(sessions.authenticateSession(next.accessToken)?.family, family);
+  assert.deepEqual(source.get(family), provenance);
   assert.equal(sessions.rotate(good.refreshToken), null);
   assert.equal(sessions.authenticate(next.accessToken), null);
   const signedIn = await adminLogin(sessions);

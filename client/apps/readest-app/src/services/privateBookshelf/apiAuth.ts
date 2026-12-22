@@ -23,6 +23,22 @@ function sessionFromResponse(body: SessionResponse, loginId?: string): Session {
   };
 }
 
+export type LoginResponse = SessionResponse & { user: PublicUser };
+
+export function loginFromResponse(body: LoginResponse) {
+  if (!body.access_token || !body.refresh_token || !body.user?.id) throw new ApiError(502, 'invalid login');
+  return { session: sessionFromResponse(body, globalThis.crypto?.randomUUID?.()), user: body.user };
+}
+
+// A cancelled redirect, callback error or explicit logout must leave a manual login page.
+const manualLogin = 'private-bookshelf:manual-login';
+export function pauseAutoLogin() {
+  try { sessionStorage.setItem(manualLogin, '1'); } catch { /* Storage can be disabled. */ }
+}
+export function canAutoLogin() {
+  try { return !sessionStorage.getItem(manualLogin); } catch { return false; }
+}
+
 // Playback and synthesis share the client's live login binding and pending rotation.
 export type AuthenticatedApi = Pick<ApiAuth, 'host' | 'fetchImpl' | 'getSession' | 'refresh' | 'request'>;
 
@@ -67,6 +83,29 @@ export class ApiAuth {
       (!current.baseUrl || current.baseUrl === this.host.baseUrl) ? current : null;
   }
 
+  async authRequest<T>(path: string, body?: object): Promise<T> {
+    const [route, search] = path.split('?');
+    if (!route || !/^\/api\/(?:auth|account|admin\/(?:auth|invitations))(?:\/[a-z-]+)*$/.test(route) || path.includes('#')) {
+      throw new Error('Invalid authentication route');
+    }
+    // Fragment credentials belong to the origin that served the static entry. A saved
+    // custom backend must never receive them, even after the page has been opened.
+    if ((route.startsWith('/api/auth/invitations/') || route.startsWith('/api/auth/oidc/')) &&
+        (typeof location === 'undefined' || this.host.baseUrl !== location.origin)) {
+      throw new ApiError(403, '请通过本站地址打开邀请或统一账号登录。');
+    }
+    const query = Object.fromEntries(new URLSearchParams(search));
+    const authenticated = !route.startsWith('/api/auth/') || (
+      !route.startsWith('/api/auth/invitations/') && route !== '/api/auth/methods' &&
+      !(body && 'purpose' in body && body.purpose === 'login') && !!this.getSession()
+    );
+    if (authenticated && !this.getSession()) throw new ApiError(401, '请重新登录');
+    return this.request<T>(route, {
+      method: body ? 'POST' : 'GET', body: body && JSON.stringify(body),
+      cache: 'no-store', redirect: 'error', referrerPolicy: 'no-referrer', credentials: 'same-origin',
+    }, authenticated, false, query);
+  }
+
   async request<T>(
     path: string,
     init: RequestInit = {},
@@ -81,6 +120,14 @@ export class ApiAuth {
     }
     let session: Session | null = null;
     const url = apiUrl(this.host, path, query);
+    const authWrite = !isSafeToRetry(init.method, path) &&
+      /^\/api\/(?:auth|account|admin\/(?:auth|invitations|users))(?:\/|$)/.test(path);
+    if (authWrite && authenticated) {
+      const current = this.getSession();
+      if (current?.accessExpiresAt && current.accessExpiresAt < Date.now() + 5000 && !await this.refresh(current)) {
+        throw new ApiError(401, '请重新登录');
+      }
+    }
     // `withRetry` sees the status by translating a retryable response into a
     // temporary ApiError; non-retryable responses pass straight through.
     const send = async (): Promise<Response> => {
@@ -115,11 +162,12 @@ export class ApiAuth {
 
     if (response.status === 401 && authenticated && !retried && session) {
       const refreshed = await this.refresh(session);
-      if (refreshed) return this.request<T>(path, init, authenticated, true, query, decode);
+      // A one-time challenge or account change must never be resubmitted on rotation.
+      if (refreshed && !authWrite) return this.request<T>(path, init, authenticated, true, query, decode);
     }
     if (!response.ok) {
       // Server errors are deliberately generic; never surface upstream detail.
-      throw await apiError(response, 'request failed', path);
+      throw withRetryAfter(await apiError(response, 'request failed', path), response);
     }
     return decode(response);
   }
@@ -146,7 +194,7 @@ export class ApiAuth {
 
   private async rotate(session: Session): Promise<Session | null> {
     const response = await this.fetchImpl(apiUrl(this.host, '/api/auth/refresh'), {
-      method: 'POST',
+      method: 'POST', cache: 'no-store', redirect: 'error',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ refresh_token: session.refreshToken }),
     });
@@ -176,25 +224,20 @@ export class ApiAuth {
 
   async login(username: string, password: string): Promise<{ session: Session; user: PublicUser }> {
     const response = await this.fetchImpl(apiUrl(this.host, '/api/auth/login'), {
-      method: 'POST',
+      method: 'POST', cache: 'no-store', redirect: 'error', referrerPolicy: 'no-referrer',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ username, password }),
     });
     if (!response.ok) {
       throw withRetryAfter(await apiError(response, 'login failed', '/api/auth/login'), response);
     }
-    const body = (await response.json()) as {
-      user: PublicUser;
-    } & SessionResponse;
-    return {
-      session: sessionFromResponse(body, globalThis.crypto?.randomUUID?.()),
-      user: body.user,
-    };
+    return loginFromResponse(await response.json());
   }
 
   async logout(): Promise<void> {
     const session = this.getSession();
     if (!session) return;
+    pauseAutoLogin();
     // Invalidate all local clients immediately, before a later login can take over.
     if (this.stored) clearSession();
     await this.fetchImpl(apiUrl(this.host, '/api/auth/logout'), {

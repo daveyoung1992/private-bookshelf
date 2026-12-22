@@ -40,6 +40,8 @@ corepack pnpm start
 
 ## 自托管
 
+新安装默认只开放密码登录。可在「认证与安全」独立开启通行密钥（Passkey）和标准 OIDC，支持仅通行密钥邀请开户或仅 OIDC 登录。所有开户方式都要填写唯一用户名，普通成员默认无书籍权限。启用前请阅读[认证配置与首次发布](docs/deployment.md#认证方式与首次发布)。本版本不自动升级旧认证数据库。
+
 使用 HTTPS 同源提供 `/readest/` 和 `/api/`，配置独立管理员密码、持久数据库、托管语音账号和 `PBS_SOURCE_URL`。跨源开发时，`PBS_CORS_ORIGINS` 只接受精确的 HTTP(S) origin。客户端通过 `Authorization: Bearer` 使用会话。实际站点配置、供应商凭据、备份和运行数据保存在仓库外。 [部署、备份及恢复](docs/deployment.md)
 
 阅读器接线和供应商边界见[设计说明](docs/design.md)。服务端与客户端通过[自有协议](client/contract/private-bookshelf.v1.json)交互。`GET /api/health` 是公开存活探针，`GET /api/capabilities` 提供能力和源码入口。书籍、章节、音频及进度接口要校验当前账号对该书的权限，管理接口还要求管理员身份。

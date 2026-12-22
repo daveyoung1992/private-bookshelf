@@ -28,6 +28,21 @@ async function fixture(t: TestContext) {
   return { root, source, output };
 }
 
+test('OIDC alone includes the separate decryption key in backup and can be restored', async t => {
+  const { source, output } = await fixture(t);
+  const credential = randomUUID();
+  const db = new DatabaseSync(source);
+  new ProviderConfigStore(db, source, 'oidc').set('oidc', 'site', { issuer: 'https://id.example' }, credential);
+  db.close();
+  successful(run(source, output));
+  const copy = await onlyDatabase(output);
+  assert.equal((await readFile(copy)).includes(credential), false);
+  const restored = new DatabaseSync(copy, { readOnly: true });
+  try {
+    assert.equal(new ProviderConfigStore(restored, copy, 'oidc').get('oidc', 'site')?.credential, credential);
+  } finally { restored.close(); }
+});
+
 async function bookFixture(t: TestContext) {
   const paths = await fixture(t);
   const original = Buffer.from('第一章 雨停了\n站台上响起了铃声。');

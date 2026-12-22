@@ -1,0 +1,239 @@
+# 本人認證憑據、登入族及安全資料，均需當前有效 Bearer。
+
+/api/account/security:
+  get:
+    operationId: getAccountSecurity
+    tags: [account]
+    summary: 本人的登入方式、憑據、會話及登入歷史
+    description: |
+      只回傳當前成員的安全資料及站點策略。passkeys 和 sessions 使用服務端提供的不透明 ID，session ID 不是 access 或 refresh token。
+      除 history.created_at 為日期時間字串外，時間為 Unix 毫秒。禁用方式的既有憑據仍可列出供管理。
+    responses:
+      '200':
+        description: 本人安全資料
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [methods, username, has_password, passkeys, oidc, sessions, history, target, verified, oidc_label, auto_redirect]
+              properties:
+                methods: { $ref: './authentication.yaml#/components/schemas/AuthEnabledMethods' }
+                verified:
+                  $ref: './authentication.yaml#/components/schemas/AuthMethods'
+                  description: 本人現行密碼、當前 RP ID 的 Passkey 及當前 issuer 的 OIDC 身份中已成功認證的方式。可包含站點已關閉的方式，與 methods 或 target 取交集判斷登入或切換就緒。
+                oidc_label: { type: string }
+                auto_redirect: { type: boolean }
+                username: { type: string }
+                has_password: { type: boolean }
+                passkeys:
+                  type: array
+                  items:
+                    allOf:
+                      - $ref: '#/components/schemas/AccountPasskey'
+                      - type: object
+                        required: [created_at, last_used_at]
+                        properties:
+                          created_at: { $ref: './authentication.yaml#/components/schemas/AuthTimestamp' }
+                          last_used_at:
+                            oneOf:
+                              - $ref: './authentication.yaml#/components/schemas/AuthTimestamp'
+                              - type: 'null'
+                oidc: { type: boolean, description: 已關聯 OIDC 身份 }
+                sessions:
+                  type: array
+                  items:
+                    type: object
+                    required: [id, method, current, created_at]
+                    properties:
+                      id: { $ref: './authentication.yaml#/components/schemas/AuthId' }
+                      method: { $ref: './authentication.yaml#/components/schemas/AuthMethod' }
+                      current: { type: boolean, description: 是否為本次請求所在登入族 }
+                      created_at: { $ref: './authentication.yaml#/components/schemas/AuthTimestamp' }
+                history:
+                  type: array
+                  items:
+                    type: object
+                    required: [created_at, outcome]
+                    properties:
+                      created_at: { type: string, format: date-time }
+                      outcome: { type: string }
+                target: { $ref: './authentication.yaml#/components/schemas/AuthTarget' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: './authentication.yaml#/components/responses/AuthForbidden' }
+
+/api/account/reauth:
+  post:
+    operationId: postAccountReauth
+    tags: [account]
+    summary: 使用本人現行密碼重新認證
+    description: |
+      站點需開啟密碼方式。驗證當前成員的密碼，成功後為當前登入族記錄同策略版本下 5 分鐘內的重新認證證明。
+      Passkey 和 OIDC 的重新認證分別通過各自的 auth 流程（purpose=reauth）。刷新令牌不能替代重新認證。
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [password]
+            additionalProperties: false
+            properties:
+              password: { type: string, format: password, writeOnly: true }
+    responses:
+      '200': { $ref: '#/components/responses/AccountOk' }
+      '400': { $ref: './authentication.yaml#/components/responses/AuthInvalidInput' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: './authentication.yaml#/components/responses/AuthForbidden' }
+      '409': { $ref: '../openapi.yaml#/components/responses/Conflict' }
+      '429': { $ref: './authentication.yaml#/components/responses/AuthRateLimited' }
+
+/api/account/local-credentials:
+  post:
+    operationId: postAccountLocalCredentials
+    tags: [account]
+    summary: 設定、修改或移除本人的密碼
+    description: |
+      需近期重新認證和已開啟的密碼方式。為原用戶名新增或修改密碼，null 代表移除。
+      不得移除最後一種當前可用憑據，且須保護管理員可登入性。
+      修改或移除既有密碼時，原子撤銷該成員的全部舊會話及相關待辦認證事務。首次新增後仍須用新密碼成功驗證才算已驗證。
+      若當前登入族已撤銷，客戶端清理登入和播放狀態並引導重新登入。
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [password]
+            additionalProperties: false
+            properties:
+              password:
+                oneOf:
+                  - $ref: './authentication.yaml#/components/schemas/AuthNewPassword'
+                  - type: 'null'
+    responses:
+      '200': { $ref: '#/components/responses/AccountOk' }
+      '400': { $ref: './authentication.yaml#/components/responses/AuthInvalidInput' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: './authentication.yaml#/components/responses/AuthForbidden' }
+      '409': { $ref: '../openapi.yaml#/components/responses/Conflict' }
+      '429': { $ref: './authentication.yaml#/components/responses/AuthRateLimited' }
+
+/api/account/passkeys/rename:
+  post:
+    operationId: postAccountPasskeysRename
+    tags: [account]
+    summary: 重新命名本人的 Passkey
+    description: Passkey 方式需開啟且配置可用，按 id 校驗憑據歸屬，只更新顯示名稱。
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [id, name]
+            additionalProperties: false
+            properties:
+              id: { $ref: './authentication.yaml#/components/schemas/AuthId' }
+              name: { type: string, minLength: 1, maxLength: 100, pattern: '\S' }
+    responses:
+      '200': { $ref: '#/components/responses/AccountOk' }
+      '400': { $ref: './authentication.yaml#/components/responses/AuthInvalidInput' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: './authentication.yaml#/components/responses/AuthForbidden' }
+      '404': { $ref: '../openapi.yaml#/components/responses/NotFound' }
+      '409': { $ref: '../openapi.yaml#/components/responses/Conflict' }
+
+/api/account/passkeys/delete:
+  post:
+    operationId: postAccountPasskeysDelete
+    tags: [account]
+    summary: 刪除本人的指定 Passkey
+    description: |
+      Passkey 方式需開啟且配置可用，需近期重新認證並檢查歸屬。不得刪除最後一種當前可用憑據，且須保護管理員可登入性。
+      原子刪除這枚憑據、相關待辦認證事務和由該憑據建立的全部登入族，保留其他有效憑據的會話。
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [id]
+            additionalProperties: false
+            properties:
+              id: { $ref: './authentication.yaml#/components/schemas/AuthId' }
+    responses:
+      '200': { $ref: '#/components/responses/AccountOk' }
+      '400': { $ref: './authentication.yaml#/components/responses/AuthInvalidInput' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: './authentication.yaml#/components/responses/AuthForbidden' }
+      '404': { $ref: '../openapi.yaml#/components/responses/NotFound' }
+      '409': { $ref: '../openapi.yaml#/components/responses/Conflict' }
+
+/api/account/oidc/unlink:
+  post:
+    operationId: postAccountOidcUnlink
+    tags: [account]
+    summary: 解除本人的 OIDC 身份關聯
+    description: |
+      OIDC 方式需開啟，在同源 HTTPS 請求中完成近期重新認證。不得移除最後一種當前可用憑據，且須保護管理員可登入性。
+      原子解除映射、作廢相關待辦事務並撤銷由此身份建立的全部登入族。其他有效方式的會話保留。
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema: { type: object, additionalProperties: false }
+    responses:
+      '200': { $ref: '#/components/responses/AccountOk' }
+      '400': { $ref: './authentication.yaml#/components/responses/AuthInvalidInput' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: './authentication.yaml#/components/responses/AuthForbidden' }
+      '404': { $ref: '../openapi.yaml#/components/responses/NotFound' }
+      '409': { $ref: '../openapi.yaml#/components/responses/Conflict' }
+
+/api/account/sessions/revoke:
+  post:
+    operationId: postAccountSessionsRevoke
+    tags: [account]
+    summary: 撤銷本人的指定登入族或其他全部登入族
+    description: |
+      id 取自 account/security，按登入族歸屬核驗。others=true 撤銷本次請求之外的本人全部登入族。
+      登入族及其 access、refresh 鏈與相關播放會話一起撤銷。撤銷當前登入族時客戶端清理登入與播放狀態。
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            additionalProperties: false
+            properties:
+              id: { $ref: './authentication.yaml#/components/schemas/AuthId' }
+              others: { type: boolean, const: true }
+            oneOf:
+              - required: [id]
+              - required: [others]
+    responses:
+      '200': { $ref: '#/components/responses/AccountOk' }
+      '400': { $ref: './authentication.yaml#/components/responses/AuthInvalidInput' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: './authentication.yaml#/components/responses/AuthForbidden' }
+      '404': { $ref: '../openapi.yaml#/components/responses/NotFound' }
+
+components:
+  schemas:
+    AccountPasskey:
+      type: object
+      required: [id, name]
+      properties:
+        id: { $ref: './authentication.yaml#/components/schemas/AuthId' }
+        name: { type: string }
+        created_at: { $ref: './authentication.yaml#/components/schemas/AuthTimestamp' }
+        last_used_at:
+          oneOf:
+            - $ref: './authentication.yaml#/components/schemas/AuthTimestamp'
+            - type: 'null'
+  responses:
+    AccountOk:
+      description: 操作成功
+      content:
+        application/json:
+          schema: { $ref: '../openapi.yaml#/components/schemas/Ok' }

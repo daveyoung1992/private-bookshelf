@@ -71,9 +71,10 @@
     tags: [auth]
     summary: 登入，換取 access + refresh token 對
     description: |
-      非冪等（每次成功新建 session family），客戶端不自動重試。
-      登入限流按來源 IP + 用戶名；失敗不區分用戶名/密碼錯誤（防枚舉）。
+      僅在站點開啟密碼登入時可用。每次成功新建 session family，客戶端不自動重試。
+      登入限流按來源 IP + 用戶名，失敗不區分用戶名/密碼錯誤（防枚舉）。
       缺少憑證欄位或值非字串時按空字串處理，回 401 unauthorized。
+      停用或待審批的帳號無法獲得業務會話。
     security: []
     requestBody:
       required: true
@@ -91,26 +92,14 @@
         description: 登入成功
         content:
           application/json:
-            schema:
-              type: object
-              required: [access_token, refresh_token, token_type, access_expires_in_ms, user, capabilities]
-              properties:
-                access_token: { type: string, description: Bearer access token，短時效 }
-                refresh_token: { type: string, description: 單次使用、輪換；重放觸發 family 撤銷 }
-                token_type: { type: string, const: Bearer }
-                access_expires_in_ms: { type: number, description: access token 有效毫秒數 }
-                user: { $ref: '#/components/schemas/PublicUser' }
-                capabilities:
-                  type: string
-                  const: /api/capabilities
-                  description: 能力端點路徑字串，需另行 GET
+            schema: { $ref: '#/components/schemas/LoginSessionResponse' }
       '400':
         description: JSON 格式錯誤或 body 非物件（bad_request）
         content:
           application/json:
             schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
       '401':
-        description: 憑證無效（error 為 invalid credentials，code 為 unauthorized）
+        description: 憑證無效、帳號停用或待審批、密碼方式關閉（error 為 invalid credentials，code 為 unauthorized）
         content:
           application/json:
             schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
@@ -130,7 +119,8 @@
     tags: [auth]
     summary: 以 refresh token 輪換 token 對
     description: |
-      不要求有效 access token。refresh token 單次使用；重放觸發 family 撤銷。
+      不要求有效 access token。refresh token 單次使用，重放觸發 family 撤銷。
+      輪換保留原始認證方式、憑據及 OIDC 會話的絕對期限，並檢查帳號狀態和當前策略。
       缺少 refresh_token 或值非字串時按空字串處理，回 401 unauthorized。
     security: []
     requestBody:
@@ -200,9 +190,23 @@
 
 components:
   schemas:
+    LoginSessionResponse:
+      type: object
+      description: 密碼、Passkey、OIDC 或邀請完成後簽發的本站登入會話
+      required: [access_token, refresh_token, token_type, access_expires_in_ms, user, capabilities]
+      properties:
+        access_token: { type: string, description: Bearer access token，短時效 }
+        refresh_token: { type: string, description: 單次使用、輪換，重放觸發 family 撤銷 }
+        token_type: { type: string, const: Bearer }
+        access_expires_in_ms: { type: number, description: access token 有效毫秒數 }
+        user: { $ref: '#/components/schemas/PublicUser' }
+        capabilities:
+          type: string
+          const: /api/capabilities
+          description: 能力端點路徑字串，需另行 GET
     PublicUser:
       type: object
-      description: 唯一允許離開服務端的用戶形狀（server/src/types.ts PublicUser）
+      description: 本站登入響應使用的淨化用戶形狀（server/src/types.ts PublicUser）
       required: [id, username, display_name, role, policy, access_scope, age_limit, include_unknown]
       properties:
         id: { type: string }

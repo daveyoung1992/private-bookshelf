@@ -1,0 +1,477 @@
+# 站點認證策略、成員憑據及邀請管理，由 requireAdmin 保護。
+
+/api/admin/auth/settings:
+  get:
+    operationId: getAdminAuthSettings
+    tags: [admin]
+    summary: 查詢認證策略、過渡目標、配置就緒與成員進度
+    description: |
+      同一成員 ID 去重，按當前目標方式的有效憑據及實際驗證記錄判斷就緒。停用和待審批成員單列，停用優先於審批。
+      passkey_ready 和 oidc_ready 表示服務端配置就緒情況，配置本身不會自動啟用登入方式。
+    responses:
+      '200':
+        description: 當前認證管理視圖
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AdminAuthSettings' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: './authentication.yaml#/components/responses/AuthForbidden' }
+
+/api/admin/auth/oidc:
+  get:
+    operationId: getAdminAuthOidc
+    tags: [admin]
+    summary: 查詢 OIDC 提供商配置
+    description: |
+      由 requireAdmin 保護。僅回傳配置元資料及本站固定回調 URI，密鑰僅以 has_secret 表示是否存在。
+      OIDC 已啟用或被列入認證策略切換目標時 locked 為 true，禁止更改 issuer、client_id，提交時須省略 client_secret，仍可更改 label 和 max_hours。
+    responses:
+      '200':
+        description: 當前 OIDC 配置摘要
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AdminOidcSettings' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '../openapi.yaml#/components/responses/Forbidden' }
+      '409': { $ref: '../openapi.yaml#/components/responses/Conflict' }
+  post:
+    operationId: postAdminAuthOidc
+    tags: [admin]
+    summary: 保存 OIDC 提供商配置
+    description: |
+      由 requireAdmin 保護，需同登入族、同策略版本、5 分鐘內的重新認證證明。
+      服務端核對 version、locked 和欄位約束，對本次提交的有效配置執行 Discovery，成功後方可保存。寫入時複查版本及鎖定狀態。
+      保存配置不會自動啟用 OIDC。回應與審計不包含密鑰、原始供應商錯誤或其他敏感資料。
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/AdminOidcInput' }
+    responses:
+      '200': { $ref: '#/components/responses/AdminOidcOk' }
+      '400': { $ref: './authentication.yaml#/components/responses/AuthInvalidInput' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: './authentication.yaml#/components/responses/AuthForbidden' }
+      '409': { $ref: '../openapi.yaml#/components/responses/Conflict' }
+      '503': { $ref: './authentication.yaml#/components/responses/AuthUnavailable' }
+
+/api/admin/auth/oidc/test:
+  post:
+    operationId: postAdminAuthOidcTest
+    tags: [admin]
+    summary: 測試 OIDC 提供商 Discovery
+    description: |
+      由 requireAdmin 保護，無需重新認證。對本次提交的有效配置執行 Discovery，檢查提供商元資料和協議相容性。
+      測試不保存配置、不啟用 OIDC，亦不執行登入或驗證客戶端密鑰的有效性。回應與審計不包含密鑰或原始供應商錯誤。
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/AdminOidcInput' }
+    responses:
+      '200': { $ref: '#/components/responses/AdminOidcOk' }
+      '400': { $ref: './authentication.yaml#/components/responses/AuthInvalidInput' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '../openapi.yaml#/components/responses/Forbidden' }
+      '409': { $ref: '../openapi.yaml#/components/responses/Conflict' }
+      '503': { $ref: './authentication.yaml#/components/responses/AuthUnavailable' }
+
+/api/admin/auth/preview:
+  post:
+    operationId: postAdminAuthPreview
+    tags: [admin]
+    summary: 預檢認證策略變更及受影響的會話和邀請
+    description: |
+      對所選非空目標方式計算成員就緒情況、策略版本及影響範圍。預覽不改變站點開關或憑據。
+      snapshot 綁定本次預檢的資料狀態和當前登入族，用於提交時複查。用戶或憑據、策略等相關狀態變更後需重新預檢。
+      affected_sessions 計算待撤銷的登入族。affected_invitations 只計算切換後沒有任何可用方式、將失效的邀請。
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [methods]
+            additionalProperties: false
+            properties:
+              methods: { $ref: './authentication.yaml#/components/schemas/AuthEnabledMethods' }
+    responses:
+      '200':
+        description: 管理視圖與受影響數量及預檢快照
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: '#/components/schemas/AdminAuthSettings'
+                - type: object
+                  required: [snapshot, affected_sessions, affected_invitations]
+                  properties:
+                    snapshot: { type: string, minLength: 1 }
+                    affected_sessions: { type: integer, minimum: 0 }
+                    affected_invitations: { type: integer, minimum: 0 }
+      '400': { $ref: './authentication.yaml#/components/responses/AuthInvalidInput' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: './authentication.yaml#/components/responses/AuthForbidden' }
+      '409': { $ref: '../openapi.yaml#/components/responses/Conflict' }
+      '503': { $ref: './authentication.yaml#/components/responses/AuthUnavailable' }
+
+/api/admin/auth/transition:
+  post:
+    operationId: postAdminAuthTransition
+    tags: [admin]
+    summary: 開始、完成、取消認證切換或直接保存策略
+    description: |
+      僅增加方式使用 save，不檢查成員就緒或開啟過渡。只有移除既有方式才可用 start，將當前策略與目標取聯集並保存過渡目標。finish 完成切換，cancel 取消目標並保留當前已啟用的方式。save 直接調整策略，執行同樣的預檢和保護。
+      需同登入族、同策略版本、5 分鐘內的重新認證證明。start 使用當前方式，其餘策略收緊操作須使用當前與保留方式的交集。
+      服務端在寫事務內核對 version、snapshot、配置、成員就緒、證明和逐人確認。任何在用管理員未就緒均不可跳過。純 OIDC 目標要求所有在用成員已驗證。
+      只有目標策略仍提供定向激活或恢復途徑時，才可通過 confirmed_ids 逐人確認未就緒的普通成員。拒絕全關及最後可登入管理員失效。
+      生效後遞增策略版本，撤銷關閉方式的全部登入族、舊認證事務及不再有可用方式的邀請。其他邀請限原允許方式與當前方式的交集。
+      關閉方式保留舊憑據供日後明確重開。永久清除舊密碼是獨立操作。auto_redirect 僅純 OIDC 時生效，auto_approve 僅控制新 OIDC 成員的審批。
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [action, methods, version, snapshot]
+            additionalProperties: false
+            properties:
+              action: { type: string, enum: [start, finish, cancel, save] }
+              methods: { $ref: './authentication.yaml#/components/schemas/AuthEnabledMethods' }
+              version: { type: integer, minimum: 0 }
+              snapshot: { type: string, minLength: 1 }
+              confirmed_ids:
+                type: array
+                uniqueItems: true
+                items: { $ref: './authentication.yaml#/components/schemas/AuthId' }
+              auto_approve: { type: boolean }
+              auto_redirect: { type: boolean }
+    responses:
+      '200': { $ref: '#/components/responses/AdminAuthOk' }
+      '400': { $ref: './authentication.yaml#/components/responses/AuthInvalidInput' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: './authentication.yaml#/components/responses/AuthForbidden' }
+      '409':
+        description: 策略或預檢過期、成員就緒狀態變更、缺少逐人確認或管理員保護衝突，須重新預檢
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '503': { $ref: './authentication.yaml#/components/responses/AuthUnavailable' }
+
+/api/admin/auth/approve:
+  post:
+    operationId: postAdminAuthApprove
+    tags: [admin]
+    summary: 審批指定待審批成員
+    description: 需近期重新認證。審批沿用原成員 ID 和書籍權限，停用狀態仍然有效。審批後成員重新登入。
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [id]
+            additionalProperties: false
+            properties:
+              id: { $ref: './authentication.yaml#/components/schemas/AuthId' }
+    responses:
+      '200': { $ref: '#/components/responses/AdminAuthOk' }
+      '400': { $ref: './authentication.yaml#/components/responses/AuthInvalidInput' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: './authentication.yaml#/components/responses/AuthForbidden' }
+      '404': { $ref: '../openapi.yaml#/components/responses/NotFound' }
+      '409': { $ref: '../openapi.yaml#/components/responses/Conflict' }
+
+/api/admin/auth/clear-passwords:
+  post:
+    operationId: postAdminAuthClearPasswords
+    tags: [admin]
+    summary: 明確確認後永久清除已禁用的舊密碼
+    description: 僅在密碼方式已關閉且切換目標不含密碼、具有近期重新認證證明時辦理。客戶端展示影響人數及不可恢復性，須用戶明確確認。服務端清除雜湊及相應驗證記錄，撤銷受影響成員的舊會話，遞增策略版本並記錄審計。
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [confirm]
+            additionalProperties: false
+            properties:
+              confirm: { type: boolean, const: true }
+    responses:
+      '200': { $ref: '#/components/responses/AdminAuthOk' }
+      '400': { $ref: './authentication.yaml#/components/responses/AuthInvalidInput' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: './authentication.yaml#/components/responses/AuthForbidden' }
+      '409': { $ref: '../openapi.yaml#/components/responses/Conflict' }
+
+/api/admin/auth/revoke:
+  post:
+    operationId: postAdminAuthRevoke
+    tags: [admin]
+    summary: 撤銷成員會話或指定認證憑據
+    description: |
+      需近期重新認證。只提供 user_id 時撤銷目標全部登入族。提供 method=passkey 或 oidc 及 credential_id 時按憑據歸屬撤銷該憑據。
+      管理員可撤銷已禁用方式的憑據。撤銷 Passkey 或 OIDC 憑據時同時撤銷該憑據建立的登入族，保護最後可登入管理員。
+      憑據、相關認證事務及會話撤銷原子完成，禁止以此接口更改成員角色、審批或書籍授權。
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [user_id]
+            additionalProperties: false
+            properties:
+              user_id: { $ref: './authentication.yaml#/components/schemas/AuthId' }
+              method: { type: string, enum: [passkey, oidc] }
+              credential_id: { $ref: './authentication.yaml#/components/schemas/AuthId' }
+            dependentRequired:
+              method: [credential_id]
+              credential_id: [method]
+    responses:
+      '200': { $ref: '#/components/responses/AdminAuthOk' }
+      '400': { $ref: './authentication.yaml#/components/responses/AuthInvalidInput' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: './authentication.yaml#/components/responses/AuthForbidden' }
+      '404': { $ref: '../openapi.yaml#/components/responses/NotFound' }
+      '409': { $ref: '../openapi.yaml#/components/responses/Conflict' }
+
+/api/admin/auth/member:
+  get:
+    operationId: getAdminAuthMember
+    tags: [admin]
+    summary: 查詢指定成員的可管理憑據
+    description: 回傳密碼是否存在、Passkey 的 ID、名稱及時間資料、OIDC 身份 ID，供管理員定向撤銷或恢復使用。
+    parameters:
+      - name: id
+        in: query
+        required: true
+        schema: { $ref: './authentication.yaml#/components/schemas/AuthId' }
+        description: 成員 ID
+    responses:
+      '200':
+        description: 成員憑據摘要
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [passkeys, oidc, has_password]
+              properties:
+                passkeys:
+                  type: array
+                  items: { $ref: './account.yaml#/components/schemas/AccountPasskey' }
+                oidc:
+                  type: array
+                  items:
+                    type: object
+                    required: [id]
+                    properties:
+                      id: { $ref: './authentication.yaml#/components/schemas/AuthId' }
+                has_password: { type: boolean }
+      '400': { $ref: './authentication.yaml#/components/responses/AuthInvalidInput' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: './authentication.yaml#/components/responses/AuthForbidden' }
+      '404': { $ref: '../openapi.yaml#/components/responses/NotFound' }
+
+/api/admin/invitations:
+  get:
+    operationId: getAdminInvitations
+    tags: [admin]
+    summary: 列出邀請用途、目標、期限和狀態
+    description: 原始邀請令牌或完整連結只於簽發時提供一次，列表僅返回管理元資料。
+    responses:
+      '200':
+        description: 邀請列表
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [invitations]
+              properties:
+                invitations:
+                  type: array
+                  items: { $ref: '#/components/schemas/AdminAuthInvitation' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: './authentication.yaml#/components/responses/AuthForbidden' }
+
+/api/admin/invitations/create:
+  post:
+    operationId: postAdminInvitationsCreate
+    tags: [admin]
+    summary: 簽發或重新簽發新成員、定向激活或恢復邀請
+    description: |
+      需近期重新認證，邀請僅允許站點已開啟的密碼、Passkey。new 建立普通成員，預設 selected、無單書及分組授權、24 小時有效（最長 7 天）。可攜帶管理員明確設定的權限。
+      activate、recover 的 user_id 固定為啟用且已審批的普通成員，預設 15 分鐘有效（最長 60 分鐘），只能選一種方式。激活指定尚未登記的方式，恢復指定待替換方式。
+      定向邀請沿用原用戶名、角色和權限，禁止傳入新授權及顯示名稱。管理員帳號恢復走本機維護入口。
+      replace_id 用於重簽，保留原預設授權及目標，原邀請和其派生事務失效。令牌至少 256 位隨機且只保存雜湊，完整連結僅回應一次。管理員自行轉交，客戶端本地生成 QR code。
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [purpose, methods]
+            additionalProperties: false
+            properties:
+              purpose: { $ref: './authentication.yaml#/components/schemas/AuthInvitationPurpose' }
+              user_id: { $ref: './authentication.yaml#/components/schemas/AuthId' }
+              methods: { $ref: './authentication.yaml#/components/schemas/AuthLocalMethods' }
+              display_name: { $ref: './authentication.yaml#/components/schemas/AuthDisplayName' }
+              ttl_minutes: { type: integer, minimum: 1, maximum: 10080 }
+              access_scope: { $ref: './admin-library.yaml#/components/schemas/AccessScope', default: selected }
+              allowed_book_ids: { $ref: './admin-library.yaml#/components/schemas/IdListInput', default: [] }
+              allowed_group_ids: { $ref: './admin-library.yaml#/components/schemas/IdListInput', default: [] }
+              age_limit: { $ref: './admin-library.yaml#/components/schemas/Age' }
+              include_unknown: { type: boolean, default: false }
+              replace_id: { $ref: './authentication.yaml#/components/schemas/AuthId' }
+            if:
+              properties:
+                purpose: { const: new }
+            then:
+              not:
+                required: [user_id]
+            else:
+              required: [user_id]
+              properties:
+                methods: { maxItems: 1 }
+                ttl_minutes: { maximum: 60 }
+              not:
+                anyOf:
+                  - required: [display_name]
+                  - required: [access_scope]
+                  - required: [allowed_book_ids]
+                  - required: [allowed_group_ids]
+                  - required: [age_limit]
+                  - required: [include_unknown]
+    responses:
+      '200':
+        description: 新邀請 ID、一次性展示的連結及到期時間
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [id, url, expires_at]
+              properties:
+                id: { $ref: './authentication.yaml#/components/schemas/AuthId' }
+                url: { type: string, description: 靜態入口 /readest/#invite=<令牌> 的完整連結 }
+                expires_at: { $ref: './authentication.yaml#/components/schemas/AuthTimestamp' }
+      '400': { $ref: './authentication.yaml#/components/responses/AuthInvalidInput' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: './authentication.yaml#/components/responses/AuthForbidden' }
+      '404': { $ref: '../openapi.yaml#/components/responses/NotFound' }
+      '409': { $ref: '../openapi.yaml#/components/responses/Conflict' }
+      '429': { $ref: './authentication.yaml#/components/responses/AuthRateLimited' }
+      '503': { $ref: './authentication.yaml#/components/responses/AuthUnavailable' }
+
+/api/admin/invitations/revoke:
+  post:
+    operationId: postAdminInvitationsRevoke
+    tags: [admin]
+    summary: 撤銷指定邀請及派生的待辦事務
+    description: 需近期重新認證。已撤銷的邀請不可繼續辦理或核銷。
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [id]
+            additionalProperties: false
+            properties:
+              id: { $ref: './authentication.yaml#/components/schemas/AuthId' }
+    responses:
+      '200': { $ref: '#/components/responses/AdminAuthOk' }
+      '400': { $ref: './authentication.yaml#/components/responses/AuthInvalidInput' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: './authentication.yaml#/components/responses/AuthForbidden' }
+      '404': { $ref: '../openapi.yaml#/components/responses/NotFound' }
+      '409': { $ref: '../openapi.yaml#/components/responses/Conflict' }
+
+components:
+  schemas:
+    AdminAuthSettings:
+      type: object
+      required: [methods, target, version, auto_approve, auto_redirect, passkey_ready, oidc_ready, members]
+      properties:
+        methods: { $ref: './authentication.yaml#/components/schemas/AuthEnabledMethods' }
+        target: { $ref: './authentication.yaml#/components/schemas/AuthTarget' }
+        version: { type: integer, minimum: 0 }
+        auto_approve: { type: boolean }
+        auto_redirect: { type: boolean }
+        passkey_ready: { type: boolean }
+        oidc_ready: { type: boolean }
+        members:
+          type: array
+          items:
+            type: object
+            required: [id, username, role, status, methods]
+            properties:
+              id: { $ref: './authentication.yaml#/components/schemas/AuthId' }
+              username: { type: string }
+              role: { type: string, enum: [admin, member] }
+              status: { type: string, enum: [ready, unverified, missing, disabled, pending] }
+              methods: { $ref: './authentication.yaml#/components/schemas/AuthMethods' }
+    AdminOidcSettings:
+      type: object
+      required: [version, issuer, client_id, has_secret, label, max_hours, redirect_uri, locked]
+      additionalProperties: false
+      properties:
+        version: { type: integer, minimum: 0 }
+        issuer: { type: string }
+        client_id: { type: string }
+        has_secret: { type: boolean, description: 是否保存了客戶端密鑰 }
+        label: { type: string }
+        max_hours: { type: number, description: OIDC 會話的絕對有效期（小時） }
+        redirect_uri: { type: string, description: 服務端固定的 OIDC 回調 URI }
+        locked: { type: boolean, description: OIDC 已啟用或被列入切換目標時鎖定 issuer、client_id 及密鑰 }
+    AdminOidcInput:
+      type: object
+      required: [version, issuer, client_id, label, max_hours]
+      additionalProperties: false
+      description: |
+        測試和保存共用的配置輸入。version 使用查詢所得版本，過期時拒絕。locked 時不得更改 issuer、client_id，且須省略 client_secret。
+        省略 client_secret 保留已存密鑰。若更改 issuer 或 client_id 且已有密鑰，必須重新提供密鑰或明確傳入 null 表示無密鑰。
+      properties:
+        version: { type: integer, minimum: 0 }
+        issuer:
+          type: string
+          format: uri
+          pattern: '^[Hh][Tt][Tt][Pp][Ss]://[^/?#@\\\s]+(?:/[^?#\\\s]*)?$'
+          maxLength: 2048
+          description: HTTPS 發行方 URI，禁止用戶資訊、query 及 fragment
+        client_id: { type: string, minLength: 1, maxLength: 512 }
+        client_secret:
+          type: [string, 'null']
+          writeOnly: true
+          minLength: 1
+          maxLength: 4096
+          pattern: '^[\x21-\x7E]+$'
+          description: 省略保留，null 清除，字串替換。僅接受非空且不含空格的可列印 ASCII 字串，禁止在任何回應、日誌和審計中洩漏
+        label: { type: string, minLength: 1, maxLength: 60 }
+        max_hours: { type: number, minimum: 0.016666666666666666, maximum: 8760, description: 最短一分鐘，最長一年，精度至毫秒 }
+    AdminAuthInvitation:
+      type: object
+      required: [id, purpose, user_id, display_name, methods, created_by, expires_at, status]
+      properties:
+        id: { $ref: './authentication.yaml#/components/schemas/AuthId' }
+        purpose: { $ref: './authentication.yaml#/components/schemas/AuthInvitationPurpose' }
+        user_id: { type: [string, 'null'], description: new 為 null，定向邀請為原成員 ID }
+        display_name: { type: string }
+        methods: { $ref: './authentication.yaml#/components/schemas/AuthLocalMethods' }
+        created_by: { $ref: './authentication.yaml#/components/schemas/AuthId', description: 簽發者成員 ID }
+        expires_at: { $ref: './authentication.yaml#/components/schemas/AuthTimestamp' }
+        status: { type: string, enum: [active, used, revoked, expired] }
+  responses:
+    AdminOidcOk:
+      description: OIDC 配置測試或保存成功
+      content:
+        application/json:
+          schema:
+            $ref: '../openapi.yaml#/components/schemas/Ok'
+            unevaluatedProperties: false
+    AdminAuthOk:
+      description: 操作成功
+      content:
+        application/json:
+          schema: { $ref: '../openapi.yaml#/components/schemas/Ok' }

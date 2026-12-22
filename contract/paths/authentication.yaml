@@ -1,0 +1,584 @@
+# 認證方式、Passkey、OIDC 與邀請（公開或按用途檢查 Bearer）
+
+/api/auth/methods:
+  get:
+    operationId: getAuthMethods
+    tags: [auth]
+    summary: 取得站點當前登入方式及切換目標
+    description: 僅回傳可展示的策略與 OIDC 名稱。初始只開啟密碼，由管理員明確調整。
+    security: []
+    responses:
+      '200':
+        description: 當前策略
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [methods, oidc_label, auto_redirect, target]
+              additionalProperties: false
+              properties:
+                methods: { $ref: '#/components/schemas/AuthEnabledMethods' }
+                oidc_label: { type: string }
+                auto_redirect: { type: boolean, description: 僅純 OIDC 模式可自動跳轉 }
+                target: { $ref: '#/components/schemas/AuthTarget' }
+
+/api/auth/passkeys/options:
+  post:
+    operationId: postAuthPasskeysOptions
+    tags: [auth]
+    summary: 開始 Passkey 登入、登記或重新認證
+    description: |
+      login 不需預先輸入用戶名。register 和 reauth 通過當前 Bearer 辦理本人操作，register 須有近期重新認證證明。
+      站點必須已開啟 Passkey。服務端生成單次挑戰，綁定用途、策略版本及適用的成員和會話。
+      註冊要求可發現憑據和用戶驗證，登入要求用戶驗證。options 交給 WebAuthn 瀏覽器庫。
+    security: []
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [purpose]
+            additionalProperties: false
+            properties:
+              purpose: { type: string, enum: [login, register, reauth] }
+    responses:
+      '200':
+        description: 短期事務與 WebAuthn 參數
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AuthChallenge' }
+      '400': { $ref: '#/components/responses/AuthInvalidInput' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/AuthForbidden' }
+      '409': { $ref: '../openapi.yaml#/components/responses/Conflict' }
+      '429': { $ref: '#/components/responses/AuthRateLimited' }
+      '503': { $ref: '#/components/responses/AuthUnavailable' }
+
+/api/auth/passkeys/verify:
+  post:
+    operationId: postAuthPasskeysVerify
+    tags: [auth]
+    summary: 驗證 Passkey 響應並完成指定用途
+    description: |
+      使用 options 返回的 transaction，並傳送瀏覽器 WebAuthn 響應。register 和 reauth 仍須傳送原登入族的 Bearer。
+      服務端驗證挑戰、類型、origin、RP ID、用戶驗證和憑據歸屬，拒絕已消費或舊策略事務。
+      login 成功簽發本站會話，register 成功保存公鑰，reauth 成功記錄當前登入族的近期證明。登記後須成功認證才算已驗證。
+    security: []
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [transaction, response]
+            additionalProperties: false
+            properties:
+              transaction: { $ref: '#/components/schemas/AuthTransaction' }
+              response:
+                oneOf:
+                  - $ref: '#/components/schemas/AuthRegistrationResponse'
+                  - $ref: '#/components/schemas/AuthAssertionResponse'
+              name: { type: string, minLength: 1, maxLength: 100, pattern: '\S', default: Passkey, description: 登記 Passkey 時的顯示名稱 }
+    responses:
+      '200':
+        description: 登入會話或登記、重新認證成功
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - $ref: './auth.yaml#/components/schemas/LoginSessionResponse'
+                - $ref: '../openapi.yaml#/components/schemas/Ok'
+      '400': { $ref: '#/components/responses/AuthInvalidInput' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/AuthForbidden' }
+      '409': { $ref: '../openapi.yaml#/components/responses/Conflict' }
+      '429': { $ref: '#/components/responses/AuthRateLimited' }
+      '503': { $ref: '#/components/responses/AuthUnavailable' }
+
+/api/auth/oidc/start:
+  post:
+    operationId: postAuthOidcStart
+    tags: [auth]
+    summary: 開始 OIDC 登入、綁定或重新認證
+    description: |
+      僅在 OIDC 開啟且配置可用時發起。bind 和 reauth 須帶當前 Bearer，bind 須先重新認證現有方式。
+      同源 HTTPS 認證。服務端分離各用途事務，執行 Discovery、Authorization Code + PKCE S256，使用短期瀏覽器綁定 Cookie（Secure、HttpOnly、SameSite=Lax）。
+      客戶端將瀏覽器導向返回的授權 URL。重新認證要求新認證並核對 auth_time。return_to 只接受本站的 admin 或 shelf。
+    security: []
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [purpose]
+            additionalProperties: false
+            properties:
+              purpose: { type: string, enum: [login, bind, reauth] }
+              return_to: { $ref: '#/components/schemas/AuthReturnTo', default: shelf }
+    responses:
+      '200':
+        description: OIDC 提供商授權 URL
+        headers:
+          Set-Cookie:
+            description: 瀏覽器綁定 Cookie（Secure、HttpOnly、SameSite=Lax）
+            schema: { type: string }
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [url]
+              properties:
+                url: { type: string, format: uri }
+      '400': { $ref: '#/components/responses/AuthInvalidInput' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/AuthForbidden' }
+      '409': { $ref: '../openapi.yaml#/components/responses/Conflict' }
+      '429': { $ref: '#/components/responses/AuthRateLimited' }
+      '503': { $ref: '#/components/responses/AuthUnavailable' }
+
+/api/auth/oidc/callback:
+  get:
+    operationId: getAuthOidcCallback
+    tags: [auth]
+    summary: OIDC 提供商的固定回調入口
+    description: |
+      協議要求的 GET 回調。校驗瀏覽器綁定、一次性 state、nonce、簽名、issuer、audience、適用的 azp 和有效期。
+      用戶身份按 (issuer, subject) 精確關聯，本站及 OIDC token 不進 URL。回調只重定向到本站固定靜態入口。
+      應用與反代日誌排除回調 query，客戶端讀取片段後立即移除，避免自動跳轉循環。
+    security: []
+    parameters:
+      - name: code
+        in: query
+        required: false
+        description: 提供商的一次性 authorization code，成功回調時提供
+        schema: { type: string }
+      - name: state
+        in: query
+        required: false
+        description: 與發起事務關聯的 state
+        schema: { type: string }
+      - name: error
+        in: query
+        required: false
+        description: 提供商返回的錯誤或用戶取消
+        schema: { type: string }
+    responses:
+      '303':
+        description: 成功或失敗均重定向至本站靜態入口（無響應體）
+        headers:
+          Location:
+            description: /readest/#oidc=<單次兌換碼> 或 /readest/#oidc_error=<通用錯誤碼>
+            schema: { type: string }
+          Cache-Control:
+            schema: { type: string, const: no-store }
+          Referrer-Policy:
+            schema: { type: string, const: no-referrer }
+      '429': { $ref: '#/components/responses/AuthRateLimited' }
+
+/api/auth/oidc/exchange:
+  post:
+    operationId: postAuthOidcExchange
+    tags: [auth]
+    summary: 兌換 OIDC 回調結果
+    description: |
+      提交片段中的短時、單次 code，服務端核對發起瀏覽器、用途、策略及相關原會話。bind 和 reauth 的兌換請求須傳送原登入族的 Bearer。
+      已關聯且啟用的成員收到本站登入響應。bind 或 reauth 成功返回 ok 和 return_to。
+      未關聯身份返回 profile 和 transaction，需用戶明確選擇首次加入並填寫本站用戶名。已有成員可回原方式登入後另行發起 bind。
+      pending 或 disabled 不簽發業務會話，停用優先於審批。禁止按名稱、郵箱或組聲明合併、提權或覆蓋原身份。
+    security: []
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [code]
+            additionalProperties: false
+            properties:
+              code: { $ref: '#/components/schemas/AuthTransaction' }
+    responses:
+      '200':
+        description: 登入、本人操作、等待審批或補全資料
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - $ref: './auth.yaml#/components/schemas/LoginSessionResponse'
+                - type: object
+                  required: [ok, return_to]
+                  properties:
+                    ok: { type: boolean, const: true }
+                    return_to: { $ref: '#/components/schemas/AuthReturnTo' }
+                - type: object
+                  required: [status]
+                  properties:
+                    status: { type: string, enum: [pending, disabled] }
+                - type: object
+                  required: [status, transaction]
+                  properties:
+                    status: { type: string, const: profile }
+                    transaction: { $ref: '#/components/schemas/AuthTransaction' }
+      '400': { $ref: '#/components/responses/AuthInvalidInput' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/AuthForbidden' }
+      '409': { $ref: '../openapi.yaml#/components/responses/Conflict' }
+      '429': { $ref: '#/components/responses/AuthRateLimited' }
+
+/api/auth/oidc/complete-profile:
+  post:
+    operationId: postAuthOidcCompleteProfile
+    tags: [auth]
+    summary: 為首次加入者建立本站成員和 OIDC 映射
+    description: |
+      僅接受未關聯 OIDC 身份的 profile 事務。用戶名全站唯一且必填，顯示名稱省略時使用用戶名。
+      原子建立普通成員和映射，重複用戶名或身份競爭不覆蓋既有記錄。新成員預設待審批、selected 且無單書或分組授權。
+      自動審批已開啟時直接簽發會話，否則返回 pending。審批與自動審批均不授予書籍權限。
+    security: []
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [transaction, username]
+            additionalProperties: false
+            properties:
+              transaction: { $ref: '#/components/schemas/AuthTransaction' }
+              username: { $ref: '#/components/schemas/AuthUsername' }
+              display_name: { $ref: '#/components/schemas/AuthDisplayName' }
+    responses:
+      '200':
+        description: 登入會話或待審批
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - $ref: './auth.yaml#/components/schemas/LoginSessionResponse'
+                - type: object
+                  required: [status]
+                  properties:
+                    status: { type: string, const: pending }
+      '400': { $ref: '#/components/responses/AuthInvalidInput' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/AuthForbidden' }
+      '409': { $ref: '../openapi.yaml#/components/responses/Conflict' }
+      '429': { $ref: '#/components/responses/AuthRateLimited' }
+
+/api/auth/invitations/resolve:
+  post:
+    operationId: postAuthInvitationsResolve
+    tags: [auth]
+    summary: 解析邀請令牌並取得短期辦理事務
+    description: |
+      從 /readest/#invite=<令牌> 讀取令牌，立即清除片段，再以 POST 提交。頁面暫停自動 OIDC 跳轉。
+      resolve 不核銷邀請，重開未使用且有效的原連結可再辦理。返回方式為邀請原範圍與當前策略的交集。使用短期瀏覽器綁定 Cookie（Secure、HttpOnly、SameSite=Strict），後續 options、complete 須來自同一瀏覽器。
+      activate 和 recover 固定原成員和用戶名。已登入其他帳號的客戶端須由用戶確認切換。
+    security: []
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [token]
+            additionalProperties: false
+            properties:
+              token: { type: string, minLength: 1, writeOnly: true }
+    responses:
+      '200':
+        description: 邀請用途、可用方式及短期辦理事務
+        headers:
+          Set-Cookie:
+            description: 瀏覽器綁定 Cookie（Secure、HttpOnly、SameSite=Strict）
+            schema: { type: string }
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [transaction, purpose, methods, display_name]
+              properties:
+                transaction: { $ref: '#/components/schemas/AuthTransaction' }
+                purpose: { $ref: '#/components/schemas/AuthInvitationPurpose' }
+                methods: { $ref: '#/components/schemas/AuthLocalMethods' }
+                display_name: { type: string }
+                username: { type: string, description: 定向激活或恢復的原用戶名 }
+      '400': { $ref: '#/components/responses/AuthInvalidInput' }
+      '403': { $ref: '#/components/responses/AuthForbidden' }
+      '404': { $ref: '../openapi.yaml#/components/responses/NotFound' }
+      '409': { $ref: '../openapi.yaml#/components/responses/Conflict' }
+      '429': { $ref: '#/components/responses/AuthRateLimited' }
+
+/api/auth/invitations/options:
+  post:
+    operationId: postAuthInvitationsOptions
+    tags: [auth]
+    summary: 取得邀請流程的 Passkey 註冊參數
+    description: |
+      new 須先提供唯一用戶名，可選顯示名稱，並將其綁定至新事務。activate 和 recover 沿用目標成員的穩定用戶句柄及用戶名。
+      只有當前開啟且邀請允許 Passkey 時才能辦理。此步不建立成員或核銷邀請。
+    security: []
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [transaction]
+            additionalProperties: false
+            properties:
+              transaction: { $ref: '#/components/schemas/AuthTransaction' }
+              username: { $ref: '#/components/schemas/AuthUsername' }
+              display_name: { $ref: '#/components/schemas/AuthDisplayName' }
+    responses:
+      '200':
+        description: 新的單次註冊事務及 WebAuthn 註冊參數
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AuthRegistrationChallenge' }
+      '400': { $ref: '#/components/responses/AuthInvalidInput' }
+      '403': { $ref: '#/components/responses/AuthForbidden' }
+      '404': { $ref: '../openapi.yaml#/components/responses/NotFound' }
+      '409': { $ref: '../openapi.yaml#/components/responses/Conflict' }
+      '429': { $ref: '#/components/responses/AuthRateLimited' }
+      '503': { $ref: '#/components/responses/AuthUnavailable' }
+
+/api/auth/invitations/complete:
+  post:
+    operationId: postAuthInvitationsComplete
+    tags: [auth]
+    summary: 完成邀請並登入原帳號或新成員
+    description: |
+      密碼流程使用 resolve 返回的 transaction，Passkey 流程使用 options 返回的 transaction 和瀏覽器註冊響應。
+      new 必須填寫用戶名（Passkey 已在 options 綁定），顯示名稱可選。activate、recover 沿用原用戶名及全部業務資料。
+      同一寫事務複查邀請期限、未使用、未撤銷、用途、原授權、目標成員、簽發者及策略版本，核銷、保存憑據和簽發會話原子完成。
+      恢復成功後撤銷替換方式的舊憑據及目標全部舊會話。激活僅添加尚未登記的方式。並發提交至多成功一次。
+      用戶名競爭時保留未使用的邀請，重新選名並取得新事務。禁止由受邀人提供角色、用戶 ID 或權限。
+    security: []
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [transaction, method]
+            additionalProperties: false
+            properties:
+              transaction: { $ref: '#/components/schemas/AuthTransaction' }
+              method: { $ref: '#/components/schemas/AuthLocalMethod' }
+              username: { $ref: '#/components/schemas/AuthUsername' }
+              display_name: { $ref: '#/components/schemas/AuthDisplayName' }
+              password: { $ref: '#/components/schemas/AuthNewPassword' }
+              response: { $ref: '#/components/schemas/AuthRegistrationResponse' }
+              name: { type: string, maxLength: 100, default: Passkey, description: Passkey 顯示名稱 }
+            oneOf:
+              - properties:
+                  method: { const: password }
+                required: [password]
+                not:
+                  anyOf:
+                    - required: [response]
+                    - required: [name]
+              - properties:
+                  method: { const: passkey }
+                required: [response]
+                not:
+                  required: [password]
+    responses:
+      '200':
+        description: 本站登入會話
+        content:
+          application/json:
+            schema: { $ref: './auth.yaml#/components/schemas/LoginSessionResponse' }
+      '400': { $ref: '#/components/responses/AuthInvalidInput' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/AuthForbidden' }
+      '404': { $ref: '../openapi.yaml#/components/responses/NotFound' }
+      '409': { $ref: '../openapi.yaml#/components/responses/Conflict' }
+      '429': { $ref: '#/components/responses/AuthRateLimited' }
+      '503': { $ref: '#/components/responses/AuthUnavailable' }
+
+components:
+  schemas:
+    AuthMethod:
+      type: string
+      enum: [password, passkey, oidc]
+    AuthMethods:
+      type: array
+      uniqueItems: true
+      items: { $ref: '#/components/schemas/AuthMethod' }
+    AuthEnabledMethods:
+      allOf:
+        - $ref: '#/components/schemas/AuthMethods'
+        - minItems: 1
+    AuthTarget:
+      oneOf:
+        - $ref: '#/components/schemas/AuthEnabledMethods'
+        - type: 'null'
+    AuthLocalMethod:
+      type: string
+      enum: [password, passkey]
+    AuthLocalMethods:
+      type: array
+      minItems: 1
+      uniqueItems: true
+      items: { $ref: '#/components/schemas/AuthLocalMethod' }
+    AuthInvitationPurpose:
+      type: string
+      enum: [new, activate, recover]
+    AuthUsername:
+      type: string
+      minLength: 1
+      maxLength: 100
+      pattern: '\S'
+      description: 去除首尾空白後全站唯一，長度 1 至 100，不自動產生佔位用戶名
+    AuthDisplayName:
+      type: string
+      maxLength: 100
+      description: 可重複，省略或空白時預設用戶名（新邀請可預設顯示名稱）
+    AuthNewPassword:
+      type: string
+      format: password
+      writeOnly: true
+      minLength: 8
+      maxLength: 200
+      description: 新密碼，去除首尾空白後為 8 至 200 個 Unicode 碼點，校驗後僅保存雜湊
+    AuthReturnTo:
+      type: string
+      enum: [admin, shelf]
+    AuthTransaction:
+      type: string
+      minLength: 1
+      description: 短期、不透明的單次辦理憑據，服務端保存雜湊，禁止寫入日誌或持久化瀏覽器儲存
+    AuthTimestamp:
+      type: integer
+      minimum: 0
+      description: Unix 毫秒時間戳
+    AuthId:
+      type: string
+      minLength: 1
+      description: 服務端提供的不透明 ID
+    AuthChallenge:
+      type: object
+      required: [transaction, options]
+      properties:
+        transaction: { $ref: '#/components/schemas/AuthTransaction' }
+        options:
+          oneOf:
+            - $ref: '#/components/schemas/AuthRegistrationOptions'
+            - $ref: '#/components/schemas/AuthAssertionOptions'
+    AuthRegistrationChallenge:
+      type: object
+      required: [transaction, options]
+      properties:
+        transaction: { $ref: '#/components/schemas/AuthTransaction' }
+        options: { $ref: '#/components/schemas/AuthRegistrationOptions' }
+    AuthRegistrationOptions:
+      type: object
+      description: WebAuthn PublicKeyCredentialCreationOptionsJSON，二進制欄位為 base64url 字串，容許協議擴展
+      required: [challenge, rp, user, pubKeyCredParams]
+      properties:
+        challenge: { type: string }
+        rp:
+          type: object
+          required: [id, name]
+          properties:
+            id: { type: string }
+            name: { type: string }
+        user:
+          type: object
+          required: [id, name, displayName]
+          properties:
+            id: { type: string }
+            name: { type: string }
+            displayName: { type: string }
+        pubKeyCredParams:
+          type: array
+          items:
+            type: object
+            required: [type, alg]
+            properties:
+              type: { type: string, const: public-key }
+              alg: { type: integer }
+        timeout: { type: number }
+        authenticatorSelection: { type: object }
+        excludeCredentials: { type: array, items: { type: object } }
+        attestation: { type: string }
+        extensions: { type: object }
+    AuthAssertionOptions:
+      type: object
+      description: WebAuthn PublicKeyCredentialRequestOptionsJSON，允許條件式自動填充及顯式選擇憑據
+      required: [challenge, rpId]
+      properties:
+        challenge: { type: string }
+        rpId: { type: string }
+        timeout: { type: number }
+        userVerification: { type: string }
+        allowCredentials: { type: array, items: { type: object } }
+        extensions: { type: object }
+    AuthWebAuthnCredential:
+      type: object
+      required: [id, rawId, type, response, clientExtensionResults]
+      properties:
+        id: { type: string }
+        rawId: { type: string }
+        type: { type: string, const: public-key }
+        response: { type: object }
+        authenticatorAttachment: { type: string }
+        clientExtensionResults: { type: object }
+    AuthRegistrationResponse:
+      description: WebAuthn RegistrationResponseJSON
+      allOf:
+        - $ref: '#/components/schemas/AuthWebAuthnCredential'
+        - type: object
+          properties:
+            response:
+              type: object
+              required: [clientDataJSON, attestationObject]
+              properties:
+                clientDataJSON: { type: string }
+                attestationObject: { type: string }
+                transports: { type: array, items: { type: string } }
+                publicKeyAlgorithm: { type: integer }
+                publicKey: { type: string }
+                authenticatorData: { type: string }
+    AuthAssertionResponse:
+      description: WebAuthn AuthenticationResponseJSON
+      allOf:
+        - $ref: '#/components/schemas/AuthWebAuthnCredential'
+        - type: object
+          properties:
+            response:
+              type: object
+              required: [clientDataJSON, authenticatorData, signature, userHandle]
+              properties:
+                clientDataJSON: { type: string }
+                authenticatorData: { type: string }
+                signature: { type: string }
+                userHandle: { type: string, minLength: 1, description: 可發現憑據返回的穩定用戶句柄 }
+  responses:
+    AuthInvalidInput:
+      description: JSON、欄位或認證事務無效
+      content:
+        application/json:
+          schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+    AuthForbidden:
+      description: 帳號、角色、憑據歸屬或站點策略不允許此操作，或缺少、逾期的近期重新認證證明
+      content:
+        application/json:
+          schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+    AuthRateLimited:
+      description: 認證或邀請限流
+      headers:
+        Retry-After:
+          schema: { type: string }
+          description: 等待秒數
+      content:
+        application/json:
+          schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+    AuthUnavailable:
+      description: 認證方式所需配置或服務不可用
+      content:
+        application/json:
+          schema: { $ref: '../openapi.yaml#/components/schemas/Error' }

@@ -1,6 +1,12 @@
 # 私有书架设计
 
+[认证实施方案](authentication-plan.md) 记录密码、通行密钥与标准 OIDC 登录策略，以及统一的新成员权限、邀请和验收步骤。运行中站点可按[认证切换流程](authentication-plan.md#3-运行中站点切换认证方式)为原账号登记新方式并核对数据。
+
 私有书架服务自有或已获授权的书籍。`server/` 使用 Node.js 24 和 SQLite 管理书籍、账号、阅读状态、分析、配音和用量。`client/` 基于固定版本的 Readest Reader-only fork，通过本站 API 提供书架、阅读器和管理后台。 [客户端来源](../client/PROVENANCE.md)
+
+## 成员识别与认证
+
+密码、Passkey 和 OIDC 开户均须填写全站唯一的[用户名](authentication-plan.md#11-用户名与成员识别)。显示名称可选且可重复，后台始终展示用户名，方便管理员区分同名成员。已登记的 Passkey 和已绑定的 OIDC 身份可直接登录。切换登录方式时保留原用户名、成员 ID、权限和阅读数据。
 
 ## 书库、阅读器与权限
 
@@ -36,7 +42,9 @@
 | 入口 | 用途 |
 | --- | --- |
 | `GET /api/health`、`GET /api/capabilities` | 公开存活检查、能力与源码地址 |
-| `/api/auth/*` | 登录、刷新和登出。SQLite 会话只存 token 哈希，refresh 轮换并支持重放撤销 |
+| `/api/account/*` | 重新验证、本人凭据、账号安全及登录会话 |
+| `/api/admin/auth/*`、`/api/admin/invitations` 及其子路径 | 认证策略与过渡计划、成员审批、撤销及邀请管理 |
+| `/api/auth/*` | 认证方式、密码与通行密钥登录、OIDC 回调、邀请办理、刷新和登出。SQLite 会话只存 token 哈希，refresh 轮换并支持重放撤销 |
 | `/api/books/{id}`、`/api/books/{id}/file`、`/api/me/books/{id}/*` | 授权详情、阅读 EPUB 和个人阅读状态 |
 | `/api/voices`、`/api/tts/speak` | 托管音色目录和朗读合成 |
 | `/api/books/{id}/cast/prepare`、`/api/books/{id}/book-cast/*` | 当前章准备、共享朗读计划和配音音频 |

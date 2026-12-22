@@ -8,6 +8,10 @@ import { ShelfBookCover, scopeShelfCover, type ShelfCoverLoader } from '@/compon
 import { ShelfBookDetail } from '@/components/privateBookshelf/ShelfBookDetail';
 import { ShelfFeatured } from '@/components/privateBookshelf/ShelfFeatured';
 import { ShelfAccountLinks, ShelfSettings } from '@/components/privateBookshelf/ShelfSettings';
+import AccountLogin from '@/components/privateBookshelf/AccountLogin';
+import { AccountTransition } from '@/components/privateBookshelf/AccountSecurity';
+import { takeAuthEntry, type AuthEntry } from '@/services/privateBookshelf/authFlows';
+import type { loginFromResponse } from '@/services/privateBookshelf/apiAuth';
 import s from '@/components/privateBookshelf/Shelf.module.css';
 import {
   PrivateBookshelfApi, ApiError, loadHostConfig, saveHostConfig, loadSession, saveSession,
@@ -37,11 +41,12 @@ export default function PrivateBookshelfHome() {
   const [configError, setConfigError] = useState('');
   const [connectionError, setConnectionError] = useState('');
   const [connectionCheck, setConnectionCheck] = useState(0);
-  const [username, setUsername] = useState('');
-  const [passphrase, setPassphrase] = useState('');
   const [loginError, setLoginError] = useState('');
-  const [loggingIn, setLoggingIn] = useState(false);
-  const [loginRetryAt, setLoginRetryAt] = useState<number | null>(null);
+  const [entry, setEntry] = useState<AuthEntry | null>(null);
+  const [entryVersion, setEntryVersion] = useState(0);
+  const [security, setSecurity] = useState<'setup' | 'verified' | null>(null);
+  const [securityVersion, setSecurityVersion] = useState(0);
+  const initialized = useRef(false);
   const [user, setUser] = useState<PublicUser | null>(null);
   const [capabilities, setCapabilities] = useState<Capabilities | null>(null);
   const [books, setBooks] = useState<Book[]>([]);
@@ -57,21 +62,7 @@ export default function PrivateBookshelfHome() {
   const searchField = useRef<HTMLInputElement>(null);
   const settingsDialog = useRef<HTMLDialogElement>(null);
   const nowPlaying = useNowPlaying();
-  const loginCoolingDown = loginRetryAt !== null && loginRetryAt > Date.now();
 
-  useEffect(() => {
-    if (loginRetryAt === null) return;
-    const remaining = loginRetryAt - Date.now();
-    if (remaining <= 0) {
-      setLoginRetryAt(null);
-      return;
-    }
-    const timer = window.setTimeout(() => {
-      const next = loginRetryAt - 1000;
-      setLoginRetryAt(next > Date.now() ? next : null);
-    }, Math.min(remaining, 1000));
-    return () => window.clearTimeout(timer);
-  }, [loginRetryAt]);
 
   const getShelfSession = useCallback(() => {
     if (!loginId || loadHostConfig()?.baseUrl !== baseUrl) return null;
@@ -84,7 +75,11 @@ export default function PrivateBookshelfHome() {
     : null, [baseUrl, getShelfSession]);
 
   useEffect(() => {
+    if (initialized.current) return;
+    initialized.current = true;
+    const incoming = takeAuthEntry();
     const host = loadHostConfig();
+    setEntry(incoming && host?.baseUrl !== location.origin ? { kind: 'blocked' } : incoming);
     if (!host) {
       setStage('setup');
       return;
@@ -94,11 +89,21 @@ export default function PrivateBookshelfHome() {
     const session = loadSession();
     setLoginId(session?.loginId);
     if (session) setUser(loadCurrentUser());
-    setStage(session ? 'ready' : 'login');
+    setStage(session && !incoming ? 'ready' : 'login');
   }, []);
 
   useEffect(() => {
-    const syncDetail = () => setDetailId(bookFromHash(window.location.hash));
+    const syncDetail = () => {
+      const incoming = takeAuthEntry();
+      if (incoming) {
+        if (settingsDialog.current?.open) settingsDialog.current.close();
+        setEntry(loadHostConfig()?.baseUrl === location.origin ? incoming : { kind: 'blocked' });
+        setEntryVersion(n => n + 1);
+        setLoginError('');
+        setStage(loadHostConfig() ? 'login' : 'setup');
+      }
+      setDetailId(bookFromHash(window.location.hash));
+    };
     syncDetail();
     window.addEventListener('hashchange', syncDetail);
     return () => window.removeEventListener('hashchange', syncDetail);
@@ -176,12 +181,17 @@ export default function PrivateBookshelfHome() {
   }, [api, baseUrl, getShelfSession, loginId, coverScope]);
 
   useEffect(() => {
-    if (!loginId) return;
+    if (!baseUrl) return;
     const syncSession = () => {
       if (getShelfSession()) return;
       const nextHost = loadHostConfig()?.baseUrl ?? '';
       const session = loadSession();
-      settingsDialog.current?.close();
+      if (!session && !loginId && nextHost === baseUrl) return;
+      window.dispatchEvent(new Event('pbs:replace'));
+      setEntry(null);
+      setSecurity(null);
+      setDetailId(null);
+      if (settingsDialog.current?.open) settingsDialog.current.close();
       setSettingsOpen(false);
       setBooks([]);
       setBooksError('');
@@ -218,12 +228,13 @@ export default function PrivateBookshelfHome() {
   }, [recentKey]);
 
   const resetLogin = () => {
-    settingsDialog.current?.close();
+    if (settingsDialog.current?.open) settingsDialog.current.close();
     setUser(null);
     setBooks([]);
     setLoginId(undefined);
     setLoginError('');
-    setLoginRetryAt(null);
+    setEntry(null);
+    setSecurity(null);
     setStage('login');
   };
 
@@ -243,9 +254,7 @@ export default function PrivateBookshelfHome() {
         return;
       }
       clearSession();
-      setLoginRetryAt(null);
       resetLogin();
-      setPassphrase('');
       setCapabilities(null);
       if (document.getElementById('private-reader-policy')) {
         window.location.replace(privateShelfUrl);
@@ -257,46 +266,28 @@ export default function PrivateBookshelfHome() {
     }
   };
 
-  const onLogin = async (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    if (!api || loggingIn || loginCoolingDown) return;
-    setLoginError('');
-    setLoggingIn(true);
+  const onLogin = (result: ReturnType<typeof loginFromResponse>, link: boolean) => {
+    if (loadHostConfig()?.baseUrl !== baseUrl || loadSession()?.loginId !== loginId) return;
+    let savedId: string | undefined;
     try {
-      const result = await api.login(username, passphrase);
-      if (loadHostConfig()?.baseUrl !== baseUrl) return;
-      let savedId: string | undefined;
-      try {
-        savedId = saveSession(result.session).loginId;
-        saveCurrentUser(result.user);
-      } catch {
-        if (savedId && loadSession()?.loginId === savedId) clearSession();
-        setLoginError('无法保存登录信息，请检查浏览器存储权限和可用空间后重新登录。');
-        return;
-      }
-      window.dispatchEvent(new Event('pbs:session'));
-      setLoginId(savedId);
-      setUser(result.user);
-      setLoginRetryAt(null);
-      setPassphrase('');
-      setCategoryFilter('');
-      setSearch('');
-      setBooksLoading(true);
-      setBooksError('');
-      setStage('ready');
-    } catch (error) {
-      if (error instanceof ApiError && error.status === 429) {
-        const retryAt = error.retryAtMs ?? Date.now() + Math.max(1, error.retryAfterSeconds ?? 1) * 1000;
-        setLoginRetryAt(retryAt);
-        const seconds = error.retryAfterSeconds;
-        setLoginError(seconds === undefined ? '登录尝试过于频繁，请稍后再试。'
-          : `登录尝试过于频繁，请 ${Math.max(1, seconds)} 秒后再试。`);
-      } else {
-        setLoginError('登录失败，请检查账号与后台地址。');
-      }
-    } finally {
-      setLoggingIn(false);
+      savedId = saveSession(result.session).loginId;
+      saveCurrentUser(result.user);
+    } catch {
+      if (savedId && loadSession()?.loginId === savedId) clearSession();
+      setEntry(null);
+      setLoginError('无法保存登录信息，请检查浏览器存储权限和可用空间后重新登录。');
+      return;
     }
+    window.dispatchEvent(new Event('pbs:session'));
+    setLoginError('');
+    setEntry(null);
+    setLoginId(savedId);
+    // Session replacement clears the previous view. Resolve a book deep link again
+    // under the new login so even a returning tab must pass the current book ACL.
+    setDetailId(bookFromHash(window.location.hash));
+    setUser(result.user);
+    setSecurity(link ? 'setup' : null);
+    setStage('ready');
   };
 
   const rememberBook = (id: string) => {
@@ -318,6 +309,9 @@ export default function PrivateBookshelfHome() {
     else settingsDialog.current?.showModal();
     setSettingsOpen(true);
   };
+  useEffect(() => {
+    if (security && stage === 'ready' && !settingsOpen) openSettings();
+  }, [security, stage, settingsOpen]);
   const reloadBooks = useCallback(() => setBooksAttempt((attempt) => attempt + 1), []);
   const removeBook = useCallback((id: string) => {
     if (!getShelfSession()) return;
@@ -360,6 +354,7 @@ export default function PrivateBookshelfHome() {
         <title>私有书架 · Private Bookshelf</title>
         <meta name='viewport' content='width=device-width, initial-scale=1' />
         <meta name='description' content='在自己的服务器上阅读和听书。' />
+        <meta name='referrer' content='no-referrer' />
         <meta name='theme-color' media='(prefers-color-scheme: light)' content='#ffffff' />
         <meta name='theme-color' media='(prefers-color-scheme: dark)' content='#101b19' />
         <meta name='apple-mobile-web-app-title' content='私有书架' />
@@ -383,7 +378,7 @@ export default function PrivateBookshelfHome() {
                 }}><X size={18} /></Button>}
               </div>
             )}
-            {baseUrl && <Button className={s['icon']} disabled={loggingIn} aria-haspopup='dialog' aria-label='设置'
+            {baseUrl && (!entry || entry.kind === 'blocked') && <Button className={s['icon']} aria-haspopup='dialog' aria-label='设置'
               title='设置' onClick={openSettings}><CircleUserRound size={25} /></Button>}
           </header>
 
@@ -393,25 +388,23 @@ export default function PrivateBookshelfHome() {
               <BookOpen size={36} aria-hidden='true' />
               {stage === 'setup' ? <>
                 <h2>连接书架</h2>
+                {entry && <p className={s['error']} role='alert'>请将后台地址设为本站地址，再重新打开邀请或登录。</p>}
                 <p>请输入服务器的 HTTP 或 HTTPS 根地址。</p>
                 {hostForm}
               </> : <>
-                <h2>登录</h2>
                 {connectionError && <p className={s['error']} role='status'>{connectionError}</p>}
                 {capabilities && <p>已连接 {capabilities.name}</p>}
-                <form className={s['form']} onSubmit={onLogin}>
-                  <label>用户名<Input autoComplete='username' required value={username}
-                    onChange={(event) => setUsername(event.target.value)} /></label>
-                  <label>密码<Input autoComplete='current-password' type='password' required value={passphrase}
-                    onChange={(event) => setPassphrase(event.target.value)} /></label>
-                  <Button className={s['primary']} type='submit' disabled={loggingIn || loginCoolingDown}>
-                    {loggingIn ? '登录中…' : loginCoolingDown ? '请稍候…' : '登录'}
-                  </Button>
-                  {loginError && <p className={s['error']} role='alert'>{loginError}</p>}
-                </form>
+                {api && <AccountLogin key={`${baseUrl}:${connectionCheck}:${loginError}:${entryVersion}:${entry?.kind}`} api={api} entry={entry}
+                  current={loginId ? user?.username || '已登录账号' : undefined} initialError={loginError}
+                  onLogin={onLogin} onReturn={mode => {
+                    setEntry(null);
+                    setStage(loginId ? 'ready' : 'login');
+                    if (loginId) setSecurity(mode);
+                  }} />}
               </>}
             </section>
           )}
+          {ready && api && <AccountTransition key={`${loginId}:${securityVersion}`} api={api} onOpen={() => setSecurity('setup')} />}
           {ready && detailId && api && loginId && (
             <ShelfBookDetail key={detailId}
               bookId={detailId} api={api} loadCover={loadCover} readerHref={privateReaderUrl(detailId)}
@@ -472,13 +465,17 @@ export default function PrivateBookshelfHome() {
           {baseUrl && !settingsOpen && <footer>{accountLinks}</footer>}
         </div>
         {baseUrl && <dialog ref={settingsDialog} aria-labelledby='settings-heading'
-          onKeyDown={event => { if (event.key === 'Escape') settingsDialog.current?.close(); }} onClose={() => setSettingsOpen(false)}>
+          onKeyDown={event => { if (event.key === 'Escape') settingsDialog.current?.close(); }} onClose={() => {
+            setSettingsOpen(false);
+            setSecurity(null);
+            setSecurityVersion(version => version + 1);
+          }}>
           <header className={s['header']}>
             <Button className={s['icon']} aria-label='关闭' onClick={() => settingsDialog.current?.close()}><ChevronLeft /></Button>
             <h2 id='settings-heading'>设置</h2>
             <span className={s['badge']}>{connectionError ? '未连接' : capabilities ? '已连接' : '连接中…'}</span>
           </header>
-          {settingsOpen && <ShelfSettings api={ready ? api : null} user={user} capabilities={capabilities}
+          {settingsOpen && <ShelfSettings api={ready ? api : null} user={user} capabilities={capabilities} security={security}
             connectionError={connectionError} hostForm={hostForm} hasPlayer={!!playingBook}
             onClose={() => settingsDialog.current?.close()}>{accountLinks}</ShelfSettings>}
         </dialog>}

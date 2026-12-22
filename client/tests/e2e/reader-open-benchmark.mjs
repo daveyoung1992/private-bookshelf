@@ -246,7 +246,7 @@ server.on('request', async (request, response) => {
 let browser;
 try {
   const passphrase = randomUUID();
-  const user = createUser(db, parseUserInput({ username: 'benchmark-reader', [['pass', 'word'].join('')]: passphrase }, true));
+  const user = createUser(db, parseUserInput({ username: 'benchmark-reader', access_scope: 'all', [['pass', 'word'].join('')]: passphrase }, true));
   const books = [];
   for (const kind of selectedBooks) books.push(await seedFixture(db, dbPath, user, kind));
   server.listen(0, '127.0.0.1');

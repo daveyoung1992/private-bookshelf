@@ -2,6 +2,9 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { sendRequestError } from './routes/errors.ts';
 import { bearerToken } from './auth.ts';
 import { LoginGuard } from './login-guard.ts';
+import { ensureCommon } from './auth/common.ts';
+import { ensureInvitations } from './auth/invitations.ts';
+import { routeAuthentication } from './routes/authentication.ts';
 import { routeAdminTasks } from './admin-tasks.ts';
 import { routeAdminBookTasks } from './admin-book-tasks.ts';
 import type { Ctx } from './routes/context.ts';
@@ -63,6 +66,8 @@ function applyCors(req: IncomingMessage, res: ServerResponse, allowed: string[])
 }
 
 export function createHandler(ctxBase: Omit<Ctx, "req" | "res" | "url" | "user" | "body" | "loginGuard">) {
+  ensureCommon(ctxBase.db);
+  ensureInvitations(ctxBase.db);
   const loginGuard = new LoginGuard();
   return async function handler(req: IncomingMessage, res: ServerResponse): Promise<void> {
     applyCors(req, res, ctxBase.config.corsOrigins);
@@ -132,6 +137,9 @@ async function route(ctx: Ctx): Promise<void> {
   if (path === "/api/auth/login" && method === "POST") return routeLogin(ctx);
   if (path === "/api/auth/logout" && method === "POST") return routeLogout(ctx);
   if (path === "/api/auth/refresh" && method === "POST") return routeRefresh(ctx);
+
+  if (path.startsWith('/api/auth/') || path.startsWith('/api/account/') || path.startsWith('/api/admin/auth/') ||
+      path === '/api/admin/invitations' || path.startsWith('/api/admin/invitations/')) return routeAuthentication(ctx);
 
   const user = requireUser(ctx);
   if (path === "/api/books" && method === "GET") return routeBooks(ctx, user);

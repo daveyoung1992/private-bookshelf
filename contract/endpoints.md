@@ -1,7 +1,7 @@
 # API 端點清單
 
-> 共 **176 個端點**（同一路徑不同 method 分開計）。
-> 認證欄：`公開` 無需 token；`公開*` 不要求有效 access token（見 auth 契約）；
+> 共 **206 個端點**（同一路徑不同 method 分開計）。
+> 認證欄：`公開` 無需 token；`公開*` 登入、刷新、登出或公開流程無需有效 access token，按用途辦理的本人操作須核驗 Bearer（見 auth 契約）；
 > `Bearer` 需有效 access token；`Bearer+ACL` 另經書籍 ACL（不可讀回 404）；
 > `admin` 需 Bearer 且 role=admin。
 > 各操作的請求和響應見 [OpenAPI 入口](openapi.yaml)，使用說明見 [API 文件](../docs/api/README.md)。
@@ -13,13 +13,35 @@
 | GET | `/api/health` | 公開 | 存活檢查，探測核心表並回 API 版本 | 已契約化 |
 | GET | `/api/capabilities` | 公開 | 服務名稱、版本、授權、source URL 與功能旗標 | 已契約化 |
 
-## auth（3）
+## auth（13）
 
 | Method | 路徑 | 認證 | 用途 | 契約狀態 |
 |---|---|---|---|---|
 | POST | `/api/auth/login` | 公開 | 以 username/password 登入，簽發 access/refresh token | 已契約化 |
 | POST | `/api/auth/logout` | 公開* | 以 Bearer 和/或 body refresh token 撤銷登入族 | 已契約化 |
 | POST | `/api/auth/refresh` | 公開* | 以 refresh token 輪換 access/refresh token | 已契約化 |
+| GET | `/api/auth/methods` | 公開 | 當前登入方式、OIDC 名稱、自動跳轉與切換目標 | 已契約化 |
+| POST | `/api/auth/passkeys/options` | 公開* | Passkey 登入、本人登記或重新認證的挑戰 | 已契約化 |
+| POST | `/api/auth/passkeys/verify` | 公開* | 驗證 Passkey 響應，完成指定用途 | 已契約化 |
+| POST | `/api/auth/oidc/start` | 公開* | 發起 OIDC 登入、本人綁定或重新認證 | 已契約化 |
+| GET | `/api/auth/oidc/callback` | 公開* | OIDC 回調，驗證事務並以 303 重定向至本站 | 已契約化 |
+| POST | `/api/auth/oidc/exchange` | 公開* | 兌換回調結果或取得首次加入事務 | 已契約化 |
+| POST | `/api/auth/oidc/complete-profile` | 公開 | 填寫本站用戶名，建立新 OIDC 成員 | 已契約化 |
+| POST | `/api/auth/invitations/resolve` | 公開 | 解析邀請，取得短期事務 | 已契約化 |
+| POST | `/api/auth/invitations/options` | 公開 | 邀請 Passkey 註冊參數 | 已契約化 |
+| POST | `/api/auth/invitations/complete` | 公開 | 完成新成員、激活或恢復邀請 | 已契約化 |
+
+## account（7）
+
+| Method | 路徑 | 認證 | 用途 | 契約狀態 |
+|---|---|---|---|---|
+| GET | `/api/account/security` | Bearer | 本人登入方式、憑據、會話及登入歷史 | 已契約化 |
+| POST | `/api/account/reauth` | Bearer | 以本人密碼取得近期重新認證證明 | 已契約化 |
+| POST | `/api/account/local-credentials` | Bearer | 設定、修改或移除本人密碼 | 已契約化 |
+| POST | `/api/account/passkeys/rename` | Bearer | 重新命名本人 Passkey | 已契約化 |
+| POST | `/api/account/passkeys/delete` | Bearer | 刪除本人 Passkey 並撤銷相應會話 | 已契約化 |
+| POST | `/api/account/oidc/unlink` | Bearer | 解除本人 OIDC 身份關聯 | 已契約化 |
+| POST | `/api/account/sessions/revoke` | Bearer | 撤銷指定登入族或本人其他登入族 | 已契約化 |
 
 ## books（15）
 
@@ -117,9 +139,32 @@
 
 | Method | 路徑 | 認證 | 用途 | 契約狀態 |
 |---|---|---|---|---|
-| GET | `/api/admin/users` | admin | 列出用戶及 active session 數 | 已契約化 |
-| POST | `/api/admin/users` | admin | 建立用戶 | 已契約化 |
-| PUT | `/api/admin/users/{userId}` | admin | 更新用戶 | 已契約化 |
+| GET | `/api/admin/users` | admin | 列出用戶、啟停及審批狀態、active session 數 | 已契約化 |
+| POST | `/api/admin/users` | admin | 密碼方式開啟時建立密碼用戶及初始授權 | 已契約化 |
+| PUT | `/api/admin/users/{userId}` | admin | 更新用戶屬性、書籍授權或重設既有密碼 | 已契約化 |
+
+## admin-auth（10）
+
+| Method | 路徑 | 認證 | 用途 | 契約狀態 |
+|---|---|---|---|---|
+| GET | `/api/admin/auth/settings` | admin | 認證策略、配置就緒及成員切換進度 | 已契約化 |
+| GET | `/api/admin/auth/oidc` | admin | 查詢 OIDC 配置摘要、密鑰存在性及鎖定狀態 | 已契約化 |
+| POST | `/api/admin/auth/oidc/test` | admin | 測試 OIDC Discovery，無需重新認證 | 已契約化 |
+| POST | `/api/admin/auth/oidc` | admin | 近期重新認證後測試 Discovery 並保存配置 | 已契約化 |
+| POST | `/api/admin/auth/preview` | admin | 預檢目標方式及影響範圍 | 已契約化 |
+| POST | `/api/admin/auth/transition` | admin | 開始、完成、取消切換或直接保存策略 | 已契約化 |
+| POST | `/api/admin/auth/approve` | admin | 審批指定成員 | 已契約化 |
+| POST | `/api/admin/auth/clear-passwords` | admin | 確認後永久清除已禁用的舊密碼 | 已契約化 |
+| POST | `/api/admin/auth/revoke` | admin | 撤銷指定成員會話或憑據 | 已契約化 |
+| GET | `/api/admin/auth/member` | admin | 查詢指定成員的可管理憑據（query id） | 已契約化 |
+
+## admin-invitations（3）
+
+| Method | 路徑 | 認證 | 用途 | 契約狀態 |
+|---|---|---|---|---|
+| GET | `/api/admin/invitations` | admin | 列出邀請用途、期限及狀態 | 已契約化 |
+| POST | `/api/admin/invitations/create` | admin | 簽發或重簽新成員、激活或恢復邀請 | 已契約化 |
+| POST | `/api/admin/invitations/revoke` | admin | 撤銷邀請及派生事務 | 已契約化 |
 
 ## admin（1）
 
@@ -269,7 +314,9 @@
 
 ## 全域行為（現狀）
 
-- OPTIONS：任何路徑直接回 204，不做認證。CORS 只對 allowlist 內完全相等的 Origin 生效，不用 cookie，憑證走 `Authorization` header。
+- OPTIONS：任何路徑直接回 204，不做認證。CORS 只對 allowlist 內完全相等的 Origin 生效，業務會話憑證走 `Authorization: Bearer`。OIDC 以短期瀏覽器綁定 Cookie 完成同源往返，跨源認證需驗證精確 origin 和瀏覽器綁定。
+- 登入、邀請、本人憑據及認證策略寫入不自動重試。關閉方式、停用或待審批即拒絕相關登入與業務會話。敏感寫入須有當前登入族和策略版本下 5 分鐘內的重新認證證明，逾期回 403。
+- OIDC 回調為協議要求的 GET 重定向，其他讀取操作不改變認證策略或核銷邀請。邀請連結及 OIDC 兌換碼僅在靜態入口的 URL 片段傳遞，讀取後立即清除，本站 access/refresh token 僅在 JSON 與 Bearer 中傳輸。
 - 未匹配路由通常在未登入時回 401，已登入時回 404，`error` 為 `not found`。admin playback-quality、playback-quality batches 和播放會話建立與收聽過程路徑明確回應不支援的方法為 405，沒有 `Allow` header。
 - 標準 JSON 錯誤必含字串 `error` 和 `code`。保留原 `error`，`code` 優先取領域錯誤碼，否則取 HTTP 狀態對應的穩定碼。健康檢查降級時的 503 使用 `status` 和 `api_version`。播放媒體的部分狀態以空響應體表示，見[播放契約](../docs/api/playback.md)。
 - JSON body 上限一般 64 KiB（playback-quality batches 16 KiB）；imports/epub-imports/cover 走 raw body。

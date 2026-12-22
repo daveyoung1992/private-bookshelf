@@ -496,7 +496,7 @@
     operationId: getAdminUsers
     tags: [admin]
     summary: 列出全部帳號、授權及有效登入族數
-    description: 含已停用帳號，按建立時間及資料列順序升冪排列。
+    description: 含已停用及待審批帳號，按建立時間及資料列順序升冪排列。pending 為審批狀態，停用優先於審批。
     responses:
       '200':
         description: 每個帳號附 active_session_count
@@ -519,15 +519,18 @@
                           active_session_count:
                             type: integer
                             minimum: 0
-                            description: 同一登入族只要 access 或 refresh 仍有效即計一次。已停用帳號為 0
+                            description: 同一登入族只要 access 或 refresh 仍有效即計一次。停用或待審批帳號為 0
       '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
       '403': { $ref: '#/components/responses/AdminOnly' }
       '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
   post:
     operationId: postAdminUsers
     tags: [admin]
-    summary: 建立帳號及初始授權
-    description: 預設為啟用的 member，顯示名稱預設為登入名。admin 須為 all 且無年齡上限。
+    summary: 建立密碼帳號及初始授權
+    description: |
+      密碼方式已開啟時可建立密碼帳號，預設為啟用且已審批的 member，顯示名稱預設為登入名。
+      普通成員預設 access_scope=selected，單書和分組授權均為空。admin 須為 all 且無年齡上限，建立時需近期重新認證。
+      pending 為回應欄位，審批須走獨立操作。
     requestBody:
       required: true
       content:
@@ -541,7 +544,7 @@
             schema: { $ref: '#/components/schemas/UserResult' }
       '400': { $ref: '#/components/responses/LibraryInvalidInput' }
       '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
-      '403': { $ref: '#/components/responses/AdminOnly' }
+      '403': { $ref: './authentication.yaml#/components/responses/AuthForbidden' }
       '409':
         description: 登入名已存在（conflict）
         content:
@@ -554,8 +557,12 @@
   put:
     operationId: putAdminUsersByUserId
     tags: [admin]
-    summary: 修改帳號、角色、密碼或授權
-    description: 省略欄位保留原值。變更角色、範圍或年齡上限時檢查管理員須無限制。提供新密碼或更新後處於停用狀態時撤銷該帳號全部會話。
+    summary: 修改帳號屬性、角色或授權，或重設既有密碼
+    description: |
+      省略欄位保留原值。變更角色、範圍或年齡上限時檢查管理員須無限制，待審批成員須先審批才能提權。
+      修改用戶名、角色、管理員啟停狀態或重設既有密碼時需近期重新認證。重設既有密碼需密碼方式已開啟，新增登入憑據通過本人登記或定向激活流程。
+      停用、修改用戶名、變更角色或重設密碼時撤銷該帳號全部舊會話，修改用戶名或重設密碼亦清除其密碼驗證記錄。
+      pending 只能由獨立審批操作更新，啟用不得繞過認證方式和最後可登入管理員保護。
     parameters:
       - name: userId
         in: path
@@ -578,10 +585,10 @@
                 - $ref: '#/components/schemas/UserResult'
       '400': { $ref: '#/components/responses/LibraryInvalidInput' }
       '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
-      '403': { $ref: '#/components/responses/AdminOnly' }
+      '403': { $ref: './authentication.yaml#/components/responses/AuthForbidden' }
       '404': { $ref: '#/components/responses/UserNotFound' }
       '409':
-        description: 登入名重複（username_exists）或停用、降級最後一位啟用中的管理員（last_admin）
+        description: 登入名重複（username_exists）、最後可登入管理員保護（last_admin）或無可用登入方式
         content:
           application/json:
             schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
@@ -1168,10 +1175,12 @@ components:
       allOf:
         - $ref: '#/components/schemas/AccessInput'
         - type: object
+          not:
+            required: [pending]
           properties:
-            username: { type: [string, 'null'], maxLength: 100, description: 更新時空白或 null 保留原登入名 }
+            username: { $ref: '#/components/schemas/NonEmptyName', description: 提供時必須為有效且唯一的用戶名，省略保留原值 }
             password: { type: string, format: password, writeOnly: true, minLength: 8, maxLength: 200, description: 去除首尾空白後驗證長度並設定密碼 }
-            display_name: { type: [string, 'null'], maxLength: 100, description: null 清為空字串 }
+            display_name: { type: [string, 'null'], maxLength: 100, description: 空白或 null 回落至登入名 }
             role: { $ref: '#/components/schemas/Role' }
             disabled: { type: boolean }
             policy:
@@ -1187,11 +1196,12 @@ components:
             role: { default: member }
             disabled: { default: false }
             include_unknown: { default: false }
+            access_scope: { default: selected, description: 普通成員預設 selected，管理員預設 all }
             allowed_book_ids: { default: [] }
             allowed_group_ids: { default: [] }
     AdminUser:
       type: object
-      required: [id, username, display_name, role, policy, access_scope, age_limit, include_unknown, disabled, allowed_book_ids, allowed_group_ids]
+      required: [id, username, display_name, role, policy, access_scope, age_limit, include_unknown, disabled, pending, allowed_book_ids, allowed_group_ids]
       properties:
         id: { type: string }
         username: { type: string }
@@ -1202,6 +1212,7 @@ components:
         age_limit: { $ref: '#/components/schemas/Age' }
         include_unknown: { type: boolean }
         disabled: { type: boolean }
+        pending: { type: boolean, readOnly: true, description: 是否待審批，待審批成員不能獲得業務會話 }
         allowed_book_ids: { $ref: '#/components/schemas/IdList' }
         allowed_group_ids: { $ref: '#/components/schemas/IdList' }
     UserResult:

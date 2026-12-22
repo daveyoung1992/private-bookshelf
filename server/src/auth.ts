@@ -2,6 +2,9 @@ import { createHash, randomBytes } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { findUserById, findUserByUsername, legacyAccessScope, legacyAgeLimit, verifyPassword, withImmediateTransaction } from "./db.ts";
 import type { PublicUser, User } from "./types.ts";
+import { enabled, methods, requireMethod, version, type Method } from './auth/common.ts';
+import { ensureAuthSchema } from './auth/schema.ts';
+import { HttpError } from './routes/io.ts';
 
 /**
  * Persistent session store backed by SQLite.
@@ -16,7 +19,7 @@ import type { PublicUser, User } from "./types.ts";
  * so replay detection still works after multiple rotations. All authenticated
  * endpoints share the same login family and revocation checks.
  */
-type LoginSession = {
+export type LoginSession = {
   accessToken: string;
   refreshToken: string;
   accessExpiresInMs: number;
@@ -27,6 +30,18 @@ type AuthenticatedSession = {
   user: User;
   family: string;
 };
+
+type SessionFamily = {
+  user_id: string;
+  family: string;
+  method: Method;
+  credential_id: string;
+  absolute_expires_at: number | null;
+};
+
+type StoredSession = SessionFamily & { expires_at: number };
+
+type SessionMatch = { userId?: string; method?: Method; credentialId?: string; family?: string };
 
 const sessionsByDb = new WeakMap<DatabaseSync, Sessions>();
 
@@ -47,46 +62,86 @@ export class Sessions {
     this.db = db;
     this.accessTtlMs = accessTtlMs;
     this.refreshTtlMs = refreshTtlMs;
-    ensureSessionSchema(this.db);
+    ensureAuthSchema(this.db);
     sessionsByDb.set(this.db, this);
     this.prune();
   }
 
   async login(username: string, password: string): Promise<LoginSession | null> {
+    if (!enabled(this.db, 'password')) return null;
+    const policyVersion = version(this.db);
     const user = findUserByUsername(this.db, username);
     const passwordOk = await verifyPassword(password, user?.passwordHash);
-    if (!user || user.disabled || !passwordOk) return null;
-    return withImmediateTransaction(this.db, () => {
+    if (!user || user.disabled || user.pending || !passwordOk) return null;
+    return inImmediateTransaction(this.db, () => {
       const current = findUserById(this.db, user.id);
-      if (!current || current.disabled || current.passwordHash !== user.passwordHash || current.username !== username) {
+      if (!current || current.disabled || current.pending || current.passwordHash !== user.passwordHash ||
+          current.username !== username || policyVersion !== version(this.db) || !enabled(this.db, 'password')) {
         return null;
       }
-      return this.issue(current);
+      return this.issueVerified(current.id, 'password', 'password');
+    });
+  }
+
+  /** Called after verifying the credential, in the same transaction as its final state check. */
+  issueVerified(userId: string, method: Method, credentialId: string, absoluteExpiresAt?: number): LoginSession {
+    return inImmediateTransaction(this.db, () => {
+      requireMethod(this.db, method);
+      const user = findUserById(this.db, userId);
+      const now = Date.now();
+      if (!user || user.disabled || user.pending || !this.hasCredential(user, method, credentialId) ||
+          (absoluteExpiresAt !== undefined && (!Number.isSafeInteger(absoluteExpiresAt) || absoluteExpiresAt <= now))) {
+        throw new HttpError(401, 'invalid credentials');
+      }
+      if (method === 'password') {
+        this.db.prepare('UPDATE users SET password_verified_at = ? WHERE id = ?').run(now, userId);
+      }
+      return this.issue(user, { method, credentialId, absoluteExpiresAt }, now);
     });
   }
 
   private issue(
     user: User,
-    context?: { rotatedFrom: string; family: string },
-    now = Date.now(),
+    source: { method: Method; credentialId: string; absoluteExpiresAt?: number } |
+      { rotatedFrom: string; family: string; absoluteExpiresAt?: number },
+    now: number,
   ): LoginSession {
     const accessToken = randomBytes(32).toString("base64url");
     const refreshToken = randomBytes(32).toString("base64url");
     const timestamp = new Date(now).toISOString();
+    const rotation = 'rotatedFrom' in source;
     // A token family is the chain of refresh rotations derived from one login.
     // Replaying any consumed refresh token revokes the entire family.
-    const family = context?.family ?? hash(refreshToken);
+    const family = rotation ? source.family : hash(refreshToken);
+    const absolute = source.absoluteExpiresAt ?? Infinity;
+    const accessExpiresAt = Math.min(now + this.accessTtlMs, absolute);
+    const refreshExpiresAt = Math.min(now + this.refreshTtlMs, absolute);
+    if (!rotation) {
+      this.db.prepare(`INSERT INTO session_families
+        (family, user_id, created_at, method, credential_id, authenticated_at, absolute_expires_at, public_id)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
+        .run(family, user.id, timestamp, source.method, source.credentialId, now,
+          source.absoluteExpiresAt ?? null, randomBytes(16).toString('base64url'));
+    }
     const insert = this.db.prepare(`INSERT INTO sessions
       (token_hash, user_id, kind, expires_at, created_at, rotated_from, family)
       VALUES (?, ?, ?, ?, ?, ?, ?)`);
-    insert.run(hash(accessToken), user.id, "access", now + this.accessTtlMs, timestamp, null, family);
-    insert.run(hash(refreshToken), user.id, "refresh", now + this.refreshTtlMs, timestamp,
-      context?.rotatedFrom ?? null, family);
-    if (!context) {
-      this.db.prepare(`INSERT INTO session_families
-        (family, user_id, created_at) VALUES (?, ?, ?)`).run(family, user.id, timestamp);
-    }
-    return { accessToken, refreshToken, accessExpiresInMs: this.accessTtlMs, user: publicUser(user) };
+    insert.run(hash(accessToken), user.id, "access", accessExpiresAt, timestamp, null, family);
+    insert.run(hash(refreshToken), user.id, "refresh", refreshExpiresAt, timestamp,
+      rotation ? source.rotatedFrom : null, family);
+    return { accessToken, refreshToken, accessExpiresInMs: accessExpiresAt - now, user: publicUser(user) };
+  }
+
+  private hasCredential(user: User, method: Method, credentialId: string): boolean {
+    if (method === 'password') return credentialId === 'password' && Boolean(user.passwordHash);
+    const table = method === 'passkey' ? 'user_passkeys' : 'user_oidc_identities';
+    return Boolean(this.db.prepare(`SELECT 1 FROM ${table} WHERE id = ? AND user_id = ?`).get(credentialId, user.id));
+  }
+
+  private familyUser(row: SessionFamily, now: number): User | null {
+    if (!enabled(this.db, row.method) || (row.absolute_expires_at !== null && row.absolute_expires_at <= now)) return null;
+    const user = findUserById(this.db, row.user_id);
+    return user && !user.disabled && !user.pending && this.hasCredential(user, row.method, row.credential_id) ? user : null;
   }
 
   authenticate(token: string | undefined): User | null {
@@ -97,17 +152,17 @@ export class Sessions {
   authenticateSession(token: string | undefined): AuthenticatedSession | null {
     if (!token) return null;
     const tokenHash = hash(token);
-    const row = this.db.prepare(`SELECT s.user_id, s.expires_at, s.family FROM sessions s
+    const row = this.db.prepare(`SELECT f.*, s.expires_at FROM sessions s
       JOIN session_families f ON f.family=s.family AND f.user_id=s.user_id
-      WHERE s.token_hash = ? AND s.kind = 'access'`).get(tokenHash) as
-      | { user_id: string; expires_at: number; family: string } | undefined;
+      WHERE s.token_hash = ? AND s.kind = 'access'`).get(tokenHash) as StoredSession | undefined;
     if (!row) return null;
-    if (row.expires_at <= Date.now()) {
+    const now = Date.now();
+    if (row.expires_at <= now) {
       this.db.prepare("DELETE FROM sessions WHERE token_hash = ?").run(tokenHash);
       return null;
     }
-    const user = findUserById(this.db, row.user_id);
-    return user && !user.disabled ? { user, family: row.family } : null;
+    const user = this.familyUser(row, now);
+    return user ? { user, family: row.family } : null;
   }
 
   /**
@@ -117,29 +172,29 @@ export class Sessions {
   rotate(refreshToken: string): LoginSession | null {
     const tokenHash = hash(refreshToken);
     return inImmediateTransaction(this.db, () => {
-      const row = this.db.prepare(`SELECT s.user_id, s.expires_at, s.family FROM sessions s
+      const row = this.db.prepare(`SELECT f.*, s.expires_at FROM sessions s
         JOIN session_families f ON f.family=s.family AND f.user_id=s.user_id
-        WHERE s.token_hash = ? AND s.kind = 'refresh'`).get(tokenHash) as
-        | { user_id: string; expires_at: number; family: string } | undefined;
+        WHERE s.token_hash = ? AND s.kind = 'refresh'`).get(tokenHash) as StoredSession | undefined;
       if (!row) {
         this.revokeFamily(tokenHash);
         return null;
       }
       const now = Date.now();
-      if (row.expires_at <= now) {
+      const user = this.familyUser(row, now);
+      if (row.expires_at <= now || !user) {
         this.revokeFamilyById(row.family);
         return null;
       }
-      const user = findUserById(this.db, row.user_id);
-      if (!user || user.disabled) return null;
-      const familyExpiresAt = now + this.refreshTtlMs;
+      const familyExpiresAt = Math.min(now + this.refreshTtlMs, row.absolute_expires_at ?? Infinity);
       this.db.prepare(`INSERT INTO session_consumed_refresh
         (token_hash, family, user_id, expires_at, consumed_at)
         VALUES (?, ?, ?, ?, ?)`).run(
           tokenHash, row.family, row.user_id, familyExpiresAt, new Date(now).toISOString(),
         );
       this.db.prepare("DELETE FROM sessions WHERE token_hash = ?").run(tokenHash);
-      const issued = this.issue(user, { rotatedFrom: tokenHash, family: row.family }, now);
+      const issued = this.issue(user, {
+        rotatedFrom: tokenHash, family: row.family, absoluteExpiresAt: row.absolute_expires_at ?? undefined,
+      }, now);
       // Keep every consumed token in this family detectable for as long as the
       // family itself can still be refreshed.
       this.db.prepare("UPDATE session_consumed_refresh SET expires_at = ? WHERE family = ?")
@@ -182,14 +237,39 @@ export class Sessions {
     return removedSessions;
   }
 
+  /** Revoke all families matching the supplied scope, including their rotated tokens and media sessions. */
+  revokeMatching({ userId, method, credentialId, family }: SessionMatch): void {
+    inImmediateTransaction(this.db, () => {
+      const conditions = [];
+      const values: string[] = [];
+      for (const [column, value] of [
+        ['user_id', userId], ['method', method], ['credential_id', credentialId], ['family', family],
+      ] as const) {
+        if (value === undefined) continue;
+        conditions.push(`${column} = ?`);
+        values.push(value);
+      }
+      const where = conditions.length ? ` WHERE ${conditions.join(' AND ')}` : '';
+      const families = this.db.prepare(`SELECT family FROM session_families${where}`).all(...values) as Array<{ family: string }>;
+      for (const row of families) this.revokeFamilyById(row.family);
+    });
+  }
+
   /** Count each login once while it can still authenticate or refresh. */
   activeSessionCounts(now = Date.now()): Map<string, number> {
     const rows = this.db.prepare(`SELECT f.user_id, COUNT(*) AS count
-      FROM session_families f JOIN users u ON u.id = f.user_id AND u.disabled = 0
-      WHERE EXISTS (
+      FROM session_families f JOIN users u ON u.id = f.user_id AND u.disabled = 0 AND u.pending = 0
+      WHERE (f.absolute_expires_at IS NULL OR f.absolute_expires_at > ?)
+      AND f.method IN (SELECT value FROM json_each(?))
+      AND (
+        (f.method = 'password' AND f.credential_id = 'password' AND u.password_hash IS NOT NULL AND u.password_hash <> '')
+        OR (f.method = 'passkey' AND EXISTS (SELECT 1 FROM user_passkeys k WHERE k.id = f.credential_id AND k.user_id = u.id))
+        OR (f.method = 'oidc' AND EXISTS (SELECT 1 FROM user_oidc_identities i WHERE i.id = f.credential_id AND i.user_id = u.id))
+      )
+      AND EXISTS (
         SELECT 1 FROM sessions s WHERE s.family = f.family AND s.user_id = f.user_id
           AND s.kind IN ('access', 'refresh') AND s.expires_at > ?
-      ) GROUP BY f.user_id`).all(now) as Array<{ user_id: string; count: number }>;
+      ) GROUP BY f.user_id`).all(now, JSON.stringify(methods(this.db)), now) as Array<{ user_id: string; count: number }>;
     return new Map(rows.map(({ user_id, count }) => [user_id, count]));
   }
 
@@ -205,9 +285,10 @@ export class Sessions {
           SELECT family FROM session_families
         ) AS known
         WHERE NOT EXISTS (
-          SELECT 1 FROM sessions live
+          SELECT 1 FROM sessions live JOIN session_families f ON f.family = live.family AND f.user_id = live.user_id
           WHERE live.family = known.family AND live.expires_at > ?
-        )`).all(now) as Array<{ family: string }>;
+            AND (f.absolute_expires_at IS NULL OR f.absolute_expires_at > ?)
+        )`).all(now, now) as Array<{ family: string }>;
       let removed = 0;
       for (const { family } of families) {
         removed += this.revokeFamilyById(family);
@@ -219,33 +300,8 @@ export class Sessions {
   }
 }
 
-function ensureSessionSchema(db: DatabaseSync): void {
-  // Keep the existing verifiable logins. Never invent missing refresh history from access tokens.
-  if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='session_media_families'").get()) {
-    db.exec('ALTER TABLE session_media_families RENAME TO session_families; DROP INDEX IF EXISTS session_media_families_user_idx');
-  }
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS session_consumed_refresh (
-      token_hash TEXT PRIMARY KEY,
-      family TEXT NOT NULL,
-      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-      expires_at INTEGER NOT NULL,
-      consumed_at TEXT NOT NULL
-    );
-    CREATE INDEX IF NOT EXISTS session_consumed_refresh_family_idx ON session_consumed_refresh(family);
-    CREATE INDEX IF NOT EXISTS session_consumed_refresh_expires_idx ON session_consumed_refresh(expires_at);
-    CREATE TABLE IF NOT EXISTS session_families (
-      family TEXT PRIMARY KEY,
-      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-      created_at TEXT NOT NULL
-    );
-    CREATE INDEX IF NOT EXISTS session_families_user_idx ON session_families(user_id);
-  `);
-}
-
 function inImmediateTransaction<T>(db: DatabaseSync, work: () => T): T {
-  const active = (db as DatabaseSync & { isTransaction?: boolean }).isTransaction;
-  return active ? work() : withImmediateTransaction(db, work);
+  return db.isTransaction ? work() : withImmediateTransaction(db, work);
 }
 
 function hash(token: string): string {
@@ -255,7 +311,6 @@ function hash(token: string): string {
 /** Called in the same transaction as a credential reset or account suspension. */
 export function revokeUserSessions(db: DatabaseSync, userId: string): void {
   inImmediateTransaction(db, () => {
-    ensureSessionSchema(db);
     const families = db.prepare(`
       SELECT family FROM sessions WHERE user_id = ?
       UNION

@@ -143,6 +143,10 @@ export class PrivateBookshelfApi {
     return this.auth.logout();
   }
 
+  authRequest<T>(path: string, body?: object): Promise<T> {
+    return this.auth.authRequest<T>(path, body);
+  }
+
   async books(): Promise<Book[]> {
     return (await this.request<{ books: Book[] }>('/api/books')).books;
   }

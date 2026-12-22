@@ -83,7 +83,7 @@ function inspectDatabase(path) {
     ]);
     const hashes = refs.length ? db.prepare(`${refs.join(' UNION ')} ORDER BY hash`).all().map(({ hash }) => hash) : [];
     const keyPurposes = [];
-    for (const [table, purpose] of [['provider_configs', 'connection'], ['provider_usage_configs', 'usage']]) {
+    for (const [table, purpose] of [['provider_configs', 'connection'], ['provider_usage_configs', 'usage'], ['auth_oidc_config', 'oidc']]) {
       if (tables.has(table) && db.prepare(`SELECT 1 FROM ${table} WHERE credential IS NOT NULL LIMIT 1`).get()) {
         keyPurposes.push(purpose);
       }
@@ -101,8 +101,11 @@ async function verifyProviderKey(path, purposes) {
   try {
     for (const purpose of purposes) {
       const store = new ProviderConfigStore(db, path, purpose);
-      store.list('ai');
-      store.list('tts');
+      if (purpose === 'oidc') store.list('oidc');
+      else {
+        store.list('ai');
+        store.list('tts');
+      }
     }
   } catch {
     throw new Error('Provider credentials could not be restored with the backup encryption key.');

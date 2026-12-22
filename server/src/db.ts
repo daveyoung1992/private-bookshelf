@@ -3,6 +3,7 @@ import { DatabaseSync } from "node:sqlite";
 import { scrypt, scryptSync, timingSafeEqual } from "node:crypto";
 import { promisify } from "node:util";
 import type { Config } from "./config.ts";
+import { ensureAuthSchema } from './auth/schema.ts';
 import type {
   AccessScope,
   Book,
@@ -18,15 +19,18 @@ export function hashPassword(password: string, salt = randomBytesHex()): string 
 
 const scryptAsync = promisify<string, string, number, Buffer>(scrypt);
 
-export async function verifyPassword(password: string, stored?: string): Promise<boolean> {
+export function validPasswordHash(stored: unknown): stored is string {
+  return typeof stored === 'string' && /^scrypt\$[^$]{1,128}\$[0-9a-f]{128}$/i.test(stored) && stored.startsWith('scrypt$');
+}
+
+export async function verifyPassword(password: string, stored?: string | null): Promise<boolean> {
   const parts = stored?.split("$") ?? [];
-  const valid = parts.length === 3 && parts[0] === "scrypt" &&
-    parts[1].length > 0 && parts[1].length <= 128 && /^[0-9a-f]{128}$/i.test(parts[2]);
+  const valid = validPasswordHash(stored);
   // Unknown accounts and malformed hashes incur the same scrypt work.
   const salt = valid ? parts[1] : "0".repeat(32);
   const expected = valid ? Buffer.from(parts[2], "hex") : Buffer.alloc(64);
   const actual = await scryptAsync(password, salt, 64);
-  return timingSafeEqual(expected, actual) && valid;
+  return timingSafeEqual(expected, actual) && valid && password.trim().length > 0;
 }
 
 function randomBytesHex(): string {
@@ -95,11 +99,19 @@ export function withImmediateTransaction<T>(db: DatabaseSync, work: () => T): T 
 export function createDatabase(config: Config) {
   const db = new DatabaseSync(config.dbPath);
   db.exec("PRAGMA foreign_keys = ON;");
+  const columns = db.prepare('PRAGMA table_info(users)').all();
+  if (columns.length && !columns.some(column => column.name === 'webauthn_handle')) {
+    db.close();
+    throw new Error('Unsupported account schema. Prepare the database before deployment (docs/deployment.md).');
+  }
   db.exec(`
     CREATE TABLE IF NOT EXISTS users (
       id TEXT PRIMARY KEY,
-      username TEXT NOT NULL UNIQUE,
-      password_hash TEXT NOT NULL,
+      username TEXT NOT NULL UNIQUE CHECK (length(username) BETWEEN 1 AND 100 AND trim(username) <> ''),
+      password_hash TEXT,
+      password_verified_at INTEGER,
+      webauthn_handle TEXT UNIQUE,
+      pending INTEGER NOT NULL DEFAULT 0 CHECK (pending IN (0, 1)),
       display_name TEXT NOT NULL,
       role TEXT NOT NULL,
       disabled INTEGER NOT NULL DEFAULT 0,
@@ -257,8 +269,16 @@ export function createDatabase(config: Config) {
     }
   });
 
-  const bookIds = config.demoMode ? seedBooks(db) : [];
-  seedUsers(db, config, bookIds);
+  try {
+    withImmediateTransaction(db, () => {
+      ensureAuthSchema(db);
+      const bookIds = config.demoMode ? seedBooks(db) : [];
+      seedUsers(db, config, bookIds);
+    });
+  } catch (error) {
+    db.close();
+    throw error;
+  }
   return db;
 }
 
@@ -293,15 +313,19 @@ type UserSeed = [string, string, Role, Policy, number | null, number, string[]];
 function seedUsers(db: DatabaseSync, config: Config, bookIds: string[]): void {
   const count = (db.prepare("SELECT COUNT(*) AS n FROM users").get() as { n: number }).n;
   if (count > 0) return;
-  if (!config.demoMode && (!config.adminPassword || config.adminPassword === 'dev-admin-change-me')) {
-    db.close();
-    throw new Error('Set a unique PBS_ADMIN_PASSWORD to initialize this database');
+  const adminPasswordLength = [...config.adminPassword.trim()].length;
+  if (adminPasswordLength < 8 || adminPasswordLength > 200 ||
+      (!config.demoMode && config.adminPassword.trim() === 'dev-admin-change-me')) {
+    throw new Error('Set a unique PBS_ADMIN_PASSWORD of 8 to 200 characters to initialize this database');
+  }
+  if (!config.adminUsername.trim() || [...config.adminUsername.trim()].length > 100) {
+    throw new Error('Set a valid PBS_ADMIN_USERNAME to initialize this database');
   }
   const now = new Date().toISOString();
   // guest is allowed to read exactly the second seed book (儿童短篇, age 6+).
   const childBookId = bookIds[1];
   const seeds: UserSeed[] = [
-    [config.adminUsername, config.adminPassword, "admin", "all", null, 1, []],
+    [config.adminUsername.trim(), config.adminPassword, "admin", "all", null, 1, []],
     ["kid", "dev-password", "member", "age", 10, 0, []],
     ["guest", "dev-password", "member", "allowlist", null, 0, childBookId ? [childBookId] : []],
     ["teen", "dev-password", "member", "age", 16, 1, []],
@@ -321,8 +345,8 @@ function seedUsers(db: DatabaseSync, config: Config, bookIds: string[]): void {
 }
 
 type UserRow = {
-  id: string; username: string; password_hash: string; display_name: string;
-  role: Role; disabled: number; policy: Policy; age_limit: number | null;
+  id: string; username: string; password_hash: string | null; display_name: string;
+  role: Role; disabled: number; pending: number; policy: Policy; age_limit: number | null;
   include_unknown: number; created_at: string; access_scope: AccessScope | null;
 };
 
@@ -351,6 +375,7 @@ function mapUser(db: DatabaseSync, row: UserRow): User {
     displayName: row.display_name,
     role: row.role,
     disabled: row.disabled === 1,
+    pending: row.pending === 1,
     policy: row.policy,
     accessScope,
     ageLimit: row.access_scope === null ? legacyAgeLimit(row.policy, row.age_limit) : row.age_limit,

@@ -1,6 +1,7 @@
 import { createServer, type Server } from "node:http";
 import type { DatabaseSync } from "node:sqlite";
 import { Sessions } from "./auth.ts";
+import { loadOidcSettings } from './auth/oidc-settings.ts';
 import { loadConfig } from "./config.ts";
 import { createDatabase, findUserById, withImmediateTransaction } from "./db.ts";
 import { PlaybackQuality } from './tts/playback-quality.ts';
@@ -45,6 +46,7 @@ export function createApp(env: NodeJS.ProcessEnv = process.env): {
 } {
   const config = loadConfig(env);
   const db = createDatabase(config);
+  loadOidcSettings(db, config);
   // Retire only the old AI cast suggestion cache; saved casts and usage are separate tables.
   db.exec('DROP TABLE IF EXISTS ai_cast_suggestions');
   initBookCovers(db);

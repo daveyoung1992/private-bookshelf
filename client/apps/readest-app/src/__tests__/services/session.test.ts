@@ -285,7 +285,7 @@ it('rolls back the login and stale user cache if the public user cannot be saved
   });
   vi.stubGlobal('fetch', vi.fn(async (url: string) => url.endsWith('/auth/login')
     ? Response.json({ access_token: 'new', refresh_token: 'fresh', user: { id: 'reader', role: 'member' } })
-    : Response.json({ name: 'test' })));
+    : Response.json(url.endsWith('/auth/methods') ? { methods: ['password'] } : { name: 'test' })));
   render(createElement(PrivateBookshelfHome));
   const button = await screen.findByRole('button', { name: '登录' });
   fireEvent.submit(button.closest('form')!);
@@ -300,7 +300,7 @@ it.each([[429, '登录尝试过于频繁，请稍后再试。'], [401, '登录�
   'shows the shelf login message for HTTP %s', async (status, message) => {
     saveHostConfig(host.baseUrl);
     vi.stubGlobal('fetch', vi.fn(async (url: string) => url.endsWith('/auth/login')
-      ? new Response(null, { status }) : Response.json({ name: 'test' })));
+      ? new Response(null, { status }) : Response.json(url.endsWith('/auth/methods') ? { methods: ['password'] } : { name: 'test' })));
     render(createElement(PrivateBookshelfHome));
     const button = await screen.findByRole('button', { name: '登录' });
     fireEvent.submit(button.closest('form')!);

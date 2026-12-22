@@ -1,6 +1,6 @@
 import {
   Activity, ChevronLeft, AudioLines, BookOpen, ChevronRight, Cloud,
-  Files, HardDrive, MicVocal, LibraryBig, ListChecks, SlidersHorizontal, Users,
+  Files, HardDrive, MicVocal, LibraryBig, ListChecks, ShieldCheck, SlidersHorizontal, Users,
 } from 'lucide-react';
 import { useLayoutEffect, useRef, useEffect, useState, type ReactNode } from 'react';
 import { AdminStyles, AdminTitle } from './AdminUi';
@@ -17,7 +17,9 @@ const sections = [
 const shelf = '/readest/index.html';
 const settings = [
   ['读者与内容', [
-    ['users', '成员与权限', Users, '书籍分组与权限试算'], ['cleanup-profiles', '清理规则', Files, '导入与维护'],
+    ['users', '成员与权限', Users, '邀请、审批、书籍分组与权限试算'],
+    ['auth', '认证与安全', ShieldCheck, '登录方式、审批设置与切换进度'],
+    ['cleanup-profiles', '清理规则', Files, '导入与维护'],
   ]],
   ['服务与用量', [
     ['ai-providers', '分析服务', Cloud, '模型顺序、连接和额度'],
