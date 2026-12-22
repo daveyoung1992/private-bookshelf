@@ -91,6 +91,19 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+it('opens an idle player without playback or controller requests, and leaves Play available', async () => {
+  const props = await mount({ controllerReady: false, isPlaying: false, chapterRemainingSec: null });
+  expect(screen.getByText('尚未开始朗读')).toBeTruthy();
+  expect(props.onGetVoices).not.toHaveBeenCalled();
+  expect(props.onTogglePlay).not.toHaveBeenCalled();
+  for (const name of ['Previous Paragraph', 'Next Sentence', 'Voice', 'Sleep Timer', 'Stop']) {
+    expect((button(name) as HTMLButtonElement).disabled).toBe(true);
+  }
+  expect((button('Play') as HTMLButtonElement).disabled).toBe(false);
+  fireEvent.click(button('Play'));
+  expect(props.onTogglePlay).toHaveBeenCalledOnce();
+});
+
 it('shows chapter preparation with a cancel control in the player sheet', async () => {
   const message = '正在准备第 42 章的人物分析与配音，准备好后会继续播放。';
   const props = await mount({ isPlaying: false, isWaiting: true, castPreparationStatus: message });

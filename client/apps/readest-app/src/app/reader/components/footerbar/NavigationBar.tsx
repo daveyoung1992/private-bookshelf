@@ -5,6 +5,8 @@ import { RxSlider as SliderIcon } from 'react-icons/rx';
 import { RiFontFamily as FontIcon } from 'react-icons/ri';
 import { PiSun as ColorIcon } from 'react-icons/pi';
 import { MdOutlineHeadphones as TTSIcon } from 'react-icons/md';
+import { Button as DialogButton, Dialog, DialogBackdrop, DialogPanel, DialogTitle } from '@headlessui/react';
+import { PiUsers as PeopleIcon } from 'react-icons/pi';
 import { useEnv } from '@/context/EnvContext';
 import { useReaderStore } from '@/store/readerStore';
 import { useTranslation } from '@/hooks/useTranslation';
@@ -35,6 +37,7 @@ export const NavigationBar: React.FC<NavigationBarProps> = ({
   const { getViewState } = useReaderStore();
   const { isSideBarVisible, isSideBarPinned } = useSidebarStore();
 
+  const [peopleOpen, setPeopleOpen] = React.useState(false);
   const viewState = getViewState(bookKey);
   const tocIconSize = useResponsiveSize(23);
   const fontIconSize = useResponsiveSize(18);
@@ -62,6 +65,16 @@ export const NavigationBar: React.FC<NavigationBarProps> = ({
           onClick={() => onSetActionTab('toc')}
         />
       )}
+      {/* In-book order is 目录/人物/配色/排版/听书 everywhere (detail and
+          reader share one bar; items must not swap places between scopes). */}
+      {isPrivateReader && (
+        <Button
+          label='人物'
+          icon={<PeopleIcon className={clsx(peopleOpen && 'text-blue-500')} />}
+          className='pbs-tool-people'
+          onClick={() => setPeopleOpen(true)}
+        />
+      )}
       <Button
         label={_('Color')}
         icon={<ColorIcon className={clsx(actionTab === 'color' && 'text-blue-500')} />}
@@ -70,8 +83,8 @@ export const NavigationBar: React.FC<NavigationBarProps> = ({
       />
       <Button
         label={_('Reading Progress')}
-        icon={<SliderIcon className={clsx(actionTab === 'progress' && 'text-blue-500')} />}
         className={isPrivateReader ? 'pbs-tool-progress' : undefined}
+        icon={<SliderIcon className={clsx(actionTab === 'progress' && 'text-blue-500')} />}
         onClick={() => onSetActionTab('progress')}
       />
       <Button
@@ -88,6 +101,16 @@ export const NavigationBar: React.FC<NavigationBarProps> = ({
         className={isPrivateReader ? 'pbs-tool-tts' : undefined}
         onClick={() => onSetActionTab('tts')}
       />
+      {isPrivateReader && peopleOpen && (
+        <Dialog open={peopleOpen} onClose={() => setPeopleOpen(false)} className='relative z-[100]'>
+          <DialogBackdrop className='fixed inset-0 bg-black/40' />
+          <DialogPanel className='bg-base-100 text-base-content fixed inset-x-0 bottom-0 rounded-t-3xl p-6 pb-[max(24px,env(safe-area-inset-bottom))] shadow-xl'>
+            <DialogTitle className='text-lg font-semibold'>人物</DialogTitle>
+            <p className='mt-3 text-sm'>暂时无法查看本书的人物关系。</p>
+            <DialogButton className='btn mt-5 w-full' onClick={() => setPeopleOpen(false)}>知道了</DialogButton>
+          </DialogPanel>
+        </Dialog>
+      )}
     </div>
   );
 };

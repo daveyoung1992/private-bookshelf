@@ -1,6 +1,6 @@
 import { Button, Input } from '@headlessui/react';
 import { WebAuthnAbortService } from '@simplewebauthn/browser';
-import { ShieldCheck } from 'lucide-react';
+import { CircleCheck, ShieldCheck, TriangleAlert } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { ApiError, clearSession, loadSession, type PrivateBookshelfApi } from '@/services/privateBookshelf';
 import {
@@ -136,9 +136,11 @@ export default function AccountSecurity({ api, verified, onClose }: Props) {
     (admin && (method === 'passkey' ? account.passkeys.some(key => !key.last_used_at) : !account.verified.includes(method))));
   const hint = transition(account);
   const feedback = <>
-    {notice && <p role='status'>{notice}</p>}
-    {error && <p className={s['error']} role='alert'>{error}</p>}
+    {notice && <p className={s['notice']} role='status'><CircleCheck size={16} aria-hidden='true' />{notice}</p>}
+    {error && <p className={s['errorBox']} role='alert'><TriangleAlert size={16} aria-hidden='true' />{error}</p>}
   </>;
+  const chip = (on: boolean, onText: string, offText: string) =>
+    <span className={`${s['chip']} ${on ? s['chipOn'] : ''}`}>{on ? onText : offText}</span>;
   if (action || verify) return <div className={s['form']}>
     {action && <strong>{actionNames[action.kind]} · {account.username}</strong>}
     {feedback}
@@ -161,7 +163,8 @@ export default function AccountSecurity({ api, verified, onClose }: Props) {
       {action.kind === 'unlink' && <p>将退出使用该统一账号登录的所有会话。</p>}
       {(action.kind === 'set' || action.kind === 'remove') && account.has_password && <p>确认后所有设备将退出登录。</p>}
       {action.kind === 'set' && <label>新密码<Input name='password' type='password' autoComplete='new-password' required minLength={8} maxLength={200} placeholder='8 至 200 个字符' /></label>}
-      <Button className={s['primary']} type='submit' disabled={busy}>确认{actionNames[action.kind]}</Button>
+      <Button className={`${s['primary']} ${s['methodButton']} ${['delete', 'unlink', 'remove'].includes(action.kind) ? s['dangerButton'] : ''}`}
+        type='submit' disabled={busy} aria-busy={busy}>确认{actionNames[action.kind]}</Button>
     </form>}
     <Button className={s['secondary']} disabled={busy} onClick={() => { setProof(false); begin(); }}>稍后继续</Button>
   </div>;
@@ -174,8 +177,10 @@ export default function AccountSecurity({ api, verified, onClose }: Props) {
       : `管理员安全验证使用${methodName[verification]}。`}本站启用相应登录方式时，登录和验证共用同一凭据。</p>}
     {checks.map(method => <Button key={method} className={s['secondary']}
       disabled={busy} onClick={() => { begin(); setVerify(method); }}>验证{methodName[method]}</Button>)}
-    {(admin ? account.passkey_available : account.methods.includes('passkey')) && <section className={s['form']}>
-      <strong>通行密钥</strong>
+    {(admin ? account.passkey_available : account.methods.includes('passkey')) && <section className={s['securityCard']}>
+      <div className={s['securityHead']}><strong>通行密钥</strong>
+        {chip(account.passkeys.length > 0, `已添加 ${account.passkeys.length} 个`, '未添加')}</div>
+      <small>用指纹、面容或设备 PIN 登录，不用记密码。</small>
       {account.passkeys.map(key => <form key={key.id} className={s['form']} onSubmit={event => {
         event.preventDefault();
         const name = String(new FormData(event.currentTarget).get('name')).trim();
@@ -185,32 +190,40 @@ export default function AccountSecurity({ api, verified, onClose }: Props) {
         <small>添加于 {date(key.created_at)} · {key.last_used_at ? `最近使用 ${date(key.last_used_at)}` : '待验证'}</small>
         <div className={s['actions']}>
           <Button className={s['secondary']} type='submit' disabled={busy}>重命名</Button>
-          <Button className={s['secondary']} type='button' disabled={busy || (!hasOtherLogin('passkey') && account.passkeys.length === 1)}
+          <Button className={`${s['secondary']} ${s['dangerButton']}`} type='button' disabled={busy || (!hasOtherLogin('passkey') && account.passkeys.length === 1)}
             onClick={() => begin({ kind: 'delete', id: key.id, name: key.name })}>删除</Button>
         </div>
       </form>)}
-      {passkeyAvailable() ? <Button className={s['secondary']} disabled={busy} onClick={() => begin({ kind: 'add' })}>添加通行密钥</Button>
-        : <p>{unsupported}</p>}
+      {passkeyAvailable() ? <Button className={`${s['secondary']} ${s['methodButton']}`} disabled={busy} onClick={() => begin({ kind: 'add' })}>添加通行密钥</Button>
+        : <p className={s['notice']}><TriangleAlert size={16} aria-hidden='true' />{unsupported}</p>}
     </section>}
-    {(admin || account.methods.includes('password')) && <>
-      <strong>本站用户名 · {account.username}</strong>
-      <Button className={s['secondary']} disabled={busy} onClick={() => begin({ kind: 'set' })}>{account.has_password ? '修改密码' : '设置密码'}</Button>
-      {account.has_password && hasOtherLogin('password') && <Button className={s['secondary']} disabled={busy} onClick={() => begin({ kind: 'remove' })}>移除密码</Button>}
-    </>}
-    {account.methods.includes('oidc') && (account.oidc ? <>
-      <strong>统一账号已绑定</strong>
-      {hasOtherLogin('oidc') && <Button className={s['secondary']} disabled={busy} onClick={() => begin({ kind: 'unlink' })}>解除统一账号关联</Button>}
-    </> : <Button className={s['secondary']} disabled={busy} onClick={() => begin({ kind: 'bind' })}>绑定统一账号</Button>)}
-    <strong>登录会话</strong>
+    {(admin || account.methods.includes('password')) && <section className={s['securityCard']}>
+      <div className={s['securityHead']}><strong>本站用户名 · {account.username}</strong>
+        {chip(account.has_password, '已设置密码', '未设置密码')}</div>
+      <Button className={`${s['secondary']} ${s['methodButton']}`} disabled={busy} onClick={() => begin({ kind: 'set' })}>{account.has_password ? '修改密码' : '设置密码'}</Button>
+      {account.has_password && hasOtherLogin('password') && <Button className={`${s['secondary']} ${s['methodButton']} ${s['dangerButton']}`} disabled={busy} onClick={() => begin({ kind: 'remove' })}>移除密码</Button>}
+    </section>}
+    {account.methods.includes('oidc') && <section className={s['securityCard']}>
+      <div className={s['securityHead']}><strong>统一账号</strong>{chip(account.oidc, '已绑定', '未绑定')}</div>
+      <small>绑定后可以用统一账号一键登录，书和进度都在这个账号里。</small>
+      {account.oidc
+        ? hasOtherLogin('oidc') && <Button className={`${s['secondary']} ${s['methodButton']} ${s['dangerButton']}`} disabled={busy} onClick={() => begin({ kind: 'unlink' })}>解除统一账号关联</Button>
+        : <Button className={`${s['secondary']} ${s['methodButton']}`} disabled={busy} onClick={() => begin({ kind: 'bind' })}>绑定统一账号</Button>}
+    </section>}
+    <section className={s['securityCard']}>
+    <div className={s['securityHead']}><strong>登录会话</strong>{chip(true, `${account.sessions.length} 个`, '')}</div>
     {account.sessions.map(session => <div key={session.id} className={s['row']}>
       <span>{methodName[session.method]}{session.current && ' · 当前设备'}<small>{date(session.created_at)}</small></span>
       <Button className={s['secondary']} disabled={busy} onClick={() => change(() =>
         authRequest(api, '/api/account/sessions/revoke', { id: session.id }), '已撤销会话。', session.current)}>撤销</Button>
     </div>)}
-    {account.sessions.some(session => !session.current) && <Button className={s['secondary']} disabled={busy}
+    {account.sessions.some(session => !session.current) && <Button className={`${s['secondary']} ${s['methodButton']}`} disabled={busy}
       onClick={() => change(() => authRequest(api, '/api/account/sessions/revoke', { others: true }), '已退出其他设备。')}>退出其他设备</Button>}
-    <strong>最近登录记录</strong>
-    {!account.history.length && <small>暂无记录</small>}
-    {account.history.map((event, index) => <small key={index}>{date(event.created_at)} · {event.outcome === 'success' ? '登录成功' : '未通过'}</small>)}
+    </section>
+    <section className={s['securityCard']}>
+      <div className={s['securityHead']}><strong>最近登录记录</strong></div>
+      {!account.history.length && <small>暂无记录</small>}
+      {account.history.map((event, index) => <small key={index}>{date(event.created_at)} · {event.outcome === 'success' ? '登录成功' : '未通过'}</small>)}
+    </section>
   </>;
 }

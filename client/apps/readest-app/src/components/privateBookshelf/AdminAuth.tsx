@@ -119,7 +119,7 @@ export function AdminConfirm({ api, children, className, disabled, onConfirm }: 
           style={{ margin: 0, backgroundColor: 'var(--set-paper)' }}
           onSubmit={(event) => event.stopPropagation()}>
           <DialogTitle className='text-lg font-semibold'>验证管理员身份</DialogTitle>
-          <p className='my-2 text-sm'>验证通过后将执行「{children}」。</p>
+          <p className='my-2 text-sm'>请验证管理员身份以执行「{children}」。取消后不会执行此操作。</p>
           <AccountReauth api={api} account={info} adminConfirm onSuccess={confirmed} />
           <Button type='button' className='set-text neutral mt-2 w-full' onClick={cancel}>取消</Button>
         </DialogPanel>

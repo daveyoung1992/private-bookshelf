@@ -1,5 +1,6 @@
 import { Button, Input, Select } from '@headlessui/react';
 import { browserSupportsWebAuthnAutofill, WebAuthnAbortService } from '@simplewebauthn/browser';
+import { Building2, Fingerprint, LoaderCircle, TriangleAlert } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { ApiError, type PrivateBookshelfApi } from '@/services/privateBookshelf';
 import { canAutoLogin, loginFromResponse, type LoginResponse } from '@/services/privateBookshelf/apiAuth';
@@ -24,6 +25,14 @@ const title: Record<View, string> = {
   profile: '统一账号尚未关联', join: '首次加入书架', pending: '等待审批', disabled: '账号已停用', failed: '无法继续',
 };
 const inviteTitles = { new: '加入书架', activate: '激活登录方式', recover: '恢复账号' };
+const subtitles: Partial<Record<View, string>> = {
+  login: '选择一种方式登录，书架和进度都在原来的账号里。',
+  existing: '先登录原账号，之后再绑定统一账号，不会丢书和进度。',
+  profile: '这个统一账号还没关联书架账号。',
+  join: '设置登录方式后，管理员可以为你分配书籍。',
+  pending: '管理员通过后，用刚才的方式重新登录即可。',
+  disabled: '这个账号暂时不能访问书架。',
+};
 
 export default function AccountLogin({ api, entry, current, initialError, onLogin, onReturn }: Props) {
   const [policy, setPolicy] = useState<AuthMethods>();
@@ -171,9 +180,17 @@ export default function AccountLogin({ api, entry, current, initialError, onLogi
     if (active.current) onLogin(loginFromResponse(result), false);
   }
 
+  const alternatives = login && (passkeyLogin || (view === 'login' && policy?.methods.includes('oidc')));
   return <>
     <h2>{view === 'invite' && invite ? inviteTitles[invite.purpose] : title[view]}</h2>
-    {view === 'existing' && <p>请先登录原账号，再在「账号与安全」中绑定统一账号。原有书架和进度将保留。</p>}
+    {view === 'loading'
+      ? <p className={s['authSubtitle']} role='status'><LoaderCircle className={s['spin']} size={16} aria-hidden='true' /> 正在确认本站可用的登录方式…</p>
+      : subtitles[view] && <p className={s['authSubtitle']}>{subtitles[view]}</p>}
+    {view === 'invite' && invite && <p className={s['authSubtitle']}>
+      {invite.purpose === 'new' ? '设置登录方式后，管理员可以为你分配书籍。'
+        : invite.purpose === 'activate' ? '为原账号激活一种新的登录方式，书和进度不变。'
+        : '重新设置登录方式后，原账号的书和进度都会保留。'}
+    </p>}
     {passwordLogin && <form className={s['form']} onSubmit={event => {
       event.preventDefault();
       const data = new FormData(event.currentTarget);
@@ -184,20 +201,28 @@ export default function AccountLogin({ api, entry, current, initialError, onLogi
     }}>
       <label>用户名<Input name='username' onFocus={() => setFocused(true)} autoComplete={passkeyLogin ? 'username webauthn' : 'username'} required maxLength={100} /></label>
       <label>密码<Input name='password' autoComplete='current-password' type='password' required /></label>
-      <Button className={s['primary']} type='submit' disabled={disabled}>{busy ? '登录中…' : cooling ? '请稍候…' : '登录'}</Button>
+      <Button className={`${s['primary']} ${s['methodButton']}`} type='submit' disabled={disabled} aria-busy={busy}>
+        {busy && <LoaderCircle className={s['spin']} size={18} aria-hidden='true' />}
+        {busy ? '登录中…' : cooling ? '请稍候…' : '登录'}</Button>
     </form>}
+    {passwordLogin && alternatives && <div className={s['divider']} aria-hidden='true'>或</div>}
     {passkeyLogin && <>
       {!passwordLogin && <Input aria-label='自动填充通行密钥' onFocus={() => setFocused(true)} autoComplete='username webauthn' placeholder='选择通行密钥（可选）' />}
-      <Button className={passwordLogin ? s['secondary'] : s['primary']} disabled={disabled || !passkeyAvailable()}
+      <Button className={`${passwordLogin ? s['secondary'] : s['primary']} ${s['methodButton']}`}
+        disabled={disabled || !passkeyAvailable()} aria-busy={busy}
         onClick={() => run(async () => {
           const result = await authenticatePasskey(api, 'login');
           if (active.current) onLogin(loginFromResponse(result), view === 'existing');
-        }, '通行密钥验证未完成，请重试。')}>使用通行密钥登录</Button>
-      {!passkeyAvailable() && <p>{unsupported}</p>}
+        }, '通行密钥验证未完成，请重试。')}>
+        {busy ? <LoaderCircle className={s['spin']} size={19} aria-hidden='true' /> : <Fingerprint size={19} aria-hidden='true' />}
+        使用通行密钥登录</Button>
+      {!passkeyAvailable() && <p className={s['notice']}><TriangleAlert size={16} aria-hidden='true' />{unsupported}</p>}
       <p>尚未登记或已丢失通行密钥？请联系管理员激活或恢复原账号。</p>
     </>}
-    {view === 'login' && policy?.methods.includes('oidc') && <Button className={local ? s['secondary'] : s['primary']}
-      disabled={disabled} onClick={() => run(() => startOidc(api, 'login'), '无法打开统一账号登录，请重试。')}>
+    {view === 'login' && policy?.methods.includes('oidc') && <Button
+      className={`${local ? s['secondary'] : s['primary']} ${s['methodButton']}`}
+      disabled={disabled} aria-busy={busy} onClick={() => run(() => startOidc(api, 'login'), '无法打开统一账号登录，请重试。')}>
+      {busy ? <LoaderCircle className={s['spin']} size={19} aria-hidden='true' /> : <Building2 size={19} aria-hidden='true' />}
       使用{policy.oidc_label || '统一账号'}登录</Button>}
     {(view === 'profile' || view === 'join') && <>
       {local ? <Button className={s['secondary']} disabled={disabled} onClick={() => {
@@ -225,14 +250,18 @@ export default function AccountLogin({ api, entry, current, initialError, onLogi
         {invite.methods.map(m => <option key={m} value={m}>{methodName[m]}</option>)}
       </Select></label>}
       {method === 'password' && <label>设置密码<Input name='password' type='password' autoComplete='new-password' minLength={8} maxLength={200} required placeholder='8 至 200 个字符' /></label>}
-      {method === 'passkey' && (passkeyAvailable() ? <label>密钥名称（可选）<Input name='name' maxLength={100} /></label> : <p>{unsupported}</p>)}
-      <Button className={s['primary']} type='submit' disabled={disabled || (method === 'passkey' && !passkeyAvailable())}>
+      {method === 'passkey' && (passkeyAvailable() ? <label>密钥名称（可选）<Input name='name' maxLength={100} /></label>
+        : <p className={s['notice']}><TriangleAlert size={16} aria-hidden='true' />{unsupported}</p>)}
+      <Button className={`${s['primary']} ${s['methodButton']}`} type='submit' aria-busy={busy}
+        disabled={disabled || (method === 'passkey' && !passkeyAvailable())}>
+        {busy && <LoaderCircle className={s['spin']} size={18} aria-hidden='true' />}
         {method === 'passkey' ? '创建通行密钥并' : method === 'password' ? '设置密码并' : ''}{invite ? inviteTitles[invite.purpose] : '加入书架'}
       </Button>
     </form>}
     {view === 'pending' && <p>请等待管理员审批，通过后重新登录。</p>}
     {view === 'disabled' && <p>当前无法访问书架，请联系管理员。</p>}
-    {error && view !== 'loading' && <p className={s['error']} role='alert'>{error}</p>}
+    {error && view !== 'loading' && <p className={s['errorBox']} role='alert'>
+      <TriangleAlert size={16} aria-hidden='true' />{error}</p>}
     {view !== 'loading' && (view !== 'login' || current) && <Button className={s['secondary']} disabled={busy} onClick={back}>
       {current ? '返回原书架' : view === 'failed' && !entry ? '重试' : '返回登录'}
     </Button>}

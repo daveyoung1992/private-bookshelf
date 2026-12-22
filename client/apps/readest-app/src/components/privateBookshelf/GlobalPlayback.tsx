@@ -1,7 +1,7 @@
 import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Menu, MenuButton, MenuItem, MenuItems } from '@headlessui/react';
-import { AudioLines, ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, CircleStop, Ellipsis, Moon, StepForward } from 'lucide-react';
+import { Button, Menu, MenuButton, MenuItem, MenuItems } from '@headlessui/react';
+import { AudioLines, ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, CircleStop, Ellipsis, Moon, Pause, Play, StepForward } from 'lucide-react';
 import { getBookHashFromKey } from '@/services/tts/TTSSessionManager';
 import { useBookProgress } from '@/store/readerProgressStore';
 import { useBookDataStore } from '@/store/bookDataStore';
@@ -130,6 +130,7 @@ type BarProps = Omit<Props, 'mounted'> & { entry: PrivateReaderBook; chapter: st
 
 function PlaybackBar({ bookKey, tts, entry, chapter, visible, gridInsets, expand, stop }: BarProps) {
   const away = useContext(PlaybackAway);
+  const [collapsed, setCollapsed] = useState(false);
   const bar = useRef<HTMLElement>(null);
   useLayoutEffect(() => {
     const dock = bar.current;
@@ -145,7 +146,7 @@ function PlaybackBar({ bookKey, tts, entry, chapter, visible, gridInsets, expand
       observer.disconnect();
       style.removeProperty('--pbs-companion-dock-height');
     };
-  }, [away]);
+  }, [away, collapsed]);
   const { bottomOffset, safeAreaMargin } = useMiniPlayerPosition(bookKey, gridInsets);
   const loadCover = useMemo(() => {
     const isCurrent = readingSessionGuard();
@@ -166,11 +167,20 @@ function PlaybackBar({ bookKey, tts, entry, chapter, visible, gridInsets, expand
   const fraction = hasTime ? Math.min(1, Math.max(0, position / total)) : 0;
   const remaining = hasTime ? Math.max(0, total - position) : tts.chapterRemainingSec;
   const state = isWaiting ? '缓冲中' : !isPlaying ? '已暂停' : '';
-  const caption = tts.playbackFailure || tts.castPreparationStatus || [state, chapter].filter(Boolean).join(' · ');
+  // Progress and remaining time live only in this subtitle — no duplicate
+  // status row elsewhere.
+  const remainingLabel = remaining !== null && !tts.playbackFailure && !tts.castPreparationStatus
+    ? `${hasTime ? '剩余 ' : '约剩 '}${formatCompactTime(remaining)}` : '';
+  const caption = tts.playbackFailure || tts.castPreparationStatus
+    || [state, chapter, remainingLabel].filter(Boolean).join(' · ');
   const title = entry.book.title;
   const command = (action: () => void) => { cancelPreview(); action(); };
   const icon = 'btn btn-circle btn-ghost pbs-icon';
   const toggle = tts.castPreparationStatus ? '取消准备' : isPlaying || isWaiting ? '暂停朗读' : '继续朗读';
+  if (collapsed) {
+    return <FloatingBall isPlaying={isPlaying} isWaiting={isWaiting} label={toggle}
+      onToggle={() => command(tts.handleTogglePlay)} onDock={() => setCollapsed(false)} />;
+  }
   return <Menu as='div'>
     {({ open }) => (
       <section ref={bar} aria-label='正在收听' data-testid='global-player' className='pbs-player'
@@ -205,6 +215,9 @@ function PlaybackBar({ bookKey, tts, entry, chapter, visible, gridInsets, expand
         {timer && <span className='pbs-timer' aria-label={'定时剩余 ' + timer}><Moon size={14} />{timer}</span>}
         <button type='button' className='btn btn-ghost pbs-wide' onClick={expand}><AudioLines size={18} />播放设置</button>
         <button type='button' className='btn btn-ghost pbs-wide' onClick={() => returnToReading()}>回到原文</button>
+        <Button type='button' className={icon} aria-label='收起播放器' onClick={() => { setFocused(false); setCollapsed(true); }}>
+          <ChevronsRight />
+        </Button>
         <MenuButton aria-label='更多播放操作' className={icon}><Ellipsis /></MenuButton>
         <MenuItems anchor='top end' className='pbs-play-menu z-[300] mb-2 grid w-56 rounded-2xl border p-2 shadow-xl'>
           <div className='px-3 py-2 text-xs tabular-nums' role='presentation'>
@@ -224,4 +237,82 @@ function PlaybackBar({ bookKey, tts, entry, chapter, visible, gridInsets, expand
       </section>
     )}
   </Menu>;
+}
+
+/**
+ * Collapsed player: one round button only. Tap toggles play/pause (never
+ * expands). Dragging out makes a full ball anywhere; releasing near either
+ * side edge snaps to a hemisphere; dragging to the bottom returns to Dock.
+ */
+function FloatingBall({ isPlaying, isWaiting, label, onToggle, onDock }: {
+  isPlaying: boolean; isWaiting: boolean; label: string;
+  onToggle: () => void; onDock: () => void;
+}) {
+  const size = 56;
+  const [pos, setPos] = useState(() => ({
+    x: typeof window === 'undefined' ? 0 : window.innerWidth - size / 2 - 4,
+    y: typeof window === 'undefined' ? 0 : window.innerHeight - 190,
+  }));
+  const drag = useRef<{ id: number; dx: number; dy: number; moved: boolean } | null>(null);
+  const suppressClick = useRef(false);
+  useEffect(() => {
+    const resize = () => setPos(({ x, y }) => ({
+      x: Math.min(x, window.innerWidth - size / 2 - 4),
+      y: Math.min(y, window.innerHeight - size - 8),
+    }));
+    window.addEventListener('resize', resize);
+    return () => window.removeEventListener('resize', resize);
+  }, []);
+  const clamp = (x: number, y: number) => ({
+    x: Math.min(Math.max(x, -size / 2 + 24), window.innerWidth - 24),
+    y: Math.min(Math.max(y, 8), window.innerHeight - size - 8),
+  });
+  // In hemisphere state only ~32px shows; shift the icon into that exposed
+  // strip so it is never clipped by the screen edge.
+  const viewportWidth = typeof window === 'undefined' ? 0 : window.innerWidth;
+  const iconShift = pos.x < 0 ? 12 : viewportWidth && pos.x + size > viewportWidth ? -12 : 0;
+  return (
+    <Button type='button' className='pbs-ball' autoFocus aria-description='拖到底部或按 Escape 恢复播放器' data-testid='pbs-floating-ball' aria-label={label}
+      style={{ left: pos.x, top: pos.y }}
+      onClick={event => {
+        if (!event.detail || !suppressClick.current) onToggle();
+        suppressClick.current = false;
+      }}
+      onKeyDown={event => {
+        if (event.key === 'Escape') { event.stopPropagation(); onDock(); }
+      }}
+      onPointerDown={event => {
+        if (!event.isPrimary || event.button !== 0) return;
+        suppressClick.current = false;
+        drag.current = { id: event.pointerId, dx: event.clientX - pos.x, dy: event.clientY - pos.y, moved: false };
+        event.currentTarget.setPointerCapture(event.pointerId);
+      }}
+      onPointerMove={event => {
+        const active = drag.current;
+        if (!active || active.id !== event.pointerId) return;
+        const next = clamp(event.clientX - active.dx, event.clientY - active.dy);
+        if (Math.abs(next.x - pos.x) + Math.abs(next.y - pos.y) > 6) active.moved = true;
+        if (active.moved) setPos(next);
+      }}
+      onPointerUp={event => {
+        const active = drag.current;
+        if (!active || active.id !== event.pointerId) return;
+        drag.current = null;
+        if (!active.moved) return;
+        suppressClick.current = true;
+        if (event.clientY > window.innerHeight - 96) { onDock(); return; }
+        // Snap to a hemisphere at the nearer edge, stay a ball in between.
+        if (pos.x < 28) setPos({ x: -size / 2 + 4, y: pos.y });
+        else if (pos.x > window.innerWidth - size - 28) setPos({ x: window.innerWidth - size / 2 - 4, y: pos.y });
+      }}
+      onPointerCancel={event => {
+        if (drag.current?.id !== event.pointerId) return;
+        drag.current = null;
+        suppressClick.current = true;
+      }}>
+      <span className='pbs-ball-icon' style={{ transform: `translateX(${iconShift}px)` }}>
+        {isPlaying || isWaiting ? <Pause size={24} /> : <Play size={24} />}
+      </span>
+    </Button>
+  );
 }

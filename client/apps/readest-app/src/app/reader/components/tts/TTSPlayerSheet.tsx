@@ -96,6 +96,7 @@ export const getTTSTimeoutOptions = (_: TranslationFunc) => {
 type TTSPlayerSheetProps = {
   bookKey: string;
   isOpen: boolean;
+  controllerReady?: boolean;
   ttsLang: string;
   isPlaying: boolean;
   isWaiting?: boolean;
@@ -140,6 +141,7 @@ function recentReaderVoices(key: string, id: string, save = false): string[] {
 const TTSPlayerSheet = ({
   bookKey,
   isOpen,
+  controllerReady = true,
   ttsLang,
   isPlaying,
   isWaiting,
@@ -218,14 +220,14 @@ const TTSPlayerSheet = ({
     setSelectedVoice(voice);
     setRecent(isPrivateMode ? recentReaderVoices(bookKey, voice) : []);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isOpen, bookKey]);
+  }, [isOpen, bookKey, controllerReady]);
 
   useEffect(() => {
     setCoverFailed(false);
   }, [isOpen, book?.coverImageUrl]);
 
   useEffect(() => {
-    if (!isOpen || !isPrivateMode) return;
+    if (!isOpen || !isPrivateMode || !controllerReady) return;
     let cancelled = false;
     setPrivateVoiceGroups(null);
     // The private client already holds the complete server-authorized catalog.
@@ -234,7 +236,7 @@ const TTSPlayerSheet = ({
     });
     return () => { cancelled = true; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isOpen, isPrivateMode, bookKey]);
+  }, [isOpen, isPrivateMode, bookKey, controllerReady]);
 
   useEffect(() => {
     if (!isOpen || isPrivateMode) return;
@@ -361,7 +363,8 @@ const TTSPlayerSheet = ({
           </p>
         ) : (
           <strong className='text-center' role='status'>
-            {castPreparationStatus || (isWaiting ? '正在准备朗读' : isPlaying ? '正在朗读' : '朗读已暂停')}
+            {castPreparationStatus || (isWaiting || (!controllerReady && isPlaying) ? '正在准备朗读'
+              : !controllerReady ? '尚未开始朗读' : isPlaying ? '正在朗读' : '朗读已暂停')}
           </strong>
         )
       ) : (
@@ -458,7 +461,7 @@ const TTSPlayerSheet = ({
               </p>
               <button type='button'
                 className='btn mt-3 min-h-11 rounded-full border-0 bg-[var(--player-accent)] px-5 text-white shadow-none hover:bg-[#0c5142]'
-                onClick={() => { onClose(); returnToReading(); }}>
+                onClick={() => { onClose(); if (controllerReady) returnToReading(); }}>
                 <BookOpen size={18} aria-hidden='true' />回到原文
               </button>
             </div>
@@ -482,7 +485,7 @@ const TTSPlayerSheet = ({
             <div className='w-full shrink-0 space-y-1 text-xs text-[color:var(--player-muted)]'>
               {hasTimeline && <div className='[&_.tts-scrubber]:!text-[color:var(--player-accent)]'>{scrubber}</div>}
               <div className='flex flex-wrap items-center justify-between gap-x-2 gap-y-1'>
-                <span role='status'>{hasTimeline ? '整章播放' : '逐段播放'}</span>
+                {controllerReady && <span role='status'>{hasTimeline ? '整章播放' : '逐段播放'}</span>}
                 {section && section.total > 0 && section.current >= 0 && section.current < section.total && (
                   <span className='tabular-nums'>第 {section.current + 1} / {section.total} 章</span>
                 )}
@@ -503,11 +506,11 @@ const TTSPlayerSheet = ({
               ? 'grid w-full shrink-0 grid-cols-[1fr_1fr_auto_1fr_1fr] items-center justify-items-center'
               : 'flex items-center justify-center gap-1'}>
               <button type='button' className={transportButton} title={_('Previous Paragraph')}
-                aria-label={_('Previous Paragraph')} onClick={() => onBackward(false)}>
+                aria-label={_('Previous Paragraph')} disabled={!controllerReady} onClick={() => onBackward(false)}>
                 {isPrivateMode ? <ChevronsLeft size={23} /> : <MdKeyboardDoubleArrowLeft size={iconSize24} />}
               </button>
               <button type='button' className={transportButton} title={_('Previous Sentence')}
-                aria-label={_('Previous Sentence')} onClick={() => onBackward(true)}>
+                aria-label={_('Previous Sentence')} disabled={!controllerReady} onClick={() => onBackward(true)}>
                 {isPrivateMode ? <ChevronLeft size={23} /> : <MdKeyboardArrowLeft size={iconSize28} />}
               </button>
               <TTSPlayPauseButton
@@ -525,17 +528,17 @@ const TTSPlayerSheet = ({
                 iconSize={isPrivateMode ? 29 : iconSize32}
               />
               <button type='button' className={transportButton} title={_('Next Sentence')}
-                aria-label={_('Next Sentence')} onClick={() => onForward(true)}>
+                aria-label={_('Next Sentence')} disabled={!controllerReady} onClick={() => onForward(true)}>
                 {isPrivateMode ? <ChevronRight size={23} /> : <MdKeyboardArrowRight size={iconSize28} />}
               </button>
               <button type='button' className={transportButton} title={_('Next Paragraph')}
-                aria-label={_('Next Paragraph')} onClick={() => onForward(false)}>
+                aria-label={_('Next Paragraph')} disabled={!controllerReady} onClick={() => onForward(false)}>
                 {isPrivateMode ? <ChevronsRight size={23} /> : <MdKeyboardDoubleArrowRight size={iconSize24} />}
               </button>
             </div>
           )}
           {privateMain ? (
-            <button type='button' ref={voiceButton} aria-label={_('Voice')}
+            <button type='button' ref={voiceButton} aria-label={_('Voice')} disabled={!controllerReady}
               onPointerDown={(event) => { touchOpen.current = event.pointerType === 'touch' || event.pointerType === 'pen'; }}
               onClick={(event) => {
                 const touch = (event.detail > 0 && touchOpen.current) || window.matchMedia?.('(pointer: coarse)').matches;
@@ -624,16 +627,18 @@ const TTSPlayerSheet = ({
       )}
       {privateMain && (
         <div className='grid w-full shrink-0 grid-cols-4 border-t border-[var(--player-line)] pt-1.5 text-[color:var(--player-muted)]'>
-          <button type='button' className={toolbarButton} onClick={() => { onClose(); returnToReading(true); }}>
+          <button type='button' className={toolbarButton} disabled={!controllerReady} onClick={() => { onClose(); returnToReading(true); }}>
             <List size={21} />原文目录
           </button>
           <button type='button' ref={speedButton} className={toolbarButton} aria-label={_('Speed')} onClick={() => setView('speed')}>
             <Gauge size={21} />{formatRate(rate)}
           </button>
-          <button type='button' ref={timerButton} className={toolbarButton} aria-label={_('Sleep Timer')} onClick={() => setView('timer')}>
+          <button type='button' ref={timerButton} className={toolbarButton} aria-label={_('Sleep Timer')}
+            disabled={!controllerReady} onClick={() => setView('timer')}>
             <Moon size={21} /><span className='max-w-full truncate tabular-nums'>{timerCaption}</span>
           </button>
           <button type='button' className={toolbarButton} aria-label={_('Stop')}
+            disabled={!controllerReady && !isPlaying && !isWaiting}
             onClick={() => { cancelPreview(); onClose(); void eventDispatcher.dispatch('tts-stop', { bookKey }); }}>
             <CircleStop size={21} />停止
           </button>

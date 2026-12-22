@@ -11,7 +11,7 @@ import {
 } from '@/services/privateBookshelf/playbackNavigation';
 import { useReaderStore } from '@/store/readerStore';
 
-type ReadingReturn = ReadingReturnOptions & { bookId: string };
+type ReadingReturn = ReadingReturnOptions & { bookId: string; path: string };
 type NarrationSwitch = { bookId: string; companion: Window; owner: string; isCurrent: () => boolean };
 
 // Preserve the same Reader component and book key across Next page transitions.
@@ -89,7 +89,7 @@ export default function BookshelfShell({ Component, pageProps, router }: AppProp
   useEffect(() => {
     const cancelStart = (destination: string) => {
       const request = returnRequest.current;
-      if (request && destination !== privateReaderUrl(request.bookId)) {
+      if (request && destination !== request.path) {
         returnRequest.current = null;
         setReadyReturn(null);
       }
@@ -120,22 +120,25 @@ export default function BookshelfShell({ Component, pageProps, router }: AppProp
       event.preventDefault();
       if (playbackHost() !== window) window.parent.dispatchEvent(new Event('pbs:shelf'));
       else if (url.pathname === privateShelfUrl + 'reader.html' && nowPlaying()?.bookId === url.searchParams.get('book')) {
-        returnToReading();
+        const tool = url.searchParams.get('tool');
+        returnToReading(false, tool);
       } else void go(url);
     };
     const shelf = () => void go(new URL(privateShelfUrl, location.origin));
     const read = (event: Event) => {
       const active = nowPlaying();
       if (!active) return;
+      const tool = (event as CustomEvent<ReadingReturnOptions>).detail?.tool;
+      const path = privateReaderUrl(active.bookId) +
+        (tool === 'color' || tool === 'font' || tool === 'tts' ? '&tool=' + tool : '');
       const request = {
-        bookId: active.bookId,
+        path, bookId: active.bookId,
         toc: (event as CustomEvent<ReadingReturnOptions>).detail?.toc === true,
       };
       returnRequest.current = request;
       // The visible Reader and its initialized view are the return signal.
       // Next can commit the page before the navigation promise settles.
       setReadyReturn(request);
-      const path = privateReaderUrl(active.bookId);
       if (location.pathname + location.search === path) return;
       const clearFailedReturn = () => {
         if (returnRequest.current !== request || location.pathname + location.search === path) return;
@@ -248,7 +251,7 @@ export default function BookshelfShell({ Component, pageProps, router }: AppProp
       </div>
     </Dialog>
     <style jsx global>{`
-      html[data-pbs-away] { --pbs-player-height: calc(90px + env(safe-area-inset-bottom)); overflow: auto !important; }
+      html[data-pbs-away] { --pbs-player-height: calc(78px + env(safe-area-inset-bottom)); overflow: auto !important; }
       html[data-pbs-away] body { overflow: visible !important; height: auto !important; }
       html[data-pbs-away] [data-pbs-host] * { visibility: hidden !important; }
     `}</style>

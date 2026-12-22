@@ -1,5 +1,5 @@
 import { Button, Disclosure, DisclosureButton, DisclosurePanel } from '@headlessui/react';
-import { BookOpen, ChevronDown, List, RefreshCw } from 'lucide-react';
+import { BookOpen, ChevronDown, List, RefreshCw, Users } from 'lucide-react';
 import { useEffect, useEffectEvent, useMemo, useRef, useState } from 'react';
 import { ShelfBookCover, type ShelfCoverLoader } from './ShelfBookCover';
 import { ApiError, type PrivateBookshelfApi } from '@/services/privateBookshelf/api';
@@ -120,11 +120,18 @@ export function ShelfBookDetail({
           <a className={s['primary']} data-testid='shelf-book-open' href={readerHref} onClick={onOpen}>
             <BookOpen size={19} />{openLabel}
           </a>
+          {/* 人物 is book-scoped content: entered from this book, titled with it. */}
+          <section id='shelf-book-people' data-testid='shelf-book-people'>
+            <h3><Users size={19} />《{book.title}》人物</h3>
+            <div className={s['peoplePlaceholder']}>
+              <p>暂时无法查看本书的人物关系。</p>
+            </div>
+          </section>
           {book.summary && <section>
             <h3>简介</h3>
             <p className={s['summary']}>{book.summary}</p>
           </section>}
-          <Disclosure as='section' data-testid='shelf-book-toc'>
+          <Disclosure as='section' id='shelf-book-toc' data-testid='shelf-book-toc'>
             {({ open }) => <ShelfBookToc open={open} api={api} bookId={bookId} isCurrent={isCurrent}
               count={summary?.chapter_count} currentOrdinal={currentOrdinal}
               onAccessFailure={status => setResolved({ request, result: { status } })} />}

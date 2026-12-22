@@ -1,5 +1,5 @@
 import { Button, Disclosure, DisclosureButton, DisclosurePanel } from '@headlessui/react';
-import { AudioLines, ChevronRight, CircleUserRound, CodeXml, Headphones, LayoutGrid, LogOut, Server, ShieldCheck } from 'lucide-react';
+import { AudioLines, ChevronRight, CircleUserRound, Headphones, Info, LayoutGrid, LogOut, Server, ShieldCheck } from 'lucide-react';
 import { useEffect, useState, type ReactNode } from 'react';
 import type { Capabilities, PrivateBookshelfApi, PublicUser, Voice } from '@/services/privateBookshelf';
 import { expandNowPlaying } from '@/services/privateBookshelf/playbackNavigation';
@@ -9,17 +9,16 @@ import { SourceLink } from './SourceLink';
 import AccountSecurity from './AccountSecurity';
 import s from './Shelf.module.css';
 
-export function ShelfAccountLinks({ ready, admin, sourceUrl, onLogout }: {
+export function ShelfAccountLinks({ ready, admin, onLogout }: {
   ready: boolean;
   admin: boolean;
-  sourceUrl: string | null;
   onLogout: () => void;
 }) {
   return <>
+    {/* Admin entry exists only for admins — absent, not disabled, for members. */}
     {ready && admin && <a className={s['service']} aria-label='后台管理（书籍 / 用户）' href='/readest/admin.html'>
       <LayoutGrid /><span>后台管理<small>书库、任务、成员与服务配置</small></span><ChevronRight size={18} />
     </a>}
-    <div className={s['service']}><CodeXml /><SourceLink url={sourceUrl} /></div>
     {ready && <Button className={`${s['service']} ${s['error']}`} aria-label='退出登录' onClick={onLogout}>
       <LogOut /><span>退出登录<small>退出后会停止当前朗读。</small></span>
     </Button>}
@@ -43,6 +42,7 @@ export function ShelfSettings({ api, user, capabilities, connectionError, hostFo
     {user && <div className={s['account']}>
       <CircleUserRound size={34} />
       <span>{user.display_name || user.username}<small>当前登录账号 · {user.username}</small></span>
+      <span className={s['badge']}>{user.role === 'admin' ? '管理员' : '成员'}</span>
       {hasPlayer && <Button className={s['secondary']} onClick={() => {
         onClose();
         expandNowPlaying();
@@ -74,6 +74,18 @@ export function ShelfSettings({ api, user, capabilities, connectionError, hostFo
       </DisclosureButton>
       <DisclosurePanel className={s['panel']}><ShelfVoices api={api} /></DisclosurePanel>
     </Disclosure>}
+    <Disclosure>
+      <DisclosureButton className={s['service']}>
+        <Info /><span>关于私有书架<small>应用信息、开源组件与开发背景</small></span><ChevronRight size={18} />
+      </DisclosureButton>
+      <DisclosurePanel className={s['panel']}>
+        <div className={s['about']}>
+          <p>私有书架基于 Readest 阅读器，支持在线阅读和多音色听书。</p>
+          <p>项目采用 AGPL-3.0-only 许可证。开源组件和许可详情见源码中的 NOTICE.md 与 client/PROVENANCE.md。</p>
+          <SourceLink url={capabilities?.source_url ?? null} />
+        </div>
+      </DisclosurePanel>
+    </Disclosure>
     {children}
   </>;
 }

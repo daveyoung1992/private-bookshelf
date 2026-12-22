@@ -2,11 +2,13 @@ import '@/utils/polyfill';
 import Head from 'next/head';
 import { useRouter } from 'next/router';
 import { Button, Input, Select } from '@headlessui/react';
-import { BookOpen, ChevronLeft, ChevronRight, CircleUserRound, ListFilter, Search, X } from 'lucide-react';
+import { BookOpen, ChevronLeft, ChevronRight, CircleUserRound, Headphones, Library, List, ListFilter, Palette, Play, Search, Settings, Type, Users, X } from 'lucide-react';
+import { DockBar } from '@/components/privateBookshelf/DockBar';
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { ShelfBookCover, scopeShelfCover, type ShelfCoverLoader } from '@/components/privateBookshelf/ShelfBookCover';
 import { ShelfBookDetail } from '@/components/privateBookshelf/ShelfBookDetail';
 import { ShelfFeatured } from '@/components/privateBookshelf/ShelfFeatured';
+import { SourceLink } from '@/components/privateBookshelf/SourceLink';
 import { ShelfAccountLinks, ShelfSettings } from '@/components/privateBookshelf/ShelfSettings';
 import AccountLogin from '@/components/privateBookshelf/AccountLogin';
 import { AccountTransition } from '@/components/privateBookshelf/AccountSecurity';
@@ -59,10 +61,14 @@ export default function PrivateBookshelfHome() {
   const [booksAttempt, setBooksAttempt] = useState(0);
   const [recentId, setRecentId] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [homeTab, setHomeTab] = useState<'shelf' | 'continue'>('shelf');
+  const [detailTool, setDetailTool] = useState<string | null>(null);
   const searchField = useRef<HTMLInputElement>(null);
   const settingsDialog = useRef<HTMLDialogElement>(null);
   const nowPlaying = useNowPlaying();
 
+
+  useEffect(() => { setDetailTool(null); }, [detailId]);
 
   const getShelfSession = useCallback(() => {
     if (!loginId || loadHostConfig()?.baseUrl !== baseUrl) return null;
@@ -356,8 +362,37 @@ export default function PrivateBookshelfHome() {
       {configError && <p className={s['error']} role='alert'>{configError}</p>}
     </form>
   );
-  const accountLinks = <ShelfAccountLinks ready={ready} admin={user?.role === 'admin'}
-    sourceUrl={capabilities?.source_url ?? null} onLogout={onLogout} />;
+  const accountLinks = <ShelfAccountLinks ready={ready} admin={user?.role === 'admin'} onLogout={onLogout} />;
+  const scrollTo = (id: string, block: ScrollLogicalPosition = 'start') =>
+    document.getElementById(id)?.scrollIntoView({ behavior: 'smooth', block });
+  const continueBook = featured ?? books.find((book) => book.id === recentId);
+  // One bottom bar, contents follow scope: home outside a book, book tools inside.
+  const dockItems = detailId ? [
+    { id: 'toc', label: '目录', icon: List, active: detailTool === 'toc',
+      onClick: () => {
+        setDetailTool('toc');
+        document.querySelector<HTMLButtonElement>('#shelf-book-toc button[aria-expanded="false"]')?.click();
+        scrollTo('shelf-book-toc');
+      } },
+    { id: 'people', label: '人物', icon: Users, active: detailTool === 'people',
+      onClick: () => { setDetailTool('people'); scrollTo('shelf-book-people', 'center'); } },
+    { id: 'color', label: '配色', icon: Palette, active: detailTool === 'color',
+      href: `${privateReaderUrl(detailId)}&tool=color`, onClick: () => { rememberBook(detailId); setDetailTool('color'); } },
+    { id: 'font', label: '排版', icon: Type, active: detailTool === 'font',
+      href: `${privateReaderUrl(detailId)}&tool=font`, onClick: () => { rememberBook(detailId); setDetailTool('font'); } },
+    { id: 'tts', label: '听书', icon: Headphones, active: detailTool === 'tts',
+      href: `${privateReaderUrl(detailId)}&tool=tts`, onClick: () => { rememberBook(detailId); setDetailTool('tts'); } },
+  ] : [
+    { id: 'shelf', label: '书架', icon: Library, active: homeTab === 'shelf',
+      onClick: () => { setHomeTab('shelf'); scrollTo('books'); } },
+    // With progress, 继续 jumps straight back into the book. Without any,
+    // it still responds: highlight switches and an empty state explains.
+    { id: 'continue', label: '继续', icon: Play, active: homeTab === 'continue',
+      href: continueBook ? privateReaderUrl(continueBook.id) : undefined,
+      onClick: continueBook ? () => rememberBook(continueBook.id)
+        : () => { setHomeTab('continue'); scrollTo('books'); } },
+    { id: 'settings', label: '设置', icon: Settings, onClick: openSettings },
+  ];
 
   return (
     <>
@@ -389,7 +424,7 @@ export default function PrivateBookshelfHome() {
                 }}><X size={18} /></Button>}
               </div>
             )}
-            {baseUrl && (!entry || entry.kind === 'blocked') && <Button className={s['icon']} aria-haspopup='dialog' aria-label='设置'
+            {baseUrl && (!ready || detailId) && (!entry || entry.kind === 'blocked') && <Button className={s['icon']} aria-haspopup='dialog' aria-label='设置'
               title='设置' onClick={openSettings}><CircleUserRound size={25} /></Button>}
           </header>
 
@@ -424,6 +459,9 @@ export default function PrivateBookshelfHome() {
           )}
           {ready && !detailId && (
             <section aria-labelledby='books-heading'>
+              {homeTab === 'continue' && !continueBook && !booksLoading && (
+                <p role='status' data-testid='continue-empty'>还没有最近阅读，选一本书开始吧。</p>
+              )}
               {featured && api && <ShelfFeatured key={JSON.stringify([recentKey, featured.id])} book={featured}
                 api={api} loadCover={loadCover} nowPlaying={playingBook ? nowPlaying : null} isCurrent={getShelfSession}
                 onSessionExpired={reloadBooks} onUnavailable={removeBook}
@@ -473,8 +511,12 @@ export default function PrivateBookshelfHome() {
               {!booksLoading && !booksError && books.length === 0 && <p>暂无可读书籍。</p>}
             </section>
           )}
-          {baseUrl && !settingsOpen && <footer>{accountLinks}</footer>}
+          {baseUrl && !settingsOpen && <footer>
+            {accountLinks}
+            <div className={s['service']}><SourceLink url={capabilities?.source_url ?? null} /></div>
+          </footer>}
         </div>
+        {ready && !settingsOpen && <DockBar label={detailId ? '书内工具' : '主导航'} items={dockItems} />}
         {baseUrl && <dialog ref={settingsDialog} aria-labelledby='settings-heading'
           onKeyDown={event => { if (event.key === 'Escape') settingsDialog.current?.close(); }} onClose={() => {
             setSettingsOpen(false);

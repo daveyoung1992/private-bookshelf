@@ -19,9 +19,10 @@ import { useMiniPlayerAutoHide } from './useMiniPlayerAutoHide';
 interface TTSControlProps {
   bookKey: string;
   gridInsets: Insets;
+  openRequest?: number;
 }
 
-const TTSControl: React.FC<TTSControlProps> = ({ bookKey, gridInsets }) => {
+const TTSControl: React.FC<TTSControlProps> = ({ bookKey, gridInsets, openRequest }) => {
   const _ = useTranslation();
   const away = React.useContext(PlaybackAway);
   const portal = (sheet: React.ReactNode) => isPrivateReader ? createPortal(
@@ -32,13 +33,15 @@ const TTSControl: React.FC<TTSControlProps> = ({ bookKey, gridInsets }) => {
 
   const [showPlayerSheet, setShowPlayerSheet] = useState(false);
   useEffect(() => { setShowPlayerSheet(false); }, [away]);
+  useEffect(() => {
+    if (isPrivateReader && openRequest !== undefined) setShowPlayerSheet(openRequest > 0);
+  }, [openRequest]);
   const restorePlayerFocus = useRef(false);
   useEffect(() => {
     if (!isPrivateReader || showPlayerSheet || !restorePlayerFocus.current) return;
     restorePlayerFocus.current = false;
     document.querySelector<HTMLButtonElement>('.pbs-player .pbs-track')?.focus({ preventScroll: true });
   }, [showPlayerSheet]);
-  const backButtonTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [shouldMountBackButton, setShouldMountBackButton] = useState(false);
   const [isBackButtonVisible, setIsBackButtonVisible] = useState(false);
 
@@ -47,7 +50,8 @@ const TTSControl: React.FC<TTSControlProps> = ({ bookKey, gridInsets }) => {
     onRequestHidePanel: () => setShowPlayerSheet(false),
   });
 
-  const downloads = useTTSDownloads(bookKey, tts.getController, showPlayerSheet);
+  const controllerReady = tts.ttsClientsInited && tts.isTTSActive;
+  const downloads = useTTSDownloads(bookKey, tts.getController, showPlayerSheet && tts.ttsClientsInited);
   const activeSectionIndex = useBookProgress(bookKey)?.index ?? null;
 
   const viewSettings = getViewSettings(bookKey);
@@ -66,13 +70,10 @@ const TTSControl: React.FC<TTSControlProps> = ({ bookKey, gridInsets }) => {
       return () => clearTimeout(fadeInTimeout);
     } else {
       setIsBackButtonVisible(false);
-      if (backButtonTimeoutRef.current) {
-        clearTimeout(backButtonTimeoutRef.current);
-      }
-      backButtonTimeoutRef.current = setTimeout(() => {
+      const fadeOutTimeout = setTimeout(() => {
         setShouldMountBackButton(false);
       }, 300);
-      return;
+      return () => clearTimeout(fadeOutTimeout);
     }
   }, [tts.showBackToCurrentTTSLocation]);
 
@@ -88,6 +89,14 @@ const TTSControl: React.FC<TTSControlProps> = ({ bookKey, gridInsets }) => {
 
   const handleStop = () => {
     eventDispatcher.dispatch('tts-stop', { bookKey });
+  };
+
+  const handleSheetTogglePlay = () => {
+    if (isPrivateReader && !controllerReady && !tts.showIndicator) {
+      void eventDispatcher.dispatch('tts-speak', { bookKey });
+      return;
+    }
+    void tts.handleTogglePlay();
   };
 
   return (
@@ -141,9 +150,10 @@ const TTSControl: React.FC<TTSControlProps> = ({ bookKey, gridInsets }) => {
           onGetPlaybackInfo={tts.handleGetPlaybackInfo}
         />
       )}
-      {tts.ttsClientsInited && showPlayerSheet && portal(
+      {showPlayerSheet && (isPrivateReader || tts.ttsClientsInited) && portal(
         <TTSPlayerSheet
           bookKey={bookKey}
+          controllerReady={!isPrivateReader || controllerReady}
           playbackFailure={tts.playbackFailure}
           castPreparationStatus={tts.castPreparationStatus}
           isOpen={showPlayerSheet}
@@ -155,7 +165,7 @@ const TTSControl: React.FC<TTSControlProps> = ({ bookKey, gridInsets }) => {
           timeoutTimestamp={tts.timeoutTimestamp}
           chapterRemainingSec={tts.chapterRemainingSec}
           onClose={() => setShowPlayerSheet(false)}
-          onTogglePlay={tts.handleTogglePlay}
+          onTogglePlay={handleSheetTogglePlay}
           onBackward={tts.handleBackward}
           onForward={tts.handleForward}
           onSetRate={tts.handleSetRate}
