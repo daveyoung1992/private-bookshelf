@@ -1,7 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
-import { completeAiJson } from './ai-provider.ts';
-import { nextModel } from './model-pool.ts';
-import { recordAiUsage } from './ai-usage.ts';
+import { AiProviderError, completeAiJson } from './ai-provider.ts';
+import { AiJobModelChanged, assertRequestModel, requestFailure, requestModel } from './ai-job-runtime.ts';
+import { trackAiUsage } from './ai-usage.ts';
 import type { AiCandidate, AiJobs, AiJobSettings } from './ai-jobs.ts';
 import type { Book } from '../types.ts';
 
@@ -343,7 +343,7 @@ export class CharacterBriefs {
     try {
       const output = this.#generate
         ? await this.#generate({ book, candidate, chapterOrdinals, signal: this.#controller.signal })
-        : await this.#generateWithModel(book, candidate, chapterOrdinals, this.#controller.signal);
+        : await this.#generateWithModel(book, published, candidate, chapterOrdinals, this.#controller.signal);
       const brief = validateBrief(output, candidate, chapterOrdinals);
       this.#db.prepare(`UPDATE book_character_briefs SET status = 'ready', brief_json = ?,
         error = NULL, updated_at = ? WHERE book_id = ? AND content_hash = ? AND content_version = ?
@@ -352,7 +352,8 @@ export class CharacterBriefs {
           book.content_version, published.id, generation);
     } catch (error) {
       if (this.#closed) return;
-      const code = error instanceof Error ? error.message.slice(0, 80) : 'failed';
+      const code = error instanceof AiJobModelChanged ? 'model_unavailable'
+        : error instanceof Error && error.message ? error.message.slice(0, 80) : 'failed';
       this.#db.prepare(`UPDATE book_character_briefs SET status = 'failed', error = ?,
         updated_at = ? WHERE book_id = ? AND content_hash = ? AND content_version = ? AND revision_id = ?
         AND generation = ? AND status = 'pending'`)
@@ -361,14 +362,30 @@ export class CharacterBriefs {
     }
   }
 
-  async #generateWithModel(book: { id: string; title: string; author: string; summary: string },
+  async #generateWithModel(
+    book: { id: string; title: string; author: string; summary: string;
+      content_hash: string; content_version: number },
+    published: { id: string; complete: boolean; completedChapters: number },
     candidate: AiCandidate, chapterOrdinals: Map<string, number>, signal: AbortSignal): Promise<unknown> {
-    const planned = nextModel(this.#settings);
-    if (!planned) throw new Error('model_unavailable');
+    // requestModel refuses a cooling-only pool instead of returning a
+    // cooldown candidate to send to.
+    const planned = requestModel(this.#settings);
     const { selection, model: connection } = planned;
-    if (this.#settings.checkBookAccess && !this.#settings.checkBookAccess(book.id, selection.accountId)) {
-      throw new Error('book_not_granted');
-    }
+    const assertStillAuthorized = () => {
+      if (this.#settings.checkBookAccess && !this.#settings.checkBookAccess(book.id, selection.accountId)) {
+        throw new Error('book_not_granted');
+      }
+      const current = this.#db.prepare('SELECT content_hash, content_version FROM books WHERE id = ?')
+        .get(book.id) as { content_hash: string; content_version: number } | undefined;
+      const revision = this.#aiJobs.getPublishedRevision(book.id);
+      if (!current || current.content_hash !== book.content_hash
+        || current.content_version !== book.content_version
+        || !revision || revision.id !== published.id || !revision.complete
+        || revision.completedChapters !== published.completedChapters) {
+        throw new Error('book_changed');
+      }
+    };
+    assertStillAuthorized();
     const { counts, chapters, first } = dialogueStats(candidate, chapterOrdinals);
     const characters = [...candidate.characters]
       .sort((a, b) => (counts.get(b.id) ?? 0) - (counts.get(a.id) ?? 0))
@@ -384,13 +401,31 @@ export class CharacterBriefs {
         first_chapter: first.get(character.id) ?? null,
         evidence: character.evidence.slice(0, 2).map((item) => item.quote),
       }));
-    const { output, usage } = await completeAiJson(connection, [
-      { role: 'system', content: BRIEF_INSTRUCTIONS },
-      { role: 'user', content: JSON.stringify({
-        title: book.title, author: book.author, summary: book.summary, characters,
-      }) },
-    ], signal, { timeoutMs: 120_000 });
-    recordAiUsage(this.#db, selection.accountId, selection.modelId, usage);
-    return output;
+    try {
+      const { output } = await trackAiUsage(this.#db, selection, 'character_brief',
+        (onAbortedRequest) => completeAiJson(connection, [
+          { role: 'system', content: BRIEF_INSTRUCTIONS },
+          { role: 'user', content: JSON.stringify({
+            title: book.title, author: book.author, summary: book.summary, characters,
+          }) },
+        ], signal, {
+          timeoutMs: 120_000, onAbortedRequest,
+          // Re-check grant, destination and book version at send time: the
+          // shared account slot may have kept this request waiting while an
+          // admin revoked the per-book grant.
+          beforeRequest: (requestConnection) => {
+            assertRequestModel(planned, requestModel(this.#settings), requestConnection);
+            assertStillAuthorized();
+          },
+        }));
+      return output;
+    } catch (error) {
+      // Share provider-failure cooldowns with the analysis workers; a
+      // pre-send refusal (revoked grant, cooling pool) never cools anything.
+      if (error instanceof AiProviderError && error.usage?.calls === 1) {
+        requestFailure(error, selection, this.#settings, 0, 1_000, true, []);
+      }
+      throw error;
+    }
   }
 }

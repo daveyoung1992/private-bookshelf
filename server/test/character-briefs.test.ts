@@ -5,6 +5,9 @@ import { CharacterBriefs, validateBrief } from '../src/analysis/character-briefs
 import { buildCharactersView } from '../src/routes/characters.ts';
 import type { AiCandidate, AiJobs } from '../src/analysis/ai-jobs.ts';
 import type { Book } from '../src/types.ts';
+import { deferAiAccount } from '../src/analysis/ai-provider.ts';
+import { coolModel } from '../src/analysis/model-pool.ts';
+import { initAiUsage } from '../src/analysis/ai-usage.ts';
 import { auth, jsonBody, startTestServer } from './helpers.ts';
 
 // Fictional fixture only; no real book content.
@@ -297,5 +300,120 @@ test('characters endpoint requires auth, hides unreadable books, and never gener
       auth(admin, { method: 'POST' }))).status, 404);
   } finally {
     await app.close();
+  }
+});
+
+// Real model path (no injected generator) against a mocked provider fetch.
+function modelFixture(accountId: string, granted: () => boolean) {
+  const db = new DatabaseSync(':memory:');
+  db.exec(`CREATE TABLE books (id TEXT PRIMARY KEY, title TEXT, author TEXT, summary TEXT,
+    content_hash TEXT, content_version INTEGER);
+    CREATE TABLE chapters (id TEXT PRIMARY KEY, book_id TEXT, ordinal INTEGER);
+    INSERT INTO books VALUES ('b1', '虛構書', '佚名', '', 'hash1', 1);
+    INSERT INTO chapters VALUES ('c1', 'b1', 1), ('c2', 'b1', 2);`);
+  initAiUsage(db);
+  const aiJobs = {
+    getPublishedRevision: () => ({ id: 'rev1', read: () => candidate,
+      complete: true, completedChapters: 2, totalChapters: 2 }),
+  } as unknown as AiJobs;
+  const settings = {
+    getModels: () => [{ account_id: accountId, model_id: 'm1', enabled: true }],
+    getDefault: () => ({ account_id: accountId, model_id: 'm1' }),
+    resolveModel: () => ({ baseUrl: 'https://example.invalid', apiKey: 'x', modelId: 'm1',
+      structured: true, connectionKey: 'k1' }),
+    checkBookAccess: () => granted(),
+  };
+  const book = { id: 'b1', contentHash: 'hash1', contentVersion: 1 } as Book;
+  return { db, aiJobs, settings, book };
+}
+
+function providerResponse(content: string) {
+  return new Response(JSON.stringify({
+    choices: [{ message: { content }, finish_reason: 'stop' }],
+    usage: { prompt_tokens: 11, completion_tokens: 2, total_tokens: 13 },
+  }), { headers: { 'content-type': 'application/json' } });
+}
+
+test('revoking the grant while waiting for the account slot sends nothing', async () => {
+  let granted = true;
+  const { db, aiJobs, settings, book } = modelFixture('revoke-acct', () => granted);
+  let fetches = 0;
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => { fetches += 1; return providerResponse('{}'); };
+  try {
+    deferAiAccount('revoke-acct', Date.now() + 180);
+    const briefs = new CharacterBriefs(db, aiJobs, settings);
+    assert.equal(briefs.ensureByBookId('b1', true), true);
+    granted = false;
+    await briefs.idle();
+    assert.equal(fetches, 0);
+    const row = db.prepare('SELECT status, error FROM book_character_briefs').get() as
+      { status: string; error: string };
+    assert.deepEqual([row.status, row.error], ['failed', 'book_not_granted']);
+    assert.equal(briefs.get(book).status, 'failed');
+    briefs.close();
+  } finally {
+    globalThis.fetch = originalFetch;
+    db.close();
+  }
+});
+
+test('a cooling model is not sent to', async () => {
+  const { db, aiJobs, settings } = modelFixture('cool-acct', () => true);
+  coolModel(settings, { accountId: 'cool-acct', modelId: 'm1', configId: 'k1' },
+    { until: Date.now() + 60_000, reason: 'rate_limit', accountWide: false });
+  let fetches = 0;
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => { fetches += 1; return providerResponse('{}'); };
+  try {
+    const briefs = new CharacterBriefs(db, aiJobs, settings);
+    assert.equal(briefs.ensureByBookId('b1', true), true);
+    await briefs.idle();
+    assert.equal(fetches, 0);
+    const row = db.prepare('SELECT status, error FROM book_character_briefs').get() as
+      { status: string; error: string };
+    assert.deepEqual([row.status, row.error], ['failed', 'model_unavailable']);
+    briefs.close();
+  } finally {
+    globalThis.fetch = originalFetch;
+    db.close();
+  }
+});
+
+test('usage detail is recorded once for success and for unparseable output', async () => {
+  const { db, aiJobs, settings, book } = modelFixture('usage-acct', () => true);
+  const contents = [
+    JSON.stringify({ characters: [{ character_id: 'shen', tier: 'main', identity: '醫館學徒' }], relations: [] }),
+    'not json',
+  ];
+  const originalFetch = globalThis.fetch;
+  const originalInterval = process.env.PBS_AI_MIN_START_INTERVAL_MS;
+  process.env.PBS_AI_MIN_START_INTERVAL_MS = '0';
+  globalThis.fetch = async () => providerResponse(contents.shift()!);
+  try {
+    const briefs = new CharacterBriefs(db, aiJobs, settings);
+    assert.equal(briefs.ensureByBookId('b1', true), true);
+    await briefs.idle();
+    assert.equal(briefs.get(book).status, 'ready');
+    assert.equal(briefs.ensureByBookId('b1', true), true);
+    await briefs.idle();
+    assert.equal(briefs.get(book).status, 'failed');
+    const calls = db.prepare(`SELECT source, status, error, input_tokens, output_tokens, total_tokens
+      FROM ai_usage_calls ORDER BY id`).all();
+    assert.deepEqual(calls.map((row) => ({ ...row })), [
+      { source: 'character_brief', status: 'succeeded', error: null,
+        input_tokens: 11, output_tokens: 2, total_tokens: 13 },
+      { source: 'character_brief', status: 'failed', error: 'invalid_output',
+        input_tokens: 11, output_tokens: 2, total_tokens: 13 },
+    ]);
+    const monthly = db.prepare('SELECT total_tokens, calls FROM ai_usage').get() as
+      { total_tokens: number; calls: number };
+    assert.deepEqual([monthly.total_tokens, monthly.calls], [26, 2]);
+    briefs.close();
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (originalInterval === undefined) delete process.env.PBS_AI_MIN_START_INTERVAL_MS;
+    else process.env.PBS_AI_MIN_START_INTERVAL_MS = originalInterval;
+    db.close();
   }
 });

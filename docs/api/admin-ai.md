@@ -110,7 +110,7 @@ POST、PUT 請求以 `application/json` 傳送，大小上限 64 KiB，服務端
 | `from`、`to` | `YYYY-MM-DD` 有效 UTC 日期，包含 from 當日、排除 to 當日，兩者同時提供時 from 須早於 to |
 | `account_id`、`model_id`、`book_id`、`chapter_id`、`job_id`、`plugin_id`、`operation` | 非空白字串，最多 512 字元，無控制字元，按原值精確比對 |
 | `book_id_missing` | 字串 `1`，篩選 `book_id IS NULL`，與 `book_id` 互斥 |
-| `source` | `chapter_analysis`、`reading_supplement`、`analysis_unknown`、`connection_test`、`voice_tag_classification`、`plugin` |
+| `source` | `chapter_analysis`、`reading_supplement`、`analysis_unknown`、`connection_test`、`voice_tag_classification`、`character_brief`、`plugin` |
 | `status` | `unknown`、`succeeded`、`failed`、`canceled` |
 
 按時間及內部帳本、資料列 id 降序分頁。`calls` 陣列中每筆有字串 `id`（`analysis:<row id>` 或 `request:<row id>`）、ISO 8601 `at`、`account_id`、`model_id`、`source`、`status`。`error` 為淨化後的錯誤碼或 `null`，`job_id`、`book_id`、`chapter_id` 各為字串或 `null`。獨立呼叫無任務、書籍、章節資料，原分析任務刪除後仍可保留對應的用量與 `chapter_id`，`source` 轉為 `analysis_unknown`，`book_id` 為 `null`。歷史分析紀錄的 `status` 為 `unknown`。`input_tokens`、`output_tokens`、`total_tokens` 為非負整數或 `null`，未回報以 `null` 表示（舊分析帳本中零亦視為未回報）。`calls` 為非負整數，等於 1 時 `granularity: call`，其餘為 `aggregate`。`GET /usage/calls/{callId}` 回同一形狀的 `{call}`，不存在、id 格式不符或資料列 id 超出安全整數時回 `404`。

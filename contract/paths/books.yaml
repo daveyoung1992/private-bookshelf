@@ -120,8 +120,8 @@
       （按對白量排序，tier/identity/intro 為 null）並以 brief_status 標示
       （ready 已產出、not_triggered 未觸發或已過期、pending 產出中、
       failed 產出失敗），不回空。analysis_incomplete 為 true 表示分析
-      未全部完成、尚不可產出；brief_updated_at 為當前有效簡介的更新時間，
-      無當前簡介時為 null。簡介只由管理員明確觸發、且分析全部章節完成後
+      未全部完成、尚不可產出；brief_updated_at 在 ready 時為簡介生成完成時間，在 pending/failed 時
+      為狀態更新時間（不是已生成時間），not_triggered 時為 null。簡介只由管理員明確觸發、且分析全部章節完成後
       產出；本接口不觸發產出，部分分析時一律降級。voice_id 只暴露公開目錄 id；隱藏群組目標回 null 且 has_voice 為 true。
     parameters:
       - $ref: '../openapi.yaml#/components/parameters/BookId'
@@ -851,7 +851,7 @@ components:
           enum: [ready, not_triggered, pending, failed]
           description: ready 已產出；not_triggered 未觸發或簡介已過期；pending 產出中；failed 產出失敗
         analysis_incomplete: { type: boolean, description: 分析未全部完成（或尚無已發布分析），尚不可產出簡介 }
-        brief_updated_at: { type: [string, 'null'], format: date-time, description: 當前有效簡介的更新時間；無當前簡介時為 null }
+        brief_updated_at: { type: [string, 'null'], format: date-time, description: ready 時為簡介生成完成時間；pending/failed 時為狀態更新時間（不是已生成時間）；not_triggered 時為 null }
         characters:
           type: array
           items: { $ref: '#/components/schemas/CharacterCard' }

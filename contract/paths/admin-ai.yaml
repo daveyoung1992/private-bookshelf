@@ -770,7 +770,7 @@ components:
       description: 冒號後的資料列 id 須為正的安全整數
     UsageSource:
       type: string
-      enum: [chapter_analysis, reading_supplement, analysis_unknown, connection_test, voice_tag_classification, plugin]
+      enum: [chapter_analysis, reading_supplement, analysis_unknown, connection_test, voice_tag_classification, character_brief, plugin]
     UsageStatus:
       type: string
       enum: [unknown, succeeded, failed, canceled]

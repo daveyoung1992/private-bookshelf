@@ -33,8 +33,8 @@
 進入的入口，默認界面不推送，接口不設進度門檻。`brief_status` 為
 `ready`（已產出）/`not_triggered`（未觸發或簡介已過期）/`pending`（產出中）/
 `failed`（產出失敗）；`analysis_incomplete` 為 `true` 表示分析未全部完成、
-尚不可產出；`brief_updated_at` 為當前有效簡介的更新時間，無當前簡介時為
-`null`。簡介未產出或失敗時回降級名單（按對白量排序，
+尚不可產出；`brief_updated_at` 在 `ready` 時為簡介生成完成時間，在 `pending`/`failed`
+時為狀態更新時間（不是已生成時間），`not_triggered` 時為 `null`。簡介未產出或失敗時回降級名單（按對白量排序，
 `tier`/`identity`/`intro` 為 `null`，關係邊為空）。簡介只由管理員明確觸發、
 且分析全部章節完成後產出，本接口不觸發產出，部分分析時一律降級。`voice_id` 只暴露公開目錄 id，隱藏群組
 目標回 `null` 且 `has_voice` 為 `true`。`cast.total`/`voiced` 全本視圖為全書
