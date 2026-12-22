@@ -86,6 +86,17 @@ beforeEach(() => {
 
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
+it('cancels the delayed back button update when the reader unmounts', () => {
+  vi.useFakeTimers();
+  try {
+    const page = render(footer());
+    page.unmount();
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 it.each(['color', 'font'])('opens the mobile %s panel once after the primary view initializes', (tool) => {
   mocks.search += `&tool=${tool}`;
   mocks.viewState.inited = false;

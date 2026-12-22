@@ -42,7 +42,6 @@ const TTSControl: React.FC<TTSControlProps> = ({ bookKey, gridInsets, openReques
     restorePlayerFocus.current = false;
     document.querySelector<HTMLButtonElement>('.pbs-player .pbs-track')?.focus({ preventScroll: true });
   }, [showPlayerSheet]);
-  const backButtonTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [shouldMountBackButton, setShouldMountBackButton] = useState(false);
   const [isBackButtonVisible, setIsBackButtonVisible] = useState(false);
 
@@ -71,13 +70,10 @@ const TTSControl: React.FC<TTSControlProps> = ({ bookKey, gridInsets, openReques
       return () => clearTimeout(fadeInTimeout);
     } else {
       setIsBackButtonVisible(false);
-      if (backButtonTimeoutRef.current) {
-        clearTimeout(backButtonTimeoutRef.current);
-      }
-      backButtonTimeoutRef.current = setTimeout(() => {
+      const fadeOutTimeout = setTimeout(() => {
         setShouldMountBackButton(false);
       }, 300);
-      return;
+      return () => clearTimeout(fadeOutTimeout);
     }
   }, [tts.showBackToCurrentTTSLocation]);
 
