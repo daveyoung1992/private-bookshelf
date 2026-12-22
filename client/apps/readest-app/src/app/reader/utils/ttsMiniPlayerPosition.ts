@@ -7,9 +7,10 @@ export const TTS_MINI_PLAYER_HEIGHT = 56;
 export const BOOKSHELF_BAR_HEIGHT = 70;
 export const BOOKSHELF_WIDE_BAR_HEIGHT = 78;
 
-// 64px mobile nav bar / 52px desktop footer bar, plus an 8px gap.
-const ABOVE_MOBILE_BAR = 72;
-const ABOVE_DESKTOP_BAR = 60;
+// 64px mobile nav bar / 52px desktop footer bar. The player fuses flush
+// with the bar below it (one Dock), so no gap is added.
+const ABOVE_MOBILE_BAR = 64;
+const ABOVE_DESKTOP_BAR = 52;
 const PANEL_GAP = 8;
 const BASE_OFFSET = 16;
 

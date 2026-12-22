@@ -5,6 +5,7 @@ import { RxSlider as SliderIcon } from 'react-icons/rx';
 import { RiFontFamily as FontIcon } from 'react-icons/ri';
 import { PiSun as ColorIcon } from 'react-icons/pi';
 import { MdOutlineHeadphones as TTSIcon } from 'react-icons/md';
+import { PiUsers as PeopleIcon } from 'react-icons/pi';
 import { useEnv } from '@/context/EnvContext';
 import { useReaderStore } from '@/store/readerStore';
 import { useTranslation } from '@/hooks/useTranslation';
@@ -35,6 +36,7 @@ export const NavigationBar: React.FC<NavigationBarProps> = ({
   const { getViewState } = useReaderStore();
   const { isSideBarVisible, isSideBarPinned } = useSidebarStore();
 
+  const [peopleOpen, setPeopleOpen] = React.useState(false);
   const viewState = getViewState(bookKey);
   const tocIconSize = useResponsiveSize(23);
   const fontIconSize = useResponsiveSize(18);
@@ -62,18 +64,29 @@ export const NavigationBar: React.FC<NavigationBarProps> = ({
           onClick={() => onSetActionTab('toc')}
         />
       )}
+      {/* In-book order is 目录/人物/配色/排版/听书 everywhere (detail and
+          reader share one bar; items must not swap places between scopes). */}
+      {isPrivateReader && (
+        <Button
+          label='人物'
+          icon={<PeopleIcon className={clsx(peopleOpen && 'text-blue-500')} />}
+          className='pbs-tool-people'
+          onClick={() => setPeopleOpen(true)}
+        />
+      )}
       <Button
         label={_('Color')}
         icon={<ColorIcon className={clsx(actionTab === 'color' && 'text-blue-500')} />}
         className={isPrivateReader ? 'pbs-tool-color' : undefined}
         onClick={() => onSetActionTab('color')}
       />
-      <Button
-        label={_('Reading Progress')}
-        icon={<SliderIcon className={clsx(actionTab === 'progress' && 'text-blue-500')} />}
-        className={isPrivateReader ? 'pbs-tool-progress' : undefined}
-        onClick={() => onSetActionTab('progress')}
-      />
+      {!isPrivateReader && (
+        <Button
+          label={_('Reading Progress')}
+          icon={<SliderIcon className={clsx(actionTab === 'progress' && 'text-blue-500')} />}
+          onClick={() => onSetActionTab('progress')}
+        />
+      )}
       <Button
         label={_('Font & Layout')}
         icon={
@@ -88,6 +101,20 @@ export const NavigationBar: React.FC<NavigationBarProps> = ({
         className={isPrivateReader ? 'pbs-tool-tts' : undefined}
         onClick={() => onSetActionTab('tts')}
       />
+      {isPrivateReader && peopleOpen && (
+        <div className='fixed inset-0 z-40' role='dialog' aria-modal='true' aria-label='人物'>
+          <button type='button' aria-label='关闭人物' className='absolute inset-0 h-full w-full bg-black/40'
+            onClick={() => setPeopleOpen(false)} />
+          <div className='bg-base-100 text-base-content absolute inset-x-0 bottom-0 rounded-t-3xl p-6 pb-[max(24px,env(safe-area-inset-bottom))] shadow-xl'>
+            <h2 className='text-lg font-semibold'>人物</h2>
+            <p className='mt-3 text-sm opacity-70'>
+              人物关系与按角色配音正在接入：后端读者人物接口（GET /api/books/:id/characters）尚未提供，
+              上线后这里会按当前阅读进度显示人物卡、关系图与临时换音色，并自动防剧透截断。
+            </p>
+            <button type='button' className='btn mt-5 w-full' onClick={() => setPeopleOpen(false)}>知道了</button>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

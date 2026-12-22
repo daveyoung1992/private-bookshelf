@@ -1,5 +1,5 @@
 import { StrictMode } from 'react';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, expect, it, onTestFinished, vi } from 'vitest';
 import { startAuthentication, startRegistration } from '@simplewebauthn/browser';
 import Home from '@/pages/index.moke';
@@ -58,6 +58,13 @@ function mockDialog() {
     close(this: HTMLDialogElement) { this.open = false; this.dispatchEvent(new Event('close')); },
   });
 }
+// Logout lives in the settings dialog behind the root Dock (slice 1 UI).
+async function expectLoggedIn() {
+  mockDialog();
+  const dock = await screen.findByTestId('pbs-dockbar');
+  fireEvent.click(within(dock).getByRole('button', { name: '设置' }));
+  await button('退出登录');
+}
 const security = {
   username: 'reader', methods: ['oidc', 'password'], target: null, oidc: true, admin_verification: null,
   has_password: false, passkey_available: true, verified: ['oidc'], passkeys: [], sessions: [], history: [],
@@ -114,7 +121,7 @@ it('preserves exact admin-crud labels and password login to a custom API', async
   const submit = await button('登录');
   fill('用户名', 'reader'); fill('密码', 'fixture');
   fireEvent.click(submit);
-  await button('退出登录');
+  await expectLoggedIn();
   expect(calls('/auth/login')[0]?.body).toEqual({ username: 'reader', password: 'fixture' });
   expect(loadCurrentUser()).toMatchObject(member);
   expect(loadSession()?.loginId).toBeTruthy();
@@ -127,7 +134,7 @@ it.each([true, false])('supports conditional and explicit passkey login without 
   expect(calls('/auth/passkeys/options')).toHaveLength(0);
   if (autofill) fireEvent.focus(screen.getByLabelText('自动填充通行密钥'));
   else fireEvent.click(submit);
-  await button('退出登录');
+  await expectLoggedIn();
   expect(startAuthentication).toHaveBeenCalledWith({ optionsJSON: options.options, useBrowserAutofill: autofill });
   expect(calls('/auth/passkeys/verify')[0]?.body).toEqual({ transaction: 'challenge', response: { id: 'key' } });
   expect(loadSession()?.accessToken).toBe('new');
@@ -157,7 +164,7 @@ it('consumes an invitation before any redirect, reacquires options on user retry
   await screen.findByText(/通行密钥操作已取消/);
   expect(calls('/auth/invitations/complete')).toHaveLength(0);
   fireEvent.click(submit);
-  await button('退出登录');
+  await expectLoggedIn();
   expect(calls('/auth/invitations/options')).toHaveLength(2);
   expect(calls('/auth/invitations/options')[0]?.body).toEqual({ transaction: 'inv', username: 'reader', display_name: '小明' });
   expect(calls('/auth/invitations/complete')[0]?.body).toEqual({ method: 'passkey', name: '通行密钥', transaction: 'challenge', response: { id: 'key' } });
@@ -178,7 +185,7 @@ it.each(['activate', 'recover'])('keeps the original username fixed on %s and co
   expect(calls('/auth/invitations/complete')).toHaveLength(0);
   await waitFor(() => expect(submit.hasAttribute('disabled')).toBe(false));
   fireEvent.click(submit);
-  await button('退出登录');
+  await expectLoggedIn();
   expect(calls('/auth/invitations/complete')[0]?.body).toEqual({ transaction: 'inv', method: 'password', password: 'new value' });
 });
 

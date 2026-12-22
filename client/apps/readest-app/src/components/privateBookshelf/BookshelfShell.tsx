@@ -248,7 +248,7 @@ export default function BookshelfShell({ Component, pageProps, router }: AppProp
       </div>
     </Dialog>
     <style jsx global>{`
-      html[data-pbs-away] { --pbs-player-height: calc(90px + env(safe-area-inset-bottom)); overflow: auto !important; }
+      html[data-pbs-away] { --pbs-player-height: calc(70px + env(safe-area-inset-bottom)); overflow: auto !important; }
       html[data-pbs-away] body { overflow: visible !important; height: auto !important; }
       html[data-pbs-away] [data-pbs-host] * { visibility: hidden !important; }
     `}</style>
