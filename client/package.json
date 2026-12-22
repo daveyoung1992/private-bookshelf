@@ -21,11 +21,14 @@
     "check:rust": "cargo check -p Readest --no-default-features",
     "lint": "pnpm --filter @readest/readest-app lint",
     "format": "biome format --write .",
-    "format:check": "biome format ."
+    "format:check": "biome format .",
+    "gen:api-types": "openapi-typescript ../contract/openapi.yaml -o apps/readest-app/src/contract-types/generatedApiTypes.ts",
+    "check:api-types": "openapi-typescript ../contract/openapi.yaml | diff -u apps/readest-app/src/contract-types/generatedApiTypes.ts -"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.4.9",
     "@sindresorhus/tsconfig": "^6.0.0",
+    "openapi-typescript": "7.13.0",
     "playwright": "^1.65.1",
     "typescript": "^5.7.2"
   }
