@@ -1,5 +1,6 @@
 import clsx from 'clsx';
-import React, { useCallback, useMemo, useEffect, useRef } from 'react';
+import React, { useCallback, useMemo, useEffect, useRef, useState } from 'react';
+import { useSearchParams } from 'next/navigation';
 import { useEnv } from '@/context/EnvContext';
 import { useSpatialNavigation } from '@/app/reader/hooks/useSpatialNavigation';
 import { useReaderStore } from '@/store/readerStore';
@@ -16,8 +17,10 @@ import { RSVPControl } from '../rsvp';
 import MobileFooterBar from './MobileFooterBar';
 import DesktopFooterBar from './DesktopFooterBar';
 import { getFooterBarPosition } from './position';
-import { expandNowPlaying } from '@/services/privateBookshelf/playbackNavigation';
-import { isPrivateReader } from '@/services/privateBookshelf/readerHost';
+import { expandNowPlaying, PlaybackAway, playbackHost } from '@/services/privateBookshelf/playbackNavigation';
+import { isPrivateReader, privateReaderBooks } from '@/services/privateBookshelf/readerHost';
+import { useSettingsStore } from '@/store/settingsStore';
+import { getBookHashFromKey } from '@/services/tts/TTSSessionManager';
 import TTSControl from '../tts/TTSControl';
 
 const FooterBar: React.FC<FooterBarProps> = ({
@@ -204,6 +207,51 @@ const FooterBar: React.FC<FooterBarProps> = ({
   useSpatialNavigation(footerBarRef, isVisible);
 
   const forceMobileLayout = isForcedMobileLayout(appService?.isMobile);
+  const searchParams = useSearchParams();
+  const away = React.useContext(PlaybackAway);
+  const entry = isPrivateReader ? privateReaderBooks.get(getBookHashFromKey(bookKey)) : undefined;
+  // Companion readers have their own URL. The visible shelf route carries the tool request.
+  const host = isPrivateReader ? playbackHost() : null;
+  const route = host && host !== window ? new URLSearchParams(host.location.search) : searchParams;
+  const tool = entry && route?.get('book') === entry.bookId ? route.get('tool') : null;
+  const toolViewReady = entry?.active && viewState?.isPrimary && viewState.inited && view?.isConnected;
+  const openedTool = useRef<string | null>(null);
+  const [playerOpenRequest, setPlayerOpenRequest] = useState(0);
+  useEffect(() => {
+    const previousTool = openedTool.current;
+    if (previousTool && (away || previousTool !== tool)) {
+      openedTool.current = null;
+      if (previousTool === 'tts') {
+        setPlayerOpenRequest(0);
+      } else {
+        if (hoveredBookKey === bookKey && bottomBarTab === previousTool) {
+          setBottomBarTab('');
+          setHoveredBookKey('');
+        }
+        const settings = useSettingsStore.getState();
+        if (settings.isSettingsDialogOpen && settings.settingsDialogBookKey === bookKey) {
+          settings.setSettingsDialogOpen(false);
+        }
+      }
+    }
+    if (away || (tool !== 'color' && tool !== 'font' && tool !== 'tts')) return;
+    if (openedTool.current === tool || !toolViewReady) return;
+    openedTool.current = tool;
+    if (tool === 'tts') {
+      setHoveredBookKey('');
+      setPlayerOpenRequest(request => request + 1);
+    } else if (forceMobileLayout || window.innerWidth < 640) {
+      setBottomBarTab(tool);
+      setHoveredBookKey(bookKey);
+    } else {
+      const settings = useSettingsStore.getState();
+      setHoveredBookKey('');
+      settings.setSettingsDialogBookKey(bookKey);
+      settings.setRequestedPanel(tool === 'color' ? 'Theme' : 'Font');
+      settings.setSettingsDialogOpen(true);
+    }
+  }, [away, tool, toolViewReady, forceMobileLayout, bookKey, hoveredBookKey, bottomBarTab,
+    setBottomBarTab, setHoveredBookKey]);
 
   const commonProps: FooterBarChildProps = {
     bookKey,
@@ -273,7 +321,7 @@ const FooterBar: React.FC<FooterBarProps> = ({
         <div className='bg-base-100 pointer-events-none absolute bottom-0 left-0 hidden h-3 w-full sm:block' />
       )}
 
-      <TTSControl bookKey={bookKey} gridInsets={gridInsets} />
+      <TTSControl bookKey={bookKey} gridInsets={gridInsets} openRequest={playerOpenRequest} />
       {!isPrivateReader && <RSVPControl bookKey={bookKey} gridInsets={gridInsets} />}
     </>
   );

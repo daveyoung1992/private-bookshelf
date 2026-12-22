@@ -28,7 +28,7 @@
 .page a { text-decoration: none; color: inherit; }
 .page button { padding: 0; border: 0; background: none; color: inherit; font: inherit; }
 .page :is(a,button,select) { cursor: pointer; touch-action: manipulation; }
-.page :is(a,button,input,select) { scroll-margin-block: 12px calc(var(--player) + 12px); }
+.page :is(a,button,input,select) { scroll-margin-block: 12px calc(var(--player) + var(--pbs-dockbar-height, 56px) + 12px); }
 .page :focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
 .page button:disabled { opacity: .6; cursor: default; }
 .page svg { flex: none; stroke-width: 1.85; }

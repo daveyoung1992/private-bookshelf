@@ -5,6 +5,7 @@ import { RxSlider as SliderIcon } from 'react-icons/rx';
 import { RiFontFamily as FontIcon } from 'react-icons/ri';
 import { PiSun as ColorIcon } from 'react-icons/pi';
 import { MdOutlineHeadphones as TTSIcon } from 'react-icons/md';
+import { Button as DialogButton, Dialog, DialogBackdrop, DialogPanel, DialogTitle } from '@headlessui/react';
 import { PiUsers as PeopleIcon } from 'react-icons/pi';
 import { useEnv } from '@/context/EnvContext';
 import { useReaderStore } from '@/store/readerStore';
@@ -80,13 +81,12 @@ export const NavigationBar: React.FC<NavigationBarProps> = ({
         className={isPrivateReader ? 'pbs-tool-color' : undefined}
         onClick={() => onSetActionTab('color')}
       />
-      {!isPrivateReader && (
-        <Button
-          label={_('Reading Progress')}
-          icon={<SliderIcon className={clsx(actionTab === 'progress' && 'text-blue-500')} />}
-          onClick={() => onSetActionTab('progress')}
-        />
-      )}
+      <Button
+        label={_('Reading Progress')}
+        className={isPrivateReader ? 'pbs-tool-progress' : undefined}
+        icon={<SliderIcon className={clsx(actionTab === 'progress' && 'text-blue-500')} />}
+        onClick={() => onSetActionTab('progress')}
+      />
       <Button
         label={_('Font & Layout')}
         icon={
@@ -102,18 +102,14 @@ export const NavigationBar: React.FC<NavigationBarProps> = ({
         onClick={() => onSetActionTab('tts')}
       />
       {isPrivateReader && peopleOpen && (
-        <div className='fixed inset-0 z-40' role='dialog' aria-modal='true' aria-label='人物'>
-          <button type='button' aria-label='关闭人物' className='absolute inset-0 h-full w-full bg-black/40'
-            onClick={() => setPeopleOpen(false)} />
-          <div className='bg-base-100 text-base-content absolute inset-x-0 bottom-0 rounded-t-3xl p-6 pb-[max(24px,env(safe-area-inset-bottom))] shadow-xl'>
-            <h2 className='text-lg font-semibold'>人物</h2>
-            <p className='mt-3 text-sm opacity-70'>
-              人物关系与按角色配音正在接入：后端读者人物接口（GET /api/books/:id/characters）尚未提供，
-              上线后这里会按当前阅读进度显示人物卡、关系图与临时换音色，并自动防剧透截断。
-            </p>
-            <button type='button' className='btn mt-5 w-full' onClick={() => setPeopleOpen(false)}>知道了</button>
-          </div>
-        </div>
+        <Dialog open={peopleOpen} onClose={() => setPeopleOpen(false)} className='relative z-[100]'>
+          <DialogBackdrop className='fixed inset-0 bg-black/40' />
+          <DialogPanel className='bg-base-100 text-base-content fixed inset-x-0 bottom-0 rounded-t-3xl p-6 pb-[max(24px,env(safe-area-inset-bottom))] shadow-xl'>
+            <DialogTitle className='text-lg font-semibold'>人物</DialogTitle>
+            <p className='mt-3 text-sm'>暂时无法查看本书的人物关系。</p>
+            <DialogButton className='btn mt-5 w-full' onClick={() => setPeopleOpen(false)}>知道了</DialogButton>
+          </DialogPanel>
+        </Dialog>
       )}
     </div>
   );

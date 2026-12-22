@@ -23,6 +23,7 @@ const mock = (methods: Method[], responses: Record<string, unknown> = {}, hash =
   const data: Record<string, unknown> = {
     '/auth/methods': { methods, auto_redirect: false, oidc_label: '学校账号' },
     '/capabilities': { name: 'test', capabilities: {} }, '/auth/login': login, '/books': { books: [] },
+    '/voices': { voices: [] },
     '/auth/passkeys/options': options, '/auth/passkeys/verify': login,
     '/auth/invitations/options': options, '/auth/invitations/complete': login, ...responses,
   };
@@ -58,7 +59,7 @@ function mockDialog() {
     close(this: HTMLDialogElement) { this.open = false; this.dispatchEvent(new Event('close')); },
   });
 }
-// Logout lives in the settings dialog behind the root Dock (slice 1 UI).
+// Verify the settings entry after each supported login flow.
 async function expectLoggedIn() {
   mockDialog();
   const dock = await screen.findByTestId('pbs-dockbar');

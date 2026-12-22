@@ -124,8 +124,7 @@ export function ShelfBookDetail({
           <section id='shelf-book-people' data-testid='shelf-book-people'>
             <h3><Users size={19} />《{book.title}》人物</h3>
             <div className={s['peoplePlaceholder']}>
-              <p>人物关系、已配音状态与按角色临时换音色正在接入。</p>
-              <small>后端读者人物接口（GET /api/books/:id/characters）尚未提供；上线后这里会按你的阅读进度显示人物卡与关系图，并自动防剧透截断。</small>
+              <p>暂时无法查看本书的人物关系。</p>
             </div>
           </section>
           {book.summary && <section>

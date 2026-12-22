@@ -1146,7 +1146,7 @@ textarea:focus-within,
      top corners, sits flush above the tab bar, and the progress line runs
      along the divider between player and tab bar. */
   .pbs-player {
-    inset: auto 0 calc(var(--pbs-dockbar-height, 56px) + env(safe-area-inset-bottom));
+    inset: auto 0 env(safe-area-inset-bottom);
     border-radius: 17px 17px 0 0; padding: 10px max(7px, env(safe-area-inset-right)) 10px max(7px, env(safe-area-inset-left));
     min-height: 70px; gap: 3px; overflow: hidden;
     animation: pbs-player-rise 320ms cubic-bezier(.22,.9,.3,1);
@@ -1168,6 +1168,10 @@ textarea:focus-within,
 }
 @media (prefers-reduced-motion: reduce) { .pbs-player { animation: none; } }
 
+body:has(.pbs-dockbar) .pbs-player:not([data-reading]) {
+  bottom: calc(var(--pbs-dockbar-height) + env(safe-area-inset-bottom));
+}
+:root:has(.pbs-ball) iframe[data-pbs-companion] { --pbs-companion-dock-height: 0px; }
 /* Root Dock tab bar: one slot, contents follow scope (home vs in-book). */
 :root { --pbs-dockbar-height: 56px; }
 .pbs-dockbar {
@@ -1201,7 +1205,7 @@ textarea:focus-within,
   display: grid; place-items: center; border: 0; cursor: pointer;
   background: #153e36; color: #fff; box-shadow: 0 6px 20px #102b2640;
   touch-action: none; -webkit-tap-highlight-color: transparent;
-  transition: left 240ms cubic-bezier(.22,.9,.3,1), top 240ms cubic-bezier(.22,.9,.3,1);
+  user-select: none;
 }
 .pbs-ball-icon { display: grid; place-items: center; transition: transform 240ms cubic-bezier(.22,.9,.3,1); }
 .pbs-ball:active { filter: brightness(1.18); }
@@ -1224,6 +1228,7 @@ iframe[data-pbs-companion] {
   height: max(0px, calc(var(--pbs-companion-bottom) - var(--pbs-companion-top) - var(--pbs-companion-dock-height, var(--pbs-companion-dock-min-height))));
 }
 :root:has(iframe[data-pbs-companion]) .pbs-player:not([data-reading]) {
+  animation: none;
   inset: var(--pbs-companion-bottom) 0 auto;
   transform: translateY(-100%);
   min-height: var(--pbs-companion-dock-min-height);

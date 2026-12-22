@@ -29,7 +29,7 @@ const subtitles: Partial<Record<View, string>> = {
   login: '选择一种方式登录，书架和进度都在原来的账号里。',
   existing: '先登录原账号，之后再绑定统一账号，不会丢书和进度。',
   profile: '这个统一账号还没关联书架账号。',
-  join: '设置好登录方式，就可以开始看书了。',
+  join: '设置登录方式后，管理员可以为你分配书籍。',
   pending: '管理员通过后，用刚才的方式重新登录即可。',
   disabled: '这个账号暂时不能访问书架。',
 };
@@ -187,7 +187,7 @@ export default function AccountLogin({ api, entry, current, initialError, onLogi
       ? <p className={s['authSubtitle']} role='status'><LoaderCircle className={s['spin']} size={16} aria-hidden='true' /> 正在确认本站可用的登录方式…</p>
       : subtitles[view] && <p className={s['authSubtitle']}>{subtitles[view]}</p>}
     {view === 'invite' && invite && <p className={s['authSubtitle']}>
-      {invite.purpose === 'new' ? '设置好登录方式，就可以开始看书了。'
+      {invite.purpose === 'new' ? '设置登录方式后，管理员可以为你分配书籍。'
         : invite.purpose === 'activate' ? '为原账号激活一种新的登录方式，书和进度不变。'
         : '重新设置登录方式后，原账号的书和进度都会保留。'}
     </p>}

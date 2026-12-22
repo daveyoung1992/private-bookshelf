@@ -8,6 +8,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } fro
 import { ShelfBookCover, scopeShelfCover, type ShelfCoverLoader } from '@/components/privateBookshelf/ShelfBookCover';
 import { ShelfBookDetail } from '@/components/privateBookshelf/ShelfBookDetail';
 import { ShelfFeatured } from '@/components/privateBookshelf/ShelfFeatured';
+import { SourceLink } from '@/components/privateBookshelf/SourceLink';
 import { ShelfAccountLinks, ShelfSettings } from '@/components/privateBookshelf/ShelfSettings';
 import AccountLogin from '@/components/privateBookshelf/AccountLogin';
 import { AccountTransition } from '@/components/privateBookshelf/AccountSecurity';
@@ -368,15 +369,19 @@ export default function PrivateBookshelfHome() {
   // One bottom bar, contents follow scope: home outside a book, book tools inside.
   const dockItems = detailId ? [
     { id: 'toc', label: '目录', icon: List, active: detailTool === 'toc',
-      onClick: () => { setDetailTool('toc'); scrollTo('shelf-book-toc'); } },
+      onClick: () => {
+        setDetailTool('toc');
+        document.querySelector<HTMLButtonElement>('#shelf-book-toc button[aria-expanded="false"]')?.click();
+        scrollTo('shelf-book-toc');
+      } },
     { id: 'people', label: '人物', icon: Users, active: detailTool === 'people',
       onClick: () => { setDetailTool('people'); scrollTo('shelf-book-people', 'center'); } },
     { id: 'color', label: '配色', icon: Palette, active: detailTool === 'color',
-      href: privateReaderUrl(detailId), onClick: () => setDetailTool('color') },
+      href: `${privateReaderUrl(detailId)}&tool=color`, onClick: () => { rememberBook(detailId); setDetailTool('color'); } },
     { id: 'font', label: '排版', icon: Type, active: detailTool === 'font',
-      href: privateReaderUrl(detailId), onClick: () => setDetailTool('font') },
+      href: `${privateReaderUrl(detailId)}&tool=font`, onClick: () => { rememberBook(detailId); setDetailTool('font'); } },
     { id: 'tts', label: '听书', icon: Headphones, active: detailTool === 'tts',
-      href: privateReaderUrl(detailId), onClick: () => setDetailTool('tts') },
+      href: `${privateReaderUrl(detailId)}&tool=tts`, onClick: () => { rememberBook(detailId); setDetailTool('tts'); } },
   ] : [
     { id: 'shelf', label: '书架', icon: Library, active: homeTab === 'shelf',
       onClick: () => { setHomeTab('shelf'); scrollTo('books'); } },
@@ -419,7 +424,7 @@ export default function PrivateBookshelfHome() {
                 }}><X size={18} /></Button>}
               </div>
             )}
-            {baseUrl && (!entry || entry.kind === 'blocked') && <Button className={s['icon']} aria-haspopup='dialog' aria-label='设置'
+            {baseUrl && (!ready || detailId) && (!entry || entry.kind === 'blocked') && <Button className={s['icon']} aria-haspopup='dialog' aria-label='设置'
               title='设置' onClick={openSettings}><CircleUserRound size={25} /></Button>}
           </header>
 
@@ -506,6 +511,10 @@ export default function PrivateBookshelfHome() {
               {!booksLoading && !booksError && books.length === 0 && <p>暂无可读书籍。</p>}
             </section>
           )}
+          {baseUrl && !settingsOpen && <footer>
+            {accountLinks}
+            <div className={s['service']}><SourceLink url={capabilities?.source_url ?? null} /></div>
+          </footer>}
         </div>
         {ready && !settingsOpen && <DockBar label={detailId ? '书内工具' : '主导航'} items={dockItems} />}
         {baseUrl && <dialog ref={settingsDialog} aria-labelledby='settings-heading'

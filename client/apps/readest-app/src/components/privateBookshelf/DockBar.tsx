@@ -1,3 +1,4 @@
+import { Button } from '@headlessui/react';
 import type { LucideIcon } from 'lucide-react';
 
 export type DockItem = {
@@ -31,7 +32,7 @@ export function DockBar({ items, label }: { items: DockItem[]; label: string }) 
         };
         return href && !disabled
           ? <a key={id} {...props} href={href} onClick={onClick}>{content}</a>
-          : <button key={id} {...props} type='button' disabled={disabled} onClick={onClick}>{content}</button>;
+          : <Button key={id} {...props} type='button' disabled={disabled} onClick={onClick}>{content}</Button>;
       })}
     </nav>
   );

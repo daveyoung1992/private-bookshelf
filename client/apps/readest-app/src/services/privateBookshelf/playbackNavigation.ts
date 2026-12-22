@@ -64,11 +64,11 @@ export function readingSessionGuard() {
 
 export type FrameHandoff = { bookId: string; start?: () => void };
 
-export type ReadingReturnOptions = { toc: boolean };
+export type ReadingReturnOptions = { toc: boolean; tool?: string | null };
 
 export function expandNowPlaying() { window.dispatchEvent(new Event('pbs:expand')); }
-export function returnToReading(toc = false) {
-  playbackHost().dispatchEvent(new CustomEvent<ReadingReturnOptions>('pbs:read', { detail: { toc } }));
+export function returnToReading(toc = false, tool?: string | null) {
+  playbackHost().dispatchEvent(new CustomEvent<ReadingReturnOptions>('pbs:read', { detail: { toc, tool } }));
 }
 export function focusReading(detail: ReadingReturnOptions) {
   window.dispatchEvent(new CustomEvent<ReadingReturnOptions>('pbs:focus-reading', { detail }));
