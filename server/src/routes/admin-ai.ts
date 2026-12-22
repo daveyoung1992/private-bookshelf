@@ -139,7 +139,7 @@ export async function routeAiAdmin(ctx: Ctx, method: string, path: string) {
   }
   if (section === 'books' && id && action === 'character-brief' && parts.length === 3 && method === 'POST') {
     if (!ctx.characterBriefs.ensureByBookId(id, true)) {
-      throw new HttpError(404, 'published analysis not found');
+      throw new HttpError(404, 'complete published analysis not found');
     }
     audit('book.character_brief', id);
     json(res, 202, { status: 'pending' });

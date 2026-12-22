@@ -798,7 +798,8 @@ export interface paths {
          *     缺省回全書重要人物關係；帶 chapter 回該章重要人物關係（逐章對白推導，
          *     關係邊取全本關係子集）。簡介未產出或產出失敗時回降級名單
          *     （按對白量排序，tier/identity/intro 為 null）並以 brief_status 標示，
-         *     不回空。voice_id 只暴露公開目錄 id；隱藏群組目標回 null 且 has_voice 為 true。
+         *     不回空。簡介只由管理員明確觸發、且分析全部章節完成後產出；
+         *     本接口不觸發產出，部分分析時一律降級。voice_id 只暴露公開目錄 id；隱藏群組目標回 null 且 has_voice 為 true。
          */
         get: operations["getBookCharacters"];
         put?: never;
@@ -2916,8 +2917,10 @@ export interface paths {
         put?: never;
         /**
          * 重新產出該書人物簡介與關係
-         * @description 以已發布分析 revision 為輸入排隊產出全書重要人物簡介與關係（每本一次模型調用，
-         *     用量記入 AI 用量）。無已發布分析時回 404。成功時審計。
+         * @description 以已發布且全部章節完成的分析為輸入排隊產出全書重要人物簡介與關係
+         *     （每本一次模型調用，走模型池選擇與逐書外送授權，用量記入 AI 用量）。
+         *     這是簡介產出的唯一觸發入口：啟動、分析發布與讀者讀取都不觸發產出，
+         *     存量書不自動回填。無完整已發布分析時回 404。成功時審計。
          */
         post: operations["postAdminAiBooksByBookIdCharacterBrief"];
         delete?: never;

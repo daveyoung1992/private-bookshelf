@@ -184,8 +184,6 @@ export class AiJobs {
   readonly inventory: AnalysisInventory;
   private readonly owner = randomUUID();
   onRoleMerge?: (merge: RoleMerge) => void;
-  /** Called after a revision publication commits (e.g. character brief queue). */
-  onRevisionPublished?: (bookId: string) => void;
   private readonly adminResults = new Map<string, { version: string; result: AiCandidate; chapters: { chapterId: string; ordinal: number; title: string }[] }>();
   private timer?: ReturnType<typeof setTimeout>;
   private controller?: AbortController;
@@ -529,14 +527,22 @@ export class AiJobs {
   }
 
   /** Server-only. Check the current publication without loading its full result on every read. */
-  getPublishedRevision(bookId: string): { id: string; read: () => AiRevision } | null {
+  getPublishedRevision(bookId: string): {
+    id: string; read: () => AiRevision;
+    /** True only when every chapter of the published job has completed. */
+    complete: boolean; completedChapters: number; totalChapters: number;
+  } | null {
     const published = this.db.prepare(`SELECT r.id,r.job_id FROM books b JOIN ai_analysis_publications p
       ON p.book_id = b.id AND p.content_hash = b.content_hash AND p.content_version = b.content_version
       JOIN ai_analysis_revisions r ON r.id = p.revision_id AND r.published = 1
       WHERE b.id = ?`).get(bookId) as { id: string; job_id: string } | undefined;
     if (!published) return null;
+    const job = this.row(published.job_id)!;
     return {
       id: published.id,
+      complete: job.chapter_count > 0 && job.completed >= job.chapter_count,
+      completedChapters: job.completed,
+      totalChapters: job.chapter_count,
       read: () => this.liveRevision(published.job_id, this.revisionRow(published.job_id, published.id)!,
         this.row(published.job_id)!.completed),
     };
@@ -576,7 +582,7 @@ export class AiJobs {
   }
 
   saveRevision(id: string, input: Record<string, unknown>): AiRevision | null {
-    const revision = withImmediateTransaction(this.db, () => {
+    return withImmediateTransaction(this.db, () => {
       const job = this.row(id);
       if (!job) return null;
       if (!job.is_current) throw new AiJobError('book_changed');
@@ -633,13 +639,6 @@ export class AiJobs {
       }
       return revision;
     });
-    if (revision?.published) {
-      const job = this.row(id);
-      if (job) {
-        try { this.onRevisionPublished?.(job.book_id); } catch { /* brief queue is best-effort */ }
-      }
-    }
-    return revision;
   }
 
   private deriveReadingHints(job: JobRow, revisionId: string, revised: AiCandidate): void {

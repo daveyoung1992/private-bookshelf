@@ -64,7 +64,6 @@ export function createApp(env: NodeJS.ProcessEnv = process.env): {
     onChapterAnalyzed: bookId => defaultCast.reconcile(bookId),
   });
   const characterBriefs = new CharacterBriefs(db, aiJobs, aiSettings);
-  aiJobs.onRevisionPublished = (bookId) => { characterBriefs.ensureByBookId(bookId); };
   const ttsSettings = new ManagedTtsSettings(db, env, providerConfigs);
   const providerUsage = new ProviderUsage(db, config.dbPath, aiSettings, ttsSettings);
   const ttsRouter = new ManagedTtsRouter(db, ttsSettings, {
@@ -171,7 +170,7 @@ export function createApp(env: NodeJS.ProcessEnv = process.env): {
     recoverTtsPlanWork(db);
     aiJobs.recoverFailedTimeouts();
     aiJobs.startScheduler();
-    characterBriefs.backfill();
+    characterBriefs.recover();
     providerUsage.start();
     readingFileGc.start();
     if (ttsSettings.managed) {

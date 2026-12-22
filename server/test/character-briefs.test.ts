@@ -5,6 +5,7 @@ import { CharacterBriefs, validateBrief } from '../src/analysis/character-briefs
 import { buildCharactersView } from '../src/routes/characters.ts';
 import type { AiCandidate, AiJobs } from '../src/analysis/ai-jobs.ts';
 import type { Book } from '../src/types.ts';
+import { auth, jsonBody, startTestServer } from './helpers.ts';
 
 // Fictional fixture only; no real book content.
 const candidate: AiCandidate = {
@@ -123,8 +124,10 @@ test('brief generation queues once, stores ready, and does not retry after failu
     CREATE TABLE chapters (id TEXT PRIMARY KEY, book_id TEXT, ordinal INTEGER);
     INSERT INTO books VALUES ('b1', '虛構書', '佚名', '', 'hash1', 1);
     INSERT INTO chapters VALUES ('c1', 'b1', 1), ('c2', 'b1', 2);`);
+  let complete = true;
   const aiJobs = {
-    getPublishedRevision: () => ({ id: 'rev1', read: () => candidate }),
+    getPublishedRevision: () => ({ id: 'rev1', read: () => candidate,
+      complete, completedChapters: complete ? 2 : 1, totalChapters: 2 }),
   } as unknown as AiJobs;
   const settings = { getDefault: () => null, resolveModel: () => null };
   const book = { id: 'b1', contentHash: 'hash1', contentVersion: 1 } as Book;
@@ -137,7 +140,16 @@ test('brief generation queues once, stores ready, and does not retry after failu
       relations: [],
     };
   });
+  // Reads never trigger paid generation; only the admin trigger does.
   assert.equal(briefs.get(book).status, 'pending');
+  await briefs.idle();
+  assert.equal(calls, 0);
+  // Partial analysis cannot generate a formal brief either.
+  complete = false;
+  assert.equal(briefs.ensureByBookId('b1', true), false);
+  assert.equal(briefs.get(book).status, 'pending');
+  complete = true;
+  assert.equal(briefs.ensureByBookId('b1', true), true);
   await briefs.idle();
   assert.equal(calls, 1);
   const ready = briefs.get(book);
@@ -158,4 +170,107 @@ test('brief generation queues once, stores ready, and does not retry after failu
   assert.equal(calls, before);
   failing.close();
   db.close();
+});
+
+test('pending brief resumes after restart and stale generations cannot overwrite', async () => {
+  const db = new DatabaseSync(':memory:');
+  db.exec(`CREATE TABLE books (id TEXT PRIMARY KEY, title TEXT, author TEXT, summary TEXT,
+    content_hash TEXT, content_version INTEGER);
+    CREATE TABLE chapters (id TEXT PRIMARY KEY, book_id TEXT, ordinal INTEGER);
+    INSERT INTO books VALUES ('b1', '虛構書', '佚名', '', 'hash1', 1);
+    INSERT INTO chapters VALUES ('c1', 'b1', 1), ('c2', 'b1', 2);`);
+  const aiJobs = {
+    getPublishedRevision: () => ({ id: 'rev1', read: () => candidate,
+      complete: true, completedChapters: 2, totalChapters: 2 }),
+  } as unknown as AiJobs;
+  const settings = { getDefault: () => null, resolveModel: () => null };
+  const book = { id: 'b1', contentHash: 'hash1', contentVersion: 1 } as Book;
+  const output = (identity: string) => ({
+    characters: [{ character_id: 'shen', tier: 'main', identity }], relations: [],
+  });
+
+  // First attempt hangs (simulating a crash mid-generation); a forced rerun
+  // bumps the generation, and the hung attempt finishing later must not
+  // overwrite the newer result.
+  let release!: (value: unknown) => void;
+  const hung = new Promise<unknown>((resolve) => { release = resolve; });
+  let calls = 0;
+  const briefs = new CharacterBriefs(db, aiJobs, settings, async () => {
+    calls += 1;
+    return calls === 1 ? hung : output('新結果');
+  });
+  assert.equal(briefs.ensureByBookId('b1', true), true);
+  assert.equal(briefs.ensureByBookId('b1', true), true);
+  release(output('舊結果'));
+  await briefs.idle();
+  assert.equal(briefs.get(book).brief?.characters[0]?.identity, '新結果');
+  briefs.close();
+
+  // A pending row left in the database is resumed by a fresh instance.
+  db.prepare("UPDATE book_character_briefs SET status = 'pending', brief_json = NULL").run();
+  const restarted = new CharacterBriefs(db, aiJobs, settings, async () => output('恢復結果'));
+  assert.equal(restarted.recover(), 1);
+  await restarted.idle();
+  assert.equal(restarted.get(book).brief?.characters[0]?.identity, '恢復結果');
+  restarted.close();
+  db.close();
+});
+
+test('brief generation refuses ungranted external accounts before any model call', async () => {
+  const db = new DatabaseSync(':memory:');
+  db.exec(`CREATE TABLE books (id TEXT PRIMARY KEY, title TEXT, author TEXT, summary TEXT,
+    content_hash TEXT, content_version INTEGER);
+    CREATE TABLE chapters (id TEXT PRIMARY KEY, book_id TEXT, ordinal INTEGER);
+    INSERT INTO books VALUES ('b1', '虛構書', '佚名', '', 'hash1', 1);
+    INSERT INTO chapters VALUES ('c1', 'b1', 1), ('c2', 'b1', 2);`);
+  const aiJobs = {
+    getPublishedRevision: () => ({ id: 'rev1', read: () => candidate,
+      complete: true, completedChapters: 2, totalChapters: 2 }),
+  } as unknown as AiJobs;
+  const settings = {
+    getDefault: () => ({ account_id: 'ext', model_id: 'm1' }),
+    resolveModel: () => ({ baseUrl: 'https://example.invalid', apiKey: 'x', modelId: 'm1',
+      structured: true, connectionKey: 'k1' }),
+    checkBookAccess: () => false,
+  };
+  const briefs = new CharacterBriefs(db, aiJobs, settings);
+  assert.equal(briefs.ensureByBookId('b1', true), true);
+  await briefs.idle();
+  const row = db.prepare('SELECT status, error FROM book_character_briefs').get() as
+    { status: string; error: string };
+  assert.deepEqual([row.status, row.error], ['failed', 'book_not_granted']);
+  briefs.close();
+  db.close();
+});
+
+test('characters endpoint requires auth, hides unreadable books, and never generates on read', async () => {
+  const app = await startTestServer();
+  try {
+    const admin = await app.login('admin', 'test-admin-password');
+    const kid = await app.login('kid', 'dev-password');
+    const created = await app.request('/api/admin/books', auth(admin, jsonBody({
+      title: '虛構書', chapters: [{ title: '一', text: '甲' }],
+    })));
+    assert.equal(created.status, 201);
+    const { book } = await created.json() as { book: { id: string } };
+
+    assert.equal((await app.request(`/api/books/${book.id}/characters`)).status, 401);
+    assert.equal((await app.request('/api/books/nope/characters', auth(kid))).status, 404);
+    // A reader without access to this book gets the same 404 shape.
+    assert.equal((await app.request(`/api/books/${book.id}/characters`, auth(kid))).status, 404);
+    const view = await app.request(`/api/books/${book.id}/characters`, auth(admin));
+    assert.equal(view.status, 200);
+    assert.equal((await view.json() as { brief_status: string }).brief_status, 'pending');
+    // The read created no brief row and queued no paid generation.
+    assert.equal(app.db.prepare('SELECT count(*) AS n FROM book_character_briefs')
+      .get()!.n, 0);
+
+    // Admin rerun without a complete published analysis is 404; readers 403.
+    assert.equal((await app.request(`/api/admin/ai/books/${book.id}/character-brief`,
+      auth(kid, { method: 'POST' }))).status, 403);
+    assert.equal((await app.request(`/api/admin/ai/books/${book.id}/character-brief`,
+      auth(admin, { method: 'POST' }))).status, 404);
+  } finally {
+    await app.close();
+  }
 });
