@@ -85,6 +85,7 @@ try {
   const reader = await login(readerName, readerSecret, { width: 850, height: 680 }, 'en-US');
   await reader.getByText('暂无可读书籍。', { exact: true }).waitFor();
   await openBookImport(admin);
+  await admin.getByText(`《${bookTitle}》已入库`, { exact: true }).waitFor();
   await admin.getByRole('button', { name: '启用这本书', exact: true }).click();
   await admin.getByText('书籍已启用。', { exact: true }).waitFor();
   await reader.reload();

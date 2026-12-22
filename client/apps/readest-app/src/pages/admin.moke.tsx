@@ -275,7 +275,7 @@ export default function AdminPage() {
       // Invites and OIDC can add members while another screen is open.
       if (next === 'users' || next.startsWith('users/')) {
         fresh.current.delete('users');
-        setData((current) => ({ ...current, users: undefined }));
+        setData(({ users: _users, ...current }) => current);
       }
       setRoute(next);
     };
@@ -503,7 +503,8 @@ export default function AdminPage() {
       </div>
       {api && ready && <AdminSecurity api={api}>
         {content}
-        {openedImport && data.books && data.categories && data.users && <div hidden={section !== 'upload'}>
+        {/* Keep the import queue and receipts mounted while member data reloads. */}
+        {openedImport && data.books && data.categories && <div hidden={section !== 'upload' || !data.users}>
           <ImportSection api={api} data={view} active={section === 'upload'} busy={busy} onLibraryChanged={refreshBookContent}
             mutateBook={mutateBook} mutateMember={mutateMember} />
         </div>}

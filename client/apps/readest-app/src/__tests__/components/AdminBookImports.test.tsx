@@ -144,7 +144,9 @@ test('sends every document as the original file to epub-imports and isolates eac
   expect(input.multiple).toBe(true);
   expect(input.accept.split(',')).toEqual(['.txt', ...extensions.map((ext) => `.${ext}`)]);
   upload(files);
-  await waitFor(() => expect(screen.getAllByRole('alert')).toHaveLength(files.length));
+  // Uploads are processed serially; wait for each file's own conversion result.
+  for (const { name } of files) await row(name).findByRole('alert');
+  expect(screen.getAllByRole('alert')).toHaveLength(files.length);
   expect(fetchImpl).toHaveBeenCalledTimes(files.length);
   requests.forEach(([url, init], index) => {
     expect(url.pathname).toBe('/api/admin/epub-imports');
