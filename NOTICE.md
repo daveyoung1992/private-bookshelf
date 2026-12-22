@@ -50,6 +50,7 @@ Kindle 转换复用上述锁定版本的 foliate-js `mobi.js`。`server/vendor/x
 | 来源 | 版本 | 许可 | 版权 |
 | --- | --- | --- | --- |
 | [openapi-typescript](https://github.com/openapi-ts/openapi-typescript)（仅开发） | 7.13.0 | MIT | Drew Powers 与 openapi-typescript contributors |
+| [openapi-fetch](https://github.com/openapi-ts/openapi-typescript)（客户端运行时，只讀試接 GET /api/books） | 0.17.0 | MIT | Drew Powers 与 openapi-typescript contributors |
 
 由 `contract/openapi.yaml` 生成的 TypeScript 类型位于
 `client/apps/readest-app/src/contract-types/generatedApiTypes.ts`，

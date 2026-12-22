@@ -14,6 +14,7 @@ import { createAdminLibraryApi, type AdminLibraryApi } from './apiAdminLibrary';
 import { createAdminTasksApi, type AdminTasksApi } from './apiAdminTasks';
 import { createAdminVoicesApi, type AdminVoicesApi } from './apiAdminVoices';
 import { ApiAuth, type ApiClientOptions } from './apiAuth';
+import { createBooksPilotApi, type BooksPilotApi } from './apiBooksPilot';
 import { PlaybackApi, type PlaybackActivityInput, type PlaybackSessionCreateInput } from './apiPlayback';
 import { createReaderApi, type ReaderApi } from './apiReader';
 import type { Request } from './apiRequest';
@@ -45,6 +46,7 @@ export class PrivateBookshelfApi {
   private readonly auth: ApiAuth;
   private readonly playback: PlaybackApi;
   private readonly tts: TtsApi;
+  private readonly booksPilot: BooksPilotApi;
   private readonly request: Request;
   readonly adminChapterMedia: ReturnType<typeof createAdminChapterMedia>;
   readonly adminRoleRecordings: ReturnType<typeof createAdminRoleRecordings>;
@@ -119,6 +121,7 @@ export class PrivateBookshelfApi {
     this.auth = new ApiAuth(options);
     this.playback = new PlaybackApi(this.auth);
     this.tts = new TtsApi(this.auth);
+    this.booksPilot = createBooksPilotApi(this.auth);
     const request = this.auth.request.bind(this.auth);
     this.request = request;
     this.adminChapterMedia = createAdminChapterMedia(request);
@@ -147,8 +150,10 @@ export class PrivateBookshelfApi {
     return this.auth.authRequest<T>(path, body);
   }
 
+  // Read-only openapi-fetch pilot (see apiBooksPilot.ts); auth, retry and
+  // error semantics match the previous request() path for this endpoint.
   async books(): Promise<Book[]> {
-    return (await this.request<{ books: Book[] }>('/api/books')).books;
+    return this.booksPilot.books();
   }
 
   async book(id: string, signal?: AbortSignal): Promise<Book> {
