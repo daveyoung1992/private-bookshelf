@@ -1,0 +1,8 @@
+{
+  "id": "ask-book",
+  "name": "AI 问书",
+  "apiVersion": 1,
+  "permissions": ["book.text", "storage", "ai.stream", "reader.selection"],
+  "ui": ["toolbar", "selection"],
+  "routes": ["GET chat", "POST chat"]
+}

@@ -1,4 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite';
+import { withImmediateTransaction } from '../db.ts';
 import { AiProviderError, reportedAiTokens, type AiUsage } from './ai-provider.ts';
 import type { AiSelection } from './ai-jobs.ts';
 
@@ -19,7 +20,32 @@ export function recordAnalysisUsage(db: DatabaseSync, jobId: string, chapterId: 
 
 export type AiUsageRow = AiUsage & { account_id: string; model_id: string; month: string };
 
+const coreSources = ['connection_test', 'voice_tag_classification'] as const;
+export const standaloneAiSources = [...coreSources, 'plugin'] as const;
+export type PluginAiOrigin = { pluginId: string; operation: string };
+
+function usageTransaction(db: DatabaseSync, work: () => void) {
+  if (!db.isTransaction) return withImmediateTransaction(db, work);
+  // A caller may catch a migration failure and continue its own transaction.
+  db.exec('SAVEPOINT ai_usage_write');
+  try {
+    work();
+    db.exec('RELEASE ai_usage_write');
+  } catch (error) {
+    if (db.isTransaction) db.exec('ROLLBACK TO ai_usage_write; RELEASE ai_usage_write');
+    throw error;
+  }
+}
+
 export function initAiUsage(db: DatabaseSync) {
+  usageTransaction(db, () => initUsageTables(db));
+}
+
+function initUsageTables(db: DatabaseSync) {
+  // SQLite cannot extend the existing source CHECK constraint in place.
+  const columns = db.prepare('PRAGMA table_info(ai_usage_calls)').all();
+  const migrate = columns.length > 0 && !columns.some(column => column.name === 'plugin_id');
+  if (migrate) db.exec('ALTER TABLE ai_usage_calls RENAME TO ai_usage_calls_old');
   db.exec(`CREATE TABLE IF NOT EXISTS ai_analysis_usage (
     id INTEGER PRIMARY KEY, job_id TEXT NOT NULL, chapter_id TEXT NOT NULL,
     account_id TEXT NOT NULL, model_id TEXT NOT NULL, at TEXT NOT NULL,
@@ -34,20 +60,33 @@ export function initAiUsage(db: DatabaseSync) {
   );
   CREATE TABLE IF NOT EXISTS ai_usage_calls (
     id INTEGER PRIMARY KEY, account_id TEXT NOT NULL, model_id TEXT NOT NULL, at TEXT NOT NULL,
-    source TEXT NOT NULL CHECK (source IN ('connection_test', 'voice_tag_classification')),
+    source TEXT NOT NULL CHECK (source IN ('${standaloneAiSources.join("', '")}')),
+    plugin_id TEXT, operation TEXT,
     status TEXT NOT NULL CHECK (status IN ('succeeded', 'failed', 'canceled')), error TEXT,
     input_reported INTEGER NOT NULL, output_reported INTEGER NOT NULL, total_reported INTEGER NOT NULL,
-    input_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL, total_tokens INTEGER NOT NULL
-  );
-  CREATE INDEX IF NOT EXISTS ai_usage_calls_at_idx ON ai_usage_calls(at);
-  CREATE INDEX IF NOT EXISTS ai_usage_calls_account_at_idx ON ai_usage_calls(account_id, at);`);
+    input_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL, total_tokens INTEGER NOT NULL,
+    CHECK ((source = 'plugin' AND plugin_id IS NOT NULL) OR
+      (source <> 'plugin' AND plugin_id IS NULL AND operation IS NULL))
+  );`);
+  if (migrate) {
+    const core = `source IN ('${coreSources.join("', '")}')`;
+    db.exec(`INSERT INTO ai_usage_calls
+      (id, account_id, model_id, at, source, plugin_id, operation, status, error,
+       input_reported, output_reported, total_reported, input_tokens, output_tokens, total_tokens)
+      SELECT id, account_id, model_id, at, CASE WHEN ${core} THEN source ELSE 'plugin' END,
+        CASE WHEN ${core} THEN NULL ELSE replace(source, '_', '-') END, NULL, status, error,
+        input_reported, output_reported, total_reported, input_tokens, output_tokens, total_tokens
+      FROM ai_usage_calls_old;
+      DROP TABLE ai_usage_calls_old;`);
+  }
+  db.exec(`CREATE INDEX IF NOT EXISTS ai_usage_calls_at_idx ON ai_usage_calls(at);
+    CREATE INDEX IF NOT EXISTS ai_usage_calls_account_at_idx ON ai_usage_calls(account_id, at);`);
 }
 
-export const standaloneAiSources = ['connection_test', 'voice_tag_classification'] as const;
-
 /** Compatibility export for existing callers that only have a pre-aggregated usage value. */
-export function recordAiUsage(db: DatabaseSync, accountId: string, modelId: string, usage: AiUsage): void {
-  const month = new Date().toISOString().slice(0, 7);
+export function recordAiUsage(db: DatabaseSync, accountId: string, modelId: string, usage: AiUsage,
+  at = new Date().toISOString()): void {
+  const month = at.slice(0, 7);
   db.prepare(`INSERT INTO ai_usage (account_id, model_id, month, input_tokens, output_tokens, total_tokens, calls)
     VALUES (?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(account_id, model_id, month) DO UPDATE SET
@@ -58,9 +97,12 @@ export function recordAiUsage(db: DatabaseSync, accountId: string, modelId: stri
 
 /** Standalone completions write one ledger row. The legacy monthly ledger remains readable. */
 export async function trackAiUsage<T extends { usage: AiUsage }>(
-  db: DatabaseSync, connection: { accountId: string; modelId: string }, source: typeof standaloneAiSources[number],
+  db: DatabaseSync, connection: { accountId: string; modelId: string }, origin: typeof coreSources[number] | PluginAiOrigin,
   run: (onAbortedRequest: (usage: AiUsage) => void) => Promise<T>,
 ): Promise<T> {
+  const source = typeof origin === 'string' ? origin : 'plugin';
+  const pluginId = typeof origin === 'string' ? null : origin.pluginId;
+  const operation = typeof origin === 'string' ? null : origin.operation;
   let usage: AiUsage | undefined;
   let status = 'succeeded';
   let error: string | null = null;
@@ -83,14 +125,18 @@ export async function trackAiUsage<T extends { usage: AiUsage }>(
   } finally {
     // Preflight cancellations have no usage. Provider errors may still include billed tokens.
     if (usage?.calls === 1) {
-      recordAiUsage(db, connection.accountId, connection.modelId, usage);
-      const reported = reportedAiTokens(usage);
-      db.prepare(`INSERT INTO ai_usage_calls
-        (account_id, model_id, at, source, status, error, input_reported, output_reported, total_reported,
-          input_tokens, output_tokens, total_tokens) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-        .run(connection.accountId, connection.modelId, new Date().toISOString(), source, status, error,
-          Number(reported?.input ?? (usage.input_tokens > 0)), Number(reported?.output ?? (usage.output_tokens > 0)),
-          Number(reported?.total ?? (usage.total_tokens > 0)), usage.input_tokens, usage.output_tokens, usage.total_tokens);
+      const billed = usage;
+      const reported = reportedAiTokens(billed);
+      const at = new Date().toISOString();
+      usageTransaction(db, () => {
+        recordAiUsage(db, connection.accountId, connection.modelId, billed, at);
+        db.prepare(`INSERT INTO ai_usage_calls
+          (account_id, model_id, at, source, plugin_id, operation, status, error, input_reported, output_reported,
+           total_reported, input_tokens, output_tokens, total_tokens) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+          .run(connection.accountId, connection.modelId, at, source, pluginId, operation, status, error,
+            Number(reported?.input ?? (billed.input_tokens > 0)), Number(reported?.output ?? (billed.output_tokens > 0)),
+            Number(reported?.total ?? (billed.total_tokens > 0)), billed.input_tokens, billed.output_tokens, billed.total_tokens);
+      });
     }
   }
 }

@@ -11,6 +11,7 @@ export type Config = {
   adminPassword: string;
   sourceUrl: string;
   ttsMonthlyCharLimit: number;
+  plugins?: readonly string[];
   /** Explicit allowlist of browser origins allowed to call this API. */
   corsOrigins: string[];
   /** Direct proxy peers allowed to supply a reader IP for login throttling. */
@@ -43,6 +44,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     adminPassword: env.PBS_ADMIN_PASSWORD || (demoMode ? 'dev-admin-change-me' : ''),
     sourceUrl: env.PBS_SOURCE_URL?.trim() || "",
     ttsMonthlyCharLimit: num("PBS_TTS_MONTHLY_CHAR_LIMIT", 0),
+    plugins: (env.PBS_PLUGINS ?? '').split(',').map(id => id.trim()).filter(Boolean),
     corsOrigins,
     trustedProxies: (env.PBS_TRUSTED_PROXIES ?? "").split(",").map((value) => value.trim()).filter(Boolean).map((value) => {
       const ip = normalizeIp(value);

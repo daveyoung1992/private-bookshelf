@@ -61,6 +61,8 @@ import { buildAnnotationUrl } from '@/utils/deeplink';
 import { DEFAULT_NOTE_EXPORT_CONFIG } from '@/services/constants';
 import { canShareText, shareSelectedText } from '@/utils/share';
 import { getToolbarToolTypes, supportsProofread } from '@/utils/annotationToolbar';
+import { useSelectionPlugins } from '@/components/privateBookshelf/ReaderPlugins';
+import { isPrivateReader } from '@/services/privateBookshelf/readerHost';
 import { AnnotationToolType } from '@/types/annotator';
 import { TransformContext } from '@/services/transformers/types';
 import { transformContent } from '@/services/transformService';
@@ -236,13 +238,13 @@ const Annotator: React.FC<{ bookKey: string; contentInsets: Insets }> = ({
   // since they show the wider highlight options / notes instead of the buttons.
   const annotPopupMaxWidth = Math.min(useResponsiveSize(300), maxWidth);
   const annotPopupToolSize = useResponsiveSize(44);
-  const visibleToolCount = getToolbarToolTypes(
-    viewSettings.annotationToolbarItems,
-    canShare,
-  ).length;
+  const toolbarTypes = getToolbarToolTypes(viewSettings.annotationToolbarItems, canShare);
+  const pluginButtons = useSelectionPlugins(selection?.text, () => handleDismissPopupAndSelection());
+  const pluginToolSize = useResponsiveSize(100);
+  const toolsWidth = toolbarTypes.length * annotPopupToolSize + pluginButtons.length * pluginToolSize;
   const annotPopupWidth = selection?.annotated
     ? annotPopupMaxWidth
-    : Math.min(Math.max(visibleToolCount, 1) * annotPopupToolSize, annotPopupMaxWidth);
+    : Math.min(Math.max(toolsWidth, annotPopupToolSize), annotPopupMaxWidth);
   const annotPopupHeight = useResponsiveSize(44);
   const androidSelectionHandlerHeight = 0;
 
@@ -325,9 +327,8 @@ const Annotator: React.FC<{ bookKey: string; contentInsets: Insets }> = ({
     [primaryLang, transformCtx],
   );
 
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  const handleDismissPopup = useCallback(
-    throttle(() => {
+  const handleDismissPopup = useMemo(() => {
+    const dismiss = () => {
       setSelection(null);
       setShowAnnotPopup(false);
       setShowAnnotationNotes(false);
@@ -337,9 +338,10 @@ const Annotator: React.FC<{ bookKey: string; contentInsets: Insets }> = ({
       setShowProofreadPopup(false);
       setShowAIPopup(false);
       setEditingAnnotation(null);
-    }, 500),
-    [],
-  );
+    };
+    // A delayed dismissal from a previous touch can erase a new selection.
+    return isPrivateReader ? dismiss : throttle(dismiss, 500);
+  }, []);
 
   const {
     isTextSelected,
@@ -372,6 +374,15 @@ const Annotator: React.FC<{ bookKey: string; contentInsets: Insets }> = ({
     getAnnotationText,
     handleDismissPopup,
   );
+
+  // A touch user cannot hover the ordinary toolbar after selecting a passage.
+  // Reveal it with the selection menu so either entry can use the live range.
+  useEffect(() => {
+    if (showAnnotPopup && pluginButtons.length && isTextSelected.current &&
+        (appService?.isMobile || window.innerWidth < 640)) {
+      useReaderStore.getState().setHoveredBookKey(bookKey);
+    }
+  }, [showAnnotPopup, selection, pluginButtons.length, appService?.isMobile, bookKey, isTextSelected]);
 
   const handleDismissPopupAndSelection = () => {
     handleDismissPopup();
@@ -2103,9 +2114,10 @@ const Annotator: React.FC<{ bookKey: string; contentInsets: Insets }> = ({
     }
   };
 
-  const toolButtons = getToolbarToolTypes(viewSettings.annotationToolbarItems, canShare)
-    .map(buildToolButton)
-    .filter((button): button is NonNullable<typeof button> => button !== null);
+  const toolButtons = [
+    ...pluginButtons,
+    ...toolbarTypes.map(buildToolButton).filter((button) => button !== null),
+  ];
 
   // The lookup popups never deselect (handleDictionary / handleTranslation /
   // handleProofread only flip popup flags), so a genuine selection is still

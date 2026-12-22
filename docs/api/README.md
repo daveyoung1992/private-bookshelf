@@ -6,6 +6,7 @@
 | --- | --- |
 | 健康检查、能力和会话 | [认证](auth.md) |
 | 书架、章节、配音与个人阅读状态 | [书籍](books.md) |
+| 可用插件和按书注册的操作 | [插件接口](plugins.md) |
 | 整章播放与收听过程 | [播放](playback.md) |
 | 读者合成、音色目录和托管账号 | [音色与合成](voices.md) |
 | 文档导入、预览和清理规则 | [导入](admin-imports.md) |
@@ -24,9 +25,10 @@
 | 403 | `forbidden` |
 | 404 | `not_found` |
 | 409 | `conflict` |
+| 413 | `payload_too_large` |
 | 429 | `too_many_requests` |
 | 503 | `service_unavailable` |
 
-健康检查的降级响应使用独立的状态结构。播放媒体也可能返回空响应体。 [认证](auth.md) · [播放](playback.md)
+[插件接口](plugins.md)的流式操作按各自契约处理终止事件。健康检查的降级响应使用独立的状态结构。播放媒体也可能返回空响应体。 [认证](auth.md) · [播放](playback.md)
 
 新增说明可参考[模板](template.md)。日常变更按[贡献指南](../../CONTRIBUTING.md#5-前后端协作)与实现、测试一并更新。

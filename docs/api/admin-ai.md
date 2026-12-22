@@ -107,16 +107,18 @@ POST、PUT 請求以 `application/json` 傳送，大小上限 64 KiB，服務端
 | `cursor` | 上一頁的 `next_cursor`，base64url 字串，1–96 字元，內含 UTC 毫秒精度時間戳、帳本編號與正的安全整數資料列 id |
 | `month` | `YYYY-MM`（UTC 月份），與 `from`、`to` 互斥 |
 | `from`、`to` | `YYYY-MM-DD` 有效 UTC 日期，包含 from 當日、排除 to 當日，兩者同時提供時 from 須早於 to |
-| `account_id`、`model_id`、`book_id`、`chapter_id`、`job_id` | 非空白字串，最多 512 字元，無控制字元，按原值精確比對 |
+| `account_id`、`model_id`、`book_id`、`chapter_id`、`job_id`、`plugin_id`、`operation` | 非空白字串，最多 512 字元，無控制字元，按原值精確比對 |
 | `book_id_missing` | 字串 `1`，篩選 `book_id IS NULL`，與 `book_id` 互斥 |
-| `source` | `chapter_analysis`、`reading_supplement`、`analysis_unknown`、`connection_test`、`voice_tag_classification` |
+| `source` | `chapter_analysis`、`reading_supplement`、`analysis_unknown`、`connection_test`、`voice_tag_classification`、`plugin` |
 | `status` | `unknown`、`succeeded`、`failed`、`canceled` |
 
 按時間及內部帳本、資料列 id 降序分頁。`calls` 陣列中每筆有字串 `id`（`analysis:<row id>` 或 `request:<row id>`）、ISO 8601 `at`、`account_id`、`model_id`、`source`、`status`。`error` 為淨化後的錯誤碼或 `null`，`job_id`、`book_id`、`chapter_id` 各為字串或 `null`。獨立呼叫無任務、書籍、章節資料，原分析任務刪除後仍可保留對應的用量與 `chapter_id`，`source` 轉為 `analysis_unknown`，`book_id` 為 `null`。歷史分析紀錄的 `status` 為 `unknown`。`input_tokens`、`output_tokens`、`total_tokens` 為非負整數或 `null`，未回報以 `null` 表示（舊分析帳本中零亦視為未回報）。`calls` 為非負整數，等於 1 時 `granularity: call`，其餘為 `aggregate`。`GET /usage/calls/{callId}` 回同一形狀的 `{call}`，不存在、id 格式不符或資料列 id 超出安全整數時回 `404`。
 
+列表及詳情每筆均含 `plugin_id` 和 `operation`。`source=plugin` 時，兩者來自宿主驗證過的插件及操作，插件停用或移除後仍可按原值查詢。舊版獨立呼叫中的非核心來源會轉為 `plugin`，來源名稱中的底線改為短橫線後作為 `plugin_id`，未記錄的 `operation` 為 `null`。非插件呼叫的兩個欄位均為 `null`。
+
 `summary` 有三個各自包含 `input_tokens`、`output_tokens`、`total_tokens`、`calls` 的整數計數物件，按篩選條件合計全部符合的紀錄，與頁次無關。
 
-- `detailed` 為獨立呼叫帳本。
+- `detailed` 為獨立呼叫帳本，包含插件用量。
 - `analysis_batches` 為分析帳本（含批次用量）。
 - `monthly` 為相容的月份帳本，與 `detailed` 可能重疊。只有月份、帳戶、模型篩選或無篩選時提供合計。使用自訂日期或其他細粒度篩選時四個計數皆為零。
 
@@ -131,6 +133,8 @@ POST、PUT 請求以 `application/json` 傳送，大小上限 64 KiB，服務端
       "account_id": "example-ai",
       "model_id": "example-model",
       "source": "connection_test",
+      "plugin_id": null,
+      "operation": null,
       "status": "succeeded",
       "error": null,
       "job_id": null,

@@ -510,7 +510,8 @@ export type AiUsageRow = {
 export type AiUsage = { input_tokens: number; output_tokens: number; total_tokens: number; calls: number };
 export type AiUsageCall = {
   id: string; at: string; account_id: string; model_id: string;
-  source: 'chapter_analysis' | 'reading_supplement' | 'analysis_unknown' | 'connection_test' | 'voice_tag_classification';
+  source: 'chapter_analysis' | 'reading_supplement' | 'analysis_unknown' | 'connection_test' | 'voice_tag_classification' | 'plugin';
+  plugin_id: string | null; operation: string | null;
   status: 'unknown' | 'succeeded' | 'failed' | 'canceled'; error: string | null;
   job_id: string | null; book_id: string | null; chapter_id: string | null;
   input_tokens: number | null; output_tokens: number | null; total_tokens: number | null;

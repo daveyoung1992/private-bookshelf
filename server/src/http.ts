@@ -1,6 +1,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { sendRequestError } from './routes/errors.ts';
 import { bearerToken } from './auth.ts';
+import { createPluginHost } from './plugins/host.ts';
 import { LoginGuard } from './login-guard.ts';
 import { ensureCommon } from './auth/common.ts';
 import { ensureInvitations } from './auth/invitations.ts';
@@ -69,6 +70,7 @@ export function createHandler(ctxBase: Omit<Ctx, "req" | "res" | "url" | "user" 
   ensureCommon(ctxBase.db);
   ensureInvitations(ctxBase.db);
   const loginGuard = new LoginGuard();
+  const plugins = createPluginHost(ctxBase.db, ctxBase.config.plugins);
   return async function handler(req: IncomingMessage, res: ServerResponse): Promise<void> {
     applyCors(req, res, ctxBase.config.corsOrigins);
     if (req.method === "OPTIONS") {
@@ -101,6 +103,11 @@ export function createHandler(ctxBase: Omit<Ctx, "req" | "res" | "url" | "user" 
       if (req.method === "POST" || req.method === "PUT") {
         ctx.body = await readBody(req);
         if (!isLogout) ctx.user = authenticateRequest(ctx);
+      }
+      if (url.pathname === '/api/plugins' || url.pathname.startsWith('/api/plugins/')) {
+        requireUser(ctx);
+        await plugins(ctx);
+        return;
       }
       await route(ctx);
     } catch (error) {

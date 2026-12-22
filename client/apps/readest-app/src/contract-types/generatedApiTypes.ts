@@ -1031,6 +1031,54 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/plugins": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * 列出目前登入帳號可用的插件
+         * @description 只列出本站已啟用且所需能力可用的內建插件。所有響應均禁止快取（no-store）。
+         */
+        get: operations["getPlugins"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/plugins/ask-book/books/{bookId}/chat": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description 書籍 id（URL-encoded） */
+                bookId: components["parameters"]["BookId"];
+            };
+            cookie?: never;
+        };
+        /**
+         * 讀取本人在該書最近 50 輪問答
+         * @description 每次檢查書籍閱讀權限。歷史按帳號和書籍隔離，所有響應均禁止快取（no-store）。
+         */
+        get: operations["getPluginsAskBookBooksByBookIdChat"];
+        put?: never;
+        /**
+         * 依全書內容直接回答，逐行回傳 NDJSON
+         * @description 每次檢查書籍閱讀權限，問答按帳號和書籍隔離。選文只補充上下文，無需確認即可使用全書內容。
+         *     客戶端不可自動重發。所有響應均禁止快取（no-store）。開始串流前的錯誤使用標準 JSON 錯誤格式。
+         */
+        post: operations["postPluginsAskBookBooksByBookIdChat"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/books/{bookId}/playback-sessions": {
         parameters: {
             query?: never;
@@ -3842,6 +3890,15 @@ export interface components {
         } & {
             [key: string]: unknown;
         };
+        /** @description 一行 NDJSON 解碼後的事件。delta 為增量文字，done 或 error 終止串流。 */
+        AskBookChatEvent: {
+            delta: string;
+        } | {
+            /** @constant */
+            done: true;
+        } | {
+            error: string;
+        };
         PositiveSafeInteger: number;
         NonnegativeSafeInteger: number;
         OpenPlaybackInput: {
@@ -5702,7 +5759,7 @@ export interface components {
         /** @description 非空且不得含控制字元，按原值精確比對 */
         UsageFilter: string;
         /** @enum {string} */
-        UsageSource: "chapter_analysis" | "reading_supplement" | "analysis_unknown" | "connection_test" | "voice_tag_classification";
+        UsageSource: "chapter_analysis" | "reading_supplement" | "analysis_unknown" | "connection_test" | "voice_tag_classification" | "plugin";
         /** @enum {string} */
         UsageStatus: "unknown" | "succeeded" | "failed" | "canceled";
         /** @description 冒號後的資料列 id 須為正的安全整數 */
@@ -5714,6 +5771,10 @@ export interface components {
             account_id: string;
             model_id: string;
             source: components["schemas"]["UsageSource"];
+            /** @description 插件 id，非插件呼叫為 null */
+            plugin_id: string | null;
+            /** @description 宿主記錄的插件操作，非插件呼叫或未記錄操作的歷史資料為 null */
+            operation: string | null;
             status: components["schemas"]["UsageStatus"];
             /** @description 淨化後的失敗原因；無原因或歷史分析帳本為 null */
             error: string | null;
@@ -5739,7 +5800,7 @@ export interface components {
             calls: number;
         };
         UsageSummary: {
-            /** @description 獨立呼叫帳本（連線測試、語音標籤分類）合計 */
+            /** @description 獨立呼叫帳本（連線測試、語音標籤分類、插件）合計 */
             detailed: components["schemas"]["UsageTotals"];
             /** @description 分析用量帳本合計，可能為批次紀錄 */
             analysis_batches: components["schemas"]["UsageTotals"];
@@ -7068,6 +7129,33 @@ export interface components {
                 "application/json": components["schemas"]["Ok"];
             };
         };
+        /** @description 路徑編碼或請求內容無效 */
+        AskBookBadRequest: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["Error"];
+            };
+        };
+        /** @description 禁止使用書籍問答。書籍不存在或不可讀統一回 404。 */
+        AskBookForbidden: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["Error"];
+            };
+        };
+        /** @description 書籍問答服務暫不可用 */
+        AskBookUnavailable: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["Error"];
+            };
+        };
         /** @description 登入無效或已失效（authentication_required） */
         PlaybackUnauthorized: {
             headers: {
@@ -8223,6 +8311,7 @@ export interface components {
     };
     requestBodies: never;
     headers: {
+        PluginNoStore: "no-store";
         AcceptRanges: "bytes";
         MediaLength: number;
         MediaCacheControl: "private, no-store, no-transform";
@@ -10247,6 +10336,123 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             404: components["responses"]["NotFound"];
             409: components["responses"]["Conflict"];
+        };
+    };
+    getPlugins: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 可用插件識別碼，無可用插件時為空陣列 */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["PluginNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "plugins": []
+                     *     }
+                     */
+                    "application/json": {
+                        plugins: string[];
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+        };
+    };
+    getPluginsAskBookBooksByBookIdChat: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description 書籍 id（URL-encoded） */
+                bookId: components["parameters"]["BookId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 最近最多 50 輪完整問答，按時間從舊到新排列，無歷史時 turns 為空陣列 */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["PluginNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        turns: {
+                            /** @description 有非空選文時為 `「${selection}」\n${question}`，否則只有問題。兩欄均已去除首尾空白。 */
+                            question: string;
+                            answer: string;
+                        }[];
+                    };
+                };
+            };
+            400: components["responses"]["AskBookBadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["AskBookForbidden"];
+            404: components["responses"]["NotFound"];
+            503: components["responses"]["AskBookUnavailable"];
+        };
+    };
+    postPluginsAskBookBooksByBookIdChat: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description 書籍 id（URL-encoded） */
+                bookId: components["parameters"]["BookId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** @description 問題不可全為空白。去除首尾空白前按 JS string.length 計算，限 1 至 2000 個 UTF-16 碼元。 */
+                    question: string;
+                    /** @description 選文可省略或為空。去除首尾空白前按 JS string.length 計算，限 0 至 4000 個 UTF-16 碼元。 */
+                    selection?: string;
+                };
+            };
+        };
+        responses: {
+            /**
+             * @description UTF-8 NDJSON，每行一個 AskBookChatEvent。依序串接各行 delta。
+             *     完整問答保存後以 {"done":true} 結束，失敗則以 {"error":"…"} 結束。缺少終止行表示傳輸中斷。
+             */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["PluginNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/x-ndjson": components["schemas"]["AskBookChatEvent"];
+                };
+            };
+            400: components["responses"]["AskBookBadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["AskBookForbidden"];
+            404: components["responses"]["NotFound"];
+            /** @description 同一帳號已有提問正在處理，或書籍無可用正文 */
+            409: components["responses"]["Conflict"];
+            413: components["responses"]["BodyTooLarge"];
+            /** @description 提問受到限流 */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            503: components["responses"]["AskBookUnavailable"];
         };
     };
     postBooksByBookIdPlaybackSessions: {
@@ -13548,6 +13754,10 @@ export interface operations {
                 chapter_id?: components["schemas"]["UsageFilter"];
                 job_id?: components["schemas"]["UsageFilter"];
                 source?: components["schemas"]["UsageSource"];
+                /** @description 插件 id，精確比對，包含已移除插件的歷史紀錄 */
+                plugin_id?: components["schemas"]["UsageFilter"];
+                /** @description 宿主記錄的插件操作，精確比對 */
+                operation?: components["schemas"]["UsageFilter"];
                 status?: components["schemas"]["UsageStatus"];
             };
             header?: never;

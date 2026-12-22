@@ -1,0 +1,124 @@
+/api/plugins/ask-book/books/{bookId}/chat:
+  parameters:
+    - $ref: '../../../contract/openapi.yaml#/components/parameters/BookId'
+  get:
+    operationId: getPluginsAskBookBooksByBookIdChat
+    tags: [plugins]
+    summary: 讀取本人在該書最近 50 輪問答
+    description: 每次檢查書籍閱讀權限。歷史按帳號和書籍隔離，所有響應均禁止快取（no-store）。
+    responses:
+      '200':
+        description: 最近最多 50 輪完整問答，按時間從舊到新排列，無歷史時 turns 為空陣列
+        headers:
+          Cache-Control: { $ref: '../../../contract/paths/plugins.yaml#/components/headers/PluginNoStore' }
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [turns]
+              properties:
+                turns:
+                  type: array
+                  maxItems: 50
+                  items:
+                    type: object
+                    additionalProperties: false
+                    required: [question, answer]
+                    properties:
+                      question:
+                        type: string
+                        description: '有非空選文時為 `「${selection}」\n${question}`，否則只有問題。兩欄均已去除首尾空白。'
+                      answer: { type: string }
+      '400': { $ref: '#/components/responses/AskBookBadRequest' }
+      '401': { $ref: '../../../contract/openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/AskBookForbidden' }
+      '404': { $ref: '../../../contract/openapi.yaml#/components/responses/NotFound' }
+      '503': { $ref: '#/components/responses/AskBookUnavailable' }
+  post:
+    operationId: postPluginsAskBookBooksByBookIdChat
+    tags: [plugins]
+    summary: 依全書內容直接回答，逐行回傳 NDJSON
+    description: |
+      每次檢查書籍閱讀權限，問答按帳號和書籍隔離。選文只補充上下文，無需確認即可使用全書內容。
+      客戶端不可自動重發。所有響應均禁止快取（no-store）。開始串流前的錯誤使用標準 JSON 錯誤格式。
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            additionalProperties: false
+            required: [question]
+            properties:
+              question:
+                type: string
+                minLength: 1
+                maxLength: 2000
+                pattern: '\S'
+                description: 問題不可全為空白。去除首尾空白前按 JS string.length 計算，限 1 至 2000 個 UTF-16 碼元。
+              selection:
+                type: string
+                minLength: 0
+                maxLength: 4000
+                description: 選文可省略或為空。去除首尾空白前按 JS string.length 計算，限 0 至 4000 個 UTF-16 碼元。
+    responses:
+      '200':
+        description: |
+          UTF-8 NDJSON，每行一個 AskBookChatEvent。依序串接各行 delta。
+          完整問答保存後以 {"done":true} 結束，失敗則以 {"error":"…"} 結束。缺少終止行表示傳輸中斷。
+        headers:
+          Cache-Control: { $ref: '../../../contract/paths/plugins.yaml#/components/headers/PluginNoStore' }
+        content:
+          application/x-ndjson:
+            schema: { $ref: '#/components/schemas/AskBookChatEvent' }
+      '400': { $ref: '#/components/responses/AskBookBadRequest' }
+      '401': { $ref: '../../../contract/openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '#/components/responses/AskBookForbidden' }
+      '404': { $ref: '../../../contract/openapi.yaml#/components/responses/NotFound' }
+      '409':
+        $ref: '../../../contract/openapi.yaml#/components/responses/Conflict'
+        description: 同一帳號已有提問正在處理，或書籍無可用正文
+      '413': { $ref: '../../../contract/openapi.yaml#/components/responses/BodyTooLarge' }
+      '429':
+        description: 提問受到限流
+        content:
+          application/json:
+            schema: { $ref: '../../../contract/openapi.yaml#/components/schemas/Error' }
+      '503': { $ref: '#/components/responses/AskBookUnavailable' }
+
+components:
+  schemas:
+    AskBookChatEvent:
+      description: 一行 NDJSON 解碼後的事件。delta 為增量文字，done 或 error 終止串流。
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [delta]
+          properties:
+            delta: { type: string }
+        - type: object
+          additionalProperties: false
+          required: [done]
+          properties:
+            done: { type: boolean, const: true }
+        - type: object
+          additionalProperties: false
+          required: [error]
+          properties:
+            error: { type: string }
+  responses:
+    AskBookBadRequest:
+      description: 路徑編碼或請求內容無效
+      content:
+        application/json:
+          schema: { $ref: '../../../contract/openapi.yaml#/components/schemas/Error' }
+    AskBookForbidden:
+      description: 禁止使用書籍問答。書籍不存在或不可讀統一回 404。
+      content:
+        application/json:
+          schema: { $ref: '../../../contract/openapi.yaml#/components/schemas/Error' }
+    AskBookUnavailable:
+      description: 書籍問答服務暫不可用
+      content:
+        application/json:
+          schema: { $ref: '../../../contract/openapi.yaml#/components/schemas/Error' }

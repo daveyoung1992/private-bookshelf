@@ -13,6 +13,8 @@ interface AnnotationPopupProps {
   isVertical: boolean;
   buttons: Array<{
     tooltipText: string;
+    pluginId?: string;
+    label?: string;
     Icon: React.ElementType;
     onClick: () => void;
     disabled?: boolean;
@@ -72,13 +74,15 @@ const AnnotationPopup: React.FC<AnnotationPopupProps> = ({
             )}
             style={{ scrollbarWidth: 'none', msOverflowStyle: 'none' }}
           >
-            {buttons.map((button, index) => {
+            {buttons.map((button) => {
               if (button.visible === false) return null;
               return (
                 <AnnotationToolButton
-                  key={index}
+                  key={button.pluginId ? `plugin:${button.pluginId}` : button.tooltipText}
                   showTooltip={!highlightOptionsVisible}
                   tooltipText={button.tooltipText}
+                  label={button.label}
+                  isVertical={isVertical}
                   Icon={button.Icon}
                   onClick={button.onClick}
                   disabled={button.disabled}

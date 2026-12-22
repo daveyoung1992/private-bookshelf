@@ -61,7 +61,6 @@ type RequestOptions = {
   deferIfThrottled?: boolean;
   minStartIntervalMs?: number;
   timeoutMs?: number;
-
 };
 
 type ChapterOptions = RequestOptions & {
@@ -177,7 +176,10 @@ export function deferAiAccount(accountId: string, until: number): void {
 }
 
 /** Book analysis, connection probes, and interactive requests share the same account start interval. */
-export async function completeAiJson(connection: AiConnection, messages: AiMessage[], signal: AbortSignal, options: RequestOptions = {}) {
+export async function requestAi<T>(connection: AiConnection, messages: AiMessage[], signal: AbortSignal,
+  options: RequestOptions & { stream: false | { maxTokens: number } },
+  readOutput: (response: Response, signal: AbortSignal, reportUsage: (value: unknown) => void) => Promise<T>,
+): Promise<{ output: T; usage: AiUsage }> {
   const configuredInterval = options.minStartIntervalMs ?? Number(process.env.PBS_AI_MIN_START_INTERVAL_MS ?? 1_000);
   const minInterval = Number.isSafeInteger(configuredInterval) && configuredInterval >= 0 ? configuredInterval : 1_000;
   const accountId = connection.accountId;
@@ -199,8 +201,11 @@ export async function completeAiJson(connection: AiConnection, messages: AiMessa
   try {
     const response = await fetch(endpoint, {
       method: 'POST', redirect: 'error', signal: combined,
-      headers: { 'content-type': 'application/json', ...(connection.apiKey ? { authorization: `Bearer ${connection.apiKey}` } : {}) },
-      body: JSON.stringify({ model: connection.modelId, messages, response_format: { type: 'json_object' }, stream: false,
+      headers: { 'content-type': 'application/json', ...(options.stream && { accept: 'text/event-stream' }),
+        ...(connection.apiKey ? { authorization: `Bearer ${connection.apiKey}` } : {}) },
+      body: JSON.stringify({ model: connection.modelId, messages,
+        ...(options.stream ? { stream: true, stream_options: { include_usage: true }, max_tokens: options.stream.maxTokens }
+          : { stream: false, response_format: { type: 'json_object' } }),
         ...(connection.lowEffort && { reasoning_effort: 'low' }) }),
     });
     if (!response.ok) {
@@ -229,19 +234,8 @@ export async function completeAiJson(connection: AiConnection, messages: AiMessa
       }
       throw new AiProviderError(code, retryAt, usage);
     }
-    const payload = await boundedJson(response, combined);
-    usage = usageOf(payload.usage);
-    const choice = Array.isArray(payload.choices) ? asRecord(payload.choices[0]) : null;
-    if (choice?.finish_reason === 'length') throw new AiProviderError('output_limit', undefined, usage);
-    try {
-      if (!choice) throw new AiProviderError('invalid_output');
-      const content = record(choice.message).content;
-      if (typeof content !== 'string') throw new AiProviderError('invalid_output');
-      const json = content.trim().replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/iu, '$1');
-      return { output: record(JSON.parse(json)), usage };
-    } catch {
-      throw new AiProviderError('invalid_output', undefined, usage);
-    }
+    const output = await readOutput(response, combined, (value) => { usage = usageOf(value); });
+    return { output, usage };
   } catch (error) {
     if (signal.aborted) {
       options.onAbortedRequest?.(usage);
@@ -252,6 +246,24 @@ export async function completeAiJson(connection: AiConnection, messages: AiMessa
     }
     throw new AiProviderError(timeout.aborted ? 'timeout' : 'unavailable', undefined, usage);
   }
+}
+
+export async function completeAiJson(connection: AiConnection, messages: AiMessage[], signal: AbortSignal, options: RequestOptions = {}) {
+  return requestAi(connection, messages, signal, { ...options, stream: false }, async (response, combined, reportUsage) => {
+    const payload = await boundedJson(response, combined);
+    reportUsage(payload.usage);
+    const choice = Array.isArray(payload.choices) ? asRecord(payload.choices[0]) : null;
+    if (choice?.finish_reason === 'length') throw new AiProviderError('output_limit');
+    try {
+      if (!choice) throw new AiProviderError('invalid_output');
+      const content = record(choice.message).content;
+      if (typeof content !== 'string') throw new AiProviderError('invalid_output');
+      const json = content.trim().replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/iu, '$1');
+      return record(JSON.parse(json));
+    } catch {
+      throw new AiProviderError('invalid_output');
+    }
+  });
 }
 
 // Keep the previous passage IDs and grouping so existing checkpoints still cover the same text.

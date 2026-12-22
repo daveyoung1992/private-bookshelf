@@ -1,7 +1,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, expect, test, vi } from 'vitest';
 import { AdminTtsUsage } from '@/components/privateBookshelf/AdminTtsUsage';
-import type { PrivateBookshelfApi, TtsUsageAttempt } from '@/services/privateBookshelf';
+import type { AiUsageCall, PrivateBookshelfApi, TtsUsageAttempt } from '@/services/privateBookshelf';
 
 const month = new Date().toISOString().slice(0, 7);
 const id = 'same/id';
@@ -24,7 +24,13 @@ const attempt: TtsUsageAttempt = {
   book_id: 'book', group_id: 'group', started_at: '2026-06-18T09:29:00+08:00', finished_at: null,
   status: 'uncertain', source: 'immediate', budget: 'personal', error: 'timeout',
 };
-function setup(hash = '#tts-usage') {
+const analysis: AiUsageCall = {
+  id: 'analysis:101', at: '2026-06-18T01:29:00Z', account_id: id, model_id: 'model/one',
+  source: 'chapter_analysis', plugin_id: null, operation: null, status: 'succeeded', error: null,
+  job_id: 'job/1', book_id: 'book', chapter_id: 'chapter/1',
+  input_tokens: 12480, output_tokens: 1820, total_tokens: 14300, calls: 4, granularity: 'aggregate',
+};
+function setup(hash = '#tts-usage', call = analysis) {
   const methods = {
     adminAiAccounts: vi.fn(async () => [ai]),
     adminTtsAccounts: vi.fn(async () => ({ accounts: [tts] })),
@@ -36,17 +42,12 @@ function setup(hash = '#tts-usage') {
       next_cursor: query.has('cursor') ? null : 'second', summary: { requests: 2, chars: 990 },
     })),
     adminAiUsageCalls: vi.fn(async (query: URLSearchParams) => ({
-      calls: query.has('cursor') ? [] : [{ id: 'ai/101', at: '2026-06-18T01:29:00Z', account_id: id, model_id: 'model/one',
-        source: 'chapter_analysis', status: 'succeeded', error: null, job_id: 'job/1', book_id: 'book', chapter_id: 'chapter/1',
-        input_tokens: 12480, output_tokens: 1820, total_tokens: 14300, calls: 4, granularity: 'aggregate' }],
+      calls: query.has('cursor') ? [{ ...call, id: 'request:99', model_id: 'model/two' }] : [call],
       summary: { detailed: { input_tokens: 12480, output_tokens: 1820, total_tokens: 14300, calls: 4 },
         analysis_batches: { input_tokens: 0, output_tokens: 0, total_tokens: 0, calls: 0 },
         monthly: { input_tokens: 12480, output_tokens: 1820, total_tokens: 14300, calls: 4 } }, next_cursor: query.has('cursor') ? null : 'ai-next',
     })),
-    adminAiUsageCall: vi.fn(async () => ({ id: 'ai/101', at: '2026-06-18T01:29:00Z', account_id: id, model_id: 'model/one',
-      source: 'chapter_analysis', status: 'succeeded', error: null, job_id: 'job/1', book_id: 'book', chapter_id: 'chapter/1',
-      input_tokens: 12480, output_tokens: 1820, total_tokens: 14300, calls: 4, granularity: 'aggregate' })),
-
+    adminAiUsageCall: vi.fn(async () => call),
   };
   window.history.replaceState(null, '', hash);
   render(<AdminTtsUsage api={methods as unknown as PrivateBookshelfApi} />);
@@ -117,6 +118,7 @@ test('combines full filtered totals, preserves the page on return, clears cursor
   fireEvent.click(await link('返回'));
   await screen.findByText('第 2 页');
   expect(methods.query()['cursor']).toBe('second');
+  expect(methods.adminAiUsageCalls.mock.calls.at(-1)![0].get('cursor')).toBe('ai-next');
   select('状态', 'value:uncertain');
   select('来源', 'value:immediate');
   select('书籍', 'value:');
@@ -131,4 +133,43 @@ test('combines full filtered totals, preserves the page on return, clears cursor
   fireEvent.click(screen.getByText('重置筛选'));
   await screen.findByText('共 6 次调用');
   expect(methods.query()).toEqual({ month, limit: '25' });
+});
+
+test('shows a removed plugin without inventing a legacy operation and clears TTS filters', async () => {
+  const methods = setup('#tts-usage/calls', { ...analysis, id: 'request:88', source: 'plugin',
+    plugin_id: 'sample-retired', operation: null, job_id: null, book_id: null, chapter_id: null });
+  await screen.findByText('共 6 次调用');
+  select('状态', 'value:uncertain');
+  select('来源', 'value:plugin');
+  fireEvent.click(await link('model/one · 插件 · sample-retired · 成功'));
+  expect(Object.fromEntries(methods.adminAiUsageCalls.mock.calls.at(-1)![0])).toEqual({ month, limit: '25', source: 'plugin' });
+  await screen.findByText('未记录');
+  expect(screen.getByText('sample-retired')).toBeTruthy();
+});
+
+test('filters plugin calls by host metadata, paginates AI calls and displays the recorded origin', async () => {
+  const plugin = { ...analysis, id: 'request:101', source: 'plugin' as const, plugin_id: 'sample-alpha',
+    operation: 'POST translate', job_id: null, book_id: null, chapter_id: null, calls: 1, granularity: 'call' as const };
+  const methods = setup('#tts-usage/calls/ai/same%2Fid', plugin);
+  const query = () => Object.fromEntries(methods.adminAiUsageCalls.mock.calls.at(-1)![0]);
+  await link('model/one · 插件 · sample-alpha · POST translate · 成功');
+  select('来源', 'value:plugin');
+  select('状态', 'value:succeeded');
+  fireEvent.change(screen.getByLabelText('插件 ID'), { target: { value: plugin.plugin_id } });
+  fireEvent.change(screen.getByLabelText('操作'), { target: { value: plugin.operation } });
+  fireEvent.click(screen.getByText('筛选插件调用'));
+  const expected = { month, limit: '25', account_id: id, source: 'plugin', status: 'succeeded',
+    plugin_id: plugin.plugin_id, operation: plugin.operation };
+  await waitFor(() => expect(query()).toEqual(expected));
+  fireEvent.click(await link('model/one · 插件 · sample-alpha · POST translate · 成功'));
+  await screen.findByText('调用详情');
+  expect(screen.getByText(plugin.plugin_id)).toBeTruthy();
+  expect(screen.getByText(plugin.operation)).toBeTruthy();
+  fireEvent.click(await link('返回'));
+  fireEvent.click(await screen.findByText('下一页'));
+  await link('model/two · 插件 · sample-alpha · POST translate · 成功');
+  expect(query()).toEqual({ ...expected, cursor: 'ai-next' });
+  select('来源', 'value:connection_test');
+  await waitFor(() => expect(query()).toEqual({ month, limit: '25', account_id: id, source: 'connection_test', status: 'succeeded' }));
+  expect(methods.adminTtsUsage).not.toHaveBeenCalled();
 });

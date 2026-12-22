@@ -9,6 +9,7 @@ import { useTranslation } from '@/hooks/useTranslation';
 import type { FooterBarChildProps } from './types';
 import { getNavigationIcon } from './utils';
 import Button from '@/components/Button';
+import { ReaderPluginButtons } from '@/components/privateBookshelf/ReaderPlugins';
 import PageJumpInput from './PageJumpInput';
 
 const DesktopFooterBar: React.FC<FooterBarChildProps> = ({
@@ -110,6 +111,7 @@ const DesktopFooterBar: React.FC<FooterBarChildProps> = ({
         value={progressValue}
         onChange={(e) => handleProgressChange(parseInt(e.target.value, 10))}
       />
+      <ReaderPluginButtons bookKey={bookKey} />
       <Button
         icon={<FaHeadphones className={viewState?.ttsEnabled ? 'text-blue-500' : ''} />}
         onClick={onSpeakText!}

@@ -22,6 +22,8 @@ tags:
     description: 讀者書架、章節、配音、朗讀計劃（書籍 ACL）
   - name: me
     description: 個人閱讀狀態（進度、reader state）
+  - name: plugins
+    description: 讀者可用的插件與書籍操作
   - name: playback
     description: 整章播放會話、媒體與收聽過程
   - name: tts
@@ -129,6 +131,12 @@ paths:
     $ref: './paths/books.yaml#/~1api~1me~1books~1%7BbookId%7D~1progress'
   /api/me/books/{bookId}/reader-state:
     $ref: './paths/books.yaml#/~1api~1me~1books~1%7BbookId%7D~1reader-state'
+  /api/plugins:
+    $ref: './paths/plugins.yaml#/~1api~1plugins'
+  # BEGIN generated plugin paths
+  /api/plugins/ask-book/books/{bookId}/chat:
+    $ref: '../server/plugins/ask-book/openapi.yaml#/~1api~1plugins~1ask-book~1books~1%7BbookId%7D~1chat'
+  # END generated plugin paths
   /api/books/{bookId}/playback-sessions:
     $ref: './paths/playback.yaml#/~1api~1books~1%7BbookId%7D~1playback-sessions'
   /api/books/{bookId}/listening-processes/{processId}:

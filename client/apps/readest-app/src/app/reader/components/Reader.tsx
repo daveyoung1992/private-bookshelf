@@ -30,6 +30,8 @@ import { Toast } from '@/components/Toast';
 import { getLocale } from '@/utils/misc';
 import { initDayjs } from '@/utils/time';
 import { closeReaderAndNavigateBack } from '@/utils/readerBack';
+import { ReaderPlugins } from '@/components/privateBookshelf/ReaderPlugins';
+import type { ReaderPluginsApi } from '@/services/privateBookshelf/apiReaderPlugins';
 import ReaderContent from './ReaderContent';
 
 /*
@@ -53,7 +55,7 @@ Z-Index Layering Guide:
      • Main reading area or background content.
 */
 
-const Reader: React.FC<{ ids?: string }> = ({ ids }) => {
+const Reader: React.FC<{ ids?: string; plugins?: ReaderPluginsApi }> = ({ ids, plugins }) => {
   const router = useRouter();
   const { appService } = useEnv();
   const { settings } = useSettingsStore();
@@ -158,7 +160,9 @@ const Reader: React.FC<{ ids?: string }> = ({ ids }) => {
       )}
     >
       <Suspense fallback={<div className='full-height'></div>}>
-        <ReaderContent ids={ids} settings={settings} />
+        <ReaderPlugins api={plugins}>
+          <ReaderContent ids={ids} settings={settings} />
+        </ReaderPlugins>
         <AboutWindow />
         <KeyboardShortcutsHelp />
         <ProofreadRulesManager />

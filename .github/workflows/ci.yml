@@ -94,6 +94,8 @@ jobs:
         run: corepack pnpm exec playwright install chromium
       - run: npm ci --ignore-scripts
         working-directory: server
+      - name: Verify plugin discovery and replacement
+        run: node scripts/verify-plugin-portability.mjs --browser
       - name: Build the private Reader profile
         working-directory: client
         run: corepack pnpm build
@@ -109,6 +111,7 @@ jobs:
         run: |
           node tests/e2e/authentication.mjs
           node tests/e2e/reader-host.mjs
+          node tests/e2e/plugins.mjs
           node tests/e2e/shelf-details.mjs
           node tests/e2e/reader-state.mjs
           node tests/e2e/admin-crud.mjs

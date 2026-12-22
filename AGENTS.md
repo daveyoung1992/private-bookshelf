@@ -8,6 +8,8 @@
 
 ## 代码与运行边界
 
+- 插件遵循[插件标准](docs/plugin-standard.md)。所有实例专属的 UI、接口、业务策略、数据适配与测试归入 `server/plugins/<id>/`。宿主、SDK、管理端、构建与 CI 禁止针对任何实例定向适配。能力不足时先修订通用标准并用独立样例验证。增删插件只允许修改插件包和自动生成产物，按[接入指南](docs/plugins.md)验收。
+
 - `server/` 使用 Node.js 24 和 SQLite，持有书库、权限、会话、进度、章节 AI 分析、共享配音和用量。`client/` 是固定版本的 Reader-only fork。三个 vendor 都是普通目录，禁止在 `client/` 内运行 `git submodule`。 [客户端来源](client/PROVENANCE.md)
 - 私有 Web 客户端只连接本站自有 API。协议适配位于 `client/apps/readest-app/src/services/privateBookshelf/`，入口为 `index.moke.tsx`、`reader.moke.tsx` 和 `admin.moke.tsx`。私有 `ReaderHost` 显式注册 `PrivateBookshelfTTSClient`，禁止在模块导入时注册或让私有宿主降级到外部引擎。Foliate 视图依赖须保持动态加载，以免静态预渲染执行自定义元素注册。 [自有协议](client/contract/private-bookshelf.v1.json)
 - 使用 `visibleBooks` / `canRead` 做服务端统一授权，覆盖书列表、详情、正文及文件、封面、分析、共享配音和音频。`/api/tts/speak` 带 `book_id` 时先执行书籍授权。`/api/admin/*` 由 `requireAdmin` 保护，管理写入记录审计，不能绕开读者 ACL。书籍内容变更时使旧分析和派生计划失效，停用时立即停止向读者提供该书。

@@ -1247,6 +1247,8 @@ iframe[data-pbs-companion] {
 @media (max-width: 360px) { .pbs-timer svg { display: none; } }
 @media (prefers-reduced-motion: reduce) { .pbs-player[data-reading] { transition: none; } }
 .pbs-reading-tools { padding-inline: 5%; }
+/* Keep seven 44px targets visible at 320px. Extra tools can scroll. */
+.pbs-reading-tools:has(.pbs-tool-plugin) { padding-inline: clamp(4px, 50% - 154px, 5%); overflow-x: auto; }
 .pbs-reading-tools button { min-width: 44px; flex-direction: column; gap: 2px; overflow: visible; flex-wrap: nowrap; }
 .pbs-reading-tools button svg { flex: none; }
 .pbs-reading-tools button::after { font: 500 11px/1.15 system-ui; white-space: nowrap; }
@@ -1256,6 +1258,8 @@ iframe[data-pbs-companion] {
 .pbs-reading-tools .pbs-tool-progress::after { content: '进度'; }
 .pbs-reading-tools .pbs-tool-font::after { content: '排版'; }
 .pbs-reading-tools .pbs-tool-tts::after { content: '听书'; }
+/* A plugin ID may also be the name of a built-in tool. Its label is rendered by React. */
+.pbs-reading-tools .pbs-tool-plugin::after { content: none; }
 .pbs-reading-tools button:has(.text-blue-500) { color: #218365; }
 .pbs-reading-tools .text-blue-500 { color: inherit; }
 .tts-scrubber:disabled {

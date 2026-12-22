@@ -80,6 +80,14 @@
       - name: source
         in: query
         schema: { $ref: '#/components/schemas/UsageSource' }
+      - name: plugin_id
+        in: query
+        description: 插件 id，精確比對，包含已移除插件的歷史紀錄
+        schema: { $ref: '#/components/schemas/UsageFilter' }
+      - name: operation
+        in: query
+        description: 宿主記錄的插件操作，精確比對
+        schema: { $ref: '#/components/schemas/UsageFilter' }
       - name: status
         in: query
         schema: { $ref: '#/components/schemas/UsageStatus' }
@@ -735,19 +743,21 @@ components:
       description: 冒號後的資料列 id 須為正的安全整數
     UsageSource:
       type: string
-      enum: [chapter_analysis, reading_supplement, analysis_unknown, connection_test, voice_tag_classification]
+      enum: [chapter_analysis, reading_supplement, analysis_unknown, connection_test, voice_tag_classification, plugin]
     UsageStatus:
       type: string
       enum: [unknown, succeeded, failed, canceled]
     UsageCall:
       type: object
-      required: [id, at, account_id, model_id, source, status, error, job_id, book_id, chapter_id, input_tokens, output_tokens, total_tokens, calls, granularity]
+      required: [id, at, account_id, model_id, source, plugin_id, operation, status, error, job_id, book_id, chapter_id, input_tokens, output_tokens, total_tokens, calls, granularity]
       properties:
         id: { $ref: '#/components/schemas/UsageCallId' }
         at: { type: string, format: date-time }
         account_id: { type: string }
         model_id: { type: string }
         source: { $ref: '#/components/schemas/UsageSource' }
+        plugin_id: { type: [string, 'null'], description: 插件 id，非插件呼叫為 null }
+        operation: { type: [string, 'null'], description: 宿主記錄的插件操作，非插件呼叫或未記錄操作的歷史資料為 null }
         status: { $ref: '#/components/schemas/UsageStatus' }
         error: { type: [string, 'null'], description: 淨化後的失敗原因；無原因或歷史分析帳本為 null }
         job_id: { type: [string, 'null'] }
@@ -772,7 +782,7 @@ components:
       properties:
         detailed:
           $ref: '#/components/schemas/UsageTotals'
-          description: 獨立呼叫帳本（連線測試、語音標籤分類）合計
+          description: 獨立呼叫帳本（連線測試、語音標籤分類、插件）合計
         analysis_batches:
           $ref: '#/components/schemas/UsageTotals'
           description: 分析用量帳本合計，可能為批次紀錄

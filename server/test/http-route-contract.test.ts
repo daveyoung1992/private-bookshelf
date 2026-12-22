@@ -4,6 +4,7 @@ import test from 'node:test';
 import { checkJson, documents, entry, main, operationBody, resolve } from './openapi.ts';
 import { auth, jsonBody, startTestServer } from './helpers.ts';
 import { expectStatus, playbackFixture } from './playback-fixture.ts';
+import { bundled } from '../src/plugins/host.ts';
 import { FORMAT_CONTENT_TYPE } from '../src/tts/formats.ts';
 
 const root = new URL('../../contract/', import.meta.url);
@@ -112,11 +113,13 @@ test('quality inventory lists detail ids only where the service supports them', 
 
 const inventoryPaths = new Set(routes.map(route => route.path));
 const inventoryOperations = new Set(routes.map(route => `${route.method} ${route.path}`));
+// The host still dispatches the generic route when no plugin is bundled.
 const samplePaths = [...inventoryPaths].map(path => path.replace(/\{[^}]+\}/g, '1'));
+samplePaths.push('/api/plugins/sample/books/1/item');
 
 function checkRouteSource(source: string, file: string) {
   for (const [, path] of source.matchAll(/['"`](\/api\/[\w./:-]+)['"`]/g)) {
-    const listed = path.endsWith('/') ? routes.some(route => route.path.startsWith(path)) : inventoryPaths.has(path);
+    const listed = path.endsWith('/') ? samplePaths.some(sample => sample.startsWith(path)) : inventoryPaths.has(path);
     assert.ok(listed, `${file}: unlisted path ${path}`);
   }
   // Preserve prefix checks and also check the literal branches of anchored regex routes.
@@ -127,7 +130,7 @@ function checkRouteSource(source: string, file: string) {
   for (const [, pattern] of source.matchAll(/\/(\^\\\/api\\\/[^\n]*?\$)\//g)) {
     const matcher = new RegExp(pattern);
     const matchingPaths = samplePaths.filter(path => matcher.test(path));
-    const segments = pattern.replace(/\[[^\]]*\]|\\[dDsSwW]/g, '').match(/[\w-]+/g) ?? [];
+    const segments = pattern.replace(/\[[^\]]*\]|\\[dDsSwW]|\{\d+,?\d*\}/g, '').match(/[\w-]+/g) ?? [];
     assert.ok(matchingPaths.length, `${file}: no inventory path matches /${pattern}/`);
     for (const segment of segments) {
       assert.ok(matchingPaths.some(path => path.split('/').includes(segment)), `${file}: unlisted segment ${segment} in /${pattern}/`);
@@ -155,11 +158,31 @@ function checkRouteSource(source: string, file: string) {
   }
 }
 
+test('registered book plugin operations exactly match the inventory', () => {
+  const registered = bundled.flatMap(plugin => {
+    assert.match(plugin.id, /^[a-z][a-z0-9-]{0,63}$/);
+    return plugin.routes.map(key => {
+      assert.match(key, /^(GET|POST) [a-z][a-z0-9-]{0,63}$/);
+      const [method, action] = key.split(' ');
+      return `${method} /api/plugins/${plugin.id}/books/{bookId}/${action}`;
+    });
+  });
+  assert.equal(new Set(bundled.map(plugin => plugin.id)).size, bundled.length);
+  const listed = routes.filter(r => r.path.startsWith('/api/plugins/'));
+  for (const { path, method, access } of listed) {
+    const id = path.split('/')[3];
+    const source = new URL(`../server/plugins/${id}/openapi.yaml`, root);
+    assert.equal(access, 'Bearer+ACL');
+    assert.equal(resolve(main.paths[path].$ref, entry), documents.get(source.href)?.[path], `${method} ${path}`);
+  }
+  assert.deepEqual(registered.sort(), listed.map(r => `${r.method} ${r.path}`).sort());
+});
+
 test('static API routes are listed in the inventory', () => {
   const serverSource = new URL('../src/', import.meta.url);
   const routeFiles = readdirSync(new URL('routes/', serverSource), { recursive: true })
     .filter(file => file.endsWith('.ts')).map(file => `routes/${file}`);
-  for (const file of ['http.ts', ...routeFiles]) {
+  for (const file of ['http.ts', 'plugins/host.ts', ...routeFiles]) {
     checkRouteSource(readFileSync(new URL(file, serverSource), 'utf8'), file);
   }
 });
@@ -270,6 +293,24 @@ test('degraded health reports status and version without a standard JSON error',
   assert.deepEqual(await degraded.json(), { status: 'degraded', api_version });
 });
 
+test('plugin discovery rejects anonymous requests and disabled operations return 404', async t => {
+  const app = await startTestServer({ PBS_PLUGINS: '' });
+  t.after(() => app.close());
+  const token = await app.login('guest', 'dev-password');
+  await documentedResponse('GET', '/api/plugins', await app.request('/api/plugins'), 401);
+  const plugins = await documentedResponse('GET', '/api/plugins', await app.request('/api/plugins', auth(token)), 200);
+  assert.equal(plugins.headers.get('cache-control'), 'no-store');
+  assert.deepEqual(await plugins.json(), { plugins: [] });
+  const { books } = await (await app.request('/api/books', auth(token))).json();
+  for (const { method, path } of routes.filter(r => r.path.startsWith('/api/plugins/'))) {
+    const url = path.replace('{bookId}', encodeURIComponent(books[0].id));
+    const init = method === 'POST' ? jsonBody({}) : { method };
+    const response = await app.request(url, auth(token, init));
+    assert.equal(response.status, 404, `${method} ${path}`);
+    assert.equal(response.headers.get('cache-control'), 'no-store');
+  }
+});
+
 test('reader book routes dispatch with the documented method on an accessible book', async t => {
   const app = await startTestServer();
   t.after(() => app.close());
@@ -277,7 +318,7 @@ test('reader book routes dispatch with the documented method on an accessible bo
   const shelf = await app.request('/api/books', auth(token));
   const { books } = await shelf.json();
   assert.ok(books[0]?.id);
-  for (const { path, method } of routes.filter(r => r.path.includes('/books/{bookId}') && !r.path.startsWith('/api/admin/'))) {
+  for (const { path, method } of routes.filter(r => /^\/api\/(?:me\/)?books\/\{bookId\}/.test(r.path))) {
     const url = path.replace('{bookId}', encodeURIComponent(books[0].id)).replace('{ordinal}', '1').replace('{processId}', 'missing');
     // Empty input exercises validation without scheduling synthesis or changing reader state.
     const init = method === 'POST' || method === 'PUT' ? jsonBody({}, { method }) : { method };

@@ -221,8 +221,10 @@ const HeaderBar: React.FC<HeaderBarProps> = ({
             : `${insets.top}px`,
         }}
         onFocus={() => !appService?.isMobile && setHoveredBookKey(bookKey)}
-        onMouseLeave={(e) => {
-          if (!appService?.isMobile && isMouseOutsideHeader(e.clientX, e.clientY)) {
+        onPointerLeave={(e) => {
+          // A tap on a footer action can synthesize mouseleave on the header
+          // before click. Only a hovering mouse should hide both toolbars.
+          if (e.pointerType === 'mouse' && !appService?.isMobile && isMouseOutsideHeader(e.clientX, e.clientY)) {
             setHoveredBookKey('');
           }
         }}

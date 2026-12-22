@@ -61,7 +61,9 @@ function ReaderStatus({ message, action, actionLabel }: { message: string; actio
 }
 
 export default function ReaderHost({ bookId }: { bookId?: string } = {}) {
-  const [hash, setHash] = useState('');
+  const [reader, setReader] = useState<{
+    hash: string; bookId: string; plugins: ReturnType<PrivateBookshelfApi['readerPlugins']>;
+  }>();
   const [error, setError] = useState('');
   const [stage, setStage] = useState('正在打开书籍…');
   const [speechStatus, setSpeechStatus] = useState('');
@@ -72,7 +74,7 @@ export default function ReaderHost({ bookId }: { bookId?: string } = {}) {
   const reopen = () => setAttempt(value => value + 1);
 
   useEffect(() => {
-    setHash('');
+    setReader(undefined);
     setError('');
     setStage('正在打开书籍…');
     setSpeechStatus('');
@@ -131,7 +133,7 @@ export default function ReaderHost({ bookId }: { bookId?: string } = {}) {
       if (locked) {
         forgetRecentFile();
         clearBook();
-        setHash('');
+        setReader(undefined);
         if (historyHidden) setHistoryStatus({ message });
       }
       setError(message);
@@ -240,7 +242,7 @@ export default function ReaderHost({ bookId }: { bookId?: string } = {}) {
       privateReaderBooks.set(readerHash, opened);
       const library = useLibraryStore.getState();
       if (library.libraryLoaded) library.setLibrary([book]);
-      setHash(readerHash);
+      setReader({ hash: readerHash, bookId: id, plugins: api.readerPlugins(id) });
 
       if (matched) return;
       setAnchorStatus('正在核对书签和朗读所用的正文。');
@@ -335,7 +337,7 @@ export default function ReaderHost({ bookId }: { bookId?: string } = {}) {
         const usable = entryKeys().some(key => reader.getViewState(key)?.inited && reader.getView(key)?.isConnected);
         if (!entry?.contentVersion || !currentVersion || !usable) {
           clearBook();
-          setHash('');
+          setReader(undefined);
           setAttempt(value => value + 1);
           return;
         }
@@ -359,7 +361,7 @@ export default function ReaderHost({ bookId }: { bookId?: string } = {}) {
       }
       conceal();
       clearBook();
-      setHash('');
+      setReader(undefined);
       setAttempt(value => value + 1);
     };
     const failOpen = (event: Event) => {
@@ -420,9 +422,9 @@ export default function ReaderHost({ bookId }: { bookId?: string } = {}) {
 
   return <>
     <style>{`html[data-pbs-history-hidden] body > :not([data-pbs-history-status]) { opacity: 0 !important; pointer-events: none !important; }`}</style>
-    {hash ? <EnvProvider>
+    {reader && (!bookId || reader.bookId === bookId) ? <EnvProvider>
       <Providers>
-        <Reader ids={hash} />
+        <Reader ids={reader.hash} plugins={historyStatus ? undefined : reader.plugins} />
         {(error || speechStatus || anchorStatus) && <div className='alert fixed bottom-4 left-4 z-50 w-auto'>
           {error && <p role='status'>{error}</p>}
           {anchorStatus && <p role='status'>{anchorStatus}</p>}

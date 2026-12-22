@@ -1,0 +1,62 @@
+/api/plugins/portability-probe/books/{bookId}/inspect:
+  parameters:
+    - $ref: '../../../contract/openapi.yaml#/components/parameters/BookId'
+  get:
+    operationId: getPluginsPortabilityProbeBooksByBookIdInspect
+    tags: [plugins]
+    summary: 讀取本人在該書最近兩筆記錄
+    responses:
+      '200':
+        description: 書名與按時間從舊到新排列的記錄
+        headers:
+          Cache-Control: { $ref: '../../../contract/paths/plugins.yaml#/components/headers/PluginNoStore' }
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [title, records]
+              properties:
+                title: { type: string }
+                records:
+                  type: array
+                  maxItems: 2
+                  items:
+                    type: object
+                    additionalProperties: false
+                    required: [value]
+                    properties:
+                      value: { type: string }
+      '401': { $ref: '../../../contract/openapi.yaml#/components/responses/Unauthorized' }
+      '404': { $ref: '../../../contract/openapi.yaml#/components/responses/NotFound' }
+
+/api/plugins/portability-probe/books/{bookId}/save:
+  parameters:
+    - $ref: '../../../contract/openapi.yaml#/components/parameters/BookId'
+  post:
+    operationId: postPluginsPortabilityProbeBooksByBookIdSave
+    tags: [plugins]
+    summary: 儲存本人在該書的一筆記錄
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [value]
+            properties:
+              value: { type: string }
+    responses:
+      '200':
+        description: 記錄已儲存
+        headers:
+          Cache-Control: { $ref: '../../../contract/paths/plugins.yaml#/components/headers/PluginNoStore' }
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [saved]
+              properties:
+                saved: { type: boolean, const: true }
+      '401': { $ref: '../../../contract/openapi.yaml#/components/responses/Unauthorized' }
+      '404': { $ref: '../../../contract/openapi.yaml#/components/responses/NotFound' }
+      '413': { $ref: '../../../contract/openapi.yaml#/components/responses/BodyTooLarge' }

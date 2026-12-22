@@ -12,6 +12,7 @@ import {
 } from './turnGestureArena';
 
 let lastClickTime = 0;
+let pendingSingleClick: ReturnType<typeof setTimeout> | undefined;
 let longHoldTimeout: ReturnType<typeof setTimeout> | null = null;
 let isMouseDown = false;
 interface NativeTurnHost extends HTMLElement {
@@ -433,6 +434,9 @@ export const handleClick = (
   const now = Date.now();
   if (consumeSuppressedDomClick(bookKey, event, now)) return;
 
+  // A delayed timer can run after the double-tap selection is already visible.
+  // Cancel the previous tap explicitly, even when both events share a timestamp.
+  clearTimeout(pendingSingleClick);
   if (!doubleClickDisabled.current && now - lastClickTime < DOUBLE_CLICK_INTERVAL_THRESHOLD_MS) {
     lastClickTime = now;
     window.postMessage(
@@ -547,11 +551,7 @@ export const handleClick = (
     );
   };
   if (!doubleClickDisabled.current) {
-    setTimeout(() => {
-      if (Date.now() - lastClickTime >= DOUBLE_CLICK_INTERVAL_THRESHOLD_MS) {
-        postSingleClick();
-      }
-    }, DOUBLE_CLICK_INTERVAL_THRESHOLD_MS);
+    pendingSingleClick = setTimeout(postSingleClick, DOUBLE_CLICK_INTERVAL_THRESHOLD_MS);
   } else {
     // Mouse clicks remain synchronous. A touch-synthesized click waits one
     // task so the parent realm can publish a native captured-turn claim.

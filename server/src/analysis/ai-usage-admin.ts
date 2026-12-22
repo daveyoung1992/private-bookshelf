@@ -12,6 +12,8 @@ type UsageCall = {
   account_id: string;
   model_id: string;
   source: typeof sources[number];
+  plugin_id: string | null;
+  operation: string | null;
   status: typeof statuses[number];
   error: string | null;
   job_id: string | null;
@@ -32,20 +34,21 @@ const ledger = `WITH usage AS (
   SELECT 0 AS ledger, a.id AS row_id, a.at, a.account_id, a.model_id, a.calls,
     CASE WHEN j.id IS NOT NULL THEN 'chapter_analysis' WHEN s.id IS NOT NULL THEN 'reading_supplement'
       ELSE 'analysis_unknown' END AS source,
-    'unknown' AS status, NULL AS error, a.job_id, coalesce(j.book_id, s.book_id) AS book_id, a.chapter_id,
+    NULL AS plugin_id, NULL AS operation, 'unknown' AS status, NULL AS error,
+    a.job_id, coalesce(j.book_id, s.book_id) AS book_id, a.chapter_id,
     a.input_tokens, a.output_tokens, a.total_tokens,
     a.input_tokens > 0 AS input_reported, a.output_tokens > 0 AS output_reported, a.total_tokens > 0 AS total_reported
   FROM ai_analysis_usage a
   LEFT JOIN ai_analysis_jobs j ON j.id = a.job_id
   LEFT JOIN tts_reading_jobs s ON s.id = a.job_id
   UNION ALL
-  SELECT 1, id, at, account_id, model_id, 1, source, status, error, NULL, NULL, NULL,
+  SELECT 1, id, at, account_id, model_id, 1, source, plugin_id, operation, status, error, NULL, NULL, NULL,
     input_tokens, output_tokens, total_tokens, input_reported, output_reported, total_reported
   FROM ai_usage_calls
 )`;
 
 const callsProjection = `SELECT (CASE ledger WHEN 0 THEN 'analysis:' ELSE 'request:' END) || row_id AS id,
-  ledger, row_id, at, account_id, model_id, source, status, error, job_id, book_id, chapter_id,
+  ledger, row_id, at, account_id, model_id, source, plugin_id, operation, status, error, job_id, book_id, chapter_id,
   CASE WHEN input_reported THEN input_tokens END AS input_tokens,
   CASE WHEN output_reported THEN output_tokens END AS output_tokens,
   CASE WHEN total_reported THEN total_tokens END AS total_tokens,
@@ -110,7 +113,8 @@ export function listAiUsageCalls(db: DatabaseSync, params: URLSearchParams) {
   const monthlyPredicates: string[] = [];
   const monthlyValues: string[] = [];
   let includeMonthly = from === null && to === null;
-  for (const field of ['account_id', 'model_id', 'book_id', 'chapter_id', 'job_id', 'source', 'status'] as const) {
+  const fields = ['account_id', 'model_id', 'book_id', 'chapter_id', 'job_id', 'source', 'plugin_id', 'operation', 'status'] as const;
+  for (const field of fields) {
     const value = params.get(field);
     if (value === null) continue;
     if (!value.trim() || value.length > 512 || /[\u0000-\u001f\u007f]/u.test(value) ||

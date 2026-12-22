@@ -1,6 +1,6 @@
 # API 端點清單
 
-> 共 **205 個端點**（同一路徑不同 method 分開計）。
+> 共 **208 個端點**（同一路徑不同 method 分開計）。
 > 認證欄：`公開` 無需 token；`公開*` 登入、刷新、登出或公開流程無需有效 access token，按用途辦理的本人操作須核驗 Bearer（見 auth 契約）；
 > `Bearer` 需有效 access token；`Bearer+ACL` 另經書籍 ACL（不可讀回 404）；
 > `admin` 需 Bearer 且 role=admin。
@@ -73,6 +73,14 @@
 | PUT | `/api/me/books/{bookId}/progress` | Bearer+ACL | 保存個人閱讀進度 | 已契約化 |
 | GET | `/api/me/books/{bookId}/reader-state` | Bearer+ACL | 個人 reader state | 已契約化 |
 | PUT | `/api/me/books/{bookId}/reader-state` | Bearer+ACL | 更新 reader state delta | 已契約化 |
+
+## plugins（3）
+
+| Method | 路徑 | 認證 | 用途 | 契約狀態 |
+|---|---|---|---|---|
+| GET | `/api/plugins` | Bearer | 列出目前帳號可用的插件 | 已契約化 |
+| GET | `/api/plugins/ask-book/books/{bookId}/chat` | Bearer+ACL | 讀取本人在該書最近 50 輪問答 | 已契約化 |
+| POST | `/api/plugins/ask-book/books/{bookId}/chat` | Bearer+ACL | 依全書內容直接回答，逐行回傳 NDJSON | 已契約化 |
 
 ## playback（10）
 

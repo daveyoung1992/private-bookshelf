@@ -13,6 +13,7 @@ import { useTranslation } from '@/hooks/useTranslation';
 import { useSidebarStore } from '@/store/sidebarStore';
 import { useResponsiveSize } from '@/hooks/useResponsiveSize';
 import Button from '@/components/Button';
+import { ReaderPluginButtons } from '@/components/privateBookshelf/ReaderPlugins';
 import { isPrivateReader } from '@/services/privateBookshelf/readerHost';
 import { Insets } from '@/types/misc';
 
@@ -65,8 +66,7 @@ export const NavigationBar: React.FC<NavigationBarProps> = ({
           onClick={() => onSetActionTab('toc')}
         />
       )}
-      {/* In-book order is 目录/人物/配色/排版/听书 everywhere (detail and
-          reader share one bar; items must not swap places between scopes). */}
+      {/* Keep the shared book tools in the same relative order as the detail page. */}
       {isPrivateReader && (
         <Button
           label='人物'
@@ -75,6 +75,7 @@ export const NavigationBar: React.FC<NavigationBarProps> = ({
           onClick={() => setPeopleOpen(true)}
         />
       )}
+      <ReaderPluginButtons bookKey={bookKey} mobile />
       <Button
         label={_('Color')}
         icon={<ColorIcon className={clsx(actionTab === 'color' && 'text-blue-500')} />}

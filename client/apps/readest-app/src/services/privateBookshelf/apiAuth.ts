@@ -120,9 +120,9 @@ export class ApiAuth {
     }
     let session: Session | null = null;
     const url = apiUrl(this.host, path, query);
-    const authWrite = !isSafeToRetry(init.method, path) &&
-      /^\/api\/(?:auth|account|admin\/(?:auth|invitations|users))(?:\/|$)/.test(path);
-    if (authWrite && authenticated) {
+    const singleAttemptWrite = !isSafeToRetry(init.method, path) &&
+      /^\/api\/(?:auth|account|plugins|admin\/(?:auth|invitations|users))(?:\/|$)/.test(path);
+    if (singleAttemptWrite && authenticated) {
       const current = this.getSession();
       if (current?.accessExpiresAt && current.accessExpiresAt < Date.now() + 5000 && !await this.refresh(current)) {
         throw new ApiError(401, '请重新登录');
@@ -133,6 +133,7 @@ export class ApiAuth {
     const send = async (): Promise<Response> => {
       session = authenticated ? this.getSession() : null;
       if (authenticated && !session && (this.loginId || this.stored ||
+        path === '/api/plugins' || path.startsWith('/api/plugins/') ||
         path === '/api/admin/tts/tags' || path === '/api/admin/tts/tags/bindings')) {
         throw new ApiError(401, '请重新登录');
       }
@@ -162,8 +163,8 @@ export class ApiAuth {
 
     if (response.status === 401 && authenticated && !retried && session) {
       const refreshed = await this.refresh(session);
-      // A one-time challenge or account change must never be resubmitted on rotation.
-      if (refreshed && !authWrite) return this.request<T>(path, init, authenticated, true, query, decode);
+      // Never replay a challenge, account change or billable plugin request on rotation.
+      if (refreshed && !singleAttemptWrite) return this.request<T>(path, init, authenticated, true, query, decode);
     }
     if (!response.ok) {
       // Server errors are deliberately generic; never surface upstream detail.

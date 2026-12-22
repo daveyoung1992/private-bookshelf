@@ -22,6 +22,7 @@
     ],
     "paths": {
       "@/*": ["./src/*"],
+      "@reader-plugins": ["./build/reader-plugins/registry.ts"],
       "@/components/ui/*": ["./src/components/primitives/*"],
       "@pdfjs/*": ["./public/vendor/pdfjs/*"],
       "@simplecc/*": ["./public/vendor/simplecc/*"],
@@ -34,6 +35,8 @@
     "next-env.d.ts",
     "src/**/*.ts",
     "src/**/*.tsx",
+    "build/reader-plugins/**/*.ts",
+    "build/reader-plugins/**/*.tsx",
     "raw-loader.d.ts",
     ".next/types/**/*.ts"
   ],

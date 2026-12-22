@@ -1,0 +1,8 @@
+{
+  "id": "portability-probe",
+  "name": "Portability probe",
+  "apiVersion": 1,
+  "permissions": ["storage"],
+  "ui": ["toolbar"],
+  "routes": ["GET inspect", "POST save"]
+}

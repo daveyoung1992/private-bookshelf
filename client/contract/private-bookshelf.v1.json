@@ -8,6 +8,17 @@
     "shelf": "/readest/index.html",
     "upstreamReader": "/readest/reader.html"
   },
+  "readerPlugins": {
+    "list": "GET /api/plugins",
+    "scope": "Intersect available IDs with bundled panels. Restrict actions, selection and requests to the manifest, current user and readable book. Cancel pending requests when the account, book or panel changes.",
+    "privacy": "No token or arbitrary URL access for plugins. No persistent browser storage of private content. Never replay POST, including after auth refresh.",
+    "bundledOperations": {
+      "ask-book": [
+        "GET /api/plugins/ask-book/books/{bookId}/chat",
+        "POST /api/plugins/ask-book/books/{bookId}/chat"
+      ]
+    }
+  },
   "taskBoard": {
     "endpoint": "GET /api/admin/tasks/books",
     "adminOnly": true,

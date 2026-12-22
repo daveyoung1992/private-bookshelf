@@ -22,8 +22,8 @@
     "lint": "pnpm --filter @readest/readest-app lint",
     "format": "biome format --write .",
     "format:check": "biome format .",
-    "gen:api-types": "openapi-typescript ../contract/openapi.yaml -o apps/readest-app/src/contract-types/generatedApiTypes.ts",
-    "check:api-types": "openapi-typescript ../contract/openapi.yaml | diff -u apps/readest-app/src/contract-types/generatedApiTypes.ts -"
+    "gen:api-types": "node ../scripts/plugin-contracts.mjs",
+    "check:api-types": "node ../scripts/plugin-contracts.mjs --check"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.4.9",

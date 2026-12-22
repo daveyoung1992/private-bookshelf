@@ -4,13 +4,15 @@ import { useEnv } from '@/context/EnvContext';
 
 interface ButtonProps {
   icon: React.ReactNode;
-  onClick: () => void;
+  onClick: React.MouseEventHandler<HTMLButtonElement>;
+  onPointerDown?: React.PointerEventHandler<HTMLButtonElement>;
+  onPointerCancel?: React.PointerEventHandler<HTMLButtonElement>;
   disabled?: boolean;
   label?: string;
   className?: string;
 }
 
-const Button: React.FC<ButtonProps> = ({ icon, onClick, disabled = false, label, className }) => {
+const Button: React.FC<ButtonProps> = ({ icon, onClick, onPointerDown, onPointerCancel, disabled = false, label, className }) => {
   const { appService } = useEnv();
   return (
     <button
@@ -26,6 +28,8 @@ const Button: React.FC<ButtonProps> = ({ icon, onClick, disabled = false, label,
       title={label}
       aria-label={label}
       onClick={disabled ? undefined : onClick}
+      onPointerDown={disabled ? undefined : onPointerDown}
+      onPointerCancel={onPointerCancel}
     >
       {icon}
     </button>

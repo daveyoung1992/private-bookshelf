@@ -2,11 +2,15 @@ import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
 import { Ajv2020 } from 'ajv/dist/2020.js';
 import { parse } from 'yaml';
+import { discoverPlugins } from '../src/plugins/discovery.ts';
 
 const root = new URL('../../contract/', import.meta.url);
 export const entry = new URL('openapi.yaml', root).href;
-const files = ['openapi.yaml', ...readdirSync(new URL('paths/', root))
-  .filter(name => name.endsWith('.yaml')).map(name => `paths/${name}`)];
+const files = [
+  'openapi.yaml',
+  ...readdirSync(new URL('paths/', root)).filter(name => name.endsWith('.yaml')).map(name => `paths/${name}`),
+  ...discoverPlugins().filter(plugin => plugin.routes.length).map(plugin => `../server/plugins/${plugin.id}/openapi.yaml`),
+];
 export const documents = new Map(files.map(file => {
   const url = new URL(file, root);
   return [url.href, parse(readFileSync(url, 'utf8'))];

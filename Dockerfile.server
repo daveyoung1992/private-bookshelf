@@ -6,6 +6,7 @@ WORKDIR /app/server
 COPY server/package*.json ./
 RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund
 COPY server/src/ ./src/
+COPY server/plugins/ ./plugins/
 COPY server/scripts/ ./scripts/
 COPY server/vendor/ ./vendor/
 COPY client/vendor/foliate-js/mobi.js client/vendor/foliate-js/LICENSE /app/client/vendor/foliate-js/

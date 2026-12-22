@@ -1,0 +1,31 @@
+/api/plugins:
+  get:
+    operationId: getPlugins
+    tags: [plugins]
+    summary: 列出目前登入帳號可用的插件
+    description: |
+      只列出本站已啟用且所需能力可用的內建插件。所有響應均禁止快取（no-store）。
+    responses:
+      '200':
+        description: 可用插件識別碼，無可用插件時為空陣列
+        headers:
+          Cache-Control: { $ref: '#/components/headers/PluginNoStore' }
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [plugins]
+              properties:
+                plugins:
+                  type: array
+                  uniqueItems: true
+                  items: { type: string, pattern: '^[a-z][a-z0-9-]{0,63}$' }
+            example: { plugins: [] }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+
+components:
+  headers:
+    PluginNoStore:
+      required: true
+      schema: { type: string, const: no-store }

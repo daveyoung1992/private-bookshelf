@@ -44,6 +44,8 @@ corepack pnpm start
 
 使用 HTTPS 同源提供 `/readest/` 和 `/api/`，配置独立管理员密码、持久数据库、托管语音账号和 `PBS_SOURCE_URL`。跨源开发时，`PBS_CORS_ORIGINS` 只接受精确的 HTTP(S) origin。客户端通过 `Authorization: Bearer` 使用会话。实际站点配置、供应商凭据、备份和运行数据保存在仓库外。 [部署、备份及恢复](docs/deployment.md)
 
+阅读器支持[官方插件](docs/plugins.md)。按[插件标准](docs/plugin-standard.md)添加独立功能包，启用前核对各包声明的数据权限、外送范围和使用费用。
+
 阅读器接线和供应商边界见[设计说明](docs/design.md)。服务端与客户端通过[自有协议](client/contract/private-bookshelf.v1.json)交互。`GET /api/health` 是公开存活探针，`GET /api/capabilities` 提供能力和源码入口。书籍、章节、音频及进度接口要校验当前账号对该书的权限，管理接口还要求管理员身份。
 
 ## 许可证与源码

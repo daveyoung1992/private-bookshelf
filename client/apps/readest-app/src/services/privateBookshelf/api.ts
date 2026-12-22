@@ -16,6 +16,7 @@ import { createAdminVoicesApi, type AdminVoicesApi } from './apiAdminVoices';
 import { ApiAuth, type ApiClientOptions } from './apiAuth';
 import { PlaybackApi, type PlaybackActivityInput, type PlaybackSessionCreateInput } from './apiPlayback';
 import { createReaderApi, type ReaderApi } from './apiReader';
+import { createReaderPluginsApi } from './apiReaderPlugins';
 import type { Request } from './apiRequest';
 import type { AdminPreviewAudio } from './apiTransport';
 import { TtsApi, type SpeakBookCastInput } from './apiTts';
@@ -145,6 +146,10 @@ export class PrivateBookshelfApi {
 
   authRequest<T>(path: string, body?: object): Promise<T> {
     return this.auth.authRequest<T>(path, body);
+  }
+
+  readerPlugins(bookId: string) {
+    return createReaderPluginsApi(this.request, bookId, () => this.auth.getSession()?.loginId);
   }
 
   async books(): Promise<Book[]> {

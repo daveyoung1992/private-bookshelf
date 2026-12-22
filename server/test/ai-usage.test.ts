@@ -20,7 +20,7 @@ function fixture() {
 test('AI usage keeps analysis rows and standalone calls separate without inventing detail', async () => {
   using db = fixture();
   db.prepare('INSERT INTO ai_analysis_jobs VALUES (?, ?)').run('job-1', 'book-1');
-  recordAnalysisUsage(db, 'job-1', 'chapter-1', { accountId: 'account-1', modelId: 'model-1' },
+  recordAnalysisUsage(db, 'job-1', 'chapter-1', { accountId: 'account-1', modelId: 'model-1', configId: 'config-1' },
     { input_tokens: 12, output_tokens: 8, total_tokens: 20, calls: 1 });
   await trackAiUsage(db, { accountId: 'account-1', modelId: 'model-1' }, 'connection_test', async () => ({
     usage: { input_tokens: 3, output_tokens: 2, total_tokens: 5, calls: 1 },
@@ -38,6 +38,7 @@ test('AI usage keeps analysis rows and standalone calls separate without inventi
   assert.equal(next.calls.length, 1);
   const analysis = next.calls[0];
   assert.equal(analysis.source, 'chapter_analysis');
+  for (const row of [analysis, page.calls[0]]) assert.deepEqual([row.plugin_id, row.operation], [null, null]);
   assert.equal(analysis.book_id, 'book-1');
   assert.equal(analysis.granularity, 'call');
   assert.deepEqual(readAiUsageCall(db, analysis.id), analysis);
@@ -59,4 +60,75 @@ test('failed provider calls keep the reported tokens and status in the detail le
   assert.equal(call.error, 'quota');
   assert.equal(call.total_tokens, 7);
   assert.equal(call.granularity, 'call');
+});
+
+test('a failed detail insert cannot leave a partial monthly charge', async () => {
+  using db = fixture();
+  db.exec(`CREATE TRIGGER fail_detail BEFORE INSERT ON ai_usage_calls
+    BEGIN SELECT RAISE(ABORT, 'detail failed'); END`);
+  await assert.rejects(trackAiUsage(db, { accountId: 'a', modelId: 'm' },
+    { pluginId: 'sample-alpha', operation: 'POST translate' }, async () => ({
+      usage: { input_tokens: 1, output_tokens: 2, total_tokens: 3, calls: 1 },
+    })), /detail failed/);
+  assert.deepEqual(currentAiUsage(db), []);
+  assert.deepEqual(listAiUsageCalls(db, new URLSearchParams()).calls, []);
+});
+
+function legacyUsage(db: DatabaseSync) {
+  db.exec(`CREATE TABLE ai_usage_calls (
+    id INTEGER PRIMARY KEY, account_id TEXT NOT NULL, model_id TEXT NOT NULL, at TEXT NOT NULL,
+    source TEXT NOT NULL CHECK (source IN ('connection_test', 'voice_tag_classification', 'sample_old_plugin')),
+    status TEXT NOT NULL, error TEXT, input_reported INTEGER, output_reported INTEGER, total_reported INTEGER,
+    input_tokens INTEGER, output_tokens INTEGER, total_tokens INTEGER);
+    CREATE INDEX ai_usage_calls_at_idx ON ai_usage_calls(at);
+    INSERT INTO ai_usage_calls VALUES
+      (6, 'a', 'm', '2025-01-01T00:00:00.000Z', 'connection_test', 'succeeded', NULL, 1, 1, 1, 1, 3, 4),
+      (8, 'a', 'm', '2025-01-02T00:00:00.000Z', 'voice_tag_classification', 'canceled', NULL, 0, 0, 0, 0, 0, 0),
+      (9, 'a', 'm', '2025-01-03T00:00:00.000Z', 'sample_old_plugin', 'failed', 'quota', 1, 1, 0, 7, 0, 7)`);
+}
+
+test('migration preserves standalone history and monthly usage across restarts without a plugin registry', () => {
+  using db = new DatabaseSync(':memory:');
+  legacyUsage(db);
+  db.exec(`CREATE TABLE ai_analysis_jobs (id TEXT PRIMARY KEY, book_id TEXT);
+    CREATE TABLE tts_reading_jobs (id TEXT PRIMARY KEY, book_id TEXT);
+    CREATE TABLE ai_usage (account_id TEXT, model_id TEXT, month TEXT, input_tokens INTEGER,
+      output_tokens INTEGER, total_tokens INTEGER, calls INTEGER, PRIMARY KEY (account_id, model_id, month));
+    INSERT INTO ai_usage VALUES ('a', 'm', '2025-01', 8, 3, 11, 3)`);
+  initAiUsage(db);
+  initAiUsage(db);
+  const page = listAiUsageCalls(db, new URLSearchParams('month=2025-01'));
+  assert.deepEqual(page.summary.detailed, { input_tokens: 8, output_tokens: 3, total_tokens: 11, calls: 3 });
+  assert.deepEqual(page.summary.monthly, page.summary.detailed);
+  assert.deepEqual(page.calls.map(call => [call.id, call.source, call.plugin_id, call.operation]), [
+    ['request:9', 'plugin', 'sample-old-plugin', null],
+    ['request:8', 'voice_tag_classification', null, null],
+    ['request:6', 'connection_test', null, null],
+  ]);
+  const [legacy] = listAiUsageCalls(db, new URLSearchParams('source=plugin&plugin_id=sample-old-plugin')).calls;
+  assert.deepEqual(readAiUsageCall(db, 'request:9'), legacy);
+  assert.deepEqual([legacy.at, legacy.account_id, legacy.model_id, legacy.status, legacy.error,
+    legacy.input_tokens, legacy.output_tokens, legacy.total_tokens], ['2025-01-03T00:00:00.000Z', 'a', 'm', 'failed', 'quota', 7, 0, null]);
+  for (const query of ['plugin_id=', 'operation=%20', 'source=sample_old_plugin']) {
+    assert.throws(() => listAiUsageCalls(db, new URLSearchParams(query)), /invalid AI usage/);
+  }
+});
+
+test('a failed usage migration rolls back schema and records even inside a caller transaction', () => {
+  for (const nested of [false, true]) {
+    using db = new DatabaseSync(':memory:');
+    legacyUsage(db);
+    db.exec("UPDATE ai_usage_calls SET status = 'invalid' WHERE id = 9");
+    const rows = () => db.prepare('SELECT * FROM ai_usage_calls ORDER BY id').all();
+    const before = rows();
+    if (nested) db.exec('BEGIN IMMEDIATE');
+    assert.throws(() => initAiUsage(db), /CHECK constraint failed/);
+    assert.equal(db.isTransaction, nested);
+    if (nested) db.exec('COMMIT');
+    assert.deepEqual(rows(), before);
+    assert.equal(db.prepare("SELECT count(*) AS n FROM pragma_index_list('ai_usage_calls')").get()?.n, 1);
+    db.exec("UPDATE ai_usage_calls SET status = 'failed' WHERE id = 9");
+    initAiUsage(db);
+    assert.equal(rows().length, before.length);
+  }
 });

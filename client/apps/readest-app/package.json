@@ -7,7 +7,7 @@
     "dev:reader": "dotenv -e .env.private-bookshelf -- next dev --turbo -p 3001",
     "build:reader": "pnpm setup-vendors && dotenv -e .env.private-bookshelf -- next build --webpack",
     "test": "vitest run",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "node generate-reader-plugins.mjs && tsc --noEmit",
     "lint": "biome lint src next.config.mjs vitest.config.mts",
     "format": "pnpm -w format",
     "format:check": "pnpm -w format:check",

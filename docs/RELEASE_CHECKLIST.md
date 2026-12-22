@@ -13,6 +13,7 @@
 - [ ] `cd client && corepack pnpm --filter @readest/readest-app exec vitest run`
 - [ ] `cd client && corepack pnpm build`，确认静态导出包含 `/readest/`、`reader.html`、`admin.html`
 - [ ] 静态导出后运行 `node client/tests/e2e/authentication.mjs`。使用隔离内存库和 Chromium 虚拟认证器，覆盖管理员过渡、邀请开户、用户名与无密码登录。
+- [ ] 运行 `node scripts/verify-plugin-portability.mjs --build` 验证空目录和独立插件构建。静态站启动后运行 `node client/tests/e2e/plugins.mjs`，按目录发现插件自己的浏览器验收。
 - [ ] 启动本地 API 和静态站后运行 `node client/tests/e2e/mobile-listening.mjs`
 - [ ] 在已部署的测试站运行 `node client/tests/e2e/reader-host.mjs`，检查登录、书籍授权、Reader 打开、书签、进度和 Source 链接
 - [ ] 在已部署的测试站运行 `node client/tests/e2e/shelf-details.mjs`、`reader-state.mjs`、`admin-crud.mjs`、`admin-audit.mjs`、`reading-plan.mjs`、`admin-chapter-workspace.mjs`、`epub-import.mjs`、`ai-analysis.mjs`、`tts-managed.mjs`、`book-cast.mjs`、`playback-prefetch.mjs`、`continuous-listening.mjs`、`continuous-cast.mjs`、`mobile-listening.mjs`、`playback-quality.mjs`、`virtual-chapter.mjs`、`progressive-chapter.mjs`、`tts-native-stream.mjs` 和 `provider-config.mjs`

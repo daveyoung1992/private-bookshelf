@@ -2,6 +2,9 @@ import path from 'path';
 import { defineConfig } from 'vitest/config';
 import react from '@vitejs/plugin-react';
 import tsconfigPaths from 'vite-tsconfig-paths';
+import { generateReaderPlugins } from './generate-reader-plugins.mjs';
+
+generateReaderPlugins();
 
 export default defineConfig({
   plugins: [tsconfigPaths(), react()],
@@ -21,6 +24,8 @@ export default defineConfig({
     },
   },
   test: {
+    // React's production build omits act(), even when Vitest is invoked directly.
+    env: { NODE_ENV: 'test' },
     environment: 'jsdom',
     silent: 'passed-only',
     testTimeout: 15000,

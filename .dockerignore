@@ -4,9 +4,13 @@
 **/.env
 **/.env.*
 !**/.env.example
+!client/apps/readest-app/.env.private-bookshelf
 **/node_modules
 **/out
 **/dist
+!client/vendor/simplecc-wasm/dist/web/simplecc_wasm.js
+!client/vendor/simplecc-wasm/dist/web/simplecc_wasm*.d.ts
+!client/vendor/simplecc-wasm/dist/web/simplecc_wasm_bg.wasm
 **/build
 **/target
 **/__pycache__
