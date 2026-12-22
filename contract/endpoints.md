@@ -1,6 +1,6 @@
 # API 端點清單
 
-> 共 **208 個端點**（同一路徑不同 method 分開計）。
+> 共 **210 個端點**（同一路徑不同 method 分開計）。
 > 認證欄：`公開` 無需 token；`公開*` 登入、刷新、登出或公開流程無需有效 access token，按用途辦理的本人操作須核驗 Bearer（見 auth 契約）；
 > `Bearer` 需有效 access token；`Bearer+ACL` 另經書籍 ACL（不可讀回 404）；
 > `admin` 需 Bearer 且 role=admin。
@@ -43,7 +43,7 @@
 | POST | `/api/account/oidc/unlink` | Bearer | 解除本人 OIDC 身份關聯 | 已契約化 |
 | POST | `/api/account/sessions/revoke` | Bearer | 撤銷指定登入族或本人其他登入族 | 已契約化 |
 
-## books（15）
+## books（16）
 
 | Method | 路徑 | 認證 | 用途 | 契約狀態 |
 |---|---|---|---|---|
@@ -51,6 +51,7 @@
 | GET | `/api/books/{bookId}` | Bearer+ACL | 書籍詳情，header 帶 content version | 已契約化 |
 | GET | `/api/books/{bookId}/chapters` | Bearer+ACL | 列出章節摘要 | 已契約化 |
 | GET | `/api/books/{bookId}/chapters/{ordinal}` | Bearer+ACL | 取得單章全文 | 已契約化 |
+| GET | `/api/books/{bookId}/characters` | Bearer+ACL | 讀者向人物與關係（全本或 ?chapter= 章節視圖） | 已契約化 |
 | GET | `/api/books/{bookId}/cover` | Bearer+ACL | 取得書封面（二進制） | 已契約化 |
 | GET | `/api/books/{bookId}/file` | Bearer+ACL | 下載 EPUB 閱讀檔（二進制） | 已契約化 |
 | POST | `/api/books/{bookId}/speech-plan` | Bearer+ACL | 依錨點建立單人聲 speech plan | 已契約化 |
@@ -234,7 +235,7 @@
 | GET | `/api/admin/playback-quality/incidents/{id}` | admin | 播放品質 incidents（帶 id） | 已契約化 |
 | PUT | `/api/admin/playback-quality/incidents/{id}` | admin | 標記 incident 已審閱 | 已契約化 |
 
-## admin-ai（22）
+## admin-ai（23）
 
 | Method | 路徑 | 認證 | 用途 | 契約狀態 |
 |---|---|---|---|---|
@@ -255,6 +256,7 @@
 | PUT | `/api/admin/ai/settings` | admin | 選定分析模型 | 已契約化 |
 | GET | `/api/admin/ai/books/{bookId}/policy` | admin | 該書 AI 分析政策 | 已契約化 |
 | PUT | `/api/admin/ai/books/{bookId}/policy` | admin | 設定該書 AI 分析政策 | 已契約化 |
+| POST | `/api/admin/ai/books/{bookId}/character-brief` | admin | 重新產出該書人物簡介與關係（202） | 已契約化 |
 | GET | `/api/admin/ai/jobs` | admin | 列出人物分析任務 | 已契約化 |
 | POST | `/api/admin/ai/jobs` | admin | 啟動分析任務（202） | 已契約化 |
 | GET | `/api/admin/ai/jobs/{jobId}` | admin | 任務結果/狀態 | 已契約化 |

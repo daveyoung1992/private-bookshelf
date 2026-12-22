@@ -480,6 +480,33 @@
       '413': { $ref: '../openapi.yaml#/components/responses/BodyTooLarge' }
       '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
 
+/api/admin/ai/books/{bookId}/character-brief:
+  parameters:
+    - $ref: '../openapi.yaml#/components/parameters/BookId'
+  post:
+    operationId: postAdminAiBooksByBookIdCharacterBrief
+    tags: [admin]
+    summary: 重新產出該書人物簡介與關係
+    description: |
+      以已發布且全部章節完成的分析為輸入排隊產出全書重要人物簡介與關係
+      （每本一次模型調用，走模型池選擇與逐書外送授權，用量記入 AI 用量）。
+      這是簡介產出的唯一觸發入口：啟動、分析發布與讀者讀取都不觸發產出，
+      存量書不自動回填。無完整已發布分析時回 404。成功時審計。
+    responses:
+      '202':
+        description: 已排隊產出
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [status]
+              properties:
+                status: { type: string, const: pending }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '403': { $ref: '../openapi.yaml#/components/responses/Forbidden' }
+      '404': { $ref: '../openapi.yaml#/components/responses/NotFound' }
+      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
+
 /api/admin/ai/jobs:
   get:
     operationId: getAdminAiJobs
@@ -743,7 +770,7 @@ components:
       description: 冒號後的資料列 id 須為正的安全整數
     UsageSource:
       type: string
-      enum: [chapter_analysis, reading_supplement, analysis_unknown, connection_test, voice_tag_classification, plugin]
+      enum: [chapter_analysis, reading_supplement, analysis_unknown, connection_test, voice_tag_classification, character_brief, plugin]
     UsageStatus:
       type: string
       enum: [unknown, succeeded, failed, canceled]

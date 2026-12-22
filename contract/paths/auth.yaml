@@ -52,7 +52,7 @@
                 capabilities:
                   type: object
                   description: 旗標集合。virtual_chapter_v1、playback_quality_v1 僅在對應功能啟用時出現。
-                  required: [reader_open_v1, voices, multi_voice, upstream_sources, anchor_speech, reading_plan_v1, tts_provider]
+                  required: [reader_open_v1, voices, multi_voice, upstream_sources, anchor_speech, reading_plan_v1, characters_v1, tts_provider]
                   properties:
                     reader_open_v1: { type: boolean, const: true }
                     virtual_chapter_v1: { type: boolean, const: true }
@@ -62,6 +62,7 @@
                     upstream_sources: { type: boolean, const: false }
                     anchor_speech: { type: boolean, const: true }
                     reading_plan_v1: { type: boolean, const: true }
+                    characters_v1: { type: boolean, const: true }
                     tts_provider: { type: string, const: managed }
                   additionalProperties: true
 

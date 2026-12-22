@@ -12,6 +12,7 @@ import { TxtImports } from "./txt-imports.ts";
 import { EpubImports } from './epub-imports.ts';
 import { AiSettings } from './analysis/ai-settings.ts';
 import { AiJobs } from './analysis/ai-jobs.ts';
+import { CharacterBriefs } from './analysis/character-briefs.ts';
 import { analyzeChapter } from './analysis/ai-provider.ts';
 import { initAiUsage } from './analysis/ai-usage.ts';
 import { ProviderConfigStore } from './provider-config-store.ts';
@@ -62,6 +63,7 @@ export function createApp(env: NodeJS.ProcessEnv = process.env): {
     beforeChapterVisible: (bookId, jobId, chapterId) => defaultCast.extend(bookId, jobId, chapterId),
     onChapterAnalyzed: bookId => defaultCast.reconcile(bookId),
   });
+  const characterBriefs = new CharacterBriefs(db, aiJobs, aiSettings);
   const ttsSettings = new ManagedTtsSettings(db, env, providerConfigs);
   const providerUsage = new ProviderUsage(db, config.dbPath, aiSettings, ttsSettings);
   const ttsRouter = new ManagedTtsRouter(db, ttsSettings, {
@@ -158,7 +160,7 @@ export function createApp(env: NodeJS.ProcessEnv = process.env): {
   }
   const server = createServer(createHandler({
     playback, inventory, quality, deliveries, reprocess,
-    db, config, sessions, imports, epubImports, aiSettings, aiJobs, ttsSettings, bookCast, castPlayback,
+    db, config, sessions, imports, epubImports, aiSettings, aiJobs, characterBriefs, ttsSettings, bookCast, castPlayback,
     sharedAudio, audioJobs, providerUsage, cleanupProfiles, readingFileGc, readerState, plans, reading, diffs,
     get ttsRouter() { return ttsSettings.managed ? ttsRouter : null; },
     get castAudio() { return ttsSettings.managed ? castAudio : null; },
@@ -168,6 +170,7 @@ export function createApp(env: NodeJS.ProcessEnv = process.env): {
     recoverTtsPlanWork(db);
     aiJobs.recoverFailedTimeouts();
     aiJobs.startScheduler();
+    characterBriefs.recover();
     providerUsage.start();
     readingFileGc.start();
     if (ttsSettings.managed) {
@@ -202,6 +205,7 @@ export function createApp(env: NodeJS.ProcessEnv = process.env): {
     deliveries?.close();
     reprocess.close();
     audioJobs.close();
+    characterBriefs.close();
     aiJobs.close();
     providerUsage.close();
     void Promise.all([imports.close(), epubImports.close()]);

@@ -8,6 +8,7 @@ import type { Sessions } from '../auth.ts';
 import type { Config } from '../config.ts';
 import type { AiSettings } from '../analysis/ai-settings.ts';
 import type { AiJobs } from '../analysis/ai-jobs.ts';
+import type { CharacterBriefs } from '../analysis/character-briefs.ts';
 import type { ProviderUsage } from '../provider-usage/service.ts';
 import type { ManagedTtsSettings, TtsRouterAccount } from '../tts/managed-settings.ts';
 import type { ManagedTtsRouter } from '../tts/managed-router.ts';
@@ -43,6 +44,7 @@ export type Ctx = {
   epubImports: EpubImports;
   aiSettings: AiSettings;
   aiJobs: AiJobs;
+  characterBriefs: CharacterBriefs;
   providerUsage: ProviderUsage;
   ttsSettings: ManagedTtsSettings;
   ttsRouter: ManagedTtsRouter<TtsRouterAccount> | null;

@@ -498,6 +498,17 @@ export class BookCast {
     });
   }
 
+  /**
+   * Published cast assignments for reader-facing character cards. Voice ids
+   * are raw targets here; callers must sanitize against the public catalog
+   * before exposing them (hidden groups must never leak).
+   */
+  readerAssignments(bookId: string): BookCastAssignment[] {
+    if (!this.publishedToken(bookId)) return [];
+    const publication = this.#row(bookId, 'published');
+    return publication ? readAssignments(publication) : [];
+  }
+
   /** Capture a revision for matching a batch of ranges in the same operation. */
   regenerationMatcher(token: BookCastPublication): (range: BookCastRegenerationRange) => (string | null)[] {
     const context = this.#regenerationReview;
