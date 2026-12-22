@@ -797,9 +797,12 @@ export interface paths {
          * @description 人物頁為用戶主動進入的入口，默認界面不推送；進入即直接給全量，無進度門檻。
          *     缺省回全書重要人物關係；帶 chapter 回該章重要人物關係（逐章對白推導，
          *     關係邊取全本關係子集）。簡介未產出或產出失敗時回降級名單
-         *     （按對白量排序，tier/identity/intro 為 null）並以 brief_status 標示，
-         *     不回空。簡介只由管理員明確觸發、且分析全部章節完成後產出；
-         *     本接口不觸發產出，部分分析時一律降級。voice_id 只暴露公開目錄 id；隱藏群組目標回 null 且 has_voice 為 true。
+         *     （按對白量排序，tier/identity/intro 為 null）並以 brief_status 標示
+         *     （ready 已產出、not_triggered 未觸發或已過期、pending 產出中、
+         *     failed 產出失敗），不回空。analysis_incomplete 為 true 表示分析
+         *     未全部完成、尚不可產出；brief_updated_at 為當前有效簡介的更新時間，
+         *     無當前簡介時為 null。簡介只由管理員明確觸發、且分析全部章節完成後
+         *     產出；本接口不觸發產出，部分分析時一律降級。voice_id 只暴露公開目錄 id；隱藏群組目標回 null 且 has_voice 為 true。
          */
         get: operations["getBookCharacters"];
         put?: never;
@@ -3927,8 +3930,18 @@ export interface components {
             view: "book" | "chapter";
             /** @description 章節視圖時為 ordinal，全本視圖為 null */
             chapter: number | null;
-            /** @enum {string} */
-            brief_status: "ready" | "pending" | "failed";
+            /**
+             * @description ready 已產出；not_triggered 未觸發或簡介已過期；pending 產出中；failed 產出失敗
+             * @enum {string}
+             */
+            brief_status: "ready" | "not_triggered" | "pending" | "failed";
+            /** @description 分析未全部完成（或尚無已發布分析），尚不可產出簡介 */
+            analysis_incomplete: boolean;
+            /**
+             * Format: date-time
+             * @description 當前有效簡介的更新時間；無當前簡介時為 null
+             */
+            brief_updated_at: string | null;
             characters: components["schemas"]["CharacterCard"][];
             relations: components["schemas"]["CharacterRelation"][];
             cast: {

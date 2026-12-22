@@ -1,6 +1,6 @@
 import type { Book } from '../types.ts';
 import type { AiCandidate } from '../analysis/ai-jobs.ts';
-import { dialogueStats, type BriefStatus, type CharacterBrief } from '../analysis/character-briefs.ts';
+import { dialogueStats, type BriefApiStatus, type CharacterBrief } from '../analysis/character-briefs.ts';
 import type { BookCastAssignment } from '../tts/book-cast.ts';
 import type { Ctx } from './context.ts';
 import { HttpError, json } from './io.ts';
@@ -31,7 +31,9 @@ export function buildCharactersView(input: {
   candidate: AiCandidate;
   chapterOrdinals: Map<string, number>;
   chapter: number | null;
-  briefStatus: BriefStatus;
+  briefStatus: BriefApiStatus;
+  analysisIncomplete: boolean;
+  briefUpdatedAt: string | null;
   brief: CharacterBrief | null;
   assignments: BookCastAssignment[];
   publicVoiceIds: Set<string>;
@@ -116,6 +118,8 @@ export function buildCharactersView(input: {
     view: chapter === null ? 'book' as const : 'chapter' as const,
     chapter,
     brief_status: input.briefStatus,
+    analysis_incomplete: input.analysisIncomplete,
+    brief_updated_at: input.briefUpdatedAt,
     characters,
     relations,
     cast: chapter === null
@@ -138,10 +142,11 @@ export function routeBookCharacters(ctx: Ctx, bookId: string, book: Book) {
   }
 
   const analysis = ctx.aiJobs.getCastAnalysis(bookId);
-  const { status, brief } = ctx.characterBriefs.get(book);
+  const { status, brief, analysisIncomplete, updatedAt } = ctx.characterBriefs.get(book);
   if (!analysis) {
     json(ctx.res, 200, {
       view: chapter === null ? 'book' : 'chapter', chapter, brief_status: status,
+      analysis_incomplete: analysisIncomplete, brief_updated_at: updatedAt,
       characters: [], relations: [], cast: { total: 0, voiced: 0 },
     });
     return;
@@ -154,6 +159,8 @@ export function routeBookCharacters(ctx: Ctx, bookId: string, book: Book) {
     chapterOrdinals,
     chapter,
     briefStatus: status,
+    analysisIncomplete,
+    briefUpdatedAt: updatedAt,
     brief,
     assignments: ctx.bookCast.readerAssignments(bookId),
     publicVoiceIds: new Set(ctx.ttsSettings.publicVoices().map((voice) => voice.id)),

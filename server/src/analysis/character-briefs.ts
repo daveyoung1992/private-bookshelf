@@ -32,6 +32,10 @@ export type CharacterBrief = {
   relations: BriefRelation[];
 };
 export type BriefStatus = 'pending' | 'ready' | 'failed';
+/** Reader-facing status: not_triggered = no current brief row (never
+ *  triggered, or stale after a new revision); pending only when a
+ *  generation task is actually in flight. */
+export type BriefApiStatus = BriefStatus | 'not_triggered';
 
 export const BRIEF_MAIN_MAX = 12;
 export const BRIEF_SUPPORTING_MAX = 20;
@@ -209,23 +213,32 @@ export class CharacterBriefs {
    * the analysis is complete and the row was generated from that complete
    * input (same revision, same completed-chapter count).
    */
-  get(book: Book): { status: BriefStatus; brief: CharacterBrief | null } {
+  get(book: Book): {
+    status: BriefApiStatus; brief: CharacterBrief | null;
+    analysisIncomplete: boolean; updatedAt: string | null;
+  } {
     const published = this.#aiJobs.getPublishedRevision(book.id);
-    if (!published || !published.complete) return { status: 'pending', brief: null };
+    const analysisIncomplete = !published?.complete;
+    if (!published || analysisIncomplete) {
+      return { status: 'not_triggered', brief: null, analysisIncomplete, updatedAt: null };
+    }
     const identity = { id: book.id, contentHash: book.contentHash, contentVersion: book.contentVersion ?? 1 };
     const row = this.#row(identity);
     if (!row || row.revision_id !== published.id
       || row.input_completed !== published.completedChapters) {
-      return { status: 'pending', brief: null };
+      return { status: 'not_triggered', brief: null, analysisIncomplete, updatedAt: null };
     }
     if (row.status === 'pending') this.#resume(book.id);
     if (row.status === 'ready' && row.brief_json) {
       try {
-        return { status: 'ready', brief: JSON.parse(row.brief_json) as CharacterBrief };
+        return {
+          status: 'ready', brief: JSON.parse(row.brief_json) as CharacterBrief,
+          analysisIncomplete, updatedAt: row.updated_at,
+        };
       } catch { /* fall through to failed */ }
-      return { status: 'failed', brief: null };
+      return { status: 'failed', brief: null, analysisIncomplete, updatedAt: row.updated_at };
     }
-    return { status: row.status, brief: null };
+    return { status: row.status, brief: null, analysisIncomplete, updatedAt: row.updated_at };
   }
 
   /**

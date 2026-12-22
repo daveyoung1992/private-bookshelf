@@ -31,9 +31,12 @@
 `GET /api/books/{bookId}/characters` 回全書重要人物關係；帶 `?chapter={ordinal}`
 回該章重要人物關係（逐章對白推導，關係邊取全本關係子集）。人物頁是用戶主動
 進入的入口，默認界面不推送，接口不設進度門檻。`brief_status` 為
-`ready`/`pending`/`failed`；簡介未產出或失敗時回降級名單（按對白量排序，
-`tier`/`identity`/`intro` 為 `null`）。簡介只由管理員明確觸發、且分析全部
-章節完成後產出，本接口不觸發產出，部分分析時一律降級。`voice_id` 只暴露公開目錄 id，隱藏群組
+`ready`（已產出）/`not_triggered`（未觸發或簡介已過期）/`pending`（產出中）/
+`failed`（產出失敗）；`analysis_incomplete` 為 `true` 表示分析未全部完成、
+尚不可產出；`brief_updated_at` 為當前有效簡介的更新時間，無當前簡介時為
+`null`。簡介未產出或失敗時回降級名單（按對白量排序，
+`tier`/`identity`/`intro` 為 `null`，關係邊為空）。簡介只由管理員明確觸發、
+且分析全部章節完成後產出，本接口不觸發產出，部分分析時一律降級。`voice_id` 只暴露公開目錄 id，隱藏群組
 目標回 `null` 且 `has_voice` 為 `true`。`cast.total`/`voiced` 全本視圖為全書
 人物數/已配音數，章節視圖為本章重要人物數/其中已配音數。`chapter` 非正整數
 回 `400 invalid_chapter`，章節不存在回 `404`。前端以 capabilities 的

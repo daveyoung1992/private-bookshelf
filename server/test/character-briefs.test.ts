@@ -76,7 +76,8 @@ const brief = validateBrief({
 test('book view gives important characters directly, sanitizing hidden voice targets', () => {
   const view = buildCharactersView({
     candidate, chapterOrdinals: ordinals, chapter: null,
-    briefStatus: 'ready', brief,
+    briefStatus: 'ready', analysisIncomplete: false,
+    briefUpdatedAt: '2026-12-22T00:00:00.000Z', brief,
     assignments: [
       { character_id: 'shen', voice_id: 'public-voice' },
       { character_id: 'lu', voice_id: 'hidden-group' },
@@ -85,6 +86,9 @@ test('book view gives important characters directly, sanitizing hidden voice tar
     publicVoiceIds: new Set(['public-voice']),
   });
   assert.equal(view.view, 'book');
+  assert.equal(view.brief_status, 'ready');
+  assert.equal(view.analysis_incomplete, false);
+  assert.equal(view.brief_updated_at, '2026-12-22T00:00:00.000Z');
   assert.deepEqual(view.characters.map((item) => item.id), ['shen', 'lu']);
   assert.equal(view.characters[0]?.voice_id, 'public-voice');
   assert.equal(view.characters[0]?.first_chapter, 1);
@@ -97,7 +101,8 @@ test('book view gives important characters directly, sanitizing hidden voice tar
 test('chapter view derives important characters from chapter dialogue', () => {
   const view = buildCharactersView({
     candidate, chapterOrdinals: ordinals, chapter: 2,
-    briefStatus: 'ready', brief, assignments: [], publicVoiceIds: new Set(),
+    briefStatus: 'ready', analysisIncomplete: false, briefUpdatedAt: null,
+    brief, assignments: [], publicVoiceIds: new Set(),
   });
   assert.equal(view.view, 'chapter');
   assert.deepEqual(view.characters.map((item) => [item.id, item.dialogue_count, item.total_dialogue_count]),
@@ -109,9 +114,13 @@ test('chapter view derives important characters from chapter dialogue', () => {
 test('degraded list without a brief is sorted by dialogue with null tiers', () => {
   const view = buildCharactersView({
     candidate, chapterOrdinals: ordinals, chapter: null,
-    briefStatus: 'pending', brief: null, assignments: [], publicVoiceIds: new Set(),
+    briefStatus: 'not_triggered', analysisIncomplete: true, briefUpdatedAt: null,
+    brief: null, assignments: [], publicVoiceIds: new Set(),
   });
   assert.deepEqual(view.characters.map((item) => item.id), ['shen', 'lu', 'passerby']);
+  assert.equal(view.brief_status, 'not_triggered');
+  assert.equal(view.analysis_incomplete, true);
+  assert.equal(view.brief_updated_at, null);
   assert.equal(view.characters[0]?.tier, null);
   assert.equal(view.characters[2]?.gender, null);
   assert.deepEqual(view.relations, []);
@@ -141,19 +150,27 @@ test('brief generation queues once, stores ready, and does not retry after failu
     };
   });
   // Reads never trigger paid generation; only the admin trigger does.
-  assert.equal(briefs.get(book).status, 'pending');
+  const untriggered = briefs.get(book);
+  assert.equal(untriggered.status, 'not_triggered');
+  assert.equal(untriggered.analysisIncomplete, false);
+  assert.equal(untriggered.updatedAt, null);
   await briefs.idle();
   assert.equal(calls, 0);
   // Partial analysis cannot generate a formal brief either.
   complete = false;
   assert.equal(briefs.ensureByBookId('b1', true), false);
-  assert.equal(briefs.get(book).status, 'pending');
+  const partial = briefs.get(book);
+  assert.equal(partial.status, 'not_triggered');
+  assert.equal(partial.analysisIncomplete, true);
+  assert.equal(partial.updatedAt, null);
   complete = true;
   assert.equal(briefs.ensureByBookId('b1', true), true);
   await briefs.idle();
   assert.equal(calls, 1);
   const ready = briefs.get(book);
   assert.equal(ready.status, 'ready');
+  assert.equal(ready.analysisIncomplete, false);
+  assert.ok(ready.updatedAt);
   assert.equal(ready.brief?.characters[0]?.identity, '醫館學徒');
   briefs.close();
 
@@ -200,6 +217,9 @@ test('pending brief resumes after restart and stale generations cannot overwrite
     return calls === 1 ? hung : output('新結果');
   });
   assert.equal(briefs.ensureByBookId('b1', true), true);
+  const inFlight = briefs.get(book);
+  assert.equal(inFlight.status, 'pending');
+  assert.ok(inFlight.updatedAt);
   assert.equal(briefs.ensureByBookId('b1', true), true);
   release(output('舊結果'));
   await briefs.idle();
@@ -260,7 +280,12 @@ test('characters endpoint requires auth, hides unreadable books, and never gener
     assert.equal((await app.request(`/api/books/${book.id}/characters`, auth(kid))).status, 404);
     const view = await app.request(`/api/books/${book.id}/characters`, auth(admin));
     assert.equal(view.status, 200);
-    assert.equal((await view.json() as { brief_status: string }).brief_status, 'pending');
+    const viewBody = await view.json() as {
+      brief_status: string; analysis_incomplete: boolean; brief_updated_at: string | null;
+    };
+    assert.equal(viewBody.brief_status, 'not_triggered');
+    assert.equal(viewBody.analysis_incomplete, true);
+    assert.equal(viewBody.brief_updated_at, null);
     // The read created no brief row and queued no paid generation.
     assert.equal(app.db.prepare('SELECT count(*) AS n FROM book_character_briefs')
       .get()!.n, 0);
