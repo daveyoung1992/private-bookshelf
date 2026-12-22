@@ -17,6 +17,13 @@ type NarrationSwitch = { bookId: string; companion: Window; owner: string; isCur
 // Preserve the same Reader component and book key across Next page transitions.
 // Only an explicitly chosen new narration may take over the playback slot.
 export default function BookshelfShell({ Component, pageProps, router }: AppProps) {
+  useLayoutEffect(() => {
+    const mode = new URLSearchParams(window.location.search).get('selection');
+    try {
+      if (mode === 'custom') sessionStorage.setItem('pbs-touch-selection', 'custom');
+      if (mode === 'native') sessionStorage.removeItem('pbs-touch-selection');
+    } catch { /* Storage disabled: keep the browser default. */ }
+  }, []);
   const playing = useNowPlaying();
   const reading = router.pathname === '/reader';
   const routeBook = reading ? new URLSearchParams(router.asPath.split('?')[1]?.split('#')[0]).get('book') : null;

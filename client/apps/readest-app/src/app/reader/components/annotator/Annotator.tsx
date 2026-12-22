@@ -82,6 +82,8 @@ import {
 } from '../../utils/globalAnnotations';
 import { annotationToolButtons } from './AnnotationTools';
 import AnnotationRangeEditor from './AnnotationRangeEditor';
+import { Button as SelectionButton } from '@headlessui/react';
+import { createTouchSelection, detachTouchSelection, touchRange, usesTouchSelection } from '../../utils/touchSelection';
 import SelectionRangeEditor from './SelectionRangeEditor';
 import AnnotationPopup from './AnnotationPopup';
 import DictionaryPopup from './DictionaryPopup';
@@ -327,8 +329,23 @@ const Annotator: React.FC<{ bookKey: string; contentInsets: Insets }> = ({
     [primaryLang, transformCtx],
   );
 
+  const touch = useMemo(() => createTouchSelection(doc =>
+    getView(bookKey)?.renderer?.getContents().find(content => content.doc === doc)?.overlayer,
+  ), [bookKey, getView]);
+  const toolsOpen = useReaderStore(s => s.hoveredBookKey === bookKey);
+  const nativeListeners = useRef(new WeakMap<Document, AbortController>());
+  const preferCustom = useRef<boolean | null>(null);
+  const reportedTouchMode = useRef(false);
+  const [touchNotice, setTouchNotice] = useState('');
+  useEffect(() => {
+    if (!touchNotice) return;
+    const timer = setTimeout(() => setTouchNotice(''), 3500);
+    return () => clearTimeout(timer);
+  }, [touchNotice]);
+  useEffect(() => touch.clear, [touch]);
   const handleDismissPopup = useMemo(() => {
     const dismiss = () => {
+      touch.clear();
       setSelection(null);
       setShowAnnotPopup(false);
       setShowAnnotationNotes(false);
@@ -341,7 +358,7 @@ const Annotator: React.FC<{ bookKey: string; contentInsets: Insets }> = ({
     };
     // A delayed dismissal from a previous touch can erase a new selection.
     return isPrivateReader ? dismiss : throttle(dismiss, 500);
-  }, []);
+  }, [touch]);
 
   const {
     isTextSelected,
@@ -493,9 +510,38 @@ const Annotator: React.FC<{ bookKey: string; contentInsets: Insets }> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [bookKey]);
 
-  const onLoad = (event: Event) => {
-    const detail = (event as CustomEvent).detail;
+  const commitTouch = async (range: Range, index: number) => {
+    const doc = range.startContainer.ownerDocument;
+    const text = await getAnnotationText(range);
+    if (!doc || touchRange(doc)?.range !== range || !text.trim()) return;
+    isTextSelected.current = true;
+    setSelection({ key: bookKey, index, range, text, handlesSuppressed: true,
+      cfi: getView(bookKey)?.getCFI(index, range), page: useReaderStore.getState().getProgress(bookKey)?.page || 0 });
+  };
+  const bindSelection = (detail: { doc: Document; index: number }) => {
     const { doc, index } = detail;
+    if (!doc?.defaultView) return;
+    nativeListeners.current.get(doc)?.abort();
+    detachTouchSelection(doc);
+    if (isPrivateReader && !bookData.isFixedLayout) {
+      if (preferCustom.current === null) {
+        const mode = new URLSearchParams(location.search).get('selection');
+        if (mode === 'custom' || mode === 'native') preferCustom.current = mode === 'custom';
+        else try { preferCustom.current = sessionStorage.getItem('pbs-touch-selection') === 'custom'; } catch { /* native */ }
+      }
+      if (preferCustom.current && (navigator.maxTouchPoints > 0 || window.innerWidth < 640 && 'ontouchstart' in window)) {
+        const scrolled = () => !!getViewSettings(bookKey)?.scrolled;
+        const attached = touch.attach(doc, range => void commitTouch(range, index), () => {
+          isTextSelected.current = false;
+          handleDismissPopup();
+        }, scrolled);
+        if (!reportedTouchMode.current) {
+          reportedTouchMode.current = true;
+          setTouchNotice(attached ? (scrolled() ? '自定义选词 · 滚动模式' : '自定义选词 · 翻页模式') : '当前浏览器使用原生选词');
+        }
+        if (attached) return;
+      }
+    }
 
     const handleTouchmove = (ev: TouchEvent) => {
       // Available on iOS, on Android not fired
@@ -517,12 +563,14 @@ const Annotator: React.FC<{ bookKey: string; contentInsets: Insets }> = ({
     // mode over a long session. They are registered once per view via
     // useRendererInputListeners below. Popup repositioning on scroll is already
     // handled by the dedicated effect further down.
-    const opts = { passive: false };
+    const controller = new doc.defaultView.AbortController();
+    nativeListeners.current.set(doc, controller);
+    const opts = { passive: false, signal: controller.signal };
     detail.doc?.addEventListener('touchstart', handleTouchStart, opts);
     detail.doc?.addEventListener('touchmove', handleTouchmove, opts);
     // Bound to the section so a selectionchange deferred during the drag can
     // be processed (and the popup shown once) when the gesture ends.
-    detail.doc?.addEventListener('touchend', handleTouchEnd.bind(null, doc, index));
+    detail.doc?.addEventListener('touchend', handleTouchEnd.bind(null, doc, index), opts);
     // Re-arm the instant quick action at the start of each gesture. Android does
     // this via the native-touch touchstart above; iOS/desktop have no such path,
     // and a single iOS long-press emits multiple selectionchange events for the
@@ -542,12 +590,12 @@ const Annotator: React.FC<{ bookKey: string; contentInsets: Insets }> = ({
         opts,
       );
     }
-    detail.doc?.addEventListener('mousedown', handleMouseDown);
+    detail.doc?.addEventListener('mousedown', handleMouseDown, opts);
     detail.doc?.addEventListener('pointerdown', handlePointerDown.bind(null, doc, index), opts);
     detail.doc?.addEventListener('pointermove', handlePointerMove.bind(null, doc, index), opts);
-    detail.doc?.addEventListener('pointercancel', handlePointerCancel.bind(null, doc, index));
-    detail.doc?.addEventListener('pointerup', handlePointerUp.bind(null, doc, index));
-    detail.doc?.addEventListener('selectionchange', handleSelectionchange.bind(null, doc, index));
+    detail.doc?.addEventListener('pointercancel', handlePointerCancel.bind(null, doc, index), opts);
+    detail.doc?.addEventListener('pointerup', handlePointerUp.bind(null, doc, index), opts);
+    detail.doc?.addEventListener('selectionchange', handleSelectionchange.bind(null, doc, index), opts);
 
     // For PDF selections, enable right-click context menu to directly open translator popup.
     if (bookData.isFixedLayout) {
@@ -582,7 +630,29 @@ const Annotator: React.FC<{ bookKey: string; contentInsets: Insets }> = ({
     }
 
     // Disable the default context menu on mobile devices (selection handles suffice)
-    detail.doc?.addEventListener('contextmenu', handleContextmenu);
+    detail.doc?.addEventListener('contextmenu', handleContextmenu, opts);
+  };
+  const onLoad = (event: Event) => bindSelection((event as CustomEvent).detail);
+
+  // Read the live chapter rather than the requested mode or a preloaded neighbour.
+  const chapters = toolsOpen && isPrivateReader && !bookData.isFixedLayout
+    ? view?.renderer?.getContents?.() ?? [] : [];
+  const visibleDoc = chapters.find(c => c.index === view?.renderer?.primaryIndex)?.doc ?? chapters[0]?.doc;
+  const customActive = !!visibleDoc && usesTouchSelection(visibleDoc);
+  const toggleSelection = () => {
+    const enable = !customActive;
+    preferCustom.current = enable;
+    try {
+      if (enable) sessionStorage.setItem('pbs-touch-selection', 'custom');
+      else sessionStorage.removeItem('pbs-touch-selection');
+    } catch { /* Keep the explicit choice for this reader even without storage. */ }
+    handleDismissPopupAndSelection();
+    reportedTouchMode.current = true;
+    for (const { doc, index } of chapters) {
+      if (index != null) bindSelection({ doc, index });
+    }
+    setTouchNotice(visibleDoc && usesTouchSelection(visibleDoc) ? '自定义选词已开启' :
+      enable ? '此页面不支持自定义选词' : '已恢复原生选词');
   };
 
   const onCreateOverlay = (event: Event) => {
@@ -710,6 +780,7 @@ const Annotator: React.FC<{ bookKey: string; contentInsets: Insets }> = ({
     const moved = lastRelocateCfiRef.current !== null && cfi !== lastRelocateCfiRef.current;
     lastRelocateCfiRef.current = cfi;
     if (!moved) return;
+    if (touch.hasRange()) return handleDismissPopupAndSelection();
     if (isTextSelected.current || isInstantAnnotating.current) return;
     handleDismissPopup();
   };
@@ -772,7 +843,7 @@ const Annotator: React.FC<{ bookKey: string; contentInsets: Insets }> = ({
       const content = contents.find((c) => c.index === renderer?.primaryIndex) ?? contents[0];
       const doc = content?.doc;
       const index = content?.index;
-      if (!doc || index === undefined) return;
+      if (!doc || index === undefined || usesTouchSelection(doc)) return;
       // A double-click is a deliberate act-on-word gesture, so let the quick
       // action fire without the touch long-press hold gate (matching a mouse
       // selection, which sets this to 0 on pointerdown).
@@ -2144,6 +2215,16 @@ const Annotator: React.FC<{ bookKey: string; contentInsets: Insets }> = ({
 
   return (
     <div ref={containerRef} role='toolbar' tabIndex={-1}>
+      {visibleDoc && (navigator.maxTouchPoints > 0 || window.innerWidth < 640 && 'ontouchstart' in window) && (
+        <SelectionButton aria-pressed={customActive} onClick={toggleSelection}
+          className='btn btn-sm bg-base-100 text-base-content fixed right-3 z-[125] shadow-md'
+          style={{ top: 'calc(env(safe-area-inset-top, 0px) + 3.25rem)' }}>
+          {customActive ? '自定义选词' : '原生选词'}
+        </SelectionButton>
+      )}
+      {touchNotice && <div className='toast toast-top toast-center pointer-events-none z-[130] mt-24' role='status'>
+        <span className='badge badge-neutral pointer-events-none whitespace-nowrap'>{touchNotice}</span>
+      </div>}
       {showDictionaryPopup &&
         (() => {
           // Below `sm` (or short landscape) we present the dictionary as a
@@ -2254,9 +2335,18 @@ const Annotator: React.FC<{ bookKey: string; contentInsets: Insets }> = ({
             isVertical={viewSettings.vertical}
             selection={selection}
             handleColor={selectedColor}
-            onDragTo={dragSelectionTo}
+            onDragTo={async (anchor, point, commit) => {
+              if (!usesTouchSelection(anchor.doc)) return dragSelectionTo(anchor, point, commit);
+              const range = touch.drag(anchor, point);
+              if (!range) return null;
+              if (commit) await commitTouch(range, anchor.index);
+              return {
+                start: { ...anchor, pos: { node: range.startContainer, offset: range.startOffset } },
+                end: { ...anchor, pos: { node: range.endContainer, offset: range.endOffset } },
+              };
+            }}
             onStartDrag={handleStartEditAnnotation}
-            noteAutoTurnPoint={noteAutoTurnPoint}
+            noteAutoTurnPoint={touch.hasRange() ? () => {} : noteAutoTurnPoint}
             cancelAutoTurn={cancelAutoTurn}
             onAutoTurn={onAutoTurn}
           />

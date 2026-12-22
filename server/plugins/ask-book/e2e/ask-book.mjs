@@ -44,7 +44,9 @@ try {
     page.on('pageerror', error => errors.push(error.message));
     page.setDefaultTimeout(12000);
     const button = name => page.getByRole('button', { name, exact: true });
-    await page.goto(shelf.href);
+    const custom = mobile && process.env.PBS_TEST_CUSTOM_SELECTION === '1';
+    const touch = custom ? await page.context().newCDPSession(page) : null;
+    await page.goto(custom ? `${shelf.href}?selection=custom` : shelf.href);
     await page.getByLabel('后台地址').fill(app.base);
     await button('保存').click();
     await page.getByLabel('用户名', { exact: true }).fill('admin');
@@ -113,10 +115,15 @@ try {
         // The reader groups taps within 250ms into a single double-tap gesture.
         await page.waitForTimeout(300);
         const box = await paragraph.boundingBox();
-        // Readest supports double-tap selection using actual touch input.
-        // Chromium headless does not expose the OS long-press selection UI.
-        await page.touchscreen.tap(box.x + offset.x, box.y + offset.y);
-        await page.touchscreen.tap(box.x + offset.x, box.y + offset.y);
+        const x = box.x + offset.x, y = box.y + offset.y;
+        if (touch) {
+          await touch.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y }] });
+          await page.waitForTimeout(650);
+          await touch.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+        } else {
+          await page.touchscreen.tap(x, y);
+          await page.touchscreen.tap(x, y);
+        }
       } else await paragraph.dblclick({ position: offset });
       try {
         await selectionButton.waitFor();
@@ -126,7 +133,7 @@ try {
         })), offset);
         throw error;
       }
-      assert.equal(await paragraph.evaluate(el => el.ownerDocument.getSelection()?.toString().trim()), word);
+      assert.equal(await paragraph.evaluate(el => el.ownerDocument.getSelection()?.toString().trim()), custom ? '' : word);
       assert.equal(await selectionButton.innerText(), 'AI 问书');
       assert.ok(await selectionButton.evaluate(el => {
         const button = el.getBoundingClientRect();
@@ -154,8 +161,20 @@ try {
     };
     // Exercise the actual selection popup, then the ordinary reader toolbar.
     await selectWord('Starship');
+    let quote = 'Starship';
+    if (touch) {
+      const handle = page.locator('.cursor-grab.touch-none').nth(1);
+      const h = await handle.boundingBox();
+      const x = h.x + h.width / 2, y = h.y + h.height / 2;
+      await touch.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y }] });
+      await touch.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: x + 55, y }] });
+      await touch.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+      await selectionButton.waitFor();
+      quote = await paragraph.evaluate(el => [...el.ownerDocument.defaultView.CSS.highlights.get('pbs-touch-selection')][0].toString().trim());
+      assert.match(quote, /^Starship d/);
+    }
     await activate(selectionButton);
-    await sendSelected('Starship', '它去了哪里？');
+    await sendSelected(quote, '它去了哪里？');
     await showToolbar();
     await selectWord('departed');
     if (!mobile) await showToolbar();

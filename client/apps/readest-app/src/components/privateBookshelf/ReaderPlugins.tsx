@@ -11,6 +11,7 @@ import { getRangeRectInWebview, getTextFromRange } from '@/utils/sel';
 import type { PluginApi, ReaderPluginsApi } from '@/services/privateBookshelf/apiReaderPlugins';
 import type { ReaderPlugin } from '@/services/privateBookshelf/readerPlugin';
 import { PlaybackAway } from '@/services/privateBookshelf/playbackNavigation';
+import { touchRange } from '@/app/reader/utils/touchSelection';
 import { builtins } from '@reader-plugins';
 
 type Launch = { plugin: ReaderPlugin; selection?: string };
@@ -54,8 +55,8 @@ function readSelection(view: FoliateView | null) {
   const bounds = view.getBoundingClientRect();
   const selections = (focused ? [focused] : docs).flatMap(doc => {
     const selection = doc.getSelection();
-    if (!selection?.rangeCount || selection.isCollapsed) return [];
-    const range = selection.getRangeAt(0);
+    const range = touchRange(doc)?.range ?? (selection?.rangeCount ? selection.getRangeAt(0) : null);
+    if (!range || range.collapsed) return [];
     const rect = getRangeRectInWebview(range);
     if (!rect || rect.right <= bounds.left || rect.left >= bounds.right ||
         rect.bottom <= bounds.top || rect.top >= bounds.bottom) return [];
@@ -104,7 +105,10 @@ function PluginToolbarButton({ bookKey, mobile, plugin, open }: {
         selection = readSelection(view);
       }
       open({ plugin, selection });
-      if (selection) view?.deselect();
+      if (selection) {
+        view?.renderer?.getContents().forEach(({ doc }) => touchRange(doc)?.dismiss());
+        view?.deselect();
+      }
     }} />;
 }
 
