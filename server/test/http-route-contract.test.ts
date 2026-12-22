@@ -75,6 +75,22 @@ test('OpenAPI resolves local references and covers exactly the marked operations
   assert.deepEqual(operations, new Set(covered.map(r => `${r.method} ${r.path}`)));
 });
 
+test('voice creation enforces required fields while updates stay partial', () => {
+  const { CreateVoiceInput: create, VoicePatch: update } = documents.get(
+    new URL('paths/voices.yaml', root).href,
+  ).components.schemas;
+  assert.deepEqual([...create.required].sort(), ['gender', 'id', 'label', 'language', 'provider_voice_id']);
+  for (const field of create.required) assert.ok(Object.hasOwn(create.properties, field), field);
+  assert.deepEqual(update.required ?? [], []);
+  const { id, ...fields } = create.properties;
+  assert.ok(id);
+  assert.deepEqual(update.properties, fields);
+  assert.equal(fields.provider_voice_id.writeOnly, true);
+  assert.equal(fields.pronunciation.writeOnly, true);
+  assert.equal(create.additionalProperties, false);
+  assert.equal(update.additionalProperties, false);
+});
+
 test('reader-state schema matches the runtime delta shape', () => {
   const document = documents.get(new URL('paths/books.yaml', root).href);
   const schema = document['/api/me/books/{bookId}/reader-state'].put.requestBody.content['application/json'].schema;

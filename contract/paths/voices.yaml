@@ -1176,34 +1176,37 @@ components:
         language: { $ref: '#/components/schemas/Language' }
         voice: { $ref: '#/components/schemas/NonemptyText', description: 發音能力所匹配的供應商音色 }
       additionalProperties: false
-    VoiceConfigFields:
+    VoicePatch:
       type: object
+      additionalProperties: false
       properties:
-        label: { $ref: '#/components/schemas/NonemptyText' }
-        language: { $ref: '#/components/schemas/Language' }
-        gender: { $ref: '#/components/schemas/Gender' }
-        provider_voice_id:
+        label: &voiceLabel { $ref: '#/components/schemas/NonemptyText' }
+        language: &voiceLanguage { $ref: '#/components/schemas/Language' }
+        gender: &voiceGender { $ref: '#/components/schemas/Gender' }
+        provider_voice_id: &providerVoiceId
           $ref: '#/components/schemas/NonemptyText'
           writeOnly: true
           description: 供應商原始音色識別碼，僅寫入
-        visibility: { $ref: '#/components/schemas/Visibility' }
-        pronunciation:
+        visibility: &voiceVisibility { $ref: '#/components/schemas/Visibility' }
+        pronunciation: &voicePronunciation
           oneOf:
             - $ref: '#/components/schemas/Pronunciation'
             - type: 'null'
           writeOnly: true
           description: 供應商發音能力的適用範圍，null 清除
-    VoicePatch:
-      $ref: '#/components/schemas/VoiceConfigFields'
-      unevaluatedProperties: false
     CreateVoiceInput:
-      allOf:
-        - $ref: '#/components/schemas/VoiceConfigFields'
-        - type: object
-          required: [id, label, language, gender, provider_voice_id]
-          properties:
-            id: { $ref: '#/components/schemas/DeploymentId' }
-      unevaluatedProperties: false
+      # Keep required and properties together so generated clients enforce creation fields.
+      type: object
+      additionalProperties: false
+      required: [id, label, language, gender, provider_voice_id]
+      properties:
+        id: { $ref: '#/components/schemas/DeploymentId' }
+        label: *voiceLabel
+        language: *voiceLanguage
+        gender: *voiceGender
+        provider_voice_id: *providerVoiceId
+        visibility: *voiceVisibility
+        pronunciation: *voicePronunciation
       description: visibility 省略時預設 public
     GroupMemberInput:
       type: object
