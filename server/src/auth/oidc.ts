@@ -19,7 +19,7 @@ const maxFlowLifetime = fiveMinutes + exchangeLifetime + fiveMinutes;
 type Purpose = 'login' | 'bind' | 'reauth';
 type Account = { userId: string; family: string; credentialId: string | null };
 type Flow = {
-  purpose: Purpose; account: Account | null; returnTo: 'admin' | 'shelf';
+  purpose: Purpose; account: Account | null; returnTo: 'shelf';
   started: number; policy: number; nonce: string;
 };
 type Identity = { id: string; user_id: string };
@@ -156,7 +156,9 @@ function fields(ctx: Ctx, ...allowed: string[]) {
 
 function account(ctx: Ctx, purpose: Purpose): Account | null {
   if (purpose === 'login') return null;
-  const userId = requireUser(ctx).id;
+  const user = requireUser(ctx);
+  if (purpose === 'reauth' && user.role === 'admin') throw new HttpError(403, 'local administrator verification required');
+  const userId = user.id;
   const current = family(ctx);
   if (purpose === 'bind') requireRecent(ctx);
   const credentialId = forUser(ctx, userId)?.id ?? null;
@@ -173,7 +175,7 @@ function requireSameAccount(ctx: Ctx, flow: Flow | Exchange) {
 async function start(ctx: Ctx, auth: AuthConfig) {
   const { purpose, return_to = 'shelf' } = fields(ctx, 'purpose', 'return_to');
   if ((purpose !== 'login' && purpose !== 'bind' && purpose !== 'reauth') ||
-      (return_to !== 'admin' && return_to !== 'shelf')) invalid();
+      return_to !== 'shelf') invalid();
   trackUnlinks(ctx);
   const flow: Flow = {
     purpose, returnTo: return_to, account: account(ctx, purpose), policy: version(ctx.db),
@@ -206,6 +208,9 @@ async function callback(ctx: Ctx) {
   const state = token(url.searchParams.get('state'));
   // Commit consumption before any provider I/O, even for cancellation or a failed grant.
   const flow = atomic(ctx.db, () => takeTx<Flow>(ctx.db, scope(auth, key, 'callback'), state));
+  // Reject obsolete admin challenges before exchanging the authorization code.
+  if (flow.returnTo !== 'shelf' || (flow.purpose === 'reauth' && (!flow.account ||
+      !ctx.db.prepare("SELECT 1 FROM users WHERE id=? AND role='member' AND disabled=0 AND pending=0").get(flow.account.userId)))) invalid();
   if (url.searchParams.has('error') || url.searchParams.getAll('code').length !== 1) invalid();
   const client = await provider(ctx);
   const result = await oidc.authorizationCodeGrant(client, url, {
@@ -228,10 +233,10 @@ async function callback(ctx: Ctx) {
     if (account) {
       // Top-level GET has no bearer. The concluding POST must also present the original family.
       if (!ctx.db.prepare(`SELECT 1 FROM session_families f JOIN users u ON f.user_id=u.id
-        WHERE f.family=? AND u.id=? AND u.disabled=0 AND u.pending=0
+        WHERE f.family=? AND u.id=? AND u.disabled=0 AND u.pending=0 AND (?='bind' OR u.role='member')
         AND (f.absolute_expires_at IS NULL OR f.absolute_expires_at>?)
         AND EXISTS (SELECT 1 FROM sessions s WHERE s.family=f.family AND s.expires_at>?)`)
-        .get(account.family, account.userId, Date.now(), Date.now())) invalid();
+        .get(account.family, account.userId, purpose, Date.now(), Date.now())) invalid();
       if (purpose === 'bind') {
         if (identity || forUser(ctx, account.userId) || !ctx.db.prepare(`SELECT 1 FROM auth_proofs
           WHERE family=? AND version=? AND expires_at>?`).get(account.family, flow.policy, Date.now())) invalid();

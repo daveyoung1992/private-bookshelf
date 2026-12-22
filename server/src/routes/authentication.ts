@@ -60,7 +60,6 @@ export async function routeAuthentication(ctx: Ctx) {
   switch (path) {
     case '/api/auth/passkeys/options':
     case '/api/auth/passkeys/verify':
-      requireMethod(ctx.db, 'passkey');
       return passkeyRoute(ctx, action);
     case '/api/account/passkeys/rename':
     case '/api/account/passkeys/delete': return passkeyRoute(ctx, action);
@@ -87,8 +86,7 @@ export async function routeAuthentication(ctx: Ctx) {
     case '/api/admin/auth/revoke': return adminRevoke(ctx);
     case '/api/admin/auth/preview':
     case '/api/admin/auth/transition':
-    case '/api/admin/auth/approve':
-    case '/api/admin/auth/clear-passwords': return policyRoute(ctx, action);
+    case '/api/admin/auth/approve': return policyRoute(ctx, action);
     default: throw new HttpError(404, 'not found');
   }
 }

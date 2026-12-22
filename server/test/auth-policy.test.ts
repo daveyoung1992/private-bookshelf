@@ -89,7 +89,7 @@ for (const [i, from] of policies.entries()) for (const [j, to] of policies.entri
     const common = from.find(method => to.includes(method));
     const initialVersion = version(db);
     const oldChallenge = putTx(db, 'challenge', {});
-    prove(from[0]);
+    prove('passkey');
     const direct = await request(ctx, 'save', to);
     if (!common) {
       await assert.rejects(call(ctx, 'transition', direct), { status: 409 });
@@ -98,7 +98,7 @@ for (const [i, from] of policies.entries()) for (const [j, to] of policies.entri
       assert.deepEqual(publicMethods(ctx).target, to);
       assert.throws(() => requireRecent(ctx), { status: 403 });
     }
-    prove(common ?? to[0]);
+    prove('passkey');
     const final = common ? direct : await request(ctx, 'finish', to);
     await call(ctx, 'transition', { ...final, auto_redirect: to.length === 1 && to[0] === 'oidc' });
     assert.equal(version(db), initialVersion + (common ? 1 : 2));
@@ -162,7 +162,7 @@ test('A1 → A4 → A2 tracks active members, requires exact confirmations and n
   });
   prove('password');
   const finish = () => request(ctx, 'finish', ['passkey']);
-  await assert.rejects(call(ctx, 'transition', await finish()), { status: 403 });
+  await assert.rejects(call(ctx, 'transition', await finish()), { status: 409 });
   reauth(ctx, 'passkey', key(db, admin));
   db.prepare("UPDATE users SET role='admin' WHERE id=?").run(unverified);
   await assert.rejects(call(ctx, 'transition', { ...await finish(), confirmed_ids: [missing, unverified] }), { status: 409 });
@@ -194,18 +194,18 @@ test('A1 → A4 → A2 tracks active members, requires exact confirmations and n
 
 test('cancel keeps both methods and credentials, and returning to A1 checks new members again', async t => {
   const { ctx, member, db, prove } = setup(t, ['password']);
-  prove('password');
+  prove('passkey');
   await call(ctx, 'transition', await request(ctx, 'start', ['passkey']));
   const user = member();
   key(db, user);
-  prove('password');
+  prove('passkey');
   await assert.rejects(call(ctx, 'transition', await request(ctx, 'start', ['password'])), { status: 409 });
   await assert.rejects(call(ctx, 'transition', await request(ctx, 'finish', ['password'])), { status: 409 });
   await call(ctx, 'transition', await request(ctx, 'cancel', ['password', 'passkey']));
   assert.equal(publicMethods(ctx).target, null);
   assert.deepEqual(methods(db), ['password', 'passkey']);
   assert.ok(db.prepare('SELECT id FROM user_passkeys WHERE user_id=?').get(user));
-  prove('password');
+  prove('passkey');
   const save = await request(ctx, 'save', ['password']);
   await assert.rejects(call(ctx, 'transition', save), { status: 409 });
   await call(ctx, 'transition', { ...save, confirmed_ids: [user] });
@@ -220,11 +220,11 @@ test('pure OIDC requires current-issuer verification, including direct writes, a
   identity(db, pending);
   db.prepare('UPDATE users SET disabled=1 WHERE id=?').run(disabled);
   const oidc = context(login('oidc').accessToken);
-  prove('oidc');
+  prove('passkey');
   const direct = await request(ctx, 'save', ['oidc']);
   await assert.rejects(call(ctx, 'transition', { ...direct, confirmed_ids: [user] }), { status: 409 });
   await call(ctx, 'transition', { ...direct, action: 'start' });
-  prove('oidc');
+  prove('passkey');
   await assert.rejects(call(ctx, 'transition', await request(ctx, 'finish', ['oidc'])), { status: 409 });
   db.prepare('UPDATE user_oidc_identities SET last_used_at=? WHERE user_id=? AND issuer=?').run(Date.now(), user, issuer);
   await call(ctx, 'transition', { ...await request(ctx, 'finish', ['oidc']), auto_redirect: true, auto_approve: true });
@@ -232,7 +232,7 @@ test('pure OIDC requires current-issuer verification, including direct writes, a
   assert.ok(after.auto_redirect && after.auto_approve);
   assert.equal(JSON.stringify(after).includes(issuer), false);
   await assert.rejects(call(oidc, 'approve', { id: pending }), { status: 403 });
-  prove('oidc', oidc);
+  prove('passkey', oidc);
   const unverified = member(true);
   identity(db, unverified, issuer, false);
   identity(db, missing, 'https://former.example.org');
@@ -295,21 +295,18 @@ test('narrowing rolls back failed media revocation, then invalidates invitations
   assert.ok(sessions.rotate(kept.refreshToken));
 });
 
-test('clearing historical passwords requires separate confirmation and current proof, preserving other credentials', async t => {
-  const { ctx, db, admin, prove, context, login } = setup(t, ['password', 'passkey']);
+test('policy changes preserve every credential even for password-only readers', async t => {
+  const { ctx, db, admin, prove, context, login } = setup(t, ['password','passkey']);
   const kept = context(login('passkey').accessToken);
+  const read = () => ['users', 'user_passkeys', 'user_oidc_identities'].map(table => db.prepare('SELECT * FROM ' + table + ' ORDER BY id').all());
+  const before = read();
   prove('passkey');
-  await assert.rejects(call(ctx, 'clear-passwords', { confirm: true }), { status: 409 });
   await call(ctx, 'transition', await request(ctx, 'save', ['passkey']));
-  await assert.rejects(call(kept, 'clear-passwords', { confirm: true }), { status: 403 });
+  assert.deepEqual(read(), before);
   prove('passkey', kept);
-  await assert.rejects(call(kept, 'clear-passwords', { confirm: 1 }), { status: 400 });
-  assert.ok(findUserById(db, admin)?.passwordHash);
-  await call(kept, 'clear-passwords', { confirm: true });
-  assert.equal(findUserById(db, admin)?.passwordHash, null);
-  assert.equal(db.prepare('SELECT password_verified_at FROM users').get()!.password_verified_at, null);
-  assert.equal(login('passkey').user.id, admin);
-  assert.ok(db.prepare("SELECT 1 FROM audit_log WHERE action='auth.policy.clear-passwords'").get());
+  await call(kept, 'transition', await request(kept, 'save', ['password','passkey']));
+  assert.deepEqual(read(), before);
+  assert.equal(login('password').user.id, admin);
 });
 
 test('adding Passkey keeps password-only members and sessions without a transition or readiness checks', async t => {
@@ -354,7 +351,7 @@ test('HTTP policy writes require an administrator and expire the proof on commit
   const active = await (await app.request('/api/auth/methods')).json();
   assert.deepEqual(active.methods, ['password', 'passkey']);
   assert.deepEqual(active.target, ['passkey']);
-  assert.equal((await post('admin/auth/clear-passwords', { confirm: true })).status, 403);
+  assert.equal((await post('admin/auth/clear-passwords', { confirm: true })).status, 404);
   const audit = app.db.prepare("SELECT * FROM audit_log WHERE action='auth.policy.start'").get();
   assert.ok(audit);
   for (const value of [admin, adminPassword, preview.snapshot]) assert.ok(!JSON.stringify(audit).includes(value));
@@ -378,6 +375,11 @@ test('HTTP rejects a stale preview, then invalidates every access and refresh to
     post('admin/auth/transition', { ...target, action: 'save', version, snapshot });
   assert.equal((await settings(removed.accessToken)).status, 200);
   assert.equal((await post('account/reauth', { password: config.adminPassword })).status, 200);
+  assert.equal((await submit(await preview())).status, 403);
+  const session = new Sessions(db);
+  reauth({ db, config, user: session.authenticate(removed.accessToken), sessions: session,
+    req: { headers: { authorization: 'Bearer ' + removed.accessToken } } } as Ctx, 'passkey',
+    String(db.prepare('SELECT id FROM user_passkeys WHERE user_id=?').get(admin)!.id));
   const stale = await preview();
   key(db, admin); // Same member, role and readiness, different credential set.
   assert.equal((await submit(stale)).status, 409);

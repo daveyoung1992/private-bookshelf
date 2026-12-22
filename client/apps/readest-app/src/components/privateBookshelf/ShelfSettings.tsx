@@ -48,7 +48,7 @@ export function ShelfSettings({ api, user, capabilities, connectionError, hostFo
         expandNowPlaying();
       }}><Headphones size={18} />打开播放器</Button>}
     </div>}
-    {api && <Disclosure defaultOpen={!!security}>
+    {api && <Disclosure key={security ?? 'settings'} defaultOpen={!!security}>
       <DisclosureButton className={s['service']}>
         <ShieldCheck /><span>账号与安全<small>登录方式、会话与登录记录</small></span><ChevronRight size={18} />
       </DisclosureButton>
@@ -68,7 +68,7 @@ export function ShelfSettings({ api, user, capabilities, connectionError, hostFo
         {capabilities && <p role='status'>已连接 {capabilities.name} · API {capabilities.api_version} · TTS {capabilities.capabilities.tts_provider}</p>}
       </DisclosurePanel>
     </Disclosure>
-    {api && <Disclosure defaultOpen={!security}>
+    {api && <Disclosure key={security ? 'closed' : 'voices'} defaultOpen={!security}>
       <DisclosureButton className={s['service']}>
         <AudioLines /><span>音色试听<small>按语言、性别浏览可用音色</small></span><ChevronRight size={18} />
       </DisclosureButton>

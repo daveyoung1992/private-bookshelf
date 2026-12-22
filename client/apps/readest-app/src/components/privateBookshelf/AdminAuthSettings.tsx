@@ -43,22 +43,6 @@ function Progress({ members, confirmed, onConfirm }: {
   </section>;
 }
 
-function ClearPasswords({ api, settings, reload }: Props) {
-  const count = settings.members.filter((member) => member.methods.includes('password')).length;
-  const [checked, setChecked] = useState(false);
-  const { run, writing, feedback } = useAdminAction();
-  if (!count || settings.methods.includes('password')) return null;
-  return <SettingsOptions standalone title={`清除历史密码 · ${count} 人`}>
-    <p>关闭密码登录会保留历史密码。清除会撤销受影响成员的全部会话。重新开启密码登录后，这些成员需要重新设置密码。</p>
-    <SettingsCheck checked={checked} onChange={setChecked}>我确认永久清除 {count} 人的历史密码，此操作不可撤销</SettingsCheck>
-    <AdminConfirm api={api} allowed={settings.methods} className='set-primary red' disabled={writing || !checked} onConfirm={() => run(async () => {
-      await authRequest(api, '/api/admin/auth/clear-passwords', { confirm: true });
-      reload();
-    })}>永久清除历史密码</AdminConfirm>
-    {feedback}
-  </SettingsOptions>;
-}
-
 export function AdminAuthSettings({ api, settings, reload }: Props) {
   const { methods: current, target } = settings;
   const [configuringOidc, setConfiguringOidc] = useState(false);
@@ -71,8 +55,8 @@ export function AdminAuthSettings({ api, settings, reload }: Props) {
   const { run, feedback, writing, clearError } = useAdminAction();
   const union = methods.filter((method) => current.includes(method) || selected.includes(method));
   const narrowing = current.some(method => !selected.includes(method));
+  const needsTransition = !current.some(method => selected.includes(method));
   const restoring = settings.members.some(member => member.methods.some(m => selected.includes(m) && !current.includes(m)));
-  const shared = current.filter((method) => selected.includes(method));
   const ready = { password: true, passkey: settings.passkey_ready, oidc: settings.oidc_ready };
   const preview = (action: Action) => run(async () => {
     const goal = action === 'cancel' ? current : selected;
@@ -108,7 +92,7 @@ export function AdminAuthSettings({ api, settings, reload }: Props) {
       reload();
     } catch (failure) { setReview(undefined); throw failure; }
   }, '成员、凭据或设置已变化，请刷新进度并重新预检。');
-  if (configuringOidc) return <AdminOidcSettings api={api} allowed={current}
+  if (configuringOidc) return <AdminOidcSettings api={api}
     onClose={() => setConfiguringOidc(false)} reload={() => { setConfiguringOidc(false); reload(); }} />;
   return <SettingsPage title='认证与安全' back={<Button className='set-text' disabled={writing} onClick={reload}>刷新进度</Button>}>
     <section className='set-panel'>
@@ -138,16 +122,15 @@ export function AdminAuthSettings({ api, settings, reload }: Props) {
           <Button className='set-text danger' disabled={writing} onClick={() => void preview('cancel')}>取消计划</Button>
         </> : <>
           {narrowing && !!selected.length && <>
-            <small>分步切换期间将开放{methodNames(union)}，方便成员补充凭据。没有共同方式时须分步切换。</small>
+            <small>分步切换期间将开放{methodNames(union)}，方便成员登记并验证目标登录方式。{needsTransition && '没有共同登录方式时须分步切换。'}</small>
             <Button className='set-primary' disabled={writing} onClick={() => void preview('start')}>预检分步切换</Button>
           </>}
-          {narrowing || restoring ? <Button className='set-text' disabled={writing || !shared.length} onClick={() => void preview('save')}>预检并直接保存</Button>
-            : <AdminConfirm api={api} allowed={current} disabled={writing} onConfirm={submit}>确认保存</AdminConfirm>}
+          {narrowing || restoring ? <Button className='set-text' disabled={writing || needsTransition} onClick={() => void preview('save')}>预检并直接保存</Button>
+            : <AdminConfirm api={api} disabled={writing} onConfirm={submit}>确认保存</AdminConfirm>}
         </>}
         {feedback}
       </section>
       {target && <SettingsOptions standalone defaultOpen title='查看进度'><Progress members={settings.members} /></SettingsOptions>}
-      <ClearPasswords api={api} settings={settings} reload={reload} />
     </> : <>
       <section className='set-panel'>
         <h2>{actions[review.action]} · 核对影响</h2>
@@ -163,9 +146,9 @@ export function AdminAuthSettings({ api, settings, reload }: Props) {
       </section>
       {narrowing && review.action !== 'cancel' && <Progress key={review.data.snapshot} members={review.data.members} confirmed={confirmed}
         onConfirm={finalizing && !blocked ? setConfirmed : undefined} />}
-      {blocked && <p role='alert' className='set-feedback error'>管理员必须先完成验证。仅保留 OIDC 时，所有在用成员都须先完成验证。</p>}
+      {blocked && <p role='alert' className='set-feedback error'>所有在用管理员都须先验证目标登录方式。仅保留 OIDC 时，所有在用成员都须先验证统一账号。</p>}
       {finalizing && !blocked && !!remaining.length && <p>建议继续过渡。若确认稍后补办，请逐人勾选，切换后可在原账号办理激活或恢复。</p>}
-      <AdminConfirm api={api} allowed={finalizing ? shared : current} disabled={writing || blocked || (finalizing && confirmed.length !== remaining.length) || (!!restoredMembers.length && !restore)}
+      <AdminConfirm api={api} disabled={writing || blocked || (finalizing && confirmed.length !== remaining.length) || (!!restoredMembers.length && !restore)}
         onConfirm={submit}>确认{actions[review.action]}</AdminConfirm>
       <Button className='set-text' disabled={writing} onClick={() => setReview(undefined)}>返回修改</Button>
     </>}

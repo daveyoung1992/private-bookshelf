@@ -228,5 +228,5 @@ test('admin writes require recent proof for password resets and promotions; clos
   assert.equal((await app.request(path, auth(newAdmin.accessToken, jsonBody({ username: 'closed', [passField]: next })))).status, 403);
   assert.equal(findUserByUsername(app.db, 'closed'), null);
   assert.equal((await app.request(`${path}/${user.id}`, auth(newAdmin.accessToken, jsonBody({ [passField]: randomUUID() }, { method: 'PUT' })))).status, 403);
-  assert.equal((await app.request('/api/account/reauth', auth(newAdmin.accessToken, jsonBody({ [passField]: config.adminPassword })))).status, 403);
+  assert.equal((await app.request('/api/account/reauth', auth(newAdmin.accessToken, jsonBody({ [passField]: config.adminPassword })))).status, 200);
 });

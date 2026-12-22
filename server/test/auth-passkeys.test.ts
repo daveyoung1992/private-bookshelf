@@ -59,7 +59,8 @@ function authenticator() {
 }
 
 async function setup(t: TestContext) {
-  const config = loadConfig({ PBS_DB_PATH: ':memory:', PBS_PUBLIC_URL: origin });
+  const config = loadConfig({ PBS_DB_PATH: ':memory:', PBS_PUBLIC_URL: origin,
+    PBS_OIDC_ISSUER: 'https://issuer.example', PBS_OIDC_CLIENT_ID: 'test' });
   const db = createDatabase(config);
   t.after(() => db.close());
   const sessions = new Sessions(db);
@@ -96,11 +97,16 @@ async function setup(t: TestContext) {
     assert.equal(start.options.allowCredentials?.length ?? 0, 0);
     return verify(start.transaction, key.assert(start.options, overrides), access);
   }
-  return { config, db, sessions, admin, token, policy, context, recent, run, options, verify, add, login };
+  function oidcSession(userId = admin.user.id) {
+    db.prepare(`INSERT INTO user_oidc_identities(id,user_id,issuer,subject,created_at,last_used_at)
+      VALUES(?,?,?,?,1,1)`).run(userId, userId, config.auth!.issuer, userId);
+    return sessions.issueVerified(userId, 'oidc', userId).accessToken;
+  }
+  return { config, db, sessions, admin, token, policy, context, recent, run, options, verify, add, login, oidcSession };
 }
 
 test('registration binds a stable handle, username, family and recent proof, and never verifies a key by registering it', async t => {
-  const { config, db, sessions, token, recent, options, verify, run } = await setup(t);
+  const { config, db, sessions, token, recent, options, verify, run, login } = await setup(t);
   await assert.rejects(options('register'), { status: 401 });
   await assert.rejects(options('register', token), { status: 403 });
   await assert.rejects(options('unknown'), { status: 400 });
@@ -132,6 +138,8 @@ test('registration binds a stable handle, username, family and recent proof, and
   assert.equal(row.rp_id, rpId);
   assert.equal(row.device_type, 'multiDevice');
   assert.deepEqual(JSON.parse(String(row.transports)), ['internal']);
+  await assert.rejects(options('register', token), { status: 403 });
+  await login(key, {}, token);
   const duplicate = await options('register', token);
   assert.equal(duplicate.options.excludeCredentials[0].id, key.id);
   await assert.rejects(verify(duplicate.transaction, key.register(duplicate.options), token), { status: 409 });
@@ -217,10 +225,91 @@ test('expired, disabled and superseded ceremonies fail, including a policy chang
   await assert.rejects(options('login'), { status: 409 });
 });
 
+test('OIDC-only admins keep local keys for reauth and management without enabling passkey login or fallback', async t => {
+  const { db, config, policy, recent, add, oidcSession, options, login, run, sessions } = await setup(t);
+  recent();
+  const key = await add();
+  policy('oidc');
+  const access = oidcSession();
+  await assert.rejects(options('login', access), { status: 403 });
+  await assert.rejects(options('login'), { status: 403 });
+  await assert.rejects(login(key, { challenge: 'wrong' }, access), { status: 401 });
+  assert.equal(db.prepare('SELECT last_used_at FROM user_passkeys').get()?.last_used_at, null);
+  await assert.rejects(add(access), { status: 403 });
+  await assert.rejects(run('delete', { id: key.id }, access), { status: 403 });
+  assert.deepEqual(await login(key, {}, access), { ok: true });
+  const backup = await add(access);
+  await run('rename', { id: backup.id, name: 'Phone' }, access);
+  assert.equal(db.prepare('SELECT name FROM user_passkeys WHERE id=?').get(backup.id)?.name, 'Phone');
+
+  // A different issuer leaves no usable login, even with another local key and a stored password.
+  const issuer = config.auth!.issuer;
+  config.auth!.issuer = 'https://other.example';
+  await assert.rejects(run('delete', { id: backup.id }, access), { status: 409, message: 'cannot remove last login method' });
+  config.auth!.issuer = issuer;
+  await run('delete', { id: backup.id }, access);
+  await run('delete', { id: key.id }, access);
+  assert.equal(db.prepare('SELECT 1 FROM user_passkeys').get(), undefined);
+  assert.equal(db.prepare("SELECT 1 FROM auth_proofs WHERE method='passkey'").get(), undefined);
+  assert.ok(sessions.authenticate(access));
+});
+
+test('only an admin without local credentials can enroll a first key without proof, and demotion stops in-flight reauth', async t => {
+  const { admin, db, policy, oidcSession, options, verify, add } = await setup(t);
+  policy('oidc');
+  db.prepare('UPDATE users SET password_hash=NULL WHERE id=?').run(admin.user.id);
+  const access = oidcSession();
+  const pending = await options('register', access);
+  const key = await add(access);
+  await assert.rejects(verify(pending.transaction, authenticator().register(pending.options), access), { status: 403 });
+  const start = await options('reauth', access);
+  const inFlight = verify(start.transaction, key.assert(start.options), access);
+  db.prepare("UPDATE users SET role='member' WHERE id=?").run(admin.user.id);
+  await assert.rejects(inFlight, { status: 403 });
+  assert.equal(db.prepare('SELECT last_used_at FROM user_passkeys').get()?.last_used_at, null);
+  assert.equal(db.prepare('SELECT 1 FROM auth_proofs').get(), undefined);
+});
+
+test('disabled passkeys reject member operations, invitation helpers and relabelled login transactions', async t => {
+  const { admin, token, db, policy, recent, add, context, options, run, login, oidcSession } = await setup(t);
+  recent();
+  const key = await add();
+  const start = await options('login');
+  const ctx = context(token);
+  const subject = { handle: encode(randomBytes(32)), username: 'reader', displayName: 'Reader' };
+  const invite = await registrationOptions(ctx, subject);
+  const memberKey = authenticator();
+  const response = memberKey.register(invite.options);
+  const verified = await verifyRegistration(ctx, invite.challenge, response);
+  const memberId = newMember(db, subject.username, subject.displayName, null, false, subject.handle);
+  storePasskey(db, memberId, verified, 'Phone');
+  // Keep the version unchanged to exercise the purpose check independently of transaction expiry.
+  db.prepare('UPDATE auth_settings SET methods=?').run(JSON.stringify(['password']));
+  await assert.rejects(run('verify', { purpose: 'reauth', transaction: start.transaction,
+    response: key.assert(start.options) }, token), { status: 403 });
+  assert.equal(db.prepare('SELECT last_used_at FROM user_passkeys').get()?.last_used_at, null);
+  await assert.rejects(registrationOptions(ctx, { ...subject, userId: admin.user.id }), { status: 403 });
+  await assert.rejects(verifyRegistration(ctx, invite.challenge, response), { status: 403 });
+  assert.throws(() => storePasskey(db, admin.user.id, verified, 'Phone'), { status: 403 });
+
+  policy('oidc');
+  const member = oidcSession(memberId);
+  const access = oidcSession();
+  for (const purpose of ['login', 'register', 'reauth']) await assert.rejects(options(purpose, member), { status: 403 });
+  await assert.rejects(login(memberKey, {}, access), { status: 401 });
+  await login(key, {}, access);
+  for (const action of ['rename', 'delete']) {
+    const body = { id: memberKey.id, name: 'Other' };
+    await assert.rejects(run(action, body, member), { status: 403 });
+    await assert.rejects(run(action, body, access), { status: 404 });
+  }
+});
+
 test('deleting a key atomically revokes only its families and protects the last usable method', async t => {
   const { recent, add, login, sessions, run, token, policy, db, options, verify } = await setup(t);
   recent();
   const key = await add();
+  await login(key, {}, token);
   const backup = await add();
   const a = await login(key);
   const b = await login(key);

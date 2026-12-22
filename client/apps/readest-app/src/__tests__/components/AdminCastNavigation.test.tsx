@@ -38,6 +38,7 @@ beforeEach(() => {
     const url = new URL(String(input));
     switch (url.pathname) {
       case '/api/capabilities': return Response.json({ source_url: null });
+      case '/api/account/security': return Response.json({ admin_verification: 'password', passkey_available: true });
       case '/api/admin/books': return Response.json({ books: [book], page: 1, per_page: 1, total: 1 });
       case '/api/admin/categories': return Response.json({ categories: [] });
       case '/api/admin/book-groups': return Response.json({ groups: [] });

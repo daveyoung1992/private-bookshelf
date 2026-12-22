@@ -39,7 +39,7 @@
     tags: [admin]
     summary: 保存 OIDC 提供商配置
     description: |
-      由 requireAdmin 保護，需同登入族、同策略版本、5 分鐘內的重新認證證明。
+      由 requireAdmin 保護，按 account/security 的 admin_verification 執行管理員敏感操作確認及本地二次驗證規則。
       服務端核對 version、locked 和欄位約束，對本次提交的有效配置執行 Discovery，成功後方可保存。寫入時複查版本及鎖定狀態。
       保存配置不會自動啟用 OIDC。回應與審計不包含密鑰、原始供應商錯誤或其他敏感資料。
     requestBody:
@@ -121,12 +121,12 @@
     tags: [admin]
     summary: 開始、完成、取消認證切換或直接保存策略
     description: |
-      僅增加方式使用 save，不檢查成員就緒或開啟過渡。只有移除既有方式才可用 start，將當前策略與目標取聯集並保存過渡目標。finish 完成切換，cancel 取消目標並保留當前已啟用的方式。save 直接調整策略，執行同樣的預檢和保護。
-      需同登入族、同策略版本、5 分鐘內的重新認證證明。start 使用當前方式，其餘策略收緊操作須使用當前與保留方式的交集。
-      服務端在寫事務內核對 version、snapshot、配置、成員就緒、證明和逐人確認。任何在用管理員未就緒均不可跳過。純 OIDC 目標要求所有在用成員已驗證。
+      僅增加方式使用 save，不檢查成員就緒或開啟過渡。只有移除既有方式才可用 start，將當前策略與目標取聯集並保存過渡目標。finish 完成切換，cancel 取消目標並保留當前已啟用的方式。save 直接調整策略，執行同樣的預檢和保護。當前與目標沒有共同登入方式時必須先 start，拒絕直接 save。
+      按 account/security 的 admin_verification 執行管理員本地二次驗證規則，操作證明與當前或目標登入方式獨立。
+      服務端在寫事務內核對 version、snapshot、配置及適用的操作證明。收緊策略生效時核對目標成員就緒及逐人確認，任何在用管理員未就緒均不可跳過。純 OIDC 目標要求所有在用成員已驗證。
       只有目標策略仍提供定向激活或恢復途徑時，才可通過 confirmed_ids 逐人確認未就緒的普通成員。拒絕全關及最後可登入管理員失效。
       生效後遞增策略版本，撤銷關閉方式的全部登入族、舊認證事務及不再有可用方式的邀請。其他邀請限原允許方式與當前方式的交集。
-      關閉方式保留舊憑據供日後明確重開。永久清除舊密碼是獨立操作。auto_redirect 僅純 OIDC 時生效，auto_approve 僅控制新 OIDC 成員的審批。
+      任何開關切換均保留所有人的憑據和既有驗證記錄，重開方式時有效歷史憑據恢復登入可用性。僅撤銷關閉方式簽發的會話族，其他有效會話保留。auto_redirect 僅純 OIDC 時生效，auto_approve 僅控制新 OIDC 成員的審批。
     requestBody:
       required: true
       content:
@@ -163,7 +163,7 @@
     operationId: postAdminAuthApprove
     tags: [admin]
     summary: 審批指定待審批成員
-    description: 需近期重新認證。審批沿用原成員 ID 和書籍權限，停用狀態仍然有效。審批後成員重新登入。
+    description: 按 admin_verification 執行管理員敏感操作確認及二次驗證規則。審批沿用原成員 ID 和書籍權限，停用狀態仍然有效。審批後成員重新登入。
     requestBody:
       required: true
       content:
@@ -182,36 +182,13 @@
       '404': { $ref: '../openapi.yaml#/components/responses/NotFound' }
       '409': { $ref: '../openapi.yaml#/components/responses/Conflict' }
 
-/api/admin/auth/clear-passwords:
-  post:
-    operationId: postAdminAuthClearPasswords
-    tags: [admin]
-    summary: 明確確認後永久清除已禁用的舊密碼
-    description: 僅在密碼方式已關閉且切換目標不含密碼、具有近期重新認證證明時辦理。客戶端展示影響人數及不可恢復性，須用戶明確確認。服務端清除雜湊及相應驗證記錄，撤銷受影響成員的舊會話，遞增策略版本並記錄審計。
-    requestBody:
-      required: true
-      content:
-        application/json:
-          schema:
-            type: object
-            required: [confirm]
-            additionalProperties: false
-            properties:
-              confirm: { type: boolean, const: true }
-    responses:
-      '200': { $ref: '#/components/responses/AdminAuthOk' }
-      '400': { $ref: './authentication.yaml#/components/responses/AuthInvalidInput' }
-      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
-      '403': { $ref: './authentication.yaml#/components/responses/AuthForbidden' }
-      '409': { $ref: '../openapi.yaml#/components/responses/Conflict' }
-
 /api/admin/auth/revoke:
   post:
     operationId: postAdminAuthRevoke
     tags: [admin]
     summary: 撤銷成員會話或指定認證憑據
     description: |
-      需近期重新認證。只提供 user_id 時撤銷目標全部登入族。提供 method=passkey 或 oidc 及 credential_id 時按憑據歸屬撤銷該憑據。
+      按 admin_verification 執行管理員敏感操作確認及二次驗證規則。只提供 user_id 時撤銷目標全部登入族。提供 method=passkey 或 oidc 及 credential_id 時按憑據歸屬撤銷該憑據。
       管理員可撤銷已禁用方式的憑據。撤銷 Passkey 或 OIDC 憑據時同時撤銷該憑據建立的登入族，保護最後可登入管理員。
       憑據、相關認證事務及會話撤銷原子完成，禁止以此接口更改成員角色、審批或書籍授權。
     requestBody:
@@ -301,7 +278,7 @@
     tags: [admin]
     summary: 簽發或重新簽發新成員、定向激活或恢復邀請
     description: |
-      需近期重新認證，邀請僅允許站點已開啟的密碼、Passkey。new 建立普通成員，預設 selected、無單書及分組授權、24 小時有效（最長 7 天）。可攜帶管理員明確設定的權限。
+      按 admin_verification 執行管理員敏感操作確認及二次驗證規則，邀請僅允許站點已開啟的密碼、Passkey。new 建立普通成員，預設 selected、無單書及分組授權、24 小時有效（最長 7 天）。可攜帶管理員明確設定的權限。
       activate、recover 的 user_id 固定為啟用且已審批的普通成員，預設 15 分鐘有效（最長 60 分鐘），只能選一種方式。激活指定尚未登記的方式，恢復指定待替換方式。
       定向邀請沿用原用戶名、角色和權限，禁止傳入新授權及顯示名稱。管理員帳號恢復走本機維護入口。
       replace_id 用於重簽，保留原預設授權及目標，原邀請和其派生事務失效。令牌至少 256 位隨機且只保存雜湊，完整連結僅回應一次。管理員自行轉交，客戶端本地生成 QR code。
@@ -369,7 +346,7 @@
     operationId: postAdminInvitationsRevoke
     tags: [admin]
     summary: 撤銷指定邀請及派生的待辦事務
-    description: 需近期重新認證。已撤銷的邀請不可繼續辦理或核銷。
+    description: 按 admin_verification 執行管理員敏感操作確認及二次驗證規則。已撤銷的邀請不可繼續辦理或核銷。
     requestBody:
       required: true
       content:

@@ -4,7 +4,7 @@ import { useEffect, useRef, useState } from 'react';
 import { ApiError, type PrivateBookshelfApi } from '@/services/privateBookshelf';
 import { canAutoLogin, loginFromResponse, type LoginResponse } from '@/services/privateBookshelf/apiAuth';
 import {
-  adminReturnUrl, finishAdminOidc, authenticatePasskey, authMessage, authRequest, getMethods, methodName,
+  authenticatePasskey, authMessage, authRequest, getMethods, methodName,
   passkeyAvailable, registerPasskey, startOidc, unsupported,
   type AuthEntry, type AuthMethods, type Invitation, type OidcResult,
 } from '@/services/privateBookshelf/authFlows';
@@ -47,10 +47,7 @@ export default function AccountLogin({ api, entry, current, initialError, onLogi
       if (result.status === 'profile') setProfile(result.transaction);
       setView(result.status);
     } else if ('ok' in result) {
-      if (result.return_to === 'admin') {
-        if (!finishAdminOidc(true)) window.location.replace(adminReturnUrl());
-      }
-      else onReturn('verified');
+      onReturn('verified');
     } else if (canSwitch()) onLogin(loginFromResponse(result), false);
     else onReturn(null);
   }
@@ -76,7 +73,6 @@ export default function AccountLogin({ api, entry, current, initialError, onLogi
         setPolicy(await getMethods(api));
         return receive(result);
       }
-      if (start?.kind === 'oidc_error' && finishAdminOidc(false)) return;
       if (start?.kind === 'oidc_error') setError('统一账号认证已取消或失败，请重试。');
       const methods = await getMethods(api);
       if (!methods.methods?.length) throw new Error('missing login methods');
@@ -88,7 +84,6 @@ export default function AccountLogin({ api, entry, current, initialError, onLogi
         void run(() => startOidc(api, 'login'), '无法打开统一账号登录，请手动重试。');
       }
     } catch {
-      if (start?.kind === 'oidc' && finishAdminOidc(false)) return;
       setView('failed');
       setError(start?.kind === 'invite' ? '邀请已过期、已使用或不可用，请重新打开原链接或联系管理员。'
         : start ? '统一账号认证未完成，请重新登录或联系管理员。' : '无法读取登录方式，请检查连接后重试。');

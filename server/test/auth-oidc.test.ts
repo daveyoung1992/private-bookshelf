@@ -354,6 +354,12 @@ test('A3 concurrent first join creates one mapped member, absolute session expir
   const rotated = await ok('auth/refresh', { refresh_token: session.refresh_token });
   assert.deepEqual(db.prepare('SELECT absolute_expires_at FROM session_families').get(), before);
   const bearer = rotated.access_token;
+  for (const claims of [{}, { auth_time: now() - 15 }, { auth_time: now() + 100 }, { sub: 'other', auth_time: now() }]) {
+    const url = await start('reauth', bearer);
+    assert.equal(url.searchParams.get('prompt'), 'login');
+    assert.equal(url.searchParams.get('max_age'), '0');
+    await follow(callback(url, claims), true);
+  }
   const code = await follow(callback(await start('reauth', bearer), { auth_time: now() }));
   await ok('auth/oidc/exchange', { code }, bearer);
   assert.equal((await send('account/oidc/unlink', {}, { bearer })).status, 409);
@@ -366,8 +372,8 @@ test('A3 concurrent first join creates one mapped member, absolute session expir
   assert.equal((await send('auth/refresh', { refresh_token: next.refresh_token })).status, 401);
 });
 
-test('A5 binding requires original recent family, reauth requires fresh auth_time, unlink revokes only OIDC', async t => {
-  const { db, local, login, send, ok, start, callback, follow, bind } = await fixture(t);
+test('A5 binding requires original recent family, admin uses only a local proof, unlink revokes only OIDC', async t => {
+  const { config, db, local, login, send, ok, start, callback, follow, bind } = await fixture(t);
   const bearer = await local(false);
   const before = findUserByUsername(db, 'admin');
   assert.equal((await send('auth/oidc/start', { purpose: 'bind' }, { bearer })).status, 403);
@@ -389,17 +395,9 @@ test('A5 binding requires original recent family, reauth requires fresh auth_tim
   assert.deepEqual(findUserByUsername(db, 'admin'), before);
   const session = await login();
   assert.equal(session.user.id, before!.id);
-  for (const claims of [{}, { auth_time: now() - 15 }, { auth_time: now() + 100 }, { sub: 'other', auth_time: now() }]) {
-    const url = await start('reauth', bearer);
-    assert.equal(url.searchParams.get('prompt'), 'login');
-    assert.equal(url.searchParams.get('max_age'), '0');
-    await follow(callback(url, claims), true);
-  }
-  const confirm = await follow(callback(await start('reauth', bearer, 'admin'), { auth_time: now() }));
-  assert.equal((await send('auth/oidc/exchange', { code: confirm }, { bearer: active })).status, 400);
-  assert.equal((await send('auth/oidc/exchange', { code: confirm }, { bearer })).status, 400);
-  const fresh = await follow(callback(await start('reauth', bearer, 'admin'), { auth_time: now() }));
-  assert.deepEqual(await ok('auth/oidc/exchange', { code: fresh }, bearer), { ok: true, return_to: 'admin' });
+  assert.equal((await send('auth/oidc/start', { purpose: 'reauth' }, { bearer })).status, 403);
+  assert.equal((await send('auth/oidc/start', { purpose: 'reauth', return_to: 'admin' }, { bearer })).status, 400);
+  await ok('account/reauth', { password: config.adminPassword }, bearer);
   const pendingLogin = await follow(callback(await start()));
   const inflight = callback(await start());
   const unrelated = callback(await start(), { sub: 'another' });
@@ -410,7 +408,46 @@ test('A5 binding requires original recent family, reauth requires fresh auth_tim
   assert.equal((await send('auth/refresh', { refresh_token: session.refresh_token })).status, 401);
   assert.equal((await send('books', undefined, { bearer: session.access_token })).status, 401);
   assert.equal((await send('books', undefined, { bearer })).status, 200);
-  assert.equal((await send('auth/oidc/start', { purpose: 'bind' }, { bearer })).status, 403);
+  // Unlink revokes the OIDC families, not an independently verified local proof.
+  assert.equal((await send('auth/oidc/start', { purpose: 'bind' }, { bearer })).status, 200);
+});
+
+test('OIDC-only administrators can confirm locally without enabling local login or contacting the issuer', async t => {
+  const { db, config, local, bind, login, send, ok, calls } = await fixture(t);
+  const original = await local();
+  await bind(original);
+  const oidc = await login();
+  const bearer = oidc.access_token;
+  const proof = { password: config.adminPassword };
+  db.prepare('UPDATE users SET disabled=1 WHERE role=?').run('member');
+  await ok('account/reauth', proof, bearer);
+  const methods = ['oidc'];
+  const { snapshot, version } = await ok('admin/auth/preview', { methods }, bearer);
+  await ok('admin/auth/transition', { methods, snapshot, version, action: 'save' }, bearer);
+  assert.equal((await send('books', undefined, { bearer: original })).status, 401);
+  const security = async () => (await send('account/security', undefined, { bearer })).body;
+  assert.equal((await security()).admin_verification, 'password');
+  const requests = calls.token;
+  assert.equal((await send('auth/login', { username: 'admin', ...proof })).status, 401);
+  const revoke = { user_id: findUserByUsername(db, 'kid')!.id };
+  assert.equal((await send('admin/auth/revoke', revoke, { bearer })).status, 403);
+  assert.equal((await send('account/reauth', { password: randomUUID() }, { bearer })).status, 403);
+  assert.equal((await send('admin/auth/revoke', revoke, { bearer })).status, 403);
+  await ok('account/reauth', proof, bearer);
+  await ok('admin/auth/revoke', revoke, bearer);
+  assert.equal(calls.token, requests);
+  assert.equal((await send('auth/oidc/start', { purpose: 'reauth' }, { bearer })).status, 403);
+  await ok('account/local-credentials', { password: null }, bearer);
+  const again = await login();
+  assert.equal(again.user.id, oidc.user.id);
+  const token = again.access_token;
+  assert.equal((await send('account/security', undefined, { bearer: token })).body.admin_verification, 'none');
+  await ok('admin/auth/revoke', revoke, token);
+  assert.ok(db.prepare("SELECT 1 FROM audit_log WHERE action='auth.admin.verification' AND detail='method=none'").get());
+  await ok('account/local-credentials', proof, token);
+  assert.equal((await send('admin/auth/revoke', revoke, { bearer: token })).status, 403);
+  assert.equal((await send('auth/login', { username: 'admin', ...proof })).status, 401);
+  assert.deepEqual((await send('auth/methods')).body.methods, ['oidc']);
 });
 
 test('A5 an unbound login cannot overwrite an existing account or race its explicit binding', async t => {

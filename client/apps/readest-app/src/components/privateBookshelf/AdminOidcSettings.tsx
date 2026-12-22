@@ -2,7 +2,7 @@ import { Button, Input } from '@headlessui/react';
 import { useState } from 'react';
 import { ApiError, type PrivateBookshelfApi } from '@/services/privateBookshelf';
 import { authRequest } from '@/services/privateBookshelf/authFlows';
-import { AdminConfirm, useAdminAction, useAdminRead, type Method } from './AdminAuth';
+import { AdminConfirm, useAdminAction, useAdminRead } from './AdminAuth';
 import { SettingsCheck, SettingsPage } from './AdminSettingsSection';
 
 const path = '/api/admin/auth/oidc';
@@ -16,7 +16,7 @@ type OidcSettings = {
   redirect_uri: string;
   locked: boolean;
 };
-type Props = { api: PrivateBookshelfApi; allowed: Method[]; onClose: () => void; reload: () => void };
+type Props = { api: PrivateBookshelfApi; onClose: () => void; reload: () => void };
 
 function validText(value: string, limit: number) {
   const trimmed = value.trim();
@@ -32,7 +32,7 @@ function validIssuer(value: string) {
   } catch { return false; }
 }
 
-function OidcForm({ api, allowed, onClose, reload, settings }: Props & { settings: OidcSettings }) {
+function OidcForm({ api, onClose, reload, settings }: Props & { settings: OidcSettings }) {
   const [draft, setDraft] = useState({ issuer: settings.issuer, client_id: settings.client_id,
     label: settings.label, max_hours: String(settings.max_hours) });
   const [secret, setSecret] = useState('');
@@ -119,7 +119,7 @@ function OidcForm({ api, allowed, onClose, reload, settings }: Props & { setting
       <small>测试连接检查 OIDC Discovery，保存时服务端会再次检查。{!locked && '保存配置后，可在登录方式设置中启用 OIDC。'}</small>
       <Button className='set-text' disabled={!valid || writing} onClick={() => void submit(true)}>测试连接</Button>
       {tested && <p className='set-feedback' role='status'>OIDC Discovery 测试成功。</p>}
-      <AdminConfirm api={api} allowed={allowed} disabled={!valid || writing} onConfirm={() => submit(false)}>确认保存 OIDC</AdminConfirm>
+      <AdminConfirm api={api} disabled={!valid || writing} onConfirm={() => submit(false)}>确认保存 OIDC</AdminConfirm>
       {discoveryFailed && <p className='set-feedback error' role='alert'>OIDC Discovery 暂时无法完成，请检查发行方地址、客户端配置及服务端网络连接后重试。</p>}
       {feedback}
     </section>

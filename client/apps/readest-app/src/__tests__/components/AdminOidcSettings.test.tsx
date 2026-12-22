@@ -30,7 +30,7 @@ function setup(config: Partial<typeof stored> = {}, overrides: Partial<AuthSetti
     if (handlers[requested]) return handlers[requested](init);
     if (requested === path && !init?.body) return Response.json({ ...stored, ...config });
     if (requested === '/api/account/security') return Response.json({ username: 'admin', methods: settings.methods,
-      has_password: true, passkeys: [], oidc: settings.methods.includes('oidc') });
+      admin_verification: 'password', passkey_available: true, has_password: true, passkeys: [], oidc: settings.methods.includes('oidc') });
     return Response.json({ ok: true });
   });
   const api = new PrivateBookshelfApi({ host: { baseUrl: 'https://books.example' }, session: () => ({ accessToken: 'fixture-access', refreshToken: 'fixture-refresh' }), fetchImpl: fetcher });

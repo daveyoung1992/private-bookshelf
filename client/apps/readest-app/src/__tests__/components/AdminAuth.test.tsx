@@ -1,22 +1,22 @@
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, expect, test, vi } from 'vitest';
 import AdminPage from '@/pages/admin.moke';
 import { saveHostConfig, saveSession } from '@/services/privateBookshelf';
+import { authenticatePasskey } from '@/services/privateBookshelf/authFlows';
 import type { AuthMember, AuthSettings, Method } from '@/components/privateBookshelf/AdminAuth';
 
 vi.mock('@/services/privateBookshelf/authFlows', async importOriginal => ({
   ...await importOriginal<typeof import('@/services/privateBookshelf/authFlows')>(),
-  confirmAdminOidc: vi.fn(async () => undefined),
   passkeyAvailable: () => true,
   authenticatePasskey: vi.fn(async () => ({ ok: true })),
 }));
 
-async function confirmAction(name: string, method: Method = 'password') {
+async function confirmAction(name: string, method: 'password' | 'passkey' = 'password') {
   fireEvent.click(await screen.findByRole('button', { name }));
   if (method === 'password') {
     fireEvent.change(await screen.findByLabelText('管理员密码'), { target: { value: 'test-current' } });
     click('验证并执行');
-  } else fireEvent.click(await screen.findByRole('button', { name: method === 'oidc' ? '使用统一账号重新验证' : '验证通行密钥' }));
+  } else fireEvent.click(await screen.findByRole('button', { name: '验证通行密钥' }));
   await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
 }
 
@@ -31,7 +31,12 @@ const account = `users/${encodeURIComponent(member.id)}/account`;
 const invite = { id: 'i1', purpose: 'new', user_id: null, display_name: '新读者', methods: ['password', 'passkey'],
   created_by: admin.id, expires_at: 1900000000000, status: 'active' };
 
-type Handler = (body: Record<string, unknown>) => Response;
+const securityPath = '/api/account/security';
+const security = (verification: 'password' | 'passkey' | 'none', methods: Method[] = ['oidc']) => Response.json({
+  username: admin.username, methods, admin_verification: verification, passkey_available: true,
+  has_password: verification !== 'none', passkeys: verification === 'passkey' ? [{ id: 'one' }] : [], oidc: methods.includes('oidc'),
+});
+type Handler = (body: Record<string, unknown>) => Response | Promise<Response>;
 function open(route: string, overrides: Partial<AuthSettings> = {}, handlers: Record<string, Handler> = {}) {
   const config = { ...settings, ...overrides };
   const writes: { path: string; body: Record<string, unknown> }[] = [];
@@ -50,7 +55,7 @@ function open(route: string, overrides: Partial<AuthSettings> = {}, handlers: Re
       case '/api/admin/auth/settings': return Response.json(config);
       case '/api/admin/auth/member': return Response.json({ passkeys: [], oidc: [], has_password: true });
       case '/api/admin/auth/preview': return Response.json({ ...config, snapshot: 'snapshot', affected_sessions: 3, affected_invitations: 2 });
-      case '/api/account/security': return Response.json({ username: admin.username, methods: config.methods, has_password: true, passkeys: [{id: "one"}], oidc: true });
+      case securityPath: return security('password', config.methods);
       case '/api/admin/users': return Response.json({ users });
       case '/api/admin/books': return Response.json({ books: [] });
       case '/api/admin/book-groups': return Response.json({ groups: [{ id: 'family', name: '家庭书单', book_ids: [] }] });
@@ -68,6 +73,7 @@ function open(route: string, overrides: Partial<AuthSettings> = {}, handlers: Re
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+  vi.clearAllMocks();
   window.localStorage.clear();
   window.history.replaceState(null, '', '/');
 });
@@ -159,7 +165,15 @@ test.each([{ target: 'oidc' as const, role: 'member' as const }, { target: 'pass
   expect(screen.queryByLabelText('当前密码')).toBeNull();
 });
 
-test('saves OIDC-only options using a retained method and rejects a stale preview', async () => {
+test('finishes an OIDC-only transition with a local passkey outside both login policies', async () => {
+  const { posted } = open('auth', { methods: ['password', 'oidc'], target: ['oidc'],
+    members: [{ ...admin, methods: ['oidc', 'passkey'] }] }, { [securityPath]: () => security('passkey', ['password', 'oidc']) });
+  fireEvent.click(await screen.findByRole('button', { name: '完成切换' }));
+  await confirmAction('确认完成切换', 'passkey');
+  await waitFor(() => expect(posted('auth/transition')).toEqual([expect.objectContaining({ action: 'finish', methods: ['oidc'] })]));
+});
+
+test('saves OIDC-only options using a local password and rejects a stale preview', async () => {
   const { posted } = open('auth', { methods: ['password', 'oidc'] }, {
     '/api/admin/auth/transition': () => Response.json({ error: 'policy preview changed' }, { status: 409 }),
   });
@@ -167,7 +181,7 @@ test('saves OIDC-only options using a retained method and rejects a stale previe
   expect(screen.queryByRole('checkbox', { name: /自动跳转/ })).toBeNull();
   check('密码'); check('自动批准 OIDC 新成员'); check('登录页自动跳转到统一账号');
   click('预检并直接保存');
-  await confirmAction('确认保存设置', 'oidc');
+  await confirmAction('确认保存设置');
   await screen.findByText(/请刷新进度并重新预检/);
   expect(posted('auth/transition')).toEqual([{ action: 'save', methods: ['oidc'], version: 2, snapshot: 'snapshot', confirmed_ids: [],
     auto_redirect: true, auto_approve: true }]);
@@ -175,7 +189,7 @@ test('saves OIDC-only options using a retained method and rejects a stale previe
 });
 
 test('restoring historical credentials explicitly lists and confirms affected users', async () => {
-  const { posted } = open('auth', { methods: ['passkey'] });
+  const { posted } = open('auth', { methods: ['passkey'] }, { [securityPath]: () => security('passkey', ['passkey']) });
   await screen.findByText('更改登录方式');
   check('密码');
   click('预检并直接保存');
@@ -186,17 +200,13 @@ test('restoring historical credentials explicitly lists and confirms affected us
   await waitFor(() => expect(posted('auth/transition')).toHaveLength(1));
 });
 
-test('cancelling retains current methods and clearing historical credentials needs separate confirmation', async () => {
+test('cancelling retains current methods and offers no historical password deletion', async () => {
   const { posted } = open('auth', { methods: ['passkey', 'oidc'], target: ['oidc'] });
   fireEvent.click(await screen.findByRole('button', { name: '取消计划' }));
-  await confirmAction('确认取消计划', 'passkey');
+  await confirmAction('确认取消计划');
   await waitFor(() => expect(posted('auth/transition')).toEqual([expect.objectContaining({ action: 'cancel', methods: ['passkey', 'oidc'] })]));
-  expect(posted('auth/clear-passwords')).toEqual([]);
-  fireEvent.click(await screen.findByRole('button', { name: /清除历史密码 · 2 人/ }));
-  expect(button('永久清除历史密码')).toHaveProperty('disabled', true);
-  check('我确认永久清除 2 人的历史密码，此操作不可撤销');
-  await confirmAction('永久清除历史密码', 'passkey');
-  await waitFor(() => expect(posted('auth/clear-passwords')).toEqual([{ confirm: true }]));
+  await screen.findByRole('button', { name: '取消计划' });
+  expect(screen.queryByText(/清除历史密码/)).toBeNull();
 });
 
 test('invites with selected access and a local QR code, defaulting to the transition target', async () => {
@@ -245,8 +255,90 @@ test('approves pending OIDC members without granting access or offering local re
   fireEvent.click(await screen.findByRole('button', { name: '批准加入' }));
   expect(screen.queryByText('设为管理员')).toBeNull();
   expect(screen.queryByText('修改密码')).toBeNull();
-  await confirmAction('确认批准加入', 'oidc');
+  await confirmAction('确认批准加入');
   await waitFor(() => expect(posted('auth/approve')).toEqual([{ id: member.id }]));
+});
+
+test('an OIDC-only site uses the local passkey and cannot fall back after a failed challenge', async () => {
+  const { posted, fetcher } = open('auth', { methods: ['oidc'] }, { [securityPath]: () => security('passkey') });
+  vi.mocked(authenticatePasskey).mockRejectedValueOnce(new Error('failed challenge'));
+  fireEvent.click(await screen.findByRole('button', { name: '确认保存' }));
+  fireEvent.click(await screen.findByRole('button', { name: '验证通行密钥' }));
+  await screen.findByText(/验证失败/);
+  expect(screen.queryByLabelText('管理员密码')).toBeNull();
+  expect(screen.queryByRole('button', { name: /统一账号重新验证/ })).toBeNull();
+  expect(posted('auth/transition')).toEqual([]);
+  click('验证通行密钥');
+  await waitFor(() => expect(posted('auth/transition')).toHaveLength(1));
+  expect(authenticatePasskey).toHaveBeenCalledTimes(2);
+  expect(fetcher.mock.calls.some(([url]) => /\/api\/(auth\/oidc|account\/reauth)/.test(String(url)))).toBe(false);
+});
+
+test('an unavailable passkey never enables password or OIDC fallback', async () => {
+  const { posted } = open('auth', { methods: ['password', 'oidc'] }, {
+    [securityPath]: () => Response.json({ username: admin.username, methods: ['password', 'oidc'], admin_verification: 'passkey',
+      passkey_available: false, has_password: true, passkeys: [{ id: 'one' }], oidc: true }),
+  });
+  fireEvent.click(await screen.findByRole('button', { name: '确认保存' }));
+  await screen.findByRole('dialog');
+  expect(screen.queryByLabelText('管理员密码')).toBeNull();
+  expect(screen.queryByRole('button', { name: /统一账号重新验证/ })).toBeNull();
+  click('取消');
+  expect(posted('auth/transition')).toEqual([]);
+});
+
+test('none keeps one shared reminder and executes only after the business confirmation', async () => {
+  let configured = false;
+  const { posted, fetcher } = open(account, { methods: ['oidc'] }, {
+    [securityPath]: () => security(configured ? 'password' : 'none'),
+  });
+  const reminder = await screen.findByRole('link', { name: /立即设置通行密钥/ });
+  expect(reminder.getAttribute('href')).toBe('/readest/#security');
+  fireEvent.click(await screen.findByRole('button', { name: '撤销全部会话' }));
+  expect(posted('auth/revoke')).toEqual([]);
+  click('确认撤销全部会话');
+  await waitFor(() => expect(posted('auth/revoke')).toEqual([{ user_id: member.id }]));
+  expect(screen.queryByRole('dialog')).toBeNull();
+  expect(fetcher.mock.calls.filter(([url]) => String(url).endsWith(securityPath))).toHaveLength(2);
+  expect(fetcher.mock.calls.some(([url]) => String(url).endsWith('/api/account/reauth'))).toBe(false);
+  window.history.replaceState(null, '', '#settings');
+  fireEvent(window, new Event('hashchange'));
+  await screen.findByRole('heading', { name: '设置' });
+  expect(screen.getByRole('link', { name: /立即设置通行密钥/ })).toBe(reminder);
+  configured = true;
+  fireEvent(window, new Event('focus'));
+  await waitFor(() => expect(screen.queryByRole('link', { name: /立即设置通行密钥/ })).toBeNull());
+});
+
+test.each(['failed', 'missing', null, 'oidc'])('blocks confirmation on %s verification even after seeing none', async (invalid) => {
+  let initial = true;
+  const { posted } = open('auth', { methods: ['oidc'] }, {
+    [securityPath]: () => initial ? security('none') : invalid === 'failed' ? Response.json({}, { status: 400 })
+      : Response.json({ admin_verification: invalid === 'missing' ? undefined : invalid }),
+  });
+  await screen.findByRole('link', { name: /立即设置通行密钥/ });
+  initial = false;
+  fireEvent.click(await screen.findByRole('button', { name: '确认保存' }));
+  await screen.findByText(/无法确认管理员验证方式/);
+  expect(posted('auth/preview')).toEqual([]);
+  expect(posted('auth/transition')).toEqual([]);
+  expect(screen.queryByRole('dialog')).toBeNull();
+});
+
+test('a late none response cannot run a cancelled operation or start a duplicate check', async () => {
+  let resolve!: (response: Response) => void;
+  const pending = new Promise<Response>(done => { resolve = done; });
+  let reads = 0;
+  const { posted } = open(account, { methods: ['oidc'] }, { [securityPath]: () => ++reads === 1 ? security('password') : pending });
+  fireEvent.click(await screen.findByRole('button', { name: '撤销全部会话' }));
+  click('确认撤销全部会话');
+  expect(button('确认撤销全部会话')).toHaveProperty('disabled', true);
+  click('确认撤销全部会话');
+  click('取消操作');
+  await act(async () => { resolve(security('none')); });
+  await screen.findByRole('link', { name: /立即设置通行密钥/ });
+  expect(reads).toBe(2);
+  expect(posted('auth/revoke')).toEqual([]);
 });
 
 test('distinguishes revoking one credential from signing out all devices', async () => {

@@ -5,7 +5,7 @@ import { useEffect, useState } from 'react';
 import { ApiError, clearSession, loadSession, type PrivateBookshelfApi } from '@/services/privateBookshelf';
 import {
   authMessage, authRequest, credentials, getMethods, getSecurity, methodName, passkeyAvailable,
-  registerPasskey, startOidc, unsupported, type AccountInfo, type Method,
+  registerPasskey, startOidc, unsupported, verificationMethods, type AccountInfo, type Method,
 } from '@/services/privateBookshelf/authFlows';
 import AccountReauth from './AccountReauth';
 import s from './Shelf.module.css';
@@ -13,9 +13,12 @@ import s from './Shelf.module.css';
 function transition(info: AccountInfo) {
   if (!info.target?.length) return '';
   const names = info.target.map(m => methodName[m]).join('或');
-  const available = credentials(info);
+  const available = verificationMethods(info);
   if (info.target.some(method => info.verified.includes(method))) return '';
   const registered = info.target.find(m => available.includes(m));
+  if (!registered && info.admin_verification !== null && info.target.includes('oidc')) {
+    return `本站将改用${names}，请${info.oidc ? '使用统一账号登录' : '绑定统一账号'}。`;
+  }
   return `本站将改用${names}，请为当前账号${registered ? `验证${methodName[registered]}`
     : names === '通行密钥' ? '添加通行密钥' : `设置并验证${names}`}。`;
 }
@@ -49,19 +52,26 @@ type Props = { api: PrivateBookshelfApi; verified?: boolean; onClose: () => void
 export default function AccountSecurity({ api, verified, onClose }: Props) {
   const [account, setAccount] = useState<AccountInfo>();
   const [action, setAction] = useState<Action>();
-  const [proof, setProof] = useState(!!verified);
+  const [proof, setProof] = useState(false);
   const [verify, setVerify] = useState<Method>();
   const [error, setError] = useState('');
-  const [notice, setNotice] = useState(verified ? '统一账号认证成功，请确认要继续的操作。' : '');
+  const [notice, setNotice] = useState('');
   const [busy, setBusy] = useState(false);
   const [reload, setReload] = useState(0);
   useEffect(() => {
     let active = true;
-    getSecurity(api).then(result => { if (active) setAccount(result); }).catch(() => {
+    getSecurity(api).then(result => {
+      if (!active) return;
+      setAccount(result);
+      if (verified && reload === 0 && result.admin_verification === null) {
+        setProof(true);
+        setNotice('统一账号认证成功，请确认要继续的操作。');
+      }
+    }).catch(() => {
       if (active) setError('无法读取账号信息，请重试。');
     });
     return () => { active = false; WebAuthnAbortService.cancelCeremony(); };
-  }, [api, reload]);
+  }, [api, reload, verified]);
 
   function begin(next?: Action) {
     setAction(next);
@@ -85,7 +95,8 @@ export default function AccountSecurity({ api, verified, onClose }: Props) {
       setAction(undefined);
       setNotice(message);
       setVerify(check);
-      setAccount(await getSecurity(api));
+      setAccount(undefined);
+      setReload(n => n + 1);
     } catch (cause) {
       if (cause instanceof ApiError && cause.status === 403) setProof(false);
       setError(authMessage(cause, cause instanceof ApiError && cause.status === 409
@@ -117,8 +128,12 @@ export default function AccountSecurity({ api, verified, onClose }: Props) {
   if (!account) return error ? <>
     <p role='alert'>{error}</p><Button className={s['secondary']} onClick={() => { setError(''); setReload(n => n + 1); }}>重试</Button>
   </> : <p role='status'>正在读取账号信息…</p>;
-  const available = credentials(account);
-  const only = available.length === 1;
+  const verification = account.admin_verification;
+  const admin = verification !== null;
+  const logins = credentials(account);
+  const hasOtherLogin = (method: Method) => logins.some(login => login !== method);
+  const checks = verificationMethods(account).filter(method => account.target?.includes(method) ||
+    (admin && (method === 'passkey' ? account.passkeys.some(key => !key.last_used_at) : !account.verified.includes(method))));
   const hint = transition(account);
   const feedback = <>
     {notice && <p role='status'>{notice}</p>}
@@ -127,9 +142,10 @@ export default function AccountSecurity({ api, verified, onClose }: Props) {
   if (action || verify) return <div className={s['form']}>
     {action && <strong>{actionNames[action.kind]} · {account.username}</strong>}
     {feedback}
-    {verify || !proof ? <AccountReauth api={api} account={account} allowed={verify && [verify]} onSuccess={() => {
+    {verify || (!proof && verification !== 'none') ? <AccountReauth api={api} account={account} allowed={verify && [verify]} onSuccess={() => {
       setError('');
       if (verify) {
+        setProof(false);
         setVerify(undefined);
         setReload(n => n + 1);
         if (account.target?.includes(verify)) onClose();
@@ -153,9 +169,12 @@ export default function AccountSecurity({ api, verified, onClose }: Props) {
   return <>
     {feedback}
     {hint && <strong>{hint}</strong>}
-    {account.target?.filter(m => available.includes(m)).map(method => <Button key={method} className={s['secondary']}
+    {admin && <p>{verification === 'none'
+      ? `请设置密码${account.passkey_available ? '或添加通行密钥' : ''}，用于管理员安全验证。`
+      : `管理员安全验证使用${methodName[verification]}。`}本站启用相应登录方式时，登录和验证共用同一凭据。</p>}
+    {checks.map(method => <Button key={method} className={s['secondary']}
       disabled={busy} onClick={() => { begin(); setVerify(method); }}>验证{methodName[method]}</Button>)}
-    {account.methods.includes('passkey') && <section className={s['form']}>
+    {(admin ? account.passkey_available : account.methods.includes('passkey')) && <section className={s['form']}>
       <strong>通行密钥</strong>
       {account.passkeys.map(key => <form key={key.id} className={s['form']} onSubmit={event => {
         event.preventDefault();
@@ -166,21 +185,21 @@ export default function AccountSecurity({ api, verified, onClose }: Props) {
         <small>添加于 {date(key.created_at)} · {key.last_used_at ? `最近使用 ${date(key.last_used_at)}` : '待验证'}</small>
         <div className={s['actions']}>
           <Button className={s['secondary']} type='submit' disabled={busy}>重命名</Button>
-          <Button className={s['secondary']} type='button' disabled={busy || (only && account.passkeys.length === 1)}
+          <Button className={s['secondary']} type='button' disabled={busy || (!hasOtherLogin('passkey') && account.passkeys.length === 1)}
             onClick={() => begin({ kind: 'delete', id: key.id, name: key.name })}>删除</Button>
         </div>
       </form>)}
       {passkeyAvailable() ? <Button className={s['secondary']} disabled={busy} onClick={() => begin({ kind: 'add' })}>添加通行密钥</Button>
         : <p>{unsupported}</p>}
     </section>}
-    {account.methods.includes('password') && <>
+    {(admin || account.methods.includes('password')) && <>
       <strong>本站用户名 · {account.username}</strong>
       <Button className={s['secondary']} disabled={busy} onClick={() => begin({ kind: 'set' })}>{account.has_password ? '修改密码' : '设置密码'}</Button>
-      {account.has_password && !only && <Button className={s['secondary']} disabled={busy} onClick={() => begin({ kind: 'remove' })}>移除密码</Button>}
+      {account.has_password && hasOtherLogin('password') && <Button className={s['secondary']} disabled={busy} onClick={() => begin({ kind: 'remove' })}>移除密码</Button>}
     </>}
     {account.methods.includes('oidc') && (account.oidc ? <>
       <strong>统一账号已绑定</strong>
-      {!only && <Button className={s['secondary']} disabled={busy} onClick={() => begin({ kind: 'unlink' })}>解除统一账号关联</Button>}
+      {hasOtherLogin('oidc') && <Button className={s['secondary']} disabled={busy} onClick={() => begin({ kind: 'unlink' })}>解除统一账号关联</Button>}
     </> : <Button className={s['secondary']} disabled={busy} onClick={() => begin({ kind: 'bind' })}>绑定统一账号</Button>)}
     <strong>登录会话</strong>
     {account.sessions.map(session => <div key={session.id} className={s['row']}>

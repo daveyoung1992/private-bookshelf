@@ -67,7 +67,7 @@ try {
   const originalFetch = globalThis.fetch;
   const publicUrl = config.auth.publicUrl;
   config.auth.publicUrl = 'https://shelf.example.invalid';
-  globalThis.fetch = async (request, init) => {
+  const discovery = async (request, init) => {
     if (String(request) === issuer + '/.well-known/openid-configuration') return Response.json({
       issuer, authorization_endpoint: issuer + '/authorize', token_endpoint: issuer + '/token',
       jwks_uri: issuer + '/jwks', code_challenge_methods_supported: ['S256'],
@@ -75,6 +75,7 @@ try {
     });
     return originalFetch(request, init);
   };
+  globalThis.fetch = discovery;
   try {
     await button('配置 OIDC').click();
     await page.getByLabel(/Issuer/).fill(issuer);
@@ -143,11 +144,45 @@ try {
   assert.equal(user.access_scope, 'selected');
   assert.equal(db.prepare('SELECT count(*) AS n FROM user_passkeys WHERE user_id=?').get(user.id).n, 1);
   await button('退出登录').click();
+  // Promote only this isolated fixture before signing in again, so both the
+  // authenticated session and the browser's displayed role reflect the change.
+  db.prepare("UPDATE users SET role='admin',access_scope='all',policy='all' WHERE id=?").run(user.id);
   await button('使用通行密钥登录').click();
   await button('退出登录').waitFor();
   assert.ok(db.prepare('SELECT last_used_at FROM user_passkeys WHERE user_id=?').get(user.id).last_used_at);
+  // Model an administrator already signed in by OIDC on this isolated shelf.
+  // The real code exchange and signature checks have separate protocol tests.
+  const identity = randomUUID();
+  db.prepare('INSERT INTO user_oidc_identities VALUES (?,?,?,?,?,?)').run(identity, user.id, issuer, 'local-fixture', Date.now(), Date.now());
+  db.prepare("UPDATE users SET disabled=1 WHERE id<>?").run(user.id);
+  db.prepare("UPDATE session_families SET method='oidc',credential_id=? WHERE user_id=?").run(identity, user.id);
+  db.prepare('UPDATE auth_settings SET methods=?,target=NULL,version=version+1').run(JSON.stringify(['passkey','oidc']));
+  config.auth.publicUrl = 'https://localhost';
+  config.auth.origins = [origin, config.auth.publicUrl];
+  globalThis.fetch = discovery;
+  let redirects = 0;
+  page.on('request', req => { if (new URL(req.url()).pathname === '/api/auth/oidc/start') redirects++; });
+  try {
+    await page.goto(origin + '/readest/admin.html#auth');
+    await page.getByRole('checkbox', { name: '通行密钥', exact: true }).click();
+    await button('预检并直接保存').click();
+    await button('确认保存设置').click();
+    const verify = async () => {
+      const applied = page.waitForResponse(r => r.url().endsWith('/api/admin/auth/transition'), { timeout: 10000 });
+      await button('验证通行密钥').click();
+      assert.equal((await applied).status(), 200);
+    };
+    await verify();
+    assert.deepEqual((await api('auth/methods')).methods, ['oidc']);
+    await page.reload();
+    await page.getByRole('checkbox', { name: '自动批准 OIDC 新成员' }).click();
+    await button('确认保存').click();
+    await verify();
+    assert.equal(redirects, 0);
+    assert.equal(db.prepare('SELECT count(*) AS n FROM user_passkeys WHERE user_id=?').get(user.id).n, 1);
+  } finally { globalThis.fetch = originalFetch; }
   assert.deepEqual(errors, []);
-  console.log('Admin transition, Passkey invitation, username, restricted ACL and discoverable login passed');
+  console.log('Admin transition, Passkey invitation and local verification with OIDC-only login passed');
 } catch (error) {
   console.error('Visible controls', await page.locator('button:visible, h2:visible').allTextContents(), errors);
   throw error;

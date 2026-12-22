@@ -8,6 +8,8 @@
     description: |
       只回傳當前成員的安全資料及站點策略。passkeys 和 sessions 使用服務端提供的不透明 ID，session ID 不是 access 或 refresh token。
       除 history.created_at 為日期時間字串外，時間為 Unix 毫秒。禁用方式的既有憑據仍可列出供管理。
+      管理員敏感操作先執行原業務確認，再按服務端執行時判定的 admin_verification 要求本地二次驗證。passkey 或 password 須有當前登入族、策略版本及既有 5 分鐘內的相應有效證明，失敗或取消不得降級。
+      admin_verification 為 none 時僅需原業務確認及有效管理員會話，服務端記錄無本地二次驗證的操作審計。管理後台共享區域單處強提醒，經 /readest/#security 連結引導至「帳號與安全」登記本地憑據，無額外時限或逐次重複提醒。
     responses:
       '200':
         description: 本人安全資料
@@ -15,7 +17,7 @@
           application/json:
             schema:
               type: object
-              required: [methods, username, has_password, passkeys, oidc, sessions, history, target, verified, oidc_label, auto_redirect]
+              required: [methods, username, has_password, passkeys, oidc, sessions, history, target, verified, oidc_label, auto_redirect, admin_verification, passkey_available]
               properties:
                 methods: { $ref: './authentication.yaml#/components/schemas/AuthEnabledMethods' }
                 verified:
@@ -25,6 +27,13 @@
                 auto_redirect: { type: boolean }
                 username: { type: string }
                 has_password: { type: boolean }
+                admin_verification:
+                  type: [string, 'null']
+                  enum: [passkey, password, none, null]
+                  description: 普通成員為 null。管理員按本人當前有效本地憑據判定，與站點登入開關無關。優先使用屬於當前 RP ID 的有效 Passkey，其次為已有密碼，兩者皆無時為 none。與 verified 的登入就緒判定獨立。配置或設備故障、驗證失敗不得使已有的首選憑據降級。
+                passkey_available:
+                  type: boolean
+                  description: 服務端當前 RP ID、origin 等 Passkey 配置是否可用，與站點登入開關及本人是否已登記無關。客戶端另檢查瀏覽器支援情況。
                 passkeys:
                   type: array
                   items:
@@ -67,8 +76,8 @@
     tags: [account]
     summary: 使用本人現行密碼重新認證
     description: |
-      站點需開啟密碼方式。驗證當前成員的密碼，成功後為當前登入族記錄同策略版本下 5 分鐘內的重新認證證明。
-      Passkey 和 OIDC 的重新認證分別通過各自的 auth 流程（purpose=reauth）。刷新令牌不能替代重新認證。
+      普通成員需站點已開啟密碼方式。管理員本人可獨立於密碼登入開關驗證現有密碼，包括驗證目標登入方式。只有 admin_verification 為 password 時，密碼證明才滿足敏感操作的二次驗證要求。
+      驗證成功後為當前登入族記錄同策略版本下 5 分鐘內的重新認證證明。Passkey 及普通成員的 OIDC 重新認證通過各自的 purpose=reauth 流程。管理員 OIDC 重新認證不允許，驗證失敗或取消不可降級。刷新令牌不能替代重新認證。
     requestBody:
       required: true
       content:
@@ -93,7 +102,7 @@
     tags: [account]
     summary: 設定、修改或移除本人的密碼
     description: |
-      需近期重新認證和已開啟的密碼方式。為原用戶名新增或修改密碼，null 代表移除。
+      普通成員需近期重新認證和已開啟的密碼方式。已登入管理員本人可獨立於站點密碼開關辦理，按 admin_verification 執行敏感操作確認及二次驗證規則。為原用戶名新增或修改密碼，null 代表移除。
       不得移除最後一種當前可用憑據，且須保護管理員可登入性。
       修改或移除既有密碼時，原子撤銷該成員的全部舊會話及相關待辦認證事務。首次新增後仍須用新密碼成功驗證才算已驗證。
       若當前登入族已撤銷，客戶端清理登入和播放狀態並引導重新登入。
@@ -123,7 +132,7 @@
     operationId: postAccountPasskeysRename
     tags: [account]
     summary: 重新命名本人的 Passkey
-    description: Passkey 方式需開啟且配置可用，按 id 校驗憑據歸屬，只更新顯示名稱。
+    description: 普通成員需 Passkey 方式開啟且配置可用。已登入管理員本人可不受 Passkey 開關限制管理本人憑據，仍須配置可用。按 id 校驗憑據歸屬，只更新顯示名稱。
     requestBody:
       required: true
       content:
@@ -149,7 +158,7 @@
     tags: [account]
     summary: 刪除本人的指定 Passkey
     description: |
-      Passkey 方式需開啟且配置可用，需近期重新認證並檢查歸屬。不得刪除最後一種當前可用憑據，且須保護管理員可登入性。
+      普通成員需 Passkey 方式開啟且配置可用、近期重新認證。已登入管理員本人可不受 Passkey 開關限制刪除本人憑據，仍須配置可用，按 admin_verification 執行敏感操作確認及二次驗證規則。檢查歸屬，不得刪除最後一種當前可用登入憑據，且須保護管理員可登入性。
       原子刪除這枚憑據、相關待辦認證事務和由該憑據建立的全部登入族，保留其他有效憑據的會話。
     requestBody:
       required: true
@@ -175,7 +184,7 @@
     tags: [account]
     summary: 解除本人的 OIDC 身份關聯
     description: |
-      OIDC 方式需開啟，在同源 HTTPS 請求中完成近期重新認證。不得移除最後一種當前可用憑據，且須保護管理員可登入性。
+      OIDC 方式需開啟，在同源 HTTPS 請求中按本人角色執行二次驗證規則。管理員走 admin_verification，普通成員可用已開啟的方式重新認證。不得移除最後一種當前可用登入憑據，且須保護管理員可登入性。
       原子解除映射、作廢相關待辦事務並撤銷由此身份建立的全部登入族。其他有效方式的會話保留。
     requestBody:
       required: true

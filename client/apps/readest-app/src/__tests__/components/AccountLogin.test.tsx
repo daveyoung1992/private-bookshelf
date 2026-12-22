@@ -1,6 +1,6 @@
 import { StrictMode } from 'react';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, expect, it, onTestFinished, vi } from 'vitest';
 import { startAuthentication, startRegistration } from '@simplewebauthn/browser';
 import Home from '@/pages/index.moke';
 import { loadSession, saveSession, saveHostConfig, saveCurrentUser, loadCurrentUser } from '@/services/privateBookshelf';
@@ -43,6 +43,59 @@ afterEach(() => {
   localStorage.clear();
   sessionStorage.clear();
   history.replaceState(null, '', '/');
+});
+
+function mockDialog() {
+  // jsdom has the dialog element but no modal methods.
+  const prototype = HTMLDialogElement.prototype;
+  if (typeof prototype.showModal === 'function') return;
+  onTestFinished(() => {
+    Reflect.deleteProperty(prototype, 'showModal');
+    Reflect.deleteProperty(prototype, 'close');
+  });
+  Object.assign(prototype, {
+    showModal(this: HTMLDialogElement) { this.open = true; },
+    close(this: HTMLDialogElement) { this.open = false; this.dispatchEvent(new Event('close')); },
+  });
+}
+const security = {
+  username: 'reader', methods: ['oidc', 'password'], target: null, oidc: true, admin_verification: null,
+  has_password: false, passkey_available: true, verified: ['oidc'], passkeys: [], sessions: [], history: [],
+};
+
+it.each([true, false])('opens #security once when the shelf is ready (existing session %s)', async existing => {
+  mockDialog();
+  saveHostConfig(location.origin);
+  if (existing) saveSession({ accessToken: 'old', refreshToken: 'previous' });
+  const calls = mock(['password'], { '/account/security': security }, '#security');
+  if (!existing) {
+    const submit = await button('登录');
+    expect(calls('/account/security')).toHaveLength(0);
+    fill('用户名', 'reader'); fill('密码', 'fixture');
+    fireEvent.click(submit);
+  }
+  await button('设置密码');
+  expect(location.hash).toBe('');
+  expect(calls('/voices')).toHaveLength(0);
+  fireEvent.click(await button('关闭'));
+  expect(screen.queryByRole('dialog')).toBeNull();
+  history.replaceState(null, '', '/readest/#security');
+  fireEvent(window, new HashChangeEvent('hashchange'));
+  await button('设置密码');
+});
+
+it('returns a member OIDC proof to account settings for explicit action confirmation', async () => {
+  mockDialog();
+  saveHostConfig(location.origin);
+  saveSession({ accessToken: 'old', refreshToken: 'previous' });
+  const calls = mock(['oidc', 'password'], {
+    '/auth/oidc/exchange': { ok: true, return_to: 'shelf' }, '/account/security': security,
+  }, '#oidc=single-use');
+  fireEvent.click(await button('设置密码'));
+  await screen.findByLabelText('新密码');
+  expect(calls('/auth/oidc/exchange')).toHaveLength(1);
+  expect(calls('/auth/oidc/start')).toHaveLength(0);
+  expect(calls('/account/local-credentials')).toHaveLength(0);
 });
 
 const combinations: Method[][] = [ ['password'], ['passkey'], ['oidc'], ['password', 'passkey'], ['password', 'oidc'],

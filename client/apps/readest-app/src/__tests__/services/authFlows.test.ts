@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { PrivateBookshelfApi } from '@/services/privateBookshelf/api';
-import { adminReturnUrl, authRequest, startOidc, takeAuthEntry } from '@/services/privateBookshelf/authFlows';
+import { authRequest, startOidc, takeAuthEntry } from '@/services/privateBookshelf/authFlows';
 import { canAutoLogin } from '@/services/privateBookshelf/apiAuth';
 import { loadSession, saveSession } from '@/services/privateBookshelf/session';
 import { saveHostConfig } from '@/services/privateBookshelf/config';
@@ -70,16 +70,27 @@ it.each(['/api/account/passkeys/delete', '/api/admin/users/member'])('rotates wi
   expect(loadSession()?.accessToken).toBe('second');
 });
 
-it('retains only the admin hash and returns to the fixed admin page once', async () => {
+it('restores only the security panel once after an external login from #security', async () => {
   const { api, fetchImpl } = setup();
-  history.replaceState(null, '', '/readest/admin.html#members/person%201');
-  const assign = vi.fn();
-  vi.stubGlobal('location', { origin, pathname: '/readest/admin.html', hash: location.hash, assign });
+  vi.stubGlobal('location', { origin, hash: '#security', assign: vi.fn() });
   fetchImpl.mockResolvedValueOnce(Response.json({ url: 'https://identity.example.org/start' }));
-  await startOidc(api, 'reauth');
-  expect(JSON.parse(String(fetchImpl.mock.calls[0]![1]?.body))).toEqual({ purpose: 'reauth', return_to: 'admin' });
+  await startOidc(api, 'login');
+  vi.unstubAllGlobals();
+  history.replaceState(null, '', '/readest/#oidc=single-use');
+  expect(takeAuthEntry()).toEqual({ kind: 'oidc', value: 'single-use' });
+  expect(location.hash).toBe('#security');
+  history.replaceState(null, '', '/readest/#oidc=second');
+  takeAuthEntry();
+  expect(location.hash).toBe('');
+});
+
+it.each(['login', 'bind', 'reauth'] as const)('returns OIDC %s to the shelf', async purpose => {
+  const { api, fetchImpl } = setup();
+  const assign = vi.fn();
+  vi.stubGlobal('location', { origin, assign });
+  fetchImpl.mockResolvedValueOnce(Response.json({ url: 'https://identity.example.org/start' }));
+  await startOidc(api, purpose);
+  expect(JSON.parse(String(fetchImpl.mock.calls[0]![1]?.body))).toEqual({ purpose, return_to: 'shelf' });
   expect(assign).toHaveBeenCalledWith('https://identity.example.org/start');
-  expect(adminReturnUrl()).toBe('/readest/admin.html#members/person%201');
-  expect(adminReturnUrl()).toBe('/readest/admin.html');
   expect(canAutoLogin()).toBe(false);
 });

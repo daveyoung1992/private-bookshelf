@@ -32,7 +32,8 @@ function fixture() {
   const adminBookGroups = vi.fn(async () => groups);
   const requests = vi.fn(async (input: RequestInfo | URL, _init?: RequestInit) => {
     const path = new URL(String(input)).pathname;
-    if (path === '/api/account/security') return Response.json({ username: admin.username, methods: ['password'], has_password: true });
+    if (path === '/api/account/security') return Response.json({ username: admin.username, methods: ['password'], has_password: true,
+      admin_verification: 'password', passkey_available: true, passkeys: [] });
     if (path === '/api/admin/auth/member') return Response.json({ passkeys: [], oidc: [], has_password: true });
     if (path === '/api/account/reauth') return Response.json({ ok: true });
     throw new Error(`unexpected request ${path}`);

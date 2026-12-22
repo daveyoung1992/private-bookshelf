@@ -2,7 +2,7 @@ import { findUserById, validPasswordHash, verifyPassword } from '../db.ts';
 import { requireCurrentUser, requireUser } from '../routes/access.ts';
 import type { Ctx } from '../routes/context.ts';
 import { HttpError, json, objectBody } from '../routes/io.ts';
-import { assertAdminAccess, atomic, audit, enabled, family, passwordHash, publicMethods, reauth, requireMethod, requireRecent, version } from './common.ts';
+import { assertAdminAccess, atomic, audit, enabled, family, passwordHash, publicMethods, reauth, requireLocalMethod, requireRecent, requireReady, adminVerification, version } from './common.ts';
 
 function credentials(ctx: Ctx, userId: string) {
   const user = findUserById(ctx.db, userId);
@@ -18,6 +18,9 @@ export function security(ctx: Ctx) {
   const key = family(ctx);
   const { db } = ctx;
   const current = credentials(ctx, user.id);
+  let passkey_available = false;
+  try { requireReady(ctx, 'passkey'); passkey_available = true; }
+  catch (error) { if (!(error instanceof HttpError)) throw error; }
   const verified = [];
   if (db.prepare('SELECT 1 FROM users WHERE id=? AND password_hash IS NOT NULL AND password_verified_at IS NOT NULL').get(user.id)) verified.push('password');
   if (db.prepare('SELECT 1 FROM user_passkeys WHERE user_id=? AND rp_id=? AND last_used_at IS NOT NULL')
@@ -29,7 +32,7 @@ export function security(ctx: Ctx) {
     ORDER BY authenticated_at DESC`).all(key, user.id, Date.now()).map(s => ({ ...s, current: !!s.current }));
   const history = db.prepare(`SELECT at AS created_at,outcome FROM audit_log WHERE actor_id=? AND action='auth.login'
     ORDER BY at DESC LIMIT 20`).all(user.id);
-  json(ctx.res, 200, { ...publicMethods(ctx), username: user.username, ...current, verified, oidc: current.oidc.length > 0, sessions, history });
+  json(ctx.res, 200, { ...publicMethods(ctx), username: user.username, ...current, verified, admin_verification: adminVerification(ctx), passkey_available, oidc: current.oidc.length > 0, sessions, history });
 }
 
 export function revokeSession(ctx: Ctx) {
@@ -53,7 +56,7 @@ export function revokeSession(ctx: Ctx) {
 export async function passwordReauth(ctx: Ctx) {
   const user = requireUser(ctx);
   const body = objectBody(ctx);
-  requireMethod(ctx.db, 'password');
+  requireLocalMethod(ctx, 'password');
   const before = version(ctx.db);
   if (typeof body.password !== 'string' || !await verifyPassword(body.password, user.passwordHash)) {
     throw new HttpError(403, 'invalid credentials');
@@ -83,7 +86,7 @@ export function localCredentials(ctx: Ctx) {
   const user = requireUser(ctx);
   const body = objectBody(ctx);
   atomic(ctx.db, () => {
-    requireMethod(ctx.db, 'password');
+    requireLocalMethod(ctx, 'password');
     requireRecent(ctx);
     const hash = body.password === null ? null : passwordHash(body.password);
     ctx.db.prepare('UPDATE users SET password_hash=?,password_verified_at=NULL WHERE id=?').run(hash, user.id);

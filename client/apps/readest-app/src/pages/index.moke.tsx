@@ -310,6 +310,17 @@ export default function PrivateBookshelfHome() {
     setSettingsOpen(true);
   };
   useEffect(() => {
+    if (stage !== 'ready') return;
+    const openSecurity = () => {
+      if (location.hash !== '#security') return;
+      history.replaceState(history.state, '', location.pathname + location.search);
+      setSecurity('setup');
+    };
+    openSecurity();
+    window.addEventListener('hashchange', openSecurity);
+    return () => window.removeEventListener('hashchange', openSecurity);
+  }, [stage]);
+  useEffect(() => {
     if (security && stage === 'ready' && !settingsOpen) openSettings();
   }, [security, stage, settingsOpen]);
   const reloadBooks = useCallback(() => setBooksAttempt((attempt) => attempt + 1), []);

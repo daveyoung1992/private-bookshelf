@@ -27,7 +27,7 @@ import { AdminTtsGroups, AdminTtsProviders } from '@/components/privateBookshelf
 import { AdminTtsUsage } from '@/components/privateBookshelf/AdminTtsUsage';
 import { AdminLayout, AdminSettings, AdminLogs } from '@/components/privateBookshelf/AdminLayout';
 import { AdminBookImports } from '@/components/privateBookshelf/AdminBookImports';
-import { AdminAuthData, localMethods } from '@/components/privateBookshelf/AdminAuth';
+import { AdminAuthData, AdminSecurity, localMethods } from '@/components/privateBookshelf/AdminAuth';
 import { AdminAuthSettings } from '@/components/privateBookshelf/AdminAuthSettings';
 import { AdminInvitations } from '@/components/privateBookshelf/AdminInvitations';
 import { getMethods, type Method } from '@/services/privateBookshelf/authFlows';
@@ -361,7 +361,7 @@ export default function AdminPage() {
     } catch (failure) {
       if (api !== activeApi.current || denied.current) return false;
       if (failure instanceof ApiError && failure.status === 403) {
-        setError({ message: '操作未获授权，请重新验证管理员身份并检查登录方式。' });
+        setError({ message: '操作未获授权，请重新确认管理员身份。' });
         return false;
       }
       const nextError = errorMessage(failure, false);
@@ -501,11 +501,13 @@ export default function AdminPage() {
           onClick={() => void refresh(error.read ? [] : required)}>刷新管理数据</button>}
         {loading && <p role='status'>正在读取管理数据…</p>}
       </div>
-      {content}
-      {api && ready && openedImport && data.books && data.categories && data.users && <div hidden={section !== 'upload'}>
-        <ImportSection api={api} data={view} active={section === 'upload'} busy={busy} onLibraryChanged={refreshBookContent}
-          mutateBook={mutateBook} mutateMember={mutateMember} />
-      </div>}
+      {api && ready && <AdminSecurity api={api}>
+        {content}
+        {openedImport && data.books && data.categories && data.users && <div hidden={section !== 'upload'}>
+          <ImportSection api={api} data={view} active={section === 'upload'} busy={busy} onLibraryChanged={refreshBookContent}
+            mutateBook={mutateBook} mutateMember={mutateMember} />
+        </div>}
+      </AdminSecurity>}
     </AdminLayout>
   </>;
 }

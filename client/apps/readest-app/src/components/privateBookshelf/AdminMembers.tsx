@@ -312,7 +312,7 @@ function AccountSecurity({ api, user, busy, mutate, settings, reload }: DetailPr
         <p>{confirm === 'role' ? (admin ? '降级后仅保留指定书籍和分组的阅读权限。' : '管理员可管理全站并阅读全部上架书籍，适龄限制将移除。') + '角色变更将撤销全部会话。'
           : `${statusLabel} · ${memberName(user)}`}</p>
         {admin || confirm === 'role'
-          ? <AdminConfirm api={api} allowed={settings.methods} className='set-primary red' disabled={busy} onConfirm={() => changeAccount(confirm)}>确认{confirm === 'role' ? roleLabel : statusLabel}</AdminConfirm>
+          ? <AdminConfirm api={api} className='set-primary red' disabled={busy} onConfirm={() => changeAccount(confirm)}>确认{confirm === 'role' ? roleLabel : statusLabel}</AdminConfirm>
           : <Button className='set-primary red' disabled={busy} onClick={() => void changeAccount(confirm)}>确认{statusLabel}</Button>}
         <Button className='set-text neutral' disabled={busy} onClick={() => setConfirm(null)}>取消</Button></>}
       {refused && <p role='alert' className='set-feedback error'>至少需要保留一名启用的管理员，无法执行此操作。</p>}
@@ -435,7 +435,7 @@ function MemberEditor({ api, user, books, groups, initialBookId, busy, mutate, o
         {!invite && !user && <section className='set-panel'><label className='set-field'>初始口令（至少 8 字符）<Input name='password' type='password' autoComplete='new-password' maxLength={200} value={password} onChange={(e) => setPassword(e.target.value)} /></label></section>}
         <MemberPreview api={api} input={preview} books={books} groups={groups} />
         {!invite && (needsConfirmation
-          ? <AdminConfirm api={api} allowed={settings.methods} className='set-primary' disabled={!valid || busy} onConfirm={saveMember}>保存成员</AdminConfirm>
+          ? <AdminConfirm api={api} className='set-primary' disabled={!valid || busy} onConfirm={saveMember}>保存成员</AdminConfirm>
           : <Button type='submit' className='set-primary' disabled={!valid || busy}>保存成员</Button>)}
         {feedback && <small role='status' className='set-feedback'>{feedback}</small>}
         {dirty && <Button type='button' className='set-text' onClick={reset}>放弃草稿</Button>}

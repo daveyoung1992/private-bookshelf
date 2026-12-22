@@ -85,8 +85,6 @@ paths:
     $ref: './paths/admin-auth.yaml#/~1api~1admin~1auth~1transition'
   /api/admin/auth/approve:
     $ref: './paths/admin-auth.yaml#/~1api~1admin~1auth~1approve'
-  /api/admin/auth/clear-passwords:
-    $ref: './paths/admin-auth.yaml#/~1api~1admin~1auth~1clear-passwords'
   /api/admin/auth/revoke:
     $ref: './paths/admin-auth.yaml#/~1api~1admin~1auth~1revoke'
   /api/admin/auth/member:

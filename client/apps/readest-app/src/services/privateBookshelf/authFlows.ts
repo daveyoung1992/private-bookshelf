@@ -11,6 +11,8 @@ export const methodName = { password: '密码', passkey: '通行密钥', oidc: '
 export type AuthMethods = { methods: Method[]; target: Method[] | null; oidc_label: string; auto_redirect: boolean };
 export type AccountInfo = Pick<AuthMethods, 'methods' | 'target'> & {
   username: string;
+  admin_verification: 'passkey' | 'password' | 'none' | null;
+  passkey_available: boolean;
   has_password: boolean;
   verified: Method[];
   oidc: boolean;
@@ -22,12 +24,21 @@ export type Invitation = {
   purpose: 'new' | 'activate' | 'recover'; transaction: string; methods: Method[];
   username?: string; display_name: string;
 };
-export type OidcResult = LoginResponse | { ok: true; return_to: 'admin' | 'shelf' }
+export type OidcResult = LoginResponse | { ok: true; return_to: 'shelf' }
   | { status: 'pending' | 'disabled' } | { status: 'profile'; transaction: string };
 
 export function credentials(info: AccountInfo) {
   return info.methods.filter(method => method === 'password' ? info.has_password
     : method === 'passkey' ? info.passkeys.length > 0 : info.oidc);
+}
+
+// Local credentials can verify an administrator even when they cannot log in to the site.
+export function verificationMethods(info: AccountInfo): Method[] {
+  if (info.admin_verification === null) return credentials(info);
+  const methods: Method[] = [];
+  if (info.has_password) methods.push('password');
+  if (info.passkey_available && info.passkeys.length) methods.push('passkey');
+  return methods;
 }
 
 // Keep account, admin and login requests on the same host, fetch adapter and refresh lock.
@@ -67,6 +78,8 @@ export async function registerPasskey(api: PrivateBookshelfApi, name: string, in
   return { transaction: challenge.transaction, response, name: name.trim() || '通行密钥' };
 }
 
+// Keep only the fixed shelf destination across an external login, never a URL or a proof.
+const securityAfterLogin = 'private-bookshelf:security-after-login';
 export type AuthEntry = { kind: 'invite' | 'oidc' | 'oidc_error'; value: string } | { kind: 'blocked' };
 export function takeAuthEntry(): AuthEntry | null {
   const params = new URLSearchParams(location.hash.slice(1));
@@ -77,74 +90,32 @@ export function takeAuthEntry(): AuthEntry | null {
     for (const key of ['as', 'url']) {
       if (typeof state?.[key] === 'string') state[key] = state[key].split('#')[0];
     }
-    history.replaceState(state, '', location.pathname + location.search);
+    let security = false;
+    try {
+      security = kind === 'oidc' && sessionStorage.getItem(securityAfterLogin) === '1';
+      sessionStorage.removeItem(securityAfterLogin);
+    } catch { /* Callback processing also works without storage. */ }
+    history.replaceState(state, '', location.pathname + location.search + (security ? '#security' : ''));
     pauseAutoLogin();
     return { kind, value: params.get(kind)! };
   }
   return null;
 }
 
-const adminHashKey = 'private-bookshelf:reauth-admin-hash';
-export function adminReturnUrl() {
-  const hash = sessionStorage.getItem(adminHashKey);
-  sessionStorage.removeItem(adminHashKey);
-  return '/readest/admin.html' + (hash?.startsWith('#') ? hash : '');
-}
-const confirmationKey = 'private-bookshelf:admin-confirmation';
-
-// Only a random channel name crosses the redirect. The original tab keeps the
-// form and the server independently checks the proof on the same login family.
-export function finishAdminOidc(success: boolean) {
-  const name = sessionStorage.getItem(confirmationKey);
-  if (!name) return false;
-  sessionStorage.removeItem(confirmationKey);
-  const channel = new BroadcastChannel(name);
-  channel.postMessage(success);
-  channel.close();
-  window.close();
-  return true;
-}
-
-export async function confirmAdminOidc(api: PrivateBookshelfApi) {
-  const name = crypto.randomUUID();
-  const popup = window.open('about:blank', '_blank', 'popup,width=520,height=720');
-  if (!popup) throw new Error('Popup blocked');
-  const channel = new BroadcastChannel(name);
-  try {
-    popup.opener = null;
-    popup.sessionStorage.setItem(confirmationKey, name);
-    const url = await oidcUrl(api, 'reauth', true);
-    await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error('Confirmation expired')), 300000);
-      channel.onmessage = event => {
-        clearTimeout(timer);
-        if (event.data === true) resolve();
-        else reject(new Error('Confirmation failed'));
-      };
-      popup.location.replace(url);
-    });
-  } finally {
-    channel.close();
-    popup.close();
-  }
-}
-
 export async function startOidc(api: PrivateBookshelfApi, purpose: 'login' | 'reauth' | 'bind') {
-  const admin = purpose === 'reauth' && /\/admin(?:\.html)?\/?$/.test(location.pathname);
   pauseAutoLogin();
-  if (admin) sessionStorage.setItem(adminHashKey, location.hash);
-  location.assign(await oidcUrl(api, purpose, admin));
-}
-
-async function oidcUrl(api: PrivateBookshelfApi, purpose: 'login' | 'reauth' | 'bind', admin: boolean) {
   const result = await authRequest<{ url: string }>(api, '/api/auth/oidc/start', {
-    purpose, return_to: admin ? 'admin' : 'shelf',
+    purpose, return_to: 'shelf',
   });
   const url = new URL(result.url);
   if (url.protocol !== 'https:' && !(url.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname))) {
     throw new Error('Invalid authorization URL');
   }
-  return url.href;
+  try {
+    if (purpose === 'login' && location.hash === '#security') sessionStorage.setItem(securityAfterLogin, '1');
+    else sessionStorage.removeItem(securityAfterLogin);
+  } catch { /* The login can proceed without restoring the settings panel. */ }
+  location.assign(url.href);
 }
 
 export function authMessage(error: unknown, fallback: string) {
@@ -152,7 +123,7 @@ export function authMessage(error: unknown, fallback: string) {
     return error.retryAfterSeconds === undefined ? '登录尝试过于频繁，请稍后再试。'
       : `登录尝试过于频繁，请 ${Math.max(1, error.retryAfterSeconds)} 秒后再试。`;
   }
-  if (error instanceof Error && ['NotAllowedError', 'AbortError'].includes(error.name)) {
+  if ((error instanceof Error || error instanceof DOMException) && ['NotAllowedError', 'AbortError'].includes(error.name)) {
     return '通行密钥操作已取消或超时，可重新尝试。';
   }
   return fallback;

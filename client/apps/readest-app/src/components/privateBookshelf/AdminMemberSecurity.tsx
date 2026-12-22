@@ -28,7 +28,7 @@ export function AdminMemberSecurity({ api, user, settings, reload, mutate, busy 
         : operation.credential ? '该凭据会被删除，并撤销通过它建立的所有会话。必须保留至少一种可用的登录方式。'
         : '该成员将在所有设备上退出，需要重新登录。'}</p>
     </section>
-    <AdminConfirm api={api} allowed={settings.methods} disabled={writing} className={operation.action === 'approve' ? 'set-primary' : 'set-primary red'} onConfirm={() => run(async () => {
+    <AdminConfirm api={api} disabled={writing} className={operation.action === 'approve' ? 'set-primary' : 'set-primary red'} onConfirm={() => run(async () => {
       if (operation.action === 'approve') await authRequest(api, '/api/admin/auth/approve', { id: user.id });
       else await authRequest(api, '/api/admin/auth/revoke', { user_id: user.id, ...operation.credential });
       reload();
@@ -52,7 +52,7 @@ export function AdminMemberSecurity({ api, user, settings, reload, mutate, busy 
       <h2>登录凭据与会话</h2>
       {settings.methods.includes('password') && <p>密码 · {result.has_password ? '已设置' : '未设置'}</p>}
       {credentials.map(({ id, method, title }) => <div className='set-spread set-item' key={`${method}/${id}`}>
-        <span>{title}{!settings.methods.includes(method) && <small>已停用</small>}</span>
+        <span>{title}{!settings.methods.includes(method) && <small>未开放登录</small>}</span>
         <Button className='set-text danger' aria-label={`撤销${title}`} onClick={() => setOperation({ action: 'revoke', title: `撤销${title}`,
           credential: { method, credential_id: id } })}>撤销</Button>
       </div>)}
@@ -63,7 +63,7 @@ export function AdminMemberSecurity({ api, user, settings, reload, mutate, busy 
         <p>仅在核实本人身份后修改「{user.username}」的密码。修改将撤销该账号的全部会话。</p>
         <label className='set-field'>新口令（至少 8 字符）<Input type='password' autoComplete='new-password' value={password}
           maxLength={200} disabled={busy} onChange={(event) => setPassword(event.target.value)} /></label>
-        <AdminConfirm api={api} allowed={settings.methods} className='set-primary red' disabled={busy || password.length < 8} onConfirm={async () => {
+        <AdminConfirm api={api} className='set-primary red' disabled={busy || password.length < 8} onConfirm={async () => {
           const saved = await mutate(() => api.adminUpdateUser(user.id, { password }), '密码已修改，旧会话已撤销。');
           setPassword('');
           if (saved) reload();

@@ -140,7 +140,7 @@ async function transition(ctx: Ctx, body: Record<string, unknown>) {
       ? choices.filter(method => current.methods.includes(method) || target.includes(method)) : target;
     const retained = current.methods.filter(method => next.includes(method));
     if (!retained.length) throw new HttpError(409, 'start a transition before replacing all login methods');
-    requireRecent(ctx, retained);
+    requireRecent(ctx);
     if (action !== 'cancel') for (const method of target) requireReady(ctx, method);
     const saved = takeTx<{ fingerprint: string }>(db, 'policy-preview', snapshot);
     const { fingerprint, credentials, result } = preview(ctx, current, target);
@@ -196,7 +196,7 @@ export async function policyRoute(ctx: Ctx, action: string) {
     atomic(db, () => {
       assertCurrentAdmin(ctx, admin);
       const current = settings(ctx);
-      requireRecent(ctx, current.methods);
+      requireRecent(ctx);
       if (action === 'approve') {
         if (typeof body.id !== 'string' || !body.id) throw new HttpError(400, 'member ID required');
         const local = current.methods.includes('password') || (current.methods.includes('passkey') && current.passkey_ready);
@@ -208,16 +208,6 @@ export async function policyRoute(ctx: Ctx, action: string) {
           .run(body.id, Number(local), issuer);
         if (!approved.changes) throw new HttpError(409, 'member not eligible for approval');
         audit(ctx, 'auth.policy.approve', body.id);
-      } else if (action === 'clear-passwords') {
-        if (body.confirm !== true) throw new HttpError(400, 'explicit confirmation required');
-        if (current.methods.includes('password') || current.target?.includes('password')) {
-          throw new HttpError(409, 'disable password login before clearing passwords');
-        }
-        const cleared = db.prepare(`UPDATE users SET password_hash = NULL, password_verified_at = NULL
-          WHERE password_hash IS NOT NULL RETURNING id`).all();
-        for (const row of cleared) ctx.sessions.revokeMatching({ userId: String(row.id) });
-        db.exec('UPDATE auth_settings SET version = version + 1 WHERE id = 1');
-        audit(ctx, 'auth.policy.clear-passwords', String(cleared.length));
       } else {
         throw new HttpError(404, 'unknown policy action');
       }

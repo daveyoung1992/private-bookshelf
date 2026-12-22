@@ -28,8 +28,8 @@
     tags: [auth]
     summary: 開始 Passkey 登入、登記或重新認證
     description: |
-      login 不需預先輸入用戶名。register 和 reauth 通過當前 Bearer 辦理本人操作，register 須有近期重新認證證明。
-      站點必須已開啟 Passkey。服務端生成單次挑戰，綁定用途、策略版本及適用的成員和會話。
+      login 不需預先輸入用戶名，所有角色均須站點開啟 Passkey。register 和 reauth 通過當前 Bearer 辦理本人操作，普通成員仍須站點開啟 Passkey，register 須先重新認證。
+      已登入管理員本人的 register 和 reauth 可獨立於站點開關辦理，仍須 Passkey 配置可用。register 遵循 admin_verification 的敏感操作規則，reauth 可驗證本人的 Passkey 以建立就緒記錄，只有 admin_verification 為 passkey 時其證明才滿足敏感操作的二次驗證要求。服務端生成單次挑戰，綁定用途、策略版本及適用的成員和會話。
       註冊要求可發現憑據和用戶驗證，登入要求用戶驗證。options 交給 WebAuthn 瀏覽器庫。
     security: []
     requestBody:
@@ -63,7 +63,7 @@
     description: |
       使用 options 返回的 transaction，並傳送瀏覽器 WebAuthn 響應。register 和 reauth 仍須傳送原登入族的 Bearer。
       服務端驗證挑戰、類型、origin、RP ID、用戶驗證和憑據歸屬，拒絕已消費或舊策略事務。
-      login 成功簽發本站會話，register 成功保存公鑰，reauth 成功記錄當前登入族的近期證明。登記後須成功認證才算已驗證。
+      完成時複查用途、角色、站點開關及適用的二次驗證規則。login 成功簽發本站會話，register 成功保存公鑰，reauth 成功記錄當前登入族的近期證明。登記後須成功認證才算登入就緒。管理員本地二次驗證的方式選擇與切換目標就緒獨立，驗證失敗不可降級。
     security: []
     requestBody:
       required: true
@@ -100,11 +100,12 @@
   post:
     operationId: postAuthOidcStart
     tags: [auth]
-    summary: 開始 OIDC 登入、綁定或重新認證
+    summary: 開始 OIDC 登入、綁定或普通成員本人重新認證
     description: |
-      僅在 OIDC 開啟且配置可用時發起。bind 和 reauth 須帶當前 Bearer，bind 須先重新認證現有方式。
+      僅在 OIDC 開啟且配置可用時發起。bind 和 reauth 須帶當前 Bearer。bind 須按本人角色執行敏感操作確認及二次驗證規則。
+      管理員只允許 login 和 bind，禁止 purpose=reauth。普通成員保留本人 OIDC reauth，要求新認證並核對 auth_time。
       同源 HTTPS 認證。服務端分離各用途事務，執行 Discovery、Authorization Code + PKCE S256，使用短期瀏覽器綁定 Cookie（Secure、HttpOnly、SameSite=Lax）。
-      客戶端將瀏覽器導向返回的授權 URL。重新認證要求新認證並核對 auth_time。return_to 只接受本站的 admin 或 shelf。
+      客戶端將瀏覽器導向返回的授權 URL，本人操作僅返回 shelf，移除管理彈窗及其返回流程。
     security: []
     requestBody:
       required: true
@@ -183,8 +184,8 @@
     tags: [auth]
     summary: 兌換 OIDC 回調結果
     description: |
-      提交片段中的短時、單次 code，服務端核對發起瀏覽器、用途、策略及相關原會話。bind 和 reauth 的兌換請求須傳送原登入族的 Bearer。
-      已關聯且啟用的成員收到本站登入響應。bind 或 reauth 成功返回 ok 和 return_to。
+      提交片段中的短時、單次 code，服務端核對發起瀏覽器、用途、策略、角色及相關原會話。bind 和普通成員 reauth 的兌換請求須傳送原登入族的 Bearer。管理員 reauth 在發起及完成時均拒絕。
+      已關聯且啟用的成員收到本站登入響應。bind 或普通成員 reauth 成功返回 ok 和固定的 return_to=shelf。
       未關聯身份返回 profile 和 transaction，需用戶明確選擇首次加入並填寫本站用戶名。已有成員可回原方式登入後另行發起 bind。
       pending 或 disabled 不簽發業務會話，停用優先於審批。禁止按名稱、郵箱或組聲明合併、提權或覆蓋原身份。
     security: []
@@ -446,7 +447,7 @@ components:
       description: 新密碼，去除首尾空白後為 8 至 200 個 Unicode 碼點，校驗後僅保存雜湊
     AuthReturnTo:
       type: string
-      enum: [admin, shelf]
+      const: shelf
     AuthTransaction:
       type: string
       minLength: 1
@@ -564,7 +565,7 @@ components:
         application/json:
           schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
     AuthForbidden:
-      description: 帳號、角色、憑據歸屬或站點策略不允許此操作，或缺少、逾期的近期重新認證證明
+      description: 帳號、角色、憑據歸屬或站點策略不允許此操作，或要求的二次驗證證明缺少、無效或逾期
       content:
         application/json:
           schema: { $ref: '../openapi.yaml#/components/schemas/Error' }

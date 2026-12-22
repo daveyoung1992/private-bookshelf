@@ -66,7 +66,7 @@ export function InviteForm({ api, settings, target, access, replace, close }: Pr
       {purpose === 'recover' && <p className='set-feedback error'>恢复成功后，将替换原账号的{methodNames(selected)}并撤销该成员的全部旧会话。</p>}
       {purpose !== 'new' && <SettingsCheck checked={checked} onChange={setChecked}>已核实成员本人身份，确认向原账号签发链接</SettingsCheck>}
     </section>
-    <AdminConfirm api={api} allowed={settings.methods} className='set-primary' disabled={!valid || writing || (purpose !== 'new' && !checked)} onConfirm={() => run(async () => {
+    <AdminConfirm api={api} className='set-primary' disabled={!valid || writing || (purpose !== 'new' && !checked)} onConfirm={() => run(async () => {
       const input = replace ? { replace_id: replace.id } : { ...access, ...(purpose === 'new' && displayName.trim() && { display_name: displayName.trim() }) };
       setReceipt(await authRequest<Receipt>(api, '/api/admin/invitations/create', {
         ...input, purpose, methods: selected, ttl_minutes: Number(ttl), ...(userId && { user_id: userId }),
@@ -103,7 +103,7 @@ export function AdminInvitations({ api, settings }: Props) {
     })}
     {selection?.action === 'replace' && <InviteForm api={api} settings={settings} replace={selection.item} close={close} />}
     {selection?.action === 'revoke' && <>
-      <AdminConfirm api={api} allowed={settings.methods} className='set-primary red' disabled={writing} onConfirm={() => run(async () => {
+      <AdminConfirm api={api} className='set-primary red' disabled={writing} onConfirm={() => run(async () => {
         await authRequest(api, '/api/admin/invitations/revoke', { id: selection.item.id });
         close();
       })}>确认撤销邀请</AdminConfirm>
