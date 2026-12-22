@@ -2,6 +2,10 @@
 
 从 [HANDOFF.md](HANDOFF.md) 和[设计说明](docs/design.md)了解系统。回复使用中文，代码、路径和命令保留原样。
 
+## 新想法与新任务
+
+除非用户明确要求跳过相应步骤，每个新想法或新任务都先读取并执行 [bookshelf-collaboration](.agents/skills/bookshelf-collaboration/SKILL.md)。先查 Notion 最新讨论和远端分支、PR，向用户简述关联、冲突与处理建议，再继续。仅讨论时只读。用户已授权同步的确定事项及时在项目 Notion 原讨论串更新，由主会话统一发送。
+
 ## 代码与运行边界
 
 - `server/` 使用 Node.js 24 和 SQLite，持有书库、权限、会话、进度、章节 AI 分析、共享配音和用量。`client/` 是固定版本的 Reader-only fork。三个 vendor 都是普通目录，禁止在 `client/` 内运行 `git submodule`。 [客户端来源](client/PROVENANCE.md)
