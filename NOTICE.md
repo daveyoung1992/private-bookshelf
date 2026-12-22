@@ -45,6 +45,16 @@ npm 安装版本及传递依赖见 [server/package-lock.json](server/package-loc
 
 Kindle 转换复用上述锁定版本的 foliate-js `mobi.js`。`server/vendor/xmldom/` 保留了 [`@xmldom/xmldom` 0.9.12](https://github.com/xmldom/xmldom/tree/0af8cf829d8a92bbac612903422c6947f5458f06) npm 发布包中的运行时代码、类型和许可。上游为 MIT，版权归 Christopher J. Brody 及贡献者（2019 至今）和 @jindw 及贡献者（2012–2017）。 [xmldom 许可证](server/vendor/xmldom/LICENSE)
 
+## 客户端接口契约代码生成（仅开发）
+
+| 来源 | 版本 | 许可 | 版权 |
+| --- | --- | --- | --- |
+| [openapi-typescript](https://github.com/openapi-ts/openapi-typescript)（仅开发） | 7.13.0 | MIT | Drew Powers 与 openapi-typescript contributors |
+
+由 `contract/openapi.yaml` 生成的 TypeScript 类型位于
+`client/apps/readest-app/src/contract-types/generatedApiTypes.ts`，
+以 `pnpm gen:api-types` 重新生成，CI 以 `pnpm check:api-types` 核对差异。
+
 ## 语音内核来源
 
 服务端语音模块参考了 TTS core 的部分实现。TTS core 源于 `yy4382/read-aloud`，两者的 `package.json` 均声明 ISC。

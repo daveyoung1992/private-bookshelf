@@ -58,6 +58,9 @@ jobs:
       - name: Contract tests
         working-directory: client
         run: corepack pnpm test:contract
+      - name: Generated API types are up to date
+        working-directory: client
+        run: corepack pnpm check:api-types
       - name: Boundary audit
         working-directory: client
         run: node --test tests/boundary.test.mjs
