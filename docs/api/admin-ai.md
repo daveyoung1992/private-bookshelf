@@ -25,6 +25,7 @@ POST、PUT 請求以 `application/json` 傳送，大小上限 64 KiB，服務端
 | `PUT /api/admin/ai/settings` | `200` `{selection, models}` |
 | `GET /api/admin/ai/books/{bookId}/policy` | `200` `{policy}` |
 | `PUT /api/admin/ai/books/{bookId}/policy` | `200` `{policy}` |
+| `POST /api/admin/ai/books/{bookId}/character-brief` | `202` `{status}`，重新產出人物簡介與關係 |
 | `GET /api/admin/ai/jobs` | `200` `{jobs}` |
 | `POST /api/admin/ai/jobs` | `202` `{job}`，接受分析任務 |
 | `GET /api/admin/ai/jobs/{jobId}` | `200` 完整結果或指定檢視 |

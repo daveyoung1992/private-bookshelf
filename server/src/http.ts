@@ -29,6 +29,7 @@ import { routeHealth, routeCapabilities, routeLogin, routeLogout, routeRefresh }
 import { routeQualityReport, routeQualityBatch, routePlayback } from './routes/playback.ts';
 import { routePrepareCast, routeCastStatus, routeCastActivity, routeBookCast } from './routes/book-cast.ts';
 import { routeVoices, routeSpeechPlan, routeSpeak } from './routes/speech.ts';
+import { routeBookCharacters } from './routes/characters.ts';
 
 export { API_VERSION } from './routes/public.ts';
 export { HttpError };
@@ -204,6 +205,7 @@ async function routeBook(ctx: Ctx, method: string, bookId: string, tail: string)
   if (method === 'GET' && tail === 'book-cast/available-audio') return routeBookCast(ctx, bookId, user, 'available-audio');
 
   if (method === 'GET' && tail === 'file') return routeBookFile(ctx, bookId, user, book);
+  if (method === "GET" && tail === "characters") return routeBookCharacters(ctx, bookId, book);
   if (method === "GET" && tail === "chapters") return routeChapters(ctx, bookId);
   const chapterMatch = /^chapters\/(\d+)$/.exec(tail);
   if (method === "GET" && chapterMatch) return routeChapter(ctx, bookId, book, Number(chapterMatch[1]));

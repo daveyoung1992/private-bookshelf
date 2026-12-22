@@ -785,6 +785,30 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/books/{bookId}/characters": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * 讀者向人物與關係（全本或指定章節）
+         * @description 人物頁為用戶主動進入的入口，默認界面不推送；進入即直接給全量，無進度門檻。
+         *     缺省回全書重要人物關係；帶 chapter 回該章重要人物關係（逐章對白推導，
+         *     關係邊取全本關係子集）。簡介未產出或產出失敗時回降級名單
+         *     （按對白量排序，tier/identity/intro 為 null）並以 brief_status 標示，
+         *     不回空。voice_id 只暴露公開目錄 id；隱藏群組目標回 null 且 has_voice 為 true。
+         */
+        get: operations["getBookCharacters"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/books/{bookId}/cover": {
         parameters: {
             query?: never;
@@ -2878,6 +2902,30 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/admin/ai/books/{bookId}/character-brief": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description 書籍 id（URL-encoded） */
+                bookId: components["parameters"]["BookId"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 重新產出該書人物簡介與關係
+         * @description 以已發布分析 revision 為輸入排隊產出全書重要人物簡介與關係（每本一次模型調用，
+         *     用量記入 AI 用量）。無已發布分析時回 404。成功時審計。
+         */
+        post: operations["postAdminAiBooksByBookIdCharacterBrief"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/admin/ai/jobs": {
         parameters: {
             query?: never;
@@ -3839,6 +3887,53 @@ export interface components {
             ordinal: number;
             title: string;
             word_count: number;
+        };
+        CharacterCard: {
+            id: string;
+            name: string;
+            aliases: string[];
+            /** @description 分析不確定時為 null */
+            gender: string | null;
+            /**
+             * @description 降級名單時為 null
+             * @enum {string|null}
+             */
+            tier: "main" | "supporting" | null;
+            /** @description 身份或角色定位，簡介未產出時為 null */
+            identity: string | null;
+            /** @description 一句簡介，可為 null */
+            intro: string | null;
+            /** @description 推導的首次登場章節 ordinal */
+            first_chapter: number | null;
+            /** @description 全本視圖為全書對白數，章節視圖為本章對白數 */
+            dialogue_count: number;
+            /** @description 全書對白數 */
+            total_dialogue_count: number;
+            /** @description 已發布配音中該人物是否有音色目標 */
+            has_voice: boolean;
+            /** @description 公開目錄音色 id；隱藏群組目標淨化為 null */
+            voice_id: string | null;
+        };
+        CharacterRelation: {
+            from_id: string;
+            to_id: string;
+            label: string;
+        };
+        BookCharacters: {
+            /** @enum {string} */
+            view: "book" | "chapter";
+            /** @description 章節視圖時為 ordinal，全本視圖為 null */
+            chapter: number | null;
+            /** @enum {string} */
+            brief_status: "ready" | "pending" | "failed";
+            characters: components["schemas"]["CharacterCard"][];
+            relations: components["schemas"]["CharacterRelation"][];
+            cast: {
+                /** @description 全本視圖為全書人物數，章節視圖為本章重要人物數 */
+                total: number;
+                /** @description 其中已配音數 */
+                voiced: number;
+            };
         };
         CastPrepare: {
             ready: boolean;
@@ -8421,6 +8516,8 @@ export interface operations {
                             /** @constant */
                             reading_plan_v1: true;
                             /** @constant */
+                            characters_v1: true;
+                            /** @constant */
                             tts_provider: "managed";
                         } & {
                             [key: string]: unknown;
@@ -9612,6 +9709,51 @@ export interface operations {
                 };
             };
             409: components["responses"]["Conflict"];
+        };
+    };
+    getBookCharacters: {
+        parameters: {
+            query?: {
+                /** @description 章節 ordinal；缺省為全本視圖 */
+                chapter?: number;
+            };
+            header?: never;
+            path: {
+                /** @description 書籍 id（URL-encoded） */
+                bookId: components["parameters"]["BookId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 人物列表與關係邊 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BookCharacters"];
+                };
+            };
+            /** @description chapter 不是正整數（invalid_chapter） */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            /** @description 書不存在或不可讀（book not found），或章節不存在（chapter not found） */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
         };
     };
     getBooksByBookIdCover: {
@@ -14233,6 +14375,36 @@ export interface operations {
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
             413: components["responses"]["BodyTooLarge"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    postAdminAiBooksByBookIdCharacterBrief: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description 書籍 id（URL-encoded） */
+                bookId: components["parameters"]["BookId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 已排隊產出 */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @constant */
+                        status: "pending";
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
             500: components["responses"]["InternalError"];
         };
     };

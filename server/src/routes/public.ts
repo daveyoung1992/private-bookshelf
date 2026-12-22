@@ -37,6 +37,7 @@ export function routeCapabilities(ctx: Ctx) {
       ...(ctx.quality && { playback_quality_v1: true }),
       voices: ctx.ttsSettings.publicVoices().length > 0,
       multi_voice: true, upstream_sources: false, anchor_speech: true, reading_plan_v1: true,
+      characters_v1: true,
       tts_provider: 'managed',
     },
   });

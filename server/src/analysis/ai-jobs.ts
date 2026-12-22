@@ -29,6 +29,8 @@ export interface AiJobSettings {
   resolveModel(accountId: string, modelId: string): (AiConnection & {
     structured: boolean; connectionKey: string;
   }) | null;
+  /** Disclosure policy: external accounts need a per-book grant. */
+  checkBookAccess?(bookId: string, accountId: string): boolean;
 }
 
 export type AiUsage = { input_tokens?: number; output_tokens?: number; total_tokens?: number; calls?: number };
@@ -182,6 +184,8 @@ export class AiJobs {
   readonly inventory: AnalysisInventory;
   private readonly owner = randomUUID();
   onRoleMerge?: (merge: RoleMerge) => void;
+  /** Called after a revision publication commits (e.g. character brief queue). */
+  onRevisionPublished?: (bookId: string) => void;
   private readonly adminResults = new Map<string, { version: string; result: AiCandidate; chapters: { chapterId: string; ordinal: number; title: string }[] }>();
   private timer?: ReturnType<typeof setTimeout>;
   private controller?: AbortController;
@@ -572,7 +576,7 @@ export class AiJobs {
   }
 
   saveRevision(id: string, input: Record<string, unknown>): AiRevision | null {
-    return withImmediateTransaction(this.db, () => {
+    const revision = withImmediateTransaction(this.db, () => {
       const job = this.row(id);
       if (!job) return null;
       if (!job.is_current) throw new AiJobError('book_changed');
@@ -629,6 +633,13 @@ export class AiJobs {
       }
       return revision;
     });
+    if (revision?.published) {
+      const job = this.row(id);
+      if (job) {
+        try { this.onRevisionPublished?.(job.book_id); } catch { /* brief queue is best-effort */ }
+      }
+    }
+    return revision;
   }
 
   private deriveReadingHints(job: JobRow, revisionId: string, revised: AiCandidate): void {
