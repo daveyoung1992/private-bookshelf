@@ -12,9 +12,10 @@ function invalidOutput(detail: FailureDetail): TtsProviderError {
 
 async function postAudio(
   provider: 'fish' | 'speechify', url: string, headers: Record<string, string>, body: string, wav: boolean, signal?: AbortSignal,
+  timeoutMs = 90_000,
 ): Promise<SynthesisResult> {
   signal?.throwIfAborted();
-  const timeout = AbortSignal.timeout(90_000);
+  const timeout = AbortSignal.timeout(timeoutMs);
   const response = await fetchAudio(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...headers },
@@ -28,7 +29,8 @@ async function postAudio(
     responseFailure(invalidOutput('media_type'), response);
   }
   try {
-    const bytes = await readBody(response, wav ? 'wav' : 'json', signal);
+    // The body must answer within the same bound as the headers: a stalled audio stream cannot hold its slot until the lease ends.
+    const bytes = await readBody(response, wav ? 'wav' : 'json', signal ? AbortSignal.any([signal, timeout]) : timeout);
     signal?.throwIfAborted();
     return wavResult(wav ? bytes : speechifyWav(bytes), provider);
   } catch (error) {
@@ -129,10 +131,12 @@ export class FishTtsProvider implements TtsProvider {
   readonly id = 'fish';
   readonly #apiKey: string;
   readonly #model: string;
+  readonly #timeoutMs: number;
 
-  constructor(apiKey: string, model = 's3-pro-free') {
+  constructor(apiKey: string, model = 's3-pro-free', timeoutMs = 90_000) {
     this.#apiKey = apiKey;
     this.#model = model;
+    this.#timeoutMs = timeoutMs;
   }
 
   async synthesize(request: SynthesisRequest, signal?: AbortSignal): Promise<SynthesisResult> {
@@ -142,7 +146,7 @@ export class FishTtsProvider implements TtsProvider {
     return postAudio(this.id, FISH_TTS_ENDPOINT, {
       Authorization: `Bearer ${this.#apiKey}`,
       model: this.#model,
-    }, payload.body, true, signal);
+    }, payload.body, true, signal, this.#timeoutMs);
   }
 }
 

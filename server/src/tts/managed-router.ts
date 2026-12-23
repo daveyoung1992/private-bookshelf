@@ -7,7 +7,7 @@ import { TTS_STREAM_FORMAT } from './formats.ts';
 import { FAILURE_DETAILS } from './transport.ts';
 import { TtsProviderError, type SynthesisRequest, type SynthesisResult, type SynthesisStreamResult } from './provider.ts';
 import {
-  quotaAllows, quotaTime, TtsQuota, TTS_RESERVATION_MS, MAX_DISPATCHES_PER_TARGET,
+  quotaAllows, quotaTime, TtsQuota, MAX_DISPATCHES_PER_TARGET,
   type AccountQuotaSnapshot, type TtsAttemptBudget, type TtsAttemptSource, type TtsBilling,
 } from './tts-quota.ts';
 import { reservePersonalUsage } from './personal-usage.ts';
@@ -146,6 +146,8 @@ type BlockCode = 'quota' | 'rate_limit' | 'capacity' | 'no_candidate' | 'auth' |
 type Block = { code: BlockCode; retryAt: number | null };
 
 const MAX_ATTEMPTS = 3;
+/** One provider request must answer within this, or the slot is released. Shorter than the quota lease on purpose. */
+const PROVIDER_TIMEOUT_MS = 90_000;
 const FOREGROUND_WAIT_MS = 8_000;
 const RATE_LIMIT_COOLDOWN_MS = 30_000;
 const FAILURE_COOLDOWN_MS = 15_000;
@@ -360,7 +362,9 @@ export class ManagedTtsRouter<Account extends ManagedRoutingAccount = ManagedRou
       if (candidate.turn && candidate.groupId) this.#turns.set(candidate.groupId, candidate.turn);
       attempted.add(candidate.account.id);
       sends++;
-      const signal = AbortSignal.timeout(TTS_RESERVATION_MS - 30_000);
+      // The provider timeout bounds one request. The quota lease only bounds how long the concurrency slot is reserved.
+      // Keep the provider bound short: an unresponsive upstream must release its slot, not hold it for the whole lease.
+      const signal = AbortSignal.timeout(PROVIDER_TIMEOUT_MS);
       const providerSignal = request.signal ? AbortSignal.any([request.signal, signal]) : signal;
       let result: SynthesisResult;
       try {
@@ -456,7 +460,7 @@ export class ManagedTtsRouter<Account extends ManagedRoutingAccount = ManagedRou
     this.#preflight(request, candidate);
 
     const stop = new AbortController();
-    const deadline = AbortSignal.timeout(TTS_RESERVATION_MS - 30_000);
+    const deadline = AbortSignal.timeout(PROVIDER_TIMEOUT_MS);
     const signals = [stop.signal, deadline];
     if (request.signal) signals.push(request.signal);
     const signal = AbortSignal.any(signals);

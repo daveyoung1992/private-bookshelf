@@ -297,11 +297,21 @@ export async function readBody(response: Response, format: AudioFormat, signal?:
   }
   const reader = response.body?.getReader();
   if (!reader) throw invalidOutput('empty');
+  // A stalled stream never rejects on its own. Abort the read as soon as the bound passes so the
+  // caller learns the outcome instead of waiting for the socket to give up.
+  let abort!: () => void;
+  const aborted = new Promise<never>((_resolve, reject) => {
+    abort = () => reject(signal!.reason instanceof Error ? signal!.reason : new Error('aborted'));
+  });
+  if (signal) {
+    if (signal.aborted) abort();
+    else signal.addEventListener('abort', abort, { once: true });
+  }
   const buffers: Uint8Array[] = [];
   let size = 0;
   try {
     while (true) {
-      const { done, value } = await reader.read();
+      const { done, value } = await (signal ? Promise.race([reader.read(), aborted]) : reader.read());
       if (done) break;
       size += value.length;
       if (size > MAX_AUDIO_BYTES) throw invalidOutput('too_large');
@@ -312,6 +322,8 @@ export async function readBody(response: Response, format: AudioFormat, signal?:
     signal?.throwIfAborted();
     if (error instanceof TtsProviderError) throw error;
     throw new TtsProviderError('unavailable', { uncertain: true, delivery: 'unknown', scope: 'network', detail: 'body_read' });
+  } finally {
+    signal?.removeEventListener('abort', abort);
   }
   const bytes = Buffer.concat(buffers, size);
   if (!size) throw invalidOutput('empty');

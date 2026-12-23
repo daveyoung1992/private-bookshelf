@@ -295,3 +295,23 @@ test('cloud synthesis propagates caller cancellation and applies its deadline du
   await assert.rejects(timedOut, { message: 'timeout', code: 'timeout', uncertain: true });
   assert.equal(fetch.mock.callCount(), 2);
 });
+
+test('a stalled audio body is released at the provider bound even when the caller signal allows longer', { timeout: 10_000 }, async (t) => {
+  // Headers arrive at once; the body never completes. The caller passes a long lease signal, as the router does.
+  let canceled = false;
+  const body = new ReadableStream({ start(controller) { controller.enqueue(new Uint8Array(wav.subarray(0, 44))); },
+    cancel() { canceled = true; } });
+  t.mock.method(globalThis, 'fetch', async () => new Response(body, { headers: { 'Content-Type': 'audio/wav' } }));
+  const provider = new FishTtsProvider(apiKey, 's3-pro-free', 50);
+  const caller = new AbortController();
+  const started = Date.now();
+  await assert.rejects(provider.synthesize(request('fish', reference), caller.signal), (error: unknown) => {
+    assert.ok(error instanceof TtsProviderError, `expected TtsProviderError, got ${String(error)}`);
+    assert.equal(error.message, 'timeout');
+    assert.equal(error.uncertain, true);
+    return true;
+  });
+  assert.ok(Date.now() - started < 5_000, 'released at the provider bound, not the lease');
+  assert.equal(caller.signal.aborted, false, 'the caller lease outlives the provider bound');
+  assert.equal(canceled, true, 'the stalled body is canceled');
+});
