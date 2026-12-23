@@ -45,6 +45,7 @@ async function openConfig() {
 }
 
 async function verifyAdmin() {
+  await screen.findByRole('dialog', { name: '验证管理员身份' });
   fireEvent.change(await screen.findByLabelText('管理员密码'), { target: { value: 'fixture-current' } });
   click('验证并执行');
 }
