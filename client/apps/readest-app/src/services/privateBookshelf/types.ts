@@ -390,9 +390,9 @@ export type AudioJob = {
   dispatch_count?: number;
   max_dispatches_per_segment?: number;
   regeneration?: { character_id?: string | null; character_name?: string | null };
-  /** Present only while running: the role, chapter and line being synthesized right now. */
+  /** Present while running, waiting or queued: the role, chapter and next line being synthesized. */
   current?: { character_id?: string | null; character_name: string | null; chapter_ordinal: number; chapter_title: string;
-    position: number; source: 'text' | 'heading'; text: string; chapter_segments_remaining: number; chapter_segments_total: number };
+    position: number; source: 'text' | 'heading'; text: string; live: boolean; chapter_segments_remaining: number; chapter_segments_total: number };
   replacement?: { chapter_ordinal: number; completed_segments: number; total_segments: number };
   progress: { chapters_total: number; chapters_planned: number; chapters_completed: number;
     segments_total: number; segments_completed: number; current_chapter_ordinal: number | null };

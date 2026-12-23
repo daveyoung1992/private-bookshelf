@@ -109,7 +109,7 @@ test.each([
 
 test('a running role re-recording names the role and shows the exact chapter and line being synthesized', async () => {
   const current = { character_id: 'lin-zhou', character_name: '林舟', chapter_ordinal: 23, chapter_title: '第二十三章 旧港',
-    position: 5, source: 'text', text: '“你终于回来了。”', chapter_segments_remaining: 3, chapter_segments_total: 7 };
+    position: 5, source: 'text', text: '“你终于回来了。”', live: true, chapter_segments_remaining: 3, chapter_segments_total: 7 };
   detail({ status: 'running', error: null, actions: ['pause', 'cancel'], selection: { kind: 'recordings', count: 57 },
     regeneration: { character_id: 'lin-zhou', character_name: '林舟' }, current,
     progress: { chapters_total: 57, chapters_completed: 22, current_chapter_ordinal: 23, segments_total: 0, segments_completed: 0 } });
@@ -117,11 +117,24 @@ test('a running role re-recording names the role and shows the exact chapter and
   const list = within(screen.getByRole('region', { name: '任务详情' }).querySelector('dl')!);
   expect(list.getByText('重录角色').nextElementSibling?.textContent).toBe('林舟');
   expect(list.getByText('任务类型').nextElementSibling?.textContent).toBe('语音');
-  expect(list.getByText('正在合成').nextElementSibling?.textContent).toContain('第二十三章 旧港 · 第 5 / 7 句');
+  expect(list.getByText('正在合成').nextElementSibling?.textContent).toBe('林舟 · 第二十三章 旧港 · 第 5 / 7 句“你终于回来了。”');
   expect(list.getByText('“你终于回来了。”')).toBeTruthy();
   expect(screen.getByText(/正在合成 林舟 · 第二十三章 旧港/)).toBeTruthy();
   expect(screen.getByRole('progressbar', { name: '任务进度' })).toHaveProperty('value', 22);
   expect(screen.getByText('22 / 57 章')).toBeTruthy();
+});
+
+test('a waiting role re-recording names the role and the next line instead of pretending to progress', async () => {
+  const next = { character_id: null, character_name: '旁白', chapter_ordinal: 237, chapter_title: '第二百三十三章 海港',
+    position: 72, source: 'text', text: '清晨的薄雾散去，码头上传来了钟声。', live: false, chapter_segments_remaining: 15, chapter_segments_total: 21 };
+  detail({ status: 'waiting', error: 'capacity', actions: ['pause', 'cancel'], selection: { kind: 'recordings', count: 57 },
+    diff_id: 'diff/1', regeneration: { character_id: null, character_name: '旁白' }, current: next,
+    progress: { chapters_total: 57, chapters_completed: 25, current_chapter_ordinal: 237, segments_total: 993, segments_completed: 978 } });
+  const list = within((await screen.findByRole('region', { name: '任务详情' })).querySelector('dl')!);
+  expect(list.getByText('重录角色').nextElementSibling?.textContent).toBe('旁白');
+  expect(list.getByText('下一段').nextElementSibling?.textContent).toBe('等待中 · 旁白 · 第二百三十三章 海港 · 第 7 / 21 句清晨的薄雾散去，码头上传来了钟声。');
+  expect(screen.getByText('等待中 旁白 · 第二百三十三章 海港')).toBeTruthy();
+  expect(screen.queryByText('正在合成')).toBeNull();
 });
 
 test('a paused role re-recording still names the role without a live line', async () => {

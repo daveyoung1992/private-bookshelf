@@ -126,6 +126,9 @@ test('all recordings uses only verified role clips in chapters 1 and 100, preser
   assert.deepEqual([1, 100, 45].map(i => f.snapshot(f.active(i))), before);
   const job = f.jobs.get(result.job_id)!;
   assert.deepEqual(job.selection, { kind: 'recordings', count: 2 });
+  // A queued plan-diff re-recording still names its role; line targets are frozen per chapter once the worker plans it.
+  assert.deepEqual(job.regeneration, { character_id: 'lead', character_name: 'lead' });
+  assert.equal(job.current, undefined);
   assert.ok(!('chapter_start' in job) && !('chapter_end' in job));
   assert.deepEqual(f.db.prepare('SELECT ordinal FROM audio_job_chapters WHERE job_id=? ORDER BY ordinal').all(job.id).map(r => r.ordinal), [1, 100]);
   const done = await f.finish(job.id);

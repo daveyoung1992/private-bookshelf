@@ -572,8 +572,8 @@ components:
       description: 尚未發布的音色／錄音替換進度
     AudioJobCurrent:
       type: object
-      description: 僅 running 時提供，描述工作執行緒此刻正在合成的角色、章節與台詞
-      required: [character_name, chapter_ordinal, chapter_title, position, source, text, chapter_segments_remaining, chapter_segments_total]
+      description: running、waiting 或 queued 時提供，描述工作執行緒此刻正在或即將合成的角色、章節與台詞
+      required: [character_name, chapter_ordinal, chapter_title, position, source, text, live, chapter_segments_remaining, chapter_segments_total]
       properties:
         character_id: { type: [string, 'null'], description: null 表示旁白，省略表示不針對單一角色 }
         character_name: { type: [string, 'null'], description: 角色名稱，旁白為「旁白」，無法解析時為 null }
@@ -581,7 +581,8 @@ components:
         chapter_title: { type: string, description: 依管理介面規則補齊的章節標題 }
         position: { $ref: '#/components/schemas/AudioNonnegativeInteger' }
         source: { type: string, enum: [text, heading] }
-        text: { type: string, description: 正在合成的台詞原文 }
+        text: { type: string, description: 正在或即將合成的台詞原文 }
+        live: { type: boolean, description: true 表示已送往供應商；false 表示排隊或等待中，這是下一段 }
         chapter_segments_remaining: { $ref: '#/components/schemas/AudioPositiveSafeInteger', description: 本章尚待合成的片段數，含當前片段 }
         chapter_segments_total: { $ref: '#/components/schemas/AudioPositiveSafeInteger' }
     AudioJob:

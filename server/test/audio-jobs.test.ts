@@ -1025,7 +1025,7 @@ test('role replacement stages canonical bounds, survives pause and restart, then
   await firstStaged.promise;
   // The detail exposes the role, chapter and exact line being synthesized so progress is observable.
   assert.deepEqual(old.get(job.id)?.current, { character_id: 'speaker', character_name: 'Speaker', chapter_ordinal: 1,
-    chapter_title: 'Chapter one', position: 3, source: 'text', text: '“Hello!”', chapter_segments_remaining: 2, chapter_segments_total: 2 });
+    chapter_title: 'Chapter one', position: 3, source: 'text', text: '“Hello!”', live: true, chapter_segments_remaining: 2, chapter_segments_total: 2 });
   old.action(job.id, 'pause');
   assert.ok(stage && heading);
   const paused = old.get(job.id)!;

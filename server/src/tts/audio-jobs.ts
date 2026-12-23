@@ -83,7 +83,7 @@ export type AudioJobDto = BookCastSharedToken & {
   finished_at: string | null;
   actions: readonly AudioJobAction[];
   regeneration?: Pick<AudioJobRegeneration, 'character_id'> & { character_name?: string | null };
-  /** What the worker is synthesizing right now: the role, chapter and line. Absent when idle or done. */
+  /** What the worker is synthesizing right now: the role, chapter and line. Absent when done or failed. */
   current?: AudioJobCurrent;
   diff_id?: string;
   replacement?: { chapter_ordinal: number; completed_segments: number; total_segments: number };
@@ -107,6 +107,8 @@ export type AudioJobCurrent = {
   position: number;
   source: BookCastSource;
   text: string;
+  /** running: this line is at the provider now. queued/waiting: it is the next line once the wait clears. */
+  live: boolean;
   /** Lines of this chapter the job still has to produce, including the current one; for role jobs only that role's lines. */
   chapter_segments_remaining: number;
   chapter_segments_total: number;
@@ -348,6 +350,7 @@ export class AudioJobs {
   readonly #cast: AudioJobCast;
   readonly #options: AudioJobOptions;
   readonly #hasAttemptHistory: boolean;
+  readonly #hasPlanDiffs: boolean;
   // Reserve the chapter during replacement analysis, before a staging manifest exists.
   chapterReserved?: (bookId: string, ordinal: number, diffId?: string) => boolean;
   /** Rebuild a failed role-recording plan diff on the current publication while preserving frozen targets. */
@@ -364,6 +367,8 @@ export class AudioJobs {
     // Managed routing migrates the ledger before the scheduler starts. Standalone queues may omit it.
     this.#hasAttemptHistory = db.prepare(`SELECT count(*) AS n FROM pragma_table_info('managed_tts_attempts')
       WHERE name IN ('job_id', 'work_key')`).get()?.n === 2;
+    this.#hasPlanDiffs = db.prepare(`SELECT count(*) AS n FROM sqlite_master WHERE type = 'table' AND name = 'tts_plan_diffs'`).get()!
+      .n === 1;
     db.exec(`
       CREATE TABLE IF NOT EXISTS audio_jobs (
         id TEXT PRIMARY KEY,
@@ -875,11 +880,12 @@ export class AudioJobs {
       chapters.current_chapter_ordinal = null;
     }
     const selection = JSON.parse(row.selection_json) as AudioJobSelection;
-    const current = status === 'running' ? this.#current(row, replacement) : undefined;
+    const current = status === 'running' || status === 'waiting' || status === 'queued' ? this.#current(row, replacement) : undefined;
     return { id, book_id, content_version, analysis_revision_id, cast_revision_id, format, selection,
       ...(selection.kind !== 'recordings' && { chapter_start, chapter_end }),
       status, error, retry_at: retry_at === null ? null : new Date(retry_at).toISOString(),
       ...(row.regeneration_json && { regeneration: this.#regeneration(row) }),
+      ...(!row.regeneration_json && row.diff_id && { regeneration: this.#diffRegeneration(row) }),
       ...(row.diff_id && { diff_id: row.diff_id }),
       ...(retry_count > 0 && { retry_count, max_retries: MAX_RETRIES }),
       ...(dispatchCount > 0 && { dispatch_count: dispatchCount, max_dispatches_per_segment: MAX_DISPATCHES_PER_TARGET }),
@@ -894,22 +900,42 @@ export class AudioJobs {
 
   #regeneration(row: JobRow): NonNullable<AudioJobDto['regeneration']> {
     const parsed = JSON.parse(row.regeneration_json!) as AudioJobRegeneration;
-    const character_id = parsed.character_id;
+    return this.#namedRole(row, parsed.character_id);
+  }
+
+  /** Role re-recordings created through the plan diff keep their character on the diff target, not on the job. */
+  #diffRegeneration(row: JobRow): NonNullable<AudioJobDto['regeneration']> {
+    return this.#namedRole(row, this.#diffRole(row));
+  }
+
+  #diffRole(row: JobRow): string | null {
+    if (!this.#hasPlanDiffs) return null;
+    const target = this.#db.prepare('SELECT json_extract(target_json, \'$.character_id\') AS character_id FROM tts_plan_diffs WHERE id = ?')
+      .get(row.diff_id!) as { character_id: string | null } | undefined;
+    return target?.character_id ?? null;
+  }
+
+  #namedRole(row: JobRow, character_id: string | null | undefined): NonNullable<AudioJobDto['regeneration']> {
     if (character_id === undefined) return { character_id };
     return { character_id, character_name: character_id === null ? '旁白'
       : this.#cast.getAdmin(row.book_id).characters.find(({ id }) => id === character_id)?.name ?? null };
+  }
+
+  /** The target role of a job across all three creation paths; undefined when the job does not target one role. */
+  #targetRole(row: JobRow, replacement: ReplacementRow | undefined): string | null | undefined {
+    if (row.regeneration_json) return (JSON.parse(row.regeneration_json) as AudioJobRegeneration).character_id;
+    if (row.diff_id) return this.#diffRole(row);
+    // Automatic voice switches pick whatever role speaks the chapter; report that role for the live line.
+    return replacement ? parseRoleKey(replacement.role_key) : undefined;
   }
 
   /** Read-only. The cursor names the next line; the replacement path and the plain path keep it differently. */
   #current(row: JobRow, replacement: ReplacementRow | undefined): AudioJobCurrent | undefined {
     let ordinal: number;
     let segment: Pick<SegmentRow, 'position' | 'source' | 'start' | 'end' | 'character_id'> | undefined;
-    let roleId: string | null | undefined;
-    // Whole-book regeneration has no target character; its replacement rows still carry one speaking role per chapter.
-    const wholeBook = row.regeneration_json !== null && (JSON.parse(row.regeneration_json) as AudioJobRegeneration).character_id === undefined;
+    const roleId = this.#targetRole(row, replacement);
     if (replacement) {
       ordinal = replacement.ordinal;
-      roleId = wholeBook ? undefined : parseRoleKey(replacement.role_key);
       const position = Number(replacement.next_position);
       segment = this.#db.prepare(`SELECT position, source, start, end, character_id FROM audio_job_segments
         WHERE job_id = ? AND ordinal = ? AND position = ?`).get(row.id, ordinal, position) as SegmentRow | undefined;
@@ -918,8 +944,6 @@ export class AudioJobs {
         WHERE job_id = ? AND completed = 0`).get(row.id)?.ordinal as number | null ?? 0;
       if (!ordinal) return undefined;
       segment = this.#pendingSegment(row.id, ordinal);
-      const regeneration = row.regeneration_json ? JSON.parse(row.regeneration_json) as AudioJobRegeneration : undefined;
-      roleId = regeneration?.character_id;
     }
     if (!segment) return undefined;
     // Role jobs only own their role's lines; count progress against what this job will actually produce.
@@ -938,7 +962,8 @@ export class AudioJobs {
       : this.#cast.getAdmin(row.book_id).characters.find(({ id }) => id === roleId)?.name ?? null;
     return { character_id: roleId, character_name: name, chapter_ordinal: ordinal,
       chapter_title: adminChapterTitle(chapter.title, ordinal), position: segment.position, source: segment.source,
-      text: body.slice(segment.start, segment.end).trim(), chapter_segments_remaining: remaining, chapter_segments_total: total };
+      text: body.slice(segment.start, segment.end).trim(), live: row.status === 'running',
+      chapter_segments_remaining: remaining, chapter_segments_total: total };
   }
 
   #admin(userId: string): User {

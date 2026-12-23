@@ -47,11 +47,9 @@ function CurrentSegment({ current, roleId }: { current: NonNullable<AudioJob['cu
   // Whole-range jobs synthesize whichever role speaks the line; role jobs always show the one role.
   const who = roleId !== undefined ? current.character_name ?? '旁白' : current.character_name ?? '多角色';
   const index = current.chapter_segments_total - current.chapter_segments_remaining + 1;
-  return <div className='pbs-admin-inset pbs-admin-stack' aria-label='正在合成' aria-live='polite'>
-    <div className='pbs-admin-actions'><strong>正在合成</strong>
-      <span>{who} · {current.chapter_title} · 第 {index} / {current.chapter_segments_total} 句</span></div>
-    <blockquote className='pbs-task-quote'>{current.text}</blockquote>
-  </div>;
+  return <><dt>{current.live ? '正在合成' : '下一段'}</dt><dd aria-live='polite'>
+    {!current.live && <><strong>等待中</strong> · </>}<strong>{who}</strong> · {current.chapter_title} · 第 {index} / {current.chapter_segments_total} 句
+    <blockquote className='pbs-task-quote'>{current.text}</blockquote></dd></>;
 }
 
 function AudioDetail({ api, book, job, disabled, refresh }: {
@@ -70,7 +68,7 @@ function AudioDetail({ api, book, job, disabled, refresh }: {
   return <TaskDetail name={audioJobName(job)} title={book?.title ?? '书籍已不可用'} kind='语音' status={status}
     progress={{ completed: chapters_completed, total: chapters_total }} range={rangeLabel} reason={taskReason(job.error, true)}
     retryAt={job.retry_at} uncertain={uncertain} disabled={disabled} refresh={refresh}
-    note={!range ? '原章节已不可用，仅可查看任务记录。' : live ? `正在合成 ${roleName ?? ''} · ${live.chapter_title}` : undefined}
+    note={!range ? '原章节已不可用，仅可查看任务记录。' : live ? `${live.live ? '正在合成' : '等待中'} ${roleName ?? ''} · ${live.chapter_title}` : undefined}
     actions={range && status !== 'superseded' ? job.actions : []} act={(action) => api.adminAudioJobAction(job.id, action)}
     source={range && <>
       {source && <TaskDestination icon={<ListChecks size={16} />} name='查看源章节' href={chapterHref(job.book_id, source)}>

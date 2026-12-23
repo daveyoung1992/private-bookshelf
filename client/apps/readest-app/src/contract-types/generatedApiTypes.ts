@@ -6881,7 +6881,7 @@ export interface components {
             completed_segments: components["schemas"]["AudioNonnegativeInteger"];
             total_segments: components["schemas"]["AudioNonnegativeInteger"];
         };
-        /** @description 僅 running 時提供，描述工作執行緒此刻正在合成的角色、章節與台詞 */
+        /** @description running、waiting 或 queued 時提供，描述工作執行緒此刻正在或即將合成的角色、章節與台詞 */
         AudioJobCurrent: {
             /** @description null 表示旁白，省略表示不針對單一角色 */
             character_id?: string | null;
@@ -6893,8 +6893,10 @@ export interface components {
             position: components["schemas"]["AudioNonnegativeInteger"];
             /** @enum {string} */
             source: "text" | "heading";
-            /** @description 正在合成的台詞原文 */
+            /** @description 正在或即將合成的台詞原文 */
             text: string;
+            /** @description true 表示已送往供應商；false 表示排隊或等待中，這是下一段 */
+            live: boolean;
             /** @description 本章尚待合成的片段數，含當前片段 */
             chapter_segments_remaining: components["schemas"]["AudioPositiveSafeInteger"];
             chapter_segments_total: components["schemas"]["AudioPositiveSafeInteger"];
