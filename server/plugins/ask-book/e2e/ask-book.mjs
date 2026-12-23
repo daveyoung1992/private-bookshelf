@@ -271,6 +271,9 @@ try {
       await touch.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: x + 55, y }] });
       await touch.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
       await selectionButton.waitFor();
+      // The touch selection commits through the iframe event queue. Let the
+      // selection popup observe the committed range before opening the panel.
+      await page.waitForTimeout(250);
       quote = await paragraph.evaluate(el => [...el.ownerDocument.defaultView.CSS.highlights.get('pbs-touch-selection')][0].toString().trim());
       assert.match(quote, /^Starship d/);
     }
