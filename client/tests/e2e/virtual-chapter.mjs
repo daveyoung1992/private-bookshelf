@@ -6,6 +6,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { completeChapters, playbackFixture, sampleRate } from '../../../server/test/playback-fixture.ts';
 import { listTtsAttemptUsage } from '../../../server/src/tts/usage.ts';
 import { launchBrowser } from './_launch.mjs';
+import { chooseLockScreenTitle } from './_lock-screen.mjs';
 
 const shelf = new URL('/readest/', process.env.PBS_READER_ORIGIN || 'http://127.0.0.1:3001');
 const wavHeaderBytes = 44;
@@ -33,7 +34,7 @@ function observeMedia() {
     const src = this.src;
     if (this.loop && src.startsWith('data:audio/')) loopedSilence = true;
     if (src.startsWith('blob:') && !media.some((item) => item.element === this && item.src === src)) {
-      const item = { element: this, src, blob: blobs.get(src), events: [] };
+      const item = { element: this, src, blob: blobs.get(src), events: [], starts: [] };
       media.push(item);
       for (const event of ['playing', 'pause', 'ended', 'error']) {
         this.addEventListener(event, (nativeEvent) => {
@@ -43,6 +44,8 @@ function observeMedia() {
         }, { capture: true });
       }
     }
+    // The asynchronous playing event can arrive after the media clock has advanced.
+    media.find(item => item.element === this && item.src === src)?.starts.push(this.currentTime);
     return play.call(this);
   };
   window.virtualChapter = { media, get position() { return position; }, get loopedSilence() { return loopedSilence; } };
@@ -111,6 +114,7 @@ test('Reader plays two pre-generated cast chapters as real virtual WAVs', { time
     await page.getByLabel('用户名', { exact: true }).fill(readerName);
     await page.getByLabel('密码', { exact: true }).fill(passphrase);
     await button('登录').click();
+    await chooseLockScreenTitle(page, '逐句');
     await page.getByRole('link', { name: book.title, exact: true }).click();
     await page.waitForURL(new URL(`reader.html?book=${book.id}`, shelf).href);
     await page.waitForFunction(() => document.querySelector('foliate-view')?.lastLocation?.cfi);
@@ -223,14 +227,16 @@ test('Reader plays two pre-generated cast chapters as real virtual WAVs', { time
     }));
     assert.ok(Math.abs(pausedClock.element - pausedAt) < 0.05, 'the native media clock must stay paused');
     assert.ok(Math.abs(pausedClock.mediaSession?.position - pausedAt) < 0.25, 'Media Session must keep the paused offset');
+    const callsBeforeResume = await page.evaluate(() => window.virtualChapter.media[0].starts.length);
     await player.getByRole('button', { name: 'Play', exact: true }).click();
     await waitForClock(0, pausedAt + 0.25);
-    const resumedAt = await page.evaluate(() => {
+    const resumedAt = await page.evaluate(index => window.virtualChapter.media[0].starts[index], callsBeforeResume);
+    assert.ok(Math.abs(resumedAt - pausedAt) < 0.05, 'resume must use the existing element and paused offset');
+    await page.waitForFunction(() => {
       const [{ events }] = window.virtualChapter.media;
       const paused = events.findIndex(({ event }) => event === 'pause');
-      return events.slice(paused + 1).find(({ event }) => event === 'playing')?.time;
+      return events.slice(paused + 1).some(({ event }) => event === 'playing');
     });
-    assert.ok(Math.abs(resumedAt - pausedAt) < 0.25, 'resume must use the existing element and paused offset');
     assert.equal(await page.evaluate(() => window.virtualChapter.media.length), 1, 'pause/resume must not reload the chapter');
 
     // A browser-originated pause has no preceding Media Session command. Resume from one UI action.

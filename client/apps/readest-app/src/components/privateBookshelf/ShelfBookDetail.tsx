@@ -1,5 +1,5 @@
 import { Button, Disclosure, DisclosureButton, DisclosurePanel } from '@headlessui/react';
-import { BookOpen, ChevronDown, List, RefreshCw, Users } from 'lucide-react';
+import { BookOpen, ChevronDown, Headphones, List, RefreshCw, Users } from 'lucide-react';
 import { useEffect, useEffectEvent, useMemo, useRef, useState } from 'react';
 import { ShelfBookCover, type ShelfCoverLoader } from './ShelfBookCover';
 import { ApiError, type PrivateBookshelfApi } from '@/services/privateBookshelf/api';
@@ -16,6 +16,7 @@ type ShelfBookDetailProps = {
   nowPlaying?: NowPlaying | null;
   isCurrent: () => Session | null;
   onOpen?: () => void;
+  onCharacters?: (chapterIndex: number) => void;
   onSessionExpired?: () => void;
   onUnavailable?: (id: string) => void;
 };
@@ -33,7 +34,7 @@ function accessFailure(error: unknown) {
 
 export function ShelfBookDetail({
   bookId, api, loadCover, readerHref, nowPlaying, isCurrent,
-  onOpen, onSessionExpired, onUnavailable,
+  onOpen, onSessionExpired, onUnavailable, onCharacters,
 }: ShelfBookDetailProps) {
   const [attempt, setAttempt] = useState(0);
   const request = useMemo(() => ({ api, bookId, isCurrent, attempt }), [api, bookId, isCurrent, attempt]);
@@ -86,7 +87,8 @@ export function ShelfBookDetail({
   const savedOrdinal = summary?.chapter;
   const savedTitle = savedOrdinal == null ? '' : summary?.title || `第 ${savedOrdinal} 章`;
   const listeningTitle = nowPlaying?.chapter;
-  const currentOrdinal = listeningTitle ? nowPlaying?.chapterOrdinal : savedOrdinal;
+  const currentOrdinal = nowPlaying?.chapterOrdinal ?? savedOrdinal;
+  const listenHref = readerHref + '&tool=tts';
   const openLabel = nowPlaying ? '回到原文' : summary?.chapter === null ? '开始阅读'
     : savedTitle ? '继续阅读' : '阅读';
 
@@ -109,40 +111,53 @@ export function ShelfBookDetail({
             <div>
               <h2 ref={heading} tabIndex={-1}>{book.title}</h2>
               {book.author && <p>{book.author}</p>}
-              {book.category_name && <small>分类 {book.category_name}</small>}
-              {book.age_min !== null && <small>适龄 {book.age_min} 岁及以上</small>}
-              {book.tags.length > 0 && <small>标签 {book.tags.join('、')}</small>}
+              <div className={s['introStats']}>
+                {summary && <div>共 {summary.chapter_count} 章{book.category_name ? ` · ${book.category_name}` : ''}</div>}
+                <div data-testid='shelf-book-current-chapter'>
+                  {listeningTitle ? `${nowPlaying?.playing ? '正在听' : '已暂停在'} ${listeningTitle}`
+                    : savedTitle ? `上次读到 ${savedTitle}` : '尚未开始阅读'}
+                </div>
+              </div>
             </div>
           </div>
-          {(listeningTitle || savedTitle) && <p data-testid='shelf-book-current-chapter'>
-            {listeningTitle ? `${nowPlaying?.playing ? '正在听' : '已暂停在'} ${listeningTitle}` : `上次读到 ${savedTitle}`}
-          </p>}
-          <a className={s['primary']} data-testid='shelf-book-open' href={readerHref} onClick={onOpen}>
-            <BookOpen size={19} />{openLabel}
-          </a>
-          {/* 人物 is book-scoped content: entered from this book, titled with it. */}
+          <div className={`${s['actions']} ${s['detailActions']}`}>
+            <a className={s['primary']} data-testid='shelf-book-open' href={readerHref} onClick={onOpen}>
+              <BookOpen size={20} />{openLabel}
+            </a>
+            <a className={s['secondary']} href={listenHref} onClick={onOpen}>
+              <Headphones size={20} />{!nowPlaying && savedOrdinal ? '继续听书' : '听书'}
+            </a>
+          </div>
           <section id='shelf-book-people' data-testid='shelf-book-people'>
-            <h3><Users size={19} />《{book.title}》人物</h3>
-            <div className={s['peoplePlaceholder']}>
-              <p>暂时无法查看本书的人物关系。</p>
-            </div>
+            <Button className={s['peopleCard']} onClick={() => onCharacters?.(Math.max(0, (currentOrdinal ?? 1) - 1))}>
+              <span className={s['peopleIcon']}><Users size={20} /></span>
+              <span className={s['peopleCardText']}>
+                <strong>人物</strong>
+                <small>查看全本与本章人物关系</small>
+              </span>
+            </Button>
           </section>
           {book.summary && <section>
             <h3>简介</h3>
             <p className={s['summary']}>{book.summary}</p>
           </section>}
-          <Disclosure as='section' id='shelf-book-toc' data-testid='shelf-book-toc'>
-            {({ open }) => <ShelfBookToc open={open} api={api} bookId={bookId} isCurrent={isCurrent}
+          <Disclosure defaultOpen as='section' id='shelf-book-toc' data-testid='shelf-book-toc'>
+            {({ open }) => <ShelfBookToc readerHref={readerHref} onOpen={onOpen} open={open} api={api} bookId={bookId} isCurrent={isCurrent}
               count={summary?.chapter_count} currentOrdinal={currentOrdinal}
               onAccessFailure={status => setResolved({ request, result: { status } })} />}
           </Disclosure>
+          {(book.age_min !== null || book.tags.length > 0) && <small>
+            {[book.age_min !== null && `适龄 ${book.age_min} 岁及以上`, ...book.tags].filter(Boolean).join(' · ')}
+          </small>}
         </article>
       )}
     </div>
   );
 }
 
-function ShelfBookToc({ open, api, bookId, isCurrent, count, currentOrdinal, onAccessFailure }: {
+function ShelfBookToc({ open, api, bookId, isCurrent, count, currentOrdinal, onAccessFailure, readerHref, onOpen }: {
+  readerHref: string;
+  onOpen?: () => void;
   open: boolean;
   api: PrivateBookshelfApi;
   bookId: string;
@@ -170,6 +185,13 @@ function ShelfBookToc({ open, api, bookId, isCurrent, count, currentOrdinal, onA
     return () => controller.abort();
   }, [open, api, bookId, isCurrent, chapters, attempt]);
 
+  const list = useRef<HTMLUListElement>(null);
+  useEffect(() => {
+    const container = list.current;
+    const item = container?.querySelector<HTMLElement>('[aria-current]');
+    if (!container || !item) return;
+    container.scrollTop += item.getBoundingClientRect().top - container.getBoundingClientRect().top - item.offsetHeight;
+  }, [open, chapters, currentOrdinal]);
   const total = chapters?.length ?? count;
   return <>
     <div className={s['row']}>
@@ -186,9 +208,11 @@ function ShelfBookToc({ open, api, bookId, isCurrent, count, currentOrdinal, onA
           setAttempt(value => value + 1);
         }}>重试</Button>
       </div> : !chapters ? <p role='status'>正在读取目录…</p> : (
-        <ul role='list' className={s['chapters']}>
+        <ul ref={list} role='list' className={s['chapters']}>
           {chapters.map(chapter => <li key={chapter.id} aria-current={chapter.ordinal === currentOrdinal ? 'location' : undefined}>
-            {chapter.title || `第 ${chapter.ordinal} 章`}
+            <a href={readerHref + (readerHref.includes('?') ? '&' : '?') + 'chapter=' + chapter.ordinal} onClick={onOpen}>
+              {chapter.title || `第 ${chapter.ordinal} 章`}
+            </a>
           </li>)}
         </ul>
       )}

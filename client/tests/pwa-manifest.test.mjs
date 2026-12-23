@@ -23,7 +23,8 @@ test('starts at the canonical private shelf in standalone mode', () => {
 
 test('links the private manifest and existing Apple touch icon from the shelf', () => {
   const shelf = readFileSync(new URL('../apps/readest-app/src/pages/index.moke.tsx', import.meta.url), 'utf8');
-  assert.ok(shelf.includes('rel=\'manifest\' href={`${privateShelfUrl}private-bookshelf.webmanifest`}'));
+  const app = readFileSync(new URL('../apps/readest-app/src/pages/_app.moke.tsx', import.meta.url), 'utf8');
+  assert.ok(app.includes('rel=\'manifest\' href={`${privateShelfUrl}private-bookshelf.webmanifest`}'));
   assert.ok(shelf.includes('rel=\'apple-touch-icon\' sizes=\'256x256\' href={`${privateShelfUrl}apple-touch-icon.png`}'));
   assert.equal(pngSize(new URL('apple-touch-icon.png', publicFiles)), '256x256');
 });

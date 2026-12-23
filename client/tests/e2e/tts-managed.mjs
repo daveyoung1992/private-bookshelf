@@ -59,13 +59,14 @@ async function login(username, passphrase, viewport, locale) {
   await page.getByRole('button', { name: '保存', exact: true }).click();
   await page.getByLabel('用户名', { exact: true }).fill(username);
   await page.getByLabel('密码', { exact: true }).fill(passphrase);
+  const books = page.waitForRequest(request => request.method() === 'GET' && request.url() === api + '/api/books');
   await page.getByRole('button', { name: '登录', exact: true }).click();
-  await page.getByRole('button', { name: '退出登录' }).waitFor();
-  return page;
+  await page.getByTestId('pbs-dockbar').waitFor();
+  return { page, books: await books };
 }
 
 try {
-  const admin = await login('admin', 'dev-admin-change-me', { width: 1180, height: 900 }, 'zh-CN');
+  const { page: admin } = await login('admin', 'dev-admin-change-me', { width: 1180, height: 900 }, 'zh-CN');
   await admin.getByRole('link', { name: '后台管理（书籍 / 用户）' }).click();
   const setting = (name) => openAdminSetting(admin, name);
   const link = (name) => admin.getByRole('link', { name, exact: true });
@@ -113,13 +114,16 @@ try {
   await admin.getByText('成功', { exact: true }).waitFor();
   await admin.screenshot({ path: '/tmp/pbs-managed-tts-usage.png', fullPage: true });
 
-  const reader = await login('voice-reader', readerPassword, { width: 850, height: 680 }, 'en-US');
-  await reader.getByRole('button', { name: '设置', exact: true }).click();
-  const settings = reader.getByRole('dialog', { name: '设置' });
-  await settings.getByRole('button', { name: '试听 暖声组合', exact: true }).waitFor();
-  await settings.getByRole('button', { name: '试听 备用音色', exact: true }).waitFor();
-  assert.equal(await settings.getByRole('button', { name: '试听 主音色', exact: true }).count(), 0);
-  await settings.getByRole('button', { name: '关闭', exact: true }).click();
+  const { page: reader, books: readerBooks } = await login('voice-reader', readerPassword, { width: 850, height: 680 }, 'en-US');
+  // Verify reader visibility independently of the removed settings catalog.
+  const catalog = await reader.request.get(api + '/api/voices', {
+    headers: { Authorization: await readerBooks.headerValue('authorization') },
+  });
+  assert.equal(catalog.status(), 200);
+  const labels = (await catalog.json()).voices.filter(voice => voice.enabled).map(voice => voice.label);
+  assert.ok(labels.includes('暖声组合'));
+  assert.ok(labels.includes('备用音色'));
+  assert.ok(!labels.includes('主音色'));
   await setting('合成供应商');
   await link('管理 备用供应商').click();
   await hideDirect('备用音色');

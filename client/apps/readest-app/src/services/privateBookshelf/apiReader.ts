@@ -8,6 +8,7 @@ export type ReadingProgress = {
   cfi: string | null;
   chapter_title?: string | null;
   book_fraction?: number | null;
+  listening_version?: string;
 };
 
 type Request = <T>(path: string, init?: RequestInit, authenticated?: boolean, retried?: boolean,

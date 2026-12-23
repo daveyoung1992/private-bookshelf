@@ -1,0 +1,16 @@
+.notice:global(.toast) {
+  --notice-top: max(1rem, env(safe-area-inset-top, 0px));
+  --notice-right: max(1rem, env(safe-area-inset-right, 0px));
+  --notice-bottom: max(1rem, env(safe-area-inset-bottom, 0px));
+  --notice-left: max(1rem, env(safe-area-inset-left, 0px));
+  top: calc((100% + var(--notice-top) - var(--notice-bottom)) / 2);
+  right: auto;
+  bottom: auto;
+  left: calc((100% + var(--notice-left) - var(--notice-right)) / 2);
+  transform: translate(-50%, -50%);
+  width: max-content;
+  min-width: 0;
+  max-width: min(32rem, calc(100% - var(--notice-left) - var(--notice-right)));
+  padding: 0;
+  white-space: normal;
+}

@@ -7,7 +7,15 @@ import { useBookDataStore } from '@/store/bookDataStore';
 import { useReaderStore } from '@/store/readerStore';
 import { useThemeStore } from '@/store/themeStore';
 import type { ThemeMode } from '@/styles/themes';
+import { hasThemeChoice, markThemeChoice } from './themeChoice';
 import { privateReaderBooks, type PrivateReaderBook } from './readerHost';
+import {
+  getShelfPreferences, normalizeReadingFontSize, resolveReadingFontSize,
+  setShelfPreferences, subscribeShelfPreferences,
+} from './shelfPreferences';
+import { readingSessionGuard } from './playbackNavigation';
+import { getStyles } from '@/utils/style';
+import { useCustomFontStore } from '@/store/customFontStore';
 
 const themeModes = ['auto', 'light', 'dark', 'ambient'] as const;
 
@@ -50,9 +58,19 @@ export class PrivateReaderAppService extends WebAppService {
     const { themeColor, themeMode } = useThemeStore.getState();
     config.viewSettings = { ...config.viewSettings, theme: readerTheme(themeColor, themeMode) };
     const readerConfig = entry.loadReaderConfig(config);
+    // The local preference wins only while it is inside the safe range; an
+    // out-of-range value (e.g. a stale 1px entry) falls back to the restored
+    // server value and then to the default, so a poisoned source never renders
+    // an unreadable chapter. Read-only: nothing is written back here.
+    const resolvedFontSize = readerConfig.viewSettings
+      ? resolveReadingFontSize(getShelfPreferences().fontSize, readerConfig.viewSettings.defaultFontSize)
+      : undefined;
+    if (readerConfig.viewSettings && resolvedFontSize !== undefined) {
+      readerConfig.viewSettings.defaultFontSize = resolvedFontSize;
+    }
     if (!this.boundBooks.has(entry)) {
       this.boundBooks.add(entry);
-      this.bindReaderState(entry);
+      this.bindReaderState(entry, resolvedFontSize);
     }
     return readerConfig;
   }
@@ -84,8 +102,41 @@ export class PrivateReaderAppService extends WebAppService {
     await Promise.all(writes);
   }
 
-  private bindReaderState(entry: PrivateReaderBook) {
+  private bindShelfFont(entry: PrivateReaderBook, initialSize?: number) {
     const { hash } = entry.book;
+    const isCurrent = readingSessionGuard();
+    // Seeded with the size resolved at load so merely opening a book mirrors
+    // nothing; only a later in-book edit is mirrored back to the preference.
+    let observedSize: number | undefined = initialSize;
+    const apply = () => {
+      if (!entry.active || !isCurrent()) return;
+      const reader = useReaderStore.getState();
+      const key = reader.bookKeys.find(key => key.startsWith(`${hash}-`) && reader.getViewState(key)?.isPrimary);
+      const settings = key ? reader.getViewSettings(key) : null;
+      if (!key || !settings) return;
+      const fontSize = getShelfPreferences().fontSize;
+      if (fontSize === undefined || settings.defaultFontSize === fontSize) return;
+      observedSize = fontSize;
+      const next = { ...settings, defaultFontSize: fontSize };
+      reader.setViewSettings(key, next);
+      reader.getView(key)?.renderer?.setStyles?.(getStyles(next, undefined, useCustomFontStore.getState().getLoadedFonts()));
+      void entry.saveReaderConfig({ updatedAt: Date.now(), viewSettings: { defaultFontSize: fontSize } }, undefined, true);
+    };
+    entry.onAbort(subscribeShelfPreferences(apply));
+    return (reader: ReturnType<typeof useReaderStore.getState>) => {
+      if (!entry.active || !isCurrent()) return;
+      const key = reader.bookKeys.find(key => key.startsWith(`${hash}-`) && reader.getViewState(key)?.isPrimary);
+      if (!key || !reader.getViewState(key)?.inited) return;
+      const fontSize = normalizeReadingFontSize(reader.getViewSettings(key)?.defaultFontSize);
+      if (fontSize === undefined || fontSize === observedSize) return;
+      observedSize = fontSize;
+      setShelfPreferences({ fontSize });
+    };
+  }
+
+  private bindReaderState(entry: PrivateReaderBook, initialFontSize?: number) {
+    const { hash } = entry.book;
+    const observeShelfFont = this.bindShelfFont(entry, initialFontSize);
     const restoreBookmarks = () => {
       if (!entry.hasBookmarksToRestore) return;
       const view = useReaderStore.getState().getViewsById(hash).find(Boolean);
@@ -97,6 +148,7 @@ export class PrivateReaderAppService extends WebAppService {
     };
     entry.onAbort(useReaderStore.subscribe((reader, previous) => {
       restoreBookmarks();
+      observeShelfFont(reader);
       if (entry.hasReaderState) return;
       const key = reader.bookKeys.find(key => key.startsWith(`${hash}-`) && reader.getViewState(key)?.isPrimary);
       if (!key || !previous.viewStates[key]?.inited || previous.viewStates[key] === reader.viewStates[key]) return;
@@ -109,6 +161,7 @@ export class PrivateReaderAppService extends WebAppService {
     if (entry.readerTheme) restoreTheme(entry.readerTheme);
     const unsubscribe = useThemeStore.subscribe(({ themeColor, themeMode }, previous) => {
       if (themeColor === previous.themeColor && themeMode === previous.themeMode) return;
+      markThemeChoice();
       const theme = readerTheme(themeColor, themeMode);
       const store = useBookDataStore.getState();
       const config = store.getConfig(hash);
@@ -122,6 +175,7 @@ export class PrivateReaderAppService extends WebAppService {
     });
     entry.onAbort(() => {
       unsubscribe();
+      if (hasThemeChoice()) return;
       const theme = useThemeStore.getState();
       if (theme.themeColor !== initialTheme.themeColor) theme.setThemeColor(initialTheme.themeColor);
       if (theme.themeMode !== initialTheme.themeMode) theme.setThemeMode(initialTheme.themeMode);

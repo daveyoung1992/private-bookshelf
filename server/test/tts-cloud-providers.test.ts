@@ -133,6 +133,56 @@ test('Fish replaces provisional RIFF and data lengths with the observed PCM leng
   assert.equal(fetch.mock.callCount(), 1);
 });
 
+test('Fish streaming RIFF size includes the actual fshw chunk and alignment padding', async t => {
+  let input = Buffer.from(wav);
+  const post = t.mock.method(globalThis, 'fetch', async () => new Response(Uint8Array.from(input),
+    { headers: { 'Content-Type': 'audio/wav' } }));
+  const provider = new FishTtsProvider(apiKey);
+  const synthesize = () => provider.synthesize(request('fish', reference));
+  for (const length of [94, 35]) {
+    const extra = Buffer.alloc(8 + length + length % 2);
+    extra.write('fshw');
+    extra.writeUInt32LE(length, 4);
+    input = Buffer.concat([wav.subarray(0, 36), extra, wav.subarray(36)]);
+    input.writeUInt32LE(0xffffff24 + extra.length, 4);
+    input.writeUInt32LE(0xffffff00, 40 + extra.length);
+    assert.deepEqual((await synthesize()).audio, wav);
+    input.writeUInt32LE(0xffffff24, 4);
+    await assert.rejects(synthesize(), { ...invalidOutput, detail: 'riff_size' });
+    input.writeUInt32LE(0xffffff24 + extra.length, 4);
+    input.writeUInt32LE(0xffffff02, 40 + extra.length);
+    await assert.rejects(synthesize(), { ...invalidOutput, detail: 'riff_size' });
+  }
+  assert.equal(post.mock.callCount(), 6);
+});
+
+test('Fish normalizes bounded streaming WAV lengths and validates the received audio before delivery', async t => {
+  const streamed = Buffer.from(wav);
+  streamed.writeUInt32LE(0xffffffff, 4);
+  streamed.writeUInt32LE(0xffffffff, 40);
+  const badLength = Buffer.from(streamed);
+  badLength.writeUInt32LE(100_000, 40);
+  const odd = streamed.subarray(0, -1);
+  const responses = [streamed, badLength, odd, streamed.subarray(0, 44)];
+  const post = t.mock.method(globalThis, 'fetch', async () => new Response(Uint8Array.from(responses.shift()!),
+    { headers: { 'Content-Type': 'audio/wav' } }));
+  const provider = new FishTtsProvider(apiKey);
+  const speech = () => provider.synthesize(request('fish', reference));
+  assert.deepEqual((await speech()).audio, wav);
+  for (const detail of ['chunk_size', 'pcm_data', 'pcm_data']) {
+    await assert.rejects(speech(), { ...invalidOutput, status: 200, detail });
+  }
+  assert.equal(post.mock.callCount(), 4);
+});
+
+test('Fish logs only the normalized response issue and status for a successful HTTP error payload', async t => {
+  const post = t.mock.method(globalThis, 'fetch', async () => new Response('{"message":"private upstream detail"}',
+    { headers: { 'Content-Type': 'audio/wav' } }));
+  await assert.rejects(new FishTtsProvider(apiKey).synthesize(request('fish', reference)),
+    { ...invalidOutput, status: 200, detail: 'text_response' });
+  assert.equal(post.mock.callCount(), 1);
+});
+
 test('Speechify rewrites provisional WAV at 48 kHz to 24 kHz by averaging pairs of samples', async (t) => {
   const header = buildSineWav({ sampleRate: 48_000, durationMs: 20, frequencyHz: 220 }).subarray(0, 44);
   const samples = [32_767, -32_768, -12_000, -4_000, 3_000, 13_000, 900];

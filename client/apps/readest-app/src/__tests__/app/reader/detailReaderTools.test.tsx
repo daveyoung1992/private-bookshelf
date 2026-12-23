@@ -62,10 +62,11 @@ vi.mock('@/services/privateBookshelf/playbackNavigation', async () => {
     playbackHost: () => mocks.parentSearch === null ? window : { location: { search: mocks.parentSearch } },
     playbackPortal: () => document.body,
     expandNowPlaying: mocks.expand,
+    useNowPlaying: () => null,
   };
 });
 vi.mock('@/services/tts/TTSSessionManager', () => ({ getBookHashFromKey: (key: string) => key.split('-')[0] }));
-vi.mock('@/utils/event', () => ({ eventDispatcher: { dispatch: mocks.dispatch } }));
+vi.mock('@/utils/event', () => ({ eventDispatcher: { dispatch: mocks.dispatch, on: vi.fn(), off: vi.fn() } }));
 
 const footer = (away = false) => <PlaybackAway.Provider value={away}>
   <FooterBar bookKey='hash-view' bookFormat='EPUB' isHoveredAnim={false}

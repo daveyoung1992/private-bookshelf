@@ -1,3 +1,4 @@
+import { Button } from '@headlessui/react';
 import clsx from 'clsx';
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { PiSun, PiMoon } from 'react-icons/pi';
@@ -10,6 +11,8 @@ import { useSettingsStore } from '@/store/settingsStore';
 import { useDeviceControlStore } from '@/store/deviceStore';
 import { saveSysSettings } from '@/helpers/settings';
 import { themes } from '@/styles/themes';
+import { isPrivateReader } from '@/services/privateBookshelf/readerHost';
+import { ColorSchemeSheet } from '@/components/privateBookshelf/ColorSchemeSheet';
 import { debounce } from '@/utils/debounce';
 import { nextThemeMode } from '@/utils/ambientLight';
 import Slider from '@/components/Slider';
@@ -24,9 +27,17 @@ interface ColorPanelProps {
   actionTab: string;
   bottomOffset: string;
   forceMobileLayout: boolean;
+  onClose: () => void;
 }
 
-export const ColorPanel: React.FC<ColorPanelProps> = ({
+export const ColorPanel: React.FC<ColorPanelProps> = (props) => {
+  if (isPrivateReader) {
+    return props.actionTab === 'color' ? <ColorSchemeSheet open onClose={props.onClose} /> : null;
+  }
+  return <DeviceColorPanel {...props} />;
+};
+
+const DeviceColorPanel: React.FC<ColorPanelProps> = ({
   actionTab,
   bottomOffset,
   forceMobileLayout,
@@ -130,60 +141,60 @@ export const ColorPanel: React.FC<ColorPanelProps> = ({
       )}
 
       <div className='w-full'>
-        <div className='flex items-center justify-between p-2'>
-          <span className='text-sm font-medium'>{_('Color')}</span>
-        </div>
-        <div
-          className='flex gap-3 overflow-x-auto p-2'
-          style={{ scrollbarWidth: 'none', msOverflowStyle: 'none' }}
-        >
-          {themes.map(({ name, label, colors }) => (
-            <button
-              key={name}
-              onClick={() => setThemeColor(name)}
+          <div className='flex items-center justify-between p-2'>
+            <span className='text-sm font-medium'>{_('Color')}</span>
+          </div>
+          <div
+            className='flex gap-3 overflow-x-auto p-2'
+            style={{ scrollbarWidth: 'none', msOverflowStyle: 'none' }}
+          >
+            {themes.map(({ name, label, colors }) => (
+              <Button
+                key={name}
+                onClick={() => setThemeColor(name)}
+                className={clsx(
+                  'flex flex-shrink-0 flex-col items-center justify-center rounded-lg p-3 transition-all',
+                  'h-[40px] min-w-[80px]',
+                  themeColor === name
+                    ? 'ring-primary ring-offset-base-200 ring-2 ring-offset-2'
+                    : 'hover:opacity-80',
+                )}
+                style={{
+                  backgroundColor: isDarkMode ? colors.dark['base-100'] : colors.light['base-100'],
+                  color: isDarkMode ? colors.dark['base-content'] : colors.light['base-content'],
+                }}
+              >
+                <span className='text-xs font-medium'>{_(label)}</span>
+              </Button>
+            ))}
+            <Button
+              onClick={() => cycleThemeMode()}
               className={clsx(
                 'flex flex-shrink-0 flex-col items-center justify-center rounded-lg p-3 transition-all',
                 'h-[40px] min-w-[80px]',
-                themeColor === name
+                themeMode === 'dark'
                   ? 'ring-primary ring-offset-base-200 ring-2 ring-offset-2'
                   : 'hover:opacity-80',
               )}
               style={{
-                backgroundColor: isDarkMode ? colors.dark['base-100'] : colors.light['base-100'],
-                color: isDarkMode ? colors.dark['base-content'] : colors.light['base-content'],
+                backgroundColor: (themes.find((t) => t.name === themeColor) || themes[0]!).colors
+                  .dark['base-100'],
+                color: (themes.find((t) => t.name === themeColor) || themes[0]!).colors.dark[
+                  'base-content'
+                ],
               }}
             >
-              <span className='text-xs font-medium'>{_(label)}</span>
-            </button>
-          ))}
-          <button
-            onClick={() => cycleThemeMode()}
-            className={clsx(
-              'flex flex-shrink-0 flex-col items-center justify-center rounded-lg p-3 transition-all',
-              'h-[40px] min-w-[80px]',
-              themeMode === 'dark'
-                ? 'ring-primary ring-offset-base-200 ring-2 ring-offset-2'
-                : 'hover:opacity-80',
-            )}
-            style={{
-              backgroundColor: (themes.find((t) => t.name === themeColor) || themes[0]!).colors
-                .dark['base-100'],
-              color: (themes.find((t) => t.name === themeColor) || themes[0]!).colors.dark[
-                'base-content'
-              ],
-            }}
-          >
-            {themeMode === 'light' ? (
-              <PiSun size={20} />
-            ) : themeMode === 'dark' ? (
-              <PiMoon size={20} />
-            ) : themeMode === 'ambient' ? (
-              <MdOutlineSensors size={20} />
-            ) : (
-              <TbSunMoon size={20} />
-            )}
-          </button>
-        </div>
+              {themeMode === 'light' ? (
+                <PiSun size={20} />
+              ) : themeMode === 'dark' ? (
+                <PiMoon size={20} />
+              ) : themeMode === 'ambient' ? (
+                <MdOutlineSensors size={20} />
+              ) : (
+                <TbSunMoon size={20} />
+              )}
+            </Button>
+          </div>
       </div>
     </div>
   );

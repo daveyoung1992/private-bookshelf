@@ -841,14 +841,19 @@ export interface ThemeCode {
   isDarkMode: boolean;
 }
 
+export const getInitialThemeColor = () => {
+  const fallback = process.env['NEXT_PUBLIC_READEST_PROFILE'] === 'private-bookshelf' ? 'sepia' : 'default';
+  if (typeof window === 'undefined') return fallback;
+  return localStorage.getItem('themeColor') || (window.__READEST_IS_EINK ? 'contrast' : fallback);
+};
+
 export const getThemeCode = () => {
   let themeMode = 'auto';
-  let themeColor = 'default';
+  const themeColor = getInitialThemeColor();
   let systemIsDarkMode = false;
   let ambientIsDarkMode = false;
   let customThemes: CustomTheme[] = [];
   if (typeof window !== 'undefined') {
-    themeColor = localStorage.getItem('themeColor') || 'default';
     themeMode = localStorage.getItem('themeMode') || 'auto';
     systemIsDarkMode = localStorage.getItem('systemIsDarkMode') === 'true';
     ambientIsDarkMode = readStoredAmbientIsDarkMode(
@@ -884,6 +889,26 @@ export const getThemeCode = () => {
     palette: defaultPalette,
     isDarkMode,
   } as ThemeCode;
+};
+
+/**
+ * Body font size guard for the reader iframe. A missing, non-finite or
+ * out-of-range value (a stale 1px preference, a NaN from an emptied number
+ * field) would emit `font-size: NaNpx` — an invalid declaration the browser
+ * drops — or an unreadable 1px chapter, so it falls back to the default
+ * instead. Only the body size is guarded; zoom and the minimum font size keep
+ * their existing behaviour.
+ */
+const DEFAULT_READER_FONT_SIZE = 16;
+const MIN_READER_FONT_SIZE = 10;
+const MAX_READER_FONT_SIZE = 120;
+
+const resolveBodyFontSize = (value: unknown): number => {
+  const numeric = typeof value === 'number' ? value : Number(value);
+  if (!Number.isFinite(numeric) || numeric < MIN_READER_FONT_SIZE || numeric > MAX_READER_FONT_SIZE) {
+    return DEFAULT_READER_FONT_SIZE;
+  }
+  return numeric;
 };
 
 export const getStyles = (
@@ -927,7 +952,7 @@ export const getStyles = (
     viewSettings.monospaceFont!,
     viewSettings.defaultFont!,
     viewSettings.defaultCJKFont!,
-    viewSettings.defaultFontSize! * fontScale * zoomScale,
+    resolveBodyFontSize(viewSettings.defaultFontSize) * fontScale * zoomScale,
     viewSettings.minimumFontSize!,
     viewSettings.fontWeight!,
     viewSettings.overrideFont!,

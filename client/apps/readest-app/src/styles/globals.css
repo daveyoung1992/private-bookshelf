@@ -1173,33 +1173,35 @@ body:has(.pbs-dockbar) .pbs-player:not([data-reading]) {
 }
 :root:has(.pbs-ball) iframe[data-pbs-companion] { --pbs-companion-dock-height: 0px; }
 /* Root Dock tab bar: one slot, contents follow scope (home vs in-book). */
-:root { --pbs-dockbar-height: 56px; }
+:root { --pbs-dockbar-height: 74px; }
+.pbs-people-page {
+  position: fixed; z-index: 85; inset: 0 0 calc(var(--pbs-dockbar-height) + env(safe-area-inset-bottom));
+  background: var(--color-base-100); padding: env(safe-area-inset-top) 18px 20px;
+  overflow: auto; overscroll-behavior: contain;
+}
+:root:has(.pbs-people-page) .pbs-tool-people { color: var(--accent, var(--color-primary)); font-weight: 700; }
 .pbs-dockbar {
   position: fixed; inset: auto 0 0; z-index: 89; display: flex;
   box-sizing: border-box; height: calc(var(--pbs-dockbar-height) + env(safe-area-inset-bottom));
-  padding: 4px max(8px, env(safe-area-inset-right)) env(safe-area-inset-bottom) max(8px, env(safe-area-inset-left));
-  background: color-mix(in srgb, #ffffff 88%, transparent);
-  -webkit-backdrop-filter: blur(14px); backdrop-filter: blur(14px);
-  border-top: 1px solid #dce6e2; color: #536560;
-  font: 500 11px/1.15 system-ui, sans-serif;
-}
-@media (prefers-color-scheme: dark) {
-  .pbs-dockbar { background: color-mix(in srgb, #101b19 88%, transparent); border-top-color: #354c45; color: #b7c9c4; }
+  padding: 6px max(10px, env(safe-area-inset-right)) calc(12px + env(safe-area-inset-bottom)) max(10px, env(safe-area-inset-left));
+  background: color-mix(in srgb, var(--surface, #faf2df) 92%, transparent);
+  -webkit-backdrop-filter: blur(22px) saturate(1.4); backdrop-filter: blur(22px) saturate(1.4);
+  border-top: 1px solid var(--line, #dfd0ae); color: var(--faint, #94805c);
+  font: 600 12.5px/1.15 system-ui, sans-serif;
 }
 .pbs-dockbar-item {
   flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px;
   min-height: 44px; border: 0; background: none; color: inherit; font: inherit; cursor: pointer;
   text-decoration: none; touch-action: manipulation; -webkit-tap-highlight-color: transparent;
 }
-.pbs-dockbar-item[data-active] { color: #106454; font-weight: 700; }
-@media (prefers-color-scheme: dark) { .pbs-dockbar-item[data-active] { color: #93e3cd; } }
+.pbs-dockbar-item[data-active] { color: var(--accent, #12685a); font-weight: 700; }
 .pbs-dockbar-item:disabled { opacity: .45; cursor: default; }
 .pbs-dockbar-item:focus-visible { outline: 3px solid #106454; outline-offset: -3px; border-radius: 10px; }
 .pbs-dockbar-item:active:not(:disabled) { transform: scale(.96); }
 #shelf-book-people, #shelf-book-toc { scroll-margin-block: 16px 96px; }
 
 /* Collapsed player: a single floating ball / edge hemisphere with one
-   play-pause button. No rings, badges or second control. */
+   play-pause button and a non-interactive chapter progress arc. */
 .pbs-ball {
   position: fixed; z-index: 91; width: 56px; height: 56px; border-radius: 50%;
   display: grid; place-items: center; border: 0; cursor: pointer;
@@ -1209,6 +1211,13 @@ body:has(.pbs-dockbar) .pbs-player:not([data-reading]) {
 }
 .pbs-ball-icon { display: grid; place-items: center; transition: transform 240ms cubic-bezier(.22,.9,.3,1); }
 .pbs-ball:active { filter: brightness(1.18); }
+/* Override the static positioning and zero padding from focus:not-sr-only. */
+button.pbs-restore-player:focus {
+  position: fixed; z-index: 92; top: calc(env(safe-area-inset-top, 0px) + 12px);
+  left: 50%; transform: translateX(-50%); min-height: 44px; padding: 8px 16px;
+  border-radius: 12px; background: #153e36; color: #fff;
+  outline: 3px solid #106454; outline-offset: 2px;
+}
 .pbs-ball:focus-visible { outline: 3px solid #106454; outline-offset: 2px; }
 @media (prefers-reduced-motion: reduce) { .pbs-ball, .pbs-ball-icon { transition: none; } }
 @media (max-width: 800px) {
@@ -1246,9 +1255,6 @@ iframe[data-pbs-companion] {
 }
 @media (max-width: 360px) { .pbs-timer svg { display: none; } }
 @media (prefers-reduced-motion: reduce) { .pbs-player[data-reading] { transition: none; } }
-.pbs-reading-tools { padding-inline: 5%; }
-/* Keep seven 44px targets visible at 320px. Extra tools can scroll. */
-.pbs-reading-tools:has(.pbs-tool-plugin) { padding-inline: clamp(4px, 50% - 154px, 5%); overflow-x: auto; }
 .pbs-reading-tools button { min-width: 44px; flex-direction: column; gap: 2px; overflow: visible; flex-wrap: nowrap; }
 .pbs-reading-tools button svg { flex: none; }
 .pbs-reading-tools button::after { font: 500 11px/1.15 system-ui; white-space: nowrap; }

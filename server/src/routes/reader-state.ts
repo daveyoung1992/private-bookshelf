@@ -27,9 +27,16 @@ export function routeReaderState(ctx: Ctx, method: string, bookId: string, kind:
     return;
   }
   if (kind === 'progress' && method === 'PUT') {
-    withReaderBook(ctx, bookId, withImmediateTransaction, (user) => {
-      const progress = parseReadingProgress(objectBody(ctx));
+    withReaderBook(ctx, bookId, withImmediateTransaction, (user, book) => {
+      const body = objectBody(ctx);
+      const progress = parseReadingProgress(body);
       if (!progress) throw new HttpError(400, 'invalid progress');
+      if (body.listening_version !== undefined) {
+        requireContentVersion(body.listening_version, bookVersionToken(book));
+        if (!db.prepare('SELECT 1 FROM chapters WHERE book_id=? AND ordinal=?').get(bookId, progress.chapter)) {
+          throw new HttpError(404, 'chapter not found');
+        }
+      }
       if (!saveReadingProgress(db, user.id, bookId, progress)) throw new HttpError(404, 'chapter not found');
     });
     json(res, 200, { ok: true });

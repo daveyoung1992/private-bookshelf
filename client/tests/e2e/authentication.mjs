@@ -59,7 +59,7 @@ try {
   await page.getByLabel('用户名', { exact: true }).fill('admin');
   await page.getByLabel('密码', { exact: true }).fill(secret);
   await button('登录').click();
-  await button('退出登录').waitFor();
+  await page.getByTestId('pbs-dockbar').waitFor();
   await page.setViewportSize({ width: 1200, height: 900 });
   await page.goto(origin + '/readest/admin.html#auth');
   // Exercise the real admin UI and server with isolated discovery metadata only.
@@ -123,6 +123,7 @@ try {
   await button('完成切换').waitFor();
   assert.deepEqual((await api('auth/methods')).target, ['passkey']);
   await page.goto(origin + '/readest/');
+  await page.getByTestId('pbs-dockbar').getByRole('button', { name: '设置' }).click();
   await button('退出登录').click();
   await button('登录').waitFor();
   await page.setViewportSize({ width: 390, height: 844 });
@@ -138,17 +139,18 @@ try {
   assert.equal(await page.locator('input[type=password]').count(), 0);
   await page.getByLabel('用户名', { exact: true }).fill('virtual-reader');
   await join.click();
-  await button('退出登录').waitFor();
+  await page.getByTestId('pbs-dockbar').waitFor();
   const user = db.prepare('SELECT id, password_hash, access_scope FROM users WHERE username=?').get('virtual-reader');
   assert.equal(user.password_hash, null);
   assert.equal(user.access_scope, 'selected');
   assert.equal(db.prepare('SELECT count(*) AS n FROM user_passkeys WHERE user_id=?').get(user.id).n, 1);
+  await page.getByTestId('pbs-dockbar').getByRole('button', { name: '设置' }).click();
   await button('退出登录').click();
   // Promote only this isolated fixture before signing in again, so both the
   // authenticated session and the browser's displayed role reflect the change.
   db.prepare("UPDATE users SET role='admin',access_scope='all',policy='all' WHERE id=?").run(user.id);
   await button('使用通行密钥登录').click();
-  await button('退出登录').waitFor();
+  await page.getByTestId('pbs-dockbar').waitFor();
   assert.ok(db.prepare('SELECT last_used_at FROM user_passkeys WHERE user_id=?').get(user.id).last_used_at);
   // Model an administrator already signed in by OIDC on this isolated shelf.
   // The real code exchange and signature checks have separate protocol tests.

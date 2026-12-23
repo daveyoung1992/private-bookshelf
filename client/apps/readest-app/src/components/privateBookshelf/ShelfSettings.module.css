@@ -1,0 +1,179 @@
+.settings {
+  max-width: 42rem;
+  margin: 0 auto;
+  padding-block: 14px 20px;
+}
+.settings [hidden] { display: none; }
+.heading { margin-bottom: 18px; }
+.settings .heading h1 { font-size: 27px; line-height: 1.35; }
+.settings .heading p { margin-top: 4px; color: var(--sub); font-size: 14px; }
+.account {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: 20px;
+  background: var(--surface);
+}
+.avatar {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 54px;
+  height: 54px;
+  border-radius: 50%;
+  background: var(--accent);
+  color: var(--on-accent);
+  font: 700 22px 'Songti SC', SimSun, serif;
+}
+.accountMeta { min-width: 0; }
+.accountMeta strong { font-size: 18px; }
+.badge {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 700;
+  vertical-align: middle;
+}
+.settings .groupTitle {
+  margin: 22px 4px 8px;
+  color: var(--sub);
+  font-size: 13px;
+  font-weight: 700;
+}
+.groupCard {
+  border: 1px solid var(--line);
+  border-radius: 20px;
+  background: var(--surface);
+  overflow: hidden;
+}
+.groupCard + .groupCard { margin-top: 18px; }
+.settings .service {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  min-height: 68px;
+  padding: 13px 16px;
+  text-align: left;
+  font-size: 16px;
+  font-weight: 650;
+  background: transparent;
+  color: var(--ink);
+}
+.service + .service { border-top: 1px solid var(--line); }
+.service > span:nth-child(2) { flex: 1; min-width: 0; }
+.settings .service small { font-size: 13px; line-height: 1.5; margin-top: 2px; }
+.service > svg:last-child { margin-left: auto; color: var(--faint); }
+.service[aria-expanded=true] > svg:last-child { transform: rotate(90deg); }
+.rowIcon {
+  display: grid;
+  place-items: center;
+  width: 38px;
+  height: 38px;
+  flex: none;
+  border-radius: 12px;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.rowValue {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  flex: none;
+  font-size: 15px;
+  color: var(--sub);
+  white-space: nowrap;
+}
+.rowValue svg { color: var(--faint); }
+.schemeDot { width: 14px; height: 14px; border-radius: 50%; }
+.settings .logoutRow { color: var(--danger); }
+.logoutRow .rowIcon { color: var(--danger); }
+.panel { display: grid; gap: 10px; padding: 4px 16px 16px; min-width: 0; }
+.settings .error { color: var(--danger); }
+.preferenceRow {
+  display: grid;
+  gap: 12px;
+  padding: 14px 16px;
+  font-size: 16px;
+  font-weight: 650;
+}
+.preferenceRow + .preferenceRow { border-top: 1px solid var(--line); }
+.preferenceRow small { line-height: 1.5; }
+.fontRow { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.fontRow output { white-space: nowrap; font-weight: 700; font-variant-numeric: tabular-nums; }
+.settings input[type=range] {
+  width: 100%;
+  min-height: 28px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+.segments {
+  display: inline-flex;
+  justify-self: start;
+  gap: 3px;
+  border-radius: 13px;
+  padding: 3px;
+  background: var(--surface2);
+}
+.settings .segments button {
+  min-height: 40px;
+  padding: 6px 14px;
+  color: var(--sub);
+  border-radius: 10px;
+  font-size: 14px;
+  font-weight: 650;
+}
+.settings .segments button[data-checked] {
+  color: var(--accent);
+  background: var(--surface);
+  box-shadow: 0 1px 4px color-mix(in srgb, var(--ink) 17%, transparent);
+}
+.lockPreview {
+  display: grid;
+  gap: 5px;
+  margin-top: 10px;
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: var(--surface2);
+}
+.lockPreview strong { font-size: 17px; line-height: 1.4; }
+.settings .back {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  min-height: 44px;
+  margin-bottom: 8px;
+  font-weight: 650;
+  color: var(--accent);
+}
+.about h2 { margin: 22px 0 7px; font-size: 20px; }
+.about p, .about li { color: var(--ink); font-size: 16px; line-height: 1.85; }
+.about p { margin: 8px 0; }
+.about ul { list-style: disc; padding-inline-start: 1.5em; }
+.about li + li { margin-top: 5px; }
+.about blockquote {
+  margin: 16px 0 24px;
+  padding: 14px 16px;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: var(--surface);
+  color: var(--sub);
+  line-height: 1.8;
+}
+.source { margin-top: 18px; padding-block: 8px; }
+.source a { text-decoration: underline; text-underline-offset: 3px; }
+@media (hover: hover) {
+  .settings .service:hover { background: var(--surface2); }
+}
+@media (forced-colors: active) {
+  .settings .segments button[data-checked] { border: 1px solid Highlight; }
+}

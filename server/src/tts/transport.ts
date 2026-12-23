@@ -10,7 +10,14 @@ export type TtsFailureScope = 'input' | 'voice' | 'model' | 'account' | 'provide
 export type TtsDelivery = 'not_sent' | 'rejected' | 'unknown';
 export type RetryAfterKind = 'missing' | 'zero' | 'past' | 'invalid' | 'future';
 export type RetryAfterInfo = { kind: RetryAfterKind; retryAt?: string };
+export const FAILURE_DETAILS = [
+  'media_type', 'empty', 'too_large', 'text_response', 'wave_header', 'riff_size', 'format', 'sample_rate',
+  'byte_rate', 'chunk_size', 'pcm_data', 'missing_data', 'json', 'base64', 'encoding', 'container',
+  'dns', 'connect', 'tls', 'timeout', 'connection_reset', 'network', 'body_read', 'http',
+] as const;
+export type FailureDetail = typeof FAILURE_DETAILS[number];
 export type TtsErrorOptions = {
+  detail?: FailureDetail;
   retryAt?: string;
   uncertain?: boolean;
   scope?: TtsFailureScope;
@@ -57,6 +64,7 @@ function defaultDelivery(code: TtsFailure, uncertain: boolean): TtsDelivery {
 
 export class TtsProviderError extends Error {
   readonly code: TtsFailure;
+  readonly detail?: FailureDetail;
   readonly retryAt?: string;
   readonly uncertain: boolean;
   readonly scope: TtsFailureScope;
@@ -67,6 +75,7 @@ export class TtsProviderError extends Error {
   constructor(code: TtsFailure, options: TtsErrorOptions = {}) {
     super(code);
     this.code = code;
+    this.detail = options.detail;
     this.retryAt = options.retryAt;
     this.uncertain = options.uncertain ?? false;
     this.scope = options.scope ?? defaultScope(code);
@@ -191,6 +200,15 @@ function errorCode(error: unknown): string | undefined {
   return undefined;
 }
 
+function networkDetail(code?: string): FailureDetail {
+  if (!code) return 'network';
+  if (['ENOTFOUND', 'EAI_AGAIN', 'EAI_NONAME', 'EAI_NODATA', 'ENODATA'].includes(code)) return 'dns';
+  if (/CERT|TLS|SSL|SELF_SIGNED|VERIFY_LEAF/.test(code)) return 'tls';
+  if (code.includes('TIMEOUT') || code === 'ETIMEDOUT') return 'timeout';
+  if (['ECONNRESET', 'EPIPE', 'UND_ERR_SOCKET'].includes(code)) return 'connection_reset';
+  return NOT_SENT_CODES.has(code) ? 'connect' : 'network';
+}
+
 const NOT_SENT_CODES = new Set([
   'ENOTFOUND', 'EAI_AGAIN', 'EAI_NONAME', 'EAI_NODATA', 'ENODATA', 'ECONNREFUSED', 'EHOSTUNREACH',
   'ENETUNREACH', 'EHOSTDOWN', 'ENETDOWN', 'CERT_HAS_EXPIRED', 'DEPTH_ZERO_SELF_SIGNED_CERT',
@@ -213,10 +231,10 @@ export async function fetchAudio(
     }
     const code = errorCode(error);
     if (code && NOT_SENT_CODES.has(code)) {
-      throw new TtsProviderError('unavailable', { uncertain: false, delivery: 'not_sent', scope: 'network' });
+      throw new TtsProviderError('unavailable', { uncertain: false, delivery: 'not_sent', scope: 'network', detail: networkDetail(code) });
     }
     // A connection dropped after dispatch may already have consumed provider quota.
-    throw new TtsProviderError('unavailable', { uncertain: true, delivery: 'unknown', scope: 'network' });
+    throw new TtsProviderError('unavailable', { uncertain: true, delivery: 'unknown', scope: 'network', detail: networkDetail(code) });
   }
 }
 
@@ -262,17 +280,23 @@ export function looksTextual(bytes: Uint8Array): boolean {
   return /^[[{]\s*["}\]a-z0-9]/iu.test(prefix);
 }
 
-function invalidOutput(uncertain = true): TtsProviderError {
-  return new TtsProviderError('invalid_output', { uncertain, delivery: 'unknown', scope: 'provider' });
+function invalidOutput(detail: FailureDetail = 'container'): TtsProviderError {
+  return new TtsProviderError('invalid_output', { uncertain: true, delivery: 'unknown', scope: 'provider', detail });
+}
+
+// A successful HTTP exchange can still deliver an unusable or interrupted response.
+export function responseFailure(error: unknown, response: Response): never {
+  if (!(error instanceof TtsProviderError) || error.status !== undefined) throw error;
+  throw new TtsProviderError(error.code, { ...error, status: response.status });
 }
 
 export async function readBody(response: Response, format: AudioFormat, signal?: AbortSignal): Promise<Buffer> {
   if (!isAllowedMediaType(mediaType(response), format)) {
     void response.body?.cancel().catch(() => undefined);
-    throw invalidOutput();
+    throw invalidOutput('media_type');
   }
   const reader = response.body?.getReader();
-  if (!reader) throw invalidOutput();
+  if (!reader) throw invalidOutput('empty');
   const buffers: Uint8Array[] = [];
   let size = 0;
   try {
@@ -280,26 +304,27 @@ export async function readBody(response: Response, format: AudioFormat, signal?:
       const { done, value } = await reader.read();
       if (done) break;
       size += value.length;
-      if (size > MAX_AUDIO_BYTES) throw invalidOutput();
+      if (size > MAX_AUDIO_BYTES) throw invalidOutput('too_large');
       buffers.push(value);
     }
   } catch (error) {
     await reader.cancel().catch(() => undefined);
     signal?.throwIfAborted();
     if (error instanceof TtsProviderError) throw error;
-    throw new TtsProviderError('unavailable', { uncertain: true, delivery: 'unknown', scope: 'network' });
+    throw new TtsProviderError('unavailable', { uncertain: true, delivery: 'unknown', scope: 'network', detail: 'body_read' });
   }
   const bytes = Buffer.concat(buffers, size);
-  if (!size || (format !== 'json' && looksTextual(bytes))) throw invalidOutput();
+  if (!size) throw invalidOutput('empty');
+  if (format !== 'json' && looksTextual(bytes)) throw invalidOutput('text_response');
   return bytes;
 }
 
 function validateWav(bytes: Buffer): void {
   if (bytes.length < 44 || bytes.toString('ascii', 0, 4) !== 'RIFF' || bytes.toString('ascii', 8, 12) !== 'WAVE') {
-    throw invalidOutput();
+    throw invalidOutput('wave_header');
   }
   const riffSize = bytes.readUInt32LE(4);
-  if (riffSize < 36 || riffSize + 8 > bytes.length) throw invalidOutput();
+  if (riffSize < 36 || riffSize + 8 > bytes.length) throw invalidOutput('riff_size');
   let format = false;
   let data = false;
   for (let offset = 12; offset + 8 <= bytes.length;) {
@@ -307,18 +332,18 @@ function validateWav(bytes: Buffer): void {
     const size = bytes.readUInt32LE(offset + 4);
     const start = offset + 8;
     const remaining = bytes.length - start;
-    if (size > remaining) throw invalidOutput();
+    if (size > remaining) throw invalidOutput('chunk_size');
     if (tag === 'fmt ') {
       if (format || size < 16 || bytes.readUInt16LE(start) !== 1 || bytes.readUInt16LE(start + 2) < 1 ||
-          bytes.readUInt16LE(start + 14) !== 16) throw invalidOutput();
+          bytes.readUInt16LE(start + 14) !== 16) throw invalidOutput('format');
       format = true;
     } else if (tag === 'data') {
-      if (size === 0 || size % 2 !== 0) throw invalidOutput();
+      if (size === 0 || size % 2 !== 0) throw invalidOutput('pcm_data');
       data = true;
     }
     offset = start + size + (size % 2);
   }
-  if (!format || !data) throw invalidOutput();
+  if (!format || !data) throw invalidOutput('missing_data');
 }
 
 const MP3_BITRATES = [
@@ -395,14 +420,19 @@ export function validateAudioBytes(bytes: Buffer, format: Exclude<AudioFormat, '
 }
 
 export async function readAudio(response: Response, format: 'wav' | 'mp3' | 'webm' | 'ogg', signal?: AbortSignal): Promise<Buffer> {
-  const bytes = await readBody(response, format, signal);
-  validateAudioBytes(bytes, format);
-  return bytes;
+  try {
+    const bytes = await readBody(response, format, signal);
+    validateAudioBytes(bytes, format);
+    return bytes;
+  } catch (error) {
+    signal?.throwIfAborted();
+    responseFailure(error, response);
+  }
 }
 
 export function assertPcmResponse(response: Response): void {
   if (!isAllowedMediaType(mediaType(response), 'pcm')) {
     void response.body?.cancel().catch(() => undefined);
-    throw invalidOutput();
+    responseFailure(invalidOutput('media_type'), response);
   }
 }

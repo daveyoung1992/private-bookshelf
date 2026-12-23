@@ -85,8 +85,8 @@ it.each([true, false])('opens #security once when the shelf is ready (existing s
   await button('设置密码');
   expect(location.hash).toBe('');
   expect(calls('/voices')).toHaveLength(0);
-  fireEvent.click(await button('关闭'));
-  expect(screen.queryByRole('dialog')).toBeNull();
+  fireEvent.click(within(screen.getByTestId('pbs-dockbar')).getByRole('button', { name: '书架' }));
+  expect(screen.queryByRole('region', { name: '设置' })).toBeNull();
   history.replaceState(null, '', '/readest/#security');
   fireEvent(window, new HashChangeEvent('hashchange'));
   await button('设置密码');

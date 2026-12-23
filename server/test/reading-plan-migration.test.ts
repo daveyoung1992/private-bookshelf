@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
 import { createBook, createUser, parseUserInput } from '../src/admin.ts';
+import { readerCharacterId } from '../src/analysis/reader-character-id.ts';
 import { chapterId, segmentId } from '../src/tts/audio-identity.ts';
 import { DEFAULT_FORMAT } from '../src/tts/formats.ts';
 import { SharedAudio } from '../src/tts/shared-audio.ts';
@@ -136,7 +137,7 @@ test('an annotation migrates only its occurrence, reuses old audio, previews fre
   assert.deepEqual(castPlan.parts.map(({ start, end }: { start: number; end: number }) => [start, end]),
     [[0, narration.length], [narration.length + 1, chapterText.length]]);
   assert.equal(castPlan.parts[0].character_id, null);
-  assert.equal(castPlan.parts[1].character_id, characterId);
+  assert.equal(castPlan.parts[1].character_id, readerCharacterId(book.id, characterId));
   for (const part of castPlan.parts) {
     const response = await request(`${castPath}/speak`, reader, {
       content_version: 1, chapter_ordinal: 1, source: 'text', cast_revision_id: cast.cast_revision_id,
@@ -253,6 +254,7 @@ test('an annotation migrates only its occurrence, reuses old audio, previews fre
   }));
   assert.equal(migratedPlan.plan_revision_id, migratedView.plan_revision_id);
   assert.equal(migratedPlan.manifest_id, migratedView.manifest_id);
+  assert.equal(migratedPlan.parts[1].character_id, readerCharacterId(book.id, characterId));
 
   const hear = async (plan: Record<string, any>, playbackId: string, part: { start: number; end: number }) => {
     const response = await request(`${castPath}/speak`, reader, {
@@ -307,6 +309,7 @@ test('an annotation migrates only its occurrence, reuses old audio, previews fre
   }));
   assert.equal(restoredPlan.plan_revision_id, firstView.plan_revision_id);
   assert.equal(restoredPlan.manifest_id, firstView.manifest_id);
+  assert.equal(restoredPlan.parts[1].character_id, readerCharacterId(book.id, characterId));
   const callsBeforeRestored = ttsCalls.length;
   const restoredNarration = await hear(restoredPlan, restoredPlayback, restoredPlan.parts[0]);
   assert.deepEqual(restoredNarration.audio, waveFor('narrator', narration), 'rollback restores the old object');

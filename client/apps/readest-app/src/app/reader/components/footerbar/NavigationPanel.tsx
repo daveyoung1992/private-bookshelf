@@ -11,6 +11,8 @@ import { getNavigationIcon } from './utils';
 import Button from '@/components/Button';
 import Slider from '@/components/Slider';
 import PageJumpInput from './PageJumpInput';
+import { isPrivateReader } from '@/services/privateBookshelf/readerHost';
+import { ContentsPanel } from './ContentsPanel';
 
 interface NavigationPanelProps {
   bookKey: string;
@@ -71,15 +73,9 @@ export const NavigationPanel: React.FC<NavigationPanelProps> = ({
       : 'pointer-events-none invisible translate-y-full overflow-hidden ease-in',
   );
 
-  return (
-    <div
-      className={classes}
-      style={{
-        bottom: appService?.isAndroidApp
-          ? `calc(env(safe-area-inset-bottom) + 64px)`
-          : bottomOffset,
-      }}
-    >
+  if (isPrivateReader && actionTab !== 'toc') return null;
+  const controls = (
+    <>
       <div className='flex w-full flex-col items-center gap-y-4'>
         {progressValid && (
           <div className='eink-bordered bg-base-100 rounded-full px-2 py-1'>
@@ -96,7 +92,7 @@ export const NavigationPanel: React.FC<NavigationPanelProps> = ({
           />
         </div>
       </div>
-      <div className='flex w-full items-center justify-between gap-x-6'>
+      <div className={clsx('flex w-full items-center justify-between', !isPrivateReader && 'gap-x-6')}>
         <Button
           icon={getNavigationIcon(
             viewSettings?.rtl,
@@ -146,6 +142,17 @@ export const NavigationPanel: React.FC<NavigationPanelProps> = ({
           label={_('Next Section')}
         />
       </div>
+    </>
+  );
+
+  if (isPrivateReader) {
+    return <ContentsPanel bookKey={bookKey}>{controls}</ContentsPanel>;
+  }
+  return (
+    <div className={classes} style={{
+      bottom: appService?.isAndroidApp ? 'calc(env(safe-area-inset-bottom) + 64px)' : bottomOffset,
+    }}>
+      {controls}
     </div>
   );
 };

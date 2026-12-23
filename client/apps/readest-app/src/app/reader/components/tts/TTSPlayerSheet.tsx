@@ -1,4 +1,5 @@
 import clsx from 'clsx';
+import { Button as CoverButton } from '@headlessui/react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
@@ -39,6 +40,7 @@ import { cancelPreview } from '@/services/privateBookshelf/previewAudio';
 import { loadSession } from '@/services/privateBookshelf/session';
 import { privateReaderBooks } from '@/services/privateBookshelf/readerHost';
 import { ReaderVoicePicker } from '@/components/privateBookshelf/ReaderVoicePicker';
+import playbackStyles from '@/components/privateBookshelf/Playback.module.css';
 import { ShelfBookCover } from '@/components/privateBookshelf/ShelfBookCover';
 import { useEnv } from '@/context/EnvContext';
 import { useAuth } from '@/context/AuthContext';
@@ -449,15 +451,16 @@ const TTSPlayerSheet = ({
             : 'gap-4 pb-4 sm:pt-4',
         ) : undefined}>
           {isPrivateMode && isOpen && (
-            <div className='pbs-sheet-cover mt-auto w-[clamp(7rem,min(52vw,27dvh),13rem)] shrink-0 [&>span]:!w-full [&>span]:shadow-lg'>
+            <CoverButton aria-label='从封面回到原文' disabled={!controllerReady}
+              onClick={() => { onClose(); returnToReading(); }} className='pbs-sheet-cover mt-auto w-[clamp(7rem,min(52vw,27dvh),13rem)] shrink-0 [&>span]:!w-full [&>span]:shadow-lg'>
               <ShelfBookCover bookId={entry?.bookId ?? bookHash} title={book?.title} loadCover={entry?.loadCover} />
-            </div>
+            </CoverButton>
           )}
           {privateMain && (
             <div className='mt-1 w-full shrink-0 text-center'>
-              <h2 className='line-clamp-2 break-words text-xl font-bold sm:text-2xl'>{sectionLabel || book?.title}</h2>
+              <h2 className='line-clamp-2 break-words text-xl font-bold sm:text-2xl'>{book?.title || sectionLabel}</h2>
               <p className='mt-1 truncate text-sm text-[color:var(--player-muted)]'>
-                {[sectionLabel && book?.title, book?.author].filter(Boolean).join(' · ')}
+                {[book?.title && sectionLabel, book?.author].filter(Boolean).join(' · ')}
               </p>
               <button type='button'
                 className='btn mt-3 min-h-11 rounded-full border-0 bg-[var(--player-accent)] px-5 text-white shadow-none hover:bg-[#0c5142]'
@@ -674,7 +677,7 @@ const TTSPlayerSheet = ({
       )}
       {/* Dialog stops native keydown propagation. Delegate React events inside
           it so the combobox receives arrows, Enter, IME and Escape first. */}
-      {privatePicker && <div ref={setPickerHost} className='min-h-0 flex-1' />}
+      {privatePicker && <div ref={setPickerHost} className={clsx(playbackStyles['voicePicker'], 'min-h-0 flex-1')} />}
       {privatePicker && pickerHost && createPortal(
         <ReaderVoicePicker groups={privateVoiceGroups} current={selectedVoice} recent={recent}
           autoFocus={focusSearch} isPlaying={isPlaying} isWaiting={isWaiting} onTogglePlay={onTogglePlay}

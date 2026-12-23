@@ -134,7 +134,9 @@ it('exposes only bundled, enabled actions in both toolbars and the selection men
   const enabled = client();
   page.rerender(reader(enabled));
   await waitFor(() => expect(screen.getAllByLabelText('示例')).toHaveLength(3));
-  expect(document.querySelector(selectionButton)?.textContent).toBe('示例');
+  expect(document.querySelector(selectionButton)?.textContent).toBe('');
+  expect(document.querySelector(selectionButton + ' svg')).toBeTruthy();
+  expect(document.querySelector(mobile)?.textContent).toBe('示例');
   expect(getToolbarToolTypes(['ask-ai', 'copy'], false)).toEqual(['copy']);
   expect(enabled.bind).not.toHaveBeenCalled();
   await open(selectionButton);
@@ -145,6 +147,28 @@ it('exposes only bundled, enabled actions in both toolbars and the selection men
   expect(document.querySelector(selectionButton)).toBeNull();
   await open(desktop);
   expect(screen.getByText('无选文')).toBeTruthy();
+});
+
+it('collects multiple toolbar plugins behind More and preserves only the authorized launch selection', async () => {
+  const api = client();
+  api.request.mockResolvedValueOnce({ plugins: ['sample', 'list', 'remote'] });
+  const { selection } = bookSelection('折叠前的选文');
+  render(reader(api));
+  const more = await screen.findByRole('button', { name: '更多' });
+  expect(document.querySelector(mobile)).toBeNull();
+  fireEvent.pointerDown(more);
+  selection.removeAllRanges();
+  fireEvent.click(more);
+  const menu = await screen.findByRole('group', { name: '更多工具' });
+  expect([...menu.querySelectorAll('.pbs-tool-plugin')].map(button => button.textContent)).toEqual(['示例', '列表']);
+  await open();
+  expect(screen.getByText('折叠前的选文')).toBeTruthy();
+  expect(menu.isConnected).toBe(false);
+  close();
+  fireEvent.pointerDown(more);
+  fireEvent.click(more);
+  fireEvent.click(await screen.findByText('列表', { selector: '.pbs-reading-tools button span' }));
+  expect(await screen.findByText('无选文')).toBeTruthy();
 });
 
 it('lets a toolbar-only panel access its own JSON resource without reading or clearing selections', async () => {

@@ -8,6 +8,7 @@ import mockVoices from './mock-voices.json' with { type: 'json' };
 import { createBook, createUser, parseUserInput } from '../../../server/src/admin.ts';
 import { launchBrowser } from './_launch.mjs';
 import { readAnchoredSpeech } from './_speech-anchor.mjs';
+import { chooseLockScreenTitle } from './_lock-screen.mjs';
 
 const shelf = new URL('/readest/', process.env.PBS_READER_ORIGIN || 'http://127.0.0.1:3001');
 const title = '夜航听书测试';
@@ -34,7 +35,7 @@ const pageErrors = [];
 const failedAssets = [];
 const browsers = [];
 
-async function openReader(width, height, fastClips = 0) {
+async function openReader(width, height, fastClips = 0, account = user, lockScreenTitle = '章节') {
   const browser = await launchBrowser();
   browsers.push(browser);
   const page = await browser.newPage({ locale: 'en-US', viewport: { width, height }, hasTouch: true, isMobile: true });
@@ -91,9 +92,10 @@ async function openReader(width, height, fastClips = 0) {
   await page.goto(shelf.href);
   await page.getByLabel('后台地址').fill(api);
   await button('保存').tap();
-  await page.getByLabel('用户名', { exact: true }).fill(user.username);
+  await page.getByLabel('用户名', { exact: true }).fill(account.username);
   await page.getByLabel('密码', { exact: true }).fill(passphrase);
   await button('登录').tap();
+  await chooseLockScreenTitle(page, lockScreenTitle);
   await page.getByRole('link', { name: title, exact: true }).tap();
   await page.waitForURL(new URL(`reader.html?book=${book.id}`, shelf).href);
   await page.waitForFunction(() => document.querySelector('foliate-view')?.lastLocation?.cfi);
@@ -125,7 +127,7 @@ function speechOffset({ book_id, chapter_ordinal, content_version, source, start
 }
 
 try {
-  const first = await openReader(390, 760, longChapter.length + 1);
+  const first = await openReader(390, 760, longChapter.length + 1, user, '逐句');
   const { page } = first;
   const pages = await page.locator('foliate-view').evaluate((view) => view.renderer.pages);
   assert.ok(pages >= 3, `expected a multi-page chapter, got ${pages} pages`);
@@ -165,7 +167,7 @@ try {
   await page.waitForURL(new URL(`reader.html?book=${book.id}`, shelf).href);
   assert.equal(await page.evaluate(() => performance.timeOrigin), originTime);
   const progress = savedProgress();
-  assert.equal(progress?.chapter, 2);
+  assert.equal(progress?.chapter, 2, 'single voice writes the shared reading position');
   assert.match(progress.cfi, /^epubcfi\(/);
   const exactText = await page.locator('foliate-view').evaluate((view, cfi) => {
     const { index, anchor } = view.resolveCFI(cfi);
@@ -173,7 +175,7 @@ try {
     return anchor(doc).toString();
   }, progress.cfi);
   assert.equal(exactText, checkpoint);
-  const fresh = await openReader(430, 820);
+  const fresh = await openReader(430, 820, 0, user, '逐句');
   assert.deepEqual(savedProgress(), progress, 'opening in the second browser must not overwrite the sentence anchor');
   assert.equal(fresh.clips.length, 0, 'restoring the reader must wait for a playback gesture');
   const response = fresh.page.waitForResponse((result) => result.url() === `${api}/api/tts/speak` && result.request().method() === 'POST');
@@ -203,47 +205,220 @@ try {
   assert.match(await page.evaluate(() => navigator.mediaSession.metadata.artwork[0].src), /^data:image\//);
   await page.waitForFunction((count) => window.listening.ended.size === count, audioAtCheckpoint + 1);
   assert.equal(readAnchoredSpeech(db, first.clips.at(-1)), after);
-  const mobile = await openReader(390, 844);
+  // Start from chapter one so playback cannot end mid-gesture at the previous account's last sentence.
+  const playerUser = createUser(db, parseUserInput({ username: 'player-reader', password: passphrase, access_scope: 'all' }, true));
+  const mobile = await openReader(390, 844, 0, playerUser);
   await speak(mobile);
   const phone = mobile.page;
   const playback = (state) => phone.waitForFunction(expected => navigator.mediaSession.playbackState === expected, state);
   await playback('playing');
+  // Let a body sentence become audible before checking the default lock-screen privacy.
+  await phone.waitForFunction(() => window.listening.audio.length >= 2 &&
+    !window.listening.audio.at(-1).paused && window.listening.audio.at(-1).currentTime > 0.08);
+  assert.deepEqual(await phone.evaluate(() => {
+    const { title, album } = navigator.mediaSession.metadata;
+    return [title, album];
+  }), [firstHeading, firstHeading], 'default lock-screen metadata must expose the chapter only');
   await phone.goBack();
+  const transport = phone.getByTestId('global-player');
+  const tabbar = phone.getByTestId('pbs-dockbar');
+  await transport.waitFor();
+  const [transportBox, tabbarBox] = await Promise.all([transport.boundingBox(), tabbar.boundingBox()]);
+  assert.ok(Math.abs(transportBox.y + transportBox.height - tabbarBox.y) <= 1, 'player and tab bar meet at the progress divider');
+  assert.equal(await transport.evaluate(el => getComputedStyle(el).backgroundColor),
+    await tabbar.evaluate(el => getComputedStyle(el).backgroundColor));
+  await mobile.button(`暂停《${title}》朗读`).tap();
+  await playback('paused');
+  await mobile.button(`继续《${title}》朗读`).tap();
+  await playback('playing');
   await mobile.button('收起播放器').tap();
   const ball = phone.getByTestId('pbs-floating-ball');
-  await ball.press('Space');
+  const restore = mobile.button('恢复播放器');
+  await ball.waitFor();
+  assert.equal(await ball.getAttribute('data-edge'), 'right');
+  const accessibility = await phone.context().newCDPSession(phone);
+  const { nodes } = await accessibility.send('Accessibility.getFullAXTree');
+  await accessibility.detach();
+  assert.ok(nodes.some(node => !node.ignored && node.role?.value === 'button'
+    && node.name?.value === '恢复播放器'), 'hidden restore button must be in the accessibility tree');
+  for (const state of ['playing', 'paused']) {
+    await ball.waitFor();
+    assert.ok((await restore.boundingBox()).width <= 1);
+    await ball.press('Tab');
+    assert.ok(await restore.evaluate(el => el === document.activeElement));
+    const box = await restore.boundingBox();
+    assert.ok(box.width > 44 && box.height >= 44 && box.x >= 0 && box.x + box.width <= 390
+      && box.y >= 0 && box.y + box.height <= 844);
+    await phone.keyboard.press('Shift+Tab');
+    assert.ok((await restore.boundingBox()).width <= 1);
+    if (state === 'playing') {
+      await phone.keyboard.press('Tab');
+      await phone.keyboard.press('Enter');
+    } else {
+      // Activation without pointer coordinates, as with an accessibility action.
+      await restore.evaluate(el => el.click());
+    }
+    await phone.getByTestId('global-player').waitFor();
+    assert.ok(await mobile.button('收起播放器').evaluate(el => el === document.activeElement));
+    assert.equal(await phone.evaluate(() => navigator.mediaSession.playbackState), state);
+    await mobile.button('收起播放器').tap();
+    if (state === 'playing') {
+      await ball.press('Space');
+      await playback('paused');
+    }
+  }
+  await ball.press('Escape');
+  await phone.getByTestId('global-player').waitFor();
+  await mobile.button('收起播放器').tap();
   await playback('paused');
   await ball.press('Enter');
   await playback('playing');
   await ball.tap();
   await playback('paused');
+  const arc = ball.locator('circle + circle');
+  const length = async () => Number((await arc.getAttribute('stroke-dasharray')).split(' ')[0]);
+  const rightArc = await length();
+  const visibleArc = Math.acos(-4 / 25) / Math.PI;
+  assert.ok(rightArc >= 0 && rightArc <= visibleArc);
+  const checkArcStart = async edge => {
+    const start = await arc.evaluate(ring => {
+      const point = ring.getPointAtLength(0).matrixTransform(ring.getScreenCTM());
+      return { x: point.x, y: point.y, ink: getComputedStyle(ring).stroke,
+        theme: getComputedStyle(ring.closest('button')).color };
+    });
+    assert.ok(Math.abs(start.x - (edge === 'left' ? 0 : phone.viewportSize().width)) < 0.5, 'arc starts flush with screen edge');
+    assert.ok(start.y < (await ball.boundingBox()).y + 5);
+    assert.equal(start.ink, start.theme);
+  };
+  await checkArcStart('right');
+  const preview = phone.getByTestId('pbs-dock-preview');
+  const armedPreview = phone.locator('[data-testid="pbs-dock-preview"][data-armed]');
+  assert.equal(await preview.count(), 0);
   const bounds = await ball.boundingBox();
   await phone.mouse.move(bounds.x + 14, bounds.y + 24);
   await phone.mouse.down();
   await phone.mouse.move(180, 430, { steps: 5 });
+  await preview.waitFor();
+  const guide = await preview.boundingBox();
+  assert.ok(Math.abs(guide.y + guide.height + 8 - tabbarBox.y) <= 1, 'guide sits above the actual tab bar');
+  assert.deepEqual(await preview.evaluate(el => [getComputedStyle(el).borderStyle, getComputedStyle(el).pointerEvents, el.parentElement.getAttribute('aria-hidden')]),
+    ['dashed', 'none', 'true']);
+  assert.equal(await preview.getAttribute('data-armed'), null);
   await phone.mouse.up();
+  await preview.waitFor({ state: 'detached' });
   await ball.waitFor();
-  assert.equal(await phone.evaluate(() => navigator.mediaSession.playbackState), 'paused');
-  await ball.hover();
-  const touch = await phone.context().newCDPSession(phone);
-  const center = await ball.boundingBox();
-  await touch.send('Input.dispatchTouchEvent', { type: 'touchStart',
-    touchPoints: [{ x: center.x + 28, y: center.y + 28 }] });
-  await touch.send('Input.dispatchTouchEvent', { type: 'touchCancel', touchPoints: [] });
-  await touch.detach();
+  assert.equal(await ball.getAttribute('data-edge'), null);
+  assert.ok(Math.abs((await length()) * visibleArc - rightArc) < 1e-6, 'full ball preserves the paused chapter fraction');
   assert.equal(await phone.evaluate(() => navigator.mediaSession.playbackState), 'paused');
   await ball.hover();
   await phone.mouse.down();
-  await phone.mouse.move(180, 810, { steps: 5 });
+  await phone.mouse.move(3, 430, { steps: 5 });
   await phone.mouse.up();
-  await phone.getByTestId('global-player').waitFor();
+  assert.equal(await ball.getAttribute('data-edge'), 'left');
+  assert.equal(await length(), rightArc, 'both edges show the same paused fraction');
+  await ball.evaluate(el => Promise.all(el.getAnimations().map(animation => animation.finished)));
+  await checkArcStart('left');
+  await ball.hover();
+  const left = await ball.boundingBox();
+  const edgePoint = { x: 4, y: left.y + 28 };
+  await phone.touchscreen.tap(edgePoint.x, edgePoint.y);
+  await playback('playing');
+  await phone.touchscreen.tap(edgePoint.x, edgePoint.y);
+  await playback('paused');
+  const touch = await phone.context().newCDPSession(phone);
+  const startTouch = async (point, prevented) => {
+    const observed = await ball.evaluateHandle(el => {
+      const result = {};
+      el.addEventListener('touchstart', event => { result.prevented = event.defaultPrevented; },
+        { passive: true, once: true });
+      return result;
+    });
+    await touch.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [point] });
+    await phone.waitForFunction(result => 'prevented' in result, observed);
+    assert.deepEqual(await observed.jsonValue(), { prevented }, 'only the left hemisphere guards touchstart');
+    await observed.dispose();
+  };
+  await startTouch(edgePoint, true);
+  await touch.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: 100, y: 430 }] });
+  await preview.waitFor();
+  assert.equal(await ball.getAttribute('data-edge'), null);
+  await touch.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: 180, y: 430 }] });
+  await touch.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+  await preview.waitFor({ state: 'detached' });
   assert.equal(await phone.evaluate(() => navigator.mediaSession.playbackState), 'paused');
-  console.log('[mobile-listening] floating player keyboard, touch and drag passed');
+  await ball.hover();
+  const center = await ball.boundingBox();
+  assert.ok(Math.abs(center.x + 28 - 180) <= 2, 'rightward drag keeps following the finger after leaving the edge');
+  await startTouch({ x: center.x + 28, y: center.y + 28 }, false);
+  await touch.send('Input.dispatchTouchEvent', { type: 'touchMove',
+    touchPoints: [{ x: 180, y: tabbarBox.y + 10 }] });
+  await armedPreview.waitFor();
+  await touch.send('Input.dispatchTouchEvent', { type: 'touchCancel', touchPoints: [] });
+  await touch.detach();
+  await preview.waitFor({ state: 'detached' });
+  await ball.hover();
+  const cancelled = await ball.boundingBox();
+  assert.ok(Math.abs(cancelled.x - center.x) <= 1 && Math.abs(cancelled.y - center.y) <= 1,
+    'cancelling an armed drag restores the previous ball position');
+  assert.equal(await phone.evaluate(() => navigator.mediaSession.playbackState), 'paused');
+
+  await phone.emulateMedia({ reducedMotion: 'reduce' });
+  await phone.setViewportSize({ width: 844, height: 390 });
+  await ball.hover();
+  const landscapeDock = await tabbar.boundingBox();
+  await phone.mouse.down();
+  await phone.mouse.move(422, landscapeDock.y + 10, { steps: 5 });
+  await armedPreview.waitFor();
+  assert.equal(await ball.evaluate(el => getComputedStyle(el).transform), 'none');
+  assert.equal(await preview.evaluate(el => getComputedStyle(el).transform), 'none');
+  await phone.mouse.move(422, 100, { steps: 5 });
+  assert.equal(await preview.getAttribute('data-armed'), null);
+  assert.equal(await preview.getAttribute('data-near'), null);
+  await phone.mouse.up();
+  await preview.waitFor({ state: 'detached' });
+  assert.equal(await transport.count(), 0, 'leaving the dock before release keeps the floating player');
+  assert.equal(await phone.evaluate(() => navigator.mediaSession.playbackState), 'paused');
+  await ball.hover();
+  await phone.mouse.down();
+  await phone.mouse.move(422, landscapeDock.y + 10, { steps: 5 });
+  await armedPreview.waitFor();
+  await phone.mouse.up();
+  await transport.waitFor();
+  assert.equal(await transport.evaluate(el => el.getAnimations().length), 0, 'reduced motion restores the player immediately');
+  await mobile.button('收起播放器').tap();
+  await phone.setViewportSize({ width: 390, height: 844 });
+  await phone.emulateMedia({ reducedMotion: 'no-preference' });
+  await ball.hover();
+  const portraitDock = await tabbar.boundingBox();
+  await phone.mouse.down();
+  await phone.mouse.move(180, portraitDock.y - 88, { steps: 5 });
+  assert.equal(await preview.getAttribute('data-near'), 'true');
+  assert.equal(await preview.getAttribute('data-armed'), null);
+  await phone.mouse.move(180, portraitDock.y - 40, { steps: 5 });
+  await armedPreview.waitFor();
+  assert.notEqual(await ball.evaluate(el => getComputedStyle(el).transform), 'none');
+  await phone.mouse.up();
+  await preview.waitFor({ state: 'detached' });
+  await transport.waitFor();
+  assert.equal(await transport.getAttribute('data-docking'), 'true');
+  await transport.evaluate(async el => { await Promise.all(el.getAnimations().map(animation => animation.finished)); });
+  const restoredBar = await transport.boundingBox();
+  assert.ok(Math.abs(restoredBar.y + restoredBar.height - portraitDock.y) <= 1, 'morphed player rejoins the tab bar');
+  assert.equal(await phone.evaluate(() => navigator.mediaSession.playbackState), 'paused');
+  console.log('[mobile-listening] floating player keyboard, drag guide, cancellation, landscape and reduced motion passed');
   await mobile.button('设置').tap();
-  const dialog = await phone.getByRole('dialog', { name: '设置' }).boundingBox();
+  const settings = phone.getByRole('region', { name: '设置' });
+  const lockScreen = settings.getByRole('radiogroup', { name: '锁屏标题' });
+  await lockScreen.getByRole('radio', { name: '逐句', exact: true }).tap();
+  await phone.waitForFunction(heading => navigator.mediaSession.metadata?.title && navigator.mediaSession.metadata.title !== heading, firstHeading);
+  assert.equal(await phone.evaluate(() => navigator.mediaSession.playbackState), 'paused');
+  await lockScreen.getByRole('radio', { name: '章节', exact: true }).tap();
+  await phone.waitForFunction(heading => navigator.mediaSession.metadata?.title === heading, firstHeading);
+  await settings.getByRole('button', { name: '退出登录' }).evaluate(el => el.scrollIntoView({ block: 'end' }));
+  const logout = await settings.getByRole('button', { name: '退出登录' }).boundingBox();
   const bar = await phone.getByTestId('global-player').boundingBox();
-  assert.ok(dialog.y + dialog.height <= bar.y + 1, 'settings must clear playback controls');
-  await mobile.button('关闭').tap();
+  assert.ok(logout.y + logout.height <= bar.y + 1, 'settings must clear playback controls');
+  await phone.getByTestId('pbs-dockbar').getByRole('button', { name: '书架' }).tap();
   await phone.getByRole('link', { name: '查看《' + title + '》详情' }).first().tap();
   await phone.getByTestId('pbs-dockbar').getByRole('link', { name: '听书' }).tap();
   await phone.waitForURL(url => url.searchParams.get('tool') === 'tts');

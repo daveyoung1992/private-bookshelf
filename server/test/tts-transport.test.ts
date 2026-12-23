@@ -61,6 +61,8 @@ test('R3 distinguishes definite non-delivery from post-dispatch uncertainty', as
     assert.equal(error.uncertain, false);
     assert.equal(error.delivery, 'not_sent');
     assert.equal(error.scope, 'network');
+    assert.equal(error.detail, 'dns');
+    assert.equal(error.status, undefined);
     return true;
   });
   assert.equal(dns.mock.callCount(), 1);
@@ -75,6 +77,7 @@ test('R3 distinguishes definite non-delivery from post-dispatch uncertainty', as
       assert.equal(error.code, 'unavailable');
       assert.equal(error.uncertain, true);
       assert.equal(error.delivery, 'unknown');
+      assert.equal(error.detail, failure.cause ? 'connection_reset' : 'network');
       return true;
     });
   }

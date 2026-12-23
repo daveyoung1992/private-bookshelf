@@ -16,6 +16,7 @@ import {
   sendBookCover, routeBooks, routeBookDetails, routeBookFile, routeChapters, routeChapter,
 } from './routes/books.ts';
 import { routeReaderState } from './routes/reader-state.ts';
+import { routeBookCharacters } from './routes/characters.ts';
 import { routeImport, routeAdminCover, routeCleanupProfiles } from './routes/admin-imports.ts';
 import {
   routeAdminLibrary, routeAccessPreview, routeCreateBook, routeAdminBooks, routeChapterOperation,
@@ -192,6 +193,7 @@ async function route(ctx: Ctx): Promise<void> {
 }
 
 async function routeBook(ctx: Ctx, method: string, bookId: string, tail: string): Promise<void> {
+  if (method === 'GET' && tail === 'characters') return routeBookCharacters(ctx, bookId);
   const { user, book } = requireBook(ctx, bookId);
   if (method === "GET" && tail === "") return routeBookDetails(ctx, book);
   if (method === 'POST' && tail === 'speech-plan') return routeSpeechPlan(ctx, bookId, user, book);

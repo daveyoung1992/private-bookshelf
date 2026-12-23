@@ -53,6 +53,7 @@ import {
 import { BOOK_CAST_VOICE, type CastMark, type ChapterHandoff, type PlaybackQualityIntent } from '@/services/privateBookshelf/PrivateBookshelfTTSClient';
 import { takeUnlockedAudio } from './ttsMediaBridge';
 import { emitPlaybackDiagnostic } from '@/services/privateBookshelf/playbackQuality';
+import { getShelfPreferences, subscribeShelfPreferences, type ListeningHighlight } from '@/services/privateBookshelf/shelfPreferences';
 import type { ChapterEnd } from '@/services/privateBookshelf/chapterAudioPlayer';
 import {
   PrivateBookshelfTTSUnavailableError,
@@ -228,6 +229,8 @@ export class TTSController extends EventTarget {
   // That mode never falls back to Edge / WebSpeech / native / narration.
   // It has its own bounded, same-section lookahead instead of upstream preload.
   #privateBookshelfMode = false;
+  #privateHighlight: ListeningHighlight = 'sentence';
+  #unsubscribePrivateHighlight?: () => void;
   #privateStopEpoch = 0;
   #privateInit?: AbortController;
   #privatePauseEpoch = 0;
@@ -347,6 +350,8 @@ export class TTSController extends EventTarget {
     if (this.#terminated) return;
     this.finishPrivatePlaybackQuality(reason === 'ended' ? 'completed' : 'error');
     this.#terminated = true;
+    this.#unsubscribePrivateHighlight?.();
+    this.#unsubscribePrivateHighlight = undefined;
     stopAudioKeepAlive();
     queueMicrotask(() => {
       this.dispatchEvent(new CustomEvent('tts-session-ended', { detail: { reason } }));
@@ -810,6 +815,15 @@ export class TTSController extends EventTarget {
         if (!visibleRange) return;
         const { style, color } = this.options;
         overlayer?.remove(HIGHLIGHT_KEY);
+        if (this.#privateBookshelfMode) {
+          if (this.#privateHighlight === 'off') return;
+          if (this.#privateHighlight === 'paragraph') {
+            const paragraph = (node: Node) => (node.nodeType === Node.ELEMENT_NODE ? node as Element : node.parentElement)
+              ?.closest('p, li, dt, dd, blockquote, div, pre, h1, h2, h3, h4, h5, h6, figcaption');
+            const block = paragraph(visibleRange.startContainer);
+            if (block && block === paragraph(visibleRange.endContainer)) visibleRange.selectNodeContents(block);
+          }
+        }
         overlayer?.add(HIGHLIGHT_KEY, visibleRange, Overlayer[style], { color });
       } catch (e) {
         console.error('Failed to highlight range', e);
@@ -1235,6 +1249,15 @@ export class TTSController extends EventTarget {
 
   #bindPrivatePlaybackClient(client: VirtualPlaybackClient) {
     this.ttsClient = client;
+    this.#unsubscribePrivateHighlight?.();
+    this.#privateHighlight = getShelfPreferences().highlight;
+    this.#unsubscribePrivateHighlight = subscribeShelfPreferences(() => {
+      const highlight = getShelfPreferences().highlight;
+      if (highlight === this.#privateHighlight) return;
+      this.#privateHighlight = highlight;
+      this.#clearAllHighlights();
+      if (highlight !== 'off') this.reapplyCurrentHighlight();
+    });
     const own = getPrivateBookshelfTTSClient(client);
     if (own) own.onCastPreparationState = () => this.#dispatchPlaybackInfoChange();
     const getContinuousPlaybackInfo = client.getContinuousPlaybackInfo?.bind(client);
@@ -2124,6 +2147,7 @@ export class TTSController extends EventTarget {
     const source = this.#getTts();
     const startRange = this.#privateStartRange;
     const ssml = startRange ? source?.from(startRange) : source?.resume();
+    this.#privateStartRange = undefined;
     if (!this.#privateBookshelfMode && this.state.includes('paused')) {
       this.resume();
     }
@@ -2388,7 +2412,9 @@ export class TTSController extends EventTarget {
       const available = this.ttsPrivateBookshelfVoices.some((voice) => voice.id === voiceId);
       const client = this.ttsClient;
       if (!available || voiceId === client.getVoiceId()) return;
-      const range = this.#getCurrentPlaybackRange()?.cloneRange();
+      // After a failed batch the last audible mark can precede the failed sentence.
+      // Preserve the retry anchor before stopping the old voice clears it.
+      const range = (this.#privateStartRange ?? this.#getCurrentPlaybackRange())?.cloneRange();
       const virtualRange = this.#virtualRange;
       // Invalidate the controller's batch and natural continuation before
       // the engine tears down the old voice. Its late end must not skip ahead.
@@ -2506,6 +2532,9 @@ export class TTSController extends EventTarget {
           kind,
           sectionIndex: this.#ttsSectionIndex,
           sequence: ++ttsPositionSequence,
+          ...(kind === 'sentence' && this.#privateBookshelfMode && !this.#getVirtualPlaybackInfo() && {
+            chapterFraction: getPrivateBookshelfTTSClient(this.ttsClient)?.audibleChapterFraction?.(this.#ttsSectionIndex + 1),
+          }),
         },
       }),
     );
@@ -2798,6 +2827,8 @@ export class TTSController extends EventTarget {
   }
 
   async shutdown() {
+    this.#unsubscribePrivateHighlight?.();
+    this.#unsubscribePrivateHighlight = undefined;
     stopAudioKeepAlive();
     if (this.#privateBookshelfMode) {
       const client = this.ttsClient as VirtualPlaybackClient;

@@ -32,7 +32,9 @@ async function setup(mode: 'cast' | 'single', html: string, continuous = true, c
   Object.defineProperty(client, 'supportsContinuousMarks', { value: continuous });
   if (clock) Object.defineProperty(client, 'getContinuousPlaybackInfo', { value: clock });
   vi.spyOn(client, 'init').mockResolvedValue(true);
-  vi.spyOn(client, 'getAllVoices').mockResolvedValue([{ id: 'v1', name: 'Voice', lang: 'zh-CN' }]);
+  vi.spyOn(client, 'getAllVoices').mockResolvedValue([
+    { id: 'v1', name: 'Voice', lang: 'zh-CN' }, { id: 'v2', name: 'Alternate', lang: 'zh-CN' },
+  ]);
   vi.spyOn(client, 'usesBookCast').mockReturnValue(mode === 'cast');
   vi.spyOn(client, 'usesSpeechAnchor').mockReturnValue(mode === 'single');
   vi.spyOn(client, 'stop').mockResolvedValue(undefined);
@@ -106,6 +108,35 @@ describe('private controller continuous marks', () => {
       }
       await controller.stop();
       expect(controller.playbackFailure).toBeUndefined();
+    } finally {
+      await controller.shutdown();
+    }
+  });
+
+  it('preserves the failed sentence when changing voice without replaying the earlier batch', async () => {
+    const { client, controller, initialSSML } = await setup('cast', '<p>已经听过。</p><p>从这里恢复。</p><p>下一句。</p>');
+    let voice = BOOK_CAST_VOICE;
+    vi.spyOn(client, 'getVoiceId').mockImplementation(() => voice);
+    vi.mocked(client.usesBookCast).mockImplementation(() => voice === BOOK_CAST_VOICE);
+    vi.mocked(client.usesSpeechAnchor).mockReturnValue(true);
+    vi.spyOn(client, 'setVoice').mockImplementation(async id => { voice = id; });
+    const batches = captureBatches(client);
+    vi.mocked(client.speakBookCast).mockImplementationOnce(async function* (marks, _signal, onMark) {
+      onMark(marks[0]!.mark);
+      client.playbackRetryAt = Date.now() + 15000;
+      yield { code: 'error', message: '无有效音频', mark: marks[1]!.mark };
+    });
+    try {
+      await controller.speak(initialSSML!);
+      await vi.waitFor(() => expect(controller.state).toBe('stop-paused'));
+      await controller.setVoice('v1', 'zh-CN');
+      await controller.setVoice('v2', 'zh-CN');
+      expect(voice).toBe('v2');
+      expect(batches).toHaveLength(0);
+      await controller.start();
+      await vi.waitFor(() => expect(batches).toHaveLength(1));
+      expect(batches[0]!.marks[0]!.range?.toString()).toBe('从这里恢复。');
+      expect(client.speakBookCast).toHaveBeenCalledOnce();
     } finally {
       await controller.shutdown();
     }

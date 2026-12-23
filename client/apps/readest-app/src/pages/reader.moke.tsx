@@ -23,10 +23,7 @@ export default function MokeReaderPage({ bookId }: { bookId?: string }) {
         {isPrivateReader
           ? <link rel='icon' href={`${privateShelfUrl}favicon.ico`} />
           : <style>{'@view-transition { navigation: auto; }'}</style>}
-        <meta
-          name='viewport'
-          content='initial-scale=1, width=device-width, viewport-fit=cover'
-        />
+        {!isPrivateReader && <meta name='viewport' content='initial-scale=1, width=device-width, viewport-fit=cover' />}
       </Head>
       {isPrivateReader ? <ReaderHost bookId={bookId} /> : (
         <EnvProvider>

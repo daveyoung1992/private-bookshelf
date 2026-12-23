@@ -64,7 +64,7 @@ type AttemptRow = Omit<TtsUsageAttempt, 'started_at' | 'finished_at' | 'estimate
 const attemptSource = 'managed_tts_attempts a';
 const attemptProjection = `SELECT a.rowid, a.id, a.account_id, a.voice_id, a.group_id, a.book_id, a.provider,
     a.source, a.budget, a.requested_chars, a.work_key, a.request_bytes, a.estimates_json, a.render_digest,
-    a.status, a.error, a.dispatched_at AS started_at, a.finished_at FROM ${attemptSource}`;
+    a.status, a.error, a.upstream_status, a.failure_scope, a.failure_detail, a.latency_ms, a.dispatched_at AS started_at, a.finished_at FROM ${attemptSource}`;
 
 export class TtsUsageError extends Error {
   readonly code: string;

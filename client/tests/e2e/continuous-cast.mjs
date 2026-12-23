@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import { devices, webkit } from 'playwright';
 import { firstSentence, heading, playbackFixture, secondSentence } from '../../../server/test/playback-fixture.ts';
 import { launchBrowser } from './_launch.mjs';
+import { chooseLockScreenTitle } from './_lock-screen.mjs';
 
 const shelf = new URL('/readest/', process.env.PBS_READER_ORIGIN || 'http://127.0.0.1:3001');
 test('cached heading and live dialogue and narration share one scheduled output', { timeout: 45_000 }, async t => {
@@ -83,6 +84,7 @@ test('cached heading and live dialogue and narration share one scheduled output'
   await page.getByLabel('用户名', { exact: true }).fill(f.readerName);
   await page.getByLabel('密码', { exact: true }).fill(f.passphrase);
   await button('登录').click();
+  await chooseLockScreenTitle(page, '逐句');
   await page.getByRole('link', { name: f.book.title, exact: true }).click();
   await page.waitForFunction(() => document.querySelector('foliate-view')?.lastLocation?.cfi);
   if (phone) await button('Speak').press('Enter');

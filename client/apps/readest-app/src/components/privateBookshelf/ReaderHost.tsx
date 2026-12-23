@@ -1,5 +1,6 @@
-import { useEffect, useState } from 'react';
+import { useContext, useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { Info, TriangleAlert } from 'lucide-react';
 import { eventDispatcher } from '@/utils/event';
 import { sha256 } from '@noble/hashes/sha256';
 import { bytesToHex } from '@noble/hashes/utils';
@@ -9,6 +10,7 @@ import { EnvProvider } from '@/context/EnvContext';
 import { useBookDataStore } from '@/store/bookDataStore';
 import { useLibraryStore } from '@/store/libraryStore';
 import { useReaderStore } from '@/store/readerStore';
+import { ReaderCharacters } from './ReaderCharacters';
 import { ApiError, PrivateBookshelfApi } from '@/services/privateBookshelf/api';
 import { BOOK_CAST_VOICE, PrivateBookshelfTTSClient } from '@/services/privateBookshelf/PrivateBookshelfTTSClient';
 import {
@@ -20,8 +22,9 @@ import { loadCurrentUser, loadSession } from '@/services/privateBookshelf/sessio
 import {
   isReaderAccessDenied, PrivateReaderBook, privateReaderBooks, privateShelfUrl,
 } from '@/services/privateBookshelf/readerHost';
-import type { FrameHandoff } from '@/services/privateBookshelf/playbackNavigation';
+import { PlaybackAway, playbackHost, type FrameHandoff } from '@/services/privateBookshelf/playbackNavigation';
 import { forgetRecentFile, keepRecentFile, recentFileKey, takeRecentFile } from '@/services/privateBookshelf/recentFile';
+import styles from './ReaderHost.module.css';
 
 function installNetworkPolicy(apiOrigin: string) {
   if (document.getElementById('private-reader-policy')) return;
@@ -61,8 +64,9 @@ function ReaderStatus({ message, action, actionLabel }: { message: string; actio
 }
 
 export default function ReaderHost({ bookId }: { bookId?: string } = {}) {
+  const away = useContext(PlaybackAway);
   const [reader, setReader] = useState<{
-    hash: string; bookId: string; plugins: ReturnType<PrivateBookshelfApi['readerPlugins']>;
+    hash: string; bookId: string; title: string; api: PrivateBookshelfApi; plugins: ReturnType<PrivateBookshelfApi['readerPlugins']>;
   }>();
   const [error, setError] = useState('');
   const [stage, setStage] = useState('正在打开书籍…');
@@ -72,6 +76,30 @@ export default function ReaderHost({ bookId }: { bookId?: string } = {}) {
   const [attempt, setAttempt] = useState(0);
   const [historyStatus, setHistoryStatus] = useState<{ message: string; retry?: () => void } | null>(null);
   const reopen = () => setAttempt(value => value + 1);
+  const [peopleChapter, setPeopleChapter] = useState<number>();
+  useEffect(() => {
+    setPeopleChapter(undefined);
+    if (!reader) return;
+    const open = (event: Event) => {
+      const data = (event as CustomEvent).detail;
+      if (data?.bookId === reader.bookId && Number.isInteger(data.chapterIndex) && data.chapterIndex >= 0) {
+        setPeopleChapter(data.chapterIndex);
+      }
+    };
+    const dismiss = (event: Event) => {
+      if (event instanceof KeyboardEvent && (event.key !== 'Escape' || event.defaultPrevented || document.querySelector('[role="dialog"],dialog[open]'))) return;
+      if (event.type === 'click' && !(event.target instanceof Element && event.target.closest('.pbs-reading-tools'))) return;
+      setPeopleChapter(undefined);
+    };
+    window.addEventListener('pbs:characters', open);
+    window.addEventListener('keydown', dismiss);
+    window.addEventListener('click', dismiss, true);
+    return () => {
+      window.removeEventListener('pbs:characters', open);
+      window.removeEventListener('keydown', dismiss);
+      window.removeEventListener('click', dismiss, true);
+    };
+  }, [reader]);
 
   useEffect(() => {
     setReader(undefined);
@@ -96,6 +124,8 @@ export default function ReaderHost({ bookId }: { bookId?: string } = {}) {
     const openSignal = AbortSignal.any([opening.signal, signal]);
     let entry: PrivateReaderBook | undefined;
     let speech = new AbortController();
+    // A stopped or replaced playback client may still finish a pending callback.
+    let speechNoticeGeneration = 0;
     let historyCheck: AbortController | undefined;
     let historyHidden = false;
     const inertElements = new Set<HTMLElement>();
@@ -148,9 +178,10 @@ export default function ReaderHost({ bookId }: { bookId?: string } = {}) {
       host,
       session: getSession,
       fetchImpl: async (input, init) => {
-        if (signal.aborted || !hasSession()) throw new ApiError(401, 'session changed');
         const path = new URL(String(input)).pathname;
-        const requestSignal = init?.keepalive && init.method === 'PUT' && path.endsWith('/progress')
+        const progressWrite = init?.keepalive && init.method === 'PUT' && path === `/api/me/books/${encodeURIComponent(id)}/progress`;
+        if ((signal.aborted && !progressWrite) || !hasSession()) throw new ApiError(401, 'session changed');
+        const requestSignal = progressWrite
           ? AbortSignal.timeout(10_000)
           : init?.signal ? AbortSignal.any([signal, init.signal]) : signal;
         const response = await fetch(input, { ...init, signal: requestSignal, redirect: 'error', cache: 'no-store' });
@@ -172,6 +203,8 @@ export default function ReaderHost({ bookId }: { bookId?: string } = {}) {
       }
       const snapshot = entry;
       const sessionSignal = speech.signal;
+      const noticeGeneration = ++speechNoticeGeneration;
+      setSpeechStatus('');
       const client = new PrivateBookshelfTTSClient(api, {
         bookId,
         contentVersion: snapshot.contentVersion ?? undefined,
@@ -182,7 +215,11 @@ export default function ReaderHost({ bookId }: { bookId?: string } = {}) {
         enableBookCast: true,
         initialVoiceId: snapshot.voiceId,
         onVoiceChanged: (voiceId) => { if (!sessionSignal.aborted) void snapshot.saveVoice(voiceId); },
-        onCastStatus: (message) => { if (!sessionSignal.aborted) setSpeechStatus(message); },
+        onCastStatus: (message) => {
+          if (!sessionSignal.aborted && !startup?.aborted && noticeGeneration === speechNoticeGeneration) {
+            setSpeechStatus(message);
+          }
+        },
         onAudioStarted: () => {
           if (!bookKey || sessionSignal.aborted) return;
           const reader = useReaderStore.getState();
@@ -234,15 +271,18 @@ export default function ReaderHost({ bookId }: { bookId?: string } = {}) {
         signal, report, reportContentVersionConflict, snapshot.book.has_cover, matched,
       );
       opened.restoreReaderState(snapshot.state_available ? snapshot.state : null);
-      const route = new URLSearchParams(window.location.search);
+      // The companion keeps a stable iframe URL when promoted. Read the initiating shelf link once.
+      const route = new URLSearchParams(playbackHost().location.search);
       if (matched && route.get('book') === id && route.has('listenChapter')) {
         opened.requestListeningChapter(route.get('listenChapter'), BOOK_CAST_VOICE);
+      } else if (matched && route.get('book') === id && route.has('chapter')) {
+        opened.requestChapter(route.get('chapter'));
       }
       if (!snapshot.state_available) report(stateUnavailable);
       privateReaderBooks.set(readerHash, opened);
       const library = useLibraryStore.getState();
       if (library.libraryLoaded) library.setLibrary([book]);
-      setReader({ hash: readerHash, bookId: id, plugins: api.readerPlugins(id) });
+      setReader({ hash: readerHash, bookId: id, title: book.title, api, plugins: api.readerPlugins(id) });
 
       if (matched) return;
       setAnchorStatus('正在核对书签和朗读所用的正文。');
@@ -372,7 +412,13 @@ export default function ReaderHost({ bookId }: { bookId?: string } = {}) {
     };
     const playbackChanged = (event: Event) => {
       const { bookKey, state } = (event as CustomEvent<{ bookKey: string; state: string }>).detail;
-      if (entry && bookKey?.startsWith(`${entry.book.hash}-`)) entry.playbackChanged(state === 'playing' || state === 'waiting');
+      if (entry && bookKey?.startsWith(`${entry.book.hash}-`)) {
+        entry.playbackChanged(state === 'playing' || state === 'waiting');
+        if (state === 'stopped') {
+          speechNoticeGeneration++;
+          setSpeechStatus('');
+        }
+      }
     };
     const savePosition = () => { if (hasSession()) entry?.saveBeforeSwitch(); };
     const prepareHandoff = (event: Event) => {
@@ -425,12 +471,27 @@ export default function ReaderHost({ bookId }: { bookId?: string } = {}) {
     {reader && (!bookId || reader.bookId === bookId) ? <EnvProvider>
       <Providers>
         <Reader ids={reader.hash} plugins={historyStatus ? undefined : reader.plugins} />
-        {(error || speechStatus || anchorStatus) && <div className='alert fixed bottom-4 left-4 z-50 w-auto'>
-          {error && <p role='status'>{error}</p>}
-          {anchorStatus && <p role='status'>{anchorStatus}</p>}
-          {!anchorStatus && speechStatus && <p role='status'>{speechStatus}</p>}
-          {anchorStatus === reopenForAnchors && <button className='btn btn-sm' type='button' onClick={reopen}>重新打开书籍</button>}
+        {peopleChapter !== undefined && !historyStatus && <div className='pbs-people-page'>
+          <ReaderCharacters client={reader.api} bookId={reader.bookId} bookTitle={reader.title}
+            chapterIndex={peopleChapter} initialView='chapter' onBack={() => setPeopleChapter(undefined)} />
         </div>}
+        {!away && !historyStatus && (error || speechStatus || anchorStatus) && (
+          <div className={`toast toast-center toast-middle pointer-events-none z-[130] ${styles['notice']}`}
+            data-capture-invalidating-overlay='true'>
+            <div className='alert flex items-start gap-3 rounded-2xl border-base-300 px-5 py-4 text-start shadow-2xl'>
+              {error || anchorStatus === reopenForAnchors
+                ? <TriangleAlert className='mt-0.5 h-5 w-5 shrink-0' aria-hidden='true' />
+                : <Info className='mt-0.5 h-5 w-5 shrink-0' aria-hidden='true' />}
+              <div className='min-w-0 space-y-2 whitespace-pre-wrap font-sans text-sm font-medium leading-snug [overflow-wrap:anywhere]'>
+                {error && <p role='status'>{error}</p>}
+                {(anchorStatus || speechStatus) && <p role='status'>{anchorStatus || speechStatus}</p>}
+                {anchorStatus === reopenForAnchors && (
+                  <button className='btn btn-sm pointer-events-auto' type='button' onClick={reopen}>重新打开书籍</button>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
       </Providers>
     </EnvProvider> : <ReaderStatus message={error || stage} action={canReopen ? reopen : undefined} actionLabel='重新打开书籍' />}
     {historyStatus && createPortal(<ReaderStatus message={historyStatus.message} action={historyStatus.retry} actionLabel='重试' />, document.body)}

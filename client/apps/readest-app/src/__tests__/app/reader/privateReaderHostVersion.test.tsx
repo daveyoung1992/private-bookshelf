@@ -6,6 +6,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import ReaderHost from '@/components/privateBookshelf/ReaderHost';
 import { saveHostConfig } from '@/services/privateBookshelf/config';
 import { privateReaderBooks } from '@/services/privateBookshelf/readerHost';
+import { PlaybackAway } from '@/services/privateBookshelf/playbackNavigation';
 import { createPrivateBookshelfTTSClient, getPrivateBookshelfTTSClient } from '@/services/privateBookshelf/registerTTSClient';
 import { saveSession } from '@/services/privateBookshelf/session';
 import { eventDispatcher } from '@/utils/event';
@@ -64,7 +65,7 @@ function mockApi({
   detail?: () => Response | Promise<Response>;
   file?: () => Response | Promise<Response>;
   saveProgress?: () => Response | Promise<Response>;
-  speak?: () => Response;
+  speak?: () => Response | Promise<Response>;
 } = {}) {
   const fetchImpl = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
     const { pathname } = new URL(String(input));
@@ -109,6 +110,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  vi.useRealTimers();
   document.getElementById('private-reader-policy')?.remove();
   window.history.replaceState(null, '', '/');
   localStorage.clear();
@@ -127,7 +129,9 @@ it('opens in two reads, reuses a trusted file digest and tolerates unavailable r
   expect(entry.location).toBe(oldCfi);
   expect(entry.book.hash).toBe(readerHash);
   expect(digest).not.toHaveBeenCalled();
-  expect(screen.getByRole('status').textContent).toContain('暂时无法读取');
+  const notice = screen.getByRole('status');
+  expect(notice.textContent).toContain('暂时无法读取');
+  expect(notice.closest('.toast.toast-center.toast-middle.pointer-events-none')).toBeTruthy();
 });
 
 it('computes the same reader identity with Web Crypto when the file digest is missing', async () => {
@@ -165,16 +169,93 @@ it.each([true, false])('shows the file at chapter precision while refreshing a m
   expect(entry.location).toBeNull();
   expect(entry.readingPosition?.chapter).toBe(1);
   expect(entry.contentFeaturesAvailable).toBe(false);
+  expect(screen.getByRole('status').textContent).toBe('正在核对书签和朗读所用的正文。');
   await act(async () => finish(opened(matches ? updatedVersion : version)));
   expect(entry.contentFeaturesAvailable).toBe(matches);
   expect(paths()).toEqual([openPath, `${bookPath}/file`, openPath]);
   expect(readerView.close).not.toHaveBeenCalled();
-  expect(Boolean(screen.queryByRole('button', { name: '重新打开书籍' }))).toBe(!matches);
+  if (matches) {
+    expect(screen.queryByRole('status')).toBeNull();
+  } else {
+    expect(screen.getByRole('status').textContent).toContain('书籍正文已更新');
+    const reopen = screen.getByRole('button', { name: '重新打开书籍' });
+    expect(reopen.classList.contains('pointer-events-auto')).toBe(true);
+    open.mockImplementation(() => opened(updatedVersion));
+    fireEvent.click(reopen);
+    await waitFor(() => expect(privateReaderBooks.get(entry.book.hash)).not.toBe(entry));
+    await screen.findByText('Reader ready');
+    expect(screen.queryByRole('status')).toBeNull();
+    expect(screen.queryByRole('button', { name: '重新打开书籍' })).toBeNull();
+  }
 });
 
-it('notifies a stalled keepalive save on switch without waiting or starting an old queued write', async () => {
+it.each(['canceled', 'failed', 'stopped', 'closed'] as const)('keeps preparation notices local to the visible reader and clears stale messages (%s)', async outcome => {
   let finish!: (value: Response) => void;
-  const { writes } = mockApi({ saveProgress: () => new Promise(resolve => { finish = resolve; }) });
+  let requestStarted!: () => void;
+  const started = new Promise<void>(resolve => { requestStarted = resolve; });
+  mockApi({ speak: () => new Promise(resolve => { finish = resolve; requestStarted(); }) });
+  const host = (away: boolean) => <PlaybackAway.Provider value={away}><ReaderHost /></PlaybackAway.Provider>;
+  const { rerender, unmount } = render(host(false));
+  const entry = await waitForBook();
+  const bookKey = `${entry.book.hash}-view`;
+  const registered = await createPrivateBookshelfTTSClient({ bookKey, bookHash: entry.book.hash });
+  const client = registered && getPrivateBookshelfTTSClient(registered);
+  expect(client).toBeTruthy();
+  const doc = new DOMParser().parseFromString('<p>正文</p>', 'text/html');
+  const range = doc.createRange();
+  range.selectNodeContents(doc.querySelector('p')!);
+  const controller = new AbortController();
+  vi.useFakeTimers();
+  let pending!: Promise<unknown>;
+  await act(async () => {
+    pending = client!.speakAnchored([{ chapter: 1, mark: '0', range }], controller.signal, vi.fn()).next();
+    await started;
+    await vi.advanceTimersByTimeAsync(2_000);
+  });
+  const message = '正在准备朗读音频，请稍候。准备好后会继续播放。';
+  expect(screen.getByRole('status').textContent).toBe(message);
+  expect(screen.getByRole('status').closest('.toast.toast-center.toast-middle.pointer-events-none')).toBeTruthy();
+  rerender(host(true));
+  expect(screen.queryByRole('status')).toBeNull();
+  rerender(host(false));
+  expect(screen.getByRole('status').textContent).toBe(message);
+
+  if (outcome === 'closed') {
+    unmount();
+    await act(async () => {
+      finish(Response.json({ error: 'unavailable' }, { status: 503 }));
+      await pending;
+    });
+    vi.useRealTimers();
+    render(host(false));
+    await waitForBook();
+    expect(screen.queryByRole('status')).toBeNull();
+    return;
+  }
+
+  rerender(host(true));
+  await act(async () => {
+    if (outcome === 'stopped') await eventDispatcher.dispatch('tts-playback-state', { bookKey, state: 'stopped' });
+    if (outcome === 'canceled') controller.abort();
+    finish(Response.json({ error: 'unavailable' }, { status: 503 }));
+    await pending;
+  });
+  expect(screen.queryByRole('status')).toBeNull();
+  rerender(host(false));
+  if (outcome === 'failed') {
+    expect(screen.getByRole('status').textContent).toBe('朗读服务暂时异常。请稍等片刻，再按播放重试。');
+    await act(async () => { await eventDispatcher.dispatch('tts-playback-state', { bookKey, state: 'stopped' }); });
+  }
+  expect(screen.queryByRole('status')).toBeNull();
+  unmount();
+  expect(document.querySelector('.toast')).toBeNull();
+});
+
+it.each([false, true])('drains only the newer position after unmount, login changed=%s', async changed => {
+  let finish!: (value: Response) => void;
+  const saveProgress = vi.fn().mockImplementationOnce(() => new Promise<Response>(resolve => { finish = resolve; }))
+    .mockImplementation(() => Response.json({ ok: true }));
+  const { writes } = mockApi({ saveProgress });
   const { unmount } = render(<ReaderHost />);
   const entry = await waitForBook();
   act(() => {
@@ -186,8 +267,13 @@ it('notifies a stalled keepalive save on switch without waiting or starting an o
   expect(writes()[0]?.keepalive).toBe(true);
   expect(JSON.parse(String(writes()[0]?.body))).toEqual({ chapter: 2, position: 0, cfi: newCfi });
   unmount();
+  if (changed) saveSession({ accessToken: 'other', refreshToken: 'other', loginId: 'other' });
   await act(async () => finish(Response.json({ ok: true })));
-  expect(writes()).toHaveLength(1);
+  expect(writes()).toHaveLength(changed ? 1 : 2);
+  if (!changed) {
+    expect(writes()[1]?.keepalive).toBe(true);
+    expect(JSON.parse(String(writes()[1]?.body))).toEqual({ chapter: 3, position: 0, cfi: null });
+  }
 });
 
 it('saves distinct chapters with no CFI and only retries failed progress on another reading action', async () => {

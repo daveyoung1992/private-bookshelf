@@ -26,6 +26,7 @@ import { abortableDelay, ApiError, type PrivateBookshelfApi } from './api';
 import { PCM_STREAM_FORMAT, type BookCastActivity, type BookCastPlan, type BookCastPlaybackBinding, type Chapter, type SpeakOptions, type SpeechAnchor, type SpeechPlan, type SpeechPlanInput, type Voice } from './types';
 import { ChapterAudioPlayer, type ChapterEnd } from './chapterAudioPlayer';
 import { PlaybackSession } from './playbackSession';
+import { temporaryVoices } from './temporaryVoices';
 import { createCastAnchor, createMediaRanges, splitsSurrogatePair, type CastRange } from './castAnchor';
 import { getAlreadyRunningPcmContext, getRunningPcmContext, PcmDecoder, PcmStreamPlayer, SAMPLE_RATE as PCM_SAMPLE_RATE } from './pcmStream';
 import { SpeechLookahead, waitForSpeech } from './speechLookahead';
@@ -61,12 +62,12 @@ type PrivateBookshelfTTSOptions = {
 export type CastMark = { chapter: number; mark: string; range?: Range; allowLookahead?: boolean; gapBeforeSec?: number };
 type CastAnchor = { chapter: Chapter; locate: ReturnType<typeof createCastAnchor> };
 type AnchoredSentence = { bounds: CastRange; text: string };
-type SpeechPart = { start: number; end: number; pause_after_ms?: number };
+type SpeechPart = { character_id?: string | null; start: number; end: number; pause_after_ms?: number };
 type PlanCursor = { offset: number; parts?: SpeechPart[]; nextOffset?: number | null };
 type CastClip = { binding: CastBinding; part: SpeechPart; next: PlanCursor | null; audio: AudioResult };
-type CastContext = { bookId: string; version: number; playbackId: string };
+type CastContext = { choices: ReadonlyMap<string, string>; bookId: string; version: number; playbackId: string };
 type CastBinding = BookCastPlaybackBinding;
-type CastPlayback = { id: string; abort: AbortController; activityRequest: Promise<void>; sequence: number; planChanged?: boolean };
+type CastPlayback = { choices: ReadonlyMap<string, string>; id: string; abort: AbortController; activityRequest: Promise<void>; sequence: number; planChanged?: boolean };
 type CastClock = { binding: CastBinding; playedMs: number; reportedMs: number; paused: boolean; cacheHit?: boolean };
 type SinglePlayback = { id: string; chapter?: { ordinal: number; revision?: string } };
 type SingleClip = { anchor: SpeechAnchor; audio?: AudioResult; pause_after_ms?: number; next: PlanCursor | null };
@@ -131,8 +132,8 @@ function playbackErrorMessage(error: unknown): string {
       case 'no_candidate':
       case 'unavailable':
       case 'provider_unavailable':
-      case 'model_unavailable':
-      case 'invalid_output': return serviceUnavailable;
+      case 'model_unavailable': return serviceUnavailable;
+      case 'invalid_output': return '当前音色未返回有效音频，可切换音色后从当前句播放。';
       case 'auth': return '朗读服务授权异常。请联系管理员，或选择其他音色。';
       case 'timeout': return '朗读服务响应超时。请稍后再按播放重试。';
       case 'network_error': return networkError;
@@ -323,6 +324,18 @@ export class PrivateBookshelfTTSClient implements TTSClient {
   private castClock?: CastClock;
   private castHeartbeat?: ReturnType<typeof setInterval>;
   private heardChapter?: { binding: CastBinding; through: number };
+  private audiblePosition?: { chapter: number; fraction: number };
+
+  // Use only the audible mark, never a queued or prefetched sentence.
+  private markAudible({ bounds, text }: AnchoredSentence) {
+    this.audiblePosition = { chapter: bounds.chapter,
+      fraction: bounds.source === 'text' && text.length ? bounds.start / text.length : 0 };
+  }
+
+  audibleChapterFraction(ordinal: number) {
+    return this.audiblePosition?.chapter === ordinal ? this.audiblePosition.fraction : undefined;
+  }
+
   private readonly chapterAnchors = new WeakMap<Document, CastAnchor>();
 
   constructor(
@@ -837,6 +850,7 @@ export class PrivateBookshelfTTSClient implements TTSClient {
         const markStarted = () => {
           if (heard || signal.aborted) return;
           heard = true;
+          this.markAudible(sentence);
           onMark(mark.mark);
         };
         const prefetchFollowing = (prefetch: (following: AnchoredSentence) => void) => {
@@ -1164,7 +1178,7 @@ export class PrivateBookshelfTTSClient implements TTSClient {
     this.singleLookahead.clear();
     this.plannedSingleLookahead.clear();
     let playback = this.getCastPlayback();
-    let context = { bookId, version, playbackId: playback.id };
+    let context = { bookId, version, playbackId: playback.id, choices: playback.choices };
     let signal = AbortSignal.any([speech.signal, playback.abort.signal]);
     let queue: ContinuousPlayback | undefined;
     const nativeMedia = prefersNativeContinuousAudio();
@@ -1212,7 +1226,7 @@ export class PrivateBookshelfTTSClient implements TTSClient {
         if (!AUDIBLE_TEXT.test(sentence.text.slice(start, end))) continue;
         // The live range was checked against the server text above. SSML punctuation
         // transformations affect speculative clip prefetch only, not the recorded chapter.
-        if (this.virtualEnabled && this.attemptedChapter !== ordinal && !this.castActivity &&
+        if (!context.choices.size && this.virtualEnabled && this.attemptedChapter !== ordinal && !this.castActivity &&
             onVirtualMark && onVirtualEnded && contentVersion && range) {
           this.attemptedChapter = ordinal;
           const session = this.mediaSession ??= new PlaybackSession(this.api, bookId, contentVersion);
@@ -1336,7 +1350,7 @@ export class PrivateBookshelfTTSClient implements TTSClient {
             // canceled preparation can restart with a current chapter plan.
             this.resetCastPlayback();
             playback = this.getCastPlayback();
-            context = { bookId, version, playbackId: playback.id };
+            context = { bookId, version, playbackId: playback.id, choices: playback.choices };
             signal = AbortSignal.any([speech.signal, playback.abort.signal]);
             if (needsPreparation) await this.prepareCastChapter(ordinal, range!, signal, prepareRequested);
             signal.throwIfAborted();
@@ -1355,6 +1369,7 @@ export class PrivateBookshelfTTSClient implements TTSClient {
           await this.playClip(audio, clipSignal, () => {
             if (!heardAudio) {
               heardAudio = true;
+              this.markAudible(sentence);
               onMark(mark);
             }
             if (!clipSignal.aborted && (!queue || (!clip.next && index === marks.length - 1))) {
@@ -1472,7 +1487,7 @@ export class PrivateBookshelfTTSClient implements TTSClient {
   }
 
   private async fetchCastClip(
-    { bookId, version, playbackId }: CastContext, { bounds, text }: AnchoredSentence, cursor: PlanCursor,
+    { bookId, version, playbackId, choices }: CastContext, { bounds, text }: AnchoredSentence, cursor: PlanCursor,
     signal: AbortSignal, speculativeBinding?: CastBinding, markSent?: () => void,
   ): Promise<CastClip | null> {
     const { chapter, source, start, end } = bounds;
@@ -1511,7 +1526,9 @@ export class PrivateBookshelfTTSClient implements TTSClient {
       if (!part) continue;
       if (!binding) throw new Error(ANCHOR_MISMATCH);
       const requestedAt = this.quality ? performance.now() : undefined;
+      const voice = part.character_id && choices.get(part.character_id);
       const audio: AudioResult = await this.api.speakBookCast(bookId, {
+        ...(voice && part.character_id && { temporary_character_id: part.character_id, temporary_voice_id: voice }),
         ...binding, source, start: part.start, end: part.end, sentence_start: start, rate: this.rate,
       }, signal, markSent);
       signal.throwIfAborted();
@@ -1616,6 +1633,7 @@ export class PrivateBookshelfTTSClient implements TTSClient {
 
   private getCastPlayback(): CastPlayback {
     return this.castPlayback ??= {
+      choices: temporaryVoices(this.castLogin, this.bookId),
       id: crypto.randomUUID(), abort: new AbortController(), activityRequest: Promise.resolve(), sequence: 0,
     };
   }

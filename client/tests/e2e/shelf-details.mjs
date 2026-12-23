@@ -66,16 +66,39 @@ try {
   await signIn();
   await link(featured.title).waitFor();
   await link(second.title).waitFor();
+  assert.match(await page.locator('meta[name="viewport"]').getAttribute('content'), /viewport-fit=cover/);
+  assert.equal(await page.locator('meta[name="apple-mobile-web-app-status-bar-style"]').getAttribute('content'), 'black-translucent');
+  await cdp.send('Emulation.setSafeAreaInsetsOverride', { insets: { top: 62, topMax: 62 } });
+  const checkStatusBar = async () => {
+    const state = await page.locator('main').evaluate(el => {
+      const style = getComputedStyle(el);
+      const bar = getComputedStyle(el, '::before');
+      const meta = document.querySelector('meta[name="theme-color"]').content;
+      const probe = document.createElement('div');
+      probe.style.backgroundColor = meta;
+      el.append(probe);
+      const chrome = getComputedStyle(probe).backgroundColor;
+      const canvas = [document.documentElement, document.body, document.querySelector('#__next')];
+      probe.remove();
+      return { height: bar.height, inset: style.paddingTop, matched: style.backgroundColor === bar.backgroundColor && chrome === style.backgroundColor &&
+        canvas.every(node => getComputedStyle(node).backgroundColor === chrome) };
+    });
+    assert.deepEqual(state, { height: '62px', inset: '62px', matched: true });
+  };
+  await checkStatusBar();
   assert.equal(reads.filter(path => path.endsWith('/resume')).length, 0);
-  const detailsLink = link(`查看《${featured.title}》详情`);
+  await page.getByText('第二章 老渡口', { exact: true }).waitFor();
+  assert.equal(await page.getByText('详情', { exact: true }).count(), 0);
+  assert.equal(await page.getByRole('img', { name: /第二章 老渡口，全书/ }).count(), 1);
+  const detailsLink = link(`查看《${second.title}》详情`);
   async function checkBookCard(width) {
     await page.setViewportSize({ width, height: 844 });
     const metrics = await detailsLink.evaluate((details) => {
-      const card = details.parentElement;
+      const card = details.closest('li');
       const title = card.querySelector('.book-link').getBoundingClientRect();
       const action = details.getBoundingClientRect();
       return { layout: getComputedStyle(card).display,
-        decoration: getComputedStyle(details).textDecorationLine, adjacent: action.left >= title.right - 1,
+        decoration: getComputedStyle(details).textDecorationLine, adjacent: action.right <= title.left + 1 && !!details.querySelector('[aria-hidden]'),
         fits: action.right <= card.getBoundingClientRect().right && document.documentElement.scrollWidth <= innerWidth };
     });
     assert.deepEqual(metrics, { layout: 'grid', decoration: 'none', adjacent: true, fits: true });
@@ -85,10 +108,37 @@ try {
   await checkBookCard(390);
   const dock = page.getByTestId('pbs-dockbar');
   assert.deepEqual(await dock.locator('button, a').allTextContents(), ['书架', '继续', '设置']);
-  await dock.getByRole('button', { name: '继续' }).click();
-  await page.getByTestId('continue-empty').waitFor();
-  await dock.getByRole('button', { name: '书架' }).click();
-  await page.getByTestId('continue-empty').waitFor({ state: 'hidden' });
+  await dock.getByRole('button', { name: '设置' }).click();
+  const settings = page.getByRole('region', { name: '设置', exact: true });
+  const colors = settings.getByRole('button', { name: /^配色/ });
+  await colors.waitFor();
+  assert.equal(await settings.getByText('音色试听', { exact: true }).count(), 0);
+  await settings.getByRole('button', { name: /^关于私有书架/ }).click();
+  const about = settings.getByRole('article');
+  await about.getByText('开发背景', { exact: true }).waitFor();
+  await about.getByRole('button', { name: '设置' }).click();
+  await colors.click();
+  const sheet = page.getByRole('dialog', { name: '配色', exact: true });
+  const selected = sheet.getByRole('radio', { checked: true });
+  await sheet.waitFor();
+  assert.equal(await sheet.getByRole('radio').count(), 10);
+  assert.equal(await selected.getAttribute('aria-label'), '米黄');
+  assert.ok(await selected.evaluate(el => el === document.activeElement));
+  await page.keyboard.press('ArrowRight');
+  assert.equal(await selected.getAttribute('aria-label'), '护眼绿');
+  await sheet.getByRole('radio', { name: '墨绿夜' }).click();
+  assert.equal(await page.evaluate(() => getComputedStyle(document.querySelector('main')).colorScheme), 'dark');
+  await checkStatusBar();
+  await page.keyboard.press('Escape');
+  await sheet.waitFor({ state: 'hidden' });
+  // Wait for the nested dialog's deferred close event before checking the parent.
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+  assert.ok(await colors.evaluate(el => el === document.activeElement));
+  assert.equal(await settings.getByText('阅读字号', { exact: false }).first().isVisible(), true);
+  await page.keyboard.press('Escape');
+  await settings.waitFor({ state: 'hidden' });
+  assert.equal(reads.includes('/api/voices'), false, 'settings must not load the voice catalog');
+  assert.match(await dock.getByRole('link', { name: '继续' }).getAttribute('href'), new RegExp(featured.id));
   await page.screenshot({ path: '/tmp/pbs-shelf-cards-mobile.png' });
   const search = page.getByRole('searchbox', { name: '搜索书籍' });
   const category = page.getByRole('combobox', { name: '分类' });
@@ -105,19 +155,31 @@ try {
   assert.equal(await link(featured.title).count(), 0);
   await category.selectOption({ label: '旅行' });
 
-  const details = detailsLink;
+  const details = link(`查看《${featured.title}》详情`);
   await details.click();
   await page.getByRole('heading', { name: featured.title, exact: true }).waitFor();
   await page.getByText(featured.summary, { exact: true }).waitFor();
   assert.deepEqual(await dock.locator('button, a').allTextContents(), ['目录', '人物', '配色', '排版', '听书']);
+  const colorTool = dock.getByRole('button', { name: '配色' });
+  await colorTool.click();
+  assert.equal(await selected.getAttribute('aria-label'), '墨绿夜');
+  await sheet.getByRole('radio', { name: '米黄' }).click();
+  await sheet.getByRole('button', { name: '关闭' }).click();
+  await sheet.waitFor({ state: 'hidden' });
+  assert.ok(await colorTool.evaluate(el => el === document.activeElement));
   await dock.getByRole('button', { name: '人物' }).click();
-  await page.getByTestId('shelf-book-people').waitFor();
+  const people = page.getByTestId('reader-characters');
+  await people.getByText('本书暂无人物资料').waitFor();
+  await people.getByRole('radio', { name: '本章' }).click();
+  await people.getByText('本章暂无人物资料').waitFor();
+  await people.getByRole('button', { name: '返回详情' }).click();
   await page.getByText(/第二章 老渡口/).first().waitFor();
   await link('继续阅读').waitFor();
   const resumePath = `/api/me/books/${featured.id}/resume`;
   const tocPath = `/api/books/${featured.id}/chapters`;
   assert.deepEqual(reads.filter(path => path.endsWith('/resume')), [resumePath]);
-  assert.equal(reads.filter(path => path.endsWith('/chapters') || path.endsWith('/progress')).length, 0);
+  assert.equal(reads.filter(path => path.endsWith('/progress')).length, 0);
+  await button('收起目录').waitFor();
   await dock.getByRole('button', { name: '目录' }).click();
   await button('收起目录').waitFor();
   const currentChapter = page.getByRole('listitem').filter({ hasText: '第二章 老渡口' });
@@ -136,8 +198,16 @@ try {
     const view = document.querySelector('foliate-view');
     return view?.lastLocation?.cfi && view.resolveCFI(view.lastLocation.cfi).index === 1;
   });
+  assert.equal(await page.locator('meta[name="apple-mobile-web-app-status-bar-style"]').getAttribute('content'), 'black-translucent');
+  assert.equal(await page.locator('meta[name="theme-color"]').count(), 1);
+  assert.equal(await page.locator('link[rel="manifest"]').count(), 1);
+  assert.ok(await page.evaluate(() => {
+    const canvas = getComputedStyle(document.documentElement).backgroundColor;
+    return canvas !== 'rgba(0, 0, 0, 0)' && canvas === getComputedStyle(document.body).backgroundColor;
+  }));
   await page.goBack();
   await page.getByRole('heading', { name: featured.title, exact: true }).waitFor();
+  await checkStatusBar();
   const secondTab = await context.newPage();
   await secondTab.goto(shelf.href);
   // An idle tab can outlive its access token. Sign-out must also close the
@@ -145,6 +215,7 @@ try {
   db.prepare("UPDATE sessions SET expires_at = 0 WHERE user_id = ? AND kind = 'access'").run(user.id);
   const refreshCount = () => db.prepare("SELECT count(*) AS n FROM sessions WHERE user_id = ? AND kind = 'refresh'").get(user.id).n;
   assert.equal(refreshCount(), 1);
+  await secondTab.getByTestId('pbs-dockbar').getByRole('button', { name: '设置' }).click();
   const [logout] = await Promise.all([
     secondTab.waitForResponse(response => response.url() === `${api}/api/auth/logout` && response.request().method() === 'POST'),
     secondTab.getByRole('button', { name: '退出登录', exact: true }).click(),

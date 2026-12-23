@@ -34,7 +34,7 @@ async function openShelf(user, passphrase, viewport, locale = 'zh-CN') {
   await page.getByLabel('用户名', { exact: true }).fill(user);
   await page.getByLabel('密码', { exact: true }).fill(passphrase);
   await page.getByRole('button', { name: '登录', exact: true }).click();
-  await page.getByRole('button', { name: '退出登录' }).waitFor();
+  await page.getByTestId('pbs-dockbar').waitFor();
   return page;
 }
 

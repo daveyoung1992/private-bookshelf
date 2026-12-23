@@ -285,11 +285,14 @@ try {
     locations.push({ cfi: location, hash: hash.split('-')[2] });
     await waitForSavedProgress(book, index + 1, location);
     const [resume] = await Promise.all([
-      page.waitForResponse((response) => get(response.request(), `${readerPath(book)}/resume`)),
+      page.waitForResponse((response) => get(response.request(), `${api}/api/books`)),
       returnToShelf(page),
     ]);
     assert.equal(resume.status(), 200);
-    assert.deepEqual(await resume.json(), { chapter_count: 2, chapter: index + 1, title: `${book.title} Chapter ${index + 1}` });
+    const { progress } = (await resume.json()).books.find(item => item.id === book.id);
+    assert.equal(progress.chapter_count, 2);
+    assert.equal(progress.reading.chapter, index + 1);
+    assert.equal(progress.reading.title, `${book.title} Chapter ${index + 1}`);
   }
   assert.notEqual(locations[0].hash, locations[1].hash);
   const reads = [];
@@ -341,17 +344,27 @@ try {
   await originalBar.dispose();
   assert.match(await dock.innerText(), /Alpha/);
   await fresh.getByRole('button', { name: '设置', exact: true }).click();
-  await fresh.getByRole('dialog', { name: '设置' }).waitFor();
+  await fresh.getByRole('region', { name: '设置' }).waitFor();
   assert.equal(await fresh.evaluate(() => navigator.mediaSession.playbackState), 'playing');
+  await fresh.getByTestId('pbs-dockbar').getByRole('button', { name: '书架' }).click();
+  // Explicit chapter links work for both a retained player and the companion reader.
+  await fresh.getByRole('link', { name: '查看《Alpha》详情' }).click();
+  await fresh.getByRole('link', { name: 'Alpha Chapter 2', exact: true }).click();
+  await fresh.waitForFunction(() => document.querySelector('foliate-view')?.renderer.primaryIndex === 1);
+  await dock.getByRole('button', { name: /^展开播放器 ·/ }).click();
+  await player.getByRole('button', { name: '从封面回到原文' }).click();
+  await fresh.waitForFunction(() => document.querySelector('foliate-view')?.renderer.primaryIndex === 0);
   await dock.getByRole('button', { name: '暂停朗读' }).click();
-  await fresh.getByRole('button', { name: '关闭', exact: true }).click();
   await fresh.waitForFunction(() => navigator.mediaSession.playbackState === 'paused');
-  await fresh.getByRole('link', { name: books[1].title, exact: true }).click();
+  await returnToShelf(fresh);
+  await fresh.getByRole('link', { name: '查看《Beta》详情' }).click();
+  await fresh.getByRole('link', { name: 'Beta Chapter 1', exact: true }).click();
   const second = fresh.frameLocator('iframe[data-pbs-companion]');
   await second.locator('foliate-view').waitFor();
   assert.equal(await fresh.getByRole('dialog').count(), 0, 'browsing another book must not prompt or replace playback');
   const secondView = second.locator('foliate-view');
   await fresh.waitForFunction(() => document.querySelector('iframe[data-pbs-companion]')?.contentDocument?.querySelector('foliate-view')?.lastLocation?.cfi);
+  assert.equal(await secondView.evaluate(view => view.renderer.primaryIndex), 0);
   const beforeFailedSave = savedProgress(books[1]);
   const progressUrl = `${readerPath(books[1])}/progress`;
   const progressPut = (request) => request.method() === 'PUT' && request.url() === progressUrl;
@@ -367,7 +380,7 @@ try {
     assert.equal(Object.hasOwn(request, 'content_version'), false);
     assert.equal(await Promise.race([fault.entered.promise.then(() => true), delay(6_000, false, { ref: false })]), true);
     await fresh.goBack({ timeout: 6000 });
-    await fresh.getByRole('link', { name: books[1].title, exact: true }).waitFor({ timeout: 6000 });
+    await fresh.getByRole('heading', { name: books[1].title, exact: true }).waitFor({ timeout: 6000 });
     assert.equal(await fresh.locator('iframe[data-pbs-companion]').count(), 0);
     assert.equal(fault.attempts, 1);
     assert.deepEqual(savedProgress(books[1]), beforeFailedSave);

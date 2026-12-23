@@ -85,7 +85,8 @@ function create(state: ReaderStateSnapshot | null = empty, progress: ReadingProg
   const controller = new AbortController();
   session.add(controller);
   const saveReaderState = vi.fn(async (_id: string, _version: string | null, _patch: ReaderStatePatch, _signal?: AbortSignal) => empty);
-  const api = { saveReaderState } as unknown as PrivateBookshelfApi;
+  const saveReadingProgress = vi.fn<PrivateBookshelfApi['saveReadingProgress']>().mockResolvedValue({ ok: true });
+  const api = { saveReaderState, saveReadingProgress } as unknown as PrivateBookshelfApi;
   const report = vi.fn();
   const contentConflict = vi.fn();
   const entry = new PrivateReaderBook(book, 'book', new File([], 'book.epub'), contentVersion, api, progress,
@@ -98,8 +99,65 @@ function create(state: ReaderStateSnapshot | null = empty, progress: ReadingProg
     resolveCFI: vi.fn((value: string) => ({ index: [chapterStart, cfi].includes(value) ? 0 : -1 })),
   } as unknown as FoliateView;
   const service = new PrivateReaderAppService();
-  return { entry, saveReaderState, view, report, contentConflict, service };
+  return { entry, saveReaderState, saveReadingProgress, view, report, contentConflict, service };
 }
+
+it.each([503, 403])('keeps newer progress only while still authorized after a %i', async status => {
+  const { entry, saveReadingProgress } = create();
+  const slow = Promise.withResolvers<{ ok: true }>();
+  saveReadingProgress.mockReturnValueOnce(slow.promise);
+  entry.relocate(cfi, 0, 'page');
+  const saved = entry.flush();
+  entry.relocate(oldCfi, 1, 'speech');
+  slow.reject(new ApiError(status, 'failed'));
+  await saved;
+  expect(saveReadingProgress.mock.calls.map(([, position]) => position.chapter)).toEqual(status === 503 ? [1, 2] : [1]);
+  if (status === 503) expect(saveReadingProgress.mock.calls[1]![1].listening_version).toBe(contentVersion);
+});
+
+it.each(['suspended', 'unmounted', 'denied'])('serializes the final relocation during teardown (%s)', async outcome => {
+  const { entry, saveReadingProgress } = create();
+  const first = Promise.withResolvers<{ ok: true }>();
+  saveReadingProgress.mockReturnValueOnce(first.promise);
+  entry.relocate(cfi, 0, 'page');
+  const flushed = entry.flush();
+  entry.relocate(oldCfi, 1, 'speech');
+  entry.saveBeforeSwitch();
+  if (outcome === 'suspended') entry.suspend();
+  else session.forEach(controller => controller.abort());
+  expect(saveReadingProgress).toHaveBeenCalledTimes(1);
+  if (outcome === 'denied') first.reject(new ApiError(403, 'denied'));
+  else first.resolve({ ok: true });
+  await flushed;
+  expect(saveReadingProgress.mock.calls.map(([, progress]) => progress.chapter)).toEqual(outcome === 'denied' ? [1] : [1, 2]);
+});
+
+it('preserves a return to the previously saved position while leaving during a slow write', async () => {
+  const { entry, saveReadingProgress } = create(empty, { chapter: 1, cfi, position: 0 });
+  const first = Promise.withResolvers<{ ok: true }>();
+  saveReadingProgress.mockReturnValueOnce(first.promise);
+  entry.relocate(oldCfi, 1, 'page');
+  const saved = entry.flush();
+  entry.relocate(cfi, 0, 'page');
+  entry.suspend();
+  first.resolve({ ok: true });
+  await saved;
+  expect(saveReadingProgress.mock.calls.map(([, progress]) => progress.chapter)).toEqual([2, 1]);
+});
+
+it('discards a queued old anchor after a speech version conflict', async () => {
+  const { entry, saveReadingProgress, contentConflict } = create();
+  const first = Promise.withResolvers<{ ok: true }>();
+  saveReadingProgress.mockReturnValueOnce(first.promise);
+  entry.relocate(cfi, 0, 'speech');
+  const saved = entry.flush();
+  entry.relocate(oldCfi, 1, 'navigation');
+  first.reject(new ApiError(409, 'book content version changed'));
+  await saved;
+  expect(saveReadingProgress).toHaveBeenCalledTimes(1);
+  expect(contentConflict).toHaveBeenCalledOnce();
+  expect(entry.readingPosition?.cfi).toBeNull();
+});
 
 it('uses the live config to save native bookmarks and allowed preference changes immediately', async () => {
   const { service, saveReaderState, view } = create({ ...empty, preferences: { defaultFontSize: 21 } });

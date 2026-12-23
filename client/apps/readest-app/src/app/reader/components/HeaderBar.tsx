@@ -1,6 +1,8 @@
 import clsx from 'clsx';
 import { isPrivateReader } from '@/services/privateBookshelf/readerHost';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { ChevronDown, ChevronLeft } from 'lucide-react';
+import { useBookProgress } from '@/store/readerProgressStore';
 import { VscLibrary } from 'react-icons/vsc';
 import { MdOutlineMenu } from 'react-icons/md';
 
@@ -146,6 +148,8 @@ const HeaderBar: React.FC<HeaderBarProps> = ({
   const isHeaderVisible = hoveredBookKey === bookKey || isDropdownOpen;
   const isMobile = appService?.isMobile || window.innerWidth < 640;
   const forceMobileLayout = isForcedMobileLayout(appService?.isMobile);
+  const bookHeader = isPrivateReader && (forceMobileLayout || window.innerWidth < 640);
+  const section = useBookProgress(bookHeader ? bookKey : null)?.sectionLabel;
   const triggerHeight = viewSettings ? getHeaderTriggerHeight(gridInsets.top, viewSettings) : 0;
 
   useSpatialNavigation(headerRef, isHeaderVisible);
@@ -166,7 +170,7 @@ const HeaderBar: React.FC<HeaderBarProps> = ({
         window.innerWidth < 640 ? 'fixed z-20' : 'absolute',
       )}
       style={{
-        paddingTop: appService?.hasSafeAreaInset ? `${insets.top}px` : '0px',
+        paddingTop: !bookHeader && appService?.hasSafeAreaInset ? `${insets.top}px` : '0px',
       }}
     >
       {/*
@@ -198,7 +202,7 @@ const HeaderBar: React.FC<HeaderBarProps> = ({
           isHeaderVisible ? 'visible' : 'hidden',
         )}
         style={{
-          height: systemUIVisible ? `${Math.max(insets.top, statusBarHeight)}px` : '0px',
+          height: !bookHeader && systemUIVisible ? `${Math.max(insets.top, statusBarHeight)}px` : '0px',
         }}
       />
       <div
@@ -206,9 +210,10 @@ const HeaderBar: React.FC<HeaderBarProps> = ({
         role='banner'
         aria-label={_('Header Bar')}
         className={clsx(
-          `header-bar bg-base-100 absolute top-0 z-10 flex h-11 w-full items-center pr-4`,
+          'header-bar bg-base-100 absolute top-0 z-10 flex w-full items-center',
+          bookHeader ? 'border-base-300 h-14 border-b px-3' : 'h-11 pr-4',
           `shadow-xs transition-[opacity,margin-top] duration-300`,
-          trafficLightInHeader ? 'pl-20' : isSideBarVisible ? 'ps-4' : 'ps-4 sm:ps-1.5',
+          !bookHeader && (trafficLightInHeader ? 'pl-20' : isSideBarVisible ? 'ps-4' : 'ps-4 sm:ps-1.5'),
           appService?.hasRoundedWindow && 'rounded-window-top-right',
           !isSideBarVisible && appService?.hasRoundedWindow && 'rounded-window-top-left',
           isHoveredAnim && 'hover-bar-anim',
@@ -216,9 +221,14 @@ const HeaderBar: React.FC<HeaderBarProps> = ({
           isDropdownOpen && 'header-bar-pinned',
         )}
         style={{
-          marginTop: systemUIVisible
+          // Paint the iOS inset with the same box as the toolbar. Keep its
+          // controls below the inset without a second fixed layer or a gap.
+          ...(bookHeader ? {
+            paddingTop: 'env(safe-area-inset-top, 0px)',
+            height: 'calc(3.5rem + env(safe-area-inset-top, 0px))',
+          } : { marginTop: systemUIVisible
             ? `${Math.max(insets.top, statusBarHeight)}px`
-            : `${insets.top}px`,
+            : `${insets.top}px` }),
         }}
         onFocus={() => !appService?.isMobile && setHoveredBookKey(bookKey)}
         onPointerLeave={(e) => {
@@ -229,7 +239,10 @@ const HeaderBar: React.FC<HeaderBarProps> = ({
           }
         }}
       >
-        <div className='header-tools-start bg-base-100 sidebar-bookmark-toggler z-20 flex h-full min-w-0 items-center gap-x-4 pe-2 max-[350px]:gap-x-2'>
+        <div className={clsx(
+          'header-tools-start bg-base-100 sidebar-bookmark-toggler z-20 flex h-full min-w-0 items-center gap-x-4 max-[350px]:gap-x-2',
+          bookHeader ? 'w-11 shrink-0 justify-center' : 'pe-2',
+        )}>
           {/* h-full so this scroller spans the whole bar: `overflow-x-auto`
               also clips vertically, and shrink-wrapped to the 32px icons it
               cut the buttons' touch halos back down to 32px (#5401). */}
@@ -248,12 +261,12 @@ const HeaderBar: React.FC<HeaderBarProps> = ({
             )}
             <button
               title={_('Go to Library')}
-              className='btn btn-ghost flex h-8 min-h-8 w-8 p-0'
+              className={clsx('btn btn-ghost flex p-0', bookHeader ? 'h-11 w-11' : 'h-8 min-h-8 w-8')}
               onClick={onGoToLibrary}
             >
-              <VscLibrary size={iconSize18} className='fill-base-content' />
+              {bookHeader ? <ChevronLeft size={24} /> : <VscLibrary size={iconSize18} className='fill-base-content' />}
             </button>
-            <BookmarkToggler bookKey={bookKey} />
+            {!bookHeader && <BookmarkToggler bookKey={bookKey} />}
             {!isPrivateReader && <TranslationToggler bookKey={bookKey} />}
           </div>
           {!isPrivateReader && enableAnnotationQuickActions && (
@@ -299,7 +312,7 @@ const HeaderBar: React.FC<HeaderBarProps> = ({
           className={clsx(
             'header-title z-15 bg-base-100 pointer-events-none hidden flex-1 items-center justify-center sm:flex',
             !windowButtonVisible && 'absolute inset-0',
-            isHeaderCompact && '!hidden',
+            (isHeaderCompact || bookHeader) && '!hidden',
           )}
           {...getBookDataAttributes(bookTitle, bookData?.book?.metadata)}
         >
@@ -314,14 +327,25 @@ const HeaderBar: React.FC<HeaderBarProps> = ({
           </div>
         </div>
 
-        <div className='header-tools-end bg-base-100 z-20 ms-auto flex h-full min-w-max items-center gap-x-4 ps-2 max-[350px]:gap-x-2'>
-          <NotebookToggler bookKey={bookKey} />
+        <div className={clsx('header-tools-end bg-base-100 z-20 flex h-full items-center',
+          bookHeader ? 'min-w-0 flex-1' : 'ms-auto min-w-max gap-x-4 ps-2 max-[350px]:gap-x-2')}>
+          {!bookHeader && <NotebookToggler bookKey={bookKey} />}
           <Dropdown
-            label={_('View Options')}
-            containerClassName='h-8'
+            label={bookHeader ? [bookTitle, section, _('View Options')].filter(Boolean).join(' · ') : _('View Options')}
+            containerClassName={bookHeader ? 'min-w-0 flex-1 justify-center [&>div]:min-w-0' : 'h-8'}
             className='exclude-title-bar-mousedown dropdown-bottom dropdown-end'
-            buttonClassName='btn btn-ghost h-8 min-h-8 w-8 p-0 mt-0'
-            toggleButton={<MdOutlineMenu />}
+            buttonClassName={bookHeader
+              ? 'btn btn-ghost h-11 max-w-full flex-nowrap gap-1 px-1 text-[15px] font-semibold'
+              : 'btn btn-ghost h-8 min-h-8 w-8 p-0 mt-0'}
+            toggleButton={bookHeader ? (
+              <>
+                <span className='header-title flex min-w-0' {...getBookDataAttributes(bookTitle, bookData?.book?.metadata)}>
+                  <span className='truncate'>{bookTitle}</span>
+                  {section && <span className='max-w-[62%] shrink-0 truncate whitespace-pre'> · {section}</span>}
+                </span>
+                <ChevronDown size={14} className='shrink-0 opacity-60' aria-hidden />
+              </>
+            ) : <MdOutlineMenu />}
             onToggle={handleToggleDropdown}
           >
             <ViewMenu
@@ -329,6 +353,11 @@ const HeaderBar: React.FC<HeaderBarProps> = ({
               onShowMetaHashDialog={() => setIsMetaHashDialogOpen(true)}
             />
           </Dropdown>
+          {bookHeader && (
+            <div className='flex w-11 shrink-0 justify-center'>
+              <BookmarkToggler bookKey={bookKey} />
+            </div>
+          )}
           {isMetaHashDialogOpen && (
             <ModalPortal showOverlay={false}>
               <SyncInfoDialog
@@ -340,7 +369,7 @@ const HeaderBar: React.FC<HeaderBarProps> = ({
               />
             </ModalPortal>
           )}
-          {!(typeof window !== 'undefined' && window.__MOKE_EMBEDDED) && (
+          {!bookHeader && !(typeof window !== 'undefined' && window.__MOKE_EMBEDDED) && (
             <WindowButtons
               className='window-buttons flex items-center'
               headerRef={headerRef}

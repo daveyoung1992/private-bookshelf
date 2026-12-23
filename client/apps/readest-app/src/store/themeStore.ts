@@ -1,7 +1,7 @@
 import { create } from 'zustand';
 import { addPluginListener, type PluginListener } from '@tauri-apps/api/core';
 import { AppService } from '@/types/system';
-import { getThemeCode, ThemeCode } from '@/utils/style';
+import { getInitialThemeColor, getThemeCode, ThemeCode } from '@/utils/style';
 import {
   getSystemColorScheme,
   startAmbientLightUpdates,
@@ -64,14 +64,6 @@ const getInitialThemeMode = (): ThemeMode => {
     if (isValidThemeMode(stored)) return stored;
   }
   return 'auto';
-};
-
-const getInitialThemeColor = (): string => {
-  if (typeof window !== 'undefined' && localStorage) {
-    const defaultColor = window.__READEST_IS_EINK ? 'contrast' : 'default';
-    return localStorage.getItem('themeColor') || defaultColor;
-  }
-  return 'default';
 };
 
 const getInitialAmbientIsDarkMode = (systemIsDarkMode: boolean): boolean => {
@@ -204,7 +196,7 @@ export const useThemeStore = create<ThemeState>((set, get) => {
     updateAppTheme: (color) => {
       if (isWebAppPlatform()) {
         const { palette } = get().themeCode;
-        document.querySelector('meta[name="theme-color"]')?.setAttribute('content', palette[color]);
+        document.querySelector('meta[name="theme-color"]:not([data-pbs-theme])')?.setAttribute('content', palette[color]);
       }
     },
     saveCustomTheme: async (envConfig, settings, theme, isDelete) => {
@@ -255,15 +247,10 @@ export const useThemeStore = create<ThemeState>((set, get) => {
 export const loadDataTheme = () => {
   if (typeof localStorage === 'undefined' || typeof document === 'undefined') return;
 
-  const themeMode = localStorage.getItem('themeMode');
-  const themeColor = localStorage.getItem('themeColor');
-  if (themeMode && themeColor) {
-    const systemIsDarkMode = window.matchMedia('(prefers-color-scheme: dark)').matches;
-    const ambientIsDarkMode = getInitialAmbientIsDarkMode(systemIsDarkMode);
-    const mode = isValidThemeMode(themeMode) ? themeMode : 'auto';
-    const isDarkMode = resolveThemeIsDarkMode(mode, systemIsDarkMode, ambientIsDarkMode);
-    applyDataTheme(themeColor, isDarkMode);
-  }
+  const systemIsDarkMode = window.matchMedia('(prefers-color-scheme: dark)').matches;
+  const ambientIsDarkMode = getInitialAmbientIsDarkMode(systemIsDarkMode);
+  const isDarkMode = resolveThemeIsDarkMode(getInitialThemeMode(), systemIsDarkMode, ambientIsDarkMode);
+  applyDataTheme(getInitialThemeColor(), isDarkMode);
 };
 
 export const initSystemThemeListener = (appService: AppService) => {

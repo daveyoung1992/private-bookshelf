@@ -1,7 +1,7 @@
 import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Button, Menu, MenuButton, MenuItem, MenuItems } from '@headlessui/react';
-import { AudioLines, ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, CircleStop, Ellipsis, Moon, Pause, Play, StepForward } from 'lucide-react';
+import { ChevronLeft, ChevronsLeft, ChevronsRight, CircleStop, Ellipsis, Moon, Pause, Play, StepForward } from 'lucide-react';
 import { getBookHashFromKey } from '@/services/tts/TTSSessionManager';
 import { useBookProgress } from '@/store/readerProgressStore';
 import { useBookDataStore } from '@/store/bookDataStore';
@@ -13,6 +13,7 @@ import { usePlaybackInfo } from '@/app/reader/components/tts/usePlaybackInfo';
 import TTSPlayPauseButton from '@/app/reader/components/tts/TTSPlayPauseButton';
 import { useMiniPlayerPosition } from '@/app/reader/components/tts/useMiniPlayerPosition';
 import { useCountdownLabel } from '@/app/reader/components/tts/useCountdownLabel';
+import type { CSSProperties } from 'react';
 import type { Insets } from '@/types/misc';
 import { formatCompactTime } from '@/utils/time';
 import { ShelfBookCover, scopeShelfCover } from './ShelfBookCover';
@@ -23,6 +24,7 @@ import {
   nowPlaying, notifyPositionSave, PlaybackAway, publishPlayback, readingSessionGuard, playbackHost, playbackPortal, returnToReading, type NowPlaying,
 } from '@/services/privateBookshelf/playbackNavigation';
 import { bindNarration, cancelPreview } from '@/services/privateBookshelf/previewAudio';
+import styles from './Playback.module.css';
 
 type Transport = ReturnType<typeof useTTSControl>;
 type Props = { bookKey: string; tts: Transport; mounted: boolean; visible: boolean; gridInsets: Insets; expand: () => void; stop: () => void };
@@ -57,7 +59,8 @@ export function GlobalPlayback({ bookKey, tts, mounted, visible, gridInsets, exp
       style.removeProperty('--pbs-companion-viewport-height');
     };
   }, [away, entry, showIndicator]);
-  const [listeningIndex, setListeningIndex] = useState<number>();
+  const [listening, setListening] = useState<{ bookKey: string; index: number; fraction?: number }>();
+  const listeningIndex = listening?.bookKey === bookKey ? listening.index : undefined;
   const sectionIndex = listeningIndex ?? progress?.index;
   const chapterOrdinal = sectionIndex === undefined ? undefined : sectionIndex + 1;
   const matchingTitle = progress?.index === sectionIndex ? progress?.sectionLabel : undefined;
@@ -67,12 +70,14 @@ export function GlobalPlayback({ bookKey, tts, mounted, visible, gridInsets, exp
   controls.current = { tts, expand, stop };
   useEffect(() => {
     if (!showIndicator) {
-      setListeningIndex(undefined);
+      setListening(undefined);
       return;
     }
-    const update = ({ detail }: CustomEvent<{ bookKey: string; sectionIndex: number; kind: string }>) => {
+    const update = ({ detail }: CustomEvent<{ bookKey: string; sectionIndex: number; kind: string; chapterFraction?: number }>) => {
       if (detail.bookKey === bookKey && detail.kind === 'sentence' && detail.sectionIndex >= 0) {
-        setListeningIndex(detail.sectionIndex);
+        const fraction = detail.chapterFraction;
+        setListening(previous => previous?.bookKey === bookKey && previous.index === detail.sectionIndex && previous.fraction === fraction
+          ? previous : { bookKey, index: detail.sectionIndex, fraction });
       }
     };
     eventDispatcher.on('tts-position', update);
@@ -80,14 +85,34 @@ export function GlobalPlayback({ bookKey, tts, mounted, visible, gridInsets, exp
   }, [bookKey, showIndicator]);
   useEffect(() => {
     if (!entry || !showIndicator) return;
-    published.current = { bookId: entry.bookId, title: entry.book.title, chapter, chapterOrdinal, playing: isPlaying || isWaiting };
+    published.current = {
+      bookId: entry.bookId, title: entry.book.title,
+      chapter: listeningIndex == null ? '' : chapter,
+      chapterOrdinal: listeningIndex == null ? undefined : listeningIndex + 1,
+      chapterFraction: listeningIndex == null ? undefined : listening?.fraction,
+      playing: isPlaying || isWaiting,
+    };
     publishPlayback(published.current);
-  }, [entry, showIndicator, chapter, chapterOrdinal, isPlaying, isWaiting]);
+  }, [entry, showIndicator, chapter, listeningIndex, listening?.fraction, isPlaying, isWaiting]);
   useEffect(() => {
     if (!entry || !showIndicator) return;
     const onExpand = () => controls.current.expand();
     const onStop = () => { cancelPreview(); controls.current.stop(); };
+    const host = playbackHost();
+    const onToggle = (event: Event) => {
+      if ((event as CustomEvent<string>).detail !== entry.bookId || !entry.active || nowPlaying()?.bookId !== entry.bookId) return;
+      cancelPreview();
+      void controls.current.tts.handleTogglePlay();
+    };
     const focusReading = (event: Event) => {
+      const ordinal = (event as CustomEvent).detail?.chapter;
+      if (Number.isSafeInteger(ordinal) && ordinal > 0 && entry.active) {
+        const view = useReaderStore.getState().getView(bookKey);
+        if (view?.book.sections[ordinal - 1]) {
+          void view.goTo(ordinal - 1);
+          return;
+        }
+      }
       controls.current.tts.handleBackToCurrentTTSLocation();
       if (!(event as CustomEvent).detail?.toc) return;
       const { getConfig, setConfig } = useBookDataStore.getState();
@@ -107,37 +132,61 @@ export function GlobalPlayback({ bookKey, tts, mounted, visible, gridInsets, exp
     window.addEventListener('pbs:focus-reading', focusReading);
     window.addEventListener('pbs:expand', onExpand);
     window.addEventListener('pbs:replace', onStop);
+    host.addEventListener('pbs:toggle-playback', onToggle);
     return () => {
       unbind();
       window.removeEventListener('pbs:focus-reading', focusReading);
       window.removeEventListener('pbs:expand', onExpand);
       window.removeEventListener('pbs:replace', onStop);
+      host.removeEventListener('pbs:toggle-playback', onToggle);
       const snapshot = published.current;
       notifyPositionSave(() => entry.saveBeforeSwitch());
       if (!snapshot || snapshot !== nowPlaying()) return;
       if (snapshot === nowPlaying()) publishPlayback(null);
     };
   }, [entry, bookKey, showIndicator]);
-  if (!mounted || !entry || !showIndicator) return null;
-  return createPortal(
-    <PlaybackBar bookKey={bookKey} tts={tts} visible={visible} gridInsets={gridInsets}
-      expand={expand} stop={stop} entry={entry} chapter={chapter} />,
-    playbackPortal(away),
-  );
+  if (!entry) return null;
+  return createPortal(<>
+    <span hidden className={styles['palette']} />
+    {mounted && showIndicator && <PlaybackBar bookKey={bookKey} tts={tts} visible={visible} gridInsets={gridInsets}
+      expand={expand} stop={stop} entry={entry} chapter={chapter} spokenFraction={listening?.bookKey === bookKey ? listening.fraction : undefined} />}
+  </>, playbackPortal(away));
 }
 
-type BarProps = Omit<Props, 'mounted'> & { entry: PrivateReaderBook; chapter: string };
+type BarProps = Omit<Props, 'mounted'> & { entry: PrivateReaderBook; chapter: string; spokenFraction?: number };
+type DockOrigin = { x: number; y: number; width: number; height: number; color: string };
 
-function PlaybackBar({ bookKey, tts, entry, chapter, visible, gridInsets, expand, stop }: BarProps) {
+function PlaybackBar({ bookKey, tts, entry, chapter, spokenFraction, visible, gridInsets, expand, stop }: BarProps) {
   const away = useContext(PlaybackAway);
   const [collapsed, setCollapsed] = useState(false);
+  const [dockOrigin, setDockOrigin] = useState<DockOrigin>();
   const bar = useRef<HTMLElement>(null);
+  useLayoutEffect(() => {
+    const player = bar.current;
+    const host = player?.ownerDocument.defaultView;
+    if (collapsed || !dockOrigin || !player?.animate || !host || host.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return;
+    const rect = player.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    const style = host.getComputedStyle(player);
+    // Preserve the companion's resting translateY(-100%) while expanding
+    // from the released ball into the actual layout of the transport.
+    const resting = style.transform === 'none' ? '' : style.transform;
+    const { x, y, width, height, color } = dockOrigin;
+    const animation = player.animate([
+      { transform: `translate(${x - rect.left}px, ${y - rect.top}px) ${resting} scale(${width / rect.width}, ${height / rect.height})`,
+        borderRadius: '50%', backgroundColor: color },
+      { transform: style.transform, borderRadius: style.borderRadius, backgroundColor: style.backgroundColor },
+    ], { duration: 360, easing: 'cubic-bezier(.22,.9,.3,1)' });
+    return () => animation.cancel();
+  }, [collapsed, dockOrigin]);
   useLayoutEffect(() => {
     const dock = bar.current;
     if (!away || !dock) return;
     const style = dock.ownerDocument.documentElement.style;
     const measure = () => {
-      style.setProperty('--pbs-companion-dock-height', `${dock.getBoundingClientRect().height}px`);
+      const height = `${dock.offsetHeight}px`;
+      style.setProperty('--pbs-companion-dock-height', height);
+      style.setProperty('--pbs-player-height', height);
     };
     measure();
     const observer = new ResizeObserver(measure);
@@ -145,6 +194,7 @@ function PlaybackBar({ bookKey, tts, entry, chapter, visible, gridInsets, expand
     return () => {
       observer.disconnect();
       style.removeProperty('--pbs-companion-dock-height');
+      style.removeProperty('--pbs-player-height');
     };
   }, [away, collapsed]);
   const { bottomOffset, safeAreaMargin } = useMiniPlayerPosition(bookKey, gridInsets);
@@ -160,31 +210,47 @@ function PlaybackBar({ bookKey, tts, entry, chapter, visible, gridInsets, expand
   const [focused, setFocused] = useState(false);
   const timer = useCountdownLabel(tts.timeoutTimestamp);
   const config = useReaderStore(state => state.getViewSettings(bookKey));
-  const { ready, position, total, measuredFraction } = usePlaybackInfo({
+  const { ready, stale, position, total, measuredFraction, sessionId } = usePlaybackInfo({
     bookKey, isEink: !!config?.isEink, onGetPlaybackInfo: tts.handleGetPlaybackInfo,
   });
-  const hasTime = ready && total > 0 && tts.ttsClientsInited && tts.handleSupportsPlaybackInfo();
+  const hasTime = ready && !stale && total > 0 && tts.ttsClientsInited && tts.handleSupportsPlaybackInfo();
   const fraction = hasTime ? Math.min(1, Math.max(0, position / total)) : 0;
   const remaining = hasTime ? Math.max(0, total - position) : tts.chapterRemainingSec;
   const state = isWaiting ? '缓冲中' : !isPlaying ? '已暂停' : '';
   // Progress and remaining time live only in this subtitle — no duplicate
   // status row elsewhere.
   const remainingLabel = remaining !== null && !tts.playbackFailure && !tts.castPreparationStatus
-    ? `${hasTime ? '剩余 ' : '约剩 '}${formatCompactTime(remaining)}` : '';
+    ? `${hasTime && sessionId !== undefined ? '还剩 ' : '约剩 '}${formatCompactTime(remaining)}` : '';
+  const progressLabel = hasTime ? `本章 ${sessionId === undefined ? '约 ' : ''}${Math.round(fraction * 100)}%` : '';
   const caption = tts.playbackFailure || tts.castPreparationStatus
-    || [state, chapter, remainingLabel].filter(Boolean).join(' · ');
+    || [state, progressLabel || chapter, remainingLabel].filter(Boolean).join(' · ');
   const title = entry.book.title;
   const command = (action: () => void) => { cancelPreview(); action(); };
   const icon = 'btn btn-circle btn-ghost pbs-icon';
   const toggle = tts.castPreparationStatus ? '取消准备' : isPlaying || isWaiting ? '暂停朗读' : '继续朗读';
   if (collapsed) {
-    return <FloatingBall isPlaying={isPlaying} isWaiting={isWaiting} label={toggle}
-      onToggle={() => command(tts.handleTogglePlay)} onDock={() => setCollapsed(false)} />;
+    const restore = (origin?: DockOrigin) => {
+      // Keep the remounted bar out of its inert state until focus lands.
+      setDockOrigin(origin);
+      setFocused(true);
+      setCollapsed(false);
+    };
+    return <>
+      <FloatingBall fraction={hasTime ? fraction : spokenFraction} exact={hasTime && sessionId !== undefined}
+        host={playbackPortal(away).ownerDocument.defaultView ?? window} readerBottom={away ? undefined : bottomOffset + safeAreaMargin}
+        isPlaying={isPlaying} isWaiting={isWaiting} label={toggle} onToggle={() => command(tts.handleTogglePlay)} onDock={restore} />
+      <Button type='button' className='sr-only focus:not-sr-only pbs-restore-player'
+        onClick={() => restore()} onKeyDown={event => {
+          if (event.key === 'Escape') { event.stopPropagation(); restore(); }
+        }}>
+        恢复播放器
+      </Button>
+    </>;
   }
   return <Menu as='div'>
     {({ open }) => (
-      <section ref={bar} aria-label='正在收听' data-testid='global-player' className='pbs-player'
-        data-reading={!away || undefined}
+      <section ref={bar} aria-label='正在收听' data-testid='global-player' className={`pbs-player ${styles['player']}`}
+        data-reading={!away || undefined} data-docking={!!dockOrigin || undefined}
         inert={!(visible || focused || open)}
         onFocusCapture={() => setFocused(true)}
         onBlurCapture={event => {
@@ -201,79 +267,244 @@ function PlaybackBar({ bookKey, tts, entry, chapter, visible, gridInsets, expand
         </button>
         <button type='button' className={icon + ' pbs-wide'} aria-label='上一段' onClick={() => command(() => tts.handleBackward(false))}><ChevronsLeft /></button>
         <button type='button' className={icon + ' pbs-wide'} aria-label='上一句' onClick={() => command(() => tts.handleBackward(true))}><ChevronLeft /></button>
-        <TTSPlayPauseButton bookshelf iconSize={21} className={icon + ' pbs-toggle'} label={toggle}
-          isPlaying={isPlaying} isWaiting={isWaiting} onTogglePlay={() => command(tts.handleTogglePlay)} />
         <button type='button' className={icon} aria-label='下一句' onClick={() => command(() => tts.handleForward(true))}>
-          <StepForward className='pbs-narrow' size={20} /><ChevronRight className='pbs-wide' />
+          <StepForward size={20} fill='currentColor' />
         </button>
         <button type='button' className={icon + ' pbs-wide'} aria-label='下一段' onClick={() => command(() => tts.handleForward(false))}><ChevronsRight /></button>
-        <div className='pbs-wide pbs-clock'>
-          {hasTime && <progress aria-label='本章进度' value={position} max={total} />}
-          <span>{hasTime ? '整章播放' : '逐段播放'}</span>
-          {remaining !== null && <span>{hasTime ? '剩余 ' : '约剩 '}{formatCompactTime(remaining)}</span>}
-        </div>
-        {timer && <span className='pbs-timer' aria-label={'定时剩余 ' + timer}><Moon size={14} />{timer}</span>}
-        <button type='button' className='btn btn-ghost pbs-wide' onClick={expand}><AudioLines size={18} />播放设置</button>
-        <button type='button' className='btn btn-ghost pbs-wide' onClick={() => returnToReading()}>回到原文</button>
-        <Button type='button' className={icon} aria-label='收起播放器' onClick={() => { setFocused(false); setCollapsed(true); }}>
-          <ChevronsRight />
+        {timer && <span className='pbs-timer pbs-wide' aria-label={'定时剩余 ' + timer}><Moon size={14} />{timer}</span>}
+        <TTSPlayPauseButton bookshelf iconSize={20} className={icon + ' pbs-toggle'} label={toggle}
+          isPlaying={isPlaying} isWaiting={isWaiting} onTogglePlay={() => command(tts.handleTogglePlay)} />
+        <MenuButton aria-label='更多播放操作' className={icon}><Ellipsis size={20} /></MenuButton>
+        <Button type='button' className={`${icon} ${styles['collapse']}`} autoFocus={focused} aria-label='收起播放器' onClick={() => { setDockOrigin(undefined); setFocused(false); setCollapsed(true); }}>
+          <ChevronsRight size={22} />
         </Button>
-        <MenuButton aria-label='更多播放操作' className={icon}><Ellipsis /></MenuButton>
-        <MenuItems anchor='top end' className='pbs-play-menu z-[300] mb-2 grid w-56 rounded-2xl border p-2 shadow-xl'>
+        <MenuItems anchor='top end' className={`pbs-play-menu ${styles['menu']} z-[300] mb-2 grid w-56 rounded-2xl border p-2 shadow-xl`}>
           <div className='px-3 py-2 text-xs tabular-nums' role='presentation'>
             {hasTime ? '整章播放' : '逐段播放'}
-            {remaining !== null && (hasTime ? ' · 剩余 ' : ' · 预计剩余 ') + formatCompactTime(remaining)}
+            {remainingLabel && ` · ${remainingLabel}`}
+            {timer && ` · 定时 ${timer}`}
           </div>
           <MenuItem><button type='button' className='btn btn-ghost justify-start' onClick={() => returnToReading()}>回到正在朗读的位置</button></MenuItem>
           <MenuItem><button type='button' className='btn btn-ghost justify-start' onClick={() => returnToReading(true)}>打开原书目录</button></MenuItem>
           <MenuItem><button type='button' className='btn btn-ghost justify-start' onClick={() => command(() => tts.handleBackward(true))}>上一句</button></MenuItem>
+          <MenuItem><button type='button' className='btn btn-ghost justify-start' onClick={() => command(() => tts.handleBackward(false))}>上一段</button></MenuItem>
+          <MenuItem><button type='button' className='btn btn-ghost justify-start' onClick={() => command(() => tts.handleForward(false))}>下一段</button></MenuItem>
           <MenuItem><button type='button' className='btn btn-ghost justify-start' onClick={expand}>音色、语速与定时</button></MenuItem>
           <MenuItem><button type='button' className='btn btn-ghost text-error justify-start' onClick={() => command(stop)}><CircleStop size={18} />停止朗读</button></MenuItem>
         </MenuItems>
-        {hasTime && <span className='pbs-narrow pbs-timeline' aria-hidden='true'>
-          <span style={{ width: Math.max(fraction, Math.min(measuredFraction, 1)) * 100 + '%' }} />
-          <span style={{ width: fraction * 100 + '%' }} />
-        </span>}
+        <span className={`pbs-timeline ${styles['timeline']}`} aria-hidden='true'>
+          {hasTime && <>
+            <span style={{ width: Math.max(fraction, Math.min(measuredFraction, 1)) * 100 + '%' }} />
+            <span style={{ width: fraction * 100 + '%' }} />
+          </>}
+        </span>
       </section>
     )}
   </Menu>;
 }
 
 /**
- * Collapsed player: one round button only. Tap toggles play/pause (never
+ * Floating ball gestures. Tap toggles play/pause (never
  * expands). Dragging out makes a full ball anywhere; releasing near either
  * side edge snaps to a hemisphere; dragging to the bottom returns to Dock.
  */
-function FloatingBall({ isPlaying, isWaiting, label, onToggle, onDock }: {
-  isPlaying: boolean; isWaiting: boolean; label: string;
-  onToggle: () => void; onDock: () => void;
+const BALL_SIZE = 56;
+const BALL_EXPOSED = 32;
+const RING_RADIUS = 25;
+const DOCK_APPROACH = 32;
+type Point = { x: number; y: number };
+type BallViewport = { left: number; right: number; top: number; bottom: number; minX: number; maxX: number; clipLeft: number; clipRight: number };
+
+function ballViewport(host: Window, bounds?: HTMLElement) {
+  const visual = host.visualViewport;
+  const left = visual?.offsetLeft ?? 0;
+  const top = visual?.offsetTop ?? 0;
+  const right = left + (visual?.width ?? host.innerWidth);
+  const bottom = top + (visual?.height ?? host.innerHeight);
+  // The fixed bounds resolve env(safe-area-inset-*) in the portal document.
+  bounds?.style.setProperty('--viewport-left', `${left}px`);
+  bounds?.style.setProperty('--viewport-top', `${top}px`);
+  bounds?.style.setProperty('--viewport-right', `${host.innerWidth - right}px`);
+  bounds?.style.setProperty('--viewport-bottom', `${host.innerHeight - bottom}px`);
+  const safe = bounds?.getBoundingClientRect();
+  const safeLeft = safe?.width ? safe.left : left;
+  const safeRight = safe?.width ? safe.right : right;
+  return {
+    left: safeLeft, right: safeRight, top: safe?.height ? safe.top : top, bottom: safe?.height ? safe.bottom : bottom,
+    clipLeft: left, clipRight: right,
+    // A landscape cutout can occupy a side edge. Keep the whole button in
+    // the safe area at that edge, with hemispheres where clipping is safe.
+    minX: safeLeft > left ? safeLeft : left - (BALL_SIZE - BALL_EXPOSED),
+    maxX: safeRight < right ? safeRight - BALL_SIZE : right - BALL_EXPOSED,
+  };
+}
+function clampBall({ x, y }: Point, viewport: BallViewport): Point {
+  return {
+    x: Math.min(Math.max(x, viewport.minX), viewport.maxX),
+    y: Math.max(viewport.top + 8, Math.min(y, viewport.bottom - BALL_SIZE - 8)),
+  };
+}
+
+function FloatingBall({ host, readerBottom, isPlaying, isWaiting, label, fraction, exact, onToggle, onDock }: {
+  fraction?: number; exact: boolean;
+  host: Window; readerBottom?: number; isPlaying: boolean; isWaiting: boolean; label: string;
+  onToggle: () => void; onDock: (origin?: DockOrigin) => void;
 }) {
-  const size = 56;
-  const [pos, setPos] = useState(() => ({
-    x: typeof window === 'undefined' ? 0 : window.innerWidth - size / 2 - 4,
-    y: typeof window === 'undefined' ? 0 : window.innerHeight - 190,
-  }));
-  const drag = useRef<{ id: number; dx: number; dy: number; moved: boolean } | null>(null);
+  const size = BALL_SIZE;
+  const bounds = useRef<HTMLDivElement>(null);
+  const [viewport, setViewport] = useState(() => ballViewport(host));
+  const viewportRef = useRef(viewport);
+  const [pos, setPos] = useState(() => clampBall({ x: viewport.maxX, y: viewport.bottom - 148 }, viewport));
+  const [preview, setPreview] = useState<{ top: number; proximity: number; armed: boolean }>();
+  const dragging = !!preview;
+  const button = useRef<HTMLButtonElement>(null);
+  type Contact = Pick<Touch, 'clientX' | 'clientY'>;
+  type Drag = {
+    pointerId?: number; touchId?: number; dx: number; dy: number; startX: number; startY: number;
+    origin: Point; moved: boolean; stopWatching?: () => void;
+  };
+  const drag = useRef<Drag | null>(null);
   const suppressClick = useRef(false);
-  useEffect(() => {
-    const resize = () => setPos(({ x, y }) => ({
-      x: Math.min(x, window.innerWidth - size / 2 - 4),
-      y: Math.min(y, window.innerHeight - size - 8),
-    }));
-    window.addEventListener('resize', resize);
-    return () => window.removeEventListener('resize', resize);
-  }, []);
-  const clamp = (x: number, y: number) => ({
-    x: Math.min(Math.max(x, -size / 2 + 24), window.innerWidth - 24),
-    y: Math.min(Math.max(y, 8), window.innerHeight - size - 8),
-  });
-  // In hemisphere state only ~32px shows; shift the icon into that exposed
-  // strip so it is never clipped by the screen edge.
-  const viewportWidth = typeof window === 'undefined' ? 0 : window.innerWidth;
-  const iconShift = pos.x < 0 ? 12 : viewportWidth && pos.x + size > viewportWidth ? -12 : 0;
+  function beginDrag(target: HTMLElement, { clientX, clientY }: Contact, origin: Point, pointerId?: number): Drag {
+    // A previous snap may still be animating when the ball is grabbed.
+    const { left, top } = target.getBoundingClientRect();
+    suppressClick.current = false;
+    drag.current = { pointerId, dx: clientX - left, dy: clientY - top, startX: clientX, startY: clientY, origin, moved: false };
+    return drag.current;
+  }
+  function clearDrag() {
+    drag.current?.stopWatching?.();
+    drag.current = null;
+    setPreview(undefined);
+  }
+  useLayoutEffect(() => {
+    const resize = () => {
+      const previous = viewportRef.current;
+      const next = ballViewport(host, bounds.current ?? undefined);
+      const origin = drag.current?.origin;
+      if (drag.current) {
+        clearDrag();
+        suppressClick.current = true;
+      }
+      viewportRef.current = next;
+      setViewport(next);
+      setPos(current => {
+        const { x, y } = origin ?? current;
+        return clampBall({ x: x === previous.minX ? next.minX : x === previous.maxX ? next.maxX : x, y }, next);
+      });
+    };
+    resize();
+    host.addEventListener('resize', resize);
+    host.visualViewport?.addEventListener('resize', resize);
+    host.visualViewport?.addEventListener('scroll', resize);
+    return () => {
+      drag.current?.stopWatching?.();
+      host.removeEventListener('resize', resize);
+      host.visualViewport?.removeEventListener('resize', resize);
+      host.visualViewport?.removeEventListener('scroll', resize);
+    };
+  }, [host]);
+  const dockPreview = (y: number) => {
+    let dockTop = readerBottom === undefined ? viewport.bottom : Math.min(viewport.bottom, host.innerHeight - readerBottom);
+    const selector = readerBottom === undefined ? '.pbs-dockbar:not(.pbs-reading-tools), .pbs-admin-bottom' : '.pbs-reading-tools';
+    for (const dock of host.document.querySelectorAll<HTMLElement>(selector)) {
+      const rect = dock.getBoundingClientRect();
+      const style = host.getComputedStyle(dock);
+      if (!rect.height || !rect.width || rect.top >= viewport.bottom || rect.bottom <= viewport.top ||
+          dock.closest('[inert], [aria-hidden="true"]') || style.visibility === 'hidden' || style.pointerEvents === 'none') continue;
+      dockTop = Math.min(dockTop, rect.top);
+    }
+    // The displayed target itself accepts a drop, as does the tab bar below it.
+    const activation = Math.max(viewport.top, dockTop - 72);
+    const center = y + size / 2;
+    return {
+      top: activation - viewport.top,
+      proximity: Math.min(1, Math.max(0, (center - activation + DOCK_APPROACH) / DOCK_APPROACH)),
+      armed: center >= activation,
+    };
+  };
+  function cancelDrag() {
+    const active = drag.current;
+    if (!active) return;
+    clearDrag();
+    setPos(active.origin);
+    suppressClick.current = true;
+  }
+  const edge = pos.x < viewport.clipLeft ? 'left' : pos.x + size > viewport.clipRight ? 'right' : undefined;
+  useLayoutEffect(() => {
+    const ball = button.current;
+    if (!ball || edge !== 'left') return;
+    // iOS decides whether to navigate back at touchstart. React delegates it passively.
+    const start = (event: TouchEvent) => {
+      if (event.touches.length !== 1) return cancelDrag();
+      const touch = event.touches[0];
+      if (!touch || drag.current?.moved || !event.cancelable || event.defaultPrevented) return;
+      event.preventDefault();
+      // Reuse the primary pointer when available. Both streams finish the same drag.
+      const active = drag.current ?? beginDrag(ball, touch, pos);
+      active.touchId = touch.identifier;
+      // A second finger can land outside the button, including in a portal's document.
+      const doc = ball.ownerDocument;
+      doc.addEventListener('touchstart', cancelDrag, { capture: true, passive: true });
+      active.stopWatching = () => doc.removeEventListener('touchstart', cancelDrag, true);
+    };
+    ball.addEventListener('touchstart', start, { passive: false });
+    return () => ball.removeEventListener('touchstart', start);
+  }, [edge, pos]);
+  const isTap = (active: Drag, point: Contact) => !active.moved &&
+    Math.hypot(point.clientX - active.startX, point.clientY - active.startY) <= 6;
+  const moveDrag = (point: Contact) => {
+    const active = drag.current;
+    if (!active || isTap(active, point)) return;
+    const { clientX, clientY } = point;
+    active.moved = true;
+    const next = clampBall({ x: clientX - active.dx, y: clientY - active.dy }, viewport);
+    setPos(next);
+    setPreview(dockPreview(next.y));
+  };
+  const releaseDrag = (point: Contact, target: HTMLElement) => {
+    const active = drag.current;
+    if (!active) return;
+    clearDrag();
+    const tap = isTap(active, point);
+    // A cancelled touchstart can suppress the browser's click. Handle that tap once here.
+    if (tap && active.touchId === undefined) return;
+    suppressClick.current = true;
+    if (tap) return onToggle();
+    const next = clampBall({ x: point.clientX - active.dx, y: point.clientY - active.dy }, viewport);
+    if (dockPreview(next.y).armed) {
+      const width = size * 1.16;
+      const height = size * .92;
+      onDock({ x: next.x + (size - width) / 2, y: next.y + (size - height) / 2, width, height,
+        color: host.getComputedStyle(target).backgroundColor });
+      return;
+    }
+    // Snap to a hemisphere at the nearer edge, stay a ball in between.
+    if (next.x < viewport.left + 28) next.x = viewport.minX;
+    else if (next.x > viewport.right - size - 28) next.x = viewport.maxX;
+    setPos(next);
+  };
+  const clipped = Math.max(0, viewport.clipLeft - pos.x, pos.x + size - viewport.clipRight);
+  // Interpolate the icon as the exposed part grows or shrinks during a drag.
+  const iconShift = edge === 'left' ? clipped / 2 : -clipped / 2;
+  const iconSize = 24 - Math.min(24, clipped) / 4;
+  const played = fraction != null && Number.isFinite(fraction) ? Math.min(1, Math.max(0, fraction)) : null;
+  // The exposed width exceeds a half circle. Start at the actual top intersection
+  // of the ring and the screen edge, and finish at the bottom intersection.
+  const cut = (clipped - size / 2) / RING_RADIUS;
+  const halfAngle = cut > -1 ? Math.acos(Math.min(1, cut)) : Math.PI;
+  const arc = halfAngle / Math.PI;
+  const rotation = arc < 1 ? -halfAngle * 180 / Math.PI : -90;
+  const description = played == null ? '' : `本章${exact ? '' : '约'}${Math.round(played * 100)}%，`;
   return (
-    <Button type='button' className='pbs-ball' autoFocus aria-description='拖到底部或按 Escape 恢复播放器' data-testid='pbs-floating-ball' aria-label={label}
-      style={{ left: pos.x, top: pos.y }}
+    <>
+    <div ref={bounds} className={styles['ballBounds']} aria-hidden='true'>
+      {preview && <div className={styles['dockPreview']} data-testid='pbs-dock-preview'
+        data-near={preview.proximity > 0 || undefined} data-armed={preview.armed || undefined} style={{ top: preview.top }} />}
+    </div>
+    <Button ref={button} type='button' className={`pbs-ball ${styles['ball']}`} autoFocus aria-description={description + '下一项可恢复播放器，也可拖到底部或按 Escape'} data-testid='pbs-floating-ball' aria-label={label}
+      data-edge={edge} data-dragging={dragging || undefined}
+      style={{ left: pos.x, top: pos.y, '--dock-proximity': preview?.proximity ?? 0 } as CSSProperties}
       onClick={event => {
         if (!event.detail || !suppressClick.current) onToggle();
         suppressClick.current = false;
@@ -282,37 +513,36 @@ function FloatingBall({ isPlaying, isWaiting, label, onToggle, onDock }: {
         if (event.key === 'Escape') { event.stopPropagation(); onDock(); }
       }}
       onPointerDown={event => {
-        if (!event.isPrimary || event.button !== 0) return;
-        suppressClick.current = false;
-        drag.current = { id: event.pointerId, dx: event.clientX - pos.x, dy: event.clientY - pos.y, moved: false };
+        if (!event.isPrimary || event.button !== 0 || drag.current) return;
+        beginDrag(event.currentTarget, event, pos, event.pointerId);
         event.currentTarget.setPointerCapture(event.pointerId);
       }}
-      onPointerMove={event => {
+      onPointerMove={event => { if (drag.current?.pointerId === event.pointerId) moveDrag(event); }}
+      onPointerUp={event => { if (drag.current?.pointerId === event.pointerId) releaseDrag(event, event.currentTarget); }}
+      onPointerCancel={event => { if (drag.current?.pointerId === event.pointerId) cancelDrag(); }}
+      onLostPointerCapture={event => { if (drag.current?.pointerId === event.pointerId) cancelDrag(); }}
+      onTouchMove={event => {
         const active = drag.current;
-        if (!active || active.id !== event.pointerId) return;
-        const next = clamp(event.clientX - active.dx, event.clientY - active.dy);
-        if (Math.abs(next.x - pos.x) + Math.abs(next.y - pos.y) > 6) active.moved = true;
-        if (active.moved) setPos(next);
+        if (active?.touchId === undefined || active.pointerId !== undefined) return;
+        const touch = Array.from(event.changedTouches).find(t => t.identifier === active.touchId);
+        if (touch) moveDrag(touch);
       }}
-      onPointerUp={event => {
-        const active = drag.current;
-        if (!active || active.id !== event.pointerId) return;
-        drag.current = null;
-        if (!active.moved) return;
-        suppressClick.current = true;
-        if (event.clientY > window.innerHeight - 96) { onDock(); return; }
-        // Snap to a hemisphere at the nearer edge, stay a ball in between.
-        if (pos.x < 28) setPos({ x: -size / 2 + 4, y: pos.y });
-        else if (pos.x > window.innerWidth - size - 28) setPos({ x: window.innerWidth - size / 2 - 4, y: pos.y });
+      onTouchEnd={event => {
+        const id = drag.current?.touchId;
+        if (id === undefined) return;
+        const touch = Array.from(event.changedTouches).find(t => t.identifier === id);
+        if (touch) releaseDrag(touch, event.currentTarget);
       }}
-      onPointerCancel={event => {
-        if (drag.current?.id !== event.pointerId) return;
-        drag.current = null;
-        suppressClick.current = true;
-      }}>
-      <span className='pbs-ball-icon' style={{ transform: `translateX(${iconShift}px)` }}>
-        {isPlaying || isWaiting ? <Pause size={24} /> : <Play size={24} />}
+      onTouchCancel={() => { if (drag.current?.touchId !== undefined) cancelDrag(); }}>
+      <svg className={styles['ring']} viewBox='0 0 56 56' aria-hidden='true' fill='none' stroke='currentColor' strokeWidth='2.5'>
+        <circle cx='28' cy='28' r={RING_RADIUS} opacity='.3' />
+        {played != null && <circle key={edge ?? 'full'} cx='28' cy='28' r={RING_RADIUS} pathLength='1' transform={`rotate(${rotation} 28 28)`}
+          strokeLinecap={played ? 'round' : 'butt'} strokeDasharray={`${arc * played} 1`} />}
+      </svg>
+      <span className='pbs-ball-icon' aria-hidden='true' style={{ transform: `translateX(${iconShift}px)` }}>
+        {isPlaying || isWaiting ? <Pause size={iconSize} /> : <Play size={iconSize} />}
       </span>
     </Button>
+    </>
   );
 }

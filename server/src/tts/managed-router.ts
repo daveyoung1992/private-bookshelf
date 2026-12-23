@@ -4,6 +4,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { withImmediateTransaction } from '../db.ts';
 import type { ProviderVoice } from '../types.ts';
 import { TTS_STREAM_FORMAT } from './formats.ts';
+import { FAILURE_DETAILS } from './transport.ts';
 import { TtsProviderError, type SynthesisRequest, type SynthesisResult, type SynthesisStreamResult } from './provider.ts';
 import {
   quotaAllows, quotaTime, TtsQuota, TTS_RESERVATION_MS, MAX_DISPATCHES_PER_TARGET,
@@ -681,9 +682,12 @@ export class ManagedTtsRouter<Account extends ManagedRoutingAccount = ManagedRou
       ? now + LIVE_RECOVERY_MS : retryTime(error, candidate.quota, now);
     withImmediateTransaction(this.#db, () => {
       this.#quota.finish(candidate.attemptId, uncertain ? 'uncertain' : 'rejected', error.code, now);
-      // Persist only the normalized failure category and numeric HTTP status, never provider bodies.
-      this.#db.prepare(`UPDATE managed_tts_attempts SET upstream_status=?, failure_scope=?
-        WHERE id=? AND status IN ('uncertain','rejected')`).run(error.status ?? null, error.scope, candidate.attemptId);
+      // Only fixed categories, never exception messages, upstream headers or response bodies.
+      const detail = error.detail && FAILURE_DETAILS.includes(error.detail) ? error.detail
+        : error.code === 'timeout' ? 'timeout' : error.status && error.status >= 400 ? 'http'
+        : error.scope === 'network' ? 'network' : null;
+      this.#db.prepare(`UPDATE managed_tts_attempts SET upstream_status=?, failure_scope=?, failure_detail=?
+        WHERE id=? AND status IN ('uncertain','rejected')`).run(error.status ?? null, error.scope, detail, candidate.attemptId);
       if (scopedHold) {
         this.#quota.holdScoped(scopedHold.scope, scopedHold.key, error.code, now, retryAtTime);
       } else if (accountHold) {
@@ -695,7 +699,7 @@ export class ManagedTtsRouter<Account extends ManagedRoutingAccount = ManagedRou
     const retryAt = iso(retryAtTime) ?? (error.retryAt && quotaTime(error.retryAt) !== null && quotaTime(error.retryAt)! > now
       ? error.retryAt : undefined);
     return new TtsProviderError(error.code, {
-      uncertain, delivery: error.delivery, scope: error.scope, status: error.status,
+      uncertain, delivery: error.delivery, scope: error.scope, status: error.status, detail: error.detail,
       retryAt, retryAfter: error.retryAfter,
     });
   }

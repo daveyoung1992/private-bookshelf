@@ -2,6 +2,7 @@ import { Button, Input, Select } from '@headlessui/react';
 import { useCallback, useState } from 'react';
 import type { AiUsageCall, PrivateBookshelfApi, TtsAccount, TtsUsageAttempt } from '@/services/privateBookshelf';
 import { AiFeedback, aiReason, useAiRead } from './AdminAiState';
+import { taskReason } from './AdminAudioUi';
 import { quantity, utcTime } from './AdminProviderUsage';
 import { ProviderPage, ProviderPanel, ProviderRow, decodeProviderId, usageHref } from './AdminProviderUi';
 import { ttsProviderLabel } from './AdminTtsAccountEditor';
@@ -78,17 +79,64 @@ function voiceName(attempt: TtsUsageAttempt, account?: TtsAccount) {
   return account?.voices.find((voice) => voice.id === attempt.voice_id)?.label ?? attempt.voice_id;
 }
 
+const synthesisFailureScopes: Readonly<Record<string, string>> = {
+  input: '输入内容或请求参数',
+  voice: '音色',
+  model: '合成模型',
+  account: '供应商账号',
+  provider: '语音供应商',
+  network: '网络连接',
+  storage: '音频存储',
+};
+
+const synthesisFailureDetails: Readonly<Record<string, string>> = {
+  media_type: '响应的媒体类型不符合要求',
+  empty: '响应内容为空',
+  too_large: '响应内容超过大小限制',
+  text_response: '供应商返回了文本内容',
+  wave_header: 'WAV 音频文件头无效',
+  riff_size: 'WAV 文件声明的长度与实际长度不符',
+  format: '音频格式不符合要求',
+  sample_rate: '音频采样率不符合要求',
+  byte_rate: '音频字节率不符合要求',
+  chunk_size: 'WAV 数据块长度异常',
+  pcm_data: 'PCM 音频数据无效',
+  missing_data: 'WAV 文件缺少音频数据',
+  json: 'JSON 响应格式无效',
+  base64: 'Base64 音频数据无效',
+  encoding: '音频编码不符合要求',
+  container: '音频容器格式不符合要求',
+  dns: '域名解析失败',
+  connect: '无法建立网络连接',
+  tls: 'TLS 安全连接失败',
+  timeout: '请求超时',
+  connection_reset: '网络连接被重置',
+  network: '网络通信失败',
+  body_read: '读取响应内容失败',
+  http: 'HTTP 响应状态异常',
+};
+
+function synthesisDiagnostic(value: string | null | undefined, labels: Readonly<Record<string, string>>) {
+  if (!value) return '—';
+  return Object.hasOwn(labels, value) ? labels[value]! : value;
+}
+
 function SynthesisDetails({ row, account, book, group, back }: {
   row: TtsUsageAttempt; account?: TtsAccount; book: string; group?: string; back: string;
 }) {
   return <CallDetails back={back} status={statuses[row.status]} warning={row.status === 'uncertain' || row.status === 'rejected'}
-    error={row.error} href={account && usageHref('tts', account.id)} fields={[
+    href={account && usageHref('tts', account.id)} fields={[
       ['请求编号', row.id], ['请求时间（UTC）', utcTime(row.started_at)], ['书籍', book],
       ['请求来源', row.source ? sources[row.source] : '历史记录'],
       ...(row.budget ? [['预算', budgets[row.budget]]] : []),
       ['实际账号', account?.label ?? (row.account_id.startsWith('legacy:') ? '默认账号' : row.account_id)],
       ['供应商', row.provider ? ttsProviderLabel(row.provider) : '未知'], ['模型 / 音色', voiceName(row, account)],
       ['音色组', group ?? row.group_id ?? '—'], ['请求字符', quantity(row.requested_chars)],
+      ['HTTP 状态', quantity(row.upstream_status)], ['耗时', quantity(row.latency_ms, 'ms')],
+      ['失败范围', synthesisDiagnostic(row.failure_scope, synthesisFailureScopes)],
+      ['具体原因', synthesisDiagnostic(row.failure_detail, synthesisFailureDetails)],
+      ['错误码', row.error ?? '—'],
+      ...(row.error ? [['错误说明', row.error === 'canceled' ? '播放已取消。' : taskReason(row.error, true)]] : []),
     ]} />;
 }
 

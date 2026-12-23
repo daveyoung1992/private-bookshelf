@@ -125,7 +125,13 @@ export type PublicUser = {
   access_scope?: 'all' | 'selected';
 };
 
+type ShelfPosition = { chapter: number; title: string; updated_at: string };
+
 export type Book = {
+  progress?: {
+    chapter_count: number;
+    reading: ShelfPosition & { fraction: number | null };
+  };
   id: string;
   title: string;
   author: string;
@@ -457,6 +463,10 @@ export type TtsUsageAttempt = {
   budget?: 'personal' | 'public' | 'admin' | null;
   id: string; account_id: string; voice_id: string; group_id: string | null; book_id: string | null; provider: string | null;
   requested_chars: number; status: 'pending' | 'succeeded' | 'rejected' | 'uncertain'; error: string | null;
+  upstream_status?: number | null;
+  failure_scope?: string | null;
+  failure_detail?: string | null;
+  latency_ms?: number | null;
   started_at: string; finished_at: string | null;
 };
 type TtsAttemptCounts = { requests: number; chars: number };

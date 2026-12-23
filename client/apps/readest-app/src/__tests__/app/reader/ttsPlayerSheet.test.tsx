@@ -3,6 +3,7 @@ import type { ComponentProps } from 'react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import TTSPlayerSheet from '@/app/reader/components/tts/TTSPlayerSheet';
 import type { ShelfCoverLoader } from '@/components/privateBookshelf/ShelfBookCover';
+import playbackStyles from '@/components/privateBookshelf/Playback.module.css';
 import { PrivateBookshelfApi } from '@/services/privateBookshelf/api';
 import { bindNarration, cancelPreview } from '@/services/privateBookshelf/previewAudio';
 import { BOOK_CAST_VOICE } from '@/services/privateBookshelf/PrivateBookshelfTTSClient';
@@ -150,6 +151,24 @@ it('browses all languages continuously, keeps focus on desktop search, and waits
   expect(PrivateBookshelfApi.prototype.speak).not.toHaveBeenCalled();
 });
 
+it('keeps the portaled voice catalog, filters and actions inside the player palette', async () => {
+  const props = await mount();
+  const dialog = screen.getByRole('dialog', { name: 'Read Aloud' });
+  fireEvent.click(button('Voice'));
+  const picker = dialog.querySelector(`.${playbackStyles['voicePicker']}`)!;
+  for (const control of [screen.getByRole('heading', { name: '切换朗读音色' }),
+    button('Pause'), button('应用音色'), button('分角色朗读（书籍配音）'),
+    screen.getByRole('combobox'), button('试听候选 · 云0')]) {
+    expect(picker.contains(control)).toBe(true);
+  }
+  fireEvent.click(button('筛选'));
+  expect(picker.contains(screen.getByRole('combobox', { name: '语言' }))).toBe(true);
+  expect(PrivateBookshelfApi.prototype.speak).not.toHaveBeenCalled();
+  fireEvent.click(button('Go Back'));
+  expect(dialog.querySelector(`.${playbackStyles['voicePicker']}`)).toBeNull();
+  expect(props.onSetVoice).not.toHaveBeenCalled();
+});
+
 it('focuses the title on touch, keeps cast available and leaves failed or ignored choices open', async () => {
   const media = window.matchMedia('(pointer: coarse)');
   vi.spyOn(window, 'matchMedia').mockReturnValue({ ...media, matches: true });
@@ -254,7 +273,8 @@ it('keeps controls available without inventing a timeline and separates close, o
     fireEvent.click(button('Close'));
     expect(read).not.toHaveBeenCalled();
     const back = button('回到原文');
-    expect(screen.getByRole('heading', { name: '灯塔' }).parentElement?.contains(back)).toBe(true);
+    expect(screen.getByRole('heading', { name: '海风来信' }).parentElement?.contains(back)).toBe(true);
+    expect(screen.getByText('灯塔')).toBeTruthy();
     fireEvent.click(back);
     fireEvent.click(button('原文目录'));
     expect(read.mock.calls.map(([event]) => event.detail)).toEqual([{ toc: false }, { toc: true }]);

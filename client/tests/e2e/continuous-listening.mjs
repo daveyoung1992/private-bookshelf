@@ -9,6 +9,7 @@ import mockVoices from './mock-voices.json' with { type: 'json' };
 import { createBook, createUser, parseUserInput } from '../../../server/src/admin.ts';
 import { launchBrowser } from './_launch.mjs';
 import { readAnchoredSpeech } from './_speech-anchor.mjs';
+import { chooseLockScreenTitle } from './_lock-screen.mjs';
 
 const shelf = new URL('/readest/', process.env.PBS_READER_ORIGIN || 'http://127.0.0.1:3001');
 const { server, db } = createApp({ PBS_TTS_ACCOUNTS: JSON.stringify(mockVoices), PBS_CORS_ORIGINS: shelf.origin, PBS_DB_PATH: ':memory:' });
@@ -85,6 +86,7 @@ try {
   await reader.getByLabel('用户名', { exact: true }).fill(user.username);
   await reader.getByLabel('密码', { exact: true }).fill(secret);
   await button('登录').tap();
+  await chooseLockScreenTitle(reader, '逐句');
   await reader.getByRole('link', { name: book.title, exact: true }).tap();
   await reader.waitForFunction(() => document.querySelector('foliate-view')?.lastLocation?.cfi);
   const { width, height } = reader.viewportSize();

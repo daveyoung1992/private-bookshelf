@@ -143,11 +143,11 @@ export function ReaderVoicePicker({
         <h2 ref={title} tabIndex={-1} className='min-w-0 flex-1 truncate text-base font-bold outline-none'>
           切换朗读音色
         </h2>
-        <TTSPlayPauseButton bookshelf className='btn btn-circle size-11 border-0 bg-[#106552] text-white shadow-none'
+        <TTSPlayPauseButton bookshelf className='btn btn-circle pbs-voice-action size-11 border-0 shadow-none'
           isPlaying={isPlaying || borrowedPlayback} isWaiting={isWaiting} iconSize={24}
           onTogglePlay={toggleNarration} />
       </div>
-      {(error || preview.error) && <p role='alert' className='text-sm text-red-800'>{error || preview.error}</p>}
+      {(error || preview.error) && <p role='alert' className='text-sm text-error'>{error || preview.error}</p>}
       {groups === null ? <p role='status'>{_('Loading…')}</p> : !catalog.length ? (
         <p role='status'>暂无可用音色。</p>
       ) : (
@@ -172,7 +172,7 @@ export function ReaderVoicePicker({
           <span role='status' className='min-w-0 flex-1 truncate text-sm'>
             {applying ? '正在切换音色…' : chosen ? `${choice === current ? '当前' : '待选'} · ${chosen.label}` : '请选择音色'}
           </span>
-          <button type='button' className='btn min-h-11 rounded-xl border-0 bg-[#106552] px-5 text-white shadow-none'
+          <button type='button' className='btn pbs-voice-action min-h-11 rounded-xl border-0 px-5 shadow-none'
             aria-busy={applying || undefined} disabled={!chosen || chosen.disabled || applying}
             onClick={confirm}>{applying ? '正在应用…' : '应用音色'}</button>
         </div>

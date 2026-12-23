@@ -22,12 +22,15 @@ export interface NavigationHandlers {
 
 export interface FooterBarChildProps {
   bookKey: string;
+  bookId?: string;
   navigationHandlers: NavigationHandlers;
   progressFraction: number;
   progressValid: boolean;
   gridInsets: Insets;
   actionTab: string;
   forceMobileLayout: boolean;
+  ttsFromHere?: boolean;
+  ttsPlaying?: boolean;
   onSetActionTab: (tab: string) => void;
   onSpeakText: () => void;
 }

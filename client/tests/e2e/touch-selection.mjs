@@ -7,7 +7,7 @@ const { createCanvas, loadImage } = createRequire(new URL('../../../server/packa
 import { startTestServer } from '../../../server/test/helpers.ts';
 import { createBook } from '../../../server/src/admin.ts';
 
-const site = new URL('/readest/?selection=custom', process.env.PBS_READER_ORIGIN || 'http://127.0.0.1:3001');
+const site = new URL('/readest/', process.env.PBS_READER_ORIGIN || 'http://127.0.0.1:3001');
 const app = await startTestServer({ PBS_CORS_ORIGINS: site.origin });
 try {
   const book = createBook(app.db, { title: '选区验收', author: '测试', language: 'zh', chapters: [
@@ -34,7 +34,7 @@ try {
     await button('登录').click();
     await page.getByRole('link', { name: book.title, exact: true }).click();
     await page.waitForFunction(() => document.querySelector('foliate-view')?.lastLocation?.cfi);
-    await page.getByText('自定义选词 · 翻页模式', { exact: true }).first().waitFor();
+    assert.equal(await page.getByText(/自定义选词|原生选词/).count(), 0);
     const frames = page.frames().filter(f => f !== page.mainFrame());
     const hits = await Promise.all(frames.map(f => f.locator('p').filter({ hasText: '白云' }).first().isVisible()));
     const frame = frames[hits.indexOf(true)];
@@ -135,23 +135,15 @@ try {
     await page.getByRole('link', { name: book.title, exact: true }).click();
     await page.waitForFunction(() => document.querySelector('foliate-view')?.lastLocation?.cfi);
     assert.equal(await page.evaluate(() => sessionStorage.getItem('pbs-touch-selection')), null);
-    for (const f of page.frames().filter(f => f !== page.mainFrame())) {
-      assert.equal(await f.evaluate(() => Array.from(document.querySelectorAll('style'))
-        .some(el => el.textContent.includes('::highlight(pbs-touch-selection)'))), false);
-    }
-    // Enter without the experiment flag, then switch the mounted chapter in place.
+    // Old bookmarks must not restore the removed native mode.
     const liveFrames = page.frames().filter(f => f !== page.mainFrame());
     const liveHits = await Promise.all(liveFrames.map(f => f.locator('p').filter({ hasText: '白云' }).first().isVisible()));
     const liveFrame = liveFrames[liveHits.indexOf(true)];
     assert.ok(liveFrame);
-    const reveal = async name => {
-      if (!await button(name).isVisible()) await page.touchscreen.tap(195, 420);
-      await button(name).waitFor();
-    };
-    await reveal('原生选词');
-    await button('原生选词').tap();
-    await reveal('自定义选词');
-    assert.equal(await button('自定义选词').getAttribute('aria-pressed'), 'true');
+    assert.ok(await liveFrame.evaluate(() => Array.from(document.querySelectorAll('style'))
+      .some(el => el.textContent.includes('::highlight(pbs-touch-selection)'))));
+    await page.touchscreen.tap(195, 420);
+    assert.equal(await page.getByRole('button', { name: /自定义选词|原生选词/ }).count(), 0);
     await liveFrame.evaluate(simulateChange => {
       const range = document.createRange();
       range.selectNodeContents(document.querySelector('p'));
@@ -161,10 +153,6 @@ try {
       if (simulateChange) document.dispatchEvent(new Event('selectionchange'));
     }, engine === webkit);
     await liveFrame.waitForFunction(() => getSelection().isCollapsed);
-    await button('自定义选词').tap();
-    await reveal('原生选词');
-    assert.equal(await liveFrame.evaluate(() => Array.from(document.querySelectorAll('style'))
-      .some(el => el.textContent.includes('::highlight(pbs-touch-selection)'))), false);
     assert.deepEqual(errors, []);
     console.log(engine.name(), 'custom selection passed');
   } finally { await browser.close(); }

@@ -108,6 +108,43 @@
             schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
       '409': { $ref: '../openapi.yaml#/components/responses/Conflict' }
 
+/api/books/{bookId}/characters:
+  get:
+    operationId: getBookCharacters
+    tags: [books]
+    summary: 讀者向人物與關係（全本或指定章節）
+    description: |
+      讀者主動開啟，無進度門檻。只讀目前正文版本的分析與相容的已發布配音，不排程或合成。
+      缺省按全書對白量排序，指定 chapter 時取該章主要人物（最多 12 人）。
+      目前未提供簡介來源，brief_status 為 pending，tier、identity、intro 為 null。
+      「同章对白」為無向共現邊，僅表示兩人各自在同一章有對白，不推斷語義關係。
+      章節視圖僅計指定章節，兩端均在名單內，去重後最多 40 條。
+      尚無分析時回空名單。voice_id 只暴露公開目錄 id，隱藏目標為 null 且 has_voice 為 true。
+    parameters:
+      - $ref: '../openapi.yaml#/components/parameters/BookId'
+      - name: chapter
+        in: query
+        required: false
+        schema: { type: integer, minimum: 1 }
+        description: 章節 ordinal，缺省為全本視圖
+    responses:
+      '200':
+        description: 人物列表與關係邊
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/BookCharacters' }
+      '400':
+        description: chapter 不是單一正整數（invalid_chapter）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+      '404':
+        description: 書不存在或不可讀（book not found），或章節不存在（chapter not found）
+        content:
+          application/json:
+            schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
+
 /api/books/{bookId}/cover:
   get:
     operationId: getBooksByBookIdCover
@@ -694,6 +731,52 @@
 
 components:
   schemas:
+    CharacterCard:
+      type: object
+      additionalProperties: false
+      required: [id, name, aliases, gender, tier, identity, intro, first_chapter, dialogue_count, total_dialogue_count, has_voice, voice_id]
+      properties:
+        id: { type: string, description: 書內不透明人物識別碼 }
+        name: { type: string }
+        aliases: { type: array, items: { type: string } }
+        gender: { type: [string, 'null'] }
+        tier: { type: [string, 'null'], enum: [main, supporting, null] }
+        identity: { type: [string, 'null'] }
+        intro: { type: [string, 'null'] }
+        first_chapter: { type: [integer, 'null'], minimum: 1 }
+        dialogue_count: { type: integer, minimum: 0, description: 本視圖對白數 }
+        total_dialogue_count: { type: integer, minimum: 0, description: 全書對白數 }
+        has_voice: { type: boolean }
+        voice_id: { type: [string, 'null'] }
+    CharacterRelation:
+      type: object
+      additionalProperties: false
+      required: [from_id, to_id, label]
+      properties:
+        from_id: { type: string }
+        to_id: { type: string }
+        label: { type: string }
+    BookCharacters:
+      type: object
+      additionalProperties: false
+      required: [view, chapter, brief_status, characters, relations, cast]
+      properties:
+        view: { type: string, enum: [book, chapter] }
+        chapter: { type: [integer, 'null'], minimum: 1 }
+        brief_status: { type: string, enum: [ready, pending, failed] }
+        characters:
+          type: array
+          items: { $ref: '#/components/schemas/CharacterCard' }
+        relations:
+          type: array
+          items: { $ref: '#/components/schemas/CharacterRelation' }
+        cast:
+          type: object
+          additionalProperties: false
+          required: [total, voiced]
+          properties:
+            total: { type: integer, minimum: 0, description: 全書人物數或本章主要人物數 }
+            voiced: { type: integer, minimum: 0, description: 其中已配音數 }
     PublicBook:
       type: object
       required: [id, title, author, summary, language, tags, age_min, has_cover, category_id, category_name, created_at, updated_at]
@@ -710,6 +793,20 @@ components:
         category_name: { type: [string, 'null'] }
         created_at: { type: string }
         updated_at: { type: string }
+        progress:
+          type: object
+          description: One resume position for reading and playback, scoped to the current account.
+          required: [chapter_count, reading]
+          properties:
+            chapter_count: { type: integer }
+            reading:
+              type: object
+              required: [chapter, title, updated_at, fraction]
+              properties:
+                chapter: { type: integer }
+                title: { type: string }
+                updated_at: { type: string }
+                fraction: { type: [number, 'null'] }
     ChapterSummary:
       type: object
       required: [id, ordinal, title, word_count]
@@ -753,9 +850,24 @@ components:
       allOf:
         - $ref: '#/components/schemas/BookCastRange'
       required: [cast_revision_id, playback_id, rate, sentence_start]
+      dependentRequired:
+        temporary_voice_id: [temporary_character_id]
+        temporary_character_id: [temporary_voice_id]
       properties:
         rate: { type: number, minimum: 0.5, maximum: 2 }
         sentence_start: { type: integer, minimum: 0, description: UTF-16 偏移，必須小於 end }
+        temporary_voice_id:
+          type: string
+          minLength: 1
+          maxLength: 200
+          pattern: '^\S(?:[\s\S]*\S)?$'
+          description: 僅 POST speak 可用的公開目錄音色或音色組。即時合成，使用個人額度，不讀寫共享錄音、不改變既有配音；不可用時回傳錯誤。
+        temporary_character_id:
+          type: string
+          minLength: 1
+          maxLength: 200
+          pattern: '^\S(?:[\s\S]*\S)?$'
+          description: 必須與已授權朗讀計畫本片段的公開 character_id 一致，與人物接口的 id 相同。旁白不可指定。兩個 temporary 欄位必須同時提供，available-audio 不接受。
       unevaluatedProperties: false
     ReadingProgress:
       type: object
@@ -770,6 +882,7 @@ components:
       type: object
       required: [chapter, position]
       properties:
+        listening_version: { type: string, description: 朗读进度提交时校验正文版本，读听共用当前进度 }
         chapter: { type: integer, minimum: 1 }
         position: { type: number }
         cfi: { type: [string, 'null'], description: 不合法時服務端存 null }

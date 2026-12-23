@@ -19,7 +19,7 @@ async function put(base, path, body, mode) {
   await writeFile(file, body, { mode });
 }
 
-async function simulate(t, { args = [], fail = '', fresh = false, overrides = false } = {}) {
+async function simulate(t, { args = [], fail = '', fresh = false, overrides = false, interrupt = false } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'pbs-deploy-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const repo = join(root, 'repo');
@@ -119,6 +119,7 @@ esac`),
     env: { ...process.env, PATH: `${binaries}:${process.env.PATH}`, PBS_VM_HOST: 'mock',
       PBS_SITE_HOST: 'fixture.example', PBS_VM_DIR: vm, PBS_SIM_EVENTS: eventLog,
       PBS_COMPOSE_DIR: overrides ? join(root, 'site') : '', PBS_COMPOSE_OVERRIDES: overrides ? 'docker-compose.extra.yml' : '',
+      PBS_DEPLOY_ALLOW_PLAYBACK_INTERRUPT: interrupt ? '1' : '0',
       PBS_SIM_FAIL: fail, PBS_SIM_FRESH: String(fresh), PBS_SIM_NEW: newChunk, PBS_SIM_RSYNC: rsync },
     encoding: 'utf8', timeout: 20000,
   });
@@ -148,6 +149,11 @@ test('external site configuration is preserved for both services', options, asyn
 test('full deploy stages the export, verifies the API and publishes assets before HTML', options, async (t) => {
   const { events } = await simulate(t);
   assert.deepEqual(events, ['stage', 'idle', 'idle', 'api', 'health', 'capabilities', 'web', 'nginx', 'assets', 'html']);
+});
+
+test('a site may skip both playback waits without skipping health or publication checks', options, async t => {
+  const { events } = await simulate(t, { interrupt: true });
+  assert.deepEqual(events, ['stage', 'api', 'health', 'capabilities', 'web', 'nginx', 'assets', 'html']);
 });
 
 test('first install starts the web server after the first static export is published', options, async (t) => {

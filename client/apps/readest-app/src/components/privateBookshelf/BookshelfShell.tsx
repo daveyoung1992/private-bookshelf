@@ -10,6 +10,9 @@ import {
   publishPlayback, type FrameHandoff, type FramePlayback, returnToReading, saveCompanion, useNowPlaying, type ReadingReturnOptions,
 } from '@/services/privateBookshelf/playbackNavigation';
 import { useReaderStore } from '@/store/readerStore';
+import { eventDispatcher } from '@/utils/event';
+import { unblockAudio } from '@/services/tts/ttsMediaBridge';
+import { useBookProgress } from '@/store/readerProgressStore';
 
 type ReadingReturn = ReadingReturnOptions & { bookId: string; path: string };
 type NarrationSwitch = { bookId: string; companion: Window; owner: string; isCurrent: () => boolean };
@@ -17,13 +20,6 @@ type NarrationSwitch = { bookId: string; companion: Window; owner: string; isCur
 // Preserve the same Reader component and book key across Next page transitions.
 // Only an explicitly chosen new narration may take over the playback slot.
 export default function BookshelfShell({ Component, pageProps, router }: AppProps) {
-  useLayoutEffect(() => {
-    const mode = new URLSearchParams(window.location.search).get('selection');
-    try {
-      if (mode === 'custom') sessionStorage.setItem('pbs-touch-selection', 'custom');
-      if (mode === 'native') sessionStorage.removeItem('pbs-touch-selection');
-    } catch { /* Storage disabled: keep the browser default. */ }
-  }, []);
   const playing = useNowPlaying();
   const reading = router.pathname === '/reader';
   const routeBook = reading ? new URLSearchParams(router.asPath.split('?')[1]?.split('#')[0]).get('book') : null;
@@ -43,6 +39,21 @@ export default function BookshelfShell({ Component, pageProps, router }: AppProp
   const frame = useRef<HTMLIFrameElement>(null);
   const returnRequest = useRef<ReadingReturn | null>(null);
   const [readyReturn, setReadyReturn] = useState<ReadingReturn | null>(null);
+  // A Play click is a one-shot request, never an autoplay URL or history entry.
+  const [playRequest, setPlayRequest] = useState<{ bookId: string; path: string; isCurrent: () => boolean } | null>(null);
+  const playKey = useReaderStore(({ viewStates }) => {
+    if (!playRequest || !router.isReady || routeBook !== playRequest.bookId || away || playing) return;
+    return Object.values(viewStates).find(({ key, isPrimary, inited, view }) =>
+      isPrimary && inited && view?.isConnected && privateReaderBooks.get(key.split('-')[0]!)?.bookId === routeBook)?.key;
+  });
+  // Foliate's first relocation may arrive after the view is marked initialized.
+  const playPosition = useBookProgress(playKey ?? null);
+  useEffect(() => {
+    if (!playRequest || ((!playKey || !playPosition) && !playing)) return;
+    setPlayRequest(null);
+    if (!playKey || nowPlaying() || !playRequest.isCurrent() || !privateReaderBooks.get(playKey.split('-')[0]!)?.active) return;
+    void eventDispatcher.dispatch('tts-speak', { bookKey: playKey });
+  }, [playRequest, playKey, playPosition, playing]);
   const readerView = useReaderStore(({ viewStates }) => {
     if (!readyReturn || !router.isReady || routeBook !== readyReturn.bookId || away) return null;
     const activeView = Object.values(viewStates).find(({ key, isPrimary, inited }) =>
@@ -95,6 +106,7 @@ export default function BookshelfShell({ Component, pageProps, router }: AppProp
 
   useEffect(() => {
     const cancelStart = (destination: string) => {
+      setPlayRequest(previous => previous?.path === destination ? previous : null);
       const request = returnRequest.current;
       if (request && destination !== request.path) {
         returnRequest.current = null;
@@ -128,7 +140,15 @@ export default function BookshelfShell({ Component, pageProps, router }: AppProp
       if (playbackHost() !== window) window.parent.dispatchEvent(new Event('pbs:shelf'));
       else if (url.pathname === privateShelfUrl + 'reader.html' && nowPlaying()?.bookId === url.searchParams.get('book')) {
         const tool = url.searchParams.get('tool');
-        returnToReading(false, tool);
+        const chapter = url.searchParams.get('chapter');
+        returnToReading(false, tool, chapter && /^[1-9]\d{0,6}$/.test(chapter) ? Number(chapter) : undefined);
+      } else if (event.isTrusted && a.hasAttribute('data-shelf-play') && !nowPlaying() && url.searchParams.get('book')) {
+        // Create the reusable audio element during the gesture, before the book loads on iOS.
+        unblockAudio(false);
+        const intent = { bookId: url.searchParams.get('book')!, path: url.pathname + url.search, isCurrent: readingSessionGuard() };
+        setPlayRequest(intent);
+        const cancel = () => setPlayRequest(current => current === intent ? null : current);
+        void go(url).then(arrived => { if (!arrived) cancel(); }, cancel);
       } else void go(url);
     };
     const shelf = () => void go(new URL(privateShelfUrl, location.origin));
@@ -140,6 +160,7 @@ export default function BookshelfShell({ Component, pageProps, router }: AppProp
         (tool === 'color' || tool === 'font' || tool === 'tts' ? '&tool=' + tool : '');
       const request = {
         path, bookId: active.bookId,
+        chapter: (event as CustomEvent<ReadingReturnOptions>).detail?.chapter,
         toc: (event as CustomEvent<ReadingReturnOptions>).detail?.toc === true,
       };
       returnRequest.current = request;
@@ -196,7 +217,7 @@ export default function BookshelfShell({ Component, pageProps, router }: AppProp
       if (returnRequest.current !== readyReturn || nowPlaying()?.bookId !== readyReturn.bookId || !readerView.isConnected) return;
       returnRequest.current = null;
       setReadyReturn(null);
-      focusReading({ toc: readyReturn.toc });
+      focusReading({ toc: readyReturn.toc, chapter: readyReturn.chapter });
     });
     return () => cancelAnimationFrame(animation);
   }, [readyReturn, readerView, hosted, away, promoted]);

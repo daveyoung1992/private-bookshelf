@@ -17,7 +17,8 @@ import { RSVPControl } from '../rsvp';
 import MobileFooterBar from './MobileFooterBar';
 import DesktopFooterBar from './DesktopFooterBar';
 import { getFooterBarPosition } from './position';
-import { expandNowPlaying, PlaybackAway, playbackHost } from '@/services/privateBookshelf/playbackNavigation';
+import { PlaybackAway, playbackHost, useNowPlaying } from '@/services/privateBookshelf/playbackNavigation';
+import { cancelPreview } from '@/services/privateBookshelf/previewAudio';
 import { isPrivateReader, privateReaderBooks } from '@/services/privateBookshelf/readerHost';
 import { useSettingsStore } from '@/store/settingsStore';
 import { getBookHashFromKey } from '@/services/tts/TTSSessionManager';
@@ -46,6 +47,7 @@ const FooterBar: React.FC<FooterBarProps> = ({
   const progress = getProgress(bookKey);
   const viewSettings = getViewSettings(bookKey);
 
+  const entry = isPrivateReader ? privateReaderBooks.get(getBookHashFromKey(bookKey)) : undefined;
   const actionTab = hoveredBookKey === bookKey ? bottomBarTab : '';
   const isVisible = hoveredBookKey === bookKey;
 
@@ -73,6 +75,8 @@ const FooterBar: React.FC<FooterBarProps> = ({
     [view],
   );
 
+  useEffect(() => () => handleProgressChange.cancel(), [handleProgressChange, actionTab]);
+
   const handleGoPrevPage = useCallback(() => {
     view?.renderer.prev();
   }, [view]);
@@ -97,19 +101,37 @@ const FooterBar: React.FC<FooterBarProps> = ({
     view?.history.forward();
   }, [view]);
 
-  const handleSpeakText = useCallback(async () => {
-    if (!view || !progress || !viewState) return;
+  const [ttsFromHere, setTtsFromHere] = useState(false);
+  const currentPlayback = useNowPlaying();
+  const ttsPlaying = !!entry && currentPlayback?.bookId === entry.bookId && currentPlayback.playing;
+  useEffect(() => {
+    if (!isPrivateReader) return;
+    const update = (event: CustomEvent<{ bookKey: string; away: boolean }>) => {
+      if (event.detail.bookKey === bookKey) setTtsFromHere(event.detail.away);
+    };
+    eventDispatcher.on('tts-reader-away-change', update);
+    return () => eventDispatcher.off('tts-reader-away-change', update);
+  }, [bookKey]);
 
-    if (isPrivateReader && viewState.ttsEnabled) {
-      expandNowPlaying();
+  const handleSpeakText = useCallback(() => {
+    if (!view || !viewState) return;
+    if (isPrivateReader) {
+      setBottomBarTab('');
+      cancelPreview();
+      void eventDispatcher.dispatch('tts-reader-toggle-play', { bookKey });
       return;
     }
+    if (!progress) return;
     const eventType = viewState.ttsEnabled ? 'tts-stop' : 'tts-speak';
-    eventDispatcher.dispatch(eventType, { bookKey });
-  }, [view, progress, viewState, bookKey]);
+    void eventDispatcher.dispatch(eventType, { bookKey });
+  }, [view, progress, viewState, bookKey, setBottomBarTab]);
 
   const handleSetActionTab = useCallback(
     (tab: string) => {
+      if (isPrivateReader && tab === 'tts') {
+        handleSpeakText();
+        return;
+      }
       setBottomBarTab(bottomBarTab === tab ? '' : tab);
 
       if (tab === 'tts') {
@@ -117,7 +139,7 @@ const FooterBar: React.FC<FooterBarProps> = ({
           setHoveredBookKey('');
         }
         handleSpeakText();
-      } else if (tab === 'toc') {
+      } else if (tab === 'toc' && !isPrivateReader) {
         setHoveredBookKey('');
         if (config?.viewSettings) {
           setConfig(bookKey, { viewSettings: { ...config.viewSettings, sideBarTab: 'toc' } });
@@ -209,7 +231,25 @@ const FooterBar: React.FC<FooterBarProps> = ({
   const forceMobileLayout = isForcedMobileLayout(appService?.isMobile);
   const searchParams = useSearchParams();
   const away = React.useContext(PlaybackAway);
-  const entry = isPrivateReader ? privateReaderBooks.get(getBookHashFromKey(bookKey)) : undefined;
+  useEffect(() => {
+    if (!isPrivateReader || !bottomBarTab) return;
+    // A native colour dialog must not survive the reader being hidden behind the shelf.
+    if (!hoveredBookKey || (away && isVisible)) {
+      setBottomBarTab('');
+      return;
+    }
+    if (!isVisible || !['toc', 'font'].includes(bottomBarTab)) return;
+    const dismiss = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || document.querySelector('dialog[open], [aria-modal="true"]')) return;
+      event.stopPropagation();
+      setBottomBarTab('');
+      const footer = footerBarRef.current;
+      (footer?.querySelector<HTMLButtonElement>(`.pbs-tool-${bottomBarTab}`) ??
+        footer?.querySelector<HTMLButtonElement>('.pbs-tool-more'))?.focus();
+    };
+    window.addEventListener('keydown', dismiss);
+    return () => window.removeEventListener('keydown', dismiss);
+  }, [away, bottomBarTab, hoveredBookKey, isVisible, setBottomBarTab]);
   // Companion readers have their own URL. The visible shelf route carries the tool request.
   const host = isPrivateReader ? playbackHost() : null;
   const route = host && host !== window ? new URLSearchParams(host.location.search) : searchParams;
@@ -255,12 +295,15 @@ const FooterBar: React.FC<FooterBarProps> = ({
 
   const commonProps: FooterBarChildProps = {
     bookKey,
+    bookId: entry?.active ? entry.bookId : undefined,
     gridInsets,
     actionTab,
     progressValid,
     progressFraction,
     navigationHandlers,
     forceMobileLayout,
+    ttsFromHere,
+    ttsPlaying,
     onSetActionTab: handleSetActionTab,
     onSpeakText: handleSpeakText,
   };
@@ -272,7 +315,8 @@ const FooterBar: React.FC<FooterBarProps> = ({
   const containerClasses = clsx(
     'footer-bar shadow-xs bottom-0 left-0 z-10 flex w-full flex-col',
     !forceMobileLayout && 'sm:h-[52px] sm:bg-base-100 sm:border-none',
-    'not-eink:border-base-300/50 eink:border-base-content border-t',
+    !(isPrivateReader && (forceMobileLayout || window.innerWidth < 640)) &&
+      'not-eink:border-base-300/50 eink:border-base-content border-t',
     'transition-[opacity,transform] duration-300',
     getFooterBarPosition(forceMobileLayout || window.innerWidth < 640, isSideBarPinned),
     appService?.hasRoundedWindow && 'rounded-window-bottom-right',
@@ -312,7 +356,10 @@ const FooterBar: React.FC<FooterBarProps> = ({
         className={containerClasses}
         dir={viewSettings?.rtl ? 'rtl' : 'ltr'}
         onFocus={() => !appService?.isMobile && setHoveredBookKey(bookKey)}
-        onMouseLeave={() => window.innerWidth >= 640 && setHoveredBookKey('')}
+        onMouseLeave={() => {
+          if (isPrivateReader && actionTab === 'color') return;
+          if (!forceMobileLayout && window.innerWidth >= 640) setHoveredBookKey('');
+        }}
       >
         <MobileFooterBar {...commonProps} />
         <DesktopFooterBar {...commonProps} />

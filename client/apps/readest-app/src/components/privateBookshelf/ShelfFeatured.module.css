@@ -1,0 +1,5 @@
+.card.card { gap: 12px; }
+.card :global(.book-link) strong { display: block; }
+@media (max-width: 360px) {
+  .card.card { padding: 12px; gap: 8px; }
+}

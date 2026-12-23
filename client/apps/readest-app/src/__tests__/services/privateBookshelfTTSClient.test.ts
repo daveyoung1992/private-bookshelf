@@ -1679,6 +1679,7 @@ describe('PrivateBookshelfTTSClient', () => {
   });
 
   it.each([
+    [new ApiError(503, 'private response', 'invalid_output'), '可切换音色'],
     [new ApiError(503, 'Fish unavailable', 'unavailable'), '服务暂时异常'],
     [new ApiError(503, 'synthesis failed'), '服务暂时异常'],
     [new ApiError(503, 'synthesis failed', 'no_candidate'), '服务暂时异常'],

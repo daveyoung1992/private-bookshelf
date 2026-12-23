@@ -106,6 +106,10 @@ fi
 # A full update replaces the API process. Check before syncing any source, and
 # again immediately before replacement, since dependency setup can take time.
 wait_for_playback_idle() {
+  if [[ ${PBS_DEPLOY_ALLOW_PLAYBACK_INTERRUPT:-0} == 1 ]]; then
+    echo '[pbs] playback interruption permitted by site deployment settings'
+    return 0
+  fi
   ssh "$VM_HOST" bash -s <<'CHECK'
 set -euo pipefail
 [[ -n "$(docker ps -q --filter 'name=^/private-bookshelf-api$')" ]] || exit 0

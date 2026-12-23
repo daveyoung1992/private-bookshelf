@@ -36,7 +36,7 @@
 | `sdk.storage.append(value)` | 需要 `storage` 和 POST。单次最多暂存 16 条，每条最多 128 KiB。仅在处理器成功、响应可序列化且通过权限复核后统一提交。失败和取消丢弃未提交数据。 |
 | `sdk.ai(messages, onDelta)` | 需要 `ai.stream` 和 POST。按宿主配置调用模型，在异步回调中消费增量。请求体不能设置记账来源。 |
 | `sdk.emit(event)` | 输出一行 NDJSON，等待下游可写。首次发送后处理器返回值成为最后一行，流中异常以 `stream_interrupted` 或断连结束。未使用该接口时返回普通 JSON。 |
-| `client/index.tsx` | 默认导出面板，可选导出 `Icon`。通过 `api.json(operation, { body, signal })` 或 `api.stream(operation, onEvent, { body, signal })` 调用本插件已声明的操作。`onEvent` 返回 `false` 结束读取。选文只有获准且有效时才提供。 |
+| `client/index.tsx` | 默认导出面板，可选导出 `Icon`（项目图标库组件，接受数值 size）和 `toolbarLabel`（移动底栏短名称，建议两个汉字）。宿主统一控制图标尺寸和排版，划词菜单只显示图标。手机全屏面板由宿主绘制到顶部安全区，桌面弹窗保留圆角。面板主操作可使用宿主提供的主题变量 `--pbs-chrome-accent` 和 `--pbs-chrome-on-accent`，分别作为背景和前景。完整名称用于无障碍标签、提示、更多菜单和面板标题。移动阅读底栏最多六项，按实际可用宽度和文字尺寸分配，每项至少 52px。仅一个工具栏插件且能完整放下时直接展示，多个工具栏插件统一进入「更多」。放不下时为「更多」留一位，依次收起配色、人物、排版，优先保留目录与听书。菜单先列折叠的原生工具，再按注册顺序列插件。通过 `api.json(operation, { body, signal })` 或 `api.stream(operation, onEvent, { body, signal })` 调用本插件已声明的操作。`onEvent` 返回 `false` 结束读取。选文只有获准且有效时才提供。 |
 
 服务端公共类型见 [sdk.ts](../server/src/plugins/sdk.ts)，前端见 [readerPlugin.ts](../client/apps/readest-app/src/services/privateBookshelf/readerPlugin.ts)。单进程最多同时处理 8 个插件写请求，每个账号最多 1 个。模型调用另有排队、超时和输出上限。不得把一次授权作为后续请求的授权。
 

@@ -96,6 +96,24 @@ export function withImmediateTransaction<T>(db: DatabaseSync, work: () => T): T 
   }
 }
 
+/** Run once in the schema transaction so clearing progress cannot revive an old listening position. */
+function backfillListeningProgress(db: DatabaseSync) {
+  if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='user_listening_position'").get()) return;
+  db.exec('CREATE TABLE IF NOT EXISTS data_migrations (name TEXT PRIMARY KEY)');
+  const marker = db.prepare("INSERT INTO data_migrations (name) VALUES ('unified_progress') ON CONFLICT DO NOTHING").run();
+  if (!marker.changes) return;
+
+  // Legacy playback only identified a chapter. Keep any existing progress, regardless of its age.
+  db.exec(`INSERT INTO user_progress (user_id, book_id, chapter, position, chapter_title, updated_at)
+    SELECT p.user_id, p.book_id, c.ordinal, 0, c.title, p.updated_at
+    FROM user_listening_position p
+    JOIN users u ON u.id = p.user_id AND u.disabled = 0 AND u.pending = 0
+    JOIN books b ON b.id = p.book_id AND b.content_version = p.content_version AND b.enabled = 1
+    JOIN chapters c ON c.book_id = p.book_id AND c.ordinal = p.ordinal
+    WHERE c.ordinal > 0 AND julianday(p.updated_at) IS NOT NULL
+    ON CONFLICT(user_id, book_id) DO NOTHING`);
+}
+
 export function createDatabase(config: Config) {
   const db = new DatabaseSync(config.dbPath);
   db.exec("PRAGMA foreign_keys = ON;");
@@ -267,6 +285,7 @@ export function createDatabase(config: Config) {
     if (!progressColumns.some((column) => column.name === 'book_fraction')) {
       db.exec('ALTER TABLE user_progress ADD COLUMN book_fraction REAL');
     }
+    backfillListeningProgress(db);
   });
 
   try {
@@ -570,6 +589,23 @@ export function getReadingResume(db: DatabaseSync, userId: string, bookId: strin
   const chapter_count = countChapters(db, bookId);
   const resolved = chapter_count ? readResolvedProgress(db, userId, bookId, chapter_count) : null;
   return { chapter_count, chapter: resolved?.progress.chapter ?? null, title: resolved?.title ?? null };
+}
+
+/** Resolve only the current account's positions for books already filtered by the reader ACL. */
+export function shelfProgress(db: DatabaseSync, userId: string) {
+  const reading = new Map(db.prepare('SELECT book_id, updated_at FROM user_progress WHERE user_id=?')
+    .all(userId).map(row => [String(row.book_id), String(row.updated_at)]));
+  return (book: Pick<Book, 'id'>) => {
+    const updated_at = reading.get(book.id);
+    if (!updated_at) return undefined;
+    const chapter_count = countChapters(db, book.id);
+    const read = readResolvedProgress(db, userId, book.id, chapter_count);
+    if (!read) return undefined;
+    return {
+      chapter_count,
+      reading: { chapter: read.progress.chapter, title: read.title, fraction: read.progress.book_fraction, updated_at },
+    };
+  };
 }
 
 /** The caller keeps chapter resolution and the UPSERT in the same write transaction. */

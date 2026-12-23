@@ -36,7 +36,7 @@ async function login(page) {
   await page.getByLabel('用户名', { exact: true }).fill('admin');
   await page.getByLabel('密码', { exact: true }).fill('dev-admin-change-me');
   await button(page, '登录').click();
-  await button(page, '退出登录').waitFor();
+  await page.getByTestId('pbs-dockbar').waitFor();
 }
 
 async function selectWord(editor, original, pinyin, scope = 'occurrence') {

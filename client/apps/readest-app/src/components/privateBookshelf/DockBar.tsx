@@ -1,5 +1,6 @@
 import { Button } from '@headlessui/react';
 import type { LucideIcon } from 'lucide-react';
+import styles from './Playback.module.css';
 
 export type DockItem = {
   id: string;
@@ -19,10 +20,10 @@ export type DockItem = {
  */
 export function DockBar({ items, label }: { items: DockItem[]; label: string }) {
   return (
-    <nav className='pbs-dockbar' aria-label={label} data-testid='pbs-dockbar'>
+    <nav className={`pbs-dockbar ${styles['dockbar']}`} aria-label={label} data-testid='pbs-dockbar'>
       {items.map(({ id, label: text, icon: Icon, active, disabled, href, onClick }) => {
         const content = <>
-          <Icon size={22} aria-hidden='true' />
+          <Icon size={23} aria-hidden='true' />
           <span>{text}</span>
         </>;
         const props = {

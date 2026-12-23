@@ -104,7 +104,7 @@ import Spinner from '@/components/Spinner';
 import KOSyncConflictResolver from './KOSyncResolver';
 import ImageViewer from './ImageViewer';
 import TableViewer from './TableViewer';
-import { BOOKSHELF_BAR_HEIGHT, BOOKSHELF_WIDE_BAR_HEIGHT, getTTSMiniPlayerClearance } from '../utils/ttsMiniPlayerPosition';
+import { BOOKSHELF_BAR_HEIGHT, BOOKSHELF_DOCK_HEIGHT, BOOKSHELF_WIDE_BAR_HEIGHT, getTTSMiniPlayerClearance } from '../utils/ttsMiniPlayerPosition';
 
 const FoliateViewer: React.FC<{
   bookKey: string;
@@ -838,6 +838,7 @@ const FoliateViewer: React.FC<{
         if (!privateBook.active) return;
         if (!restored) {
           view.history.clear();
+          const requested = privateBook.explicitChapter;
           const chapter = privateBook.chapterStart(view);
           await view.goTo(chapter);
           if (!privateBook.active) return;
@@ -846,6 +847,9 @@ const FoliateViewer: React.FC<{
           }
           if (!privateBook.active) return;
           if (!view.lastLocation && !view.isFixedLayout) throw new Error('Unreadable chapter');
+          if (requested === chapter + 1 && view.lastLocation && view.renderer.primaryIndex === chapter) {
+            privateBook.relocateView(view, chapter, 'navigation');
+          }
         }
         // Keep the validated sentence for the first explicit Read Aloud action.
         const currentSettings = { ...getViewSettings(bookKey)!, ttsLocation: restored ? lastLocation ?? '' : '' };
@@ -903,10 +907,13 @@ const FoliateViewer: React.FC<{
     const moreTopInset = showTopHeader ? Math.max(0, 16 - insets.top) : 0;
     // The outer player already has its own space. Inside the mobile frame,
     // leave room for the reader controls even before their slide-in animation.
+    const dockHeight = isPrivateReader && (isCompanion() || viewState?.ttsEnabled)
+      ? document.querySelector<HTMLElement>('.pbs-reading-tools')?.offsetHeight : 0;
     const toolbarHeight = isPrivateReader && isCompanion() && window.innerWidth < 640
-      ? document.querySelector<HTMLElement>('.pbs-reading-tools')?.offsetHeight || 64 : 0;
+      ? dockHeight || BOOKSHELF_DOCK_HEIGHT : 0;
+    const safeArea = dockHeight ? Math.max(0, dockHeight - BOOKSHELF_DOCK_HEIGHT) : gridInsets.bottom * 0.33;
     const miniPlayerClearance = Math.max(toolbarHeight, viewState?.ttsEnabled
-      ? getTTSMiniPlayerClearance(viewSettings, gridInsets.bottom * 0.33, isPrivateReader, playerHeight)
+      ? getTTSMiniPlayerClearance(viewSettings, safeArea, isPrivateReader, playerHeight)
       : 0);
     const moreBottomInset = showBottomFooter
       ? Math.max(0, Math.max(miniPlayerClearance, 16) - insets.bottom)

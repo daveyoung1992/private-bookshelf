@@ -3,7 +3,7 @@ import { loadHostConfig } from './config';
 import { loadCurrentUser, loadSession } from './session';
 
 // The snapshot deliberately carries no credentials, text, or reader DOM references.
-export type NowPlaying = { bookId: string; chapter: string; chapterOrdinal?: number; playing: boolean; title: string };
+export type NowPlaying = { bookId: string; chapter: string; chapterOrdinal?: number; chapterFraction?: number; playing: boolean; title: string };
 export const PlaybackAway = createContext(false);
 let current: NowPlaying | null = null;
 // An embedded Reader can become the playback owner without reloading its document.
@@ -64,11 +64,11 @@ export function readingSessionGuard() {
 
 export type FrameHandoff = { bookId: string; start?: () => void };
 
-export type ReadingReturnOptions = { toc: boolean; tool?: string | null };
+export type ReadingReturnOptions = { toc: boolean; tool?: string | null; chapter?: number };
 
 export function expandNowPlaying() { window.dispatchEvent(new Event('pbs:expand')); }
-export function returnToReading(toc = false, tool?: string | null) {
-  playbackHost().dispatchEvent(new CustomEvent<ReadingReturnOptions>('pbs:read', { detail: { toc, tool } }));
+export function returnToReading(toc = false, tool?: string | null, chapter?: number) {
+  playbackHost().dispatchEvent(new CustomEvent<ReadingReturnOptions>('pbs:read', { detail: { toc, tool, chapter } }));
 }
 export function focusReading(detail: ReadingReturnOptions) {
   window.dispatchEvent(new CustomEvent<ReadingReturnOptions>('pbs:focus-reading', { detail }));

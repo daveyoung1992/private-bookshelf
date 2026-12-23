@@ -487,7 +487,7 @@ export default function AdminPage() {
   }
 
   return <>
-    <Head><title>后台管理 · 私有书架</title><meta name='viewport' content='width=device-width, initial-scale=1, viewport-fit=cover' /></Head>
+    <Head><title>后台管理 · 私有书架</title></Head>
     <AdminLayout key={sessionVersion} current={current} route={pageRoute} ready={ready} sourceUrl={sourceUrl}>
       {!ready && <AdminTitle title='后台管理' />}
       <div className='pbs-admin-feedback'>

@@ -32,7 +32,7 @@ const saved = (page, accept) => page.waitForResponse((response) => isStateWrite(
 const button = (page, name) => page.getByRole('button', { name, exact: true });
 const ready = (page) => page.waitForFunction(() => document.querySelector('foliate-view')?.lastLocation?.cfi);
 
-async function open(username = 'preferences-reader') {
+async function open(username = 'preferences-reader', shelfScheme) {
   const page = await browser.newPage({ viewport: { width: 1050, height: 850 }, locale: 'en-US' });
   page.setDefaultTimeout(12_000);
   await page.addInitScript((base) => localStorage.setItem('private-bookshelf:base-url', base), api);
@@ -40,6 +40,14 @@ async function open(username = 'preferences-reader') {
   await page.getByLabel('用户名', { exact: true }).fill(username);
   await page.getByLabel('密码', { exact: true }).fill(passphrase);
   await button(page, '登录').click();
+  if (shelfScheme) {
+    await page.getByTestId('pbs-dockbar').getByRole('button', { name: '设置' }).click();
+    await page.getByRole('button', { name: /^配色/ }).click();
+    await page.getByRole('radio', { name: shelfScheme }).click();
+    await page.keyboard.press('Escape');
+    await page.getByRole('dialog', { name: '配色' }).waitFor({ state: 'hidden' });
+    await page.keyboard.press('Escape');
+  }
   const [response] = await Promise.all([
     page.waitForResponse((result) => result.url() === openUrl && result.request().method() === 'GET'),
     page.getByRole('link', { name: book.title, exact: true }).click(),
@@ -78,10 +86,14 @@ try {
   const fontSize = fontPatch.preferences.defaultFontSize;
   await button(original, 'Font & Layout').press('Enter');
   await button(original, 'Color').press('Enter');
-  const themeWrite = saved(original, (data) => data.preferences?.theme?.startsWith('sepia'));
-  await button(original, 'Sepia').press('Enter');
+  const themeWrite = saved(original, (data) => data.preferences?.theme === 'grass-dark');
+  const schemes = original.getByRole('radiogroup', { name: '配色方案' });
+  await schemes.waitFor();
+  assert.equal(await schemes.getByRole('radio').count(), 10);
+  await schemes.getByRole('radio', { name: '墨绿夜' }).press('Space');
   await themeWrite;
-  await button(original, 'Color').press('Enter');
+  await original.keyboard.press('Escape');
+  await schemes.waitFor({ state: 'hidden' });
 
   await original.setViewportSize({ width: 1050, height: 850 });
   const firstAudio = original.waitForResponse((response) => response.url() === `${api}/api/tts/speak` && response.ok());
@@ -102,13 +114,20 @@ try {
   await voiceWrite;
   await original.close();
 
+  const { page: override, state: beforeOverride } = await open('preferences-reader', '雾蓝');
+  assert.equal(beforeOverride.preferences.theme, 'grass-dark');
+  assert.equal(await override.locator('html').getAttribute('data-theme'), 'sky-light');
+  await override.close();
+
   const { page: fresh, state: restored } = await open();
   assert.equal(restored.bookmarks[0]?.id, bookmark.id);
   assert.equal(restored.preferences.defaultFontSize, fontSize);
   assert.equal(restored.voice_id, chosenVoice);
+  // At 120px the last spoken sentence can occupy a later page than the original bookmark.
+  await fresh.locator('foliate-view').evaluate((view, cfi) => view.goTo(cfi), bookmark.cfi);
   await fresh.mouse.move(490, 7);
   await button(fresh, 'Remove Bookmark').waitFor();
-  await fresh.waitForFunction(() => document.documentElement.getAttribute('data-theme')?.startsWith('sepia'));
+  await fresh.waitForFunction(() => document.documentElement.getAttribute('data-theme') === 'grass-dark');
   await fresh.setViewportSize({ width: 580, height: 850 });
   await fresh.mouse.move(280, 841);
   await button(fresh, 'Font & Layout').press('Enter');
@@ -124,7 +143,7 @@ try {
   const { page: other, state: privateState } = await open('other-reader');
   await other.mouse.move(490, 7);
   await button(other, 'Add Bookmark').waitFor();
-  assert.ok(!(await other.locator('html').getAttribute('data-theme'))?.startsWith('sepia'));
+  assert.notEqual(await other.locator('html').getAttribute('data-theme'), 'grass-dark');
   assert.deepEqual(privateState.bookmarks, []);
   assert.equal(privateState.voice_id, null);
   await other.close();
@@ -165,6 +184,7 @@ try {
   await degraded.close();
 
   const { page: reopen } = await open();
+  await reopen.locator('foliate-view').evaluate((view, cfi) => view.goTo(cfi), bookmark.cfi);
   const removed = saved(reopen, (data) => data.bookmarks?.remove.includes(bookmark.id));
   await reopen.mouse.move(490, 7);
   await button(reopen, 'Remove Bookmark').click();

@@ -50,9 +50,12 @@ const getInitialScrollTarget = (
 const TOCView: React.FC<{
   bookKey: string;
   toc: TOCItem[];
-}> = ({ bookKey, toc }) => {
+  onNavigate?: () => void;
+}> = ({ bookKey, toc, onNavigate }) => {
   const { getView, getViewSettings, getProgress } = useReaderStore();
   const { sideBarBookKey, isSideBarVisible, setSideBarVisible } = useSidebarStore();
+  const embedded = !!onNavigate;
+  const visible = embedded || (isSideBarVisible && sideBarBookKey === bookKey);
   const progress = getProgress(bookKey);
   const isEink = !!getViewSettings(bookKey)?.isEink;
 
@@ -162,7 +165,7 @@ const TOCView: React.FC<{
         if (parentContainer) {
           const parentRect = parentContainer.getBoundingClientRect();
           const availableHeight = parentRect.height - (rect.top - parentRect.top);
-          setContainerHeight(Math.max(400, availableHeight));
+          setContainerHeight(embedded ? parentContainer.clientHeight : Math.max(400, availableHeight));
         }
       }
     };
@@ -179,8 +182,9 @@ const TOCView: React.FC<{
     return () => {
       window.removeEventListener('resize', updateHeight);
       if (resizeObserver) resizeObserver.disconnect();
+      if (scrollCooldownRef.current) clearTimeout(scrollCooldownRef.current);
     };
-  }, []);
+  }, [embedded]);
 
   const activeHref = progress?.sectionHref ?? null;
   const flatItems = useMemo(() => flattenTOC(toc, expandedItems), [toc, expandedItems]);
@@ -188,8 +192,8 @@ const TOCView: React.FC<{
   // reading page. It sits after the active item, so flatItems indices (used by
   // the auto-scroll effects) stay valid against this rendered list.
   const displayItems = useMemo(
-    () => buildTOCDisplayItems(flatItems, activeHref, progress?.page),
-    [flatItems, activeHref, progress?.page],
+    () => embedded ? flatItems : buildTOCDisplayItems(flatItems, activeHref, progress?.page),
+    [embedded, flatItems, activeHref, progress?.page],
   );
   // Keep the refs read by the OverlayScrollbars `initialized` callback current.
   activeHrefRef.current = activeHref;
@@ -210,15 +214,16 @@ const TOCView: React.FC<{
 
   const handleItemClick = useCallback(
     (item: TOCItem) => {
-      if (isPrivateReader && item.href && window.innerWidth < 640) {
+      if (!embedded && isPrivateReader && item.href && window.innerWidth < 640) {
         setSideBarVisible(false);
       }
       eventDispatcher.dispatch('navigate', { bookKey, href: item.href });
       if (item.href) {
         getView(bookKey)?.goTo(item.href);
+        onNavigate?.();
       }
     },
-    [bookKey, getView, setSideBarVisible],
+    [bookKey, getView, setSideBarVisible, embedded, onNavigate],
   );
 
   const handleCurrentPositionClick = useCallback(() => {
@@ -229,7 +234,7 @@ const TOCView: React.FC<{
   }, [bookKey, getView, getProgress]);
 
   useEffect(() => {
-    if (!isSideBarVisible || sideBarBookKey !== bookKey) {
+    if (!visible) {
       userScrolledRef.current = false;
       pendingScrollRef.current = false;
       initialAutoScrollProcessedRef.current = false;
@@ -248,10 +253,10 @@ const TOCView: React.FC<{
       }
       initialAutoScrollProcessedRef.current = true;
     }
-  }, [isSideBarVisible, sideBarBookKey, bookKey, toc, progress]);
+  }, [visible, bookKey, toc, progress]);
 
   useEffect(() => {
-    if (!pendingScrollRef.current || !activeHref || !isSideBarVisible) return;
+    if (!pendingScrollRef.current || !activeHref || !visible) return;
     const idx = flatItems.findIndex((f) => f.item.href === activeHref);
     if (idx === -1) {
       // The active section's parents were just queued to expand by the
@@ -278,7 +283,7 @@ const TOCView: React.FC<{
       });
     }
     pendingScrollRef.current = false;
-  }, [flatItems, activeHref, isSideBarVisible, isEink]);
+  }, [flatItems, activeHref, visible, isEink]);
 
   return (
     <div ref={containerRef} className='toc-list rounded' role='tree'>

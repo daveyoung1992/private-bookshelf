@@ -10,6 +10,7 @@ import { createApp } from '../../../server/src/app.ts';
 import { createUser, parseUserInput } from '../../../server/src/admin.ts';
 import { buildSineWav } from '../../../server/src/tts/wav.ts';
 import { launchBrowser } from './_launch.mjs';
+import { chooseLockScreenTitle } from './_lock-screen.mjs';
 import { openAdminSetting, openAdminSection, openBookCast, openBookChapters, openBookImport, openVoiceGroups } from './_admin-navigation.mjs';
 
 const shelf = new URL('/readest/', process.env.PBS_READER_ORIGIN || 'http://127.0.0.1:3001');
@@ -104,7 +105,7 @@ async function login(username, secret, locale) {
   await page.getByLabel('用户名', { exact: true }).fill(username);
   await page.getByLabel('密码', { exact: true }).fill(secret);
   await button('登录').click();
-  await button('退出登录').waitFor();
+  await page.getByTestId('pbs-dockbar').waitFor();
   return page;
 }
 
@@ -320,6 +321,7 @@ try {
   await admin.screenshot({ path: '/tmp/pbs-audio-jobs.png', fullPage: true });
 
   const reader = await login('cast-reader', passphrase, 'en-US');
+  await chooseLockScreenTitle(reader, '逐句');
   const readButton = (name) => reader.getByRole('button', { name, exact: true });
   async function pauseAndExpand(page) {
     const dock = page.getByTestId('global-player');
@@ -403,6 +405,20 @@ try {
   await reader.close();
 
   const otherReader = await login('cast-reader-two', passphrase, 'en-US');
+  await chooseLockScreenTitle(otherReader, '章节');
+  await otherReader.evaluate(() => {
+    const session = navigator.mediaSession;
+    const descriptor = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(session), 'metadata');
+    window.castLockTitles = [];
+    Object.defineProperty(session, 'metadata', {
+      configurable: true,
+      get() { return descriptor.get.call(this); },
+      set(metadata) {
+        descriptor.set.call(this, metadata);
+        if (metadata) window.castLockTitles.push({ title: metadata.title, album: metadata.album });
+      },
+    });
+  });
   await otherReader.getByRole('link', { name: title, exact: true }).click();
   await otherReader.waitForFunction(() => document.querySelector('foliate-view')?.lastLocation?.cfi);
   await otherReader.mouse.move(450, 732);
@@ -465,6 +481,13 @@ try {
   const secondChapter = await nextChapter;
   assert.notEqual(secondChapter.request().postDataJSON().cast_revision_id, previousCast);
   assert.equal(secondChapter.headers()['x-pbs-audio-source'], 'shared');
+  // The response can precede audio. Wait until chapter two is audible, then
+  // inspect every Media Session assignment during the default-mode playback.
+  await otherReader.waitForFunction(() => window.castLockTitles.some(card => card.title === '第二章 来信'));
+  const lockCards = await otherReader.evaluate(() => window.castLockTitles);
+  assert.ok(lockCards.some(card => card.title === '第一章 站台'));
+  assert.ok(lockCards.every(card => card.title === card.album && [title, '第一章 站台', '第二章 来信'].includes(card.title)),
+    'the default lock-screen mode must never publish a dialogue or narration sentence');
   assert.ok(calls.some(({ text, path }) => text === '第二章 来信' && path === '/narrator/api/synthesis'));
   assert.ok(!calls.some(({ text, path }) => text === '第二章 来信' && path === '/support/api/synthesis'),
     'publishing a cast change must leave completed speech alone');

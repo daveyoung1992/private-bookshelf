@@ -1,6 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { VoiceCatalog } from '@/components/privateBookshelf/VoiceCatalog';
+import { shelfSchemeVars } from '@/components/privateBookshelf/colorSchemes';
 
 const voices = Array.from({ length: 2005 }, (_, index) => ({
   id: `voice-${index}`,
@@ -30,6 +31,48 @@ afterEach(() => {
   vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+});
+
+test('shares the host palette with audition controls and the portaled filter sheet', async () => {
+  const light = shelfSchemeVars('cherry', 'light', false);
+  const dark = shelfSchemeVars('grass', 'dark', true);
+  const view = (theme: typeof light) => (
+    <div style={theme}>
+      <VoiceCatalog voices={voices.slice(0, 4)} current='voice-1' value='voice-1'
+        playingId='voice-1' autoFocus={false} onSelect={vi.fn()} onPreview={vi.fn()}
+        filterSheetStyle={theme} />
+    </div>
+  );
+  const { container, rerender } = render(view(light));
+  const catalog = container.querySelector('.pbs-voice-catalog')!;
+  const aliases = {
+    '--vc-bg': '--surface', '--vc-field': '--surface2', '--vc-ink': '--ink',
+    '--vc-muted': '--sub', '--vc-line': '--line', '--vc-accent': '--accent',
+    '--vc-on-accent': '--on-accent', '--vc-soft': '--accent-soft',
+  };
+  for (const [alias, token] of Object.entries(aliases)) {
+    expect(getComputedStyle(catalog).getPropertyValue(alias)).toContain(`var(${token},`);
+  }
+  const sample = screen.getByRole('button', { name: '试听候选 · 音色 1' });
+  expect(getComputedStyle(sample).color).toBe('var(--vc-on-accent)');
+  expect(catalog.contains(sample)).toBe(true);
+
+  fireEvent.click(screen.getByRole('button', { name: '筛选' }));
+  const sheet = await screen.findByRole('dialog', { name: '筛选音色' });
+  expect(container.contains(sheet)).toBe(false);
+  for (const theme of [light, dark]) {
+    rerender(view(theme));
+    for (const token of Object.values(aliases)) {
+      expect(sheet.style.getPropertyValue(token)).toBe(theme[token as keyof typeof theme]);
+    }
+    expect(sheet.style.colorScheme).toBe(theme.colorScheme);
+    const confirm = within(sheet).getByRole('button', { name: '确认筛选' });
+    expect(getComputedStyle(confirm).color).toBe('var(--vc-on-accent)');
+  }
+  fireEvent.change(within(sheet).getByRole('combobox', { name: '语言' }), { target: { value: '普通话' } });
+  fireEvent.click(within(sheet).getByRole('button', { name: '确认筛选' }));
+  await waitFor(() => expect(screen.queryByRole('dialog', { name: '筛选音色' })).toBeNull());
+  expect(screen.getByRole('button', { name: '移除语言筛选' })).toBeTruthy();
 });
 
 test('windows the options and audition buttons together throughout a 2,005-voice catalog', async () => {

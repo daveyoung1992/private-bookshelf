@@ -1,5 +1,7 @@
 import clsx from 'clsx';
 import React, { useCallback, useEffect, useRef } from 'react';
+import { Palette, Pause } from 'lucide-react';
+import { isPrivateReader } from '@/services/privateBookshelf/readerHost';
 import { FaHeadphones } from 'react-icons/fa6';
 import { RiArrowLeftSLine, RiArrowRightSLine } from 'react-icons/ri';
 import { RiArrowGoBackLine, RiArrowGoForwardLine } from 'react-icons/ri';
@@ -19,6 +21,9 @@ const DesktopFooterBar: React.FC<FooterBarChildProps> = ({
   progressFraction,
   navigationHandlers,
   forceMobileLayout,
+  ttsFromHere,
+  ttsPlaying,
+  onSetActionTab,
   onSpeakText,
 }) => {
   const _ = useTranslation();
@@ -111,12 +116,23 @@ const DesktopFooterBar: React.FC<FooterBarChildProps> = ({
         value={progressValue}
         onChange={(e) => handleProgressChange(parseInt(e.target.value, 10))}
       />
+      {isPrivateReader && (
+        <Button icon={<Palette size={19} />} label='配色' className='pbs-tool-color'
+          onClick={() => onSetActionTab('color')} />
+      )}
       <ReaderPluginButtons bookKey={bookKey} />
-      <Button
-        icon={<FaHeadphones className={viewState?.ttsEnabled ? 'text-blue-500' : ''} />}
-        onClick={onSpeakText!}
-        label={_('Speak')}
-      />
+      {isPrivateReader && ttsFromHere ? (
+        <Button icon={<><FaHeadphones /><span className='whitespace-nowrap'>从这里听</span></>}
+          className='pbs-tool-tts !w-auto shrink-0 gap-1 !px-2' onClick={onSpeakText} label='从这里听' />
+      ) : (
+        <Button
+          icon={isPrivateReader && ttsPlaying ? <Pause size={19} /> :
+            <FaHeadphones className={viewState?.ttsEnabled ? 'text-blue-500' : ''} />}
+          onClick={onSpeakText}
+          className={isPrivateReader ? 'pbs-tool-tts' : undefined}
+          label={isPrivateReader && ttsPlaying ? '暂停' : _('Speak')}
+        />
+      )}
       {!viewSettings?.showPaginationButtons && (
         <Button
           icon={getNavigationIcon(viewSettings?.rtl, <RiArrowRightSLine />, <RiArrowLeftSLine />)}

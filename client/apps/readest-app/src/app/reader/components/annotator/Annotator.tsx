@@ -82,7 +82,6 @@ import {
 } from '../../utils/globalAnnotations';
 import { annotationToolButtons } from './AnnotationTools';
 import AnnotationRangeEditor from './AnnotationRangeEditor';
-import { Button as SelectionButton } from '@headlessui/react';
 import { createTouchSelection, detachTouchSelection, touchRange, usesTouchSelection } from '../../utils/touchSelection';
 import SelectionRangeEditor from './SelectionRangeEditor';
 import AnnotationPopup from './AnnotationPopup';
@@ -242,8 +241,7 @@ const Annotator: React.FC<{ bookKey: string; contentInsets: Insets }> = ({
   const annotPopupToolSize = useResponsiveSize(44);
   const toolbarTypes = getToolbarToolTypes(viewSettings.annotationToolbarItems, canShare);
   const pluginButtons = useSelectionPlugins(selection?.text, () => handleDismissPopupAndSelection());
-  const pluginToolSize = useResponsiveSize(100);
-  const toolsWidth = toolbarTypes.length * annotPopupToolSize + pluginButtons.length * pluginToolSize;
+  const toolsWidth = (toolbarTypes.length + pluginButtons.length) * annotPopupToolSize;
   const annotPopupWidth = selection?.annotated
     ? annotPopupMaxWidth
     : Math.min(Math.max(toolsWidth, annotPopupToolSize), annotPopupMaxWidth);
@@ -332,16 +330,7 @@ const Annotator: React.FC<{ bookKey: string; contentInsets: Insets }> = ({
   const touch = useMemo(() => createTouchSelection(doc =>
     getView(bookKey)?.renderer?.getContents().find(content => content.doc === doc)?.overlayer,
   ), [bookKey, getView]);
-  const toolsOpen = useReaderStore(s => s.hoveredBookKey === bookKey);
   const nativeListeners = useRef(new WeakMap<Document, AbortController>());
-  const preferCustom = useRef<boolean | null>(null);
-  const reportedTouchMode = useRef(false);
-  const [touchNotice, setTouchNotice] = useState('');
-  useEffect(() => {
-    if (!touchNotice) return;
-    const timer = setTimeout(() => setTouchNotice(''), 3500);
-    return () => clearTimeout(timer);
-  }, [touchNotice]);
   useEffect(() => touch.clear, [touch]);
   const handleDismissPopup = useMemo(() => {
     const dismiss = () => {
@@ -523,24 +512,13 @@ const Annotator: React.FC<{ bookKey: string; contentInsets: Insets }> = ({
     if (!doc?.defaultView) return;
     nativeListeners.current.get(doc)?.abort();
     detachTouchSelection(doc);
-    if (isPrivateReader && !bookData.isFixedLayout) {
-      if (preferCustom.current === null) {
-        const mode = new URLSearchParams(location.search).get('selection');
-        if (mode === 'custom' || mode === 'native') preferCustom.current = mode === 'custom';
-        else try { preferCustom.current = sessionStorage.getItem('pbs-touch-selection') === 'custom'; } catch { /* native */ }
-      }
-      if (preferCustom.current && (navigator.maxTouchPoints > 0 || window.innerWidth < 640 && 'ontouchstart' in window)) {
-        const scrolled = () => !!getViewSettings(bookKey)?.scrolled;
-        const attached = touch.attach(doc, range => void commitTouch(range, index), () => {
-          isTextSelected.current = false;
-          handleDismissPopup();
-        }, scrolled);
-        if (!reportedTouchMode.current) {
-          reportedTouchMode.current = true;
-          setTouchNotice(attached ? (scrolled() ? '自定义选词 · 滚动模式' : '自定义选词 · 翻页模式') : '当前浏览器使用原生选词');
-        }
-        if (attached) return;
-      }
+    if (isPrivateReader && !bookData.isFixedLayout &&
+        (navigator.maxTouchPoints > 0 || (window.innerWidth < 640 && 'ontouchstart' in window))) {
+      const attached = touch.attach(doc, range => void commitTouch(range, index), () => {
+        isTextSelected.current = false;
+        handleDismissPopup();
+      }, () => !!getViewSettings(bookKey)?.scrolled);
+      if (attached) return;
     }
 
     const handleTouchmove = (ev: TouchEvent) => {
@@ -633,27 +611,6 @@ const Annotator: React.FC<{ bookKey: string; contentInsets: Insets }> = ({
     detail.doc?.addEventListener('contextmenu', handleContextmenu, opts);
   };
   const onLoad = (event: Event) => bindSelection((event as CustomEvent).detail);
-
-  // Read the live chapter rather than the requested mode or a preloaded neighbour.
-  const chapters = toolsOpen && isPrivateReader && !bookData.isFixedLayout
-    ? view?.renderer?.getContents?.() ?? [] : [];
-  const visibleDoc = chapters.find(c => c.index === view?.renderer?.primaryIndex)?.doc ?? chapters[0]?.doc;
-  const customActive = !!visibleDoc && usesTouchSelection(visibleDoc);
-  const toggleSelection = () => {
-    const enable = !customActive;
-    preferCustom.current = enable;
-    try {
-      if (enable) sessionStorage.setItem('pbs-touch-selection', 'custom');
-      else sessionStorage.removeItem('pbs-touch-selection');
-    } catch { /* Keep the explicit choice for this reader even without storage. */ }
-    handleDismissPopupAndSelection();
-    reportedTouchMode.current = true;
-    for (const { doc, index } of chapters) {
-      if (index != null) bindSelection({ doc, index });
-    }
-    setTouchNotice(visibleDoc && usesTouchSelection(visibleDoc) ? '自定义选词已开启' :
-      enable ? '此页面不支持自定义选词' : '已恢复原生选词');
-  };
 
   const onCreateOverlay = (event: Event) => {
     const detail = (event as CustomEvent).detail;
@@ -2215,16 +2172,6 @@ const Annotator: React.FC<{ bookKey: string; contentInsets: Insets }> = ({
 
   return (
     <div ref={containerRef} role='toolbar' tabIndex={-1}>
-      {visibleDoc && (navigator.maxTouchPoints > 0 || window.innerWidth < 640 && 'ontouchstart' in window) && (
-        <SelectionButton aria-pressed={customActive} onClick={toggleSelection}
-          className='btn btn-sm bg-base-100 text-base-content fixed right-3 z-[125] shadow-md'
-          style={{ top: 'calc(env(safe-area-inset-top, 0px) + 3.25rem)' }}>
-          {customActive ? '自定义选词' : '原生选词'}
-        </SelectionButton>
-      )}
-      {touchNotice && <div className='toast toast-top toast-center pointer-events-none z-[130] mt-24' role='status'>
-        <span className='badge badge-neutral pointer-events-none whitespace-nowrap'>{touchNotice}</span>
-      </div>}
       {showDictionaryPopup &&
         (() => {
           // Below `sm` (or short landscape) we present the dictionary as a

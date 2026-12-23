@@ -113,6 +113,7 @@ jobs:
           node tests/e2e/reader-host.mjs
           node tests/e2e/plugins.mjs
           node tests/e2e/shelf-details.mjs
+          node tests/e2e/shelf-resume.mjs
           node tests/e2e/reader-state.mjs
           node tests/e2e/admin-crud.mjs
           node tests/e2e/admin-audit.mjs
@@ -121,6 +122,8 @@ jobs:
           node tests/e2e/epub-import.mjs
           node tests/e2e/ai-analysis.mjs
           node tests/e2e/tts-managed.mjs
+          node tests/e2e/reader-audio-recovery.mjs
+          node tests/e2e/tts-from-here.mjs
           node tests/e2e/book-cast.mjs
           node tests/e2e/playback-prefetch.mjs
           node tests/e2e/continuous-listening.mjs

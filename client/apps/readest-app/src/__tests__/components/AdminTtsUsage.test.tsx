@@ -30,7 +30,7 @@ const analysis: AiUsageCall = {
   job_id: 'job/1', book_id: 'book', chapter_id: 'chapter/1',
   input_tokens: 12480, output_tokens: 1820, total_tokens: 14300, calls: 4, granularity: 'aggregate',
 };
-function setup(hash = '#tts-usage', call = analysis) {
+function setup(hash = '#tts-usage', call = analysis, ttsAttempt = attempt) {
   const methods = {
     adminAiAccounts: vi.fn(async () => [ai]),
     adminTtsAccounts: vi.fn(async () => ({ accounts: [tts] })),
@@ -38,7 +38,7 @@ function setup(hash = '#tts-usage', call = analysis) {
     adminBooks: vi.fn(async () => [{ id: 'book', title: '雾港来信' }]),
     adminVoiceGroups: vi.fn(async () => [{ id: 'group', label: '沉稳男声' }]),
     adminTtsUsage: vi.fn(async (query: URLSearchParams) => ({
-      accounts: [quota], attempts: query.has('cursor') ? [{ ...attempt, id: 'next', status: 'succeeded' }] : [attempt],
+      accounts: [quota], attempts: query.has('cursor') ? [{ ...ttsAttempt, id: 'next', status: 'succeeded' }] : [ttsAttempt],
       next_cursor: query.has('cursor') ? null : 'second', summary: { requests: 2, chars: 990 },
     })),
     adminAiUsageCalls: vi.fn(async (query: URLSearchParams) => ({
@@ -106,6 +106,37 @@ test('shows provider and site quota separately and carries inclusive dates and l
   await link('青川 · 结果未知');
   fireEvent.click(screen.getByText('重置筛选'));
   await waitFor(() => expect(methods.query()).toMatchObject({ month, account_id: id }));
+});
+
+test('shows recorded diagnostics when HTTP 200 returns invalid audio', async () => {
+  setup('#tts-usage/calls/tts/same%2Fid', analysis, {
+    ...attempt, error: 'invalid_output', upstream_status: 200, latency_ms: 1234,
+    failure_scope: 'provider', failure_detail: 'wave_header',
+  });
+  fireEvent.click(await link('青川 · 结果未知'));
+  await screen.findByText('请求可能已经计费，请核对供应商读数。');
+  const fields = {
+    'HTTP 状态': '200', '耗时': '1,234 ms', '失败范围': '语音供应商',
+    '具体原因': 'WAV 音频文件头无效', '错误码': 'invalid_output', '错误说明': '供应商返回了无效音频。',
+  };
+  for (const [label, value] of Object.entries(fields)) {
+    expect(screen.getByText(label).nextElementSibling?.textContent).toBe(value);
+  }
+});
+
+test.each([
+  attempt,
+  { ...attempt, finished_at: '2026-06-18T09:29:02+08:00', upstream_status: null,
+    latency_ms: null, failure_scope: null, failure_detail: null },
+])('leaves unrecorded TTS diagnostics blank for historical attempts (%#)', async (legacy) => {
+  setup('#tts-usage/calls/tts/same%2Fid', analysis, legacy);
+  fireEvent.click(await link('青川 · 结果未知'));
+  await screen.findByText('调用详情');
+  for (const label of ['HTTP 状态', '耗时', '失败范围', '具体原因']) {
+    expect(screen.getByText(label).nextElementSibling?.textContent).toBe('—');
+  }
+  expect(screen.getByText('错误码').nextElementSibling?.textContent).toBe('timeout');
+  expect(screen.getByText('供应商响应超时。')).toBeTruthy();
 });
 
 test('combines full filtered totals, preserves the page on return, clears cursors and excludes aggregates from TTS filters', async () => {

@@ -4,7 +4,8 @@ import { footerInfoVisible } from './footerBand';
 // Card height of the TTS mini player (h-14). See getTTSMiniPlayerClearance for
 // when the reader text reserves a band of this height.
 export const TTS_MINI_PLAYER_HEIGHT = 56;
-export const BOOKSHELF_BAR_HEIGHT = 70;
+export const BOOKSHELF_BAR_HEIGHT = 74;
+export const BOOKSHELF_DOCK_HEIGHT = 74;
 export const BOOKSHELF_WIDE_BAR_HEIGHT = 78;
 
 // 64px mobile nav bar / 52px desktop footer bar. The player fuses flush
@@ -57,7 +58,7 @@ export const getTTSMiniPlayerClearance = (
   if (!keepClearAboveMobileToolbar && viewSettings.ttsPlayerStyle !== 'minimal') return 0;
   const restingOffset = getTTSMiniPlayerBottomOffset(viewSettings);
   const bottomOffset = keepClearAboveMobileToolbar
-    ? Math.max(restingOffset, ABOVE_MOBILE_BAR)
+    ? Math.max(restingOffset, BOOKSHELF_DOCK_HEIGHT)
     : restingOffset;
   return bottomOffset + height + safeAreaBottom;
 };

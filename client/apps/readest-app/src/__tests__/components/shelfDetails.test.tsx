@@ -35,7 +35,7 @@ afterEach(() => {
 
 it('uses one recent-book summary and prefers the actual chapter during playback', async () => {
   const { api, summary, toc } = shelfApi();
-  const props = { book, api, isCurrent, onOpen: vi.fn(), onSessionExpired: vi.fn(), onUnavailable: vi.fn(), readerHref: '/reader' };
+  const props = { book, api, isCurrent, onOpen: vi.fn(), onSessionExpired: vi.fn(), onUnavailable: vi.fn(), readerHref: '/reader', listeningHref: '/reader?tool=tts' };
   const { rerender } = render(<ShelfFeatured {...props} nowPlaying={null} />);
   await screen.findByText('出发');
   expect(summary).toHaveBeenCalledExactlyOnceWith(book.id, expect.any(AbortSignal));
@@ -46,7 +46,92 @@ it('uses one recent-book summary and prefers the actual chapter during playback'
   expect(summary).toHaveBeenCalledTimes(1);
 });
 
-it('loads the detail directory only when expanded and keeps the listening chapter selected', async () => {
+it('links the cover to details, the card to reading and the play button to the same resume position', async () => {
+  const { api } = shelfApi();
+  const onOpen = vi.fn();
+  const readerHref = '/readest/reader.html?book=book';
+  const { container } = render(<ShelfFeatured book={book} api={api} isCurrent={isCurrent}
+    nowPlaying={null} readerHref={readerHref} listeningHref={`${readerHref}&tool=tts`} onOpen={onOpen} onSessionExpired={vi.fn()} onUnavailable={vi.fn()} />);
+  await screen.findByText('出发');
+  const shortcut = screen.getByRole('link', { name: `继续听书《${book.title}》` });
+  expect(shortcut.querySelector('svg.lucide-play')).toBeTruthy();
+  const cover = screen.getByRole('link', { name: `查看《${book.title}》详情` });
+  expect(cover.getAttribute('href')).toBe('#book/book');
+  expect(cover.querySelector('[aria-hidden]')).toBeTruthy();
+  expect(container.querySelectorAll('a a')).toHaveLength(0);
+  expect(screen.queryByText('详情')).toBeNull();
+  for (const link of [screen.getByRole('link', { name: book.title }), shortcut]) {
+    expect(link.getAttribute('href')).toBe(link === shortcut ? readerHref + '&tool=tts' : readerHref);
+    link.addEventListener('click', event => event.preventDefault(), { once: true });
+    onOpen.mockClear();
+    fireEvent.click(link);
+    expect(onOpen).toHaveBeenCalledTimes(1);
+  }
+});
+
+it.each([true, false])('toggles the featured player and keeps the original reading link (playing=%s)', async playing => {
+  const { api } = shelfApi();
+  const onOpen = vi.fn();
+  const readerHref = '/readest/reader.html?book=book';
+  const nowPlaying = { bookId: book.id, title: book.title, chapter: '到达', chapterOrdinal: 2, playing };
+  const toggle = vi.fn();
+  window.addEventListener('pbs:toggle-playback', toggle);
+  try {
+    render(<ShelfFeatured book={book} api={api} isCurrent={isCurrent}
+      nowPlaying={nowPlaying} readerHref={readerHref} listeningHref={`${readerHref}&tool=tts`}
+      onOpen={onOpen} onSessionExpired={vi.fn()} onUnavailable={vi.fn()} />);
+    await waitFor(() => expect(screen.getByRole('img', { name: '到达，全书约 50%' })).toBeTruthy());
+    expect(screen.getByRole('link', { name: `查看《${book.title}》详情` }).getAttribute('href'))
+      .toBe(`#book/${encodeURIComponent(book.id)}`);
+    const button = screen.getByRole('button', { name: `${playing ? '暂停' : '继续'}《${book.title}》朗读` });
+    expect(button.querySelector(`svg.lucide-${playing ? 'pause' : 'play'}[aria-hidden="true"]`)).toBeTruthy();
+    fireEvent.click(button);
+    expect(toggle).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ detail: book.id }));
+    expect(onOpen).not.toHaveBeenCalled();
+    const link = screen.getByRole('link', { name: book.title });
+    expect(link.getAttribute('href')).toBe(readerHref);
+    link.addEventListener('click', event => event.preventDefault(), { once: true });
+    fireEvent.click(link);
+    expect(onOpen).toHaveBeenCalledTimes(1);
+    expect(toggle).toHaveBeenCalledTimes(1);
+  } finally {
+    window.removeEventListener('pbs:toggle-playback', toggle);
+  }
+});
+
+it('uses one position for both modes and only follows live playback of this book', () => {
+  const { api, summary } = shelfApi();
+  const saved = { ...book, progress: {
+    chapter_count: 4,
+    reading: { chapter: 2, title: '出发', fraction: 0.42, updated_at: '' },
+  } };
+  const props = { book: saved, api, isCurrent, onOpen: vi.fn(), onSessionExpired: vi.fn(), onUnavailable: vi.fn(),
+    readerHref: '/reader', listeningHref: '/reader?tool=tts' };
+  const { rerender } = render(<ShelfFeatured {...props} nowPlaying={null} />);
+  expect(screen.getByRole('img', { name: '出发，全书 42%' }).firstElementChild?.getAttribute('style')).toContain('42%');
+  expect(screen.getAllByRole('img')).toHaveLength(1);
+  expect(screen.getByRole('link', { name: `继续听书《${book.title}》` }).getAttribute('href')).toBe(props.listeningHref);
+  expect(summary).not.toHaveBeenCalled();
+  const live = { bookId: 'other', title: '另一本', chapter: '终章', chapterOrdinal: 4, playing: true };
+  rerender(<ShelfFeatured {...props} nowPlaying={live} />);
+  expect(screen.getByText('出发')).toBeTruthy();
+  rerender(<ShelfFeatured {...props} nowPlaying={{ ...live, bookId: book.id }} />);
+  expect(screen.getByText('终章')).toBeTruthy();
+  expect(screen.getByRole('img', { name: '终章，全书约 75%' }).firstElementChild?.getAttribute('style')).toContain('75%');
+  expect(screen.getAllByRole('img')).toHaveLength(1);
+});
+
+it('does not draw progress tracks for missing positions', async () => {
+  const { api, summary } = shelfApi();
+  summary.mockResolvedValue({ chapter_count: 2, chapter: null, title: null });
+  const empty = book;
+  render(<ShelfFeatured book={empty} api={api} isCurrent={isCurrent} nowPlaying={null}
+    readerHref='/reader' listeningHref='/reader?tool=tts' onOpen={vi.fn()} onSessionExpired={vi.fn()} onUnavailable={vi.fn()} />);
+  await waitFor(() => expect(summary).toHaveBeenCalledTimes(1));
+  expect(screen.queryByRole('img')).toBeNull();
+});
+
+it('opens the detail directory by default and keeps the listening chapter selected', async () => {
   const { api, summary, toc } = shelfApi();
   const nowPlaying = { bookId: book.id, title: book.title, chapter: '到达', chapterOrdinal: 2, playing: false };
   render(<ShelfBookDetail bookId={book.id} api={api} isCurrent={isCurrent} readerHref='/reader' nowPlaying={nowPlaying} />);
@@ -54,10 +139,10 @@ it('loads the detail directory only when expanded and keeps the listening chapte
   expect(screen.getByTestId('shelf-book-current-chapter').textContent).toBe('已暂停在 到达');
   expect(screen.getByRole('link', { name: '回到原文' })).toBeTruthy();
   expect(summary).toHaveBeenCalledTimes(1);
-  expect(toc).not.toHaveBeenCalled();
-  fireEvent.click(screen.getByRole('button', { name: '展开目录' }));
+  expect(toc).toHaveBeenCalledTimes(1);
   const chapter = await screen.findByText('到达', { exact: true });
-  expect(chapter.getAttribute('aria-current')).toBe('location');
+  expect(chapter.closest('li')?.getAttribute('aria-current')).toBe('location');
+  expect(chapter.getAttribute('href')).toBe('/reader?chapter=2');
   fireEvent.click(screen.getByRole('button', { name: '收起目录' }));
   fireEvent.click(screen.getByRole('button', { name: '展开目录' }));
   await screen.findByText('到达', { exact: true });
@@ -67,12 +152,13 @@ it('loads the detail directory only when expanded and keeps the listening chapte
 it('keeps opening available on a transient summary failure and hides details when the directory loses access', async () => {
   const { api, summary, toc } = shelfApi();
   summary.mockRejectedValue(new ApiError(503, 'unavailable'));
-  toc.mockRejectedValue(new ApiError(403, 'forbidden'));
+  const directory = Promise.withResolvers<ChapterRef[]>();
+  toc.mockReturnValue(directory.promise);
   const onUnavailable = vi.fn();
   render(<ShelfBookDetail bookId={book.id} api={api} isCurrent={isCurrent} readerHref='/reader' onUnavailable={onUnavailable} />);
   await screen.findByRole('heading', { name: book.title });
   expect(screen.getByRole('link', { name: '阅读' })).toBeTruthy();
-  fireEvent.click(screen.getByRole('button', { name: '展开目录' }));
+  directory.reject(new ApiError(403, 'forbidden'));
   await screen.findByRole('alert');
   expect(screen.queryByRole('heading', { name: book.title })).toBeNull();
   expect(onUnavailable).toHaveBeenCalledExactlyOnceWith(book.id);

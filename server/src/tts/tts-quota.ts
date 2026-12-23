@@ -98,6 +98,10 @@ export type TtsUsageAttempt = {
   render_digest: string | null;
   status: AttemptStatus;
   error: TtsFailure | 'canceled' | null;
+  upstream_status: number | null;
+  failure_scope: string | null;
+  failure_detail: string | null;
+  latency_ms: number | null;
   started_at: string;
   finished_at: string | null;
 };
@@ -368,7 +372,8 @@ export class TtsQuota {
       }
       for (const [name, type] of [['work_key', 'TEXT'], ['request_bytes', 'INTEGER'], ['estimates_json', 'TEXT'],
         ['render_digest', 'TEXT'], ['committed_hash', 'TEXT'], ['source', 'TEXT'], ['budget', 'TEXT'],
-        ['job_id', 'TEXT'], ['budget_key', 'TEXT'], ['personal_month', 'TEXT'], ['upstream_status', 'INTEGER'], ['failure_scope', 'TEXT']]) {
+        ['job_id', 'TEXT'], ['budget_key', 'TEXT'], ['personal_month', 'TEXT'], ['upstream_status', 'INTEGER'], ['failure_scope', 'TEXT'],
+        ['failure_detail', 'TEXT']]) {
         if (!columns.some((column) => column.name === name)) db.exec(`ALTER TABLE managed_tts_attempts ADD COLUMN ${name} ${type}`);
       }
       db.exec(`

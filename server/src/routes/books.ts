@@ -1,5 +1,5 @@
 import { listVisibleBooks } from '../acl.ts';
-import { getChapter, listChapterSummaries, listChapters } from '../db.ts';
+import { shelfProgress, getChapter, listChapterSummaries, listChapters } from '../db.ts';
 import type { Book, User } from '../types.ts';
 import { readerEpub } from '../reader-epub.ts';
 import { readReadingFile } from '../reading-files.ts';
@@ -35,7 +35,9 @@ export function sendBookCover(ctx: Ctx, id: string) {
 
 export function routeBooks(ctx: Ctx, user: User) {
   const { res } = ctx;
-  json(res, 200, { books: listVisibleBooks(ctx.db, user).map(publicBook) });
+  const books = listVisibleBooks(ctx.db, user);
+  const progress = shelfProgress(ctx.db, user.id);
+  json(res, 200, { books: books.map(book => ({ ...publicBook(book), progress: progress(book) })) });
 }
 
 export function routeBookDetails(ctx: Ctx, book: Book) {

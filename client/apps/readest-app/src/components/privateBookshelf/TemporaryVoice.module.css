@@ -1,0 +1,10 @@
+button.change.change { color: var(--accent); margin-left: auto; font-size: 14px; flex-shrink: 0; max-width: 44%; overflow-wrap: anywhere; padding-inline: 6px; }
+.overlay { position: fixed; inset: 0; z-index: 1100; background: #081a194d; display: grid; align-items: end; justify-items: center; }
+.panel { display: flex; flex-direction: column; width: min(100%, 36rem); height: min(86dvh, 48rem); max-height: 100%; overflow: auto; padding: 16px 16px max(14px,env(safe-area-inset-bottom)); border-radius: 24px 24px 0 0; background: var(--surface); color: var(--ink); }
+.panel :is(header,footer) { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.panel h2 { font-size: 18px; font-weight: 700; overflow-wrap: anywhere; }
+.panel p { font-size: 13px; margin-block: 6px 12px; color: var(--sub); }
+.panel > button, .panel :is(header,footer) button { min-height: 44px; padding: 0 12px; color: var(--accent); border: 0; background: none; flex: none; cursor: pointer; }
+.panel footer { padding-top: 10px; }
+.panel footer button:last-child { border-radius: 14px; background: var(--accent); color: var(--on-accent); }
+.panel button:disabled { opacity: .5; }

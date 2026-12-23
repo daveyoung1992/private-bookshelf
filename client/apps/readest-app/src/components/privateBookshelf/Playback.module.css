@@ -1,0 +1,254 @@
+/* Both surfaces use the shelf palette, including the portal outside .page. */
+.palette { display: none; }
+.player:global(.pbs-player), .dockbar:global(.pbs-dockbar) {
+  --dock-surface: var(--surface, var(--pbs-chrome-surface, #faf2df));
+  --dock-ink: var(--ink, var(--pbs-chrome-ink, #3c3122));
+  --dock-sub: var(--sub, var(--pbs-chrome-sub, #75644a));
+  --dock-line: var(--line, var(--pbs-chrome-line, #dfd0ae));
+  --dock-accent: var(--accent, var(--pbs-chrome-accent, #12685a));
+  --dock-on-accent: var(--on-accent, var(--pbs-chrome-on-accent, #fff8ea));
+  --dock-wash: var(--surface2, var(--pbs-chrome-surface2, #eadfc6));
+  background: color-mix(in srgb, var(--dock-surface) 92%, transparent);
+  -webkit-backdrop-filter: blur(22px) saturate(1.4);
+  backdrop-filter: blur(22px) saturate(1.4);
+}
+.player:global(.pbs-player) {
+  color: var(--dock-ink);
+  border: 1px solid var(--dock-line);
+  border-bottom: 0;
+  border-radius: 24px 24px 0 0;
+  box-shadow: 0 -6px 20px color-mix(in srgb, var(--dock-ink) 9%, transparent);
+  padding-block: 10px 13px;
+}
+.player:global(.pbs-player) :global(.pbs-art) {
+  flex-basis: 36px;
+  width: 36px;
+  height: 50px;
+}
+.player :global(.pbs-art > [aria-hidden]) { width: 36px; border-radius: 6px; }
+.player :global(.pbs-track strong) { font-weight: 700; }
+.player :global(.pbs-track span) { color: var(--dock-sub); }
+.player :global(.pbs-timer) { color: var(--dock-sub); }
+.player:global(.pbs-player) :global(.btn-ghost:hover) { background: var(--dock-wash); }
+.player:global(.pbs-player) :global(button:focus-visible) { outline-color: var(--dock-accent); }
+.player:global(.pbs-player) :global(.pbs-toggle) {
+  background: var(--dock-accent);
+  color: var(--dock-on-accent);
+  box-shadow: 0 4px 12px color-mix(in srgb, var(--dock-accent) 26%, transparent);
+}
+.player:global(.pbs-player) :global(.pbs-toggle:hover) { background: color-mix(in srgb, var(--dock-accent) 88%, var(--dock-ink)); }
+.player :global(.pbs-toggle svg.lucide-play), .player :global(.pbs-toggle svg.lucide-pause) { fill: currentColor; }
+.player:global(.pbs-player) .collapse {
+  color: var(--dock-accent);
+  background: var(--dock-wash);
+}
+.timeline:global(.pbs-timeline), .player .timeline > span {
+  display: block;
+  position: absolute;
+  inset: auto 0 0;
+  height: 3px;
+  background: var(--dock-line);
+  pointer-events: none;
+}
+.player .timeline > span:first-child { background: color-mix(in srgb, var(--dock-accent) 30%, var(--dock-line)); }
+.player .timeline > span:last-child { background: var(--dock-accent); }
+.dockbar:global(.pbs-dockbar) {
+  color: var(--faint, var(--pbs-chrome-faint, #94805c));
+  border-color: var(--dock-line);
+}
+.dockbar :global(.pbs-dockbar-item[data-active]) { color: var(--dock-accent); }
+.dockbar :global(.pbs-dockbar-item:focus-visible) { outline-color: var(--dock-accent); }
+:global(body):has(.player:not([inert])) .dockbar { border-top-color: transparent; }
+.menu:global(.pbs-play-menu) {
+  background: var(--pbs-chrome-surface, #faf2df);
+  color: var(--pbs-chrome-ink, #3c3122);
+  border-color: var(--pbs-chrome-line, #dfd0ae);
+}
+.menu:global(.pbs-play-menu) :global(button[data-focus]) { background: var(--pbs-chrome-surface2, #eadfc6); }
+
+@media (max-width: 900px) {
+  .player:global(.pbs-player) {
+    min-height: 70px;
+    gap: 3px;
+    padding: 8px max(9px, env(safe-area-inset-right)) 10px max(9px, env(safe-area-inset-left));
+    border-radius: 24px 24px 0 0;
+  }
+  .player :global(.pbs-track) { gap: 2px; }
+  .player :global(.pbs-track strong) { font-size: 15px; }
+  .player :global(.pbs-track span) { font-size: 12px; }
+  .player:global(.pbs-player) :global(.pbs-wide) { display: none; }
+}
+@media (max-width: 360px) {
+  .player:global(.pbs-player) { gap: 1px; padding-inline: max(4px, env(safe-area-inset-left)) max(4px, env(safe-area-inset-right)); }
+}
+
+.ball:global(.pbs-ball) {
+  background: var(--pbs-chrome-accent, #12685a);
+  color: var(--pbs-chrome-on-accent, #fff8ea);
+  box-shadow: 0 8px 20px color-mix(in srgb, var(--pbs-chrome-ink, #3c3122) 25%, transparent);
+  cursor: grab;
+  transition: left 220ms ease-out, top 220ms ease-out, scale 140ms, filter 140ms;
+}
+.ball:global(.pbs-ball):active { scale: .97; filter: brightness(1.1); }
+.ball:global(.pbs-ball)[data-dragging] {
+  transition: none;
+  cursor: grabbing;
+  scale: 1;
+  transform: scale(calc(1 + .16 * var(--dock-proximity, 0)), calc(1 - .08 * var(--dock-proximity, 0)));
+}
+.ballBounds {
+  position: fixed;
+  inset: calc(var(--viewport-top, 0px) + env(safe-area-inset-top))
+    calc(var(--viewport-right, 0px) + env(safe-area-inset-right))
+    calc(var(--viewport-bottom, 0px) + env(safe-area-inset-bottom))
+    calc(var(--viewport-left, 0px) + env(safe-area-inset-left));
+  z-index: 90;
+  pointer-events: none;
+}
+.dockPreview {
+  position: absolute;
+  box-sizing: border-box;
+  inset-inline: 10px;
+  height: 64px;
+  max-height: 100%;
+  border: 2px dashed var(--pbs-chrome-accent, #12685a);
+  border-radius: 22px;
+  background: var(--pbs-chrome-accent-soft, #e6dcbc);
+  opacity: .55;
+  pointer-events: none;
+  transition: opacity 200ms ease, transform 200ms ease;
+}
+.dockPreview[data-near] { opacity: .75; }
+.dockPreview[data-armed] { opacity: .9; transform: scale(1.015); }
+.player:global(.pbs-player)[data-docking] {
+  animation: none;
+  transform-origin: top left;
+  overflow: hidden;
+}
+.player[data-docking] > * { animation: dock-controls-in 360ms ease-out; }
+@keyframes dock-controls-in {
+  0%, 25% { opacity: 0; }
+  100% { opacity: 1; }
+}
+.ring { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+.ball[data-edge='right'] .ring { transform: scaleX(-1); }
+.ring circle + circle { stroke: var(--pbs-chrome-on-accent, currentColor); }
+@media (prefers-reduced-motion: no-preference) {
+  .ball:not([data-dragging]) .ring circle + circle { transition: stroke-dasharray 180ms linear; }
+}
+.ball :global(.pbs-ball-icon svg) { fill: currentColor; }
+.ball[data-dragging] :global(.pbs-ball-icon) { transition: none; }
+.ball:global(.pbs-ball):focus-visible { outline-color: var(--pbs-chrome-accent, #12685a); }
+:global(html):has(.ball) { --pbs-player-height: 0px !important; }
+@media (prefers-reduced-motion: reduce) {
+  .ball:global(.pbs-ball), .ball :global(.pbs-ball-icon), .dockPreview { transition: none; }
+  .ball:global(.pbs-ball)[data-dragging], .dockPreview[data-armed] { transform: none; }
+  .player:global(.pbs-player), .player[data-docking] > * { animation: none; }
+}
+
+/* The expanded sheet is still the Reader's TTSPlayerSheet. Its existing
+   actions, real seek availability and accessibility stay in that component. */
+:global(body):has(.palette) :global(.modal-box.pbs-tts-surface) {
+  --player-surface: var(--pbs-chrome-bg, #f1e7d2) !important;
+  --player-top: var(--pbs-chrome-bg, #f1e7d2) !important;
+  --player-ink: var(--pbs-chrome-ink, #3c3122) !important;
+  --player-muted: var(--pbs-chrome-sub, #75644a) !important;
+  --player-wash: var(--pbs-chrome-surface, #faf2df) !important;
+  --player-line: var(--pbs-chrome-line, #dfd0ae) !important;
+  --player-accent: var(--pbs-chrome-accent, #12685a) !important;
+  background: var(--player-surface) !important;
+  color: var(--player-ink);
+}
+/* The voice picker is portaled into the expanded player. Resolve its catalog
+   palette here so the same component follows the current player's surface. */
+.voicePicker {
+  --surface: var(--player-surface);
+  --surface2: var(--player-wash);
+  --ink: var(--player-ink);
+  --sub: var(--player-muted);
+  --line: var(--player-line);
+  --accent: var(--player-accent);
+  --on-accent: var(--pbs-chrome-on-accent, var(--player-surface));
+  --accent-soft: var(--pbs-chrome-accent-soft, var(--player-wash));
+}
+:global(html[data-theme$='-light']) .voicePicker { color-scheme: light; }
+:global(html[data-theme$='-dark']) .voicePicker { color-scheme: dark; }
+.voicePicker :global(.pbs-voice-action) {
+  background: var(--accent);
+  color: var(--on-accent);
+}
+.voicePicker :global(.pbs-voice-action:hover) {
+  background: color-mix(in srgb, var(--accent) 88%, var(--ink));
+}
+.voicePicker :global(button:disabled) { opacity: .5; }
+.voicePicker :global(.pbs-voice-catalog button[data-voice-id]) {
+  background: var(--surface2);
+  color: var(--accent);
+  border: 1px solid var(--line);
+}
+.voicePicker :global(.pbs-voice-catalog button[data-voice-id][aria-pressed='true']) {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+}
+:global(body):has(.palette) :global(.pbs-tts-surface .pbs-player-main) {
+  gap: 14px;
+  padding-block: 10px;
+}
+:global(body):has(.palette) :global(.pbs-tts-surface .pbs-sheet-cover) {
+  width: clamp(96px, min(46vw, 23dvh), 168px);
+}
+:global(body):has(.palette) :global(.pbs-tts-surface .pbs-sheet-cover > span) {
+  border-radius: 14px;
+}
+:global(body):has(.palette) :global(.pbs-tts-surface .pbs-player-main h2) {
+  font-size: 22px;
+  line-height: 1.35;
+}
+:global(body):has(.palette) :global(.pbs-tts-surface .pbs-player-main > div:has(> h2)) {
+  text-align: center;
+}
+:global(body):has(.palette) :global(.pbs-tts-surface .pbs-player-main > div:has(> h2) > button) {
+  background: var(--player-wash);
+  color: var(--player-accent);
+  box-shadow: none;
+}
+:global(body):has(.palette) :global(.pbs-tts-surface .pbs-player-main div:has(> input.tts-scrubber)) {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0;
+}
+:global(body):has(.palette) :global(.pbs-tts-surface .tts-scrubber) {
+  grid-column: 1 / -1;
+  grid-row: 1;
+  width: 100%;
+}
+:global(body):has(.palette) :global(.pbs-tts-surface div:has(> input.tts-scrubber) > span:first-child) { text-align: start; }
+:global(body):has(.palette) :global(.pbs-tts-surface div:has(> input.tts-scrubber) > span:last-child) { text-align: end; }
+:global(body):has(.palette) :global(.pbs-tts-surface .pbs-player-main > div[dir='ltr'] > button:nth-child(3)) {
+  background: var(--player-accent);
+  color: var(--pbs-chrome-on-accent, #fff8ea);
+  box-shadow: 0 6px 18px color-mix(in srgb, var(--player-accent) 30%, transparent);
+  width: 64px;
+  height: 64px;
+}
+:global(body):has(.palette) :global(.pbs-tts-surface .pbs-player-main > div[dir='ltr'] > button:nth-child(3):hover) {
+  background: color-mix(in srgb, var(--player-accent) 88%, var(--player-ink));
+}
+:global(body):has(.palette) :global(.pbs-tts-surface .pbs-player-main > div[dir='ltr'] > button:nth-child(3) svg.lucide-play),
+:global(body):has(.palette) :global(.pbs-tts-surface .pbs-player-main > div[dir='ltr'] > button:nth-child(3) svg.lucide-pause) {
+  fill: currentColor;
+}
+@media (max-width: 639px) {
+  :global(body):has(.palette) :global(.modal-box.pbs-tts-surface:has(.pbs-player-main)) {
+    height: calc(100% - max(24px, env(safe-area-inset-top))) !important;
+    top: auto;
+    bottom: 0;
+    border-radius: 28px 28px 0 0;
+  }
+}
+@media (max-height: 740px) {
+  :global(body):has(.palette) :global(.pbs-tts-surface .pbs-player-main) { gap: 8px; }
+  :global(body):has(.palette) :global(.pbs-tts-surface .pbs-sheet-cover) {
+    width: clamp(80px, calc((100dvh - 450px) / 1.4), 150px);
+  }
+}

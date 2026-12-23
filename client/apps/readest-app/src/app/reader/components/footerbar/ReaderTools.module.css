@@ -1,0 +1,109 @@
+.tools { --player-space: 0px; }
+
+.dock:global(.pbs-dockbar) {
+  position: relative;
+  inset: auto;
+  z-index: auto;
+  padding-inline: max(10px, env(safe-area-inset-left)) max(10px, env(safe-area-inset-right));
+  overflow: visible;
+  scrollbar-width: none;
+}
+
+.dock:global(.pbs-reading-tools) button:global(.pbs-dockbar-item)::after {
+  content: none;
+}
+
+.dock :global(.pbs-dockbar-item) { flex: 1 1 0; min-width: 0; }
+.dock :global(.pbs-dockbar-item) span { white-space: nowrap; }
+.measure {
+  position: absolute;
+  visibility: hidden;
+  pointer-events: none;
+  white-space: nowrap;
+  min-width: max(52px, 4em);
+  width: max-content;
+  max-width: 100%;
+  inset-inline-start: 0;
+  overflow: hidden;
+  padding-inline: 6px;
+}
+.more { display: contents; }
+.dock .morePanel { z-index: 2; padding: 12px; color: var(--ink); }
+.moreHeading { display: flex; align-items: center; justify-content: space-between; padding-inline-start: 6px; }
+.moreHeading button { display: grid; place-items: center; height: 44px; border-radius: 50%; }
+.moreGrid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(86px, 100%), 1fr)); gap: 6px; }
+.moreGrid :global(.pbs-dockbar-item) { min-height: 72px; padding: 8px; border-radius: 14px; background: var(--surface2); }
+.moreGrid :global(.pbs-dockbar-item) span { white-space: normal; overflow-wrap: anywhere; max-width: 100%; }
+.moreGrid :global(.pbs-dockbar-item) svg { color: var(--accent); }
+:global(body:has(.pbs-people-page)) .dock [data-includes-people] { color: var(--accent); }
+
+.panel {
+  position: absolute;
+  inset-inline: 14px;
+  bottom: calc(100% + 12px + var(--player-space));
+  max-height: calc(100dvh - var(--pbs-dockbar-height, 74px) - var(--player-space) - 86px - env(safe-area-inset-bottom) - env(safe-area-inset-top));
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 16px 18px;
+  border-radius: 20px;
+  border: 1px solid var(--line);
+  background: color-mix(in srgb, var(--surface) 95%, transparent);
+  backdrop-filter: blur(22px) saturate(1.4);
+  box-shadow: 0 8px 28px #21180725;
+  color: var(--sub);
+  font: 500 14px/1.45 system-ui, sans-serif;
+  font-variant-numeric: tabular-nums;
+}
+
+:global(body:has(.pbs-player[data-reading]:not([inert]))) .tools {
+  --player-space: var(--pbs-reader-player-height, 74px);
+  /* The shared colour sheet reserves the larger of safe area and player height. */
+  --pbs-player-height: calc(var(--player-space) + env(safe-area-inset-bottom));
+}
+
+.contents {
+  display: flex;
+  flex-direction: column;
+  height: clamp(300px, 44dvh, 460px);
+  padding-block: 10px;
+}
+
+.contents :global(.toc-list) {
+  color: var(--ink);
+  font-size: 16px;
+}
+
+.contents [role='treeitem'] {
+  min-height: 48px;
+  padding-block: 10px;
+}
+
+.contents [role='treeitem'][aria-current] {
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 700;
+}
+
+.stepper {
+  display: grid;
+  grid-template-columns: 56px minmax(0, 1fr) 56px;
+  align-items: center;
+  margin-block: 12px;
+  text-align: center;
+  color: var(--ink);
+  font-size: 18px;
+  font-weight: 700;
+}
+
+.stepper button {
+  width: 56px;
+  height: 48px;
+  padding-inline: 0;
+  white-space: nowrap;
+  flex-wrap: nowrap;
+  border: 0;
+  background: var(--wash);
+  border-radius: 14px;
+  color: inherit;
+  font-size: 16px;
+}

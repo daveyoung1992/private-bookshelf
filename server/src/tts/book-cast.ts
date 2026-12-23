@@ -498,6 +498,14 @@ export class BookCast {
     });
   }
 
+  /** Internal targets only. Reader projections must intersect with the public catalog. */
+  readerAssignments(bookId: string): BookCastAssignment[] {
+    return this.#snapshot(() => {
+      const publication = this.#row(bookId, 'published');
+      return publication && this.publishedToken(bookId) ? readAssignments(publication) : [];
+    });
+  }
+
   /** Capture a revision for matching a batch of ranges in the same operation. */
   regenerationMatcher(token: BookCastPublication): (range: BookCastRegenerationRange) => (string | null)[] {
     const context = this.#regenerationReview;

@@ -9,6 +9,7 @@ import {
 
 export type BookCastPreparation = { ready: boolean; state: 'ready' | 'preparing' | 'unavailable' };
 export type SpeakBookCastInput = BookCastRangeInput & {
+  temporary_voice_id?: string; temporary_character_id?: string;
   cast_revision_id: string; playback_id: string; sentence_start: number; rate: number;
 };
 
@@ -177,13 +178,14 @@ export class TtsApi {
       sentence_start, rate, plan_revision_id, manifest_id } = input;
     const path = `/api/books/${encodeURIComponent(bookId)}/book-cast`;
     const body = { content_version, chapter_ordinal, source, start, end, cast_revision_id, playback_id,
-      sentence_start, rate, plan_revision_id, manifest_id };
+      sentence_start, rate, plan_revision_id, manifest_id,
+      temporary_voice_id: input.temporary_voice_id, temporary_character_id: input.temporary_character_id };
     const login = this.auth.getSession();
     const diagnostic = capturePlaybackDiagnosticEmitter();
     try {
       return await this.synthesize(`${path}/speak`, body, signal, onDispatch);
     } catch (error) {
-      if (!login || !plan_revision_id || !manifest_id || !(error instanceof ApiError)) throw error;
+      if (input.temporary_voice_id || !login || !plan_revision_id || !manifest_id || !(error instanceof ApiError)) throw error;
       const limited = error.status === 429 && error.code === 'rate_limit';
       const unavailable = error.status === 503 &&
         ['no_candidate', 'unavailable', 'capacity', 'provider_unavailable', 'timeout'].includes(error.code ?? '');

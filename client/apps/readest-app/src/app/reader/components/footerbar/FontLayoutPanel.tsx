@@ -1,5 +1,13 @@
 import clsx from 'clsx';
 import React, { useCallback } from 'react';
+import { Button, Disclosure, DisclosureButton, DisclosurePanel } from '@headlessui/react';
+import { ChevronDown } from 'lucide-react';
+import { isPrivateReader } from '@/services/privateBookshelf/readerHost';
+import {
+  clampReadingFontSize, DEFAULT_READING_FONT_SIZE,
+  MAX_READING_FONT_SIZE, MIN_READING_FONT_SIZE,
+} from '@/services/privateBookshelf/shelfPreferences';
+import styles from './ReaderTools.module.css';
 import { TbBoxMargin } from 'react-icons/tb';
 import { RxLineHeight } from 'react-icons/rx';
 import { PiGear } from 'react-icons/pi';
@@ -54,6 +62,18 @@ export const FontLayoutPanel: React.FC<FontLayoutPanelProps> = ({
   const handleFontSizeChange = useCallback(
     (value: number) => {
       saveViewSettings(envConfig, bookKey, 'defaultFontSize', value);
+    },
+    [envConfig, bookKey],
+  );
+
+  // The private panel keeps every edit inside the safe range, so an
+  // out-of-range value (a restored form value, a non-finite slider reading)
+  // can never reach the reader, the server or the shelf preference.
+  const handlePrivateFontSizeChange = useCallback(
+    (value: number) => {
+      const next = clampReadingFontSize(value);
+      if (next === undefined) return;
+      saveViewSettings(envConfig, bookKey, 'defaultFontSize', Math.round(next));
     },
     [envConfig, bookKey],
   );
@@ -121,27 +141,9 @@ export const FontLayoutPanel: React.FC<FontLayoutPanelProps> = ({
       : 'pointer-events-none invisible translate-y-full overflow-hidden ease-in',
   );
 
-  return (
-    <div
-      className={classes}
-      style={{
-        bottom: appService?.isAndroidApp
-          ? `calc(env(safe-area-inset-bottom) + 64px)`
-          : bottomOffset,
-      }}
-    >
-      <Slider
-        label={_('Font Size')}
-        initialValue={viewSettings?.defaultFontSize ?? FONT_SIZE_LIMITS.DEFAULT}
-        bubbleLabel={`${viewSettings?.defaultFontSize ?? FONT_SIZE_LIMITS.DEFAULT}`}
-        minLabel='A'
-        maxLabel='A'
-        minClassName='text-xs'
-        maxClassName='text-base'
-        onChange={handleFontSizeChange}
-        min={FONT_SIZE_LIMITS.MIN}
-        max={FONT_SIZE_LIMITS.MAX}
-      />
+  if (isPrivateReader && actionTab !== 'font') return null;
+  const advanced = (
+    <>
       <div className='flex w-full items-center justify-between gap-x-6'>
         <Slider
           label={_('Page Margin')}
@@ -177,6 +179,56 @@ export const FontLayoutPanel: React.FC<FontLayoutPanelProps> = ({
         <PiGear size={16} />
         {_('More Settings')}
       </button>
+    </>
+  );
+
+  if (isPrivateReader) {
+    const size = clampReadingFontSize(viewSettings?.defaultFontSize) ?? DEFAULT_READING_FONT_SIZE;
+    return (
+      <section aria-label='排版' className={clsx('footerbar-font-mobile', styles['panel'])}>
+        <h3 className='font-semibold'>排版 · 正文字号</h3>
+        <div className={styles['stepper']}>
+          <Button className='btn' aria-label='减小字号' disabled={size <= MIN_READING_FONT_SIZE}
+            onClick={() => handlePrivateFontSizeChange(size - 1)}>A−</Button>
+          <div className='mx-4 flex flex-col items-center'>
+            <output aria-live='polite'>{size} px</output>
+            <input type='range' className='h-6 w-full max-w-36 cursor-pointer accent-[var(--accent)]'
+              aria-label={_('Font Size')} aria-valuenow={size} aria-valuetext={`${size} px`}
+              min={MIN_READING_FONT_SIZE} max={MAX_READING_FONT_SIZE} step={1} value={size}
+              onChange={event => handlePrivateFontSizeChange(event.currentTarget.valueAsNumber)} />
+          </div>
+          <Button className='btn' aria-label='增大字号' disabled={size >= MAX_READING_FONT_SIZE}
+            onClick={() => handlePrivateFontSizeChange(size + 1)}>A＋</Button>
+        </div>
+        <Disclosure>
+          <div className='flex items-center justify-between'>
+            <span>行距 {viewSettings?.lineHeight ?? 1.6}</span>
+            <DisclosureButton className='btn btn-ghost btn-sm gap-1'>
+              进阶排版 <ChevronDown size={16} />
+            </DisclosureButton>
+          </div>
+          <DisclosurePanel className='flex flex-col gap-8 pt-4'>{advanced}</DisclosurePanel>
+        </Disclosure>
+      </section>
+    );
+  }
+  return (
+    <div className={classes} style={{
+      bottom: appService?.isAndroidApp ? 'calc(env(safe-area-inset-bottom) + 64px)' : bottomOffset,
+    }}>
+      <Slider
+        label={_('Font Size')}
+        initialValue={viewSettings?.defaultFontSize ?? FONT_SIZE_LIMITS.DEFAULT}
+        bubbleLabel={`${viewSettings?.defaultFontSize ?? FONT_SIZE_LIMITS.DEFAULT}`}
+        minLabel='A'
+        maxLabel='A'
+        minClassName='text-xs'
+        maxClassName='text-base'
+        onChange={handleFontSizeChange}
+        min={FONT_SIZE_LIMITS.MIN}
+        max={FONT_SIZE_LIMITS.MAX}
+      />
+      {advanced}
     </div>
   );
 };

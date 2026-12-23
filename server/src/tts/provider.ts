@@ -39,7 +39,9 @@ function bufferedFormat(format: string): Exclude<AudioFormat, 'json' | 'pcm'> {
 
 function readPcmStream(response: Response, timeout: AbortSignal, signal?: AbortSignal): ReadableStream<Uint8Array> {
   const body = response.body;
-  if (!body) throw new TtsProviderError('invalid_output', { uncertain: true, delivery: 'unknown', scope: 'provider' });
+  const invalid = (detail: 'empty' | 'pcm_data' | 'too_large' | 'text_response') =>
+    new TtsProviderError('invalid_output', { uncertain: true, status: response.status, detail });
+  if (!body) throw invalid('empty');
   const reader = body.getReader();
   const lifetime = signal ? AbortSignal.any([signal, timeout]) : timeout;
   let size = 0;
@@ -57,7 +59,7 @@ function readPcmStream(response: Response, timeout: AbortSignal, signal?: AbortS
   return new ReadableStream<Uint8Array>({
     start(controller) {
       onAbort = () => {
-        controller.error(signal?.aborted ? signal.reason : new TtsProviderError('timeout', { uncertain: true }));
+        controller.error(signal?.aborted ? signal.reason : new TtsProviderError('timeout', { uncertain: true, status: response.status }));
         stop(true);
       };
       if (lifetime.aborted) onAbort();
@@ -69,7 +71,7 @@ function readPcmStream(response: Response, timeout: AbortSignal, signal?: AbortS
         if (stopped) return;
         if (done) {
           if (size === 0 || size % 2 !== 0 || looksTextual(Uint8Array.from(prefix))) {
-            throw new TtsProviderError('invalid_output', { uncertain: true, delivery: 'unknown', scope: 'provider' });
+            throw invalid(!size ? 'empty' : size % 2 ? 'pcm_data' : 'text_response');
           }
           controller.close();
           stop(false);
@@ -83,13 +85,13 @@ function readPcmStream(response: Response, timeout: AbortSignal, signal?: AbortS
         }
         size += value.byteLength;
         if (size > MAX_AUDIO_BYTES || (prefix.length >= 16 && looksTextual(Uint8Array.from(prefix)))) {
-          throw new TtsProviderError('invalid_output', { uncertain: true, delivery: 'unknown', scope: 'provider' });
+          throw invalid(size > MAX_AUDIO_BYTES ? 'too_large' : 'text_response');
         }
         controller.enqueue(value);
       } catch (error) {
         if (stopped) return;
         controller.error(error instanceof TtsProviderError ? error
-          : new TtsProviderError('unavailable', { uncertain: true, delivery: 'unknown', scope: 'network' }));
+          : new TtsProviderError('unavailable', { uncertain: true, delivery: 'unknown', scope: 'network', detail: 'body_read', status: response.status }));
         stop(true);
       }
     },

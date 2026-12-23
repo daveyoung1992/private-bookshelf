@@ -83,6 +83,8 @@ export function useSpatialNavigation(
     if (!container) return;
 
     const handleKeyDown = (e: KeyboardEvent) => {
+      // Native sliders and the modal colour picker own their arrow keys.
+      if (e.target instanceof Element && e.target.closest('input, dialog[open]')) return;
       if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
         const buttons = getFocusableButtons(container);
         if (buttons.length === 0) return;

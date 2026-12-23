@@ -105,6 +105,8 @@ paths:
     $ref: './paths/books.yaml#/~1api~1books~1%7BbookId%7D~1chapters'
   /api/books/{bookId}/chapters/{ordinal}:
     $ref: './paths/books.yaml#/~1api~1books~1%7BbookId%7D~1chapters~1%7Bordinal%7D'
+  /api/books/{bookId}/characters:
+    $ref: './paths/books.yaml#/~1api~1books~1%7BbookId%7D~1characters'
   /api/books/{bookId}/cover:
     $ref: './paths/books.yaml#/~1api~1books~1%7BbookId%7D~1cover'
   /api/books/{bookId}/file:

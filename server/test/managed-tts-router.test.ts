@@ -1005,6 +1005,44 @@ test('book and provider filters page through dispatched attempts and count fallb
   }
 });
 
+test('attempt diagnostics survive reopening and stay associated with the dispatched request', async t => {
+  const path = join(tempDirectory(t), 'attempts.sqlite');
+  const f = fixture(t, ['a'], path);
+  const router = f.makeRouter(async () => {
+    f.clock.now += 123;
+    throw new TtsProviderError('invalid_output', { status: 200, uncertain: true, detail: 'sample_rate' });
+  });
+  await assert.rejects(router.speak({ ...request, voiceId: 'voice-a' }), providerCode('invalid_output'));
+  assert.equal(f.calls.length, 1);
+  const [first] = router.listUsage().attempts;
+  using check = new DatabaseSync(path);
+  const [row] = listTtsAttemptUsage(check).attempts;
+  assert.deepEqual(row, first);
+  assert.equal(row.upstream_status, 200);
+  assert.equal(row.failure_scope, 'provider');
+  assert.equal(row.failure_detail, 'sample_rate');
+  assert.equal(row.latency_ms, 123);
+  assert.equal(row.status, 'uncertain');
+  assert.ok(!JSON.stringify(row).includes(request.text));
+});
+
+test('diagnostics distinguish rate limits, quota and network failures without recording arbitrary messages', async t => {
+  for (const [code, status, detail, expected] of [
+    ['rate_limit', 429, undefined, 'http'], ['quota', 402, undefined, 'http'],
+    ['unavailable', undefined, 'dns', 'dns'], ['timeout', undefined, undefined, 'timeout'],
+    ['invalid_output', 200, 'private response' as 'empty', null],
+  ] as const) {
+    const f = fixture(t, ['a']);
+    const router = f.makeRouter(async () => { throw new TtsProviderError(code, { status, detail, uncertain: true }); });
+    await assert.rejects(router.speak({ ...request, voiceId: 'voice-a' }), providerCode(code));
+    const [row] = router.listUsage().attempts;
+    assert.equal(row.error, code);
+    assert.equal(row.upstream_status, status ?? null);
+    assert.equal(row.failure_detail, expected);
+    assert.equal(f.calls.length, 1);
+  }
+});
+
 test('legacy attempt migration retains timestamps and explicitly leaves attribution unknown', async (t) => {
   const f = fixture(t, ['a']);
   f.db.exec(`CREATE TABLE managed_tts_attempts (
@@ -1019,6 +1057,7 @@ test('legacy attempt migration retains timestamps and explicitly leaves attribut
   const usage = f.makeRouter().listUsage(new URLSearchParams('book_id_missing=1&provider_missing=1'));
   assert.deepEqual(usage.attempts, [{
     id: 'legacy', account_id: 'a', voice_id: 'voice-a', group_id: null, book_id: null, provider: null,
+    upstream_status: null, failure_scope: null, failure_detail: null, latency_ms: 2,
     source: null, budget: null, requested_chars: 5, status: 'succeeded', error: null, started_at: stamp(START - 2),
     finished_at: stamp(START), work_key: null, request_bytes: null, estimates: null, render_digest: null,
   }]);

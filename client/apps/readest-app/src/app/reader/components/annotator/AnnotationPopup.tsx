@@ -14,7 +14,6 @@ interface AnnotationPopupProps {
   buttons: Array<{
     tooltipText: string;
     pluginId?: string;
-    label?: string;
     Icon: React.ElementType;
     onClick: () => void;
     disabled?: boolean;
@@ -81,8 +80,7 @@ const AnnotationPopup: React.FC<AnnotationPopupProps> = ({
                   key={button.pluginId ? `plugin:${button.pluginId}` : button.tooltipText}
                   showTooltip={!highlightOptionsVisible}
                   tooltipText={button.tooltipText}
-                  label={button.label}
-                  isVertical={isVertical}
+                  preserveSelection={!!button.pluginId}
                   Icon={button.Icon}
                   onClick={button.onClick}
                   disabled={button.disabled}

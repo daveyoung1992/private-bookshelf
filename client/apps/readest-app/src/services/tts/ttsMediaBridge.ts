@@ -13,6 +13,8 @@
 
 import { getMediaSession, IOSCompositeMediaSession, TauriMediaSession } from '@/libs/mediaSession';
 import { emitPlaybackDiagnostic } from '@/services/privateBookshelf/playbackQuality';
+import { getShelfPreferences, subscribeShelfPreferences, type LockScreenTitle } from '@/services/privateBookshelf/shelfPreferences';
+import { readingSessionGuard } from '@/services/privateBookshelf/playbackNavigation';
 import { isTauriAppPlatform } from '@/services/environment';
 import { getOSPlatform } from '@/utils/misc';
 import { notifyCarPlayState } from './carPlaySession';
@@ -115,6 +117,8 @@ export class TTSMediaBridge {
   #meta: TTSMediaBridgeMeta | null = null;
   #coverArtwork = '';
   #spokenText = '';
+  #privateMetadataMode: LockScreenTitle = 'chapter';
+  #unsubscribePrivateMetadata?: () => void;
   #lastSectionLabel: string | undefined;
   #pushArtwork = false;
   #onSpeakMark: ((e: Event) => void) | null = null;
@@ -165,6 +169,16 @@ export class TTSMediaBridge {
     // bail before wiring handlers onto a torn-down session (READEST-1A).
     const mediaSession = this.#mediaSession;
     this.#lastSectionLabel = meta.getSectionLabel?.();
+    if (meta.privateWebPlayback) {
+      const isCurrent = readingSessionGuard();
+      this.#privateMetadataMode = isCurrent() ? getShelfPreferences().lockScreenTitle : 'chapter';
+      this.#unsubscribePrivateMetadata = subscribeShelfPreferences(() => {
+        const mode = isCurrent() ? getShelfPreferences().lockScreenTitle : 'chapter';
+        if (mode === this.#privateMetadataMode) return;
+        this.#privateMetadataMode = mode;
+        void this.#publishMetadata();
+      });
+    }
     this.#onInfoChange = () => {
       void this.#updatePlaybackState();
       void this.#updatePositionState();
@@ -196,7 +210,8 @@ export class TTSMediaBridge {
         const label = mark.sectionLabel ?? this.#meta.getSectionLabel?.() ?? this.#lastSectionLabel;
         const newSection = label !== this.#lastSectionLabel;
         this.#lastSectionLabel = label;
-        const mode = this.#meta.metadataMode;
+        const mode = this.#meta.privateWebPlayback ? this.#privateMetadataMode : this.#meta.metadataMode;
+        if (this.#meta.privateWebPlayback) this.#spokenText = text;
         if (mode === 'sentence' || (mode === 'paragraph' && (mark.paragraphStart || newSection || !this.#spokenText))) {
           this.#spokenText = text;
           void this.#publishMetadata();
@@ -269,6 +284,8 @@ export class TTSMediaBridge {
   }
 
   unbind(): void {
+    this.#unsubscribePrivateMetadata?.();
+    this.#unsubscribePrivateMetadata = undefined;
     this.#endSystemListeners?.();
     this.#endSystemListeners = undefined;
     if (this.#controller) {
@@ -451,8 +468,9 @@ export class TTSMediaBridge {
     if (!session || !meta) return;
     // Many lock screens show only title and artist. Keep the book identifiable even when
     // the album field is hidden. Clock-only events never replace the current sentence.
+    const mode = meta.privateWebPlayback ? this.#privateMetadataMode : meta.metadataMode;
     const metadata = {
-      title: (meta.metadataMode !== 'chapter' && this.#spokenText) || this.#lastSectionLabel || meta.title,
+      title: (mode !== 'chapter' && this.#spokenText) || this.#lastSectionLabel || meta.title,
       artist: [meta.title, meta.author].filter(Boolean).join(' · '),
       album: this.#lastSectionLabel || meta.title,
     };

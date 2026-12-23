@@ -17,6 +17,8 @@ import { parseArgs } from 'node:util';
 const root = dirname(import.meta.dirname);
 const app = 'client/apps/readest-app';
 const probe = 'portability-probe';
+const mobileProbe = `${probe}-mobile`;
+const probeLabel = id => id === mobileProbe ? 'Mobile probe' : 'Portability probe';
 const fixture = `scripts/fixtures/${probe}`;
 const registry = `${app}/build/reader-plugins`;
 const protocol = 'client/contract/private-bookshelf.v1.json';
@@ -92,43 +94,54 @@ function copyDependencies(work) {
   }
 }
 
-function install(work, id) {
-  const plugins = join(work, 'server/plugins');
-  remove(plugins);
-  mkdirSync(plugins);
-  if (!id) return;
-  const dest = join(plugins, id);
+function copyProbe(work, id) {
+  const dest = join(work, 'server/plugins', id);
   cpSync(join(work, fixture), dest, { recursive: true });
   for (const name of ['plugin.json', 'openapi.yaml']) {
     const file = join(dest, name);
     writeFileSync(file, read(file).replaceAll(probe, id));
   }
+  if (id === mobileProbe) {
+    const manifest = join(dest, 'plugin.json');
+    writeFileSync(manifest, read(manifest).replace('Portability probe', probeLabel(id)));
+    const spec = join(dest, 'openapi.yaml');
+    writeFileSync(spec, read(spec).replaceAll('PortabilityProbeBooks', 'PortabilityProbeMobileBooks'));
+  }
 }
 
-function checkGenerated(work, id) {
+function install(work, id) {
+  const plugins = join(work, 'server/plugins');
+  remove(plugins);
+  mkdirSync(plugins);
+  if (id) copyProbe(work, id);
+}
+
+function checkGenerated(work, ids) {
   const load = file => read(join(work, file));
-  const paths = id ? ['inspect', 'save'].map(resource => `/api/plugins/${id}/books/{bookId}/${resource}`) : [];
-  const operations = id ? [`GET ${paths[0]}`, `POST ${paths[1]}`] : [];
-  assert.deepEqual(JSON.parse(load(protocol)).readerPlugins.bundledOperations, id ? { [id]: operations } : {});
+  const bundled = Object.fromEntries(ids.map(id => [id, ['GET inspect', 'POST save'].map(route => {
+    const [method, resource] = route.split(' ');
+    return `${method} /api/plugins/${id}/books/{bookId}/${resource}`;
+  })]));
+  const operations = Object.values(bundled).flat();
+  assert.deepEqual(JSON.parse(load(protocol)).readerPlugins.bundledOperations, bundled);
   const inventory = [...load('contract/endpoints.md').matchAll(/^\| (\w+) \| `(\/api\/plugins\/[^`]+)`/gm)];
   assert.deepEqual(inventory.map(([, method, path]) => `${method} ${path}`), operations);
   const typed = [...load(types).matchAll(/^\s*"(\/api\/plugins\/[^"\n]+)": \{/gm)];
-  assert.deepEqual(typed.map(match => match[1]), paths);
+  assert.deepEqual(typed.map(match => match[1]), operations.map(operation => operation.split(' ')[1]));
   const entries = readdirSync(join(work, registry)).sort();
-  assert.deepEqual(entries, id ? [id, 'registry.ts'].sort() : ['registry.ts']);
+  assert.deepEqual(entries, [...ids, 'registry.ts'].sort());
   const code = load(`${registry}/registry.ts`);
-  assert.equal(code.match(/\breaderPlugin\(/g)?.length ?? 0, id ? 1 : 0);
-  if (id) {
+  const metadata = [...code.matchAll(/readerPlugin\((\{.*\}),/g)].map(match => JSON.parse(match[1]));
+  assert.deepEqual(metadata, ids.map(id => ({
+    id, label: probeLabel(id), actions: ['toolbar'], selection: false, routes: ['GET inspect', 'POST save'],
+  })));
+  for (const id of ids) {
     assert.ok(code.includes(`./${id}/index`));
-    const metadata = JSON.parse(code.match(/readerPlugin\((\{.*\}),/)?.[1] ?? 'null');
-    assert.deepEqual(metadata, {
-      id, label: 'Portability probe', actions: ['toolbar'], selection: false, routes: ['GET inspect', 'POST save'],
-    });
     assert.deepEqual(readdirSync(join(work, registry, id)), ['index.tsx']);
     assert.ok(load(`${registry}/${id}/index.tsx`).includes(panelMarker));
   }
-  const files = ['contract/openapi.yaml', 'contract/endpoints.md', protocol, types, `${registry}/registry.ts`];
-  if (id) files.push(`${registry}/${id}/index.tsx`);
+  const files = ['contract/openapi.yaml', 'contract/endpoints.md', protocol, types, `${registry}/registry.ts`,
+    ...ids.map(id => `${registry}/${id}/index.tsx`)];
   return Object.fromEntries(files.map(file => [file, createHash('sha256').update(load(file)).digest('hex')]));
 }
 
@@ -180,23 +193,44 @@ function verify(work, build, browser) {
     install(work, id);
     node('scripts/plugin-contracts.mjs');
     node(`${app}/generate-reader-plugins.mjs`);
-    const snapshot = checkGenerated(work, id);
+    const ids = id ? [id] : [];
+    const snapshot = checkGenerated(work, ids);
     if (snapshots.has(id)) assert.deepEqual(snapshot, snapshots.get(id), `Stale output after ${phase}`);
     snapshots.set(id, snapshot);
     if (phase === 'empty' || phase === 'write') {
       pnpm('gen:api-types');
       node(`${app}/generate-reader-plugins.mjs`);
-      assert.deepEqual(checkGenerated(work, id), snapshot, 'Repeated generation changed the output');
+      assert.deepEqual(checkGenerated(work, ids), snapshot, 'Repeated generation changed the output');
       run('server', process.execPath, ['node_modules/typescript/bin/tsc', '--noEmit']);
       if (build) {
         remove(join(work, 'client/out'));
         remove(join(work, app, '.next'));
+        // Bundle two independent samples in the existing write export. Each browser
+        // run starts a fresh server with its own enabled set and in-memory storage.
+        const dual = browser && phase === 'write';
+        if (dual) {
+          copyProbe(work, mobileProbe);
+          node('scripts/plugin-contracts.mjs');
+          node(`${app}/generate-reader-plugins.mjs`);
+          checkGenerated(work, [...ids, mobileProbe]);
+        }
         pnpm('build');
         checkExport(work, id);
-        if (browser) execFileSync(process.execPath, [join(root, 'scripts/fixtures/portability-browser.mjs')], {
-          cwd: work, stdio: 'inherit', env: { ...env, HOME: homedir(), PBS_E2E_CHANNEL: process.env.PBS_E2E_CHANNEL,
-            PLAYWRIGHT_BROWSERS_PATH: process.env.PLAYWRIGHT_BROWSERS_PATH },
-        });
+        if (browser) {
+          const runBrowser = enabled => execFileSync(process.execPath, [join(root, 'scripts/fixtures/portability-browser.mjs')], {
+            cwd: work, stdio: 'inherit', env: { ...env, HOME: homedir(), PROBE_BROWSER_IDS: enabled.join(','),
+              PBS_E2E_CHANNEL: process.env.PBS_E2E_CHANNEL, PLAYWRIGHT_BROWSERS_PATH: process.env.PLAYWRIGHT_BROWSERS_PATH },
+          });
+          runBrowser(ids);
+          if (dual) {
+            runBrowser([...ids, mobileProbe]);
+            // Restore single-plugin generation before the persistent HTTP phases.
+            install(work, id);
+            node('scripts/plugin-contracts.mjs');
+            node(`${app}/generate-reader-plugins.mjs`);
+            assert.deepEqual(checkGenerated(work, ids), snapshot, 'Dual sample left stale generated output');
+          }
+        }
       } else {
         // A clean checkout has no next-env.d.ts until Next emits its ambient types.
         run('client', 'pnpm', ['--filter', '@readest/readest-app', 'exec', 'next', 'typegen']);

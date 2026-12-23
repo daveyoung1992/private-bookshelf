@@ -1,0 +1,113 @@
+/* The dialog tracks the visual viewport. Size against what remains below its header. */
+.panel {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  container-type: size;
+  padding-bottom: max(12px, var(--safe-area-inset-bottom, env(safe-area-inset-bottom)) - var(--covered-bottom, 0px));
+}
+
+.quote {
+  max-height: 6rem;
+  max-height: min(16cqh, 6rem);
+}
+
+.composer {
+  position: relative;
+  flex: none;
+  margin-inline: 7px;
+  border-width: 1px;
+  border-radius: 23px;
+  box-shadow: 0 2px 8px rgb(0 0 0 / 6%);
+  transition: margin-inline 220ms ease, border-radius 220ms ease, border-color 180ms ease;
+}
+
+.field {
+  display: block;
+  cursor: text;
+  transition: padding-block 220ms ease;
+}
+
+.question {
+  display: block;
+  width: 100%;
+  min-height: 44px;
+  max-height: 188px;
+  max-height: clamp(44px, 45cqh - 54px, 188px);
+  field-sizing: content;
+  resize: none;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 10px 16px;
+  border: 0;
+  font-size: 17px;
+  line-height: 24px;
+  text-align: center;
+}
+
+.composer:is(:focus-within, [data-draft]):not([data-pending]) {
+  margin-inline: 0;
+  border-radius: 24px;
+}
+
+.composer:is(:focus-within, [data-draft]):not([data-pending]) .field {
+  /* Reserve the whole action row before typing so the first character never moves the caret. */
+  padding-block: 5px 49px;
+}
+
+.composer:is(:focus-within, [data-draft]):not([data-pending]) .question {
+  text-align: start;
+}
+
+.composer:not(:focus-within):not([data-draft]) .question {
+  max-height: 44px;
+}
+
+.composer[data-pending] .question {
+  padding-inline: 44px;
+}
+
+.composer .action {
+  position: absolute;
+  bottom: 6px;
+  right: 6px;
+  width: 32px;
+  height: 32px;
+  min-height: 0;
+  padding: 0;
+  transition: opacity 160ms ease, transform 180ms ease, visibility 160ms;
+}
+
+.composer .action[type='submit']:enabled {
+  background: var(--pbs-chrome-accent, var(--color-primary));
+  color: var(--pbs-chrome-on-accent, var(--color-primary-content));
+  border: none;
+}
+
+.action::after {
+  content: '';
+  position: absolute;
+  inset: -6px;
+}
+
+.action[aria-hidden='true'] {
+  visibility: hidden;
+  pointer-events: none;
+  opacity: 0;
+  transform: translateY(4px) scale(.75);
+}
+
+/* Landscape keyboards can leave less room than the expanded single-line field. */
+@container (height < 140px) {
+  .composer:is(:focus-within, [data-draft]):not([data-pending]) .field {
+    padding-block: 0;
+  }
+  .composer .question {
+    padding-right: 48px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .composer, .field, .composer .action { transition: none; }
+}

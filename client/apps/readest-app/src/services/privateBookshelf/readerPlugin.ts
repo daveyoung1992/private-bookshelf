@@ -1,5 +1,5 @@
 import type { ComponentType } from 'react';
-import { Blocks, type LucideIcon } from 'lucide-react';
+import { Blocks } from 'lucide-react';
 import type { PluginApi } from './apiReaderPlugins';
 
 export type PluginPanelProps = { api: PluginApi; selection?: string };
@@ -9,13 +9,14 @@ export type ReaderPlugin = {
   actions: readonly ('toolbar' | 'selection')[];
   selection: boolean;
   routes: readonly string[];
-  Icon: LucideIcon;
+  toolbarLabel?: string;
+  Icon: ComponentType<{ size?: number }>;
   Panel: ComponentType<PluginPanelProps>;
 };
 
 export function readerPlugin(
   metadata: Omit<ReaderPlugin, 'Icon' | 'Panel'>,
-  panel: { default: ReaderPlugin['Panel']; Icon?: LucideIcon },
+  panel: { default: ReaderPlugin['Panel']; Icon?: ReaderPlugin['Icon']; toolbarLabel?: string },
 ): ReaderPlugin {
-  return { ...metadata, Icon: panel.Icon ?? Blocks, Panel: panel.default };
+  return { ...metadata, toolbarLabel: panel.toolbarLabel, Icon: panel.Icon ?? Blocks, Panel: panel.default };
 }

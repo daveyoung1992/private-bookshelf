@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect, useCallback, useMemo } from 'react';
+import { useState, useRef, useEffect, useCallback, useMemo, useContext } from 'react';
 import { useEnv } from '@/context/EnvContext';
 import { useThemeStore } from '@/store/themeStore';
 import { useBookDataStore } from '@/store/bookDataStore';
@@ -21,8 +21,8 @@ import {
   getPrivateBookshelfTTSClient,
   hasPrivateBookshelfTTSClient,
 } from '@/services/privateBookshelf/registerTTSClient';
-import { privateReaderBooks } from '@/services/privateBookshelf/readerHost';
-import { requestBookSwitch } from '@/services/privateBookshelf/playbackNavigation';
+import { privateReaderBooks, privateShelfUrl } from '@/services/privateBookshelf/readerHost';
+import { PlaybackAway, playbackHost, requestBookSwitch } from '@/services/privateBookshelf/playbackNavigation';
 import { fetchImageAsBase64 } from '@/utils/image';
 import type { Book } from '@/types/book';
 import { eventDispatcher } from '@/utils/event';
@@ -61,6 +61,7 @@ function mediaBook(bookKey: string, book: Book) {
 
 export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProps) => {
   const _ = useTranslation();
+  const away = useContext(PlaybackAway);
   const { appService, envConfig } = useEnv();
   const { isDarkMode } = useThemeStore();
   const getBookData = useBookDataStore((s) => s.getBookData);
@@ -82,12 +83,25 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
   const [timeoutTimestamp, setTimeoutTimestamp] = useState(0);
 
   const followingTTSLocationRef = useRef(true);
+  const readerAwayRef = useRef(false);
+  const manualLocationRef = useRef<string | null>(null);
+  const playbackNavigationRef = useRef(0);
   const sectionChangingTimestampRef = useRef(0);
   const pageFollowTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const previousSectionLabelRef = useRef<string | undefined>(undefined);
   const ttsControllerRef = useRef<TTSController | null>(null);
   const isAdoptingTTSRef = useRef(false);
   const startingTTSRef = useRef<AbortController | null>(null);
+  const pendingTeardownRef = useRef<Promise<void> | null>(null);
+  const teardownController = useCallback((controller: TTSController) => {
+    const teardown = ttsSessionManager.stopController(getBookHashFromKey(bookKey), controller, 'user');
+    const pending = Promise.all([pendingTeardownRef.current, teardown]).then(() => undefined);
+    pendingTeardownRef.current = pending;
+    void pending.finally(() => {
+      if (pendingTeardownRef.current === pending) pendingTeardownRef.current = null;
+    });
+    return pending;
+  }, [bookKey]);
   // Last broadcast playback state, so a follower engaging mid-session can be
   // replayed the current state on demand (see handleTTSSyncRequest).
   const playbackStateRef = useRef<'playing' | 'paused' | 'stopped'>('stopped');
@@ -98,6 +112,7 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
     let timer: ReturnType<typeof setTimeout> | undefined;
     const update = () => {
       clearTimeout(timer);
+      if (ttsController !== ttsControllerRef.current) return;
       const failure = ttsController?.playbackFailure;
       if (!failure) return setPlaybackFailure(undefined);
       const left = Math.ceil((failure.retryAt - Date.now()) / 1000);
@@ -121,8 +136,24 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
   const [, setSupportsPlaybackInfo] = useState(false);
   const followPlayback = useCallback(async (navigate: () => unknown, virtual = false) => {
     const entry = privateReaderBooks.get(getBookHashFromKey(bookKey));
-    if (entry) await entry.followPlayback(navigate, virtual);
-    else await navigate();
+    playbackNavigationRef.current++;
+    try {
+      if (entry) await entry.followPlayback(navigate, virtual);
+      else await navigate();
+    } finally {
+      playbackNavigationRef.current--;
+    }
+  }, [bookKey]);
+  // Private reader page navigation is independent of the currently audible
+  // cursor. Share this state with both footer layouts without changing the
+  // global player's transport commands.
+  const setReaderAway = useCallback((away: boolean) => {
+    followingTTSLocationRef.current = !away;
+    if (!away) manualLocationRef.current = null;
+    setShowBackToCurrentTTSLocation(away);
+    if (readerAwayRef.current === away) return;
+    readerAwayRef.current = away;
+    void eventDispatcher.dispatch('tts-reader-away-change', { bookKey, away });
   }, [bookKey]);
 
   // Broadcast playback transitions on the app-wide bus so consumers that
@@ -154,7 +185,7 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
 
   const handleTTSForward = async (event: CustomEvent) => {
     const detail = event.detail as { bookKey: string; byMark?: boolean } | undefined;
-    if (detail?.bookKey !== bookKey) return;
+    if (detail?.bookKey !== bookKey || startingTTSRef.current) return;
     const ttsController = ttsControllerRef.current;
     if (ttsController) {
       await ttsController.forward(detail?.byMark ?? false);
@@ -163,7 +194,7 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
 
   const handleTTSBackward = async (event: CustomEvent) => {
     const detail = event.detail as { bookKey: string; byMark?: boolean } | undefined;
-    if (detail?.bookKey !== bookKey) return;
+    if (detail?.bookKey !== bookKey || startingTTSRef.current) return;
     const ttsController = ttsControllerRef.current;
     if (ttsController) {
       await ttsController.backward(detail?.byMark ?? false);
@@ -224,8 +255,21 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
     }
   };
 
+  const handleReaderTogglePlay = async (event: CustomEvent) => {
+    if (event.detail?.bookKey !== bookKey || startingTTSRef.current || isAdoptingTTSRef.current) return;
+    const controller = ttsControllerRef.current;
+    if (controller && !controller.terminated && !readerAwayRef.current) {
+      await handleTTSTogglePlay(event);
+    } else {
+      await handleTTSSpeak(new CustomEvent('tts-speak', {
+        detail: { bookKey, fromVisiblePage: !!controller && readerAwayRef.current },
+      }));
+    }
+  };
+
   useEffect(() => {
     eventDispatcher.on('tts-speak', handleTTSSpeak);
+    eventDispatcher.on('tts-reader-toggle-play', handleReaderTogglePlay);
     eventDispatcher.on('tts-stop', handleTTSStop);
     eventDispatcher.on('tts-close-book', handleTTSCloseBook);
     eventDispatcher.on('tts-forward', handleTTSForward);
@@ -236,6 +280,7 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
     eventDispatcher.on('tts-sync-request', handleTTSSyncRequest);
     return () => {
       eventDispatcher.off('tts-speak', handleTTSSpeak);
+      eventDispatcher.off('tts-reader-toggle-play', handleReaderTogglePlay);
       eventDispatcher.off('tts-stop', handleTTSStop);
       eventDispatcher.off('tts-close-book', handleTTSCloseBook);
       eventDispatcher.off('tts-forward', handleTTSForward);
@@ -257,7 +302,7 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
           // close all funnel through this cleanup).
           ttsSessionManager.detach(bookHash);
         } else {
-          void ttsSessionManager.stopController(bookHash, controller, 'user');
+          void teardownController(controller);
         }
         ttsControllerRef.current = null;
       }
@@ -290,7 +335,8 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
       setIsPaused(false);
       setIsWaiting(false);
       setShowIndicator(false);
-      setShowBackToCurrentTTSLocation(false);
+      setReaderAway(false);
+      void teardownController(session.controller);
       setTTSEnabled(bookKey, false);
       setTimeoutOption(0);
       setTimeoutTimestamp(0);
@@ -373,10 +419,14 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
         await controller.attachView(view, {
           bookKey,
           preprocessCallback: preprocessSSMLForTTS,
-          onSectionChange: handleSectionChange,
+          onSectionChange: async (sectionIndex, virtual) => {
+            if (ttsControllerRef.current === controller) await handleSectionChange(sectionIndex, virtual);
+          },
         });
-        const speakingLang = controller.getSpeakingLang();
-        if (speakingLang) setTtsLang(speakingLang);
+        if (ttsControllerRef.current === controller) {
+          const speakingLang = controller.getSpeakingLang();
+          if (speakingLang) setTtsLang(speakingLang);
+        }
       } catch (err) {
         console.warn('TTS session adoption failed:', err);
       } finally {
@@ -403,7 +453,10 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
   // Controller event listeners (re-registered when ttsController changes)
   useEffect(() => {
     if (!ttsController || !bookKey) return;
+    const isCurrent = () => ttsControllerRef.current === ttsController;
+    const privatePlayback = hasPrivateBookshelfTTSClient();
     const handleNeedAuth = () => {
+      if (!isCurrent()) return;
       eventDispatcher.dispatch('toast', {
         message: _('Please log in to use advanced TTS features'),
         type: 'error',
@@ -430,8 +483,7 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
     // recording exactly.
     const followSentenceAcrossPages = (sentenceRange: Range) => {
       stopPageFollow();
-      const ttsController = ttsControllerRef.current;
-      if (!ttsController || ttsController.getSentenceProgress() === null) return;
+      if (!isCurrent() || ttsController.getSentenceProgress() === null) return;
 
       const view = getView(bookKey);
       if (!view || view.renderer.scrolled) return;
@@ -456,7 +508,7 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
       pageFollowTimerRef.current = setInterval(() => {
         const controller = ttsControllerRef.current;
         const currentView = getView(bookKey);
-        if (!controller || !currentView || controller.state !== 'playing') {
+        if (!isCurrent() || !controller || !currentView || controller.state !== 'playing') {
           stopPageFollow();
           return;
         }
@@ -489,6 +541,7 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
     };
 
     const handleHighlightMark = (e: Event) => {
+      if (!isCurrent()) return;
       const { cfi, sentenceCfi, preview, virtual } = (
         e as CustomEvent<{ cfi: string; sentenceCfi?: string; preview?: boolean; virtual?: boolean }>
       ).detail;
@@ -536,7 +589,7 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
           return;
         }
         sectionChangingTimestampRef.current = Date.now();
-        followingTTSLocationRef.current = true;
+        if (!privatePlayback || !preview) followingTTSLocationRef.current = true;
         void followPlayback(() => view.goTo?.(cfi), virtual);
         return;
       }
@@ -589,6 +642,7 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
     // mark. Only navigates when the word is outside the visible range, so
     // on-page words don't trigger relocations.
     const handleHighlightWord = (e: Event) => {
+      if (!isCurrent()) return;
       const { cfi } = (e as CustomEvent<{ cfi: string }>).detail;
       const view = getView(bookKey);
       if (!cfi || !view || !followingTTSLocationRef.current) return;
@@ -615,7 +669,7 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
         const ahead = wordRange.compareBoundaryPoints(Range.END_TO_START, visibleRange) > 0;
         const behind = wordRange.compareBoundaryPoints(Range.START_TO_END, visibleRange) < 0;
         if (ahead || behind) {
-          view.renderer.scrollToAnchor?.(wordRange);
+          void followPlayback(() => view.renderer.scrollToAnchor?.(wordRange));
         }
       } catch {
         // Ranges may briefly belong to different documents during a section
@@ -631,15 +685,21 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
     // forward fires on every controller 'tts-position', gated only by the
     // listener's lifecycle (it exists only while the controller does).
     const handlePosition = (e: Event) => {
+      if (!isCurrent()) return;
       const detail = (e as CustomEvent<{ cfi: string; sectionIndex: number; kind: string }>).detail;
       if (detail.kind === 'sentence' && ttsController.state === 'playing' &&
           ttsController.getPlaybackInfo()?.sessionId) {
         privateReaderBooks.get(getBookHashFromKey(bookKey))?.relocate(detail.cfi, detail.sectionIndex, 'speech');
       }
+      if (privatePlayback && readerAwayRef.current &&
+          isCfiInLocation(detail.cfi, getView(bookKey)?.lastLocation?.cfi)) {
+        setReaderAway(false);
+      }
       void eventDispatcher.dispatch('tts-position', { bookKey, ...detail });
     };
 
     const handlePlaybackInfoChange = () => {
+      if (!isCurrent()) return;
       setCastPreparationStatus(ttsController.castPreparationStatus);
       setSupportsPlaybackInfo(ttsController.supportsPlaybackInfo());
       void eventDispatcher.dispatch('tts-playback-info-change', { bookKey });
@@ -651,6 +711,7 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
     // local optimistic taps. Transit 'stopped' (every paragraph advance) is
     // ignored; terminal stops arrive via explicit stop paths.
     const handleStateChange = (e: Event) => {
+      if (!isCurrent()) return;
       const { state } = (e as CustomEvent<{ state: string }>).detail;
       setIsWaiting(state === 'waiting');
       if (state === 'waiting') {
@@ -669,6 +730,25 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
       }
     };
 
+    const view = getView(bookKey);
+    let lastVisibleCfi = view?.lastLocation?.cfi;
+    const handleReaderRelocate = (event: Event) => {
+      if (!isCurrent()) return;
+      const cfi = view?.lastLocation?.cfi;
+      const { reason } = (event as CustomEvent<{ reason: string }>).detail;
+      const changed = !!cfi && cfi !== lastVisibleCfi;
+      lastVisibleCfi = cfi;
+      if (!changed || playbackNavigationRef.current || isAdoptingTTSRef.current ||
+          !['page', 'scroll', 'snap', 'navigation'].includes(reason)) return;
+      const playbackCfi = ttsController.getCurrentPlaybackCfi() ?? getViewSettings(bookKey)?.ttsLocation;
+      setReaderAway(!playbackCfi || !isCfiInLocation(playbackCfi, cfi));
+      if (readerAwayRef.current) {
+        manualLocationRef.current = cfi;
+        stopPageFollow();
+      }
+    };
+    if (privatePlayback) view?.renderer.addEventListener('relocate', handleReaderRelocate);
+
     ttsController.addEventListener('tts-need-auth', handleNeedAuth);
     ttsController.addEventListener('tts-highlight-mark', handleHighlightMark);
     ttsController.addEventListener('tts-highlight-word', handleHighlightWord);
@@ -677,6 +757,7 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
     ttsController.addEventListener('tts-playback-info-change', handlePlaybackInfoChange);
     return () => {
       stopPageFollow();
+      if (privatePlayback) view?.renderer.removeEventListener('relocate', handleReaderRelocate);
       ttsController.removeEventListener('tts-need-auth', handleNeedAuth);
       ttsController.removeEventListener('tts-highlight-mark', handleHighlightMark);
       ttsController.removeEventListener('tts-highlight-word', handleHighlightWord);
@@ -693,7 +774,7 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
   const progress = useBookProgress(bookKey);
   useEffect(() => {
     const ttsController = ttsControllerRef.current;
-    if (!ttsController) return;
+    if (!ttsController || startingTTSRef.current) return;
 
     const viewSettings = getViewSettings(bookKey);
     const ttsLocation = viewSettings?.ttsLocation;
@@ -717,11 +798,11 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
     // page behind once the view follows the voice, so a recording — which has no
     // word cfi to fall back on — needs the layout asked directly.
     if (isCfiInLocation(highlightCfi, location) || ttsController.isSoundingSentenceOnScreen()) {
-      setShowBackToCurrentTTSLocation(false);
+      if (!hasPrivateBookshelfTTSClient()) setShowBackToCurrentTTSLocation(false);
       // Word-aware re-apply: re-draws the current word during word-by-word
       // playback instead of redrawing the whole sentence over it.
       ttsController.reapplyCurrentHighlight();
-    } else {
+    } else if (!hasPrivateBookshelfTTSClient()) {
       const msSinceSectionChange = Date.now() - sectionChangingTimestampRef.current;
       if (msSinceSectionChange < 2000) return;
       setShowBackToCurrentTTSLocation(true);
@@ -731,6 +812,7 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
 
   // Location tracking — keep followingTTSLocationRef in sync with showBackToCurrentTTSLocation
   useEffect(() => {
+    if (hasPrivateBookshelfTTSClient()) return;
     if (showBackToCurrentTTSLocation) {
       followingTTSLocationRef.current = false;
     } else {
@@ -747,6 +829,7 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
     if (!view || !ttsLocation) return;
 
     const resolved = view.resolveNavigation(ttsLocation);
+    if (hasPrivateBookshelfTTSClient()) setReaderAway(false);
     // Returning to an audible sentence must not turn a paused sentence CFI
     // into the CFI of the entire displayed page.
     void followPlayback(() => view.renderer.goTo?.(resolved), true);
@@ -889,7 +972,7 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
       emitPlaybackState('stopped');
       onRequestHidePanel?.();
       setShowIndicator(false);
-      setShowBackToCurrentTTSLocation(false);
+      setReaderAway(false);
       previousSectionLabelRef.current = undefined;
       setTTSEnabled(bookKey, false);
       getView(bookKey)?.deselect();
@@ -901,16 +984,41 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
       // still-open cache database.
       ttsMediaBridge.unbind();
       if (ttsController) {
-        await ttsSessionManager.stopController(getBookHashFromKey(bookKey), ttsController, 'user');
+        await teardownController(ttsController);
       }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [appService],
   );
 
+  // On leaving for the shelf, a manually moved reading position supersedes a
+  // paused listening cursor. Keep the session available while the reader is
+  // visible, or while another book is open for a possible confirmed switch.
+  useEffect(() => {
+    if (!away || !hasPrivateBookshelfTTSClient()) return;
+    const path = playbackHost().location.pathname;
+    if (path !== privateShelfUrl && path !== `${privateShelfUrl}index.html` &&
+        path !== privateShelfUrl.slice(0, -1)) return;
+    const controller = ttsControllerRef.current;
+    const cfi = manualLocationRef.current;
+    const view = getView(bookKey);
+    const entry = privateReaderBooks.get(getBookHashFromKey(bookKey));
+    if (!controller?.state.includes('paused') || !cfi || !view || !entry?.active) return;
+    const { index } = view.resolveCFI(cfi);
+    const settings = getViewSettings(bookKey);
+    if (settings) setViewSettings(bookKey, { ...settings, ttsLocation: cfi });
+    void handleStop(bookKey);
+    // Also covers moving while playing, then pausing before leaving. Manual
+    // relocations during active speech are deliberately ignored by progress
+    // persistence, so commit the visible reading cursor now that audio stopped.
+    entry.playbackChanged(false);
+    entry.relocateView(view, index, 'navigation', cfi);
+    entry.saveBeforeSwitch();
+  }, [away, bookKey, getView, getViewSettings, setViewSettings, handleStop]);
+
   // handleTTSSpeak / handleTTSStop (plain functions, registered once at mount via closure)
   const handleTTSSpeak = async (event: CustomEvent) => {
-    const { bookKey: ttsBookKey, range, index, oneTime = false } = event.detail;
+    const { bookKey: ttsBookKey, range, index, oneTime = false, fromVisiblePage = false } = event.detail;
     if (bookKey !== ttsBookKey) return;
     if (requestBookSwitch()) return;
     // Guard against concurrent starts (e.g. rapid double-clicks on the TTS
@@ -925,12 +1033,17 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
       const progress = getProgress(bookKey);
       const viewSettings = getViewSettings(bookKey);
       const bookData = getBookData(bookKey);
-      const { location } = progress || {};
       if (!view || !progress || !viewSettings || !bookData || !bookData.book) return;
+      const location = view.lastLocation?.cfi ?? progress.location;
       const ttsSpeakRange = range as Range | null;
       let ttsFromRange = ttsSpeakRange;
       let ttsFromIndex = typeof index === 'number' ? index : null;
-      if (!ttsFromRange && viewSettings.ttsLocation) {
+      if (fromVisiblePage) {
+        // Foliate's last relocate is synchronous. The progress store can still
+        // contain the previous page until its next animation-frame commit.
+        ttsFromIndex = view.lastLocation?.cfi ? view.resolveCFI(view.lastLocation.cfi).index : progress.index;
+        ttsFromRange = view.lastLocation?.range ?? (view.lastLocation?.cfi ? null : progress.range);
+      } else if (!ttsFromRange && viewSettings.ttsLocation) {
         const ttsCfi = viewSettings.ttsLocation;
         if (isCfiInLocation(ttsCfi, location)) {
           const { index, anchor } = view.resolveCFI(ttsCfi);
@@ -942,30 +1055,19 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
         }
       }
 
-      if (!ttsFromIndex) {
+      if (ttsFromIndex === null) {
         ttsFromIndex = progress.index;
       }
 
-      if (!ttsFromRange && !bookData.isFixedLayout) {
+      if (!fromVisiblePage && !ttsFromRange && !bookData.isFixedLayout) {
         ttsFromRange = progress.range;
       }
 
       const currentSection = view.renderer.getContents().find((x) => x.index === ttsFromIndex);
-      if (ttsFromRange && currentSection) {
-        const ttsLocation = view.getCFI(currentSection?.index || 0, ttsFromRange);
-        viewSettings.ttsLocation = ttsLocation;
-        setViewSettings(bookKey, viewSettings);
-        if (isCfiInLocation(ttsLocation, location)) {
-          setShowBackToCurrentTTSLocation(false);
-        }
-      }
-
+      const startCfi = fromVisiblePage ? location : ttsFromRange && currentSection
+        ? view.getCFI(currentSection.index ?? 0, ttsFromRange) : undefined;
       const primaryLang = bookData.book.primaryLanguage;
-
-      if (ttsControllerRef.current) {
-        ttsControllerRef.current.stop();
-        ttsControllerRef.current = null;
-      }
+      const previousController = ttsControllerRef.current;
 
       try {
         const privateWebPlayback = hasPrivateBookshelfTTSClient();
@@ -980,13 +1082,17 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
         // starting. The catch handler rolls both back if the start fails.
         setShowIndicator(true);
         setIsPlaying(true);
-        const ttsController = new TTSController(
+        setIsPaused(false);
+        setIsWaiting(false);
+        const ttsController: TTSController = new TTSController(
           appService,
           view,
           // Moke embedded reader: auth is disabled, so `user` is always null.
           false,
           preprocessSSMLForTTS,
-          handleSectionChange,
+          async (sectionIndex, virtual) => {
+            if (ttsControllerRef.current === ttsController) await handleSectionChange(sectionIndex, virtual);
+          },
         );
         // The constructor takes the view directly (attachView, which also binds
         // this, only runs on the background-session reattach path), so set the
@@ -995,6 +1101,11 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
         ttsController.pairedAudiobook = bookData.config?.audiobook;
         ttsControllerRef.current = ttsController;
         setTtsController(ttsController);
+        if (privateWebPlayback) {
+          setReaderAway(false);
+        } else if (startCfi && isCfiInLocation(startCfi, location)) {
+          setShowBackToCurrentTTSLocation(false);
+        }
         ttsSessionManager.claim(bookKey, ttsController, {
           ...mediaBook(bookKey, bookData.book),
           metadataMode: viewSettings.ttsMediaMetadata ?? 'sentence',
@@ -1026,10 +1137,26 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
         // own narration or a synthesized voice.
         ttsController.useNarration = viewSettings.ttsUseNarration ?? true;
         const isCurrentStart = () => !startup.signal.aborted && ttsControllerRef.current === ttsController;
+        // Claim first to retain the global session and its sleep timer. Join the
+        // manager's old-controller teardown before touching the shared view.tts
+        // or starting new synthesis (shutdown clears the shared text source).
+        if (previousController) await teardownController(previousController);
+        else if (pendingTeardownRef.current) await pendingTeardownRef.current;
+        if (!isCurrentStart()) return;
+        if (startCfi) {
+          const currentSettings = getViewSettings(bookKey);
+          if (currentSettings) setViewSettings(bookKey, { ...currentSettings, ttsLocation: startCfi });
+        }
         await ttsController.init({ at: qualityStartedAt, chapter: Math.max(1, ttsFromIndex + 1) });
         if (!isCurrentStart()) return;
         await ttsController.initViewTTS(ttsFromIndex);
         if (!isCurrentStart()) return;
+        if (fromVisiblePage && startCfi && ttsFromRange && view.tts) {
+          // Pagination may have replaced the rendered document during startup.
+          // Re-anchor the captured visible range on the new TTS text source.
+          ttsFromRange = view.resolveCFI(startCfi).anchor(view.tts.doc);
+          if (!ttsFromRange) throw new Error('Cannot resolve the visible reading position');
+        }
         ttsController.updateHighlightOptions(
           getTTSHighlightOptions(
             viewSettings.ttsHighlightOptions,
@@ -1074,7 +1201,8 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
         } else {
           // Nothing to speak: roll back the optimistic playing state.
           ttsController.finishPrivatePlaybackQuality('canceled');
-          setIsPlaying(false);
+          await handleStop(bookKey);
+          return;
         }
         setSupportsPlaybackInfo(ttsController.supportsPlaybackInfo());
         setTtsClientsInitialized(true);
@@ -1082,8 +1210,7 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
       } catch (error) {
         if (startup.signal.aborted) return;
         ttsControllerRef.current?.finishPrivatePlaybackQuality('error', error);
-        setShowIndicator(false);
-        setIsPlaying(false);
+        void handleStop(bookKey);
         eventDispatcher.dispatch('toast', {
           message: _('TTS not supported for this document'),
           type: 'error',
@@ -1122,6 +1249,7 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
 
   // Sentence-snapped seek used by the lock-screen scrubber and the panel.
   const handleSeekTo = useCallback(async (seconds: number) => {
+    if (startingTTSRef.current) return;
     const ttsController = ttsControllerRef.current;
     if (!ttsController) return;
     await ttsController.seekToTime(seconds);
@@ -1130,7 +1258,7 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
   // Throttled by the scrubber: preview the location under an in-flight drag
   // (navigate + highlight) without moving the session.
   const handleSeekPreview = useCallback((seconds: number) => {
-    ttsControllerRef.current?.previewSeekTime(seconds);
+    if (!startingTTSRef.current) ttsControllerRef.current?.previewSeekTime(seconds);
   }, []);
 
   const handleGetPlaybackInfo = useCallback(() => {
@@ -1187,6 +1315,7 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
   }, [bookKey, handleStop, isPaused]);
 
   const handleBackward = useCallback(async (byMark = false) => {
+    if (startingTTSRef.current) return;
     const ttsController = ttsControllerRef.current;
     if (ttsController) {
       await ttsController.backward(byMark);
@@ -1194,6 +1323,7 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
   }, []);
 
   const handleForward = useCallback(async (byMark = false) => {
+    if (startingTTSRef.current) return;
     const ttsController = ttsControllerRef.current;
     if (ttsController) {
       await ttsController.forward(byMark);

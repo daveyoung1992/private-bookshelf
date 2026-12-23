@@ -10,6 +10,7 @@ import { setBookCover } from '../../../server/src/book-covers.ts';
 import { completeChapters, playbackFixture, sampleRate } from '../../../server/test/playback-fixture.ts';
 import { listTtsAttemptUsage } from '../../../server/src/tts/usage.ts';
 import { launchBrowser } from './_launch.mjs';
+import { chooseLockScreenTitle } from './_lock-screen.mjs';
 
 const chapterDuration = 33;
 const prefixSeconds = 7;
@@ -208,6 +209,7 @@ test('Reader plays a partial native WAV, seeks, and advances without synthesis',
     await page.getByLabel('用户名', { exact: true }).fill(readerName);
     await page.getByLabel('密码', { exact: true }).fill(passphrase);
     await button('登录').click();
+    await chooseLockScreenTitle(page, '逐句');
     await page.getByRole('link', { name: book.title, exact: true }).click();
     await page.waitForURL(new URL(`reader.html?book=${book.id}`, shelf).href);
     await page.waitForFunction(() => document.querySelector('foliate-view')?.lastLocation?.cfi);

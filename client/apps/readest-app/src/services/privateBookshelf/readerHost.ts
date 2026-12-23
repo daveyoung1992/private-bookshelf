@@ -3,6 +3,7 @@ import type { Book, BookConfig, BookNote } from '@/types/book';
 import type { FoliateView } from '@/types/view';
 import { playbackArtwork } from './playbackArtwork';
 import { ApiError, type PrivateBookshelfApi, type ReadingProgress } from './api';
+import { hasThemeChoice } from './themeChoice';
 import { bookmarkChapter, bookmarkUpsert, changedReaderPreferences, mergeReaderStatePatches, restoreBookmark } from './readerState';
 import type { ReaderBookmark, ReaderPreferences, ReaderStatePatch, ReaderStateSnapshot } from './types';
 
@@ -60,7 +61,7 @@ export function isReaderAccessDenied(error: unknown): boolean {
 }
 
 function sameLocation(a: ReadingProgress, b: ReadingProgress | null | undefined) {
-  return a.chapter === b?.chapter && a.position === b.position && a.cfi === b.cfi &&
+  return a.chapter === b?.chapter && a.position === b.position && a.cfi === b.cfi && a.listening_version === b.listening_version &&
     (a.chapter_title ?? null) === (b.chapter_title ?? null) && (a.book_fraction ?? null) === (b.book_fraction ?? null);
 }
 
@@ -76,13 +77,17 @@ export class PrivateReaderBook {
   private readerStateLoaded = false;
   private savedVoiceId: string | null = null;
   private requestedChapter?: number;
+  get explicitChapter() { return this.requestedChapter; }
   private sessionVoice?: string;
 
-  // A listening link takes precedence over a saved CFI only on the first open.
-  requestListeningChapter(raw: string | null, voiceId: string) {
+  // Explicit chapter links take precedence over a saved CFI only on the first open.
+  requestChapter(raw: string | null, voiceId?: string) {
     if (!this.contentFeaturesAvailable || !raw || !/^[1-9]\d{0,6}$/.test(raw)) return;
     this.requestedChapter = Number(raw);
     this.sessionVoice = voiceId;
+  }
+  requestListeningChapter(raw: string | null, voiceId: string) {
+    this.requestChapter(raw, voiceId);
   }
   private restoredTheme?: string;
   private observedPreferences: ReaderPreferences = {};
@@ -111,7 +116,7 @@ export class PrivateReaderBook {
     private readonly hasCover: boolean,
     private contentMatched = Boolean(contentVersion),
   ) {
-    this.onAbort(() => this.discardPendingProgress());
+    this.onAbort(() => { if (!this.drainOnLeave) this.discardPendingProgress(); });
   }
 
   // Each authorized reader shares one in-memory cover with its playback UI.
@@ -147,8 +152,9 @@ export class PrivateReaderBook {
     if (!state || this.readerStateLoaded || this.signal.aborted) return;
     this.readerStateLoaded = true;
     this.savedVoiceId = state.voice_id;
-    this.restoredTheme = state.preferences.theme;
     this.observedPreferences = changedReaderPreferences(state.preferences);
+    if (hasThemeChoice()) delete this.observedPreferences.theme;
+    this.restoredTheme = this.observedPreferences.theme;
     if (this.contentFeaturesAvailable) this.bookmarksToRestore = state.bookmarks;
   }
 
@@ -371,6 +377,7 @@ export class PrivateReaderBook {
       chapter: hasIndex ? index + 1 : approximateChapter(fraction!, count),
       position: 0,
       cfi: hasIndex && this.contentFeaturesAvailable ? cfiOrNull(cfi) : null,
+      ...(reason === 'speech' && hasIndex && this.contentVersion && { listening_version: this.contentVersion }),
       ...(title ? { chapter_title: title } : {}),
       ...(fraction !== null ? { book_fraction: fraction } : {}),
     };
@@ -397,14 +404,20 @@ export class PrivateReaderBook {
     this.onContentVersionConflict();
   }
 
-  saveBeforeSwitch(): void { void this.flush(); }
+  private drainOnLeave = false;
+  saveBeforeSwitch(): void {
+    // Preserve the latest move behind an in-flight PUT. A late first response must
+    // not arrive after a second, newer write and undo it.
+    if (this.writing && this.pending) this.drainOnLeave = true;
+    void this.flush();
+  }
 
   suspend(): void {
     this.saveBeforeSwitch();
     this.suspended = true;
     this.speechPlaying = false;
     this.writeGeneration++;
-    this.discardPendingProgress();
+    if (!this.drainOnLeave) this.discardPendingProgress();
   }
 
   resume(): void {
@@ -422,22 +435,35 @@ export class PrivateReaderBook {
       await this.writing;
     } finally {
       this.writing = undefined;
+      this.drainOnLeave = false;
     }
   }
 
   private async writePending() {
-    while (this.pending && this.active) {
+    while (this.pending && (this.active || this.drainOnLeave)) {
       const location = this.pending;
       this.pending = undefined;
       if (sameLocation(location, this.progress)) continue;
       try {
-        await this.api.saveReadingProgress(this.bookId, location, this.signal);
-        if (this.active) this.progress = location;
+        const signal = this.active ? this.signal : AbortSignal.timeout(10_000);
+        await this.api.saveReadingProgress(this.bookId, location, signal);
+        // Even while leaving, compare a queued return to A with the acknowledged B.
+        this.progress = location;
       } catch (error) {
+        if (isBookContentVersionConflict(error)) {
+          this.discardPendingProgress();
+          if (this.active) this.markContentChanged();
+          return;
+        }
+        if (isReaderAccessDenied(error)) {
+          this.discardPendingProgress();
+          if (this.active) this.report('登录已失效或书籍已不可读。', true);
+          return;
+        }
+        // Only drain a newer relocation. Never retry the failed write itself.
+        if (this.pending && !sameLocation(this.pending, location)) continue;
         this.discardPendingProgress();
-        if (!this.active) return;
-        if (isReaderAccessDenied(error)) this.report('登录已失效或书籍已不可读。', true);
-        else this.report('阅读进度暂未保存。继续阅读后将重新同步。');
+        if (this.active) this.report('阅读进度暂未保存。继续阅读后将重新同步。');
         return;
       }
     }

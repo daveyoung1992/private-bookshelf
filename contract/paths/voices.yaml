@@ -1310,6 +1310,13 @@ components:
             - $ref: '#/components/schemas/TtsFailure'
             - const: canceled
             - type: 'null'
+        upstream_status: { type: [integer, 'null'], description: 上游回應狀態碼，音訊驗證失敗時仍可能為 200 }
+        failure_scope: { type: [string, 'null'], enum: [input, voice, model, account, provider, network, storage, null] }
+        failure_detail:
+          type: [string, 'null']
+          description: 僅回傳標準化診斷分類，舊記錄或無明確分類時為 null
+          enum: [media_type, empty, too_large, text_response, wave_header, riff_size, format, sample_rate, byte_rate, chunk_size, pcm_data, missing_data, json, base64, encoding, container, dns, connect, tls, timeout, connection_reset, network, body_read, http, null]
+        latency_ms: { type: [integer, 'null'], minimum: 0 }
         started_at: { type: string, format: date-time, description: 實際派發時間 }
         finished_at: { type: [string, 'null'], format: date-time }
     WindowPeriod:
