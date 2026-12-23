@@ -10,6 +10,8 @@ import { deferAiAccount } from '../src/analysis/ai-provider.ts';
 import { coolModel } from '../src/analysis/model-pool.ts';
 import { initAiUsage } from '../src/analysis/ai-usage.ts';
 import { auth, jsonBody, startTestServer } from './helpers.ts';
+import { seedCharacterBook } from './reader-characters-fixture.ts';
+import { randomUUID } from 'node:crypto';
 
 // Fictional fixture only; no real book content.
 const candidate: AiCandidate = {
@@ -241,7 +243,19 @@ test('pending brief resumes after restart and stale generations cannot overwrite
 
   // A pending row left in the database is resumed by a fresh instance.
   db.prepare("UPDATE book_character_briefs SET status = 'pending', brief_json = NULL").run();
-  const restarted = new CharacterBriefs(db, aiJobs, settings, async () => output('恢復結果'));
+  let recoverCalls = 0;
+  const restarted = new CharacterBriefs(db, aiJobs, settings, async () => {
+    recoverCalls += 1;
+    return output('恢復結果');
+  });
+  // Reader reads of an existing pending row never resume it: repeated gets
+  // dispatch nothing and change nothing; only recover() resumes, once.
+  const pendingRow = db.prepare('SELECT * FROM book_character_briefs').get();
+  assert.equal(restarted.get(book).status, 'pending');
+  assert.equal(restarted.get(book).status, 'pending');
+  await restarted.idle();
+  assert.equal(recoverCalls, 0);
+  assert.deepEqual(db.prepare('SELECT * FROM book_character_briefs').get(), pendingRow);
   assert.equal(restarted.recover(), 1);
   await restarted.idle();
   assert.equal(restarted.get(book).brief?.characters[0]?.identity, '恢復結果');
@@ -426,4 +440,107 @@ test('usage detail is recorded once for success and for unparseable output', asy
     else process.env.PBS_AI_MIN_START_INTERVAL_MS = originalInterval;
     db.close();
   }
+});
+
+
+test('ready brief serves semantic relations and a character outside the brief can still change voice', async t => {
+  const app = await startTestServer();
+  t.after(() => app.close());
+  const admin = await app.login('admin', 'test-admin-password');
+  const reader = await app.login('teen', 'dev-password');
+  const book = seedCharacterBook(app.db);
+  const job = `fixture-${book.id}`;
+  // Publish the seeded complete analysis, then rebind the cast to it.
+  const published = await app.request(`/api/admin/ai/jobs/${job}/result`,
+    auth(admin, jsonBody({ publish: true, patch: {} }, { method: 'PUT' })));
+  assert.equal(published.status, 200);
+  const { revision } = await published.json() as { revision: { id: string } };
+  const cast = app.bookCast.saveDraft(book.id, {
+    content_version: book.contentVersion ?? 1, analysis_revision_id: revision.id,
+    narration_voice_id: 'zh-male-1', fallback: 'sentence',
+    assignments: [
+      { character_id: `${job}:1`, voice_id: 'zh-female-1' },
+      { character_id: `${job}:2`, voice_id: 'zh-male-1' },
+      { character_id: `${job}:3`, voice_id: 'zh-male-1' },
+    ],
+  }, { publish: true });
+  assert.ok(cast.cast_revision_id);
+  // Seeded ready brief: 林小满/周屿 with a semantic relation; 陈伯 (job:3)
+  // is deliberately outside the brief.
+  const briefRow = (status: string, briefJson: string | null) => app.db.prepare(
+    `INSERT INTO book_character_briefs (book_id, content_hash, content_version, revision_id,
+       status, brief_json, error, updated_at, generation, input_completed)
+     SELECT id, content_hash, content_version, ?, ?, ?, NULL, '2026-12-23T00:00:00.000Z', 1, 3
+     FROM books WHERE id = ?
+     ON CONFLICT (book_id, content_hash, content_version)
+     DO UPDATE SET status = excluded.status, brief_json = excluded.brief_json,
+       revision_id = excluded.revision_id, input_completed = excluded.input_completed`)
+    .run(revision.id, status, briefJson, book.id);
+  const path = `/api/books/${book.id}/characters`;
+
+  // Pending brief: repeated reader GETs dispatch nothing and change nothing.
+  briefRow('pending', null);
+  const pendingBefore = app.db.prepare('SELECT * FROM book_character_briefs').get();
+  const changesBefore = app.db.prepare('SELECT total_changes() AS n').get()!.n;
+  for (let i = 0; i < 2; i++) {
+    const view = await app.request(path, auth(reader));
+    assert.equal(view.status, 200);
+    assert.equal((await view.json() as { brief_status: string }).brief_status, 'pending');
+  }
+  await new Promise(resolve => setTimeout(resolve, 50));
+  assert.deepEqual(app.db.prepare('SELECT * FROM book_character_briefs').get(), pendingBefore);
+  assert.equal(app.db.prepare('SELECT total_changes() AS n').get()!.n, changesBefore);
+  assert.equal(app.db.prepare(
+    "SELECT count(*) AS n FROM ai_usage_calls WHERE source = 'character_brief'").get()!.n, 0);
+
+  briefRow('ready', JSON.stringify({
+    brief_version: 1,
+    characters: [
+      { character_id: `${job}:1`, tier: 'main', identity: '渔村少女', intro: null },
+      { character_id: `${job}:2`, tier: 'main', identity: '邻家少年', intro: null },
+    ],
+    relations: [{ from_id: `${job}:1`, to_id: `${job}:2`, label: '青梅竹马' }],
+  }));
+  const view = await app.request(path, auth(reader));
+  assert.equal(view.status, 200);
+  const body = await view.json() as {
+    brief_status: string;
+    characters: { id: string; name: string; tier: string | null }[];
+    relations: { from_id: string; to_id: string; label: string }[];
+  };
+  assert.equal(body.brief_status, 'ready');
+  const byName = new Map(body.characters.map(item => [item.name, item]));
+  assert.equal(byName.get('林小满')!.id, readerCharacterId(book.id, `${job}:1`));
+  assert.equal(byName.get('陈伯')!.tier, null);
+  assert.deepEqual(body.relations, [{
+    from_id: byName.get('林小满')!.id, to_id: byName.get('周屿')!.id, label: '青梅竹马',
+  }]);
+  assert.ok(!JSON.stringify(body).includes(job));
+
+  // Temporary voice for 陈伯, who is outside the brief, through the real
+  // plan/speak HTTP path using the same public id the characters view gave.
+  const chapter = app.db.prepare('SELECT text FROM chapters WHERE book_id = ? AND ordinal = 1')
+    .get(book.id) as { text: string };
+  const scope = { playback_id: randomUUID(), content_version: book.contentVersion ?? 1,
+    chapter_ordinal: 1, source: 'text', start: 0, end: chapter.text.length };
+  const send = (suffix: string, payload: unknown) => app.request(
+    `/api/books/${book.id}/book-cast/${suffix}`, auth(reader, jsonBody(payload)));
+  const planResponse = await send('plan', { ...scope, plan_protocol: 1 });
+  assert.equal(planResponse.status, 200, await planResponse.clone().text());
+  const plan = await planResponse.json() as {
+    cast_revision_id: string; plan_revision_id: string; manifest_id: string;
+    parts: { start: number; end: number; character_id: string | null }[];
+  };
+  const chen = byName.get('陈伯')!;
+  const part = plan.parts.find(item => item.character_id === chen.id);
+  assert.ok(part, 'plan exposes 陈伯 under the characters-view public id');
+  const speak = await send('speak', {
+    ...scope, start: part.start, end: part.end, sentence_start: part.start, rate: 1,
+    cast_revision_id: plan.cast_revision_id, plan_revision_id: plan.plan_revision_id,
+    manifest_id: plan.manifest_id,
+    temporary_voice_id: 'zh-female-1', temporary_character_id: chen.id,
+  });
+  assert.equal(speak.status, 200, await speak.clone().text());
+  assert.equal(speak.headers.get('x-pbs-audio-source'), 'live');
+  assert.ok((await speak.arrayBuffer()).byteLength > 0);
 });

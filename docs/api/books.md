@@ -37,7 +37,7 @@
 更新時間（不是已生成時間），`not_triggered` 時為 `null`。簡介只由管理員明確
 觸發、且分析全部章節完成後產出，本接口不觸發產出，部分分析時一律降級。
 未 ready 時 `tier`/`identity`/`intro` 為 `null`，關係邊為「同章对白」共現
-fallback；ready 時只回語義關係邊（章節視圖取子集，子集為空時回共現 fallback），
+fallback；ready 時只回語義關係邊（全本無語義邊、或章節視圖子集為空時回共現 fallback），
 兩者不混列。人物 `id` 為公開人物 id，與臨時換聲共用，不回內部角色 id。
 `voice_id` 只暴露公開目錄 id，隱藏群組目標回 `null` 且 `has_voice` 為 `true`。
 `chapter` 非單一正整數回 `400 invalid_chapter`，章節不存在回 `404`。

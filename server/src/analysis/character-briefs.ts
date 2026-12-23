@@ -208,8 +208,9 @@ export class CharacterBriefs {
   /**
    * Current brief for the book's published revision. Read-only: a missing or
    * stale brief degrades to the dialogue-sorted list and never queues paid
-   * generation. The one exception is resuming a pending row an admin already
-   * authorized before a restart interrupted it. A brief is only served when
+   * generation, and never resumes a pending row either: recovery of an
+   * interrupted admin-triggered task happens at startup (recover()) or via
+   * the admin trigger, not on a reader read. A brief is only served when
    * the analysis is complete and the row was generated from that complete
    * input (same revision, same completed-chapter count).
    */
@@ -228,8 +229,6 @@ export class CharacterBriefs {
       || row.input_completed !== published.completedChapters) {
       return { status: 'not_triggered', brief: null, analysisIncomplete, updatedAt: null };
     }
-    // Defer: reader reads may run inside a read transaction.
-    if (row.status === 'pending') queueMicrotask(() => this.#resume(book.id));
     if (row.status === 'ready' && row.brief_json) {
       try {
         return {
