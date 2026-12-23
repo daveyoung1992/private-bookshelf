@@ -3,7 +3,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { ApiError, type AdminBook, type BookAudioPage, type PrivateBookshelfApi } from '@/services/privateBookshelf';
 import { AiTime, useAiMutation, useAiRead } from './AdminAiState';
 import { AdminChapterRange, type ChapterRange, useAdminChapterTitles } from './AdminChapterRange';
-import { AudioFeedback, audioFailureLabels, audioJobsHref, castHref, chapterHref, TaskPage, taskHref, taskReason } from './AdminAudioUi';
+import { AudioFeedback, audioFailureLabels, audioJobsHref, bookHref, castHref, chapterHref, TaskPage, taskHref, taskReason } from './AdminAudioUi';
 import { TaskFeedback } from './AdminTaskDetail';
 import { AdminEmpty, AdminTitle } from './AdminUi';
 
@@ -187,7 +187,7 @@ export function AdminAudioForm({ api, books, initialBookId, mode, onSubmitted }:
   const [submittedBook, setSubmittedBook] = useState('');
   const Fields = mode === 'analysis' ? WholeBook : FillFields;
   return <TaskPage>
-    <AdminTitle title={mode === 'analysis' ? '全书分析' : '范围定向补齐'} actions={mode === 'fill' ? <a href='#audio-jobs'>返回自动准备</a> : <a href='#tasks'>返回任务列表</a>} />
+    <AdminTitle title={mode === 'analysis' ? '全书分析' : '范围定向补齐'} actions={mode === 'fill' ? <a href={bookId ? bookHref(bookId) : '#tasks?view=active'}>{bookId ? '返回章节列表' : '返回任务列表'}</a> : <a href='#tasks'>返回任务列表</a>} />
     <section className='pbs-admin-panel pbs-admin-stack'>
       <label className='pbs-admin-field'>选择书籍
         <Select value={book ? bookId : ''} disabled={mutation.busy} onChange={(event) => setBookId(event.target.value)}>

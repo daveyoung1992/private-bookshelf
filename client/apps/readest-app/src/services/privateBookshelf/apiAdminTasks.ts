@@ -1,5 +1,5 @@
 import type { AudioSelectionPreview, AudioStorageDetails, AudioWatermarks } from './audioStorageAdmin';
-import type { AdminBookTaskPage, AdminBookTaskQuery, AdminTaskPage, AdminTaskQuery } from './adminTasks';
+import type { ActiveTaskPage, AdminBookTaskPage, AdminBookTaskQuery, AdminTaskPage, AdminTaskQuery } from './adminTasks';
 import type { Request } from './apiRequest';
 import type { AudioCleanupResult, AudioInventoryItem, AudioJob, AudioJobAction, AudioJobScope, AudioStorage, TtsManagedUsage } from './types';
 
@@ -69,9 +69,11 @@ export function createAdminTasksApi(request: Request) {
       });
     },
 
-    adminTasks({ limit, offset, category, status }: AdminTaskQuery = {}): Promise<AdminTaskPage> {
+    adminTasks<T extends AdminTaskQuery>(query?: T): Promise<T extends { view: 'active' } ? ActiveTaskPage : AdminTaskPage> {
+      const { view, book_id, blocked_by, category, status, limit, offset } = query ?? {};
       return request('/api/admin/tasks', { cache: 'no-store', redirect: 'error' }, true, false, {
-        category, status, limit: limit === undefined ? undefined : String(limit), offset: offset === undefined ? undefined : String(offset),
+        view, book_id, category, status,
+        ...(view === 'active' ? { blocked_by } : { limit: limit?.toString(), offset: offset?.toString() }),
       });
     },
 

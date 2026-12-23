@@ -115,7 +115,8 @@ export function AdminChaptersList({ api, bookId, ordinal, tab, mobile, children 
   useEffect(() => {
     // Follow Back/Forward to another directory page. A filter change alone must never reopen the old selection.
     if (ordinal) initial.current = false;
-    if (ordinal && route.current !== ordinal && result && !includesSelection) {
+    // A grid link can open a chapter on another page before the initial directory request finishes.
+    if (ordinal && route.current !== ordinal && (result || route.current === undefined) && !includesSelection) {
       change(locate(size, ordinal));
     }
     route.current = ordinal;
@@ -155,7 +156,10 @@ export function AdminChaptersList({ api, bookId, ordinal, tab, mobile, children 
     const measure = () => {
       const el = host.current;
       if (!el?.clientWidth) return;
-      const top = el.getBoundingClientRect().top + (el.closest('main')?.scrollTop ?? 0);
+      // On mobile the overview scrolls away before the directory fills the viewport.
+      const offset = el.getBoundingClientRect().top;
+      const top = mobile && !ordinal ? offset - el.closest('.pbs-ch-list')!.getBoundingClientRect().top
+        : offset + (el.closest('main')?.scrollTop ?? 0);
       resize(Math.max(height * 2, Math.floor(window.innerHeight - top - (mobile ? 108 : 92))));
     };
     measure();
@@ -232,9 +236,9 @@ export function AdminChaptersList({ api, bookId, ordinal, tab, mobile, children 
       </div>}
     </section>
     {mobile && ordinal && retryList}
-    {show ? children(result.total_chapters, reset, refresh) : !error && (!mobile || ordinal) &&
+    {show ? children(result.total_chapters, reset, refresh) : !error && ordinal !== undefined &&
       <section className='pbs-admin-panel pbs-admin-stack pbs-ch-placeholder'>
-        <h2>{!result && ordinal ? '正在定位章节…' : '请选择章节'}</h2>
+        <h2>{!result ? '正在定位章节…' : '请选择章节'}</h2>
         <p>从列表中选择一章，查看已有录音和分析结果。</p>
         {ordinal && result && (ordinal > result.total_chapters ? <p role='alert'>该章节已不可用。</p> :
           <Button className='pbs-admin-button' onClick={() => reset(ordinal)}>清除筛选</Button>)}

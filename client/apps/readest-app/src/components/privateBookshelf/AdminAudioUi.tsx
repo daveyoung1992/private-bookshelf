@@ -54,6 +54,9 @@ export const audioFailureLabels: Readonly<Record<string, string>> = {
 
 export function taskReason(code?: string | null, audio = false) {
   if (!code) return '';
+  if (code === 'capacity') return '等待可用的合成位置。';
+  if (code === 'layout_mismatch') return '章节结构已变化，请重新核对。';
+  if (code === 'unsplittable') return '无法拆分朗读片段，请检查章节内容。';
   if (audio && Object.hasOwn(audioFailureLabels, code)) return audioFailureLabels[code]!;
   if (['configuration_changed', 'config_changed'].includes(code)) return '服务设置已变化，请重新核对。';
   if (['account_disabled', 'model_disabled', 'model_unavailable'].includes(code)) return '分析服务暂不可用，请检查服务设置。';
@@ -61,6 +64,20 @@ export function taskReason(code?: string | null, audio = false) {
   if (['usage_unknown', 'unknown_usage', 'uncertain', 'delivery_unknown'].includes(code)) return '用量不明，请先核对供应商记录，避免重复扣费。';
   if (['book_not_authorized', 'model_not_authorized', 'external_transfer_denied', 'book_ai_disabled'].includes(code)) return '分析未获授权，请核对书籍和模型设置。';
   return aiReason(code, '任务暂时无法继续，请核对任务详情和服务设置。');
+}
+
+export function tasksHref({ view = 'active', book, blocked_by, category, status, page }: {
+  view?: 'active' | 'history'; book?: string; blocked_by?: string; category?: string; status?: string; page?: number;
+} = {}) {
+  const query = [`view=${view}`];
+  if (book) query.push(`book=${encodeURIComponent(book)}`);
+  if (view === 'active' && blocked_by) query.push(`blocked_by=${encodeURIComponent(blocked_by).replaceAll('%3A', ':').replaceAll('%2C', ',')}`);
+  if (view === 'history') {
+    if (category) query.push(`category=${encodeURIComponent(category)}`);
+    if (status) query.push(`status=${encodeURIComponent(status)}`);
+    if (page && page > 1) query.push(`page=${page}`);
+  }
+  return `#tasks?${query.join('&')}`;
 }
 
 export function taskHref(page: 'analysis' | 'fill' | 'detail', id: string) {
@@ -71,8 +88,8 @@ export function bookHref(bookId: string) {
   return `#books/${encodeURIComponent(bookId)}/chapters`;
 }
 
-export function audioJobsHref(bookId: string, jobId?: string) {
-  return `#audio-jobs/${encodeURIComponent(bookId)}${jobId ? `/${encodeURIComponent(jobId)}` : ''}`;
+export function audioJobsHref(bookId: string, jobId: string) {
+  return `#audio-jobs/${encodeURIComponent(bookId)}/${encodeURIComponent(jobId)}`;
 }
 
 export function aiJobHref(jobId: string) {

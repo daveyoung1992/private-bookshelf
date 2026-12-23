@@ -131,7 +131,7 @@ function StorageOverview({ data, disabled }: { data: Storage; disabled: boolean 
         ['共享命中', `${usage.playback_30_days.shared_requests.toLocaleString('zh-CN')} 次`],
         ['实时响应', `${usage.playback_30_days.live_requests.toLocaleString('zh-CN')} 次`],
       ]} />
-      <a href='#audio-jobs'>查看音频库存</a>
+      <a href='#tasks?view=active'>查看音频库存</a>
     </details>
   </>;
 }

@@ -5,7 +5,7 @@ import {
   playbackDiagnosticIncidentKinds, type QualityEvent, type QualityIncident,
   type QualityReport, type QualitySession, type QualitySource, type QualityStats,
 } from '@/services/privateBookshelf/qualityTypes';
-import { audioJobsHref, TaskRows } from './AdminAudioUi';
+import { bookHref, TaskRows } from './AdminAudioUi';
 import { ttsAccountHref } from './AdminTtsUi';
 import { AdminEmpty, AdminStatus, AdminTable } from './AdminUi';
 import { QualityTime, QualityTimings, QualityTrend, qualityNumber, qualityValue } from './AdminPlaybackQualityCharts';
@@ -409,7 +409,7 @@ export function QualityIncidentDetail({ incident, sessionHref, bookAvailable, ma
     <details>
       <summary>关联管理记录</summary>
       <div className='pbs-admin-stack'>
-        {bookAvailable(incident.book_id) && <a href={audioJobsHref(incident.book_id)}>查看音频库存</a>}
+        {bookAvailable(incident.book_id) && <a href={bookHref(incident.book_id)}>查看音频库存</a>}
         {attempts.length > 0 && <a href={bookAvailable(incident.book_id)
           ? `#tts-usage/${encodeURIComponent(incident.book_id)}` : '#tts-usage'}>查看 TTS 用量</a>}
         {incident.account_id && <a href={ttsAccountHref(incident.account_id)}>查看供应商详情</a>}

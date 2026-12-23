@@ -4,6 +4,7 @@ import { ApiError, type PrivateBookshelfApi } from '@/services/privateBookshelf'
 import type {
   RoleRecordingsPreview, RoleRecordingsRequest, RoleRecordingsResult,
 } from '@/services/privateBookshelf/adminRoleRecordings';
+import { bookHref } from './AdminAudioUi';
 import { castError } from './AdminCastSupport';
 import { CastDialog, CastVoiceStyles } from './AdminCastVoice';
 
@@ -173,7 +174,7 @@ export function AdminCastRegeneration({ api, bookId, characterId, name, castRevi
             <Label>我仍要用相同音色重新录制并消耗合成额度</Label></Field>
         </Fieldset>}
         {error && <p role='alert' className='pbs-cast-dialog-error'>{error}</p>}
-        {(uncertain || previews.chapter?.error || previews.all?.error) && <a href={`#audio-jobs/${encodeURIComponent(bookId)}`}>查看本书任务</a>}
+        {(uncertain || previews.chapter?.error || previews.all?.error) && <a href={bookHref(bookId)}>查看本书任务</a>}
       </div>
       <style jsx global>{`
         .pbs-role-change { display: grid; gap: 5px; padding: 12px; border-radius: 12px; background: var(--admin-soft,#edf5f2); }

@@ -137,7 +137,7 @@ test('filters incidents by evidence category and non-recovery and renders author
   expect(await screen.findByText('attempt-1')).toBeTruthy();
   expect(screen.getByText(/阶段起点未知/)).toBeTruthy();
   expect(screen.getByText('5,170 ms')).toBeTruthy();
-  expect(screen.getByRole('link', { name: '查看音频库存' }).getAttribute('href')).toBe('#audio-jobs/book%2Fone');
+  expect(screen.getByRole('link', { name: '查看音频库存' }).getAttribute('href')).toBe('#books/book%2Fone/chapters');
   expect(screen.getByRole('link', { name: '查看 TTS 用量' }).getAttribute('href')).toBe('#tts-usage/book%2Fone');
   expect(screen.getByRole('link', { name: '查看供应商详情' }).getAttribute('href')).toBe('#speech/account/account%2Fa');
   expect(screen.getByRole('link', { name: '查看会话' }).getAttribute('href')).toContain('#playback-quality/sessions/session%2Fone');

@@ -27,11 +27,11 @@ function BookActivity({ api, book }: { api: PrivateBookshelfApi; book: AdminBook
   const activity = { idle: '', playing: '正在播放', waiting: '等待音频', starting: '正在准备播放', paused: '播放已暂停', stale: '收听状态暂未更新' };
   const recording = { idle: '', reserved: '等待录制', running: '正在录制', committing: '保存录音中', stale: '录制中断，等待恢复' };
   const playable = playback.report === 'reported' ? playback.quality_sessions : playback.activity_sessions;
-  const sources = [
+  const sources = playback.sources ? [
     playback.sources.shared > 0 && `库存命中 ${playback.sources.shared} 次`,
     playback.sources.live > 0 && `即时合成 ${playback.sources.live} 次`,
     playback.sources.unknown > 0 && `来源未知 ${playback.sources.unknown} 次`,
-  ].filter(Boolean);
+  ].filter(Boolean) : [];
   return <>
     <TaskFeedback {...read} />
     <dl>
@@ -162,6 +162,6 @@ export function AdminBookTaskBoard({ api, books, bookId }: Props) {
       <small>{page + 1} / {pages}</small>
       <Button className='pbs-admin-button' disabled={page + 1 >= pages} onClick={() => changePage(page + 1)}>下一页</Button>
     </div>}
-    {bookId && <a href='#audio-jobs'>全部书籍</a>}
+    {bookId && <a href='#tasks?view=active'>查看全部活动任务</a>}
   </TaskPage>;
 }

@@ -16,6 +16,7 @@ import { AdminAiBook, AdminAiJobs, AdminImportedAiStatus } from '@/components/pr
 import { AdminReadingPlan } from '@/components/privateBookshelf/AdminReadingPlan';
 import { AdminChapters } from '@/components/privateBookshelf/AdminChapters';
 import { AdminAudioJobs } from '@/components/privateBookshelf/AdminAudioJobs';
+import { bookHref, tasksHref } from '@/components/privateBookshelf/AdminAudioUi';
 import { AdminAudioStorage } from '@/components/privateBookshelf/AdminAudioStorage';
 import { AdminPlaybackQuality } from '@/components/privateBookshelf/AdminPlaybackQuality';
 import type { QualityQuery, QualitySection } from '@/services/privateBookshelf/qualityTypes';
@@ -36,8 +37,13 @@ type AdminData = { books: AdminBook[]; categories: BookCategory[]; groups: BookG
 type AdminResource = keyof AdminData;
 type AdminError = { message: string; switchAccount?: boolean; read?: boolean };
 const emptyData: AdminData = { books: [], categories: [], groups: [], users: [] };
-const resources = (route: string): AdminResource[] => {
-  const [section, id, tab] = route.split('?')[0]!.split('/');
+function splitRoute(route: string) {
+  const index = route.indexOf('?');
+  return index < 0 ? { pageRoute: route, routeSearch: undefined }
+    : { pageRoute: route.slice(0, index), routeSearch: route.slice(index + 1) };
+}
+const resources = (pageRoute: string): AdminResource[] => {
+  const [section, id, tab] = pageRoute.split('/');
   switch (section) {
     case 'books': return !id ? ['categories'] : ['versions', 'characters', 'cast', 'chapters'].includes(tab ?? '')
       ? ['books'] : ['books', 'categories', 'groups', 'users'];
@@ -260,20 +266,31 @@ export default function AdminPage() {
       setApi(client);
       setError(null);
       setLoading(true);
-      if (activeRoute.current.name === 'upload') setOpenedImport(true);
+      if (splitRoute(activeRoute.current.name).pageRoute === 'upload') setOpenedImport(true);
     };
     const syncRoute = () => {
       syncSession();
-      const next = window.location.hash.slice(1) || 'books';
+      let next = window.location.hash.slice(1) || 'books';
+      let { pageRoute } = splitRoute(next);
+      const [section, pathId, subpage] = pageRoute.split('/');
+      if (section === 'audio-jobs') {
+        const bookId = decodeId(pathId);
+        if (!bookId || !decodeId(subpage)) {
+          const target = bookId ? bookHref(bookId) : tasksHref();
+          window.location.replace(target);
+          next = target.slice(1);
+          pageRoute = splitRoute(next).pageRoute;
+        }
+      }
       if (next === activeRoute.current.name) return;
       activeRoute.current.controller.abort();
       activeRoute.current = { name: next, controller: new AbortController() };
       ++refreshSequence.current;
       setError((current) => current?.read ? null : current);
-      if (next === 'upload' && activeApi.current && !denied.current) setOpenedImport(true);
-      if (next.startsWith('books/')) setNotice('');
+      if (pageRoute === 'upload' && activeApi.current && !denied.current) setOpenedImport(true);
+      if (pageRoute.startsWith('books/')) setNotice('');
       // Invites and OIDC can add members while another screen is open.
-      if (next === 'users' || next.startsWith('users/')) {
+      if (pageRoute === 'users' || pageRoute.startsWith('users/')) {
         fresh.current.delete('users');
         setData(({ users: _users, ...current }) => current);
       }
@@ -299,9 +316,10 @@ export default function AdminPage() {
   const refresh = useCallback(async (force: AdminResource[] = []) => {
     if (!api || api !== activeApi.current || denied.current) return false;
     const sequence = ++refreshSequence.current;
-    const scope = scopeFor(activeRoute.current.name);
+    const { pageRoute } = splitRoute(activeRoute.current.name);
+    const scope = scopeFor(pageRoute);
     if (scope !== booksScope.current) fresh.current.delete('books');
-    const needed = resources(activeRoute.current.name).filter((key) => force.includes(key) || !fresh.current.has(key));
+    const needed = resources(pageRoute).filter((key) => force.includes(key) || !fresh.current.has(key));
     setLoading(needed.length > 0);
     if (!needed.length) return true;
     for (const key of needed) fresh.current.delete(key);
@@ -331,8 +349,7 @@ export default function AdminPage() {
 
   useEffect(() => { void refresh(); }, [refresh, route]);
   const ready = !!api && !error?.switchAccount;
-  const pageRoute = /^playback-quality(?:\/|\?|$)/.test(route) ? route.split('?', 1)[0]! : route;
-  const qualitySearch = route.includes('?') ? route.slice(route.indexOf('?') + 1) : undefined;
+  const { pageRoute, routeSearch } = splitRoute(route);
   const required = resources(pageRoute);
   const busy = writing || required.some((key) => stale.current.has(key));
 
@@ -408,7 +425,7 @@ export default function AdminPage() {
     };
     if (section === 'settings' && !pathId) content = <AdminSettings />;
     if (section === 'logs' && !pathId) content = <AdminLogs api={api} />;
-    if (section === 'tasks') content = <AdminTasks key={taskVersion} api={api} route={pageRoute} load={loadTasks} books={books} />;
+    if (section === 'tasks') content = <AdminTasks key={taskVersion} api={api} route={pageRoute} search={routeSearch} load={loadTasks} books={books} />;
     if (section === 'ai-providers') content = <AdminAiProviders key={route} api={api} accountId={decodeId(pathId)} />;
     if (section === 'analysis-settings') content = <AdminAiSettings api={api} />;
     if (section === 'jobs') content = <AdminAiJobs key={route} api={api} books={books} jobId={decodeId(pathId)} />;
@@ -429,7 +446,7 @@ export default function AdminPage() {
       const qualityId = decodeId(subpage);
       if (qualitySection && (!subpage || (qualityId && (qualitySection === 'sessions' || qualitySection === 'incidents')))) {
         content = <AdminPlaybackQuality section={qualitySection} id={qualityId || undefined}
-          search={qualitySearch} load={loadPlaybackQuality} books={books} users={users} api={api} />;
+          search={routeSearch} load={loadPlaybackQuality} books={books} users={users} api={api} />;
       }
     }
     if (section === 'books' && !pathId) content = <AdminBooks books={books} onDelete={deleteBook} categories={categories} loadPage={libraryPage}

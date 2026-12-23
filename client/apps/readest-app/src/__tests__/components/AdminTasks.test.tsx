@@ -17,41 +17,37 @@ function page(tasks: AdminTask[], next_offset: number | null = null): AdminTaskP
 }
 const api = { adminChapterMedia: { list: async () => directory }, adminTaskBooks: vi.fn(), adminAudioJob: vi.fn() } as unknown as PrivateBookshelfApi;
 const props = { api, books: [book], load: async () => page([analysis]) };
+const history = 'view=history';
 
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); vi.clearAllMocks(); });
 
-test('one list shows real progress and navigates to analysis, with no zero queue, diagnostic board or manual polling controls', async () => {
-  const load = vi.fn(async ({ offset }: AdminTaskQuery) => offset ? page([]) : page([analysis], 30));
-  render(<AdminTasks {...props} load={load} />);
+test('history shows real progress and navigates to analysis, with no zero queue, diagnostic board or manual polling controls', async () => {
+  const load = vi.fn(async () => page([analysis], 30));
+  render(<AdminTasks {...props} load={load} search={history} />);
+  expect(screen.getByRole('tab', { name: '历史记录', selected: true })).toBeTruthy();
   const link = await screen.findByRole('link', { name: /分析章节 · 任务测试书 · 已暂停/ });
   expect(link).toHaveProperty('hash', '#tasks/detail/ai%3Aanalysis%2F1');
   expect(within(link).getByRole('progressbar')).toHaveProperty('value', 2);
   expect(within(link).getByText('67%')).toBeTruthy();
-  expect(screen.getByRole('link', { name: /自动准备.*音频与分析库存/ })).toHaveProperty('hash', '#audio-jobs');
+  expect(screen.queryByRole('link', { name: /自动准备/ })).toBeNull();
   expect(screen.getByRole('link', { name: '全书分析' })).toHaveProperty('hash', '#tasks/analysis/book%2F1');
   expect(screen.getAllByRole('combobox')).toHaveLength(3);
   expect(document.body.textContent).not.toMatch(/统一任务|AI 任务|临时预览|刷新任务|0 个|朗读补分析|租约/);
   expect(api.adminTaskBooks).not.toHaveBeenCalled();
   fireEvent.click(screen.getByRole('button', { name: '下一页' }));
-  expect(await screen.findByText('暂无任务记录。')).toBeTruthy();
-  expect(load).toHaveBeenLastCalledWith({ category: undefined, status: undefined, limit: 30, offset: 30 });
-  fireEvent.change(screen.getByLabelText('按类型筛选'), { target: { value: 'ai' } });
-  fireEvent.change(screen.getByLabelText('任务状态'), { target: { value: 'paused' } });
-  await waitFor(() => expect(load).toHaveBeenLastCalledWith({ category: 'ai', status: 'paused', limit: 30, offset: 0 }));
+  expect(window.location.hash).toBe('#tasks?view=history&page=2');
 });
 
-test('mobile continues through short pages, deduplicates and restores selected filters after returning', async () => {
-  vi.stubGlobal('matchMedia', () => ({ matches: true }));
-  const load = vi.fn(async ({ offset }: AdminTaskQuery) => offset ? page([analysis, { ...analysis, id: 'ai:new', job_id: 'new', book_title: '历史任务书' }]) : page([analysis], 30));
-  const view = render(<AdminTasks {...props} load={load} />);
-  fireEvent.change(screen.getByLabelText('按类型筛选'), { target: { value: 'ai' } });
+test('history restores selected filters from the URL after returning', async () => {
+  const load = vi.fn(async () => page([analysis, { ...analysis, id: 'ai:new', job_id: 'new', book_title: '历史任务书' }]));
+  const view = render(<AdminTasks {...props} load={load} search='view=history&category=ai' />);
+  expect(screen.getByLabelText('按类型筛选')).toHaveProperty('value', 'ai');
   const link = await screen.findByRole('link', { name: /历史任务书/ });
-  expect(screen.getAllByRole('link', { name: /任务测试书/ })).toHaveLength(1);
   expect(screen.queryByRole('button', { name: '下一页' })).toBeNull();
   link.addEventListener('click', (event) => event.preventDefault());
   fireEvent.click(link);
   view.unmount();
-  render(<AdminTasks {...props} load={load} />);
+  render(<AdminTasks {...props} load={load} search='view=history&category=ai' />);
   expect(screen.getByLabelText('按类型筛选')).toHaveProperty('value', 'ai');
   expect(await screen.findByRole('link', { name: /历史任务书/ })).toBeTruthy();
   expect(screen.getByRole('link', { name: /任务测试书/ })).toBeTruthy();
@@ -72,29 +68,22 @@ test('import details resolve by stable ID and show only the matching original di
   expect(screen.queryByRole('progressbar')).toBeNull();
 });
 
-test('per-book filtering reaches older failures, ignores late responses and renders real audio and reading routes', async () => {
-  const pending = Promise.withResolvers<AdminTaskPage>();
+test('per-book filtering reaches older failures and renders real audio and reading routes', async () => {
+
   const failure: AdminTask = { ...analysis, id: 'audio:2', book_id: '新/书', book_title: '旧港', category: 'audio', operation: 'audio',
     job_id: 'job/2', reason: 'quota', status: 'waiting', retry_at: '2026-04-12T00:00:00Z' };
-  const load = vi.fn(async ({ category, offset }: AdminTaskQuery) => {
-    if (category === 'ai') return pending.promise;
-    return offset ? page([failure]) : page([{ ...analysis, operation: 'reading_analysis', job_id: 'r/1' }], 30);
-  });
+  const load = vi.fn(async ({ category }: AdminTaskQuery) => page(category === 'ai' ? [] : [failure]));
   const adminAudioJob = vi.fn(async () => ({ id: 'job/2', book_id: '新/书', content_version: 2, regeneration: {}, chapter_start: 1, chapter_end: 3,
     progress: { chapters_total: 3 }, selection: { kind: 'range' } }));
-  render(<AdminTasks api={{ ...api, adminAudioJob } as unknown as PrivateBookshelfApi} load={load} books={[book, { ...book, id: '新/书', title: '旧港' }]} />);
-  expect(await screen.findByRole('link', { name: /分析章节/ })).toHaveProperty('hash', '#audio-jobs/book%2F1/r%2F1');
-  fireEvent.change(screen.getByLabelText('按书筛选'), { target: { value: '新/书' } });
+  render(<AdminTasks api={{ ...api, adminAudioJob } as unknown as PrivateBookshelfApi} load={load} books={[book, { ...book, id: '新/书', title: '旧港' }]}
+    search='view=history&book=%E6%96%B0%2F%E4%B9%A6' />);
   const link = await screen.findByRole('link', { name: /重新生成音频/ });
   expect(link).toHaveProperty('hash', '#audio-jobs/%E6%96%B0%2F%E4%B9%A6/job%2F2');
   await waitFor(() => expect(link.textContent).toContain('序章 至 来信 · 共 3 章'));
   expect(screen.getByText('供应商额度不足。')).toBeTruthy();
   expect(screen.getByText(/预计重试/).querySelector('time')?.dateTime).toBe(failure.retry_at);
-  fireEvent.change(screen.getByLabelText('按类型筛选'), { target: { value: 'ai' } });
-  fireEvent.change(screen.getByLabelText('按类型筛选'), { target: { value: 'audio' } });
-  await screen.findByText('供应商额度不足。');
-  pending.resolve(page([]));
-  expect(await screen.findByRole('link', { name: /重新生成音频/ })).toBeTruthy();
+  expect(load).toHaveBeenLastCalledWith({ view: 'history', category: undefined, status: undefined, book_id: '新/书', limit: 30, offset: 0 });
+  expect(api.adminTaskBooks).not.toHaveBeenCalled();
 });
 
 test('opening an aggregate audio record resolves the actual audio job and its allowed actions', async () => {
@@ -108,14 +97,14 @@ test('opening an aggregate audio record resolves the actual audio job and its al
 });
 
 test('attention keeps partial recovery and nonzero queue information without labeling on-demand work as whole-book completion', async () => {
-  const load = async () => ({ ...page([
+  const tasks: AdminTask[] = [
     { ...analysis, status: 'ready' },
     { ...analysis, category: 'reclaim', operation: 'audio_reclaim', id: 'partial', status: 'partial', book_title: null, job_id: null,
       reclaim: { bytes: 0, chapters: 0, remaining_bytes: 200 }, progress: undefined },
-  ]), reading_file_queue: { pending: 3, due: 0, next_eligible_at: null } });
-  render(<AdminTasks {...props} load={load} />);
-  expect(await screen.findByText('已按需准备')).toBeTruthy();
-  fireEvent.change(screen.getByLabelText('任务状态'), { target: { value: 'attention' } });
+  ];
+  const load = async ({ category }: AdminTaskQuery) => ({ ...page(tasks.filter(task => !category || task.category === category)),
+    reading_file_queue: { pending: 3, due: 0, next_eligible_at: null } });
+  render(<AdminTasks {...props} load={load} search='view=history&category=reclaim' />);
   expect(await screen.findByText(/还差 200 字节/)).toBeTruthy();
   expect(screen.getByText(/3 个阅读文件待回收/)).toBeTruthy();
   expect(screen.queryByText('已按需准备')).toBeNull();

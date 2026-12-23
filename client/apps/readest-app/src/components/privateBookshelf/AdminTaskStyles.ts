@@ -5,6 +5,18 @@ export const taskStyles = `
       --admin-muted:#63716a; --admin-paper:#fffdf8; --admin-subtle:#eef1e9; --admin-red:#a6392b; }
   }
   .pbs-task-page .pbs-admin-title { margin:0; }
+  .pbs-task-tabs {display:flex; gap:4px; background:var(--admin-subtle); padding:4px; border-radius:14px}
+  .pbs-task-tabs [role=tab] {flex:1; min-height:42px; color:var(--admin-muted); border-radius:10px; font-weight:600}
+  .pbs-task-tabs [aria-selected=true] {background:var(--admin-paper); color:var(--admin-green); box-shadow:0 1px 3px #0002}
+  .pbs-task-page .pbs-task-counts {grid-template-columns:repeat(4,minmax(0,1fr)); gap:12px}
+  .pbs-task-page .pbs-task-counts dd {text-align:left; font-size:22px; font-weight:650; font-variant-numeric:tabular-nums}
+  .pbs-task-page .pbs-task-controls {display:flex; align-items:center; gap:10px; flex-wrap:wrap; overflow-wrap:anywhere}
+  .pbs-task-page .pbs-task-controls .pbs-admin-actions {justify-content:flex-start}
+  .pbs-task-controls .pbs-admin-button {min-height:38px; font-size:14px}
+  .pbs-task-page .pbs-task-group {margin:10px 0 0}
+  .pbs-task-page .pbs-task-entry {gap:8px; min-width:0}
+  .pbs-task-page .pbs-task-entry .pbs-task-row {min-height:96px}
+  .pbs-task-page .pbs-task-controls:empty {display:none}
   .pbs-task-page h1 { font-size:clamp(28px,4vw,36px); font-weight:680; letter-spacing:-.035em; }
   .pbs-task-page h2 { font-size:17px; font-weight:650; }
   .pbs-task-page .pbs-admin-stack {gap:12px}
@@ -36,7 +48,7 @@ export const taskStyles = `
   .pbs-task-page .pbs-task-note {display:grid; align-content:center; gap:4px; min-height:88px; margin:0; font-size:14px;}
   .pbs-task-note small {color:inherit}
   @media(max-width:519px){
-    .pbs-task-page .pbs-task-filters {grid-template-columns:repeat(2,minmax(0,1fr))}
+    .pbs-task-page .pbs-task-counts, .pbs-task-page .pbs-task-filters {grid-template-columns:repeat(2,minmax(0,1fr))}
     .pbs-task-filters select:last-child {grid-column:1/-1}
     .pbs-task-page .pbs-task-buttons {gap:5px}
   }

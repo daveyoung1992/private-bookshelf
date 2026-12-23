@@ -9,7 +9,7 @@ import { ChapterPanel, chapterTitle, useAdminChapterTitles } from './AdminChapte
 import { AdminEmpty, AdminTitle } from './AdminUi';
 
 export const taskStatuses = {
-  queued: '排队中', running: '进行中', awaiting_confirmation: '待确认', paused: '已暂停', waiting: '等待中',
+  queued: '排队中', running: '进行中', awaiting_confirmation: '待确认', paused: '已暂停', waiting: '排队中',
   ready: '已完成', failed: '需处理', partial: '部分完成', canceled: '已取消', superseded: '已替换',
 } satisfies Record<AdminTaskStatus, string>;
 
@@ -53,13 +53,11 @@ function taskNote(status: AdminTaskStatus, actions: Action[]) {
   }
 }
 
-export function TaskDetail({ name, title, kind, status, statusLabel, range, progress, reason, retryAt, note, uncertain,
-  actions = [], act, refresh, disabled, children, source }: Props) {
+export function TaskActions({ name, title, kind, status, range, uncertain, actions = [], act, refresh, disabled, compact }: Props & { compact?: boolean }) {
   const [confirm, setConfirm] = useState<Action>();
   const mutation = useAiMutation();
   const [failure, setFailure] = useState('');
   const blocked = disabled || mutation.busy;
-  const warning = needsAttention(status, reason);
   const available = actions.filter((action) => Object.hasOwn(controls, action));
   function perform(action: Action) {
     if (!act || blocked || !available.includes(action)) return;
@@ -73,18 +71,8 @@ export function TaskDetail({ name, title, kind, status, statusLabel, range, prog
       } finally { await refresh?.(); }
     }, controls[action].notice);
   }
-  return <TaskPage>
-    <AdminTitle title={name} actions={<a href='#tasks'>返回任务列表</a>} />
-    <section className='pbs-admin-panel pbs-admin-stack' aria-label='任务详情'>
-      <div className='pbs-admin-inset pbs-admin-stack'>
-        <div className='pbs-admin-actions'><strong>{title}</strong>
-          <small aria-live='polite' style={{ color: warning ? 'var(--admin-red)' : status === 'ready' ? 'var(--admin-green)' : undefined }}>
-            {statusLabel ?? taskStatuses[status]}
-          </small>
-        </div>
-        {progress && <AudioProgress {...progress} />}
-      </div>
-      {(!!available.length || status === 'ready') && <div className='pbs-task-buttons detail'>
+  return <>
+      {(!!available.length || (!compact && status === 'ready')) && <div className={compact ? 'pbs-admin-actions' : 'pbs-task-buttons detail'}>
         {status === 'ready' && !available.length && <Button className='pbs-admin-button primary' disabled><ListChecks size={16} />处理完成</Button>}
         {available.map((action) => {
           const { icon: Icon, label } = controls[action];
@@ -96,23 +84,41 @@ export function TaskDetail({ name, title, kind, status, statusLabel, range, prog
         })}
       </div>}
       <AudioFeedback error={failure || mutation.error} notice={mutation.notice} />
-      <div className={`pbs-admin-message pbs-task-note${warning ? ' error' : ''}`}>
-        {(reason || status === 'failed') && <strong><TriangleAlert aria-hidden size={16} className='inline' /> {reason || '处理暂时中断。'}</strong>}
-        {uncertain ? <p>重试前请核对供应商用量，避免重复扣费。 <a href='#tts-usage'>查看用量</a></p>
-          : <p>{note ?? taskNote(status, available)}</p>}
-        {retryAt && <small>预计重试 <AiTime value={retryAt} /></small>}
-      </div>
-      <dl><dt>任务类型</dt><dd>{kind}</dd>{range && <><dt>处理范围</dt><dd>{range}</dd></>}{children}</dl>
-    </section>
-    {source}
     {confirm && available.includes(confirm) && <ChapterPanel variant='operation' title={controls[confirm].label} manageBack close={() => setConfirm(undefined)}>
       <strong>{name} · {title}</strong>
       {range && <small>{range}</small>}
       <p>{confirm === 'cancel' ? '停止后续处理，保留已完成的分析和录音。' : '请先核对用量，重新提交可能重复扣费。'}</p>
       <Button className='pbs-admin-button primary' style={{ width: '100%', background: '#a6392b', borderColor: '#a6392b' }}
         disabled={blocked} onClick={() => perform(confirm)}>{confirm === 'cancel' ? '确认取消任务' : '确认重试'}</Button>
-      <Button className='pbs-admin-button' style={{ width: '100%' }} onClick={() => setConfirm(undefined)}>返回详情</Button>
+      <Button className='pbs-admin-button' style={{ width: '100%' }} onClick={() => setConfirm(undefined)}>{compact ? '返回列表' : '返回详情'}</Button>
     </ChapterPanel>}
+  </>;
+}
+
+export function TaskDetail(props: Props) {
+  const { name, title, kind, status, statusLabel, range, progress, reason, retryAt, note, uncertain, actions = [], children, source } = props;
+  const warning = needsAttention(status, reason);
+  return <TaskPage>
+    <AdminTitle title={name} actions={<a href='#tasks'>返回任务列表</a>} />
+    <section className='pbs-admin-panel pbs-admin-stack' aria-label='任务详情'>
+      <div className='pbs-admin-inset pbs-admin-stack'>
+        <div className='pbs-admin-actions'><strong>{title}</strong>
+          <small aria-live='polite' style={{ color: warning ? 'var(--admin-red)' : status === 'ready' ? 'var(--admin-green)' : undefined }}>
+            {statusLabel ?? taskStatuses[status]}
+          </small>
+        </div>
+        {progress && <AudioProgress {...progress} />}
+      </div>
+      <TaskActions {...props} />
+      <div className={`pbs-admin-message pbs-task-note${warning ? ' error' : ''}`}>
+        {(reason || status === 'failed') && <strong><TriangleAlert aria-hidden size={16} className='inline' /> {reason || '处理暂时中断。'}</strong>}
+        {uncertain ? <p>重试前请核对供应商用量，避免重复扣费。 <a href='#tts-usage'>查看用量</a></p>
+          : <p>{note ?? taskNote(status, actions)}</p>}
+        {retryAt && <small>预计重试 <AiTime value={retryAt} /></small>}
+      </div>
+      <dl><dt>任务类型</dt><dd>{kind}</dd>{range && <><dt>处理范围</dt><dd>{range}</dd></>}{children}</dl>
+    </section>
+    {source}
   </TaskPage>;
 }
 

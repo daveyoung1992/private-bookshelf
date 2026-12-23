@@ -115,8 +115,8 @@ test('submission via the parent route returns to one task list filtered by the s
   window.history.replaceState(null, '', `#${route}`);
   const { rerender } = render(<AdminTasks {...props} route={route} />);
   fireEvent.click(await screen.findByRole('button', { name: '确认全书分析' }));
-  await waitFor(() => expect(window.location.hash).toBe('#tasks'));
-  rerender(<AdminTasks {...props} route='tasks' />);
-  expect(screen.getByLabelText('按书筛选')).toHaveProperty('value', book.id);
-  expect(await screen.findByRole('button', { name: /清除筛选/ })).toBeTruthy();
+  await waitFor(() => expect(window.location.hash).toBe('#tasks?view=active&book=book%2F1'));
+  rerender(<AdminTasks {...props} route='tasks' search='view=active&book=book%2F1' />);
+  expect(await screen.findByText('筛选书籍 · 雾港来信')).toBeTruthy();
+  expect(screen.getByRole('link', { name: '清除筛选' })).toHaveProperty('hash', '#tasks?view=active');
 });

@@ -206,7 +206,6 @@ function BookCast({ api, book, chapterOrdinal, chapterCharacters, returnTo }: Pr
   const [returnHref, returnLabel] = returnTo === 'info' ? [`${bookRoot}/info`, '返回书籍资料'] :
     typeof returnTo === 'number' ? [`${bookRoot}/chapters/${returnTo}/roles`, '返回本章角色'] :
     returnTo === 'tasks' ? ['#tasks', '返回任务'] :
-    returnTo === 'stock' ? ['#audio-jobs', '返回自动准备'] :
     [`${bookRoot}/chapters`, '返回章节列表'];
   const [data, setData] = useState<BookCastAdmin>();
   const [loading, setLoading] = useState(true);

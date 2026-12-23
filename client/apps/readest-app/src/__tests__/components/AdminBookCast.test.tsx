@@ -82,14 +82,14 @@ async function selectVoice(group = false) {
 
 test('stock return target survives a trip through narration detail and ignores the current hash', async () => {
   const { api } = setup();
-  window.history.replaceState(null, '', '#books/book%2F1/cast/tasks');
+  window.history.replaceState(null, '', '#books/book%2F1/cast/stock');
   render(<AdminBookCast api={api} book={book} returnTo='stock' />);
-  expect(screen.getByRole('link', { name: '返回自动准备' })).toHaveProperty('hash', '#audio-jobs');
+  expect(screen.getByRole('link', { name: '返回章节列表' })).toHaveProperty('hash', '#books/book%2F1/chapters');
   fireEvent.click(await screen.findByRole('button', { name: '旁白详情' }));
   expect(screen.getByRole('heading', { name: '旁白' })).toBeTruthy();
   expect(screen.queryByRole('button', { name: '别名与合并' })).toBeNull();
   fireEvent.click(screen.getByRole('button', { name: '全部人物与配音' }));
-  expect(await screen.findByRole('link', { name: '返回自动准备' })).toHaveProperty('hash', '#audio-jobs');
+  expect(await screen.findByRole('link', { name: '返回章节列表' })).toHaveProperty('hash', '#books/book%2F1/chapters');
 });
 
 test('chapter list deduplicates stable IDs in first appearance order, excludes narration, and opens shared detail', async () => {

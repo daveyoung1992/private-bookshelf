@@ -6,6 +6,7 @@ import type { Expression } from '@/services/privateBookshelf/readingPlanAdmin';
 import { aiError, useAiRead } from './AdminAiState';
 import { AudioProgress, audioJobsHref, taskReason } from './AdminAudioUi';
 import { AdminBookCast } from './AdminBookCast';
+import { AdminBookOverview } from './AdminBookOverview';
 import { ChapterPanel } from './AdminChapterRange';
 import { AdminChapterReprocess } from './AdminChapterReprocess';
 import { ChapterPlayer, RecordingDetails } from './AdminChaptersAudio';
@@ -45,6 +46,7 @@ export function AdminChapters({ api, book, ordinal, tab }: Props) {
   const mobile = useSyncExternalStore(subscribe, () => window.matchMedia(mobileQuery).matches, () => false);
   const root = `#books/${encodeURIComponent(book.id)}/chapters`;
   const view = tab === 'analysis' || tab === 'roles' || tab === 'task' ? tab : 'audio';
+  const overview = ordinal === undefined && <AdminBookOverview key={`${book.id}/${book.content_version}`} api={api} book={book} mobile={mobile} />;
   return <div className='pbs-chapters'>
     <AdminChaptersStyles />
     <header className='pbs-ch-spread'>
@@ -52,10 +54,12 @@ export function AdminChapters({ api, book, ordinal, tab }: Props) {
       <h1 tabIndex={-1}>{book.title}</h1>
     </header>
     <div className='pbs-ch-columns'>
+      {mobile && overview}
       <AdminChaptersList key={`${book.id}/${mobile}`} api={api} bookId={book.id} ordinal={ordinal} tab={view} mobile={mobile}>
         {(total, reset, refresh) => ordinal && <Chapter key={ordinal} api={api} book={book} ordinal={ordinal}
           root={root} tab={view} total={total} reset={reset} refreshList={refresh} />}
       </AdminChaptersList>
+      {!mobile && overview}
     </div>
   </div>;
 }

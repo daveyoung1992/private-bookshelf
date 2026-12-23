@@ -1,8 +1,14 @@
+import type { components } from '@/contract-types/generatedApiTypes';
+import type { AudioJobAction } from './types';
+
 export type AdminTaskCategory = 'import' | 'cleanup' | 'ai' | 'audio' | 'reclaim';
 export type AdminTaskStatus = 'queued' | 'running' | 'awaiting_confirmation' | 'paused' | 'waiting'
   | 'ready' | 'failed' | 'partial' | 'canceled' | 'superseded';
 
 export type AdminTaskQuery = {
+  view?: 'active' | 'history';
+  book_id?: string;
+  blocked_by?: string;
   category?: AdminTaskCategory;
   status?: AdminTaskStatus;
   limit?: number;
@@ -13,7 +19,7 @@ export type AdminTask = {
   id: string;
   category: AdminTaskCategory;
   operation: 'previewing' | 'publishing' | 'invalid_preview' | 'awaiting_confirmation' | 'imported' | 'revision'
-    | 'restore' | 'analysis' | 'reading_analysis' | 'audio' | 'reading_reclaim' | 'audio_reclaim';
+    | 'restore' | 'analysis' | 'reading_analysis' | 'audio' | 'chapter_reprocess' | 'reading_reclaim' | 'audio_reclaim';
   format: 'txt' | 'epub' | null;
   status: AdminTaskStatus;
   book_id: string | null;
@@ -21,6 +27,9 @@ export type AdminTask = {
   content_version: number | null;
   updated_at: string;
   job_id: string | null;
+  actions?: AudioJobAction[];
+  wait_reason?: components['schemas']['TaskReason'];
+  blocked_by_ids?: string[];
   progress?: { completed: number; total: number };
   analysis_revision_id?: string;
   cast_revision_id?: string;
@@ -34,6 +43,17 @@ export type AdminTaskPage = {
   tasks: AdminTask[];
   next_offset: number | null;
   reading_file_queue: { pending: number; due: number; next_eligible_at: string | null } | null;
+};
+
+export type ChapterGridCell = components['schemas']['ChapterGridCell'];
+export type ActiveTaskSummary = components['schemas']['ActiveTaskSummary'];
+
+export type AdminTaskSummary = components['schemas']['TaskSummary'];
+export type ActiveTaskPage = {
+  tasks: AdminTask[];
+  next_offset: null;
+  reading_file_queue: null;
+  summary: AdminTaskSummary;
 };
 
 export type AdminBookTaskAnalysisState = 'none' | 'waiting' | 'running' | 'paused'
@@ -77,6 +97,7 @@ export type AdminBookReplenishment = {
   allocated: number | null;
   continuous_ready: number | null;
   continuous_end: number | null;
+  focus_ordinal?: number | null;
   priority: number | null;
   next_ordinal: number | null;
   playable_ms: number | null;
@@ -112,6 +133,8 @@ export type AdminBookTask = {
   replenishment: AdminBookReplenishment;
   immediate: AdminBookImmediate;
   playback: AdminBookPlayback;
+  active_tasks?: ActiveTaskSummary[];
+  chapters?: ChapterGridCell[];
 };
 export type AdminBookTaskPage = {
   books: AdminBookTask[];

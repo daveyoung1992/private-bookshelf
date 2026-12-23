@@ -147,7 +147,7 @@ test('chapter role workspace opens with the chapter context', async () => {
 
 test.each([
   ['tasks', '返回任务', '#tasks'],
-  ['stock', '返回自动准备', '#audio-jobs'],
+  ['stock', '返回章节列表', `${root}/chapters`],
 ])('returns to the %s source after opening a detail', async (source, label, destination) => {
   open(`cast/${source}`);
   fireEvent.click(await screen.findByRole('button', { name: '船员1详情' }));
