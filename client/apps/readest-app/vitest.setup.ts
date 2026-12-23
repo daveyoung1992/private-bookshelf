@@ -1,3 +1,10 @@
+import { configure } from '@testing-library/dom';
+
+// GitHub-hosted runners can pause jsdom workers while another heavy component
+// suite is rendering. Keep async queries deterministic without changing product
+// request or UI timeouts.
+configure({ asyncUtilTimeout: 5000 });
+
 // jsdom does not implement the CSS namespace; foliate-js TTS uses CSS.escape
 // (mark[name="…"] lookups). Provide the standard polyfill so those paths work.
 const globalWithCSS = globalThis as { CSS?: { escape?: (value: string) => string } };
