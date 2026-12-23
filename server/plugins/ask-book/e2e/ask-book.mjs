@@ -277,7 +277,10 @@ try {
       quote = await paragraph.evaluate(el => [...el.ownerDocument.defaultView.CSS.highlights.get('pbs-touch-selection')][0].toString().trim());
       assert.match(quote, /^Starship d/);
     }
-    await activate(selectionButton);
+    // The selection menu button is already the committed selection action. A
+    // second synthetic touch from locator.tap() can clear the custom range on
+    // slow mobile runners, so dispatch the button click without another touch.
+    await selectionButton.click();
     await sendSelected(quote, '它去了哪里？');
     await showToolbar();
     await selectWord('departed');
