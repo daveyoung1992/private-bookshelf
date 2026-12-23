@@ -249,7 +249,12 @@ try {
       await ask(question);
       await panel.getByText('星舟抵达月球。', { exact: true }).nth(count).waitFor();
       await page.waitForFunction(() => document.querySelector('[role="log"]')?.getAttribute('aria-busy') === 'false');
-      await panel.getByRole('log').locator('blockquote').filter({ hasText: word }).waitFor();
+      await page.waitForFunction(expected => {
+        const normalize = (value) => value.replace(/\s+/gu, ' ').trim();
+        const target = normalize(expected);
+        return [...document.querySelectorAll('[role="log"] blockquote')]
+          .some(element => normalize(element.textContent ?? '') === target);
+      }, word);
       await draftQuote.waitFor({ state: 'detached' });
       assert.equal(prompts.length, count + 1);
       assert.equal(prompts.at(-1).读者选文, word);
