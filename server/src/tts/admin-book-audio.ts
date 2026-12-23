@@ -33,34 +33,42 @@ type AudioRow = {
 // The inventory reads only the requested publication's reference index. The reader still
 // checks object files and access before serving audio.
 function inventory(db: DatabaseSync) {
+  db.function('pbs_admin_chapter_title', { deterministic: true }, (title, ordinal) => adminChapterTitle(String(title ?? ''), Number(ordinal)));
   const active = activeAudioChapterId(db, '$book', '$version', '$revision', 'c.ordinal');
   const entries = audioTableExists(db, 'tts_audio_manifests') && audioTableExists(db, 'tts_manifest_entries');
   const taskManifest = entries && db.prepare('PRAGMA table_info(audio_job_chapters)').all().some(({ name }) => name === 'manifest_id');
   const legacy = 'json_array($book, CAST($version AS INTEGER), $revision, c.ordinal)';
-  return `WITH targets AS (
+  return `WITH targets AS MATERIALIZED (
     SELECT c.ordinal AS chapter_ordinal, pbs_admin_chapter_title(c.title, c.ordinal) AS title, ${active} AS target_id, ${legacy} AS legacy_id
     FROM chapters c WHERE c.book_id = $book
-  ), refs AS (
+  ), refs AS MATERIALIZED (
     SELECT t.chapter_ordinal, s.id, s.hash, s.bytes FROM targets t JOIN shared_audio_segments s ON s.chapter_id = t.target_id
     ${entries ? `WHERE t.target_id = t.legacy_id OR EXISTS (
       SELECT 1 FROM tts_audio_manifests m JOIN tts_manifest_entries e ON e.manifest_id = m.id
       WHERE m.storage_chapter_id = t.target_id AND e.source = s.source AND e.start = s.start AND e.end = s.end
         AND e.state = 'ready' AND e.object_hash = s.hash)` : ''}
+  ), failures AS (
+    SELECT task.ordinal, json_group_array(json_object('id', j.id, 'error', j.error) ORDER BY j.rowid DESC) AS failed_jobs
+    FROM audio_jobs j JOIN audio_job_chapters task ON task.job_id = j.id
+      AND task.ordinal = (SELECT min(p.ordinal) FROM audio_job_chapters p WHERE p.job_id = j.id AND p.completed = 0)
+    JOIN targets t ON t.chapter_ordinal = task.ordinal
+    ${taskManifest ? 'LEFT JOIN tts_audio_manifests m ON m.storage_chapter_id = t.target_id' : ''}
+    WHERE j.book_id = $book AND j.content_version = $version AND j.cast_revision_id = $revision
+      AND j.status = 'failed' AND task.completed = 0
+      AND ${taskManifest ? 'CASE WHEN t.target_id = t.legacy_id THEN task.manifest_id IS NULL ELSE task.manifest_id = m.id END'
+        : 't.target_id = t.legacy_id'}
+    GROUP BY task.ordinal
   ), inventory AS (
-    SELECT t.chapter_ordinal, t.title, a.expected, ${audioTableExists(db, 'shared_audio_reclaims') ? `
+    SELECT t.chapter_ordinal, t.title, t.target_id, ${entries ? 'm.id' : 'NULL'} AS manifest_id,
+      f.failed_jobs, a.expected, ${audioTableExists(db, 'shared_audio_reclaims') ? `
       (coalesce(a.reclaimed,0) OR EXISTS (SELECT 1 FROM shared_audio_reclaims r WHERE r.book_id=$book
         AND r.content_version=$version AND r.chapter_ordinal=t.chapter_ordinal))` : 'a.reclaimed'} AS reclaimed,
       ${entries ? `CASE WHEN t.target_id <> t.legacy_id THEN (
         SELECT count(*) FROM tts_manifest_entries e WHERE e.manifest_id = m.id
       ) ELSE json_array_length(a.expected) END` : 'json_array_length(a.expected)'} AS expected_segments,
-      (SELECT count(*) FROM refs s WHERE s.chapter_ordinal = t.chapter_ordinal) AS segments,
-      EXISTS (SELECT 1 FROM audio_jobs j JOIN audio_job_chapters task ON task.job_id = j.id
-        WHERE j.book_id = $book AND j.content_version = $version AND j.cast_revision_id = $revision
-          AND j.status = 'failed' AND task.ordinal = t.chapter_ordinal AND task.completed = 0
-          AND ${taskManifest ? 'CASE WHEN t.target_id = t.legacy_id THEN task.manifest_id IS NULL ELSE task.manifest_id = m.id END'
-            : 't.target_id = t.legacy_id'}
-          AND task.ordinal = (SELECT min(p.ordinal) FROM audio_job_chapters p WHERE p.job_id = j.id AND p.completed = 0)) AS failed
+      (SELECT count(*) FROM refs s WHERE s.chapter_ordinal = t.chapter_ordinal) AS segments
     FROM targets t LEFT JOIN shared_audio_chapters a ON a.id = t.target_id
+    LEFT JOIN failures f ON f.ordinal = t.chapter_ordinal
     ${entries ? 'LEFT JOIN tts_audio_manifests m ON m.storage_chapter_id = t.target_id' : ''}
   ), classified AS (
     SELECT *, CASE
@@ -70,10 +78,21 @@ function inventory(db: DatabaseSync) {
           SELECT 1 FROM refs s WHERE s.id = e.value AND s.chapter_ordinal = inventory.chapter_ordinal
         )
       ) THEN 'complete'
-      WHEN failed THEN 'failed'
+      WHEN failed_jobs IS NOT NULL THEN 'failed'
       WHEN segments > 0 THEN 'partial'
       ELSE 'empty' END AS status FROM inventory
   )`;
+}
+
+export type AdminChapterAudio = Omit<AudioRow, 'bytes'> & {
+  target_id: string | null; manifest_id: string | null; failed_jobs: string | null;
+};
+
+/** Internal index snapshot. The caller owns the read transaction and projects public fields. */
+export function readAdminChapterAudio(db: DatabaseSync, bookId: string, version: number, revision: string | null) {
+  return db.prepare(`${inventory(db)} SELECT chapter_ordinal, title, status, segments, expected_segments,
+    target_id, manifest_id, failed_jobs FROM classified ORDER BY chapter_ordinal`)
+    .all({ $book: bookId, $version: version, $revision: revision }) as AdminChapterAudio[];
 }
 
 export function withAudioBindingStatus(db: DatabaseSync, casts: Pick<BookCast, 'regenerationMatcher'>,
@@ -126,7 +145,6 @@ export function listAdminBookAudio(db: DatabaseSync, cast: Pick<BookCast, 'publi
   const search = normalizeTitle(query.get('q') ?? '');
   if (!/^[1-9]\d{0,6}$/u.test(rawPage) || !/^[1-9]\d{0,2}$/u.test(rawLimit) || limit > 100 ||
       search.length > 300 || (status && !statuses.has(status))) throw new BookCastError('invalid_cast', 400);
-  db.function('pbs_admin_chapter_title', { deterministic: true }, (title, ordinal) => adminChapterTitle(String(title ?? ''), Number(ordinal)));
   db.function('pbs_admin_title_search', { deterministic: true }, title => normalizeTitle(String(title)));
 
   return withImmediateTransaction(db, () => {

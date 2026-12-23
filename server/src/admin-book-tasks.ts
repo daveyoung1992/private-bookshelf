@@ -4,6 +4,8 @@ import { readAdminInt } from './admin-query.ts';
 import { requireAdmin } from './routes/access.ts';
 import type { AiJobs } from './analysis/ai-jobs.ts';
 import { jobReason } from './admin-tasks.ts';
+import { withReadTransaction } from './db.ts';
+import { adminChapterTitle, readAdminChapterAudio, type AdminChapterAudio } from './tts/admin-book-audio.ts';
 import type { AudioInventory } from './tts/audio-inventory.ts';
 import type { User } from './types.ts';
 
@@ -58,6 +60,7 @@ export type AdminBookReplenishment = {
   allocated: number | null;
   continuous_ready: number | null;
   continuous_end: number | null;
+  focus_ordinal?: number | null;
   priority: number | null;
   next_ordinal: number | null;
   playable_ms: number | null;
@@ -82,6 +85,26 @@ export type AdminBookPlayback = {
   reported_at: string | null;
   activity_at: string | null;
 };
+export type ActiveTaskSummary = {
+  id: string;
+  kind: NonNullable<AdminBookSynthesis['kind']> | 'chapter_reprocess' | 'analysis' | 'reading_analysis';
+  status: 'queued' | 'running' | 'waiting' | 'paused' | 'awaiting_confirmation';
+  reason: string | null;
+  range_label: string;
+  retry_at: string | null;
+};
+export type ChapterGridCell = {
+  ordinal: number;
+  title: string;
+  state: 'failed' | 'audio_processing' | 'analyzing' | 'audio_ready' | 'analysis_ready' | 'reclaimed' | 'empty';
+  queued: boolean;
+  paused: boolean;
+  awaiting_confirmation: boolean;
+  audio_partial: boolean;
+  task_ids: string[];
+  primary_task_id: string | null;
+  reason: string | null;
+};
 export type AdminBookTask = {
   book_id: string;
   book_title: string;
@@ -93,6 +116,8 @@ export type AdminBookTask = {
   replenishment: AdminBookReplenishment;
   immediate: AdminBookImmediate;
   playback: AdminBookPlayback;
+  active_tasks?: ActiveTaskSummary[];
+  chapters?: ChapterGridCell[];
 };
 export type AdminBookTaskPage = {
   books: AdminBookTask[];
@@ -102,7 +127,7 @@ export type AdminBookTaskPage = {
 export type AdminBookTaskQuery = { book_id?: string; limit?: number; offset?: number };
 export type BookTaskSources = {
   db: DatabaseSync;
-  inventory: Pick<AudioInventory, 'list'>;
+  inventory: Pick<AudioInventory, 'list' | 'book'>;
   castAnalysisId: (bookId: string) => string | null;
 };
 
@@ -114,7 +139,7 @@ type AiJobRow = {
 };
 type ReadingJobRow = {
   id: string; book_id: string; status: string; error: string | null; retry_at: string | null;
-  updated_at: string; cursor_json: string; owner: string | null; lease_until: number | null;
+  updated_at: string; range_json: string; cursor_json: string; owner: string | null; lease_until: number | null;
 };
 type CastRow = {
   book_id: string; state: 'draft' | 'published'; id: string; content_hash: string; content_version: number;
@@ -122,7 +147,7 @@ type CastRow = {
 };
 type AudioJobRow = {
   id: string; book_id: string; status: string; error: string | null; retry_at: number | null;
-  updated_at: string; automatic: number | null; regeneration_json: string | null; diff_id: string | null;
+  updated_at: string; chapter_start: number; chapter_end: number; automatic: number | null; regeneration_json: string | null; diff_id: string | null;
   owner: string | null; lease_until: number | null;
   chapters_completed: number; chapters_total: number; segments_completed: number; segments_total: number;
   current_chapter_ordinal: number | null;
@@ -166,11 +191,6 @@ function timeText(value: unknown): string | null {
 function rowsFor<T>(db: DatabaseSync, sql: string, ids: readonly string[]): T[] {
   if (!ids.length) return [];
   return db.prepare(sql).all(JSON.stringify(ids)) as unknown as T[];
-}
-function firstByBook<T extends { book_id: string }>(rows: readonly T[]): Map<string, T> {
-  const map = new Map<string, T>();
-  for (const row of rows) if (!map.has(row.book_id)) map.set(row.book_id, row);
-  return map;
 }
 function emptyPlayback(): AdminBookPlayback {
   return {
@@ -255,7 +275,7 @@ function castTask(book: PageBook, revisions: { published?: CastRow; draft?: Cast
   return { state: 'waiting', waiting_for: analysisId ? 'voice' : 'analysis', revision_id: null, updated_at: null };
 }
 
-function audioKind(row: AudioJobRow): AdminBookSynthesis['kind'] {
+function audioKind(row: AudioJobRow): NonNullable<AdminBookSynthesis['kind']> {
   if (row.regeneration_json) return 'regeneration';
   if (row.diff_id) return 'plan_diff';
   if (row.automatic) return 'replenishment';
@@ -507,12 +527,186 @@ function playbackTasks(db: DatabaseSync, ids: readonly string[], now: number): M
   return result;
 }
 
+type Impact = {
+  id: string; reason: string | null; status: ActiveTaskSummary['status'] | 'failed';
+  state: 'failed' | 'audio_processing' | 'analyzing';
+};
+const priority = { failed: 0, audio_processing: 1, analyzing: 2 };
+
+function gridCell(row: AdminChapterAudio, analyzed: boolean, tasks: Impact[]): ChapterGridCell {
+  tasks.sort((a, b) => priority[a.state] - priority[b.state]);
+  const primary = tasks.at(0);
+  const state = primary?.state ?? (row.status === 'reclaimed' ? 'reclaimed'
+    : !analyzed ? 'empty' : row.status === 'complete' ? 'audio_ready' : 'analysis_ready');
+  return {
+    ordinal: row.chapter_ordinal, title: row.title, state,
+    queued: !!primary && tasks.every(task => task.status === 'queued' || task.status === 'waiting'),
+    paused: tasks.some(task => task.status === 'paused'),
+    awaiting_confirmation: tasks.some(task => task.status === 'awaiting_confirmation'),
+    audio_partial: state === 'analysis_ready' && row.status === 'partial',
+    task_ids: [...new Set(tasks.map(task => task.id))], primary_task_id: primary?.id ?? null, reason: primary?.reason ?? null,
+  };
+}
+
+function activeStatus(status: string): ActiveTaskSummary['status'] | null {
+  if (status === 'waiting_quota') return 'waiting';
+  if (status === 'queued' || status === 'running' || status === 'waiting' || status === 'paused') return status;
+  return null;
+}
+
+type ReprocessRow = {
+  id: string; status: string; error: string | null; mode: string; start: number; end: number;
+  ordinal: number | null; chapter_status: string | null; chapter_error: string | null; revision_id: string | null;
+  child_id: string | null; latest: number;
+};
+
+type Projection = {
+  active: ActiveTaskSummary[];
+  range: (start: number, count: number) => string;
+  cover: (ordinal: number, task: Omit<Impact, 'state'>, state: Impact['state']) => void;
+};
+
+function projectReprocess(db: DatabaseSync, bookId: string, audio: Map<string, AudioJobRow>, failedIds: string[],
+  { active, range, cover }: Projection) {
+  // Reprocess stores chapter hashes instead of a content version. Prefer the cursor's child.
+  const rows = db.prepare(`SELECT r.id, r.status, r.error, r.mode, r.start, r.end,
+      ch.ordinal, c.status AS chapter_status, c.error AS chapter_error, c.revision_id, d.job_id AS child_id,
+      r.rowid = (SELECT max(rowid) FROM tts_reprocess_jobs WHERE book_id = $book) AS latest
+    FROM tts_reprocess_jobs r LEFT JOIN tts_reprocess_chapters c ON c.job_id = r.id
+    LEFT JOIN chapters ch ON ch.book_id = r.book_id AND ch.ordinal = c.ordinal AND ch.content_hash = c.chapter_hash
+    LEFT JOIN tts_plan_diffs d ON d.id = c.diff_id AND d.book_id = r.book_id
+    WHERE r.book_id = $book AND (r.status IN ('running','waiting') OR (latest AND r.status = 'failed')
+      OR d.job_id IN (SELECT value FROM json_each($jobs)))
+    ORDER BY r.rowid DESC, (c.ordinal = r.start + r.completed) DESC, c.ordinal DESC`)
+    .all({ $book: bookId, $jobs: JSON.stringify([...audio.keys(), ...failedIds]) }) as ReprocessRow[];
+  const children = new Map<string, string | null>();
+  for (const [parentId, chapters] of Map.groupBy(rows, row => row.id)) {
+    const parent = chapters[0]!;
+    const id = `reprocess:${parentId}`;
+    const replaced = parent.status === 'failed' && !parent.latest;
+    let child: AudioJobRow | undefined;
+    for (const row of chapters) if (row.child_id) {
+      children.set(row.child_id, replaced ? null : id);
+      child ??= audio.get(row.child_id);
+    }
+    if (replaced) continue;
+    const confirmation = parent.status === 'failed' && parent.error === 'confirmation_required';
+    const status = confirmation ? 'awaiting_confirmation' : activeStatus(child?.status ?? parent.status);
+    const reason = confirmation ? null : jobReason(child ? child.error : parent.error) ?? null;
+    if (status) active.push({ id, kind: 'chapter_reprocess', status, reason,
+      range_label: range(parent.start, parent.end - parent.start + 1), retry_at: confirmation ? null : iso(child?.retry_at) });
+    for (const row of chapters) {
+      if (row.ordinal === null || row.chapter_status === 'ready') continue;
+      if (row.chapter_status === 'failed' && parent.latest && !confirmation && row.chapter_error !== 'confirmation_required') {
+        cover(row.ordinal, { id, status: 'failed', reason: jobReason(row.chapter_error) ?? reason }, 'failed');
+      } else if (status) {
+        const analysis = !confirmation && !row.child_id && row.chapter_status === 'pending' && !row.revision_id && parent.mode !== 'audio';
+        cover(row.ordinal, { id, status, reason }, analysis ? 'analyzing' : 'audio_processing');
+      }
+    }
+  }
+  return children;
+}
+
+function projectAnalysis(db: DatabaseSync, ordinals: number[], ai: AiJobRow[], reading: ReadingJobRow[],
+  { active, range, cover }: Projection) {
+  // Both engines persist failure on the job. Attribute it only to the latest failed job's
+  // first unfinished checkpoint. Quota waits and retries remain active.
+  const relevant = (job: AiJobRow | ReadingJobRow, i: number) => activeStatus(job.status) || (i === 0 && job.status === 'failed');
+  const add = (job: AiJobRow | ReadingJobRow, kind: 'analysis' | 'reading_analysis', start: number,
+    count: number, pending: number[]) => {
+    const id = `${kind === 'analysis' ? 'ai' : 'reading'}:${job.id}`;
+    const reason = jobReason(job.error) ?? null;
+    const status = activeStatus(job.status);
+    if (status) {
+      const task = { id, kind, status, reason, range_label: range(start, count),
+        retry_at: job.retry_at ? iso(Date.parse(job.retry_at)) : null };
+      active.push(task);
+      for (const ordinal of pending) cover(ordinal, task, 'analyzing');
+    } else if (job.status === 'failed' && pending.length) {
+      cover(pending[0]!, { id, reason, status: 'failed' }, 'failed');
+    }
+  };
+  const current = ai.filter(relevant);
+  const candidates = rowsFor<{ job_id: string; ordinal: number }>(db, `SELECT job_id, ordinal FROM ai_analysis_chapters
+    WHERE job_id IN (SELECT value FROM json_each(?)) AND candidate_json IS NULL ORDER BY ordinal`, current.map(job => job.id));
+  const pending = Map.groupBy(candidates, row => row.job_id);
+  for (const job of current) add(job, 'analysis', ordinals[0] ?? 1, job.chapter_count,
+    pending.get(job.id)?.map(row => row.ordinal) ?? []);
+  for (const job of reading.filter(relevant)) {
+    let start = 1, end = 0, cursor = 0;
+    try {
+      const bounds = JSON.parse(job.range_json);
+      if (Number.isSafeInteger(bounds.start) && Number.isSafeInteger(bounds.end)) ({ start, end } = bounds);
+      const saved = JSON.parse(job.cursor_json);
+      cursor = Number.isSafeInteger(saved.ordinal) ? saved.ordinal : start - 1 + (Number.isSafeInteger(saved.completed) ? saved.completed : 0);
+    } catch { /* Keep the active summary even if a legacy cursor is unreadable. */ }
+    const selected = ordinals.filter(n => n >= start && n <= end);
+    add(job, 'reading_analysis', start, selected.length, selected.filter(n => n > cursor));
+  }
+}
+
+function bookDetails(db: DatabaseSync, book: PageBook, index: AdminChapterAudio[], analyzed: boolean,
+  audio: AudioJobRow[], ai: AiJobRow[], reading: ReadingJobRow[]) {
+  const titles = new Map(index.map(row => [row.chapter_ordinal, row.title]));
+  const impacts = new Map<number, Impact[]>();
+  const projection: Projection = {
+    active: [],
+    range: (start, count) => start > 0 && count > 0
+      ? `${titles.get(start) ?? adminChapterTitle('', start)} · 共 ${count} 章` : '已有录音',
+    cover(ordinal, task, state) {
+      const tasks = impacts.get(ordinal) ?? [];
+      tasks.push({ id: task.id, status: task.status, reason: task.reason, state });
+      impacts.set(ordinal, tasks);
+    },
+  };
+  const { active, cover, range } = projection;
+  const audioById = new Map(audio.filter(job => AUDIO_ACTIVE.has(job.status) && job.error !== 'cast_superseded')
+    .map(job => [job.id, job]));
+  const failures = index.flatMap(row => {
+    if (row.status !== 'failed' || !row.failed_jobs) return [];
+    const jobs = JSON.parse(row.failed_jobs) as { id: string; error: string | null }[];
+    return jobs.map(job => ({ ...job, ordinal: row.chapter_ordinal }));
+  });
+  const children = projectReprocess(db, book.id, audioById, failures.map(job => job.id), projection);
+  const parents = new Map(active.map(task => [task.id, task]));
+  const pending = rowsFor<{ job_id: string; ordinal: number }>(db, `SELECT job_id, ordinal FROM audio_job_chapters
+    WHERE job_id IN (SELECT value FROM json_each(?)) AND completed = 0`, [...audioById.keys()]);
+  const byJob = Map.groupBy(pending, row => row.job_id);
+  for (const job of audioById.values()) {
+    const parent = children.get(job.id);
+    if (parent !== undefined) {
+      const task = parent && parents.get(parent);
+      if (task) for (const row of byJob.get(job.id) ?? []) cover(row.ordinal, task, 'audio_processing');
+      continue;
+    }
+    const kind = audioKind(job);
+    const task = { id: `audio:${job.id}`, kind, status: activeStatus(job.status)!, reason: jobReason(job.error) ?? null,
+      range_label: kind === 'regeneration' ? '已有录音' : range(job.chapter_start, job.chapters_total || job.chapter_end - job.chapter_start + 1),
+      retry_at: iso(job.retry_at) };
+    active.push(task);
+    for (const row of byJob.get(job.id) ?? []) cover(row.ordinal, task, 'audio_processing');
+  }
+  for (const job of failures) {
+    const parent = children.get(job.id);
+    if (parent === null || (parent && parents.get(parent)?.status === 'awaiting_confirmation')) continue;
+    cover(job.ordinal, { id: parent ?? `audio:${job.id}`, status: 'failed', reason: jobReason(job.error) ?? null }, 'failed');
+  }
+  projectAnalysis(db, [...titles.keys()], ai, reading, projection);
+  return { active_tasks: active, chapters: index.map(row => gridCell(row, analyzed, impacts.get(row.chapter_ordinal) ?? [])) };
+}
+
 /** Read-only per-book task board. Never recovers leases, prunes state or dispatches work. */
 export function bookTaskBoard(
   sources: BookTaskSources,
   query: AdminBookTaskQuery = {},
   now = Date.now(),
 ): AdminBookTaskPage {
+  const read = () => readBoard(sources, query, now);
+  return query.book_id !== undefined && !sources.db.isTransaction ? withReadTransaction(sources.db, read) : read();
+}
+
+function readBoard(sources: BookTaskSources, query: AdminBookTaskQuery, now: number): AdminBookTaskPage {
   const { db } = sources;
   const limit = query.limit ?? DEFAULT_PAGE;
   const offset = query.offset ?? 0;
@@ -526,27 +720,27 @@ export function bookTaskBoard(
   const books = new Map<string, AdminBookTask>();
 
   const aiJobs = tableExists(db, 'ai_analysis_jobs')
-    ? firstByBook(rowsFor<AiJobRow>(db, `SELECT j.id, j.book_id, j.status, j.error, j.retry_at, j.updated_at,
+    ? Map.groupBy(rowsFor<AiJobRow>(db, `SELECT j.id, j.book_id, j.status, j.error, j.retry_at, j.updated_at,
         j.chapter_count, j.owner, j.lease_until,
         (SELECT count(*) FROM ai_analysis_chapters c WHERE c.job_id = j.id AND c.candidate_json IS NOT NULL) AS completed
       FROM ai_analysis_jobs j JOIN books b ON b.id = j.book_id
       WHERE j.book_id IN (SELECT value FROM json_each(?))
         AND j.content_version = b.content_version AND j.content_hash = b.content_hash
-      ORDER BY j.rowid DESC`, ids))
-    : new Map<string, AiJobRow>();
+      ORDER BY j.rowid DESC`, ids), row => row.book_id)
+    : new Map<string, AiJobRow[]>();
   const deferred = tableExists(db, 'ai_analysis_deferred')
     ? new Set(rowsFor<DeferredBook>(db, `SELECT d.book_id FROM ai_analysis_deferred d JOIN books b ON b.id = d.book_id
         WHERE d.book_id IN (SELECT value FROM json_each(?))
           AND d.content_version = b.content_version AND d.content_hash = b.content_hash`, ids).map((row) => row.book_id))
     : new Set<string>();
   const readingJobs = tableExists(db, 'tts_reading_jobs')
-    ? firstByBook(rowsFor<ReadingJobRow>(db, `SELECT r.id, r.book_id, r.status, r.error, r.retry_at, r.updated_at,
-        r.cursor_json, r.owner, r.lease_until
+    ? Map.groupBy(rowsFor<ReadingJobRow>(db, `SELECT r.id, r.book_id, r.status, r.error, r.retry_at, r.updated_at,
+        r.range_json, r.cursor_json, r.owner, r.lease_until
       FROM tts_reading_jobs r JOIN books b ON b.id = r.book_id
       WHERE r.book_id IN (SELECT value FROM json_each(?))
         AND r.content_version = b.content_version AND r.content_hash = b.content_hash
-      ORDER BY r.rowid DESC`, ids))
-    : new Map<string, ReadingJobRow>();
+      ORDER BY r.rowid DESC`, ids), row => row.book_id)
+    : new Map<string, ReadingJobRow[]>();
 
   const castRows = tableExists(db, 'book_cast_revisions')
     ? rowsFor<CastRow>(db, `SELECT book_id, state, id, content_hash, content_version, analysis_revision_id, updated_at
@@ -558,7 +752,7 @@ export function bookTaskBoard(
 
   const audioJobs = tableExists(db, 'audio_jobs')
     ? Map.groupBy(rowsFor<AudioJobRow>(db, `SELECT j.id, j.book_id, j.status, j.error, j.retry_at, j.updated_at,
-        j.automatic, j.regeneration_json, j.diff_id, j.owner, j.lease_until,
+        j.chapter_start, j.chapter_end, j.automatic, j.regeneration_json, j.diff_id, j.owner, j.lease_until,
         (SELECT count(*) FROM audio_job_chapters c WHERE c.job_id = j.id) AS chapters_total,
         (SELECT count(*) FROM audio_job_chapters c WHERE c.job_id = j.id AND c.completed = 1) AS chapters_completed,
         (SELECT count(*) FROM audio_job_segments s WHERE s.job_id = j.id) AS segments_total,
@@ -574,9 +768,18 @@ export function bookTaskBoard(
       ORDER BY j.rowid DESC`, ids), (row) => row.book_id)
     : new Map<string, AudioJobRow[]>();
 
-  let inventoryRows = new Map<string, InventoryRow>();
+  const selected = query.book_id !== undefined ? page[0] : undefined;
+  const published = selected && publishedCast.get(selected.id);
+  const index = selected && readAdminChapterAudio(db, selected.id, selected.content_version,
+    published?.content_version === selected.content_version ? published.id : null);
+  const inventoryRows = new Map<string, InventoryRow>();
   try {
-    inventoryRows = new Map(sources.inventory.list().map((row) => [row.book_id, row]));
+    if (query.book_id === undefined) {
+      for (const row of sources.inventory.list()) inventoryRows.set(row.book_id, row);
+    } else if (selected) {
+      const row = sources.inventory.book(selected.id, index);
+      if (row) inventoryRows.set(selected.id, row);
+    }
   } catch { /* Optional derived state; keep the rest of the board available. */ }
 
   const immediate = immediateTasks(db, ids, now);
@@ -585,7 +788,10 @@ export function bookTaskBoard(
   for (const book of page) {
     const bookId = book.id;
     const analysisId = sources.castAnalysisId(bookId);
-    const mainJob = analysisTask(aiJobs.get(bookId), now);
+    const ai = aiJobs.get(bookId) ?? [];
+    const readings = readingJobs.get(bookId) ?? [];
+    const audio = audioJobs.get(bookId) ?? [];
+    const mainJob = analysisTask(ai[0], now);
     let analysis: AdminBookAnalysisTask;
     if (mainJob) analysis = mainJob;
     else if (deferred.has(bookId)) {
@@ -597,7 +803,10 @@ export function bookTaskBoard(
     } else {
       analysis = { state: 'none', job_id: null, progress: null, retry_at: null, updated_at: null, stale: false };
     }
-    const reading = readingTask(readingJobs.get(bookId), now);
+    const reading = readingTask(readings[0], now);
+    const inventory = inventoryRows.get(bookId);
+    const replenishment = replenishmentTask(inventory);
+    if (index) replenishment.focus_ordinal = inventory?.focus_ordinal ?? null;
     books.set(bookId, {
       book_id: bookId,
       book_title: book.title,
@@ -605,8 +814,9 @@ export function bookTaskBoard(
       enabled: Number(book.enabled) === 1,
       analysis: { ...analysis, reading },
       cast: castTask(book, { published: publishedCast.get(bookId), draft: draftCast.get(bookId) }, analysisId),
-      synthesis: synthesisTask(audioJobs.get(bookId) ?? [], now),
-      replenishment: replenishmentTask(inventoryRows.get(bookId)),
+      synthesis: synthesisTask(audio, now),
+      replenishment,
+      ...(index && bookDetails(db, book, index, !!analysisId, audio, ai, readings)),
       immediate: immediate.get(bookId) ?? emptyImmediate(),
       playback: playback.get(bookId) ?? emptyPlayback(),
     });
@@ -627,7 +837,7 @@ function readBookId(params: URLSearchParams): string | undefined {
 
 type RouteContext = {
   db: DatabaseSync;
-  inventory: Pick<AudioInventory, 'list'>;
+  inventory: BookTaskSources['inventory'];
   aiJobs: Pick<AiJobs, 'getCastAnalysisId'>;
   user: User | null;
   url: URL;

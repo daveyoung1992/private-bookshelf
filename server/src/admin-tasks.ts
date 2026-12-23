@@ -1,12 +1,14 @@
 import type { ServerResponse } from 'node:http';
 import { readAdminInt } from './admin-query.ts';
+import { activeTaskPage, reprocessRows } from './admin-task-center.ts';
+import { withReadTransaction } from './db.ts';
 import { requireAdmin } from './routes/access.ts';
 import type { DatabaseSync } from 'node:sqlite';
 import type { AiJobs } from './analysis/ai-jobs.ts';
 import type { EpubImports } from './epub-imports.ts';
 import type { ReadingFileGc } from './reading-file-gc.ts';
 import { AUDIO_RECLAIM, READING_RECLAIM } from './task-reclaim-audit.ts';
-import type { AudioJobs } from './tts/audio-jobs.ts';
+import type { AudioJobAction, AudioJobs } from './tts/audio-jobs.ts';
 import type { TxtImports } from './txt-imports.ts';
 import type { User } from './types.ts';
 
@@ -17,7 +19,7 @@ type Category = typeof categories[number];
 type Status = typeof statuses[number];
 type Format = 'txt' | 'epub';
 type Phase = 'previewing' | 'publishing' | 'invalid_preview' | 'awaiting_confirmation';
-type Operation = Phase | 'imported' | 'revision' | 'restore' | 'analysis' | 'reading_analysis' | 'audio' | 'reading_reclaim' | 'audio_reclaim';
+type Operation = Phase | 'imported' | 'revision' | 'restore' | 'analysis' | 'reading_analysis' | 'audio' | 'chapter_reprocess' | 'reading_reclaim' | 'audio_reclaim';
 
 export type ImportTaskSnapshot = {
   id: string;
@@ -46,7 +48,8 @@ type TaskRow = {
 type ReclaimResult = { removed: number; referenced: number; retrying: number }
   | { bytes: number; remaining_bytes: number; chapters: number };
 
-type Task = Omit<TaskRow, 'reclaim_detail'> & {
+export type Task = Omit<TaskRow, 'reclaim_detail'> & {
+  actions?: readonly AudioJobAction[];
   progress?: { completed: number; total: number };
   analysis_revision_id?: string;
   cast_revision_id?: string;
@@ -60,7 +63,7 @@ type Sources = {
   imports: Pick<TxtImports, 'taskSnapshots'>;
   epubImports: Pick<EpubImports, 'taskSnapshots'>;
   aiJobs: Pick<AiJobs, 'get' | 'readingJobs'>;
-  audioJobs: Pick<AudioJobs, 'get'>;
+  audioJobs: Pick<AudioJobs, 'get' | 'snapshot'>;
   readingFileGc: Pick<ReadingFileGc, 'queueStatus'>;
 };
 
@@ -80,7 +83,7 @@ function importVersions(format: Format, rules: string) {
     WHERE NOT EXISTS (SELECT 1 FROM ${rules} s WHERE s.book_id = r.book_id AND s.version = r.version)`;
 }
 
-const taskRows = `WITH versions AS (
+const historicalRows = `WITH versions AS (
   ${importVersions('txt', 'txt_import_rule_sets')}
   UNION ALL
   ${importVersions('epub', 'epub_rule_sets')}
@@ -106,36 +109,52 @@ const taskRows = `WITH versions AS (
   FROM historical_audit a LEFT JOIN books b ON b.id = a.book_id
   WHERE NOT EXISTS (SELECT 1 FROM versions v WHERE v.book_id = a.book_id AND v.format = a.format AND v.version = a.version)
   UNION ALL
-  SELECT 'draft:' || (d.value->>'$.id'), d.value->>'$.category', d.value->>'$.phase', d.value->>'$.format',
-    CASE d.value->>'$.phase' WHEN 'invalid_preview' THEN 'failed' WHEN 'awaiting_confirmation' THEN 'awaiting_confirmation'
-      ELSE 'running' END,
-    d.value->>'$.book_id', b.title, d.value->>'$.content_version', d.value->>'$.updated_at', NULL, NULL
-  FROM json_each(:drafts) d
-  LEFT JOIN books b ON b.id = d.value->>'$.book_id'
-  WHERE NOT EXISTS (SELECT 1 FROM txt_import_receipts WHERE id = d.value->>'$.id')
-    AND NOT EXISTS (SELECT 1 FROM epub_import_receipts WHERE id = d.value->>'$.id')
-  UNION ALL
-  SELECT 'ai:' || j.id, 'ai', 'analysis', NULL, CASE j.status WHEN 'waiting_quota' THEN 'waiting' ELSE j.status END,
-    j.book_id, b.title, j.content_version, j.updated_at, j.id, NULL
-  FROM ai_analysis_jobs j JOIN books b ON b.id = j.book_id
-  UNION ALL
-  SELECT 'reading:' || j.id, 'ai', 'reading_analysis', NULL, CASE j.status WHEN 'waiting_quota' THEN 'waiting' ELSE j.status END,
-    j.book_id, b.title, j.content_version, j.updated_at, j.id, NULL
-  FROM tts_reading_jobs j JOIN books b ON b.id = j.book_id
-  UNION ALL
-  SELECT 'audio:' || j.id, 'audio', 'audio', NULL, CASE WHEN j.error = 'cast_superseded' THEN 'superseded' ELSE j.status END,
-    j.book_id, b.title, j.content_version, j.updated_at, j.id, NULL
-  FROM audio_jobs j JOIN books b ON b.id = j.book_id
-  UNION ALL
   SELECT 'audit:' || id, 'reclaim', CASE action WHEN '${READING_RECLAIM}' THEN 'reading_reclaim' ELSE 'audio_reclaim' END,
     NULL, CASE WHEN action = '${READING_RECLAIM}' THEN 'ready'
       WHEN outcome = 'failure' THEN 'failed' WHEN detail GLOB '* remaining=[1-9]* chapters=*' THEN 'partial'
       ELSE 'ready' END,
     NULL, NULL, NULL, at, NULL, detail
   FROM audit_log WHERE action IN ('${READING_RECLAIM}', '${AUDIO_RECLAIM}')
-)
-SELECT * FROM tasks WHERE (:category IS NULL OR category = :category) AND (:status IS NULL OR status = :status)
-ORDER BY updated_at DESC, id DESC LIMIT :limit OFFSET :offset`;
+) SELECT * FROM tasks`;
+
+const draftRows = `SELECT 'draft:' || (d.value->>'$.id') AS id, d.value->>'$.category' AS category,
+    d.value->>'$.phase' AS operation, d.value->>'$.format' AS format,
+    CASE d.value->>'$.phase' WHEN 'invalid_preview' THEN 'failed' WHEN 'awaiting_confirmation' THEN 'awaiting_confirmation'
+      ELSE 'running' END AS status,
+    d.value->>'$.book_id' AS book_id, b.title AS book_title, d.value->>'$.content_version' AS content_version,
+    d.value->>'$.updated_at' AS updated_at, NULL AS job_id, NULL AS reclaim_detail
+  FROM json_each(:drafts) d
+  LEFT JOIN books b ON b.id = d.value->>'$.book_id'
+  WHERE NOT EXISTS (SELECT 1 FROM txt_import_receipts WHERE id = d.value->>'$.id')
+    AND NOT EXISTS (SELECT 1 FROM epub_import_receipts WHERE id = d.value->>'$.id')`;
+
+function jobRows(active: boolean) {
+  const analysisFilter = active ? "WHERE j.status IN ('queued','running','waiting','waiting_quota','paused')" : '';
+  const audioFilter = active ? "WHERE j.status IN ('queued','running','waiting','paused') AND j.error IS NOT 'cast_superseded'" : '';
+  return `SELECT 'ai:' || j.id, 'ai', 'analysis', NULL, CASE j.status WHEN 'waiting_quota' THEN 'waiting' ELSE j.status END,
+    j.book_id, b.title, j.content_version, j.updated_at, j.id, NULL
+  FROM ai_analysis_jobs j JOIN books b ON b.id = j.book_id ${analysisFilter}
+  UNION ALL
+  SELECT 'reading:' || j.id, 'ai', 'reading_analysis', NULL, CASE j.status WHEN 'waiting_quota' THEN 'waiting' ELSE j.status END,
+    j.book_id, b.title, j.content_version, j.updated_at, j.id, NULL
+  FROM tts_reading_jobs j JOIN books b ON b.id = j.book_id ${analysisFilter}
+  UNION ALL
+  SELECT 'audio:' || j.id, 'audio', 'audio', NULL, CASE WHEN j.error = 'cast_superseded' THEN 'superseded' ELSE j.status END,
+    j.book_id, b.title, j.content_version, j.updated_at, j.id, NULL
+  FROM audio_jobs j JOIN books b ON b.id = j.book_id ${audioFilter}`;
+}
+
+const activeRows = `SELECT *, NULL AS completed, NULL AS total, NULL AS error FROM (${draftRows} UNION ALL ${jobRows(true)})
+  UNION ALL SELECT * FROM (${reprocessRows}) WHERE status IN ('running','waiting','awaiting_confirmation')
+  ORDER BY updated_at DESC, id DESC`;
+
+const taskRows = `SELECT * FROM (
+    SELECT *, NULL AS completed, NULL AS total, NULL AS error FROM (${historicalRows} UNION ALL ${draftRows} UNION ALL ${jobRows(false)})
+    UNION ALL ${reprocessRows} WHERE :history = 1
+  ) WHERE (:history = 0 OR status IN ('ready','failed','partial','canceled','superseded'))
+    AND (:category IS NULL OR category = :category) AND (:status IS NULL OR status = :status)
+    AND (:book_id IS NULL OR book_id = :book_id)
+  ORDER BY updated_at DESC, id DESC LIMIT :limit OFFSET :offset`;
 
 // The underlying job DTOs carry additional fields. Publish only counters, revision IDs and known reason codes here.
 const safeReasons = new Set([
@@ -169,7 +188,13 @@ function reclaimResult(operation: Operation, detail: string | null): ReclaimResu
   return undefined;
 }
 
-function publicTask(sources: Sources, { reclaim_detail, ...row }: TaskRow): Task {
+type ProjectedRow = TaskRow & { completed: number | null; total: number | null; error: string | null };
+
+function publicTask(sources: Sources, { reclaim_detail, completed, total, error, ...row }: ProjectedRow, active = false): Task {
+  if (row.operation === 'chapter_reprocess') {
+    return { ...row, progress: { completed: completed!, total: total! }, actions: [],
+      reason: error === 'confirmation_required' ? undefined : jobReason(error) };
+  }
   if (row.operation === 'reading_analysis' && row.job_id) {
     const job = sources.aiJobs.readingJobs.get(row.job_id);
     return job ? { ...row, progress: { completed: job.completed, total: job.total }, retry_at: job.retry_at, reason: jobReason(job.error) } : row;
@@ -182,7 +207,7 @@ function publicTask(sources: Sources, { reclaim_detail, ...row }: TaskRow): Task
   if (row.category === 'audio' && row.job_id) {
     const job = sources.audioJobs.get(row.job_id);
     if (job) return { ...row, progress: { completed: job.progress.chapters_completed, total: job.progress.chapters_total },
-      analysis_revision_id: job.analysis_revision_id, cast_revision_id: job.cast_revision_id,
+      ...(active && { actions: job.actions }), analysis_revision_id: job.analysis_revision_id, cast_revision_id: job.cast_revision_id,
       retry_at: job.retry_at, reason: jobReason(job.error) };
   }
   if (row.category === 'reclaim') return { ...row, reclaim: reclaimResult(row.operation, reclaim_detail) };
@@ -196,26 +221,52 @@ function readFilter<T extends string>(params: URLSearchParams, key: string, allo
   return value as T;
 }
 
+function taskFilters(params: URLSearchParams) {
+  for (const key of ['view', 'book_id', 'blocked_by']) {
+    if (params.getAll(key).length > 1) throw new RangeError('duplicate task filter');
+  }
+  const view = params.get('view');
+  if (view !== null && view !== 'active' && view !== 'history') throw new RangeError('invalid task view');
+  const book_id = params.get('book_id');
+  const validId = (id: string) => id.length <= 200 && !/[\u0000-\u001f\u007f]/u.test(id);
+  if (book_id !== null && !validId(book_id)) throw new RangeError('invalid task book');
+  const ids = params.get('blocked_by')?.split(',');
+  if (ids && (view !== 'active' || ids.some(id => !validId(id) || !/^(audio|ai|reading|reprocess):.+$/u.test(id)))) {
+    throw new RangeError('invalid task blocker');
+  }
+  const filters = { category: readFilter(params, 'category', categories), status: readFilter(params, 'status', statuses),
+    book_id: book_id || null };
+  if (view === 'active') return { active: true as const, filters: { ...filters, blocked_by: ids ? new Set(ids) : null } };
+  return { active: false as const, filters: { ...filters, history: Number(view === 'history'),
+    limit: readAdminInt(params, 'limit', 30, 1, 100), offset: readAdminInt(params, 'offset', 0, 0, Number.MAX_SAFE_INTEGER) } };
+}
+
 /** Called at GET /api/admin/tasks after the shared HTTP layer has authenticated the current session. */
 export function routeAdminTasks(ctx: RouteContext, json: (res: ServerResponse, status: number, value: unknown) => void): void {
   const admin = requireAdmin(ctx);
   let query;
   try {
-    query = {
-      category: readFilter(ctx.url.searchParams, 'category', categories),
-      status: readFilter(ctx.url.searchParams, 'status', statuses),
-      limit: readAdminInt(ctx.url.searchParams, 'limit', 30, 1, 100),
-      offset: readAdminInt(ctx.url.searchParams, 'offset', 0, 0, Number.MAX_SAFE_INTEGER),
-    };
+    query = taskFilters(ctx.url.searchParams);
   } catch {
     json(ctx.res, 400, { error: 'invalid task filters' });
     return;
   }
-  const drafts = [...ctx.imports.taskSnapshots(admin.id), ...ctx.epubImports.taskSnapshots(admin.id)];
-  const rows = ctx.db.prepare(taskRows).all({ ...query, drafts: JSON.stringify(drafts), limit: query.limit + 1 }) as TaskRow[];
+  const drafts = JSON.stringify(!query.active && query.filters.history ? [] :
+    [...ctx.imports.taskSnapshots(admin.id), ...ctx.epubImports.taskSnapshots(admin.id)]);
+  if (query.active) {
+    const { filters } = query;
+    const page = withReadTransaction(ctx.db, () => {
+      const rows = ctx.db.prepare(activeRows).all({ drafts }) as ProjectedRow[];
+      return activeTaskPage(ctx.db, ctx.audioJobs, rows.map(row => publicTask(ctx, row, true)), filters);
+    });
+    json(ctx.res, 200, page);
+    return;
+  }
+  const { limit, offset, category } = query.filters;
+  const rows = ctx.db.prepare(taskRows).all({ ...query.filters, drafts, limit: limit + 1 }) as ProjectedRow[];
   json(ctx.res, 200, {
-    tasks: rows.slice(0, query.limit).map((row) => publicTask(ctx, row)),
-    next_offset: rows.length > query.limit ? query.offset + query.limit : null,
-    reading_file_queue: !query.category || query.category === 'reclaim' ? ctx.readingFileGc.queueStatus() : null,
+    tasks: rows.slice(0, limit).map((row) => publicTask(ctx, row)),
+    next_offset: rows.length > limit ? offset + limit : null,
+    reading_file_queue: !category || category === 'reclaim' ? ctx.readingFileGc.queueStatus() : null,
   });
 }

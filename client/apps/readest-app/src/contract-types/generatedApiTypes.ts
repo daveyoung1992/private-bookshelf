@@ -1290,6 +1290,7 @@ export interface paths {
         /**
          * 讀取跨類別任務列表
          * @description 管理員可查詢匯入、清理、分析、音頻與回收任務。未發布的匯入草稿只包含當前管理員所有的草稿，其餘任務為全站管理資料。按 updated_at、id 降冪排序。只讀。
+         *     active 忽略 limit 和 offset，折疊章節重處理的音頻子任務，保留預覽無效的草稿。history 僅分頁列出終態，已被取代的待確認記錄歸入 superseded。省略 view 時沿用原有混合分頁。
          */
         get: operations["getAdminTasks"];
         put?: never;
@@ -4153,15 +4154,15 @@ export interface components {
         TaskCategory: "import" | "cleanup" | "ai" | "audio" | "reclaim";
         /** @enum {string} */
         TaskStatus: "queued" | "running" | "awaiting_confirmation" | "paused" | "waiting" | "ready" | "failed" | "partial" | "canceled" | "superseded";
-        TaskProgress: {
-            completed: number;
-            total: number;
-        };
         /**
          * @description 經服務端允許清單淨化的錯誤原因，未知非空原因映射為 task_error
          * @enum {string}
          */
         TaskReason: "book_not_found" | "book_changed" | "book_not_authorized" | "model_not_authorized" | "model_unavailable" | "configuration_changed" | "config_changed" | "account_disabled" | "model_disabled" | "external_transfer_denied" | "book_ai_disabled" | "not_configured" | "quota_exceeded" | "insufficient_quota" | "rate_limited" | "timeout" | "provider_unavailable" | "provider_error" | "invalid_response" | "invalid_output" | "invalid_credentials" | "auth" | "unsupported_model" | "network_error" | "invalid_request" | "unauthorized" | "quota" | "rate_limit" | "unavailable" | "chapter_too_large" | "capacity" | "no_candidate" | "storage_full" | "storage_disabled" | "storage_incomplete" | "voice_storage_disabled" | "content_changed" | "analysis_changed" | "cast_changed" | "cast_superseded" | "cast_not_published" | "analysis_not_published" | "chapter_analysis_pending" | "chapter_cast_pending" | "chapter_not_found" | "layout_mismatch" | "unsplittable" | "plan_changed" | "diff_stale" | "dispatch_limit" | "invalid_input" | "inventory_obsolete" | "pronunciation_unsupported" | "speech_too_long" | "voice_pin_mismatch" | "voice_replacement_limit" | "voice_replacement_in_progress" | "voice_replacement_expired" | "voice_unavailable" | "voice_not_found" | "attempt_interrupted" | "admin_required" | "render_failed" | "task_error";
+        TaskProgress: {
+            completed: number;
+            total: number;
+        };
         ReadingReclaim: {
             /** @description 已移除的閱讀檔數 */
             removed: number;
@@ -4179,11 +4180,10 @@ export interface components {
             chapters: number;
         };
         Task: {
-            /** @description 含 version、audit、draft、ai、reading 或 audio 前綴的列表識別碼 */
             id: string;
             category: components["schemas"]["TaskCategory"];
             /** @enum {string} */
-            operation: "previewing" | "publishing" | "invalid_preview" | "awaiting_confirmation" | "imported" | "revision" | "restore" | "analysis" | "reading_analysis" | "audio" | "reading_reclaim" | "audio_reclaim";
+            operation: "previewing" | "publishing" | "invalid_preview" | "awaiting_confirmation" | "imported" | "revision" | "restore" | "analysis" | "reading_analysis" | "audio" | "chapter_reprocess" | "reading_reclaim" | "audio_reclaim";
             /**
              * @description 匯入格式，其餘任務為 null
              * @enum {string|null}
@@ -4195,8 +4195,14 @@ export interface components {
             content_version: number | null;
             /** Format: date-time */
             updated_at: string;
-            /** @description AI 或音頻等底層任務 id */
+            /** @description 底層任務 id，章節重處理僅在音頻階段提供可操作的子任務 id */
             job_id: string | null;
+            /** @description 音頻任務可用操作，章節重處理僅轉發子任務的 pause 或 resume */
+            actions?: ("pause" | "resume" | "cancel" | "retry")[];
+            /** @description 僅排隊或等待時提供已知原因碼 */
+            wait_reason?: components["schemas"]["TaskReason"];
+            /** @description 活動視圖中的可見阻塞方任務，已折疊音頻子任務並去重 */
+            blocked_by_ids?: string[];
             /** @description 可取得底層分析或音頻任務時提供 */
             progress?: components["schemas"]["TaskProgress"];
             /** @description 音頻任務的分析版次 */
@@ -4208,6 +4214,22 @@ export interface components {
             reason?: components["schemas"]["TaskReason"];
             /** @description 回收審計詳情可解析時提供，形狀依 operation 決定 */
             reclaim?: components["schemas"]["ReadingReclaim"] | components["schemas"]["AudioReclaim"];
+        };
+        /** @description 篩選前的全站摘要，任務數按折疊後的有效狀態計算 */
+        TaskSummary: {
+            workers_used: number;
+            workers_limit: number;
+            running_count: number;
+            /** @description 含 queued 與 waiting */
+            queued_count: number;
+            /** @description 即時合成預留、執行及等待提交的總數 */
+            immediate_active_count: number;
+        };
+        ActiveTaskPage: {
+            tasks: components["schemas"]["Task"][];
+            next_offset: null;
+            reading_file_queue: null;
+            summary: components["schemas"]["TaskSummary"];
         };
         ReadingFileQueue: {
             pending: number;
@@ -4292,6 +4314,8 @@ export interface components {
             continuous_ready: number | null;
             /** @description 連續就緒終點章序 */
             continuous_end: number | null;
+            /** @description 指定 book_id 時提供最近收聽章序，無記錄時為 null */
+            focus_ordinal?: number | null;
             /** @description 庫存調度優先值 */
             priority: number | null;
             /** @description 下一個待補充的章序 */
@@ -4336,6 +4360,33 @@ export interface components {
             /** Format: date-time */
             activity_at: string | null;
         };
+        ActiveTaskSummary: {
+            /** @description 任務中心可見的任務 ID，重處理子任務折疊至父任務 */
+            id: string;
+            /** @enum {string} */
+            kind: "replenishment" | "targeted" | "regeneration" | "plan_diff" | "chapter_reprocess" | "analysis" | "reading_analysis";
+            /** @enum {string} */
+            status: "queued" | "running" | "waiting" | "paused" | "awaiting_confirmation";
+            reason: components["schemas"]["TaskReason"] | null;
+            range_label: string;
+            /** Format: date-time */
+            retry_at: string | null;
+        };
+        ChapterGridCell: {
+            ordinal: number;
+            title: string;
+            /** @enum {string} */
+            state: "failed" | "audio_processing" | "analyzing" | "audio_ready" | "analysis_ready" | "reclaimed" | "empty";
+            queued: boolean;
+            paused: boolean;
+            awaiting_confirmation: boolean;
+            audio_partial: boolean;
+            /** @description 影響本章的活動或未解決失敗任務 ID */
+            task_ids: string[];
+            /** @description 與最高優先狀態對應的任務 ID */
+            primary_task_id: string | null;
+            reason: components["schemas"]["TaskReason"] | null;
+        };
         BookTask: {
             book_id: string;
             book_title: string;
@@ -4347,6 +4398,10 @@ export interface components {
             replenishment: components["schemas"]["BookReplenishment"];
             immediate: components["schemas"]["BookImmediate"];
             playback: components["schemas"]["BookPlayback"];
+            /** @description 指定 book_id 時提供本書所有活動任務 */
+            active_tasks?: components["schemas"]["ActiveTaskSummary"][];
+            /** @description 指定 book_id 時提供全書章節狀態，按章序升冪排列 */
+            chapters?: components["schemas"]["ChapterGridCell"][];
         };
         BookTaskPage: {
             books: components["schemas"]["BookTask"][];
@@ -11084,6 +11139,11 @@ export interface operations {
     getAdminTasks: {
         parameters: {
             query?: {
+                view?: "active" | "history";
+                /** @description 精確書籍 id，省略或空字串表示全部書籍 */
+                book_id?: string;
+                /** @description 僅限 active，逗號分隔的阻塞方任務 id，每個最長 200 字元，僅返回符合的可見任務 */
+                blocked_by?: string;
                 /** @description 省略或空字串表示全部類別 */
                 category?: components["schemas"]["TaskCategory"] | "";
                 /** @description 省略或空字串表示全部狀態，waiting_quota 歸入 waiting */
@@ -11105,7 +11165,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["TaskPage"];
+                    "application/json": components["schemas"]["ActiveTaskPage"] | components["schemas"]["TaskPage"];
                 };
             };
             400: components["responses"]["TaskFiltersInvalid"];

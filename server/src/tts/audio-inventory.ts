@@ -4,6 +4,7 @@ import { findUserById, getAdminBook } from '../db.ts';
 import type { Book } from '../types.ts';
 import { activeAudioChapterId, audioTableExists, chapterId } from './audio-identity.ts';
 import { atomic } from './reading-plan-store.ts';
+import { readAdminChapterAudio, type AdminChapterAudio } from './admin-book-audio.ts';
 import type { AudioChapterScope, SharedAudio, SharedAudioChapterUsage } from './shared-audio.ts';
 
 const MINUTE = 60_000;
@@ -51,7 +52,7 @@ type Position = Omit<Activity, keyof Revision | 'remaining_ms' | 'clip'> & {
 type Chapter = { ordinal: number; words: number };
 type Job = Revision & { ordinal: number; status: string; error: string | null; retry_at: number | null; owner: string | null;
   automatic: number | null; inventory_clip_json: string | null };
-type ClipPart = Clip & { position: number };
+type ClipPart = Clip & { position: number; indexed?: number };
 type Lookahead = { ordinal: number; manifest_id: string; reserved: number[]; parts: Array<ClipPart & { duration: number }> };
 type InventoryRow = {
   book_id: string; priority: number; positions: number[]; continuous_ready: number;
@@ -434,24 +435,36 @@ export class AudioInventory {
   }
 
   list(): InventoryRow[] {
+    return this.#readOnly(() => this.#plans(this.#now(), this.#store.inventoryBudget(), this.#jobs(), false)
+      .map(plan => this.#snapshot(plan)));
+  }
+
+  /** Estimate this book alone. Reuse the board's index without verifying or repairing media files. */
+  book(bookId: string, chapters?: readonly AdminChapterAudio[]): InventoryRow | null {
     return this.#readOnly(() => {
-      return this.#plans(this.#now(), this.#store.inventoryBudget(), this.#jobs(), false).map(plan => {
-        const { book, windows, blocked, candidate, focus } = plan;
-        const playable = windows.flatMap(window => window.playable ?? []);
-        const missing = [...plan.desired].filter(n => !plan.supply(n).complete);
-        const reason = book.paused ? 'paused' : blocked ? blocked.error ?? blocked.status
-          : candidate !== null || !missing.length ? null : missing.some(n => !plan.failed.has(n)) ? 'capacity' : 'failed';
-        return {
-          book_id: book.book_id, priority: book.priority,
-          positions: [...new Set(windows.flatMap(window => window.position?.ordinal ?? []))].sort((a, b) => a - b),
-          continuous_ready: Math.min(...windows.map(window => window.continuous)),
-          continuous_end: this.#continuousEnd(book, focus, plan.supply), focus_ordinal: focus?.ordinal ?? null,
-          target: plan.desired.size, allocated: plan.allocated.size,
-          playable_ms: playable.length ? Math.min(...playable) : null,
-          next_ordinal: candidate?.ordinal ?? null, paused: Boolean(book.paused), reason,
-        };
-      });
+      const book = this.#book(bookId);
+      if (!book) return null;
+      const index = chapters ?? readAdminChapterAudio(this.#db, bookId, book.content_version, book.cast_revision_id);
+      const [plan] = this.#plans(this.#now(), this.#store.inventoryBudget(), this.#jobs(bookId), false, { book, index });
+      return plan ? this.#snapshot(plan) : null;
     });
+  }
+
+  #snapshot(plan: Plan): InventoryRow {
+    const { book, windows, blocked, candidate, focus } = plan;
+    const playable = windows.flatMap(window => window.playable ?? []);
+    const missing = [...plan.desired].filter(n => !plan.supply(n).complete);
+    const reason = book.paused ? 'paused' : blocked ? blocked.error ?? blocked.status
+      : candidate !== null || !missing.length ? null : missing.some(n => !plan.failed.has(n)) ? 'capacity' : 'failed';
+    return {
+      book_id: book.book_id, priority: book.priority,
+      positions: [...new Set(windows.flatMap(window => window.position?.ordinal ?? []))].sort((a, b) => a - b),
+      continuous_ready: Math.min(...windows.map(window => window.continuous)),
+      continuous_end: this.#continuousEnd(book, focus, plan.supply), focus_ordinal: focus?.ordinal ?? null,
+      target: plan.desired.size, allocated: plan.allocated.size,
+      playable_ms: playable.length ? Math.min(...playable) : null,
+      next_ordinal: candidate?.ordinal ?? null, paused: Boolean(book.paused), reason,
+    };
   }
 
   #invalidate(bookId: string) {
@@ -578,7 +591,7 @@ export class AudioInventory {
     return row ? clipKey({ manifest_id: chapter.manifest_id, position: Number(row.position) }) : null;
   }
 
-  #lookahead(book: Demand, positions: Position[], now: number): Lookahead[] {
+  #lookahead(book: Demand, positions: Position[], now: number, indexed = false): Lookahead[] {
     const playing = positions.filter(p => p.state === 'playing' && p.clip_json && isActive(p, now));
     if (!playing.length) return [];
     const db = this.#db;
@@ -589,7 +602,10 @@ export class AudioInventory {
       const chapter = this.#store.currentChapter({ ...book, chapter_ordinal: p.ordinal });
       if (chapter?.manifest_id !== manifest_id) return [];
       const goal = LOOKAHEAD_MS * p.rate;
-      const rows = db.prepare(`SELECT position,source,start,end FROM tts_manifest_entries
+      const rows = db.prepare(`SELECT position,source,start,end ${indexed ? `, (e.state='ready' AND EXISTS (
+        SELECT 1 FROM shared_audio_segments s JOIN tts_audio_manifests m ON m.storage_chapter_id=s.chapter_id
+        WHERE m.id=e.manifest_id AND s.source=e.source AND s.start=e.start AND s.end=e.end AND s.hash=e.object_hash
+      )) AS indexed` : ''} FROM tts_manifest_entries e
         WHERE manifest_id=? AND position>=? ORDER BY position LIMIT ?`)
         .all(manifest_id, position, 2 + Math.ceil(goal / MIN_CLIP_MS)) as ClipPart[];
       if (rows[0]?.position !== position) return [];
@@ -606,35 +622,39 @@ export class AudioInventory {
     });
   }
 
-  #supplies(book: Demand) {
+  #supplies(book: Demand, index?: readonly AdminChapterAudio[]) {
+    const byOrdinal = index && new Map(index.map(row => [row.chapter_ordinal, row]));
     const cache = new Map<number, Supply>();
     return (ordinal: number): Supply => {
       const cached = cache.get(ordinal);
       if (cached) return cached;
-      const usage = this.#store.chapterUsage({ book_id: book.book_id, content_version: book.content_version,
-        cast_revision_id: book.cast_revision_id, chapter_ordinal: ordinal });
+      const usage = byOrdinal ? byOrdinal.get(ordinal) : this.#store.chapterUsage({ book_id: book.book_id,
+        content_version: book.content_version, cast_revision_id: book.cast_revision_id, chapter_ordinal: ordinal });
       const supply = {
-        complete: usage.status === 'complete', empty: usage.status === 'empty' || usage.status === 'reclaimed',
-        segments: usage.segments, expected: usage.expected_segments, manifest: usage.manifest_id ?? null, ...this.#footprint(usage),
+        complete: usage?.status === 'complete', empty: !usage || usage.status === 'empty' || usage.status === 'reclaimed' ||
+          (usage.status === 'failed' && !usage.segments),
+        segments: usage?.segments ?? 0, expected: usage?.expected_segments ?? null, manifest: usage?.manifest_id ?? null,
+        ...this.#footprint(usage),
       };
       cache.set(ordinal, supply);
       return supply;
     };
   }
 
-  #footprint(usage: SharedAudioChapterUsage): Footprint & { duration: number | null } {
+  #footprint(usage: SharedAudioChapterUsage | AdminChapterAudio | undefined): Footprint & { duration: number | null } {
     const db = this.#db;
-    const base = { bytes: usage.bytes, duration: null };
-    if (!usage.segments || !audioTableExists(db, 'shared_audio_media_metadata')) return base;
-    // Trust metadata only for the exact set whose availability chapterUsage verified.
+    const base = { bytes: usage && 'bytes' in usage ? usage.bytes : 0, duration: null };
+    if (!usage?.segments || !audioTableExists(db, 'shared_audio_media_metadata')) return base;
+    // Only use durations when the segment set matches the snapshot.
     const rows = db.prepare(`SELECT s.hash,s.bytes,m.data_length FROM shared_audio_segments s
       LEFT JOIN shared_audio_media_metadata m ON s.hash=m.hash AND m.status='ready' WHERE s.chapter_id=?`)
-      .all(chapterId(usage));
+      .all('target_id' in usage ? usage.target_id : chapterId(usage));
     const objects = new Map(rows.map(row => [String(row.hash), Number(row.bytes)]));
-    if (rows.length !== usage.segments || [...objects.values()].reduce((sum, bytes) => sum + bytes, 0) !== usage.bytes) return base;
+    const bytes = [...objects.values()].reduce((sum, size) => sum + size, 0);
+    if (rows.length !== usage.segments || ('bytes' in usage && bytes !== usage.bytes)) return base;
     const duration = usage.status === 'complete' && rows.every(row => typeof row.data_length === 'number')
       ? rows.reduce((sum, row) => sum + Number(row.data_length), 0) / BYTES_PER_MS : null;
-    return { bytes: usage.bytes, objects, duration };
+    return { bytes, objects, duration };
   }
 
   #heatTarget(heat: number) {
@@ -694,15 +714,15 @@ export class AudioInventory {
       risk: lead !== null && playable !== null && playable <= lead && continuous < future.length };
   }
 
-  #jobs(): Job[] {
+  #jobs(bookId?: string): Job[] {
     if (!audioTableExists(this.#db, 'audio_jobs')) return [];
     const clipColumn = this.#db.prepare("SELECT 1 FROM pragma_table_info('audio_jobs') WHERE name='inventory_clip_json'").get();
     return this.#db.prepare(`SELECT book_id,content_version,cast_revision_id,chapter_start AS ordinal,status,error,retry_at,owner,automatic,
       ${clipColumn ? 'inventory_clip_json' : 'NULL AS inventory_clip_json'}
-      FROM audio_jobs WHERE owner IS NOT NULL OR status='running' OR (automatic=1 AND chapter_start=chapter_end AND
-        (status IN ('queued','waiting') ${clipColumn ? "OR (status='failed' AND inventory_clip_json IS NOT NULL)" : ''}))
+      FROM audio_jobs WHERE ${bookId === undefined ? '' : 'book_id=? AND '}(owner IS NOT NULL OR status='running' OR (automatic=1 AND chapter_start=chapter_end AND
+        (status IN ('queued','waiting') ${clipColumn ? "OR (status='failed' AND inventory_clip_json IS NOT NULL)" : ''})))
       ORDER BY rowid`)
-      .all() as unknown as Job[];
+      .all(...(bookId === undefined ? [] : [bookId])) as unknown as Job[];
   }
 
   #targets(book: Demand, positions: Position[], now: number, supply: Plan['supply'], ahead = 0): WindowTarget[] {
@@ -727,11 +747,13 @@ export class AudioInventory {
     });
   }
 
-  #plans(now: number, budget: number, jobRows: Job[], commit: boolean): Plan[] {
+  #plans(now: number, budget: number, jobRows: Job[], commit: boolean,
+    scope?: { book: Demand; index: readonly AdminChapterAudio[] }): Plan[] {
     const db = this.#db;
     const jobs = Map.groupBy(jobRows, job => job.book_id);
     const plans: Plan[] = [];
-    for (const book of db.prepare('SELECT * FROM audio_inventory_books ORDER BY book_id').all() as unknown as Demand[]) {
+    const books = scope ? [scope.book] : db.prepare('SELECT * FROM audio_inventory_books ORDER BY book_id').all() as unknown as Demand[];
+    for (const book of books) {
       if (!this.#current(book)) {
         if (commit) this.#deleteBook(book.book_id);
         continue;
@@ -743,11 +765,11 @@ export class AudioInventory {
         for (const row of invalid) retire.run(book.book_id, row.user_id, row.session_id);
       }
       const active = valid.filter(position => isActive(position, now));
-      const supply = this.#supplies(book);
+      const supply = this.#supplies(book, scope?.index);
       const heat = heatOf(heatAt(book, now));
       const windows = this.#targets(book, valid, now, supply).map(target => this.#window(target, supply));
       const desired = new Set(windows.flatMap(window => window.chapters.map(chapter => chapter.ordinal)));
-      const lookahead = this.#lookahead(book, active.filter(p => p.clip_json && !supply(p.ordinal).complete), now);
+      const lookahead = this.#lookahead(book, active.filter(p => p.clip_json && !supply(p.ordinal).complete), now, !!scope);
       const complete = [...desired].every(ordinal => supply(ordinal).complete) &&
         !lookahead.some(window => this.#firstClipGap(book, lookahead, window));
       if ((!active.length || complete) && book.priority) {
@@ -869,7 +891,8 @@ export class AudioInventory {
     if (chapter?.manifest_id !== manifest_id) return;
     const reserved = new Set(lookahead.filter(item => item.ordinal === ordinal).flatMap(item => item.reserved));
     return window.parts.find(part => !reserved.has(part.position) &&
-      !excluded?.has(clipKey({ manifest_id, position: part.position })) && !this.#store.lookup({ ...chapter, ...part }));
+      !excluded?.has(clipKey({ manifest_id, position: part.position })) &&
+      !(part.indexed ?? this.#store.lookup({ ...chapter, ...part })));
   }
 
   #clipCandidate(plan: Plan, budget: number, waits: Job[]): Candidate | null {

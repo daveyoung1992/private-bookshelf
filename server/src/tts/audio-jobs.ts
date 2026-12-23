@@ -699,6 +699,12 @@ export class AudioJobs {
     return (rows as JobRow[]).map((row) => this.#dto(row));
   }
 
+  snapshot(now = Date.now()): { workers_used: number; workers_limit: number } {
+    const row = this.#db.prepare(`SELECT count(*) AS used FROM audio_jobs
+      WHERE owner IS NOT NULL AND lease_until > ?`).get(now)!;
+    return { workers_used: Number(row.used), workers_limit: MAX_WORKERS };
+  }
+
   get(id: string): AudioJobDto | null {
     const row = this.#row(id);
     return row ? this.#dto(row) : null;

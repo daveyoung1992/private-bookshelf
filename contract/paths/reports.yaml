@@ -8,7 +8,21 @@
     summary: 讀取跨類別任務列表
     description: |
       管理員可查詢匯入、清理、分析、音頻與回收任務。未發布的匯入草稿只包含當前管理員所有的草稿，其餘任務為全站管理資料。按 updated_at、id 降冪排序。只讀。
+      active 忽略 limit 和 offset，折疊章節重處理的音頻子任務，保留預覽無效的草稿。history 僅分頁列出終態，已被取代的待確認記錄歸入 superseded。省略 view 時沿用原有混合分頁。
     parameters:
+      - name: view
+        in: query
+        schema: { type: string, enum: [active, history] }
+      - name: book_id
+        in: query
+        description: 精確書籍 id，省略或空字串表示全部書籍
+        schema: { type: string, maxLength: 200, pattern: '^[^\x00-\x1f\x7f]*$' }
+      - name: blocked_by
+        in: query
+        description: 僅限 active，逗號分隔的阻塞方任務 id，每個最長 200 字元，僅返回符合的可見任務
+        schema:
+          type: string
+          pattern: '^(?=[^,]{1,200}(?:,|$))(?:audio|ai|reading|reprocess):[^,\x00-\x1f\x7f]+(?:,(?=[^,]{1,200}(?:,|$))(?:audio|ai|reading|reprocess):[^,\x00-\x1f\x7f]+)*$'
       - name: category
         in: query
         description: 省略或空字串表示全部類別
@@ -33,7 +47,10 @@
         description: 任務頁面及閱讀檔回收佇列摘要
         content:
           application/json:
-            schema: { $ref: '#/components/schemas/TaskPage' }
+            schema:
+              oneOf:
+                - $ref: '#/components/schemas/ActiveTaskPage'
+                - $ref: '#/components/schemas/TaskPage'
       '400': { $ref: '#/components/responses/TaskFiltersInvalid' }
       '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
       '403': { $ref: '#/components/responses/ReportAdminForbidden' }
@@ -482,18 +499,28 @@ components:
       type: object
       required: [id, category, operation, format, status, book_id, book_title, content_version, updated_at, job_id]
       properties:
-        id: { type: string, description: 含 version、audit、draft、ai、reading 或 audio 前綴的列表識別碼 }
+        id: { type: string, pattern: '^(version|audit|draft|ai|reading|audio|reprocess):.+$' }
         category: { $ref: '#/components/schemas/TaskCategory' }
         operation:
           type: string
-          enum: [previewing, publishing, invalid_preview, awaiting_confirmation, imported, revision, restore, analysis, reading_analysis, audio, reading_reclaim, audio_reclaim]
+          enum: [previewing, publishing, invalid_preview, awaiting_confirmation, imported, revision, restore, analysis, reading_analysis, audio, chapter_reprocess, reading_reclaim, audio_reclaim]
         format: { type: [string, 'null'], enum: [txt, epub, null], description: 匯入格式，其餘任務為 null }
         status: { $ref: '#/components/schemas/TaskStatus' }
         book_id: { type: [string, 'null'] }
         book_title: { type: [string, 'null'] }
         content_version: { type: [integer, 'null'] }
         updated_at: { type: string, format: date-time }
-        job_id: { type: [string, 'null'], description: AI 或音頻等底層任務 id }
+        job_id: { type: [string, 'null'], description: 底層任務 id，章節重處理僅在音頻階段提供可操作的子任務 id }
+        actions:
+          type: array
+          description: 音頻任務可用操作，章節重處理僅轉發子任務的 pause 或 resume
+          items: { type: string, enum: [pause, resume, cancel, retry] }
+        wait_reason: { $ref: '#/components/schemas/TaskReason', description: 僅排隊或等待時提供已知原因碼 }
+        blocked_by_ids:
+          type: array
+          description: 活動視圖中的可見阻塞方任務，已折疊音頻子任務並去重
+          uniqueItems: true
+          items: { type: string, pattern: '^(audio|reprocess):.+$' }
         progress: { $ref: '#/components/schemas/TaskProgress', description: 可取得底層分析或音頻任務時提供 }
         analysis_revision_id: { type: string, description: 音頻任務的分析版次 }
         cast_revision_id: { type: string, description: 音頻任務的配音版次 }
@@ -512,8 +539,29 @@ components:
         pending: { type: integer, minimum: 0 }
         due: { type: integer, minimum: 0, description: 已達回收時間的檔案數 }
         next_eligible_at: { type: [string, 'null'], format: date-time, description: 最早可回收時間 }
+    TaskSummary:
+      type: object
+      description: 篩選前的全站摘要，任務數按折疊後的有效狀態計算
+      required: [workers_used, workers_limit, running_count, queued_count, immediate_active_count]
+      properties:
+        workers_used: { type: integer, minimum: 0 }
+        workers_limit: { type: integer, minimum: 1 }
+        running_count: { type: integer, minimum: 0 }
+        queued_count: { type: integer, minimum: 0, description: 含 queued 與 waiting }
+        immediate_active_count: { type: integer, minimum: 0, description: 即時合成預留、執行及等待提交的總數 }
+    ActiveTaskPage:
+      type: object
+      required: [tasks, next_offset, reading_file_queue, summary]
+      properties:
+        tasks:
+          type: array
+          items: { $ref: '#/components/schemas/Task' }
+        next_offset: { type: 'null' }
+        reading_file_queue: { type: 'null' }
+        summary: { $ref: '#/components/schemas/TaskSummary' }
     TaskPage:
       type: object
+      additionalProperties: false
       required: [tasks, next_offset, reading_file_queue]
       properties:
         tasks:
@@ -596,6 +644,7 @@ components:
         allocated: { type: [integer, 'null'], description: 已配置補充的章節數 }
         continuous_ready: { type: [integer, 'null'], description: 連續就緒章節數 }
         continuous_end: { type: [integer, 'null'], description: 連續就緒終點章序 }
+        focus_ordinal: { type: [integer, 'null'], description: 指定 book_id 時提供最近收聽章序，無記錄時為 null }
         priority: { type: [number, 'null'], description: 庫存調度優先值 }
         next_ordinal: { type: [integer, 'null'], description: 下一個待補充的章序 }
         playable_ms: { type: [number, 'null'], description: 最短可連續播放毫秒數 }
@@ -634,6 +683,40 @@ components:
           description: 兩類有效活動的章序聯集，升冪
         reported_at: { type: [string, 'null'], format: date-time }
         activity_at: { type: [string, 'null'], format: date-time }
+    ActiveTaskSummary:
+      type: object
+      required: [id, kind, status, reason, range_label, retry_at]
+      properties:
+        id: { type: string, description: 任務中心可見的任務 ID，重處理子任務折疊至父任務 }
+        kind: { type: string, enum: [replenishment, targeted, regeneration, plan_diff, chapter_reprocess, analysis, reading_analysis] }
+        status: { type: string, enum: [queued, running, waiting, paused, awaiting_confirmation] }
+        reason:
+          oneOf:
+            - $ref: '#/components/schemas/TaskReason'
+            - type: 'null'
+        range_label: { type: string }
+        retry_at: { type: [string, 'null'], format: date-time }
+    ChapterGridCell:
+      type: object
+      required: [ordinal, title, state, queued, paused, awaiting_confirmation, audio_partial, task_ids, primary_task_id, reason]
+      properties:
+        ordinal: { type: integer }
+        title: { type: string }
+        state: { type: string, enum: [failed, audio_processing, analyzing, audio_ready, analysis_ready, reclaimed, empty] }
+        queued: { type: boolean }
+        paused: { type: boolean }
+        awaiting_confirmation: { type: boolean }
+        audio_partial: { type: boolean }
+        task_ids:
+          type: array
+          uniqueItems: true
+          items: { type: string }
+          description: 影響本章的活動或未解決失敗任務 ID
+        primary_task_id: { type: [string, 'null'], description: 與最高優先狀態對應的任務 ID }
+        reason:
+          oneOf:
+            - $ref: '#/components/schemas/TaskReason'
+            - type: 'null'
     BookTask:
       type: object
       required: [book_id, book_title, content_version, enabled, analysis, cast, synthesis, replenishment, immediate, playback]
@@ -648,6 +731,14 @@ components:
         replenishment: { $ref: '#/components/schemas/BookReplenishment' }
         immediate: { $ref: '#/components/schemas/BookImmediate' }
         playback: { $ref: '#/components/schemas/BookPlayback' }
+        active_tasks:
+          type: array
+          description: 指定 book_id 時提供本書所有活動任務
+          items: { $ref: '#/components/schemas/ActiveTaskSummary' }
+        chapters:
+          type: array
+          description: 指定 book_id 時提供全書章節狀態，按章序升冪排列
+          items: { $ref: '#/components/schemas/ChapterGridCell' }
     BookTaskPage:
       type: object
       required: [books, next_offset, checked_at]
