@@ -469,7 +469,7 @@ test('space waits release the slot without exhausting retries and publication re
   assert.deepEqual(sent, ['Chapter two', 'Another chapter.', 'Chapter two', 'Chapter two']);
 });
 
-test('worker drains a paused segment and rejects stale delivery after a new publication', async (t) => {
+test('worker drains a paused segment and continues after a voice-only publication', async (t) => {
   const f = await fixture(t);
   const sent: string[] = [];
   const gate = Promise.withResolvers<void>();
@@ -492,13 +492,27 @@ test('worker drains a paused segment and rejects stale delivery after a new publ
   await until(() => sent.length === 2);
   f.cast.saveDraft(f.book.id, f.draft, { publish: true });
   second.resolve();
-  const failed = await status(jobs, job.id, 'failed');
-  assert.equal(failed.error, 'cast_changed');
-  assert.equal(failed.progress.segments_completed, 1);
-  updateBook(f.db, f.book.id, { title: f.book.title, chapters: [{ title: 'New chapter', text: 'New text.' }] });
-  jobs.action(job.id, 'retry');
-  assert.equal((await status(jobs, job.id, 'failed')).error, 'content_changed');
+  const completed = await status(jobs, job.id, 'ready');
+  assert.equal(completed.error, null);
+  assert.equal(completed.progress.segments_completed, 2);
+  assert.throws(() => jobs.action(job.id, 'retry'), { code: 'invalid_audio_job_action' });
   assert.equal(sent.length, 2);
+});
+
+test('ordinary jobs resolve the current role voice when a binding changes before synthesis', async (t) => {
+  const f = await fixture(t);
+  const voices: string[] = [];
+  const jobs = queue(t, f, { render: async (request) => {
+    request.beforeAttempt();
+    voices.push(request.voiceId);
+    request.beforeCommit(request.voiceId);
+    return { actualVoiceId: request.voiceId };
+  } });
+  const job = jobs.create(f.admin, { book_id: f.book.id, selection: { kind: 'range', start: 1, end: 1 } });
+  f.cast.saveDraft(f.book.id, { ...f.draft, assignments: [{ character_id: 'speaker', voice_id: 'backup' }] }, { publish: true });
+  jobs.startScheduler();
+  await status(jobs, job.id, 'ready');
+  assert.equal(voices.includes('backup'), true);
 });
 
 test('cancel releases the book lease across SQLite workers and rejects a late segment', async (t) => {
@@ -825,7 +839,9 @@ test('confirmed character regeneration keeps inherited audio until cutover and p
   assert.deepEqual(router.listUsage().attempts, []);
   const job = jobs.queueRegeneration(f.admin, f.book.id, input);
   assert.deepEqual(job.regeneration, { character_id: 'speaker' });
-  assert.throws(() => jobs.queueRegeneration(f.admin, f.book.id, { ...input, end: 2 }), { code: 'regeneration_overlap' });
+  const overlap = jobs.queueRegeneration(f.admin, f.book.id, { ...input, end: 2 });
+  assert.equal(overlap.status, 'queued');
+  jobs.action(overlap.id, 'cancel');
   const disjoint = jobs.queueRegeneration(f.admin, f.book.id, { ...input, start: 2, end: 2 });
   jobs.action(disjoint.id, 'cancel');
   store.touch(f.book.id, 'reader', 'old-playback', 1, current);
@@ -907,10 +923,9 @@ test('a cached range crossing character boundaries blocks selective regeneration
   const unverifiable = { ...first, end: second.end };
   assert.ok(store.put(unverifiable, { audio: Buffer.from('legacy mixed range'), contentType: 'audio/wav' }));
   const jobs = queue(t, f, { regeneration: store, render: () => assert.fail('must verify ranges before any provider call') });
-  const { id } = jobs.queueRegeneration(f.admin, f.book.id,
-    { start: 1, end: 1, character_id: 'speaker', expected_cast_revision_id: f.token.cast_revision_id, confirm: true });
-  jobs.startScheduler();
-  assert.equal((await status(jobs, id, 'failed')).error, 'regeneration_unverified_range');
+  assert.throws(() => jobs.queueRegeneration(f.admin, f.book.id,
+    { start: 1, end: 1, character_id: 'speaker', expected_cast_revision_id: f.token.cast_revision_id, confirm: true }),
+    { code: 'regeneration_unverified_range' });
   assert.equal(readRegenerationClip(store, unverifiable), 'legacy mixed range');
   assert.ok(clips.every((clip) => readRegenerationClip(store, clip).startsWith('old:')));
 });
@@ -956,16 +971,19 @@ test('a thousand-chapter regeneration stages one chapter at a time and ordinary 
   assert.equal(manual.progress.chapters_total, 1_000);
   assert.equal(manual.progress.chapters_planned, 0);
   assert.equal(manual.progress.segments_total, 0);
+  assert.equal(f.db.prepare('SELECT count(*) AS count FROM audio_job_chapters WHERE job_id = ? AND regeneration_frozen = 1').get(manual.id)?.count, 1_000);
+  assert.equal(f.db.prepare('SELECT count(*) AS count FROM audio_job_regeneration_targets WHERE job_id = ?').get(manual.id)?.count, 2_000);
   jobs.startScheduler();
   await until(() => sent.includes('Chapter 2'));
   assert.equal(jobs.get(manual.id)?.progress.chapters_planned, 2);
   assert.equal(jobs.get(manual.id)?.progress.chapters_completed, 1);
   assert.equal(f.db.prepare("SELECT count(*) AS count FROM shared_audio_replacements WHERE state = 'staging'").get()?.count, 1);
-  assert.equal(jobs.get(ordinary.id)?.error, 'regeneration_overlap');
+  assert.equal(jobs.get(ordinary.id)?.status, 'ready');
+  assert.equal(jobs.get(ordinary.id)?.error, null);
   jobs.action(manual.id, 'cancel');
   unblockSecond.resolve();
   await status(jobs, ordinary.id, 'ready');
-  assert.deepEqual(sent, ['Chapter 1', 'Text for chapter 1.', 'Chapter 2']);
+  assert.deepEqual(sent, ['Chapter 1', 'Text for chapter 1.', 'Chapter 1', 'Text for chapter 1.', 'Chapter 2']);
   assert.equal(f.db.prepare("SELECT count(*) AS count FROM shared_audio_replacements WHERE state = 'staging'").get()?.count, 0);
 });
 
@@ -1495,7 +1513,8 @@ test('v2 diff freezes sparse chapter targets and skips unselected positions acro
   const job = withImmediateTransaction(db, () => jobs.queuePlanDiff(admin, book.id, 'diff', targets));
   assert.equal(job.progress.chapters_total, 2);
   assert.equal(jobs.queuePlanDiff(admin, book.id, 'diff', targets).id, job.id);
-  assert.throws(() => jobs.queuePlanDiff(admin, book.id, 'overlapping', [targets[0]]), { code: 'regeneration_overlap' });
+  const overlapping = jobs.queuePlanDiff(admin, book.id, 'overlapping', [targets[0]]);
+  assert.equal(overlapping.status, 'queued');
   jobs.startScheduler();
   assert.equal((await status(jobs, job.id, 'failed')).error, 'auth');
   assert.deepEqual(published, [1]);

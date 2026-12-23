@@ -92,12 +92,6 @@ function review(diffs: ReadingPlanDiffs, admin: User, bookId: string, input: Rol
   const operations = diffs.recordingOperations(bookId, base, recordings, ordinal);
   // A new publication also supersedes pending work outside the selected chapters.
   const change = binding !== current;
-  if (operations.length) {
-    const conflict = diffs.db.prepare(`SELECT 1 FROM tts_audio_manifests WHERE book_id=? AND cast_revision_id=?
-      AND state='staging' AND (? OR chapter_ordinal IN (SELECT value FROM json_each(?))) LIMIT 1`)
-      .get(bookId, base.cast_revision_id, Number(change), JSON.stringify(operations.map(op => op.ordinal)));
-    if (conflict) throw new AudioJobError('regeneration_overlap');
-  }
   const selection = { purpose: 'regenerate', publishedOnly: true, character_id, recordings, roleRequest: input, ordinal };
   return { base, selection, operations, change };
 }

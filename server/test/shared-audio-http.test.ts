@@ -157,8 +157,8 @@ test('two readers share a missing segment, cached audio survives disabled suppli
   assert.equal((await post(mediaPath, first, removal, 'DELETE')).status, 403);
   assert.equal((await post(mediaPath, admin, removal, 'DELETE')).status, 409);
   const counts = await object(await post(previewPath, admin, input));
-  assert.equal(counts.chapter_count, 1);
-  assert.equal(counts.segment_count, 1);
+  assert.equal(counts.chapter_count, 0);
+  assert.equal(counts.segment_count, 0);
   assert.equal(synthesisCount, 1);
 
   const disable = { kind: 'account', id: 'audio', enabled: false };

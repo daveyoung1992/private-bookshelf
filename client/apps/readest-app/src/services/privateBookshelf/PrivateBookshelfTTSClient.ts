@@ -34,6 +34,7 @@ import { BufferedWebAudioClip } from './bufferedWebAudioClip';
 import { AudioRecoveryError, CLOCK_STALL_MS, ContinuousAudio, PAUSED_DRAIN_TIMEOUT_MS, type ContinuousPlayback, type ContinuousPlaybackInfo, type ContinuousState } from './continuousAudio';
 import { NativeContinuousAudio, prefersNativeContinuousAudio } from './nativeContinuousAudio';
 import { emitPlaybackDiagnostic, mediaReading, PlaybackQuality, playbackQualityError, type QualityMedia } from './playbackQuality';
+import { eventDispatcher } from '@/utils/event';
 
 export type PlaybackQualityIntent = { at: number; chapter: number };
 export type ChapterHandoff = { chapter: number; end: ChapterEnd; current: () => boolean };
@@ -334,6 +335,12 @@ export class PrivateBookshelfTTSClient implements TTSClient {
 
   audibleChapterFraction(ordinal: number) {
     return this.audiblePosition?.chapter === ordinal ? this.audiblePosition.fraction : undefined;
+  }
+
+  private announceAudioSource(source: AudioResult['cacheHit'] | 'chapter') {
+    if (!this.bookId) return;
+    const kind = source === 'chapter' ? 'shared' : source === undefined ? 'unknown' : source ? 'shared' : 'live';
+    void eventDispatcher.dispatch('tts-source', { bookId: this.bookId, source: kind });
   }
 
   private readonly chapterAnchors = new WeakMap<Document, CastAnchor>();
@@ -1251,6 +1258,7 @@ export class PrivateBookshelfTTSClient implements TTSClient {
                 throw new Error(ANCHOR_MISMATCH);
               }
               this.castLookahead.clear();
+              this.announceAudioSource('chapter');
               const player = new ChapterAudioPlayer(session, media, this.createChapterAudio, this.rate, part => {
                 if (signal.aborted) return;
                 const target = ranges[part.index]!;
@@ -1708,6 +1716,7 @@ export class PrivateBookshelfTTSClient implements TTSClient {
           activity?.playing(firstStart);
           if (firstStart) {
             this.clearPreparation?.();
+            this.announceAudioSource(result.cacheHit);
             onStarted();
             if (!signal.aborted) this.onAudioStarted?.();
           }
@@ -1797,6 +1806,7 @@ export class PrivateBookshelfTTSClient implements TTSClient {
         if (!started) {
           started = true;
           this.clearPreparation?.();
+          this.announceAudioSource(result.cacheHit);
           onStarted();
           if (!settled) this.onAudioStarted?.();
         }

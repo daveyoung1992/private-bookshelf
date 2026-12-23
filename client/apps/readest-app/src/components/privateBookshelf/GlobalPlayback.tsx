@@ -60,6 +60,7 @@ export function GlobalPlayback({ bookKey, tts, mounted, visible, gridInsets, exp
     };
   }, [away, entry, showIndicator]);
   const [listening, setListening] = useState<{ bookKey: string; index: number; fraction?: number }>();
+  const [audioSource, setAudioSource] = useState<'shared' | 'live' | 'unknown'>();
   const listeningIndex = listening?.bookKey === bookKey ? listening.index : undefined;
   const sectionIndex = listeningIndex ?? progress?.index;
   const chapterOrdinal = sectionIndex === undefined ? undefined : sectionIndex + 1;
@@ -68,6 +69,18 @@ export function GlobalPlayback({ bookKey, tts, mounted, visible, gridInsets, exp
   const published = useRef<NowPlaying | null>(null);
   const controls = useRef({ tts, expand, stop });
   controls.current = { tts, expand, stop };
+  useEffect(() => {
+    if (!entry || !showIndicator) {
+      setListening(undefined);
+      setAudioSource(undefined);
+      return;
+    }
+    const updateSource = ({ detail }: CustomEvent<{ bookId: string; source: 'shared' | 'live' | 'unknown' }>) => {
+      if (detail.bookId === entry.bookId) setAudioSource(detail.source);
+    };
+    eventDispatcher.on('tts-source', updateSource);
+    return () => eventDispatcher.off('tts-source', updateSource);
+  }, [entry, showIndicator]);
   useEffect(() => {
     if (!showIndicator) {
       setListening(undefined);
@@ -149,14 +162,16 @@ export function GlobalPlayback({ bookKey, tts, mounted, visible, gridInsets, exp
   return createPortal(<>
     <span hidden className={styles['palette']} />
     {mounted && showIndicator && <PlaybackBar bookKey={bookKey} tts={tts} visible={visible} gridInsets={gridInsets}
-      expand={expand} stop={stop} entry={entry} chapter={chapter} spokenFraction={listening?.bookKey === bookKey ? listening.fraction : undefined} />}
+      expand={expand} stop={stop} entry={entry} chapter={chapter} audioSource={audioSource}
+      spokenFraction={listening?.bookKey === bookKey ? listening.fraction : undefined} />}
   </>, playbackPortal(away));
 }
 
-type BarProps = Omit<Props, 'mounted'> & { entry: PrivateReaderBook; chapter: string; spokenFraction?: number };
+type BarProps = Omit<Props, 'mounted'> & { entry: PrivateReaderBook; chapter: string; spokenFraction?: number;
+  audioSource?: 'shared' | 'live' | 'unknown' };
 type DockOrigin = { x: number; y: number; width: number; height: number; color: string };
 
-function PlaybackBar({ bookKey, tts, entry, chapter, spokenFraction, visible, gridInsets, expand, stop }: BarProps) {
+function PlaybackBar({ bookKey, tts, entry, chapter, spokenFraction, audioSource, visible, gridInsets, expand, stop }: BarProps) {
   const away = useContext(PlaybackAway);
   const [collapsed, setCollapsed] = useState(false);
   const [dockOrigin, setDockOrigin] = useState<DockOrigin>();
@@ -222,8 +237,9 @@ function PlaybackBar({ bookKey, tts, entry, chapter, spokenFraction, visible, gr
   const remainingLabel = remaining !== null && !tts.playbackFailure && !tts.castPreparationStatus
     ? `${hasTime && sessionId !== undefined ? '还剩 ' : '约剩 '}${formatCompactTime(remaining)}` : '';
   const progressLabel = hasTime ? `本章 ${sessionId === undefined ? '约 ' : ''}${Math.round(fraction * 100)}%` : '';
+  const sourceLabel = audioSource === 'shared' ? '库存' : audioSource === 'live' ? '即时合成' : '';
   const caption = tts.playbackFailure || tts.castPreparationStatus
-    || [state, progressLabel || chapter, remainingLabel].filter(Boolean).join(' · ');
+    || [state, sourceLabel, progressLabel || chapter, remainingLabel].filter(Boolean).join(' · ');
   const title = entry.book.title;
   const command = (action: () => void) => { cancelPreview(); action(); };
   const icon = 'btn btn-circle btn-ghost pbs-icon';

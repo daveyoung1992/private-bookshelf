@@ -217,7 +217,7 @@ type JobRow = BookCastSharedToken & {
   lease_until: number | null;
   attempt_started: number;
 };
-type ChapterRow = { ordinal: number; content_hash: string; planned: number; completed: number; key_version: number;
+type ChapterRow = { ordinal: number; content_hash: string; planned: number; completed: number; regeneration_frozen: number; key_version: number;
   plan_revision_id: string | null; manifest_id: string | null; format: string | null; target_manifest_id: string | null;
   plan_generation: number | null };
 type SegmentRow = CanonicalAudioBoundary & { position: number; voice_independent?: number };
@@ -247,15 +247,6 @@ const RESOURCE_POLL_MS = 30_000;
 const LEGACY_WHOLE_BOOK = `regeneration_json IS NULL AND diff_id IS NULL AND json_extract(selection_json, '$.kind') = 'all'`;
 const AUDIBLE_TEXT = /[\p{L}\p{N}\p{S}]/u;
 const REGENERATION_ROLE = 'regeneration';
-const REGENERATION_IN_PROGRESS = `(
-  ((j.regeneration_json IS NOT NULL OR j.diff_id IS NOT NULL) AND j.status IN ('queued', 'running', 'waiting', 'paused'))
-  OR (j.status = 'failed' AND (j.diff_id IS NOT NULL OR EXISTS (
-    SELECT 1 FROM audio_job_replacements WHERE job_id = j.id AND published = 0
-  )))
-  OR (j.status NOT IN ('ready', 'canceled', 'superseded') AND EXISTS (
-    SELECT 1 FROM tts_manifest_replacements WHERE job_id = j.id AND ordinal = c.ordinal AND state = 'staging'
-  ))
-)`;
 const ACTIONS: Record<AudioJobStatus, readonly AudioJobAction[]> = {
   queued: ['pause', 'cancel'], running: ['pause', 'cancel'], paused: ['resume', 'cancel'],
   waiting: ['pause', 'cancel'], failed: ['retry', 'cancel'], ready: [], canceled: [], superseded: [],
@@ -331,6 +322,8 @@ export class AudioJobs {
   readonly #hasAttemptHistory: boolean;
   // Reserve the chapter during replacement analysis, before a staging manifest exists.
   chapterReserved?: (bookId: string, ordinal: number, diffId?: string) => boolean;
+  /** Rebuild a failed role-recording plan diff on the current publication while preserving frozen targets. */
+  rebasePlanRecordings?: (jobId: string, admin: User) => AudioJobDto;
   #started = false;
   #closed = false;
   #timer?: ReturnType<typeof setTimeout>;
@@ -376,6 +369,12 @@ export class AudioJobs {
         job_id TEXT NOT NULL, ordinal INTEGER NOT NULL, position INTEGER NOT NULL,
         source TEXT NOT NULL, start INTEGER NOT NULL, end INTEGER NOT NULL, character_id TEXT,
         completed INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (job_id, ordinal, position),
+        FOREIGN KEY (job_id, ordinal) REFERENCES audio_job_chapters(job_id, ordinal) ON DELETE CASCADE
+      );
+      CREATE TABLE IF NOT EXISTS audio_job_regeneration_targets (
+        job_id TEXT NOT NULL, ordinal INTEGER NOT NULL, position INTEGER NOT NULL,
+        source TEXT NOT NULL, start INTEGER NOT NULL, end INTEGER NOT NULL, character_id TEXT,
         PRIMARY KEY (job_id, ordinal, position),
         FOREIGN KEY (job_id, ordinal) REFERENCES audio_job_chapters(job_id, ordinal) ON DELETE CASCADE
       );
@@ -449,6 +448,61 @@ export class AudioJobs {
     const { start, end, character_id, expected_cast_revision_id } = parseRegeneration(raw);
     return this.#create(admin, { book_id: bookId, selection: { kind: 'range', start, end } },
       { regeneration: { character_id, expected_cast_revision_id } });
+  }
+
+  /** Reset an existing failed plan job to the rebased diff without changing its visible task ID. */
+  rebasePlanDiff(admin: User, jobId: string, bookId: string, diffId: string, targets: AudioJobPlanTarget[], recordings = false): AudioJobDto {
+    if (!diffId || targets.length === 0 || targets.some(({ ordinal, manifest_id }) => !positiveInteger(ordinal) || !manifest_id)
+      || new Set(targets.map(({ ordinal }) => ordinal)).size !== targets.length
+      || new Set(targets.map(({ manifest_id }) => manifest_id)).size !== targets.length) {
+      throw new AudioJobError('invalid_selection', 400);
+    }
+    const change = () => {
+      const job = this.#row(jobId);
+      if (!job || job.book_id !== bookId || job.requested_by !== admin.id) throw new AudioJobError('audio_job_not_found', 404);
+      const token = this.#cast.getSharedPlayback(admin, bookId);
+      const book = getAdminBook(this.#db, bookId)!;
+      const now = new Date().toISOString();
+      this.#discardStaging(job);
+      this.#db.prepare('DELETE FROM audio_job_segments WHERE job_id = ?').run(jobId);
+      this.#db.prepare('DELETE FROM audio_job_chapters WHERE job_id = ?').run(jobId);
+      this.#db.prepare('DELETE FROM audio_job_regeneration_targets WHERE job_id = ?').run(jobId);
+      this.#db.prepare(`UPDATE audio_jobs SET content_hash = ?, content_version = ?, analysis_revision_id = ?, cast_revision_id = ?,
+        selection_json = ?, chapter_start = 0, chapter_end = 0, diff_id = ?, regeneration_json = NULL, workflow_version = 2,
+        status = 'queued', error = NULL, retry_at = NULL, finished_at = NULL, owner = NULL, lease_until = NULL,
+        attempt_started = 0, attempt_work_key = NULL, dispatch_work_key = NULL, wait_count = 0, retry_count = 0,
+        publication_retry_count = 0, updated_at = ? WHERE id = ?`)
+        .run(book.contentHash, token.content_version, token.analysis_revision_id, token.cast_revision_id,
+          JSON.stringify({ kind: 'recordings', count: targets.length }), diffId, now, jobId);
+      this.#db.prepare(`INSERT INTO audio_job_chapters (job_id, ordinal, content_hash, target_manifest_id)
+        SELECT ?, c.ordinal, c.content_hash, json_extract(t.value, '$.manifest_id') FROM chapters c JOIN json_each(?) t
+          ON c.ordinal = json_extract(t.value, '$.ordinal') WHERE c.book_id = ?`)
+        .run(jobId, JSON.stringify(targets), bookId);
+      return this.#dto(this.#row(jobId)!);
+    };
+    const result = this.#db.isTransaction ? change() : withImmediateTransaction(this.#db, change);
+    this.#wake();
+    return result;
+  }
+
+  /** Finish a rebased plan job when every frozen range already uses the current voice. */
+  completePlanRebase(jobId: string): AudioJobDto {
+    const change = () => {
+      const row = this.#row(jobId);
+      if (!row) throw new AudioJobError('audio_job_not_found', 404);
+      const now = new Date().toISOString();
+      this.#discardStaging(row);
+      this.#db.prepare('DELETE FROM audio_job_segments WHERE job_id = ?').run(jobId);
+      this.#db.prepare('DELETE FROM audio_job_regeneration_targets WHERE job_id = ?').run(jobId);
+      this.#db.prepare('UPDATE audio_job_chapters SET completed = 1, planned = 0 WHERE job_id = ?').run(jobId);
+      this.#db.prepare(`UPDATE audio_jobs SET diff_id = NULL, status = 'ready', error = NULL, retry_at = NULL,
+        finished_at = ?, owner = NULL, lease_until = NULL, attempt_started = 0, attempt_work_key = NULL,
+        dispatch_work_key = NULL, updated_at = ? WHERE id = ?`).run(now, now, jobId);
+      return this.#dto(this.#row(jobId)!);
+    };
+    const result = this.#db.isTransaction ? change() : withImmediateTransaction(this.#db, change);
+    this.#wake();
+    return result;
   }
 
   /** Register exact staging targets. The caller may already hold the diff confirmation transaction. */
@@ -535,16 +589,8 @@ export class AudioJobs {
       const chapterExists = this.#db.prepare('SELECT 1 FROM chapters WHERE book_id = ? AND ordinal = ?');
       if (sparse ? !diff || selection.count !== diff.targets.length : !chapterExists.get(book_id, first) || !chapterExists.get(book_id, last))
         throw new AudioJobError('invalid_selection', 400);
-      if (regeneration) {
-        this.#assertRegenerationRange({ book_id, ...token }, first, last);
-        for (let ordinal = first; ordinal <= last; ordinal++) {
-          if (this.chapterReserved?.(book_id, ordinal)) throw new AudioJobError('regeneration_overlap');
-        }
-      }
       for (const { ordinal } of diff?.targets ?? []) {
         if (!chapterExists.get(book_id, ordinal)) throw new AudioJobError('invalid_selection', 400);
-        if (this.chapterReserved?.(book_id, ordinal, diff!.id)) throw new AudioJobError('regeneration_overlap');
-        this.#assertRegenerationRange({ book_id, ...token }, ordinal, ordinal);
       }
       const id = randomUUID();
       const now = new Date().toISOString();
@@ -565,6 +611,7 @@ export class AudioJobs {
         this.#db.prepare(`INSERT INTO audio_job_chapters (job_id, ordinal, content_hash)
           SELECT ?, ordinal, content_hash FROM chapters WHERE book_id = ? AND ordinal BETWEEN ? AND ?`).run(id, book_id, first, last);
       }
+      if (regeneration) this.#freezeRegenerationTargets(id, admin, book_id, token, first, last);
       return this.#dto(this.#row(id)!);
     };
     const job = this.#db.isTransaction ? create() : withImmediateTransaction(this.#db, create);
@@ -577,13 +624,53 @@ export class AudioJobs {
     return this.#options.regeneration;
   }
 
-  #assertRegenerationRange(publication: BookCastPublication, first: number, last: number, exceptId = ''): void {
-    const { book_id, content_version, analysis_revision_id, cast_revision_id } = publication;
-    if (this.#db.prepare(`SELECT 1 FROM audio_jobs j JOIN audio_job_chapters c ON c.job_id = j.id
-      WHERE j.book_id = ? AND j.content_version = ? AND j.analysis_revision_id = ? AND j.cast_revision_id = ?
-        AND c.ordinal BETWEEN ? AND ? AND c.completed = 0 AND j.id <> ? AND ${REGENERATION_IN_PROGRESS}
-      LIMIT 1`).get(book_id, content_version, analysis_revision_id, cast_revision_id, first, last, exceptId)) {
-      throw new AudioJobError('regeneration_overlap');
+  #freezeRegenerationTargets(jobId: string, admin: User, bookId: string, token: BookCastSharedToken,
+    first: number, last: number): void {
+    const insert = this.#db.prepare(`INSERT INTO audio_job_regeneration_targets
+      (job_id, ordinal, position, source, start, end, character_id) VALUES (?, ?, ?, ?, ?, ?, ?)`);
+    const mark = this.#db.prepare('UPDATE audio_job_chapters SET regeneration_frozen = 1 WHERE job_id = ? AND ordinal = ?');
+    const pending = this.#db.prepare(`SELECT s.ordinal, s.source, s.start, s.end, s.character_id
+      FROM audio_job_segments s JOIN audio_jobs j ON j.id = s.job_id
+      WHERE j.id <> ? AND j.book_id = ? AND j.content_version = ? AND j.analysis_revision_id = ?
+        AND j.status IN ('queued', 'running', 'waiting', 'paused')
+        AND (s.completed = 1 OR (j.owner IS NOT NULL AND j.attempt_started = 1 AND j.attempt_work_key IS NOT NULL))
+        AND s.ordinal BETWEEN ? AND ? ORDER BY s.ordinal, s.position`);
+    const targetCharacter = JSON.parse(this.#row(jobId)!.regeneration_json!) as Pick<AudioJobRegeneration, 'character_id'>;
+    const matcher = targetCharacter.character_id === undefined ? undefined
+      : this.#cast.regenerationMatcher({ ...token, book_id: bookId });
+    const matches = (ordinal: number, range: Pick<CanonicalAudioBoundary, 'source' | 'start' | 'end'>) =>
+      targetCharacter.character_id === undefined || matcher?.({ ...range, chapter_ordinal: ordinal }).includes(targetCharacter.character_id);
+    for (let ordinal = first; ordinal <= last; ordinal++) {
+      const chapter = { ...token, book_id: bookId, chapter_ordinal: ordinal };
+      const source = getChapter(this.#db, bookId, ordinal);
+      if (!source) throw new AudioJobError('invalid_selection', 400);
+      const selected = new Map<string, CanonicalAudioBoundary>();
+      const add = (part: CanonicalAudioBoundary) => {
+        if (matches(ordinal, part)) selected.set(JSON.stringify([part.source, part.start, part.end]), part);
+      };
+      // A whole-chapter rebuild explicitly targets every canonical range. A role
+      // regeneration snapshots only recorded or currently dispatched ranges.
+      if (targetCharacter.character_id === undefined) {
+        for (const part of canonicalChapterBoundaries(this.#cast, admin, bookId, token, source) ?? []) add(part);
+      }
+      for (const { source: cachedSource = 'text', start, end } of this.#regenerationStore().cachedChapterKeys(chapter)) {
+        const range = { source: cachedSource, start, end } as const;
+        if (!matches(ordinal, range)) continue;
+        const result = this.#cast.resolveSharedSegment(admin, bookId, { ...chapter, ...range });
+        const part = result.parts[0];
+        if (result.next_offset !== null || result.parts.length !== 1 || !part?.text.trim()) {
+          throw new AudioJobError('regeneration_unverified_range');
+        }
+        add({ ...range, character_id: part.character_id });
+      }
+      for (const row of pending.iterate(jobId, bookId, token.content_version, token.analysis_revision_id,
+        first, last) as Iterable<{ ordinal: number; source: BookCastSource; start: number; end: number; character_id: string | null }>) {
+        if (Number(row.ordinal) !== ordinal) continue;
+        add({ source: row.source, start: Number(row.start), end: Number(row.end), character_id: row.character_id });
+      }
+      mark.run(jobId, ordinal);
+      let position = 0;
+      for (const part of selected.values()) insert.run(jobId, ordinal, position++, part.source, part.start, part.end, part.character_id);
     }
   }
 
@@ -618,6 +705,13 @@ export class AudioJobs {
   }
 
   action(id: string, action: AudioJobAction): AudioJobDto {
+    const pending = this.#row(id);
+    if (action === 'retry' && pending?.diff_id && pending.error === 'cast_changed' && this.rebasePlanRecordings) {
+      const admin = this.#admin(pending.requested_by);
+      const result = this.rebasePlanRecordings(id, admin);
+      this.#wake();
+      return result;
+    }
     const change = () => {
       const job = this.#row(id);
       if (!job) throw new AudioJobError('audio_job_not_found', 404);
@@ -628,9 +722,6 @@ export class AudioJobs {
       if (action === 'resume' || action === 'retry') this.#assertStorage();
       if ((job.regeneration_json || job.diff_id) && (action === 'resume' || action === 'retry')) {
         this.#assertCurrent(job);
-        for (const { ordinal } of this.#db.prepare('SELECT ordinal FROM audio_job_chapters WHERE job_id = ? AND completed = 0').all(id)) {
-          this.#assertRegenerationRange(job, Number(ordinal), Number(ordinal), id);
-        }
       }
       if (action === 'retry' && job.error === 'voice_replacement_expired') {
         if (job.regeneration_json) {
@@ -976,9 +1067,17 @@ export class AudioJobs {
 
   #assertCurrent(job: JobRow, chapter_ordinal?: number): User {
     const admin = this.#admin(job.requested_by);
-    this.#cast.assertSharedCurrent(admin, job.book_id, { ...job, chapter_ordinal });
+    const token = !job.diff_id ? this.#ordinaryToken(job, admin) : job;
+    this.#cast.assertSharedCurrent(admin, job.book_id, { ...token, chapter_ordinal });
     if (getBookContentIdentity(this.#db, job.book_id)?.content_hash !== job.content_hash) throw new BookCastError('content_changed');
     return admin;
+  }
+
+  #ordinaryToken(job: JobRow, admin: User): BookCastSharedToken {
+    const current = this.#cast.getSharedPlayback(admin, job.book_id);
+    if (current.content_version !== job.content_version) throw new BookCastError('content_changed');
+    if (current.analysis_revision_id !== job.analysis_revision_id) throw new BookCastError('analysis_changed');
+    return current;
   }
 
   #pickChapter(job: JobRow, signal: AbortSignal): number | undefined {
@@ -990,12 +1089,8 @@ export class AudioJobs {
         WHERE job_id = ? AND completed = 0 ORDER BY planned DESC, ordinal`);
       let reason: AudioJobErrorCode | undefined;
       for (const { ordinal } of pending.iterate(job.id) as Iterable<{ ordinal: number }>) {
-        if (!job.diff_id && !job.regeneration_json && !job.attempt_started && this.#regenerationOverlaps(job, ordinal)) {
-          reason ??= 'regeneration_overlap';
-          continue;
-        }
         try {
-          this.#cast.assertSharedCurrent(admin, job.book_id, { ...job, chapter_ordinal: ordinal });
+          this.#assertCurrent(job, ordinal);
           return ordinal;
         } catch (error) {
           if (!(error instanceof BookCastError) || !['chapter_analysis_pending', 'chapter_cast_pending'].includes(error.code)) throw error;
@@ -1042,26 +1137,27 @@ export class AudioJobs {
     if (source?.contentHash !== row.content_hash) throw new BookCastError('content_changed');
     // A plan lookup can compile and persist a new plan. Do this outside the worker-selection transaction.
     const clip = inventoryClip(job);
-    const plan = this.#cast.getAudioPlan?.(admin, job.book_id, job, ordinal, row.target_manifest_id ?? clip?.manifest_id) ?? null;
+    const currentToken = !job.diff_id ? this.#ordinaryToken(job, admin) : job;
+    const plan = this.#cast.getAudioPlan?.(admin, job.book_id, currentToken, ordinal, row.target_manifest_id ?? clip?.manifest_id) ?? null;
     if (clip && (plan?.manifest_id !== clip.manifest_id || !plan.parts[clip.position])) throw new AudioJobError('inventory_obsolete');
     if ((row.target_manifest_id && plan?.manifest_id !== row.target_manifest_id) || (job.diff_id && !plan)) {
       throw new AudioJobError('diff_stale');
     }
-    if (plan && job.regeneration_json) throw new AudioJobError('diff_stale');
     if (plan && (!plan.plan_revision_id || !plan.manifest_id || plan.format !== job.format)) throw new AudioJobError('plan_changed');
     const mustPlan = !row.planned || (row.manifest_id ?? null) !== (plan?.manifest_id ?? null)
       || Boolean(plan && row.plan_generation !== this.#planGeneration(job, ordinal));
     if (mustPlan && row.planned && (job.diff_id || job.attempt_started)) throw new AudioJobError('plan_changed');
-    const boundaries = mustPlan && !plan ? legacyChapterBoundaries(this.#cast, admin, job.book_id, job, source, job.language) : [];
-    const chapter = jobChapter(job, ordinal);
+    const boundaries = mustPlan && !plan ? legacyChapterBoundaries(this.#cast, admin, job.book_id, currentToken, source, job.language) : [];
+    const chapter = { ...currentToken, chapter_ordinal: ordinal } as AudioJobChapter;
     const regeneration = job.regeneration_json ? this.#regenerationBoundaries(admin, job, chapter, boundaries) : undefined;
     return withImmediateTransaction(this.#db, () => {
       this.#guard(job, signal, ordinal);
+      if (!job.diff_id && currentToken.cast_revision_id !== job.cast_revision_id) {
+        this.#db.prepare('UPDATE audio_jobs SET cast_revision_id = ? WHERE id = ? AND owner = ?')
+          .run(currentToken.cast_revision_id, job.id, job.owner);
+      }
       if (this.#leased(job.id).status !== 'running') return;
       this.#guardManifest(job, plan ? { ...chapter, ...planIdentity(plan) } : chapter, Boolean(job.diff_id), !mustPlan);
-      if (!job.diff_id && !job.regeneration_json && !job.attempt_started && this.#regenerationOverlaps(job, ordinal)) {
-        throw new AudioJobWait('capacity');
-      }
       if (regeneration) {
         this.#planRegeneration(job, ordinal, regeneration);
         return;
@@ -1084,13 +1180,6 @@ export class AudioJobs {
     this.#wake();
   }
 
-  #regenerationOverlaps(job: JobRow, ordinal: number): boolean {
-    return this.chapterReserved?.(job.book_id, ordinal) || Boolean(this.#db.prepare(`SELECT 1 FROM audio_jobs j JOIN audio_job_chapters c ON c.job_id = j.id
-      WHERE j.book_id = ? AND j.content_version = ? AND j.analysis_revision_id = ? AND j.cast_revision_id = ?
-        AND j.id <> ? AND c.ordinal = ? AND c.completed = 0 AND ${REGENERATION_IN_PROGRESS} LIMIT 1`)
-      .get(job.book_id, job.content_version, job.analysis_revision_id, job.cast_revision_id, job.id, ordinal));
-  }
-
   #writeChapterPlan(job: JobRow, ordinal: number, parts: readonly AudioJobPlanPart[], plan: AudioJobPlan | null): void {
     const insert = this.#db.prepare(`INSERT INTO audio_job_segments (job_id, ordinal, position, source, start, end, character_id, voice_independent)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
@@ -1106,6 +1195,10 @@ export class AudioJobs {
 
   #regenerationBoundaries(admin: User, job: JobRow, chapter: AudioJobChapter,
     canonical: readonly CanonicalAudioBoundary[]): CanonicalAudioBoundary[] {
+    if (this.#chapterRow(job.id, chapter.chapter_ordinal).regeneration_frozen) {
+      return this.#db.prepare(`SELECT source, start, end, character_id FROM audio_job_regeneration_targets
+        WHERE job_id = ? AND ordinal = ? ORDER BY position`).all(job.id, chapter.chapter_ordinal) as CanonicalAudioBoundary[];
+    }
     const { character_id: character } = JSON.parse(job.regeneration_json!) as Pick<AudioJobRegeneration, 'character_id'>;
     const match = character === undefined ? undefined : this.#cast.regenerationMatcher(chapter);
     const matches = (range: Pick<AudioJobAnchor, 'source' | 'start' | 'end'>) =>
@@ -1184,6 +1277,8 @@ export class AudioJobs {
 
   #boundChapter(job: JobRow, ordinal: number): AudioJobChapter {
     const row = this.#chapterRow(job.id, ordinal);
+    const latest = this.#row(job.id) ?? job;
+    job = latest;
     if (row.key_version === 1) return jobChapter(job, ordinal);
     if (row.key_version !== 2 || !row.plan_revision_id || !row.manifest_id || row.format !== job.format) {
       throw new AudioJobError('plan_changed');
@@ -1200,7 +1295,7 @@ export class AudioJobs {
   #manifestCurrent(job: JobRow, chapter: AudioJobChapter, staging: boolean, checkGeneration = true): boolean {
     if (!audioTableExists(this.#db, 'tts_audio_manifests')) return true;
     const ordinal = chapter.chapter_ordinal;
-    const scope = [job.book_id, job.content_version, job.content_hash, job.cast_revision_id, ordinal, job.format] as const;
+    const scope = [job.book_id, job.content_version, job.content_hash, chapter.cast_revision_id, ordinal, job.format] as const;
     if (!chapter.manifest_id) {
       return !this.#db.prepare(`SELECT 1 FROM tts_audio_manifests WHERE book_id = ? AND content_version = ? AND content_hash = ?
         AND cast_revision_id = ? AND chapter_ordinal = ? AND format = ? AND state = 'active'
@@ -1291,9 +1386,6 @@ export class AudioJobs {
       this.#assertWorkIdle(workKey, job.id);
       // The renderer checked the target for a durable object. Back off before sending again after a restart.
       if (job.attempt_started) throw new AudioJobError('attempt_interrupted');
-      if (!replacement && !job.diff_id && !job.regeneration_json && this.#regenerationOverlaps(job, ordinal)) {
-        throw new AudioJobWait('capacity');
-      }
       this.#db.prepare('UPDATE audio_jobs SET attempt_started = 1, attempt_work_key = ? WHERE id = ?').run(workKey, job.id);
     };
     const beforeAttempt = () => this.#db.isTransaction ? authorizeAttempt() : withImmediateTransaction(this.#db, authorizeAttempt);
@@ -1437,7 +1529,6 @@ export class AudioJobs {
       if (this.#leased(job.id).status !== 'running' && this.#leased(job.id).status !== 'paused') return;
       if (this.getChapterVoicePin(chapter, job.format, role) !== previousVoiceId) throw new AudioJobError('voice_pin_mismatch');
       this.#assertRoleSwitchAvailable(job, ordinal, roleKey);
-      this.#assertRegenerationRange(job, ordinal, ordinal, job.id);
       this.#assertReplacementWorkIdle(anchors);
       const id = randomUUID();
       const target = this.#beginPlanReplacement({ id, jobId: job.id, chapter, role, previousVoiceId, anchors });
@@ -1686,10 +1777,18 @@ export class AudioJobs {
   }
 
   #isCurrentInventoryJob(job: JobRow): boolean {
-    return Boolean(this.#db.prepare(`SELECT 1 FROM book_cast_revisions r JOIN books b ON b.id = r.book_id
-      WHERE r.book_id = ? AND r.id = ? AND r.state = 'published' AND r.analysis_revision_id = ?
-        AND b.content_version = ? AND b.content_hash = ?`)
-      .get(job.book_id, job.cast_revision_id, job.analysis_revision_id, job.content_version, job.content_hash));
+    // A voice-only publication is a live input for an automatic task. The task
+    // must not become obsolete just because its row was created before the new
+    // cast revision. Content and analysis changes still require a new plan.
+    try {
+      const admin = this.#admin(job.requested_by);
+      const current = this.#cast.getSharedPlayback(admin, job.book_id);
+      return current.content_version === job.content_version &&
+        current.analysis_revision_id === job.analysis_revision_id &&
+        getBookContentIdentity(this.#db, job.book_id)?.content_hash === job.content_hash;
+    } catch {
+      return false;
+    }
   }
 
   #obsolete(job: JobRow): void {
@@ -1767,7 +1866,7 @@ function migrateAudioJobPlans(db: DatabaseSync): void {
   addColumns('audio_jobs', { workflow_version: 'INTEGER NOT NULL DEFAULT 1', diff_id: 'TEXT', attempt_work_key: 'TEXT',
     publication_retry_count: 'INTEGER NOT NULL DEFAULT 0', dispatch_work_key: 'TEXT', inventory_clip_json: 'TEXT' });
   addColumns('audio_job_chapters', { key_version: 'INTEGER NOT NULL DEFAULT 1', plan_revision_id: 'TEXT', manifest_id: 'TEXT',
-    format: 'TEXT', target_manifest_id: 'TEXT', plan_generation: 'INTEGER' });
+    format: 'TEXT', target_manifest_id: 'TEXT', plan_generation: 'INTEGER', regeneration_frozen: 'INTEGER NOT NULL DEFAULT 0' });
   addColumns('audio_job_segments', { voice_independent: 'INTEGER NOT NULL DEFAULT 0' });
   db.exec(`
     CREATE UNIQUE INDEX IF NOT EXISTS audio_jobs_diff ON audio_jobs(diff_id) WHERE diff_id IS NOT NULL;

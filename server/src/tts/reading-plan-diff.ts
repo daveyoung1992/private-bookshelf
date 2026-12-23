@@ -4,11 +4,12 @@ import type { Chapter, User } from '../types.ts';
 import { getChapter, getBookContentIdentity } from '../db.ts';
 import type {
   AudioJobChapter,
+  AudioJobDto,
   AudioJobPlanReplacementStart,
   AudioJobPlanReplacementPublication,
   AudioJobs,
 } from './audio-jobs.ts';
-import type { BookCast, BookCastAssignment } from './book-cast.ts';
+import { BookCastError, type BookCast, type BookCastAssignment } from './book-cast.ts';
 import type { ManagedTtsSettings } from './managed-settings.ts';
 import { DEFAULT_FORMAT } from './formats.ts';
 import type { ReadingPart } from './reading-plan.ts';
@@ -41,7 +42,8 @@ export type Selection = {
   publishedOnly?: boolean;
 };
 type RecordingTarget = { character_id: string | null; voice_id: string };
-type DiffSelection = Omit<Selection, 'start' | 'end'> & { recordings?: RecordingTarget };
+type FrozenRange = { ordinal: number; keys: string[] };
+type DiffSelection = Omit<Selection, 'start' | 'end'> & { recordings?: RecordingTarget; recordingRanges?: FrozenRange[] };
 type UnitEstimate = { unit: string; min: number; max: number; incomplete: boolean };
 type Compare = {
   ordinal: number;
@@ -291,21 +293,40 @@ export class ReadingPlanDiffs {
   // A null ordinal denotes a missing listening position, undefined denotes the whole book.
   recordingOperations(bookId: string, base: Snapshot, recordings: RecordingTarget, ordinal?: number | null) {
     if (ordinal === null || !base.cast_revision_id) return [];
+    const hasAudioJobs = Boolean(this.db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='audio_job_segments'").get());
     const rows = this.db.prepare(`SELECT m.chapter_ordinal FROM tts_audio_manifests m
       JOIN shared_audio_chapters c ON c.id=m.storage_chapter_id AND c.reclaimed=0
       WHERE m.book_id=? AND m.content_version=? AND m.content_hash=? AND m.cast_revision_id=?
         AND m.format=? AND m.state='active' AND (? IS NULL OR m.chapter_ordinal=?)
         AND NOT EXISTS (SELECT 1 FROM shared_audio_reclaims r WHERE r.book_id=m.book_id
           AND r.content_version=m.content_version AND r.chapter_ordinal=m.chapter_ordinal)
-        AND EXISTS (SELECT 1 FROM tts_manifest_entries e JOIN shared_audio_segments s
-          ON s.chapter_id=c.id AND s.source=e.source AND s.start=e.start AND s.end=e.end AND s.hash=e.object_hash
-          WHERE e.manifest_id=m.id AND e.state='ready' AND e.character_id IS ?)
+        AND (
+          EXISTS (SELECT 1 FROM tts_manifest_entries e JOIN shared_audio_segments s
+            ON s.chapter_id=c.id AND s.source=e.source AND s.start=e.start AND s.end=e.end AND s.hash=e.object_hash
+            WHERE e.manifest_id=m.id AND e.state='ready' AND e.character_id IS ?)
+          ${hasAudioJobs ? `OR EXISTS (SELECT 1 FROM audio_job_segments s JOIN audio_jobs j ON j.id=s.job_id
+            WHERE j.book_id=m.book_id AND j.content_version=m.content_version AND j.analysis_revision_id=?
+              AND j.cast_revision_id=m.cast_revision_id AND j.status IN ('queued','running','waiting','paused')
+              AND s.ordinal=m.chapter_ordinal AND s.completed=0 AND s.character_id IS ?)` : ''}
+        )
       ORDER BY m.chapter_ordinal`).all(bookId, base.content_version, base.content_hash, base.cast_revision_id,
-        DEFAULT_FORMAT, ordinal ?? null, ordinal ?? null, recordings.character_id);
+        DEFAULT_FORMAT, ordinal ?? null, ordinal ?? null, recordings.character_id,
+        ...(hasAudioJobs ? [base.analysis_revision_id, recordings.character_id] : []));
     const constraints = this.constraints(bookId, base.cast_revision_id, recordings.character_id);
     const selection: DiffSelection = { purpose: 'regenerate', publishedOnly: true, character_id: recordings.character_id, recordings };
     return rows.map(r => this.compare(bookId, Number(r.chapter_ordinal), base, selection, constraints))
       .filter(op => op.replace.length > 0);
+  }
+
+  private pendingRecordingKeys(bookId: string, base: Snapshot, ordinal: number, characterId: string | null) {
+    if (!this.db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='audio_job_segments'").get()) return new Set<string>();
+    const rows = this.db.prepare(`SELECT s.source, s.start, s.end FROM audio_job_segments s JOIN audio_jobs j ON j.id=s.job_id
+      WHERE j.book_id=? AND j.content_version=? AND j.analysis_revision_id=?
+        AND j.status IN ('queued','running','waiting','paused')
+        AND (s.completed=1 OR (j.owner IS NOT NULL AND j.attempt_started=1 AND j.attempt_work_key IS NOT NULL))
+        AND s.ordinal=? AND s.character_id IS ?`)
+      .all(bookId, base.content_version, base.analysis_revision_id, ordinal, characterId);
+    return new Set(rows.map((row) => keyOf({ source: row.source as ReadingPart['source'], start: Number(row.start), end: Number(row.end) })));
   }
   private compare(bookId: string, ordinal: number, base: Snapshot, selection: DiffSelection,
     constraints?: ReturnType<ReadingPlanDiffs['constraints']>): Compare {
@@ -355,6 +376,9 @@ export class ReadingPlanDiffs {
     const sameVoices = new Set(group ? group.members.map(m => m.voiceId) : [recordings?.voice_id]);
     const oldKeys = new Set(originals.map(keyOf));
     const { byRange, prepare, compatible } = this.inventory(chapter, previous, accounts);
+    const pending = recordings ? this.pendingRecordingKeys(bookId, base, ordinal, recordings.character_id) : undefined;
+    const frozen = recordings && selection.recordingRanges
+      ? new Set(selection.recordingRanges.find(range => range.ordinal === ordinal)?.keys ?? []) : undefined;
     for (const p of target.parts) {
       const key = keyOf(p);
       const old = byRange.get(key);
@@ -363,12 +387,21 @@ export class ReadingPlanDiffs {
       const text = sourceText(chapter, p.source).slice(p.start, p.end);
       const prior = clips ? clips.get(key) : previous && this.store.audio.lookup(this.store.key(previous, p));
       if (recordings) {
-        // Never fill a gap or reinterpret another role's original render using today's settings.
-        if (!prior || !selected) {
+        // A rebased retry keeps the exact target set frozen by the original task.
+        if (frozen && !frozen.has(key)) {
           (prior ? result.reuse : result.skip).push(p.position);
           continue;
         }
-        if (prior.actual_voice_id && sameVoices.has(prior.actual_voice_id)) result.sameVoice = (result.sameVoice ?? 0) + 1;
+        // Never fill a gap or reinterpret another role's original render using today's settings.
+        // A matching pending segment is part of the fixed recording target even before it has a stored clip.
+        if ((!prior && !pending?.has(key)) || !selected) {
+          (prior ? result.reuse : result.skip).push(p.position);
+          continue;
+        }
+        if (prior?.actual_voice_id && sameVoices.has(prior.actual_voice_id)) {
+          result.reuse.push(p.position);
+          continue;
+        }
       }
       // A same-plan voice command can preserve an untouched title from before render metadata.
       // Dialogue always requires proof, even when the plan and original range are unchanged.
@@ -514,7 +547,7 @@ export class ReadingPlanDiffs {
     }
     return { base, previous, plan, additions };
   }
-  apply(admin: User, bookId: string, diffId: string, jobs: AudioJobs) {
+  apply(admin: User, bookId: string, diffId: string, jobs: AudioJobs, existingJobId?: string) {
     return atomic(this.db, () => {
       const row = this.row(diffId);
       if (row.created_by !== admin.id || row.book_id !== bookId) throw stale();
@@ -527,7 +560,6 @@ export class ReadingPlanDiffs {
       const validated = operations.map((op) => this.validate(row, op, true, current));
       for (const [i, op] of operations.entries()) {
         const { base, plan, previous, additions } = validated[i];
-        if (jobs.chapterReserved?.(bookId, op.ordinal, diffId)) throw new PlanConflict('regeneration_overlap');
         if (!base.cast_revision_id) {
           if (!selection.reprocess)
             this.store.drafts.publish(bookId, op.ordinal, base.draft_id, base.dictionary_revision_id);
@@ -535,14 +567,6 @@ export class ReadingPlanDiffs {
           continue;
         }
         if (previous?.plan_id === plan.id && !op.replace.length && !op.missing.length) continue;
-        if (
-          this.db
-            .prepare(
-              `SELECT 1 FROM tts_audio_manifests WHERE book_id=? AND chapter_ordinal=? AND cast_revision_id=? AND state='staging'`,
-            )
-            .get(bookId, op.ordinal, base.cast_revision_id)
-        )
-          throw new PlanConflict('regeneration_overlap');
         const m = this.store.createManifest(plan, base.cast_revision_id, 'staging', op.previous);
         const local = selection.chapterCast;
         if (local) {
@@ -567,10 +591,13 @@ export class ReadingPlanDiffs {
         if (op.replace.length || op.missing.length) targets.push({ ordinal: op.ordinal, manifest_id: m.id });
         else this.publish(row, op, m, plan, previous, additions);
       }
-      const job_id = targets.length ? jobs.queuePlanDiff(admin, bookId, diffId, targets, !!selection.recordings).id : null;
+      const job_id = targets.length
+        ? (existingJobId ? jobs.rebasePlanDiff(admin, existingJobId, bookId, diffId, targets, !!selection.recordings).id
+          : jobs.queuePlanDiff(admin, bookId, diffId, targets, !!selection.recordings).id)
+        : (existingJobId ? jobs.completePlanRebase(existingJobId).id : null);
       this.db
         .prepare('UPDATE tts_plan_diffs SET status=?,job_id=? WHERE id=?')
-        .run(job_id ? 'running' : 'published', job_id, diffId);
+        .run(job_id && targets.length ? 'running' : 'published', job_id, diffId);
       return { job_id };
     });
   }
@@ -625,6 +652,56 @@ export class ReadingPlanDiffs {
     this.db
       .prepare(`UPDATE tts_plan_diffs SET status='canceled' WHERE id=? AND job_id=? AND status='running'`)
       .run(diffId, jobId);
+  }
+
+  /** Rebase a failed role-recording task onto the current publication while keeping its frozen target ranges. */
+  rebaseRecordingsJob(admin: User, jobId: string, jobs: AudioJobs): AudioJobDto {
+    return atomic(this.db, () => {
+      const job = this.db.prepare('SELECT * FROM audio_jobs WHERE id=?').get(jobId) as {
+        book_id: string; diff_id: string | null; requested_by: string;
+      } | undefined;
+      if (!job?.diff_id || job.requested_by !== admin.id) throw stale();
+      const bookId = job.book_id;
+      const previousDiff = this.row(job.diff_id);
+      this.db.prepare('UPDATE tts_plan_diffs SET job_id = NULL WHERE id = ?').run(job.diff_id);
+      const oldOperations = JSON.parse(previousDiff.operations_json) as Compare[];
+      const oldSelection = JSON.parse(previousDiff.target_json) as DiffSelection;
+      const oldRecordings = oldSelection.recordings;
+      if (!oldRecordings) throw stale();
+      const frozen: FrozenRange[] = [];
+      for (const op of oldOperations) {
+        const plan = this.store.load(op.planId);
+        const keys = [...op.replace, ...op.missing]
+          .map(position => plan.parts[position])
+          .filter((part): part is PlanPart => Boolean(part))
+          .map(keyOf);
+        if (keys.length) frozen.push({ ordinal: op.ordinal, keys: [...new Set(keys)] });
+      }
+      const base = this.snapshot(bookId);
+      const cast = this.cast.getAdmin(bookId);
+      if (!base.cast_revision_id || !cast.published) throw new BookCastError(cast.reason ?? 'cast_changed');
+      const { character_id } = oldRecordings;
+      const voice_id = character_id === null ? cast.published.narration_voice_id
+        : cast.published.assignments.find(assignment => assignment.character_id === character_id)?.voice_id
+          ?? cast.published.narration_voice_id;
+      const recordings = { character_id, voice_id };
+      const selection: DiffSelection = {
+        purpose: 'regenerate', publishedOnly: true, character_id, recordings,
+        recordingRanges: frozen,
+      };
+      const constraints = this.constraints(bookId, base.cast_revision_id, character_id);
+      const operations = frozen.map(range => this.compare(bookId, range.ordinal, base, selection, constraints))
+        .filter(op => op.replace.length > 0 || op.missing.length > 0);
+      const diff_id = randomUUID();
+      const expires_at = Date.now() + 15 * 60_000;
+      this.db.prepare(`INSERT INTO tts_plan_diffs(id,book_id,created_by,base_json,target_json,operations_json,status,expires_at)
+        VALUES(?,?,?,?,?,?,'preview',?)`).run(diff_id, bookId, admin.id, JSON.stringify(base),
+        JSON.stringify(selection), JSON.stringify(operations), expires_at);
+      this.apply(admin, bookId, diff_id, jobs, jobId);
+      const result = jobs.get(jobId);
+      if (!result) throw stale();
+      return result;
+    });
   }
   private extendLocalCast(m: Manifest, plan: Plan, selection: DiffSelection) {
     const local = this.cast.manifestCast(m.id);

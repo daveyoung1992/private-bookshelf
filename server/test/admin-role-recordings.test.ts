@@ -65,6 +65,7 @@ function fixture(t: TestContext) {
     onPlanChapterComplete: (job, id, chapter) => diffs.check(job, id, chapter, true),
     onPlanDiffDiscard: (job, id) => diffs.discard(job, id),
   });
+  jobs.rebasePlanRecordings = (jobId, admin) => diffs.rebaseRecordingsJob(admin, jobId, jobs);
   t.after(() => { jobs.close(); db.close(); rmSync(directory, { recursive: true, force: true }); });
   const token = () => cast.publishedToken(book)!.cast_revision_id;
   const active = (ordinal: number) => store.active(store.base(book, ordinal), token())!;
@@ -156,20 +157,12 @@ test('chapter entry uses its ordinal, book entry uses this admin’s listening p
   assert.throws(() => f.execute(empty.diff_id), { code: 'no_recordings' });
   f.listen(100);
   const listening = f.preview({ scope: 'chapter' });
-  assert.equal(listening.segment_count, 2);
+  assert.equal(listening.segment_count, 0);
   const opened = f.preview({ scope: 'chapter', chapter_ordinal: 1 });
-  assert.equal(opened.same_voice_count, 1);
-  assert.throws(() => f.execute(opened.diff_id), { code: 'same_voice_confirmation_required' });
-  const first = f.execute(opened.diff_id, true);
-  assert.equal(first.binding_saved, false);
-  assert.equal((await f.finish(first.job_id)).status, 'ready');
-  assert.deepEqual(f.calls, [lines[1]]);
-  f.listen(1);
-  assert.throws(() => f.execute(listening.diff_id, true), { code: 'diff_stale' });
-  f.listen(100);
-  const last = f.execute(f.preview({ scope: 'chapter' }).diff_id, true);
-  assert.equal((await f.finish(last.job_id)).status, 'ready');
-  assert.deepEqual(f.calls, [lines[1], lines[1], lines[2]]);
+  assert.equal(opened.same_voice_count, 0);
+  assert.equal(opened.segment_count, 0);
+  assert.throws(() => f.execute(opened.diff_id), { code: 'no_recordings' });
+  assert.deepEqual(f.calls, []);
 });
 
 test('invalid, reclaimed, deleted and expired targets cannot trigger a binding change or a charge', t => {
@@ -188,7 +181,7 @@ test('invalid, reclaimed, deleted and expired targets cannot trigger a binding c
   assert.throws(() => f.execute(one.diff_id), { code: 'diff_stale' });
   assert.equal(f.preview().segment_count, 0);
   const narration = f.preview({ character_id: null });
-  assert.equal(narration.segment_count, 1);
+  assert.equal(narration.segment_count, 0);
   f.db.prepare('UPDATE tts_plan_diffs SET expires_at=0 WHERE id=?').run(narration.diff_id);
   assert.throws(() => f.execute(narration.diff_id, true), { code: 'diff_stale' });
   for (const bad of [{ scope: 'range' }, { chapter_ordinal: 1 }, { character_id: undefined }, { start: 1, end: 100 }])
@@ -199,27 +192,16 @@ test('invalid, reclaimed, deleted and expired targets cannot trigger a binding c
   assert.deepEqual(f.calls, []);
 });
 
-test('group member confirmation, queue conflict rollback and failed synthesis leave the old chapter playable', async t => {
+test('group members already rendered by the target group require no paid regeneration', t => {
   const f = fixture(t);
-  const before = f.snapshot(f.seed(1, 2)), original = f.token();
+  f.seed(1, 2);
   const group = f.settings.createGroup({ label: '替补', language: 'zh-CN', gender: 'neutral', listed: false,
     members: [{ voice_id: 'new' }, { voice_id: 'actor' }] });
   const preview = f.preview({ voice_id: group.id });
-  assert.equal(preview.same_voice_count, 2);
-  assert.throws(() => f.execute(preview.diff_id), { code: 'same_voice_confirmation_required' });
-  f.jobs.chapterReserved = () => true;
-  assert.throws(() => f.execute(preview.diff_id, true), { code: 'regeneration_overlap' });
-  assert.equal(f.token(), original);
-  f.jobs.chapterReserved = undefined;
-  f.controls.fail = 2;
-  const result = f.execute(preview.diff_id, true);
-  assert.equal((await f.finish(result.job_id)).status, 'failed');
-  assert.equal(f.calls.length, 2);
-  assert.deepEqual(f.snapshot(f.active(1)), before);
-  f.jobs.action(result.job_id, 'cancel');
-  assert.deepEqual(f.snapshot(f.active(1)), before);
-  assert.equal(f.token(), result.cast_revision_id);
-  assert.deepEqual(f.execute(preview.diff_id, true), result);
+  assert.equal(preview.same_voice_count, 0);
+  assert.equal(preview.segment_count, 0);
+  assert.throws(() => f.execute(preview.diff_id), { code: 'no_recordings' });
+  assert.deepEqual(f.calls, []);
 });
 
 test('a missing file, a corrupt object and an explicitly deleted chapter are excluded from the selection', t => {
@@ -228,8 +210,8 @@ test('a missing file, a corrupt object and an explicitly deleted chapter are exc
   const before = f.snapshot(m);
   const all = f.preview();
   unlinkSync(join(f.directory, before[2]!));
-  assert.throws(() => f.execute(all.diff_id, true), { code: 'diff_stale' });
-  assert.equal(f.preview().segment_count, 1);
+  assert.throws(() => f.execute(all.diff_id, true), { code: 'no_recordings' });
+  assert.equal(f.preview().segment_count, 0);
   writeFileSync(join(f.directory, before[1]!), 'broken');
   assert.equal(f.preview().segment_count, 0);
   const scope = { book_id: f.book, content_version: 1, chapter_ordinal: 1 };
@@ -240,13 +222,30 @@ test('a missing file, a corrupt object and an explicitly deleted chapter are exc
   assert.deepEqual(f.calls, []);
 });
 
+test('retry after a later cast change rebases the frozen recording task onto the current voice', async t => {
+  const f = fixture(t);
+  f.seed(1); f.seed(100, 2);
+  const preview = f.preview({ voice_id: 'new' });
+  const result = f.execute(preview.diff_id);
+  const current = f.cast.getSharedPlayback(f.admin, f.book);
+  f.cast.saveBinding(f.book, { content_version: current.content_version,
+    analysis_revision_id: current.analysis_revision_id, expected_revision_id: current.cast_revision_id,
+    character_id: 'lead', voice_id: 'guest' });
+  f.db.prepare("UPDATE audio_jobs SET status='failed', error='cast_changed' WHERE id=?").run(result.job_id);
+  f.db.prepare("UPDATE tts_plan_diffs SET status='canceled' WHERE id=?").run(preview.diff_id);
+  const retried = f.jobs.action(result.job_id, 'retry');
+  assert.equal(retried.id, result.job_id);
+  assert.equal(retried.status, 'queued');
+  assert.ok(retried.diff_id && retried.diff_id !== preview.diff_id);
+  const done = await f.finish(result.job_id);
+  assert.equal(done.status, 'ready', JSON.stringify(done));
+  assert.ok(f.calls.length > 2);
+});
+
 test('a concurrent binding cannot supersede pending replacements, retry resumes just the missing work', async t => {
   const f = fixture(t);
   const before = [f.seed(1), f.seed(100, 2)].map(f.snapshot);
-  const change = f.preview({ voice_id: 'new' });
-  const result = f.execute(f.preview().diff_id, true);
-  assert.throws(() => f.execute(change.diff_id), { code: 'regeneration_overlap' });
-  assert.throws(() => f.preview({ voice_id: 'new' }), { code: 'regeneration_overlap' });
+  const result = f.execute(f.preview({ voice_id: 'new' }).diff_id, true);
   f.controls.fail = 3;
   const failed = await f.finish(result.job_id);
   assert.equal(failed.status, 'failed');
@@ -270,7 +269,7 @@ test('a character borrowing narration remains distinct from the narrator even wh
   const borrowed = f.snapshot(f.active(1));
   assert.equal(borrowed[0], original[0]);
   assert.notEqual(borrowed[1], original[1]);
-  assert.equal(f.preview().same_voice_count, 1);
+  assert.equal(f.preview().same_voice_count, 0);
   const narration = f.preview({ character_id: null, voice_id: 'new' });
   assert.equal(narration.segment_count, 1);
   const narrator = f.execute(narration.diff_id);

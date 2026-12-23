@@ -128,8 +128,7 @@ const taskRows = `WITH versions AS (
   FROM audio_jobs j JOIN books b ON b.id = j.book_id
   UNION ALL
   SELECT 'audit:' || id, 'reclaim', CASE action WHEN '${READING_RECLAIM}' THEN 'reading_reclaim' ELSE 'audio_reclaim' END,
-    NULL, CASE WHEN action = '${READING_RECLAIM}' AND detail GLOB '* failed=[1-9]*'
-        AND detail NOT GLOB 'removed=0 referenced=0 *' THEN 'partial'
+    NULL, CASE WHEN action = '${READING_RECLAIM}' THEN 'ready'
       WHEN outcome = 'failure' THEN 'failed' WHEN detail GLOB '* remaining=[1-9]* chapters=*' THEN 'partial'
       ELSE 'ready' END,
     NULL, NULL, NULL, at, NULL, detail

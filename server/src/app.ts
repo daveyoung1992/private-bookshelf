@@ -131,6 +131,7 @@ export function createApp(env: NodeJS.ProcessEnv = process.env): {
     onReplacementDiscard: (id) => sharedAudio.discardReplacement(id),
     autoStart: false,
   });
+  audioJobs.rebasePlanRecordings = (jobId, admin) => diffs.rebaseRecordingsJob(admin, jobId, audioJobs);
   const reprocess = new ChapterReprocess(diffs,audioJobs,aiJobs);
   const defaultCast = new DefaultBookCast(db, bookCast, ttsSettings, audioJobs, aiJobs);
   DefaultBookCast.migrateInProgress(db);

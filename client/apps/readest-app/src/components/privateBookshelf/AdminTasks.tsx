@@ -33,9 +33,15 @@ const locations = new WeakMap<Props['load'], { filters: Filters; offsets: number
 function taskTitle(task: AdminTask) {
   return task.book_title || (task.category === 'reclaim' ? '' : task.status === 'ready' ? '书籍已不可用' : '待导入书籍');
 }
+function automaticReclaimRetry(task: AdminTask) {
+  if (task.operation !== 'reading_reclaim') return false;
+  return !task.reclaim || ('retrying' in task.reclaim && task.reclaim.retrying > 0);
+}
 function reasonFor(task: AdminTask) {
   if (task.operation === 'invalid_preview') return '请返回预览页检查拆章或清理规则。';
-  if (task.category === 'reclaim' && task.status === 'failed' && !task.reclaim) return '本次回收未完成。';
+  if (task.category === 'reclaim' && task.status === 'failed' && !task.reclaim) {
+    return task.operation === 'audio_reclaim' ? '本次回收未完成，请到存储空间重新预览并执行回收。' : '本次回收未完成。';
+  }
   return taskReason(task.reason, task.category === 'audio');
 }
 function resultOf(task: AdminTask) {
@@ -55,12 +61,14 @@ type RecordProps = { task: AdminTask; book?: AdminBook; api: PrivateBookshelfApi
 function RecordRow({ task, book, name, scope, completed }: RecordProps & { name?: string; scope?: string; completed?: number }) {
   const partial = task.operation === 'analysis' && task.status === 'ready' && task.progress && task.progress.completed < task.progress.total;
   const progress = task.progress ?? (completed ? { completed, total: completed } : undefined);
-  const summary = scope || resultOf(task) || formatOf(task, book) || (progress && progress.total > 0 ? `共 ${progress.total} 章` : '');
+  const retrying = automaticReclaimRetry(task);
+  const summary = retrying ? '系统会自动重试，无需手动处理'
+    : scope || resultOf(task) || formatOf(task, book) || (progress && progress.total > 0 ? `共 ${progress.total} 章` : '');
   const href = (task.category === 'audio' || task.operation === 'reading_analysis') && task.book_id && task.job_id
     ? audioJobsHref(task.book_id, task.job_id) : taskHref('detail', task.operation === 'analysis' && task.job_id ? `ai:${task.job_id}` : task.id);
   const reason = reasonFor(task);
   return <TaskLink href={href} name={name ?? operations[task.operation]} title={taskTitle(task)}
-    status={partial ? '已按需准备' : taskStatuses[task.status]} active={task.status === 'ready'}
+    status={partial ? '已按需准备' : retrying ? '系统自动处理' : taskStatuses[task.status]} active={task.status === 'ready'}
     warning={needsAttention(task.status, task.reason)} summary={summary || (!task.book_title && <AiTime value={task.updated_at} />)}>
     {progress && <AudioProgress {...progress} compact />}
     {reason && <small className='pbs-task-alert truncate' title={reason}>{reason}</small>}
@@ -107,8 +115,10 @@ function RecordDetail(props: RecordProps) {
     : book ? bookHref(book.id) : undefined;
   const source = reclaim ? task.operation === 'audio_reclaim' ? '存储空间' : '操作记录' : preview ? '返回预览' : task.category === 'import' ? '查看导入书籍' : '查看书籍';
   const format = formatOf(task, book);
+  const retrying = automaticReclaimRetry(task);
   return <TaskDetail name={operations[task.operation]} title={taskTitle(task) || categories[task.category]} kind={categories[task.category]}
-    status={task.status} reason={reasonFor(task)} retryAt={task.retry_at} note={resultOf(task) || undefined}
+    status={task.status} statusLabel={retrying ? '系统自动处理' : undefined} reason={reasonFor(task)} retryAt={task.retry_at}
+    note={retrying ? '系统回收遇到临时问题，会继续自动重试，无需手动处理。如果持续出现，请检查服务器磁盘空间和阅读文件目录权限。' : resultOf(task) || undefined}
     range={range ? `${range.title} · 共 ${range.count} 章` : undefined}
     progress={task.progress ?? (range ? { completed: range.count, total: range.count } : undefined)}
     source={href && <TaskDestination href={href} name={source} icon={<ListChecks size={16} />}>

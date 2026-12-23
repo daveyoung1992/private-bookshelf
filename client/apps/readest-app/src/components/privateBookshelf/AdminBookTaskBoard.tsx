@@ -27,10 +27,16 @@ function BookActivity({ api, book }: { api: PrivateBookshelfApi; book: AdminBook
   const activity = { idle: '', playing: '正在播放', waiting: '等待音频', starting: '正在准备播放', paused: '播放已暂停', stale: '收听状态暂未更新' };
   const recording = { idle: '', reserved: '等待录制', running: '正在录制', committing: '保存录音中', stale: '录制中断，等待恢复' };
   const playable = playback.report === 'reported' ? playback.quality_sessions : playback.activity_sessions;
+  const sources = [
+    playback.sources.shared > 0 && `库存命中 ${playback.sources.shared} 次`,
+    playback.sources.live > 0 && `即时合成 ${playback.sources.live} 次`,
+    playback.sources.unknown > 0 && `来源未知 ${playback.sources.unknown} 次`,
+  ].filter(Boolean);
   return <>
     <TaskFeedback {...read} />
     <dl>
       {activity[playback.state] && <><dt>当前收听</dt><dd>{activity[playback.state]}{playable > 0 && playback.state !== 'stale' && ` · ${playable} 次收听`}</dd></>}
+      {sources.length > 0 && <><dt>播放来源</dt><dd>{sources.join(' · ')}</dd></>}
       {recording[immediate.state] && <><dt>边听边录</dt><dd>{recording[immediate.state]}</dd></>}
       {cast.state !== 'ready' && <><dt>配音</dt><dd>{cast.state === 'outdated' ? '请核对最新配音' : cast.waiting_for === 'analysis' ? '等待分析' : '待确认配音'}</dd></>}
     </dl>

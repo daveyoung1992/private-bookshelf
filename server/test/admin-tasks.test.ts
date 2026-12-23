@@ -160,4 +160,11 @@ test('task center projects committed versions, real job progress and file reclam
   assert.doesNotMatch(JSON.stringify(reclaim), /aaaaa|Synthetic-private-text-marker/);
   const failed = await read(app, admin, '?category=reclaim&status=failed');
   assert.equal(failed.tasks.length, 1);
+  recordAudit(app.db, { action: 'system.reading_file_reclaim', outcome: 'failure', detail: null });
+  const automatic = await read(app, admin, '?category=reclaim');
+  const readingFailure = automatic.tasks.find((task: { operation: string; reclaim?: unknown }) =>
+    task.operation === 'reading_reclaim' && !task.reclaim);
+  assert.equal(readingFailure?.status, 'ready');
+  const stillFailed = await read(app, admin, '?category=reclaim&status=failed');
+  assert.equal(stillFailed.tasks.length, 1);
 });
