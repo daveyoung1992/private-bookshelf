@@ -6881,6 +6881,24 @@ export interface components {
             completed_segments: components["schemas"]["AudioNonnegativeInteger"];
             total_segments: components["schemas"]["AudioNonnegativeInteger"];
         };
+        /** @description 僅 running 時提供，描述工作執行緒此刻正在合成的角色、章節與台詞 */
+        AudioJobCurrent: {
+            /** @description null 表示旁白，省略表示不針對單一角色 */
+            character_id?: string | null;
+            /** @description 角色名稱，旁白為「旁白」，無法解析時為 null */
+            character_name: string | null;
+            chapter_ordinal: components["schemas"]["AudioPositiveSafeInteger"];
+            /** @description 依管理介面規則補齊的章節標題 */
+            chapter_title: string;
+            position: components["schemas"]["AudioNonnegativeInteger"];
+            /** @enum {string} */
+            source: "text" | "heading";
+            /** @description 正在合成的台詞原文 */
+            text: string;
+            /** @description 本章尚待合成的片段數，含當前片段 */
+            chapter_segments_remaining: components["schemas"]["AudioPositiveSafeInteger"];
+            chapter_segments_total: components["schemas"]["AudioPositiveSafeInteger"];
+        };
         AudioJobProgress: {
             chapters_total: components["schemas"]["AudioNonnegativeInteger"];
             chapters_planned: components["schemas"]["AudioNonnegativeInteger"];
@@ -6933,6 +6951,7 @@ export interface components {
             /** @description 由朗讀計劃差異建立的任務才提供 */
             diff_id?: string;
             replacement?: components["schemas"]["AudioJobReplacement"];
+            current?: components["schemas"]["AudioJobCurrent"];
             progress: components["schemas"]["AudioJobProgress"];
         };
         CreateAudioJobInput: {

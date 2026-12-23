@@ -838,7 +838,7 @@ test('confirmed character regeneration keeps inherited audio until cutover and p
   assert.equal(jobs.list().length, 0);
   assert.deepEqual(router.listUsage().attempts, []);
   const job = jobs.queueRegeneration(f.admin, f.book.id, input);
-  assert.deepEqual(job.regeneration, { character_id: 'speaker' });
+  assert.deepEqual(job.regeneration, { character_id: 'speaker', character_name: 'Speaker' });
   const overlap = jobs.queueRegeneration(f.admin, f.book.id, { ...input, end: 2 });
   assert.equal(overlap.status, 'queued');
   jobs.action(overlap.id, 'cancel');
@@ -1023,8 +1023,14 @@ test('role replacement stages canonical bounds, survives pause and restart, then
   const job = old.create(f.admin, { book_id: f.book.id, selection: firstChapter });
   old.startScheduler();
   await firstStaged.promise;
+  // The detail exposes the role, chapter and exact line being synthesized so progress is observable.
+  assert.deepEqual(old.get(job.id)?.current, { character_id: 'speaker', character_name: 'Speaker', chapter_ordinal: 1,
+    chapter_title: 'Chapter one', position: 3, source: 'text', text: '“Hello!”', chapter_segments_remaining: 2, chapter_segments_total: 2 });
   old.action(job.id, 'pause');
   assert.ok(stage && heading);
+  const paused = old.get(job.id)!;
+  assert.equal(paused.current, undefined);
+  assert.equal(paused.replacement?.chapter_ordinal, 1);
   const [first, second] = stage.anchors;
   assert.deepEqual(stage.anchors.map(({ character_id }) => character_id), ['speaker', 'speaker']);
   assert.equal(old.getChapterVoicePin(first, job.format, 'speaker'), 'speaker');

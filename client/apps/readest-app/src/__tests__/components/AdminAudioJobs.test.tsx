@@ -106,3 +106,29 @@ test.each([
   expect(screen.getByRole('region', { name: '任务详情' }).textContent).not.toMatch(/0 章|0 段|0%|private-provider-error/);
   expect(screen.queryByRole('progressbar')).toBeNull();
 });
+
+test('a running role re-recording names the role and shows the exact chapter and line being synthesized', async () => {
+  const current = { character_id: 'lin-zhou', character_name: '林舟', chapter_ordinal: 23, chapter_title: '第二十三章 旧港',
+    position: 5, source: 'text', text: '“你终于回来了。”', chapter_segments_remaining: 3, chapter_segments_total: 7 };
+  detail({ status: 'running', error: null, actions: ['pause', 'cancel'], selection: { kind: 'recordings', count: 57 },
+    regeneration: { character_id: 'lin-zhou', character_name: '林舟' }, current,
+    progress: { chapters_total: 57, chapters_completed: 22, current_chapter_ordinal: 23, segments_total: 0, segments_completed: 0 } });
+  expect(await screen.findByText('正在合成 林舟 · 第二十三章 旧港')).toBeTruthy();
+  const list = within(screen.getByRole('region', { name: '任务详情' }).querySelector('dl')!);
+  expect(list.getByText('重录角色').nextElementSibling?.textContent).toBe('林舟');
+  expect(list.getByText('任务类型').nextElementSibling?.textContent).toBe('语音');
+  expect(list.getByText('正在合成').nextElementSibling?.textContent).toContain('第二十三章 旧港 · 第 5 / 7 句');
+  expect(list.getByText('“你终于回来了。”')).toBeTruthy();
+  expect(screen.getByText(/正在合成 林舟 · 第二十三章 旧港/)).toBeTruthy();
+  expect(screen.getByRole('progressbar', { name: '任务进度' })).toHaveProperty('value', 22);
+  expect(screen.getByText('22 / 57 章')).toBeTruthy();
+});
+
+test('a paused role re-recording still names the role without a live line', async () => {
+  detail({ status: 'paused', error: null, actions: ['resume', 'cancel'], selection: { kind: 'recordings', count: 4 },
+    regeneration: { character_id: null, character_name: '旁白' }, current: undefined,
+    progress: { chapters_total: 4, chapters_completed: 1, current_chapter_ordinal: 2, segments_total: 0, segments_completed: 0 } });
+  const list = within((await screen.findByRole('region', { name: '任务详情' })).querySelector('dl')!);
+  expect(list.getByText('重录角色').nextElementSibling?.textContent).toBe('旁白');
+  expect(list.queryByText('正在合成')).toBeNull();
+});

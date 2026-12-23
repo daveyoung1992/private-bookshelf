@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { findUserById, getAdminBook, getBookContentIdentity, getChapter, withImmediateTransaction } from '../db.ts';
+import { adminChapterTitle } from './admin-book-audio.ts';
 import type { Chapter, User } from '../types.ts';
 import { BookCastError, type BookCast, type BookCastPart, type BookCastPublication, type BookCastSharedToken, type BookCastSource } from './book-cast.ts';
 import { DEFAULT_FORMAT } from './formats.ts';
@@ -81,7 +82,9 @@ export type AudioJobDto = BookCastSharedToken & {
   updated_at: string;
   finished_at: string | null;
   actions: readonly AudioJobAction[];
-  regeneration?: Pick<AudioJobRegeneration, 'character_id'>;
+  regeneration?: Pick<AudioJobRegeneration, 'character_id'> & { character_name?: string | null };
+  /** What the worker is synthesizing right now: the role, chapter and line. Absent when idle or done. */
+  current?: AudioJobCurrent;
   diff_id?: string;
   replacement?: { chapter_ordinal: number; completed_segments: number; total_segments: number };
   progress: {
@@ -94,7 +97,32 @@ export type AudioJobDto = BookCastSharedToken & {
   };
 };
 
+export type AudioJobCurrent = {
+  /** null is narration. Absent for whole-range jobs that do not target one role. */
+  character_id?: string | null;
+  character_name: string | null;
+  chapter_ordinal: number;
+  chapter_title: string;
+  /** Zero-based position of the line inside the chapter. */
+  position: number;
+  source: BookCastSource;
+  text: string;
+  /** Lines of this chapter the job still has to produce, including the current one; for role jobs only that role's lines. */
+  chapter_segments_remaining: number;
+  chapter_segments_total: number;
+};
+
 export type CanonicalAudioBoundary = BookCastPart & { source: BookCastSource };
+
+/** Role keys are JSON-encoded character ids (null for narration). Tolerate a malformed key as an unknown role. */
+function parseRoleKey(key: string): string | null | undefined {
+  try {
+    const role = JSON.parse(key) as string | null;
+    return typeof role === 'string' ? role : role === null ? null : undefined;
+  } catch {
+    return key ? key : null;
+  }
+}
 export type AudioPlanIdentity = { plan_revision_id: string; manifest_id: string; format: string };
 export type AudioJobChapter = BookCastPublication & { chapter_ordinal: number } & (AudioPlanIdentity | {
   plan_revision_id?: never; manifest_id?: never; format?: never;
@@ -847,10 +875,11 @@ export class AudioJobs {
       chapters.current_chapter_ordinal = null;
     }
     const selection = JSON.parse(row.selection_json) as AudioJobSelection;
+    const current = status === 'running' ? this.#current(row, replacement) : undefined;
     return { id, book_id, content_version, analysis_revision_id, cast_revision_id, format, selection,
       ...(selection.kind !== 'recordings' && { chapter_start, chapter_end }),
       status, error, retry_at: retry_at === null ? null : new Date(retry_at).toISOString(),
-      ...(row.regeneration_json && { regeneration: JSON.parse(row.regeneration_json) as AudioJobDto['regeneration'] }),
+      ...(row.regeneration_json && { regeneration: this.#regeneration(row) }),
       ...(row.diff_id && { diff_id: row.diff_id }),
       ...(retry_count > 0 && { retry_count, max_retries: MAX_RETRIES }),
       ...(dispatchCount > 0 && { dispatch_count: dispatchCount, max_dispatches_per_segment: MAX_DISPATCHES_PER_TARGET }),
@@ -859,7 +888,57 @@ export class AudioJobs {
       progress: { ...chapters, ...segments },
       ...(replacement && { replacement: { chapter_ordinal: replacement.ordinal, completed_segments: replacement.cursor,
         total_segments: replacement.total_segments } }),
+      ...(current && { current }),
     };
+  }
+
+  #regeneration(row: JobRow): NonNullable<AudioJobDto['regeneration']> {
+    const parsed = JSON.parse(row.regeneration_json!) as AudioJobRegeneration;
+    const character_id = parsed.character_id;
+    if (character_id === undefined) return { character_id };
+    return { character_id, character_name: character_id === null ? '旁白'
+      : this.#cast.getAdmin(row.book_id).characters.find(({ id }) => id === character_id)?.name ?? null };
+  }
+
+  /** Read-only. The cursor names the next line; the replacement path and the plain path keep it differently. */
+  #current(row: JobRow, replacement: ReplacementRow | undefined): AudioJobCurrent | undefined {
+    let ordinal: number;
+    let segment: Pick<SegmentRow, 'position' | 'source' | 'start' | 'end' | 'character_id'> | undefined;
+    let roleId: string | null | undefined;
+    // Whole-book regeneration has no target character; its replacement rows still carry one speaking role per chapter.
+    const wholeBook = row.regeneration_json !== null && (JSON.parse(row.regeneration_json) as AudioJobRegeneration).character_id === undefined;
+    if (replacement) {
+      ordinal = replacement.ordinal;
+      roleId = wholeBook ? undefined : parseRoleKey(replacement.role_key);
+      const position = Number(replacement.next_position);
+      segment = this.#db.prepare(`SELECT position, source, start, end, character_id FROM audio_job_segments
+        WHERE job_id = ? AND ordinal = ? AND position = ?`).get(row.id, ordinal, position) as SegmentRow | undefined;
+    } else {
+      ordinal = this.#db.prepare(`SELECT min(ordinal) AS ordinal FROM audio_job_chapters
+        WHERE job_id = ? AND completed = 0`).get(row.id)?.ordinal as number | null ?? 0;
+      if (!ordinal) return undefined;
+      segment = this.#pendingSegment(row.id, ordinal);
+      const regeneration = row.regeneration_json ? JSON.parse(row.regeneration_json) as AudioJobRegeneration : undefined;
+      roleId = regeneration?.character_id;
+    }
+    if (!segment) return undefined;
+    // Role jobs only own their role's lines; count progress against what this job will actually produce.
+    // The replacement path marks a line complete before committing its cursor, so count from the cursor there.
+    const scope = roleId === undefined ? '' : ' AND character_id IS ?';
+    const scopeArgs = roleId === undefined ? [] : [roleId];
+    const total = Number(this.#db.prepare(`SELECT count(*) AS count FROM audio_job_segments
+      WHERE job_id = ? AND ordinal = ?${scope}`).get(row.id, ordinal, ...scopeArgs)?.count ?? 0);
+    const remaining = replacement ? Math.max(0, total - Number(replacement.cursor))
+      : Number(this.#db.prepare(`SELECT count(*) AS count FROM audio_job_segments
+        WHERE job_id = ? AND ordinal = ? AND completed = 0${scope}`).get(row.id, ordinal, ...scopeArgs)?.count ?? 0);
+    const chapter = getChapter(this.#db, row.book_id, ordinal);
+    if (!chapter) return undefined;
+    const body = segment.source === 'heading' ? chapter.title : chapter.text;
+    const name = roleId === undefined ? null : roleId === null ? '旁白'
+      : this.#cast.getAdmin(row.book_id).characters.find(({ id }) => id === roleId)?.name ?? null;
+    return { character_id: roleId, character_name: name, chapter_ordinal: ordinal,
+      chapter_title: adminChapterTitle(chapter.title, ordinal), position: segment.position, source: segment.source,
+      text: body.slice(segment.start, segment.end).trim(), chapter_segments_remaining: remaining, chapter_segments_total: total };
   }
 
   #admin(userId: string): User {

@@ -56,4 +56,5 @@ export const taskStyles = `
     .pbs-task-page .pbs-task-buttons .pbs-admin-button {font-size:13px; padding-inline:1px; gap:2px}
     .pbs-task-page .pbs-task-buttons svg {width:12px}
   }
+  .pbs-task-page .pbs-task-quote {margin:6px 0 0; padding:8px 12px; border-left:3px solid var(--admin-line); background:var(--admin-subtle); border-radius:0 8px 8px 0; white-space:pre-wrap; overflow-wrap:anywhere; line-height:1.6 }
 `;

@@ -570,6 +570,20 @@ components:
         completed_segments: { $ref: '#/components/schemas/AudioNonnegativeInteger' }
         total_segments: { $ref: '#/components/schemas/AudioNonnegativeInteger' }
       description: 尚未發布的音色／錄音替換進度
+    AudioJobCurrent:
+      type: object
+      description: 僅 running 時提供，描述工作執行緒此刻正在合成的角色、章節與台詞
+      required: [character_name, chapter_ordinal, chapter_title, position, source, text, chapter_segments_remaining, chapter_segments_total]
+      properties:
+        character_id: { type: [string, 'null'], description: null 表示旁白，省略表示不針對單一角色 }
+        character_name: { type: [string, 'null'], description: 角色名稱，旁白為「旁白」，無法解析時為 null }
+        chapter_ordinal: { $ref: '#/components/schemas/AudioPositiveSafeInteger' }
+        chapter_title: { type: string, description: 依管理介面規則補齊的章節標題 }
+        position: { $ref: '#/components/schemas/AudioNonnegativeInteger' }
+        source: { type: string, enum: [text, heading] }
+        text: { type: string, description: 正在合成的台詞原文 }
+        chapter_segments_remaining: { $ref: '#/components/schemas/AudioPositiveSafeInteger', description: 本章尚待合成的片段數，含當前片段 }
+        chapter_segments_total: { $ref: '#/components/schemas/AudioPositiveSafeInteger' }
     AudioJob:
       type: object
       required: [id, book_id, content_version, analysis_revision_id, cast_revision_id, format, selection, status, error, retry_at, created_at, updated_at, finished_at, actions, progress]
@@ -605,6 +619,7 @@ components:
           description: 原有重生成任務才提供
         diff_id: { type: string, description: 由朗讀計劃差異建立的任務才提供 }
         replacement: { $ref: '#/components/schemas/AudioJobReplacement' }
+        current: { $ref: '#/components/schemas/AudioJobCurrent' }
         progress: { $ref: '#/components/schemas/AudioJobProgress' }
       dependentRequired:
         retry_count: [max_retries]

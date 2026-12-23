@@ -43,22 +43,36 @@ function RetryInfo({ count, limit }: { count?: number; limit?: number }) {
     <dd style={{ gridColumn: '1 / -1' }}>{limit && limit > 0 ? `自动重试 ${count} / ${limit} 次` : `已重试 ${count} 次`}</dd></>;
 }
 
+function CurrentSegment({ current, roleId }: { current: NonNullable<AudioJob['current']>; roleId?: string | null }) {
+  // Whole-range jobs synthesize whichever role speaks the line; role jobs always show the one role.
+  const who = roleId !== undefined ? current.character_name ?? '旁白' : current.character_name ?? '多角色';
+  const index = current.chapter_segments_total - current.chapter_segments_remaining + 1;
+  return <div className='pbs-admin-inset pbs-admin-stack' aria-label='正在合成' aria-live='polite'>
+    <div className='pbs-admin-actions'><strong>正在合成</strong>
+      <span>{who} · {current.chapter_title} · 第 {index} / {current.chapter_segments_total} 句</span></div>
+    <blockquote className='pbs-task-quote'>{current.text}</blockquote>
+  </div>;
+}
+
 function AudioDetail({ api, book, job, disabled, refresh }: {
   api: PrivateBookshelfApi; book?: AdminBook; job: AudioJob; disabled: boolean; refresh: () => Promise<void>;
 }) {
-  const { current, source, range, labels, sparse } = useAudioRange(api, book, job);
+  const { current: range, source, range: rangeLabel, labels, sparse } = useAudioRange(api, book, job);
   const status = job.error === 'cast_superseded' ? 'superseded' : job.status;
   const uncertain = status === 'failed' && uncertainErrors.includes(job.error ?? '');
   const { chapters_completed, chapters_total, segments_completed, segments_total } = job.progress;
   const replacement = job.replacement;
   const segments = replacement?.completed_segments ?? segments_completed;
   const total = replacement?.total_segments ?? segments_total;
+  const roleId = job.regeneration ? job.regeneration.character_id : undefined;
+  const roleName = job.regeneration?.character_name ?? job.current?.character_name ?? null;
+  const live = job.current;
   return <TaskDetail name={audioJobName(job)} title={book?.title ?? '书籍已不可用'} kind='语音' status={status}
-    progress={{ completed: chapters_completed, total: chapters_total }} range={range} reason={taskReason(job.error, true)}
+    progress={{ completed: chapters_completed, total: chapters_total }} range={rangeLabel} reason={taskReason(job.error, true)}
     retryAt={job.retry_at} uncertain={uncertain} disabled={disabled} refresh={refresh}
-    note={!current ? '原章节已不可用，仅可查看任务记录。' : undefined}
-    actions={current && status !== 'superseded' ? job.actions : []} act={(action) => api.adminAudioJobAction(job.id, action)}
-    source={current && <>
+    note={!range ? '原章节已不可用，仅可查看任务记录。' : live ? `正在合成 ${roleName ?? ''} · ${live.chapter_title}` : undefined}
+    actions={range && status !== 'superseded' ? job.actions : []} act={(action) => api.adminAudioJobAction(job.id, action)}
+    source={range && <>
       {source && <TaskDestination icon={<ListChecks size={16} />} name='查看源章节' href={chapterHref(job.book_id, source)}>
         {book?.title} · {chapterTitle(labels.titles, source)}
       </TaskDestination>}
@@ -70,6 +84,8 @@ function AudioDetail({ api, book, job, disabled, refresh }: {
       </div>
     </>}>
     {!sparse && segments > 0 && total > 0 && status !== 'ready' && <><dt>{replacement ? '换声进度' : '已录片段'}</dt><dd>{segments} / {total} 段</dd></>}
+    {roleId !== undefined && <><dt>重录角色</dt><dd>{roleName ?? (roleId === null ? '旁白' : '该角色')}</dd></>}
+    {live && range && <CurrentSegment current={live} roleId={roleId} />}
     <RetryInfo count={job.retry_count} limit={job.max_retries} />
   </TaskDetail>;
 }
