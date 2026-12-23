@@ -1,5 +1,6 @@
 import { readerCharacterId } from '../analysis/reader-character-id.ts';
 import type { AiCandidate } from '../analysis/ai-jobs.ts';
+import type { BriefApiStatus, CharacterBrief } from '../analysis/character-briefs.ts';
 import { withReadTransaction } from '../db.ts';
 import type { BookCastAssignment } from '../tts/book-cast.ts';
 import { withReaderBook } from './book-access.ts';
@@ -32,6 +33,8 @@ export function buildCharactersView(input: {
   candidate: AiCandidate;
   assignments: BookCastAssignment[];
   publicVoiceIds: Set<string>;
+  brief?: { status: BriefApiStatus; brief: CharacterBrief | null;
+    analysisIncomplete: boolean; updatedAt: string | null };
 }) {
   const { bookId, chapter, candidate, ordinals, publicVoiceIds } = input;
   const voices = new Map(input.assignments.map(({ character_id, voice_id }) => [character_id, voice_id]));
@@ -66,27 +69,41 @@ export function buildCharactersView(input: {
     .sort((a, b) => b.count - a.count || a.character.name.localeCompare(b.character.name, 'zh'));
   const selected = chapter === null ? ranked : ranked.slice(0, chapterLimit);
 
+  const briefById = new Map((input.brief?.brief?.characters ?? [])
+    .map((item) => [item.character_id, item]));
   const characters = selected.map(({ character, first, count, total }) => {
     const { id, name, aliases, gender } = character;
     const voice = voices.get(id) ?? null;
+    const brief = briefById.get(id);
     return {
       id: readerCharacterId(bookId, id),
       name, aliases, gender: gender === 'male' || gender === 'female' || gender === 'other' ? gender : null,
-      tier: null, identity: null, intro: null, first_chapter: first,
+      tier: brief?.tier ?? null, identity: brief?.identity ?? null, intro: brief?.intro ?? null,
+      first_chapter: first,
       dialogue_count: count, total_dialogue_count: total,
       has_voice: voice !== null, voice_id: voice !== null && publicVoiceIds.has(voice) ? voice : null,
     };
   });
   const ids = new Map(selected.map((item, index) => [item.character.id, characters[index]!.id]));
+  // Semantic brief relations and co-occurrence edges are never mixed: a
+  // ready brief's relations (mapped to public ids, chapter view keeps the
+  // subset with both ends present) replace the co-occurrence fallback.
+  const semantic = (input.brief?.brief?.relations ?? []).flatMap(({ from_id, to_id, label }) => {
+    const from = ids.get(from_id); const to = ids.get(to_id);
+    return from && to ? [{ from_id: from, to_id: to, label }] : [];
+  });
   return {
-    view: chapter === null ? 'book' : 'chapter', chapter, brief_status: 'pending',
-    characters, relations: sharedDialogue(speakers, ids),
+    view: chapter === null ? 'book' : 'chapter', chapter,
+    brief_status: input.brief?.status ?? 'not_triggered',
+    analysis_incomplete: input.brief?.analysisIncomplete ?? true,
+    brief_updated_at: input.brief?.updatedAt ?? null,
+    characters, relations: semantic.length ? semantic : sharedDialogue(speakers, ids),
     cast: { total: characters.length, voiced: characters.filter((item) => item.has_voice).length },
   };
 }
 
 export function routeBookCharacters(ctx: Ctx, bookId: string) {
-  const result = withReaderBook(ctx, bookId, withReadTransaction, () => {
+  const result = withReaderBook(ctx, bookId, withReadTransaction, (_user, book) => {
     const values = ctx.url.searchParams.getAll('chapter');
     const chapter = values.length ? Number(values[0]) : null;
     if (chapter !== null && (values.length !== 1 || !/^\d+$/.test(values[0]!) ||
@@ -107,6 +124,7 @@ export function routeBookCharacters(ctx: Ctx, bookId: string) {
       bookId, chapter, ordinals, assignments,
       candidate: analysis?.read() ?? { characters: [], dialogue: [] },
       publicVoiceIds: new Set(assignments.length ? ctx.ttsSettings.publicVoices().map((voice) => voice.id) : []),
+      brief: ctx.characterBriefs.get(book),
     });
   });
   json(ctx.res, 200, result);

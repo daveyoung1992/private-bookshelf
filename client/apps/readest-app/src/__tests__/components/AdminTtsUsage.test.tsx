@@ -178,6 +178,18 @@ test('shows a removed plugin without inventing a legacy operation and clears TTS
   expect(screen.getByText('sample-retired')).toBeTruthy();
 });
 
+test('labels and filters character brief calls and shows the label in details', async () => {
+  const brief = { ...analysis, id: 'request:102', source: 'character_brief' as const,
+    job_id: null, chapter_id: null, calls: 1, granularity: 'call' as const };
+  const methods = setup('#tts-usage/calls', brief);
+  await screen.findByText('共 6 次调用');
+  select('来源', 'value:character_brief');
+  fireEvent.click(await link('model/one · 人物简报 · 成功'));
+  expect(Object.fromEntries(methods.adminAiUsageCalls.mock.calls.at(-1)![0])).toEqual({ month, limit: '25', source: 'character_brief' });
+  await screen.findByText('调用详情');
+  expect(screen.getByText('人物简报')).toBeTruthy();
+});
+
 test('filters plugin calls by host metadata, paginates AI calls and displays the recorded origin', async () => {
   const plugin = { ...analysis, id: 'request:101', source: 'plugin' as const, plugin_id: 'sample-alpha',
     operation: 'POST translate', job_id: null, book_id: null, chapter_id: null, calls: 1, granularity: 'call' as const };

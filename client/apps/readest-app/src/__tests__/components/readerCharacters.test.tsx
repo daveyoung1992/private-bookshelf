@@ -18,7 +18,8 @@ function props() {
 }
 function data(chapter: number | null = null): BookCharacters {
   return {
-    view: chapter === null ? 'book' : 'chapter', chapter, brief_status: 'pending',
+    view: chapter === null ? 'book' : 'chapter', chapter, brief_status: 'not_triggered',
+    analysis_incomplete: true, brief_updated_at: null,
     characters: ['小青', '周伯'].map((name, index) => ({
       name, id: String(index), aliases: [], gender: null, tier: null, identity: null, intro: null,
       first_chapter: 1, dialogue_count: 2, total_dialogue_count: 3, has_voice: false, voice_id: null,

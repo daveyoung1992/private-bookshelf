@@ -11,6 +11,7 @@
 | `GET /api/books/{bookId}` | 詳情；header `X-PBS-Content-Version` |
 | `GET /api/books/{bookId}/chapters` | 章節摘要 |
 | `GET /api/books/{bookId}/chapters/{ordinal}` | 單章全文；可帶 `content_version` 校驗（不符 409） |
+| `GET /api/books/{bookId}/characters` | 人物與關係；`?chapter={ordinal}` 為章節視圖 |
 | `GET /api/books/{bookId}/cover` | 封面 bytes |
 | `GET /api/books/{bookId}/file` | EPUB bytes；header 帶 SHA256 與內容版本；不可用 422 |
 | `POST /api/books/{bookId}/speech-plan` | 單人聲計劃，請求欄位採白名單 |
@@ -24,6 +25,22 @@
 | `GET /api/me/books/{bookId}/resume` | 續讀位置 |
 | `GET/PUT /api/me/books/{bookId}/progress` | 閱讀進度 |
 | `GET/PUT /api/me/books/{bookId}/reader-state` | 讀取或更新 reader state，更新 `bookmarks` 時須帶 `content_version` |
+
+## 人物與關係
+
+`GET /api/books/{bookId}/characters` 回全書重要人物關係；帶 `?chapter={ordinal}`
+回該章重要人物關係（逐章對白推導）。人物頁是用戶主動進入的入口，默認界面不
+推送，接口不設進度門檻。`brief_status` 為 `ready`（已產出正式簡介）/
+`not_triggered`（未觸發或簡介已過期）/`pending`（產出中）/`failed`（產出失敗）；
+`analysis_incomplete` 為 `true` 表示分析未全部完成、尚不可產出；
+`brief_updated_at` 在 `ready` 時為生成完成時間，在 `pending`/`failed` 時為狀態
+更新時間（不是已生成時間），`not_triggered` 時為 `null`。簡介只由管理員明確
+觸發、且分析全部章節完成後產出，本接口不觸發產出，部分分析時一律降級。
+未 ready 時 `tier`/`identity`/`intro` 為 `null`，關係邊為「同章对白」共現
+fallback；ready 時只回語義關係邊（章節視圖取子集，子集為空時回共現 fallback），
+兩者不混列。人物 `id` 為公開人物 id，與臨時換聲共用，不回內部角色 id。
+`voice_id` 只暴露公開目錄 id，隱藏群組目標回 `null` 且 `has_voice` 為 `true`。
+`chapter` 非單一正整數回 `400 invalid_chapter`，章節不存在回 `404`。
 
 ## 共用配音的播放請求
 

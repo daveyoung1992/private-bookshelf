@@ -28,7 +28,8 @@ test('character reads gate even invalid chapters, do not schedule work and honor
   assert.equal(response.status, 200);
   assert.equal(response.headers.get('cache-control'), 'no-store');
   assert.deepEqual(await response.json(), {
-    view: 'chapter', chapter: 1, brief_status: 'pending', characters: [], relations: [], cast: { total: 0, voiced: 0 },
+    view: 'chapter', chapter: 1, brief_status: 'not_triggered', analysis_incomplete: true,
+    brief_updated_at: null, characters: [], relations: [], cast: { total: 0, voiced: 0 },
   });
   assert.equal(app.db.prepare('SELECT total_changes() AS n').get()!.n, before);
   updateBook(app.db, book.id, { title: book.title, ageMin: 18 });
