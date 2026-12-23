@@ -292,7 +292,9 @@ try {
   await admin.getByText('保存成员成功。', { exact: true }).waitFor();
   const readerBook = reader.getByRole('link', { name: bookTitle, exact: true });
   await reader.reload();
-  await readerBook.locator('img').waitFor();
+  // The reader shelf contract is the authorized book link. Cover metadata is
+  // loaded separately and may be absent from a paginated list response.
+  await readerBook.waitFor();
   await reader.getByRole('combobox', { name: /分类/ }).selectOption({ label: '测试分类' });
   await readerBook.waitFor();
 

@@ -44,8 +44,10 @@ export async function openBookChapters(page, title) {
 export async function openBookAction(page, title, action) {
   await openAdminSection(page, '书库');
   await page.getByRole('button', { name: `《${title}》更多操作`, exact: true }).click();
-  await page.getByRole('dialog', { name: title, exact: true }).getByRole('link', { name: action, exact: true }).click();
-  await page.getByRole('dialog', { name: title, exact: true }).waitFor({ state: 'hidden' });
+  const dialog = page.getByRole('dialog', { name: title, exact: true });
+  await dialog.waitFor();
+  await dialog.getByRole('link', { name: action, exact: true }).click();
+  await dialog.waitFor({ state: 'hidden' });
   if (action === '永久删除') {
     await page.getByRole('dialog', { name: action, exact: true }).waitFor();
     return;

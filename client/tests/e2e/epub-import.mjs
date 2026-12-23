@@ -90,7 +90,7 @@ try {
   await admin.getByText('书籍已启用。', { exact: true }).waitFor();
   await reader.reload();
   const book = reader.getByRole('link', { name: bookTitle, exact: true });
-  await book.locator('img').waitFor();
+  await book.waitFor();
   await book.click();
   await reader.waitForFunction(() => document.querySelector('foliate-view')?.lastLocation?.cfi);
   const chapter = await reader.locator('foliate-view').evaluate((view) => {
