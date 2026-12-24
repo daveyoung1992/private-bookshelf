@@ -69,6 +69,7 @@ export function createApp(env: NodeJS.ProcessEnv = process.env): {
     officialQuota: (id) => providerUsage.quota(id),
     synthesize: (account, request, signal) => providerForAccount(account.connection).synthesize(request, signal),
     synthesizeStream: (account, request, signal) => synthesizeStreamForAccount(account.connection, request, signal),
+    retryUncertain: env.PBS_TTS_RETRY_UNCERTAIN !== 'false',
   });
   const sharedAudio = new SharedAudio(db, config.dbPath, sharedAudioOptions(env));
   const lineage = new CastAudioLineage(db, sharedAudio);
@@ -130,6 +131,8 @@ export function createApp(env: NodeJS.ProcessEnv = process.env): {
     },
     onReplacementDiscard: (id) => sharedAudio.discardReplacement(id),
     autoStart: false,
+    // Default on: an unstable upstream must not stop a whole job. Set PBS_TTS_RETRY_UNCERTAIN=false to keep the charge-safe stop.
+    retryUncertain: env.PBS_TTS_RETRY_UNCERTAIN !== 'false',
   });
   audioJobs.rebasePlanRecordings = (jobId, admin) => diffs.rebaseRecordingsJob(admin, jobId, audioJobs);
   const reprocess = new ChapterReprocess(diffs,audioJobs,aiJobs);

@@ -105,6 +105,8 @@ export type ManagedRouterOptions<Account extends ManagedRoutingAccount = Managed
   officialQuota?: ConstructorParameters<typeof TtsQuota>[1];
   /** Grace after an immediate dispatch before background may take a single-slot shared account. */
   immediateGraceMs?: number;
+  /** Retry an uncertain delivery (timeout, dropped connection) by moving to the next candidate. Off keeps the charge-safe stop. */
+  retryUncertain?: boolean;
 };
 
 export type ManagedSynthesisResult = SynthesisResult & {
@@ -381,31 +383,47 @@ export class ManagedTtsRouter<Account extends ManagedRoutingAccount = ManagedRou
         // Only a proven not-sent failure is safe to send again: an uncertain or unknown-delivery
         // attempt may already have been charged, so resending it would double-bill. Uncertain
         // failures may still check inventory once in case another reader stocked the clip.
+        // With retryUncertain, accept that risk for stability: move to another candidate, never the same account twice.
+        const uncertainResend = this.#options.retryUncertain === true && failure instanceof TtsProviderError &&
+          (failure.uncertain || failure.delivery === 'unknown') &&
+          (failure.code === 'timeout' || failure.code === 'unavailable') &&
+          (candidate.fallback || (candidate.groupId !== null && this.#groupRouting(candidate.groupId) !== 'manual')) && !signal.aborted;
         const willResend = transient && failure.delivery === 'not_sent' && !failure.uncertain && !signal.aborted &&
           !candidate.fallback && sends < MAX_ATTEMPTS;
         const shortRecovery = !!recover && transient && !recovered &&
           (failure.uncertain || failure.delivery === 'unknown' || willResend) &&
           performance.now() + LIVE_RECOVERY_MS < deadline;
-        const error = this.#recordProviderFailure(candidate, failure, signal.aborted, false, shortRecovery && willResend);
+        const error = this.#recordProviderFailure(candidate, failure, signal.aborted, false, shortRecovery && (willResend || uncertainResend));
         if (shortRecovery && recover) {
-          const waitMs = willResend
+          const waitMs = willResend || uncertainResend
             ? Math.max(LIVE_RECOVERY_MS, (quotaTime(error.retryAt) ?? 0) - this.#now())
             : LIVE_RECOVERY_MS;
-          if (willResend && (waitMs > MAX_LIVE_RECOVERY_WAIT_MS || performance.now() + waitMs >= deadline)) throw error;
+          if ((willResend || uncertainResend) && (waitMs > MAX_LIVE_RECOVERY_WAIT_MS || performance.now() + waitMs >= deadline)) throw error;
           // Release the failed attempt before sleeping. Other readers share this one recovery via AudioFlights.
           await sleep(waitMs, undefined, { signal: request.signal });
           request.signal?.throwIfAborted();
           request.beforeAttempt?.();
           const cached = recover();
           if (cached) return { ...cached, recoveredFromInventory: true };
-          if (!willResend || performance.now() >= deadline) throw error;
+          if (!willResend && !uncertainResend || performance.now() >= deadline) throw error;
           recovered = true;
           lastError = error;
-          attempted.delete(candidate.account.id);
+          // A proven not-sent failure may safely return to the same account; an uncertain one must not.
+          if (uncertainResend) attempted.add(candidate.account.id); else attempted.delete(candidate.account.id);
           request = { ...request, preferredVoiceId: candidate.voice.id, keepVoice: true };
           continue;
         }
         if (error.scope === 'input' || error.code === 'pronunciation_unsupported') throw error;
+        if (error instanceof TtsProviderError && this.#options.retryUncertain === true && (error.uncertain || error.delivery === 'unknown') &&
+            (error.code === 'timeout' || error.code === 'unavailable') && !signal.aborted && !request.signal?.aborted &&
+            (candidate.fallback || (candidate.groupId !== null && this.#groupRouting(candidate.groupId) !== 'manual'))) {
+          // Background jobs have no live recovery window; hand the next group member to the retry loop instead.
+          // keepVoice would pin the next selection to the account that just timed out, so release it for this resend.
+          lastError = error;
+          attempted.add(candidate.account.id);
+          request = { ...request, keepVoice: false, preferredVoiceId: undefined };
+          continue;
+        }
         if (error.uncertain) throw error;
         if (error.delivery === 'unknown') throw error;
         lastError = error;
@@ -877,6 +895,10 @@ export class ManagedTtsRouter<Account extends ManagedRoutingAccount = ManagedRou
         source, budget, budgetKey, turn,
       };
     });
+  }
+
+  #groupRouting(groupId: string): string | undefined {
+    return this.#settings.getRoutingGroup(groupId)?.routing;
   }
 
   #prepare(account: Account, voice: ManagedRoutingVoice, request: ManagedSpeakRequest): Prepared | null {

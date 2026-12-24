@@ -215,6 +215,8 @@ export type AudioJobOptions = {
   regeneration?: Pick<SharedAudio, 'beginRegeneration' | 'cachedChapterKeys' | 'regenerationVoice'
     | 'commitRegeneration' | 'discardReplacement'>;
   autoStart?: boolean;
+  /** Retry an uncertain delivery (timeout, dropped connection) with backoff instead of failing. Off keeps the charge-safe stop. */
+  retryUncertain?: boolean;
 };
 
 type JobRow = BookCastSharedToken & {
@@ -1934,7 +1936,14 @@ export class AudioJobs {
       }
       // An in-flight pause must not turn a possibly charged send into a resumable task.
       if (error instanceof TtsProviderError && (error.uncertain || error.delivery === 'unknown')) {
-        this.#finish(id, 'failed', error.code);
+        // With retryUncertain the site accepts a possible double charge for stability: back off and send again.
+        // A user pause surfaces as attempt_interrupted before this branch, so it still stops the job.
+        const retryable = this.#options.retryUncertain === true && (error.code === 'timeout' || error.code === 'unavailable');
+        if (!retryable) {
+          this.#finish(id, 'failed', error.code);
+          return;
+        }
+        this.#retryFailure(job, error.code, { code: error.code, kind: 'retry' });
         return;
       }
       if (job.attempt_started && this.#stopUncertainJobs('j.id = ?', id)) return;

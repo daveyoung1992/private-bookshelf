@@ -52,10 +52,12 @@ function fixture(t: TestContext, ids = ['a', 'b'], dbPath = ':memory:') {
   const makeRouter = (
     onSynthesize?: ManagedRouterOptions<ManagedRoutingAccount>['synthesize'], connection = db,
     synthesizeStream?: ManagedRouterOptions<ManagedRoutingAccount>['synthesizeStream'],
+    extra: Partial<ManagedRouterOptions<ManagedRoutingAccount>> = {},
   ) => (
     new ManagedTtsRouter(connection, settings, {
       now: () => clock.now,
       synthesizeStream,
+      ...extra,
       async synthesize(account, input, signal) {
         calls.push(input.voice.id);
         return onSynthesize ? onSynthesize(account, input, signal) : audio;
@@ -1550,4 +1552,46 @@ test('single-slot accounts keep a bounded immediate grace window before backgrou
   f.clock.now += 1;
   assert.equal((await router.speak(background)).accountId, 'a');
   assert.equal(f.calls.length, 3);
+});
+
+test('retryUncertain moves an uncertain timeout to the next group member instead of failing', { timeout: 5000 }, async (t) => {
+  const f = fixture(t);
+  const router = f.makeRouter(async (account) => {
+    if (account.id === 'a') throw new TtsProviderError('timeout', { uncertain: true, delivery: 'unknown', scope: 'network' });
+    return audio;
+  }, f.db, undefined, { retryUncertain: true });
+  const result = await router.speak({ ...request, background: true });
+  assert.equal(result.actualVoiceId, 'voice-b');
+  assert.deepEqual(f.calls, ['voice-a', 'voice-b'], 'the uncertain account is not retried; the next member is used');
+  assert.deepEqual(router.listUsage().attempts.map(({ status, error }) => [status, error]).reverse(), [['uncertain', 'timeout'], ['succeeded', null]]);
+});
+
+test('retryUncertain off keeps the uncertain stop so no second charge can happen', { timeout: 5000 }, async (t) => {
+  const f = fixture(t);
+  const router = f.makeRouter(async (account) => {
+    throw new TtsProviderError('timeout', { uncertain: true, delivery: 'unknown', scope: 'network' });
+  }, f.db, undefined, { retryUncertain: false });
+  await assert.rejects(router.speak({ ...request, background: true }), providerCode('timeout'));
+  assert.deepEqual(f.calls, ['voice-a'], 'no fallback after an uncertain send');
+});
+
+test('retryUncertain still never retries a non-transient uncertain failure', { timeout: 5000 }, async (t) => {
+  const f = fixture(t);
+  const router = f.makeRouter(async () => {
+    throw new TtsProviderError('invalid_output', { uncertain: true, detail: 'riff_size' });
+  }, f.db, undefined, { retryUncertain: true });
+  await assert.rejects(router.speak({ ...request, background: true }), providerCode('invalid_output'));
+  assert.deepEqual(f.calls, ['voice-a']);
+});
+
+test('retryUncertain never retries after the caller signal aborted', { timeout: 5000 }, async (t) => {
+  const f = fixture(t);
+  const caller = new AbortController();
+  const router = f.makeRouter(async (_account, _input, signal) => {
+    caller.abort(new Error('paused'));
+    signal?.throwIfAborted();
+    throw new TtsProviderError('timeout', { uncertain: true, delivery: 'unknown', scope: 'network' });
+  }, f.db, undefined, { retryUncertain: true });
+  await assert.rejects(router.speak({ ...request, background: true, signal: caller.signal }));
+  assert.deepEqual(f.calls, ['voice-a']);
 });

@@ -82,17 +82,17 @@ function queue(t: TestContext, f: ReturnType<typeof open>, options: Partial<Audi
   return jobs;
 }
 
-async function until(condition: () => boolean) {
-  for (let i = 0; i < 200; i++) {
+async function until(condition: () => boolean, timeoutMs = 2_000) {
+  for (let i = 0; i < timeoutMs / 10; i++) {
     if (condition()) return;
     await delay(10);
   }
   assert.fail('worker did not reach the expected state');
 }
 
-async function status(jobs: AudioJobs, id: string, expected: AudioJobStatus) {
+async function status(jobs: AudioJobs, id: string, expected: AudioJobStatus, timeoutMs = 2_000) {
   try {
-    await until(() => jobs.get(id)?.status === expected);
+    await until(() => jobs.get(id)?.status === expected, timeoutMs);
   } catch {
     assert.fail(`Expected ${expected}, received ${JSON.stringify(jobs.get(id))}`);
   }
@@ -1896,4 +1896,50 @@ test('a job waits while another attempt owns its target and can be canceled duri
   await status(jobs, next.id, 'ready');
   assert.deepEqual(sent, ['Chapter two', 'Another chapter.']);
   assert.equal(jobs.get(id)?.status, 'canceled');
+});
+
+test('retryUncertain backs off and resends an uncertain timeout instead of failing the job', async (t) => {
+  const f = await fixture(t);
+  const { admin, book } = f;
+  const sends: string[] = [];
+  let failFirst = true;
+  const jobs = queue(t, f, { retryUncertain: true, render: async request => {
+    request.beforeAttempt();
+    sends.push(request.text);
+    if (failFirst) {
+      failFirst = false;
+      throw new TtsProviderError('timeout', { uncertain: true, delivery: 'unknown', scope: 'network' });
+    }
+    const actualVoiceId = request.role ?? 'narrator';
+    request.beforeCommit(actualVoiceId);
+    return { actualVoiceId };
+  } });
+  const job = jobs.create(admin, { book_id: book.id, selection: { kind: 'range', start: 1, end: 1 } });
+  jobs.startScheduler();
+  // The first send times out uncertainly. The job backs off (retry_at set, error kept) and then resends the same line.
+  await until(() => jobs.get(job.id)?.retry_at !== null);
+  const waiting = jobs.get(job.id)!;
+  assert.equal(waiting.status, 'waiting');
+  assert.equal(waiting.error, 'timeout');
+  assert.equal(waiting.retry_count, 1);
+  // The first backoff is 15 s; wait past it for the resend to succeed.
+  const done = await status(jobs, job.id, 'ready', 25_000);
+  assert.equal(sends.length, 8, 'one uncertain send, then the same line resent and the chapter completed');
+  assert.equal(sends[0], sends[1], 'the same line is resent, not skipped');
+});
+
+test('retryUncertain off keeps the charge-safe stop on an uncertain timeout', async (t) => {
+  const f = await fixture(t);
+  const { admin, book } = f;
+  const sends: string[] = [];
+  const jobs = queue(t, f, { retryUncertain: false, render: async request => {
+    request.beforeAttempt();
+    sends.push(request.text);
+    throw new TtsProviderError('timeout', { uncertain: true, delivery: 'unknown', scope: 'network' });
+  } });
+  const job = jobs.create(admin, { book_id: book.id, selection: { kind: 'range', start: 1, end: 1 } });
+  jobs.startScheduler();
+  const failed = await status(jobs, job.id, 'failed');
+  assert.equal(failed.error, 'timeout');
+  assert.equal(sends.length, 1);
 });
