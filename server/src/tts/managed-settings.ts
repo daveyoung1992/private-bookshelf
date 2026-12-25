@@ -31,6 +31,10 @@ const CONTROL_CHARACTERS = /[\x00-\x1f\x7f]/;
 const MAX_ACCOUNTS_FILE_BYTES = 4 * 1024 * 1024;
 const ACCOUNT_FIELDS = ["label", "local", "base_url", "region", "model", "model_label", "max_parallel",
   "billing", "free", "background_reserve_chars", "max_rendered_chars", "max_request_bytes", "speech_meters"] as const;
+// Removed account fields that may still appear in pre-upgrade deployment catalogs and stored
+// overlays. They are ignored (and stripped) on load so upgrading does not fail; the admin API
+// keeps rejecting them like any other unexpected field.
+const LEGACY_ACCOUNT_FIELDS = ["allow_storage"] as const;
 const VOICE_FIELDS = ["label", "language", "gender", "provider_voice_id", "visibility", "pronunciation"] as const;
 export const MANAGED_TTS_PROVIDERS = ['qwen', 'azure', 'mock', 'fish', 'speechify'] as const;
 
@@ -456,7 +460,8 @@ function loadAccounts(env: NodeJS.ProcessEnv, store?: ProviderConfigStore): Map<
   const voiceIds = new Set<string>();
   for (const [index, entry] of catalog.entries()) {
     const path = `[${index}]`;
-    const input = fields(entry, ["id", "provider", "api_key_env", "quota_file", "voices", ...ACCOUNT_FIELDS], path, configError);
+    const { allow_storage: _legacyAllowStorage, ...input } = fields(entry,
+      ["id", "provider", "api_key_env", "quota_file", "voices", ...ACCOUNT_FIELDS, ...LEGACY_ACCOUNT_FIELDS], path, configError);
     const id = deploymentId(input.id, `${path}.id`, configError);
     if (accounts.has(id)) configError(`${path}.id must be unique`);
     const provider = choice(input.provider, MANAGED_TTS_PROVIDERS, `${path}.provider`, configError);
@@ -767,7 +772,8 @@ export class ManagedTtsSettings implements ManagedRoutingSettings<TtsRouterAccou
       const value = fields(config, ["created", "provider", "patch"], path, storedConfigError);
       const created = flag(value.created, `${path}.created`, storedConfigError);
       const provider = choice(value.provider, MANAGED_TTS_PROVIDERS, `${path}.provider`, storedConfigError);
-      const patch = fields(value.patch, ACCOUNT_FIELDS, `${path}.patch`, storedConfigError);
+      const { allow_storage: _legacyAllowStorage, ...patch } = fields(value.patch,
+        [...ACCOUNT_FIELDS, ...LEGACY_ACCOUNT_FIELDS], `${path}.patch`, storedConfigError);
       overlays.set(id, { created, provider, patch });
       const catalogAccount = this.#catalogAccounts.get(id);
       if (!created && !catalogAccount) continue;
