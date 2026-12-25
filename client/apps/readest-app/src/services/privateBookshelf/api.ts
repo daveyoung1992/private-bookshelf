@@ -70,6 +70,7 @@ export class PrivateBookshelfApi {
   declare getChapterReprocess: AdminTasksApi['getChapterReprocess'];
   declare previewChapterReprocess: AdminTasksApi['previewChapterReprocess'];
   declare startChapterReprocess: AdminTasksApi['startChapterReprocess'];
+  declare cancelChapterReprocess: AdminTasksApi['cancelChapterReprocess'];
   declare adminTaskBooks: AdminTasksApi['adminTaskBooks'];
   declare adminTtsUsage: AdminTasksApi['adminTtsUsage'];
   declare adminCreateTtsAccount: AdminVoicesApi['adminCreateTtsAccount'];

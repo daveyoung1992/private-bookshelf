@@ -1912,12 +1912,11 @@ test('pausing an in-flight send cannot authorize another charge on resume or res
     finish.resolve();
     const failed = await status(jobs, id, 'failed');
     assert.equal(failed.retry_at, null);
-    assert.deepEqual(failed.actions, automatic ? ['cancel'] : ['retry', 'cancel']);
+    assert.deepEqual(failed.actions, ['retry', 'cancel']);
     assert.throws(() => jobs.action(id, 'resume'), { code: 'invalid_audio_job_action' });
     jobs.close();
     const restarted = queue(t, f, options);
     if (automatic) {
-      assert.throws(() => restarted.action(id, 'retry'), { code: 'invalid_audio_job_action' });
       restarted.setInventoryPaused(book.id, false);
       restarted.ensureAutomatic(admin, book.id);
       assert.equal(inventory.list()[0]?.reason, 'failed');
@@ -1928,6 +1927,39 @@ test('pausing an in-flight send cannot authorize another charge on resume or res
     assert.equal(restarted.get(id)?.status, 'failed');
     assert.equal(sends, 1);
   });
+});
+
+test('explicitly retrying a failed automatic inventory job clears the failure and resumes synthesis', async (t) => {
+  const f = await fixture(t);
+  const { admin, book, db } = f;
+  const inventory = new AudioInventory(db, new SharedAudio(db, ':memory:', {
+    minimumFreeBytes: 0,
+    diskSpace: () => ({ capacityBytes: 100_000_000, freeBytes: 100_000_000 }),
+  }));
+  let shouldFail = true;
+  const started = Promise.withResolvers<string>();
+  const jobs = queue(t, f, {
+    inventory,
+    render: async (request) => {
+      request.beforeAttempt();
+      started.resolve(request.jobId);
+      if (shouldFail) throw new TtsProviderError('timeout', { uncertain: true });
+      request.beforeCommit('narrator');
+      return { actualVoiceId: 'narrator' };
+    },
+  });
+  jobs.ensureAutomatic(admin, book.id);
+  jobs.startScheduler();
+  const id = await started.promise;
+  const failed = await status(jobs, id, 'failed');
+  assert.deepEqual(failed.actions, ['retry', 'cancel']);
+  assert.equal(inventory.list()[0]?.reason, 'failed');
+
+  shouldFail = false;
+  const retried = jobs.action(id, 'retry');
+  assert.equal(retried.status, 'queued');
+  const ready = await status(jobs, id, 'ready');
+  assert.equal(ready.status, 'ready');
 });
 
 test('restart honors the configured policy when the latest dispatch becomes uncertain', async (t) => {

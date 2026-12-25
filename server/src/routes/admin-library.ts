@@ -113,7 +113,10 @@ export function routeChapterOperation(ctx: Ctx, method: string, encodedId: strin
     }
     if (method === 'POST') {
       const body = objectBody(ctx);
-      if (body.confirm !== true) {
+      if (body.action === 'cancel') {
+        const jobId = typeof body.job_id === 'string' && body.job_id ? body.job_id : undefined;
+        json(res, 200, ctx.reprocess.cancel(admin, id, jobId));
+      } else if (body.confirm !== true) {
         json(res,200,ctx.reprocess.preview(admin,id,body));
       } else {
         json(res,202,ctx.reprocess.start(admin,id,body,true));

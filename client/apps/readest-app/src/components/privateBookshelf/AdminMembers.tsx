@@ -30,7 +30,9 @@ const defaultAccess: AccessSettings = {
 };
 
 // The list route supplies users only. Fetch the supplemental counts via the same authenticated API.
-export function AdminMembers({ users, settings, api: suppliedApi }: { users: AdminUser[]; settings: AuthSettings; api?: PrivateBookshelfApi }) {
+export function AdminMembers({ users, settings, api: suppliedApi, initialPending = false }: {
+  users: AdminUser[]; settings: AuthSettings; api?: PrivateBookshelfApi; initialPending?: boolean;
+}) {
   const [api] = useState(() => {
     if (suppliedApi) return suppliedApi;
     const host = loadHostConfig();
@@ -68,7 +70,8 @@ export function AdminMembers({ users, settings, api: suppliedApi }: { users: Adm
   }, [api, users, retry]);
   const [search, setSearch] = useState('');
   const byId = new Map(settings.members.map((item) => [item.id, item]));
-  const [pendingOnly, setPendingOnly] = useState(false);
+  const [pendingOnly, setPendingOnly] = useState(initialPending);
+  useEffect(() => { setPendingOnly(initialPending); }, [initialPending]);
   const pending = settings.members.filter((item) => item.status === 'pending').length;
   const visible = users.filter((user) => (!pendingOnly || byId.get(user.id)?.status === 'pending') && matchesSearch(search, user.username, user.display_name));
   const trial = users.find((user) => user.role === 'member') ?? users[0];

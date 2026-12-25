@@ -6,7 +6,7 @@ import type { AudioCleanupResult, AudioInventoryItem, AudioJob, AudioJobAction, 
 export type ChapterReprocessStatus = {
   chapters?: { ordinal: number; changes: { added?: number; reassigned?: number; unresolved?: number;
     reuse?: number; replace?: number; missing?: number } | null }[];
-  id: string; status: string; start: number; end: number; mode: string; completed: number; error: string | null;
+  id: string; status: string; start: number; end: number; mode: string; force?: boolean; completed: number; error: string | null;
 };
 
 export function createAdminTasksApi(request: Request) {
@@ -98,6 +98,12 @@ export function createAdminTasksApi(request: Request) {
     }): Promise<ChapterReprocessStatus> {
       return request(`/api/admin/books/${encodeURIComponent(bookId)}/reprocess`, {
         method: 'POST', body: JSON.stringify(input), redirect: 'error',
+      });
+    },
+
+    cancelChapterReprocess(bookId: string, jobId?: string): Promise<ChapterReprocessStatus> {
+      return request(`/api/admin/books/${encodeURIComponent(bookId)}/reprocess`, {
+        method: 'POST', body: JSON.stringify({ action: 'cancel', ...(jobId ? { job_id: jobId } : {}) }), redirect: 'error',
       });
     },
 

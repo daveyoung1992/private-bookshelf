@@ -7,11 +7,21 @@ export function adminNavigation(page) {
 
 export async function openAdminSection(page, name) {
   await adminNavigation(page).getByRole('link', { name, exact: true }).click();
-  await page.getByRole('heading', { level: 1, name, exact: true }).waitFor();
+  const heading = name === '成员' ? '成员与权限' : name;
+  await page.getByRole('heading', { level: 1, name: heading, exact: true }).waitFor();
 }
 
 export async function openAdminSetting(page, name) {
-  await openAdminSection(page, '设置');
+  if (name === '成员与权限') {
+    await openAdminSection(page, '成员');
+    return;
+  }
+  if (name === '认证与安全') {
+    await openAdminSection(page, '成员');
+    await page.getByRole('main').getByRole('link', { name: '认证与安全', exact: true }).click();
+    return;
+  }
+  await openAdminSection(page, '服务');
   const paths = {
     分析模型顺序: ['分析服务', '分析模型顺序'],
     操作记录: ['运行记录', '操作审计'],
@@ -26,7 +36,7 @@ export async function openAdminSetting(page, name) {
 export async function assertAdminNavigation(page) {
   const links = adminNavigation(page).getByRole('link');
   await links.first().waitFor();
-  assert.deepEqual(await links.allTextContents(), ['书库', '任务', '音色库', '设置']);
+  assert.deepEqual(await links.allTextContents(), ['概览', '书库', '任务', '成员', '服务']);
 }
 
 export async function openBookImport(page) {
@@ -62,7 +72,8 @@ export async function openBookCast(page, title) {
 }
 
 export async function openVoiceGroups(page) {
-  await openAdminSection(page, '音色库');
+  await openAdminSection(page, '服务');
+  await page.getByRole('main').getByRole('link', { name: '音色库', exact: true }).click();
   await page.getByRole('tab', { name: '音色组', exact: true }).click();
   await page.getByRole('link', { name: '新建音色组', exact: true }).waitFor();
 }

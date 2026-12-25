@@ -54,6 +54,8 @@ try {
   });
   await adminLink.click();
   await assertAdminNavigation(admin);
+  listReads.length = 0;
+  await openAdminSection(admin, '书库');
   await admin.getByRole('list', { name: '书籍列表', exact: true }).getByRole('link').first().waitFor().catch(async error => {
     console.error('[admin] shelf reads:', listReads, 'admin content:', await admin.getByRole('main').innerText());
     throw error;

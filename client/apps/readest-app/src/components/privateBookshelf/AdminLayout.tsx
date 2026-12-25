@@ -1,6 +1,6 @@
 import {
   Activity, ChevronLeft, AudioLines, BookOpen, ChevronRight, Cloud,
-  Files, HardDrive, MicVocal, LibraryBig, ListChecks, ShieldCheck, SlidersHorizontal, Users,
+  Files, HardDrive, LayoutDashboard, MicVocal, LibraryBig, ListChecks, Server, SlidersHorizontal, Users,
 } from 'lucide-react';
 import { useLayoutEffect, useRef, useEffect, useState, type ReactNode } from 'react';
 import { AdminStyles, AdminTitle } from './AdminUi';
@@ -9,32 +9,33 @@ import type { QualityReport } from '@/services/privateBookshelf/qualityTypes';
 import { SourceLink } from './SourceLink';
 
 const sections = [
+  { id: 'overview', label: '概览', icon: LayoutDashboard, routes: ['overview'] },
   { id: 'books', label: '书库', icon: LibraryBig, routes: ['books', 'upload', 'collections', 'new-group', 'manual'] },
   { id: 'tasks', label: '任务', icon: ListChecks, routes: ['tasks', 'jobs', 'audio-jobs'] },
-  { id: 'voice-groups', label: '音色库', icon: AudioLines, routes: ['voice-groups'] },
-  { id: 'settings', label: '设置', icon: SlidersHorizontal, routes: [] },
+  { id: 'users', label: '成员', icon: Users, routes: ['users', 'new-user', 'invite', 'invitations', 'auth'] },
+  { id: 'service', label: '服务', icon: Server, routes: ['service', 'voice-groups', 'ai-providers', 'analysis-settings', 'speech', 'tts-usage', 'cleanup-profiles', 'storage', 'logs', 'playback-quality', 'audit'] },
 ];
 const shelf = '/readest/index.html';
-const settings = [
-  ['读者与内容', [
-    ['users', '成员与权限', Users, '邀请、审批、书籍分组与权限试算'],
-    ['auth', '认证与安全', ShieldCheck, '登录方式、审批设置与切换进度'],
-    ['cleanup-profiles', '清理规则', Files, '导入与维护'],
+const services = [
+  ['音色与标签', [
+    ['voice-groups', '音色库', AudioLines, '统一音色列表、音色组与标签体系'],
   ]],
-  ['服务与用量', [
+  ['模型与用量', [
     ['ai-providers', '分析服务', Cloud, '模型顺序、连接和额度'],
     ['speech', '合成供应商', MicVocal, '供应商账号、音色列表和保存许可'],
     ['tts-usage', '用量与额度', SlidersHorizontal, '分析和语音的调用明细与账期'],
   ]],
-  ['维护', [
-    ['storage', '存储空间', HardDrive, '回收与保护'], ['logs', '运行记录', Activity, '播放体验、卡顿诊断、操作审计'],
+  ['系统维护', [
+    ['cleanup-profiles', '清理规则', Files, '导入与正文清理规则'],
+    ['storage', '存储空间', HardDrive, '回收与保护'],
+    ['logs', '运行记录', Activity, '播放体验、卡顿诊断、操作审计'],
   ]],
 ] as const;
 
-export function AdminSettings() {
+export function AdminService() {
   return <div className='pbs-settings'>
-    <AdminTitle title='设置' />
-    {settings.map(([title, links]) => <section className='pbs-admin-panel' key={title}>
+    <AdminTitle title='服务' />
+    {services.map(([title, links]) => <section className='pbs-admin-panel' key={title}>
       <h2>{title}</h2>
       {links.map(([id, label, Icon, note]) => <a key={id} aria-label={label} href={`#${id}`}>
         <Icon size={19} aria-hidden /><span>{label}<small>{note}</small></span><ChevronRight size={17} aria-hidden /></a>)}
@@ -76,8 +77,9 @@ export function AdminLayout({ route, current, ready, sourceUrl, children }: {
 }) {
   const main = useRef<HTMLElement>(null);
   const positions = useRef(new Map<string, number>());
-  const section = sections.find((item) => item.routes.includes(current ?? '')) ?? sections[3]!;
-  const nestedSettings = section.id === 'settings' && route !== 'settings';
+  const section = sections.find((item) => item.routes.includes(current ?? '')) ?? sections[4]!;
+  const nestedService = section.id === 'service' && route !== 'service';
+  const nestedUsers = section.id === 'users' && route !== 'users';
   const fromLogs = current === 'audit' || current === 'playback-quality';
   const lastRoute = useRef(route);
   const selected = sections.indexOf(section);
@@ -93,8 +95,8 @@ export function AdminLayout({ route, current, ready, sourceUrl, children }: {
     const body = element.querySelector<HTMLElement>('.pbs-admin-content');
     const motion = window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches;
     if (body?.animate && prev !== route && !motion && !(prev.includes('/chapters/') && route.includes('/chapters/'))) {
-      const x = route.includes('/') || prev.includes('/') || nestedSettings || prev === 'logs' ?
-        (prev.startsWith(route + '/') || route === 'settings' || fromLogs && prev.includes('/') ? -16 : 16) : 0;
+      const x = route.includes('/') || prev.includes('/') || nestedService || nestedUsers || prev === 'logs' ?
+        (prev.startsWith(route + '/') || route === 'service' || route === 'users' || fromLogs && prev.includes('/') ? -16 : 16) : 0;
       body.animate([{opacity:0.52,transform:'translateX('+x+'px)'},{opacity:1,transform:'none'}],
         {duration:x ? 230 : 165, easing:'cubic-bezier(.22,.75,.28,1)'});
     }
@@ -104,7 +106,7 @@ export function AdminLayout({ route, current, ready, sourceUrl, children }: {
     const remember = () => positions.current.set(route, element.scrollTop);
     element.addEventListener('scroll', remember);
     return () => element.removeEventListener('scroll', remember);
-  }, [route, ready, nestedSettings, fromLogs]);
+  }, [route, ready, nestedService, nestedUsers, fromLogs]);
   return <div className='pbs-admin pbs-admin-shell' lang='zh-CN' data-ready={ready}>
     <aside className='pbs-admin-sidebar'>
       <div className='pbs-admin-brand'><BookOpen aria-hidden size={28} />
@@ -115,7 +117,9 @@ export function AdminLayout({ route, current, ready, sourceUrl, children }: {
     </aside>
     <main className='pbs-admin-main' ref={main} tabIndex={-1}>
       <div className='pbs-admin-top'>
-        {ready && route === 'upload' ? <a href='#books'><ChevronLeft size={16} aria-hidden />返回</a> : ready && nestedSettings ? <a aria-label={fromLogs ? '返回运行记录' : '返回设置'} href={fromLogs ? '#logs' : '#settings'}><ChevronLeft size={16} aria-hidden />{fromLogs ? '运行记录' : '设置'}</a>
+        {ready && route === 'upload' ? <a href='#books'><ChevronLeft size={16} aria-hidden />返回</a>
+          : ready && nestedService ? <a aria-label={fromLogs ? '返回运行记录' : '返回服务'} href={fromLogs ? '#logs' : '#service'}><ChevronLeft size={16} aria-hidden />{fromLogs ? '运行记录' : '服务'}</a>
+          : ready && nestedUsers ? <a aria-label='返回成员' href='#users'><ChevronLeft size={16} aria-hidden />成员</a>
           : <a href={shelf}><BookOpen size={18} aria-hidden />返回书架</a>}
         <div className='pbs-admin-actions'>
           {sourceUrl !== undefined && <SourceLink url={sourceUrl} compact />}

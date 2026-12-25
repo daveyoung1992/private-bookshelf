@@ -401,6 +401,17 @@ export class AudioInventory {
     });
   }
 
+  clearFailure(bookId: string, ordinal?: number): void {
+    atomic(this.#db, () => {
+      if (ordinal === undefined) {
+        this.#db.prepare('DELETE FROM audio_inventory_failures WHERE book_id=?').run(bookId);
+      } else {
+        this.#db.prepare('DELETE FROM audio_inventory_failures WHERE book_id=? AND ordinal=?').run(bookId, ordinal);
+      }
+      this.#invalidate(bookId);
+    });
+  }
+
   /** Explicit deletion has already persisted its reclaim marker in SharedAudio.
    * Drop stale allocation/failure state so a cold book stays dormant across polls and restarts. */
   chapterReclaimed(chapter: AudioChapterScope): void {

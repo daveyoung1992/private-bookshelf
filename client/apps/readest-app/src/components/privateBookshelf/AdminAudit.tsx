@@ -26,6 +26,10 @@ const outcomes = {
   failure: '失败',
 } satisfies Record<AuditOutcome, string>;
 
+export function auditActionLabel(action: string) {
+  return actionLabels[action] ?? action;
+}
+
 const actionLabels: Readonly<Record<string, string>> = {
   'auth.login': '登录',
   'auth.refresh': '续期会话',

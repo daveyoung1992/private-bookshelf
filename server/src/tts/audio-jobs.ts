@@ -796,8 +796,13 @@ export class AudioJobs {
         this.#discardStaging(job);
         this.#db.prepare('UPDATE audio_jobs SET owner = NULL, lease_until = NULL WHERE id = ?').run(id);
       }
-      if (job.automatic && (action === 'pause' || action === 'resume' || action === 'cancel')) {
-        this.setInventoryPaused(job.book_id, action !== 'resume');
+      if (job.automatic) {
+        if (action === 'retry') {
+          this.#options.inventory?.clearFailure(job.book_id, job.chapter_start);
+          this.setInventoryPaused(job.book_id, false);
+        } else if (action === 'pause' || action === 'resume' || action === 'cancel') {
+          this.setInventoryPaused(job.book_id, action !== 'resume');
+        }
       }
       return this.#dto(this.#row(id)!);
     };
@@ -2135,7 +2140,7 @@ function positiveInteger(value: unknown): value is number {
 
 function jobActions(job: JobRow): readonly AudioJobAction[] {
   if (!job.regeneration_json && !job.diff_id && (JSON.parse(job.selection_json) as AudioJobSelection).kind === 'all') return [];
-  if (job.status === 'failed' && (job.automatic || job.error === 'dispatch_limit' || (job.diff_id && job.error === 'diff_stale'))) return ['cancel'];
+  if (job.status === 'failed' && (job.error === 'dispatch_limit' || (job.diff_id && job.error === 'diff_stale'))) return ['cancel'];
   return ACTIONS[job.status];
 }
 

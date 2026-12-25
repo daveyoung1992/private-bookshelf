@@ -157,6 +157,45 @@ function ReprocessLink({ api, task }: RecordProps) {
   return <a href={read.data}>{task.status === 'awaiting_confirmation' ? '前往确认' : '前往章节重新处理'}</a>;
 }
 
+function ReprocessDetail({ api, task, book, refresh }: RecordProps & { refresh: () => Promise<void> }) {
+  const bookId = task.book_id;
+  const reprocessId = task.id.startsWith('reprocess:') ? task.id.slice('reprocess:'.length) : undefined;
+  const load = useCallback(async () => bookId ? api.getChapterReprocess(bookId) : null, [api, bookId]);
+  const read = useAiRead(load, '暂时无法读取章节更新任务。');
+  const job = read.data;
+  const latestMatches = !!job && `reprocess:${job.id}` === task.id;
+  const canRetry = !!bookId && latestMatches && (task.status === 'failed' || task.status === 'awaiting_confirmation')
+    && (job.mode === 'update' || job.mode === 'analysis' || job.mode === 'audio');
+  const canCancel = !!bookId && (task.status === 'failed' || task.status === 'running' || task.status === 'waiting');
+  const actions: ('retry' | 'cancel')[] = [...(canRetry ? ['retry' as const] : []), ...(canCancel ? ['cancel' as const] : [])];
+  const act = async (action: 'pause' | 'resume' | 'retry' | 'cancel') => {
+    if (!bookId) return;
+    if (action === 'cancel') {
+      await api.cancelChapterReprocess(bookId, reprocessId);
+      return;
+    }
+    if (action === 'retry' && job) {
+      const mode = job.mode;
+      if (mode === 'update' || mode === 'analysis' || mode === 'audio') {
+        const input: { start: number; end: number; mode: 'update' | 'analysis' | 'audio'; force: boolean } = {
+          start: job.start, end: job.end, mode, force: Boolean(job.force),
+        };
+        await api.previewChapterReprocess(bookId, input);
+        await api.startChapterReprocess(bookId, { ...input, confirm: true });
+      }
+    }
+  };
+  const range = latestMatches ? (job.start === job.end ? `第 ${job.start} 章` : `第 ${job.start}–${job.end} 章 · 共 ${job.end - job.start + 1} 章`)
+    : task.progress ? `共 ${task.progress.total} 章` : undefined;
+  const reload = async () => { await Promise.all([refresh(), read.refresh()]); };
+  return <TaskDetail name={operations[task.operation]} title={taskTitle(task) || categories[task.category]} kind={categories[task.category]}
+    status={task.status} reason={reasonFor(task)} retryAt={task.retry_at} range={range} progress={task.progress}
+    actions={actions} act={act} refresh={reload} disabled={read.loading}
+    source={bookId ? <ReprocessLink api={api} task={task} book={book} /> : undefined}>
+    <dt>更新时间</dt><dd><AiTime value={task.updated_at} /></dd>
+  </TaskDetail>;
+}
+
 function RecordDetail(props: RecordProps) {
   const { task, book } = props;
   const range = useImportedRange(props);
@@ -201,6 +240,7 @@ function HistoryDetail({ api, load, books, id }: Props & { id: string }) {
     return <AdminAudioJobs api={api} books={books} initialBookId={task.book_id} jobId={task.job_id} />;
   }
   if (task.job_id && task.operation === 'analysis') return <AnalysisDetail api={api} books={books} jobId={task.job_id} />;
+  if (task.operation === 'chapter_reprocess') return <><TaskFeedback {...read} /><ReprocessDetail api={api} book={books.find((entry) => entry.id === task.book_id)} task={task} refresh={read.refresh} /></>;
   return <><TaskFeedback {...read} /><RecordDetail api={api} book={books.find((entry) => entry.id === task.book_id)} task={task} /></>;
 }
 const pollVisible = () => document.visibilityState === 'visible';

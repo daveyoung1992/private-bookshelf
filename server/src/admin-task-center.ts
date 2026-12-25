@@ -2,13 +2,13 @@ import type { DatabaseSync } from 'node:sqlite';
 import type { Task } from './admin-tasks.ts';
 import type { AudioJobs } from './tts/audio-jobs.ts';
 
-// A confirmation is actionable only until the next request for this book, even if that request failed.
+// A failed or pending-confirmation reprocess request is actionable only until the next request for this book.
 export const reprocessRows = `SELECT 'reprocess:' || r.id AS id, 'audio' AS category,
     'chapter_reprocess' AS operation, NULL AS format,
-    CASE WHEN r.status = 'failed' AND r.error = 'confirmation_required' THEN
-      CASE WHEN EXISTS (SELECT 1 FROM tts_reprocess_jobs newer
+    CASE WHEN r.status = 'failed' AND EXISTS (SELECT 1 FROM tts_reprocess_jobs newer
         WHERE newer.book_id = r.book_id AND newer.rowid > r.rowid)
-        THEN 'superseded' ELSE 'awaiting_confirmation' END
+      THEN 'superseded'
+      WHEN r.status = 'failed' AND r.error = 'confirmation_required' THEN 'awaiting_confirmation'
       ELSE r.status END AS status,
     r.book_id, b.title AS book_title, b.content_version,
     coalesce((SELECT max(a.updated_at) FROM tts_reprocess_chapters c

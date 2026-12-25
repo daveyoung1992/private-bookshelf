@@ -26,7 +26,8 @@ import { AdminMembers, BookAccess, MemberDetail, accessSettings, memberHref } fr
 import { AdminEmpty, AdminTitle, type AdminMutation } from '@/components/privateBookshelf/AdminUi';
 import { AdminTtsGroups, AdminTtsProviders } from '@/components/privateBookshelf/AdminTts';
 import { AdminTtsUsage } from '@/components/privateBookshelf/AdminTtsUsage';
-import { AdminLayout, AdminSettings, AdminLogs } from '@/components/privateBookshelf/AdminLayout';
+import { AdminLayout, AdminService, AdminLogs } from '@/components/privateBookshelf/AdminLayout';
+import { AdminOverview } from '@/components/privateBookshelf/AdminOverview';
 import { AdminBookImports } from '@/components/privateBookshelf/AdminBookImports';
 import { AdminAuthData, AdminSecurity, localMethods } from '@/components/privateBookshelf/AdminAuth';
 import { AdminAuthSettings } from '@/components/privateBookshelf/AdminAuthSettings';
@@ -45,6 +46,7 @@ function splitRoute(route: string) {
 const resources = (pageRoute: string): AdminResource[] => {
   const [section, id, tab] = pageRoute.split('/');
   switch (section) {
+    case 'overview': return ['books', 'users'];
     case 'books': return !id ? ['categories'] : ['versions', 'characters', 'cast', 'chapters'].includes(tab ?? '')
       ? ['books'] : ['books', 'categories', 'groups', 'users'];
     case 'upload': return ['books', 'categories', 'users'];
@@ -168,13 +170,13 @@ export default function AdminPage() {
   const [notice, setNotice] = useState('');
   const [loading, setLoading] = useState(true);
   const [writing, setWriting] = useState(false);
-  const [route, setRoute] = useState('books');
+  const [route, setRoute] = useState('overview');
   const [openedImport, setOpenedImport] = useState(false);
   const [taskVersion, setTaskVersion] = useState(0);
   const [sessionVersion, setSessionVersion] = useState(0);
   const bookFilters = useRef<BookFilters>({ query: '', status: '', category: '', age: '', format: '' });
   const activeApi = useRef<PrivateBookshelfApi | null>(null);
-  const activeRoute = useRef({ name: 'books', controller: new AbortController() });
+  const activeRoute = useRef({ name: 'overview', controller: new AbortController() });
   const denied = useRef(false);
   const stale = useRef(new Set<AdminResource>());
   const fresh = useRef(new Set<AdminResource>());
@@ -270,7 +272,7 @@ export default function AdminPage() {
     };
     const syncRoute = () => {
       syncSession();
-      let next = window.location.hash.slice(1) || 'books';
+      let next = window.location.hash.slice(1) || 'overview';
       let { pageRoute } = splitRoute(next);
       const [section, pathId, subpage] = pageRoute.split('/');
       if (section === 'audio-jobs') {
@@ -423,7 +425,8 @@ export default function AdminPage() {
       if (removed && activeRoute.current.name === route && pathId) window.location.hash = 'books';
       return removed;
     };
-    if (section === 'settings' && !pathId) content = <AdminSettings />;
+    if (section === 'overview' && !pathId) content = <AdminOverview api={api} books={books} users={users} />;
+    if (section === 'service' && !pathId) content = <AdminService />;
     if (section === 'logs' && !pathId) content = <AdminLogs api={api} />;
     if (section === 'tasks') content = <AdminTasks key={taskVersion} api={api} route={pageRoute} search={routeSearch} load={loadTasks} books={books} />;
     if (section === 'ai-providers') content = <AdminAiProviders key={route} api={api} accountId={decodeId(pathId)} />;
@@ -487,7 +490,8 @@ export default function AdminPage() {
         if (section === 'auth') return <AdminAuthSettings api={api} settings={settings} reload={reload} />;
         if (section === 'invitations') return localMethods(settings.methods).length ? <AdminInvitations api={api} settings={settings} />
           : <AdminEmpty>当前登录方式不支持邀请。</AdminEmpty>;
-        if (section === 'users' && !pathId) return <AdminMembers users={users} api={api} settings={settings} />;
+        if (section === 'users' && !pathId) return <AdminMembers users={users} api={api} settings={settings}
+          initialPending={new URLSearchParams(routeSearch ?? '').get('pending') === '1'} />;
         return <MemberDetail api={api} user={user} books={books} groups={groups} settings={settings} reload={reload} invite={section === 'invite'}
           initialBookId={!user ? books.find(({ id }) => id === decodeId(pathId))?.id : undefined}
           busy={busy} mutate={mutateMember} onCreate={async (input) => {

@@ -301,9 +301,9 @@ test('none keeps one shared reminder and executes only after the business confir
   expect(screen.queryByRole('dialog')).toBeNull();
   expect(fetcher.mock.calls.filter(([url]) => String(url).endsWith(securityPath))).toHaveLength(2);
   expect(fetcher.mock.calls.some(([url]) => String(url).endsWith('/api/account/reauth'))).toBe(false);
-  window.history.replaceState(null, '', '#settings');
+  window.history.replaceState(null, '', '#service');
   fireEvent(window, new Event('hashchange'));
-  await screen.findByRole('heading', { name: '设置' });
+  await screen.findByRole('heading', { name: '服务' });
   expect(screen.getByRole('link', { name: /立即设置通行密钥/ })).toBe(reminder);
   configured = true;
   fireEvent(window, new Event('focus'));

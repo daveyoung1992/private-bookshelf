@@ -136,8 +136,8 @@ export class ChapterReprocess {
   get(bookId: string) {
     const job = this.#latest(bookId);
     if (!job) return null;
-    const { id, status, start, end, mode, completed, error } = job;
-    return { id, status, start, end, mode, completed, error };
+    const { id, status, start, end, mode, force, completed, error } = job;
+    return { id, status, start, end, mode, force, completed, error };
   }
   details(bookId: string) {
     const job = this.get(bookId);
@@ -271,6 +271,35 @@ export class ChapterReprocess {
       return this.get(bookId)!;
     });
     this.#wake();
+    return result;
+  }
+
+  cancel(admin: User, bookId: string, jobId?: string) {
+    if (this.#closed) throw new PlanConflict('service_closed', 503);
+    const result = atomic(this.#db, () => {
+      const actor = this.#admin(admin.id);
+      const job = jobId
+        ? (this.#db.prepare('SELECT * FROM tts_reprocess_jobs WHERE id=? AND book_id=?').get(jobId, bookId) as Job | undefined)
+        : this.#latest(bookId);
+      if (!job) throw new PlanConflict('not_found', 404);
+      if (!['running', 'waiting', 'failed'].includes(job.status)) throw new PlanConflict('invalid_reprocess_action', 409);
+      const items = this.#db.prepare('SELECT diff_id FROM tts_reprocess_chapters WHERE job_id=? AND diff_id IS NOT NULL')
+        .all(job.id) as { diff_id: string }[];
+      for (const { diff_id } of items) {
+        const audio = this.#jobsForDiff(diff_id);
+        if (audio && audio.actions.includes('cancel')) this.#jobs.action(audio.id, 'cancel');
+      }
+      this.#db.prepare("UPDATE tts_reprocess_jobs SET status='canceled',error=NULL,owner=NULL,lease_until=NULL WHERE id=?").run(job.id);
+      this.#db.prepare("UPDATE tts_reprocess_chapters SET status='canceled',error=NULL WHERE job_id=? AND status IN ('pending','running','waiting','failed')").run(job.id);
+      recordAudit(this.#db, { actor_id: actor.id, actor_username: actor.username, action: 'admin.tts.reprocess.cancel',
+        target: bookId, outcome: 'success', detail: JSON.stringify({ id: job.id }) });
+      const updated = this.#db.prepare('SELECT * FROM tts_reprocess_jobs WHERE id=?').get(job.id) as unknown as Job;
+      return {
+        id: updated.id, status: updated.status, start: updated.start, end: updated.end,
+        mode: updated.mode, force: Boolean(updated.force), completed: updated.completed, error: updated.error,
+      };
+    });
+    this.#running.get(result.id)?.abort();
     return result;
   }
   #item(job: Job) {

@@ -1221,7 +1221,7 @@ button.pbs-restore-player:focus {
 .pbs-ball:focus-visible { outline: 3px solid #106454; outline-offset: 2px; }
 @media (prefers-reduced-motion: reduce) { .pbs-ball, .pbs-ball-icon { transition: none; } }
 @media (max-width: 800px) {
-  body:has(.pbs-admin-bottom) .pbs-player { bottom: calc(77px + env(safe-area-inset-bottom)); }
+  body:has(.pbs-admin-bottom) .pbs-player:not([data-reading]) { bottom: calc(66px + env(safe-area-inset-bottom)); }
 }
 /* The iframe and dock share the visual viewport edge, including when Safari's
    toolbar moves independently of the layout viewport. The dock owns the bottom safe area. */

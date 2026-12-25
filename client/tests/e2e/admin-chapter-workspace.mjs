@@ -65,6 +65,7 @@ try {
   await page.addInitScript(base=>localStorage.setItem('private-bookshelf:base-url',base),app.base);
   await page.goto(shelf.href);await page.getByLabel('用户名',{exact:true}).fill('admin');await page.getByLabel('密码',{exact:true}).fill(pass);
   await click('button','登录');await page.getByRole('link',{name:/后台管理/}).click();
+  await page.getByRole('navigation', { name: '后台导航', exact: true }).filter({ visible: true }).getByRole('link', { name: '书库', exact: true }).click();
   // The reader shelf also has a link named after the book while navigation is pending.
   await page.getByRole('searchbox', { name: '搜索书库', exact: true }).waitFor();
   await click('link',book.title);
