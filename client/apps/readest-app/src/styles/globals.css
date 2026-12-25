@@ -1176,7 +1176,8 @@ body:has(.pbs-dockbar) .pbs-player:not([data-reading]) {
 :root { --pbs-dockbar-height: 74px; }
 .pbs-people-page {
   position: fixed; z-index: 85; inset: 0 0 calc(var(--pbs-dockbar-height) + env(safe-area-inset-bottom));
-  background: var(--color-base-100); padding: env(safe-area-inset-top) 18px 20px;
+  background: var(--pbs-chrome-bg, #f1e7d2);
+  padding: env(safe-area-inset-top) max(18px, env(safe-area-inset-right)) 20px max(18px, env(safe-area-inset-left));
   overflow: auto; overscroll-behavior: contain;
 }
 :root:has(.pbs-people-page) .pbs-tool-people { color: var(--accent, var(--color-primary)); font-weight: 700; }

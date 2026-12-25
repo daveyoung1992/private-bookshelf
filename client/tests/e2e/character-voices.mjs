@@ -64,6 +64,23 @@ try {
   await page.waitForFunction(() => document.querySelector('foliate-view')?.lastLocation?.cfi);
   const tools = page.locator('.pbs-reading-tools');
   if ((await tools.boundingBox())?.y >= 844) await page.touchscreen.tap(195, 422);
+  await tools.getByText('配色', { exact: true }).click();
+  const sheet = page.getByRole('dialog', { name: '配色', exact: true });
+  await sheet.getByRole('radio', { name: '豆沙粉' }).click();
+  await sheet.getByRole('button', { name: '关闭' }).click();
+  await sheet.waitFor({ state: 'hidden' });
+  await tools.getByRole('button', { name: '人物', exact: true }).tap();
+  await people.getByText('本章人物').waitFor();
+  const overlay = page.locator('.pbs-people-page');
+  const [outer, inner] = await Promise.all([overlay, people].map(el => el.evaluate(node => getComputedStyle(node).backgroundColor)));
+  assert.notEqual(outer, 'rgba(0, 0, 0, 0)');
+  assert.equal(outer, inner, 'reader chrome must not show through the character page gutters');
+  const bounds = await overlay.boundingBox();
+  assert.equal(bounds.x, 0);
+  assert.equal(bounds.width, page.viewportSize().width);
+  assert.equal(bounds.y + bounds.height, (await tools.boundingBox()).y);
+  await button('返回阅读').click();
+  await overlay.waitFor({ state: 'hidden' });
   const live = page.waitForResponse(r => r.url().endsWith('/book-cast/speak') && r.request().method() === 'POST' &&
     r.request().postDataJSON().temporary_voice_id === 'zh-female-2');
   await tools.getByText('听书').tap();
