@@ -49,7 +49,7 @@ function CallDetails({ back, status, fields, href, warning, error }: {
 
 const aiCallSources: Record<AiUsageCall['source'], string> = {
   chapter_analysis: '章节分析', reading_supplement: '朗读补充分析', analysis_unknown: '分析请求',
-  connection_test: '连接测试', voice_tag_classification: '音色标签分类', plugin: '插件',
+  connection_test: '连接测试', voice_tag_classification: '音色标签分类', character_brief: '人物简报', plugin: '插件',
 };
 const aiCallStatuses: Record<AiUsageCall['status'], string> = {
   unknown: '历史记录', succeeded: '成功', failed: '失败', canceled: '已取消',

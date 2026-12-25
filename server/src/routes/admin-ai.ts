@@ -137,6 +137,14 @@ export async function routeAiAdmin(ctx: Ctx, method: string, path: string) {
     json(res, 200, { policy });
     return;
   }
+  if (section === 'books' && id && action === 'character-brief' && parts.length === 3 && method === 'POST') {
+    if (!ctx.characterBriefs.ensureByBookId(id, true)) {
+      throw new HttpError(404, 'complete published analysis not found');
+    }
+    audit('book.character_brief', id);
+    json(res, 202, { status: 'pending' });
+    return;
+  }
   if (section === 'jobs' && !id && method === 'GET') {
     json(res, 200, { jobs: aiJobs.list(ctx.url.searchParams.get('book_id') ?? undefined) });
     return;

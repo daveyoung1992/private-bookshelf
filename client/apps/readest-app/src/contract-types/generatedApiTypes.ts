@@ -796,8 +796,18 @@ export interface paths {
          * 讀者向人物與關係（全本或指定章節）
          * @description 讀者主動開啟，無進度門檻。只讀目前正文版本的分析與相容的已發布配音，不排程或合成。
          *     缺省按全書對白量排序，指定 chapter 時取該章主要人物（最多 12 人）。
-         *     目前未提供簡介來源，brief_status 為 pending，tier、identity、intro 為 null。
-         *     「同章对白」為無向共現邊，僅表示兩人各自在同一章有對白，不推斷語義關係。
+         *     brief_status 四態：ready（管理員觸發產出的正式簡介，tier/identity/intro
+         *     與語義關係邊，id 為公開人物 id）、not_triggered（未觸發或簡介已過期）、
+         *     pending（產出中）、failed（產出失敗）。analysis_incomplete 為 true 表示
+         *     分析未全部完成、尚不可產出；brief_updated_at 在 ready 時為生成完成時間，
+         *     pending/failed 時為狀態更新時間（不是已生成時間），not_triggered 時為 null。
+         *     簡介只由管理員明確觸發且分析全部完成後產出，本接口不觸發產出。
+         *     同版重生成 pending/failed 時仍回上一份簡介（tier/identity/intro 與
+         *     語義邊照舊），成功後才替換；無上一份簡介且未 ready 時 tier、identity、
+         *     intro 為 null，關係邊為「同章对白」無向共現
+         *     fallback，僅表示兩人各自在同一章有對白，不推斷語義關係；語義邊與共現邊
+         *     不混列，ready 時只回語義邊；ready 但全本無語義邊、或章節視圖取兩端均在
+         *     名單內的子集為空時，回共現 fallback。
          *     章節視圖僅計指定章節，兩端均在名單內，去重後最多 40 條。
          *     尚無分析時回空名單。voice_id 只暴露公開目錄 id，隱藏目標為 null 且 has_voice 為 true。
          */
@@ -2904,6 +2914,32 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/admin/ai/books/{bookId}/character-brief": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description 書籍 id（URL-encoded） */
+                bookId: components["parameters"]["BookId"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 重新產出該書人物簡介與關係
+         * @description 以已發布且全部章節完成的分析為輸入排隊產出全書重要人物簡介與關係
+         *     （每本一次模型調用，走模型池選擇與逐書外送授權，用量記入 AI 用量）。
+         *     這是簡介產出的唯一觸發入口：啟動、分析發布與讀者讀取都不觸發產出，
+         *     存量書不自動回填。無完整已發布分析時回 404。成功時審計。
+         */
+        post: operations["postAdminAiBooksByBookIdCharacterBrief"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/admin/ai/jobs": {
         parameters: {
             query?: never;
@@ -3904,7 +3940,10 @@ export interface components {
             view: "book" | "chapter";
             chapter: number | null;
             /** @enum {string} */
-            brief_status: "ready" | "pending" | "failed";
+            brief_status: "ready" | "not_triggered" | "pending" | "failed";
+            analysis_incomplete: boolean;
+            /** Format: date-time */
+            brief_updated_at: string | null;
             characters: components["schemas"]["CharacterCard"][];
             relations: components["schemas"]["CharacterRelation"][];
             cast: {
@@ -5903,7 +5942,7 @@ export interface components {
         /** @description 非空且不得含控制字元，按原值精確比對 */
         UsageFilter: string;
         /** @enum {string} */
-        UsageSource: "chapter_analysis" | "reading_supplement" | "analysis_unknown" | "connection_test" | "voice_tag_classification" | "plugin";
+        UsageSource: "chapter_analysis" | "reading_supplement" | "analysis_unknown" | "connection_test" | "voice_tag_classification" | "character_brief" | "plugin";
         /** @enum {string} */
         UsageStatus: "unknown" | "succeeded" | "failed" | "canceled";
         /** @description 冒號後的資料列 id 須為正的安全整數 */
@@ -14450,6 +14489,36 @@ export interface operations {
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
             413: components["responses"]["BodyTooLarge"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    postAdminAiBooksByBookIdCharacterBrief: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description 書籍 id（URL-encoded） */
+                bookId: components["parameters"]["BookId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 已排隊產出 */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @constant */
+                        status: "pending";
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
             500: components["responses"]["InternalError"];
         };
     };
