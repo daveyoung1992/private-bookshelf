@@ -113,11 +113,7 @@ try {
   const admin = await login('admin', 'dev-admin-change-me', 'zh-CN');
   const link = (name) => admin.getByRole('link', { name, exact: true });
   const button = (name) => admin.getByRole('button', { name, exact: true });
-  const openStock = async () => {
-    await openAdminSection(admin, '任务');
-    await admin.getByRole('link', { name: /^自动准备(?: 音频与分析库存)?$/ }).click();
-    await admin.getByRole('heading', { level: 1, name: '自动准备', exact: true }).waitFor();
-  };
+  const openStock = () => openBookChapters(admin, title);
   const roleRow = (name) => admin.getByRole('group', { name, exact: true });
   const roleDetail = (name) => admin.getByRole('region', { name, exact: true });
   const picker = (role) => admin.getByRole('dialog', { name: `为${role}选择音色`, exact: true });
@@ -262,12 +258,8 @@ try {
   await admin.getByRole('status').filter({ hasText: /^分角色朗读已启用/ }).waitFor();
   await admin.screenshot({ path: '/tmp/pbs-book-cast.png', fullPage: true });
   await openStock();
-  const inventory = admin.getByRole('region', { name: '按书库存' });
-  const stock = inventory.getByRole('article', { name: title, exact: true });
-  await stock.getByRole('link', { name: '第一章 站台', exact: true }).and(stock.locator('dt:text-is("音频目标") + dd a')).waitFor().catch(async (error) => {
-    console.error('[book-cast] inventory:', await inventory.innerText().catch(() => 'unavailable'));
-    throw error;
-  });
+  const stock = admin.getByRole('region', { name: '任务与库存总览' });
+  await stock.getByRole('article').filter({ hasText: '自动补货' }).getByText('第一章 站台 · 共 1 章', { exact: true }).waitFor();
   letChapterTwoFinish.resolve();
   letBackupFinish.resolve();
   await stock.getByRole('link', { name: '第一章 站台', exact: true }).and(stock.locator('dt:text-is("音频已备至") + dd a')).waitFor();
@@ -306,6 +298,9 @@ try {
   assert.equal(fillResponse.status(), 202);
   assert.deepEqual(fillResponse.request().postDataJSON().selection, { kind: 'range', start: 2, end: 2 });
   const { job: fillJob } = await fillResponse.json();
+  await admin.getByRole('tab', { name: '进行中', selected: true }).waitFor();
+  await admin.getByText('暂无进行中的任务。').waitFor();
+  await admin.getByRole('tab', { name: '历史记录' }).click();
   const history = admin.getByRole('region', { name: '任务记录', exact: true });
   const fillTask = history.getByRole('link').and(history.locator(`a[href$="/${encodeURIComponent(fillJob.id)}"]`));
   await fillTask.click();

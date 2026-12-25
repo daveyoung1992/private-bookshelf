@@ -103,11 +103,16 @@ try {
   await page.getByText(/^连通 · \d+ ms$/).waitFor();
   const title = '示例 · 儿童短篇';
   await openAdminSection(page, '任务');
+  await page.getByRole('tab', { name: '历史记录' }).click();
   const [bookId] = await page.getByRole('combobox', { name: '按书筛选' }).selectOption({ label: title });
   await link('全书分析').click();
   assert.equal(await page.getByRole('combobox', { name: '选择书籍' }).inputValue(), bookId);
   await button('确认全书分析').click();
-  await page.getByRole('region', { name: '任务记录' }).getByRole('link', { name: `分析章节 · ${title} ·` }).click();
+  await page.getByRole('tab', { name: '进行中', selected: true }).waitFor();
+  const task = page.getByRole('link', { name: '分析章节 · ' + title + ' ·' });
+  await task.or(page.getByText('暂无进行中的任务。')).waitFor();
+  if (!await task.count()) await page.getByRole('tab', { name: '历史记录' }).click();
+  await task.click();
   await link('查看人物分析结果').click();
   await page.getByText('小猫在院子里追蝴蝶', { exact: true }).waitFor();
   await page.getByText('全书分析完成', { exact: true }).first().waitFor();

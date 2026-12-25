@@ -385,6 +385,7 @@ try {
   assert.deepEqual(errors.filter((message) => !message.startsWith('Transition was aborted')), []);
   await admin.screenshot({ path: '/tmp/pbs-book-content.png', fullPage: true });
   await go('任务');
+  await admin.getByRole('tab', { name: '历史记录' }).click();
   await admin.getByLabel('按类型筛选', { exact: true }).selectOption('cleanup');
   await admin.getByLabel('任务状态').selectOption('ready');
   const updateTask = admin.getByRole('region', { name: '任务记录', exact: true })

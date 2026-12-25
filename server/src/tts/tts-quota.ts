@@ -419,16 +419,12 @@ export class TtsQuota {
     return row.count;
   }
 
-  foregroundInFlight(accountId: string): number {
-    const row = this.#db.prepare(`SELECT COUNT(*) AS count FROM managed_tts_attempts
-      WHERE account_id = ? AND status = 'pending' AND (source IS NULL OR source <> 'background')`).get(accountId) as { count: number };
-    return row.count;
-  }
-
-  lastDispatchedAt(accountId: string, source: TtsAttemptSource): number | null {
-    const row = this.#db.prepare(`SELECT MAX(dispatched_at) AS last FROM managed_tts_attempts
-      WHERE account_id = ? AND source = ? AND dispatched_at IS NOT NULL`).get(accountId, source) as { last: number | null };
-    return row.last;
+  /** A waiter must preserve an unknown charge discovered while sharing an existing send. */
+  uncertainFailure(attemptId: string): TtsFailure | null {
+    const row = this.#db.prepare(`SELECT error FROM managed_tts_attempts
+      WHERE id = ? AND status = 'uncertain'`).get(attemptId) as { error: TtsUsageAttempt['error'] } | undefined;
+    if (!row) return null;
+    return row.error && row.error !== 'canceled' ? row.error : 'unavailable';
   }
 
   /** Actual dispatches since the target's last valid commit. Provider success alone does not reset the budget. */

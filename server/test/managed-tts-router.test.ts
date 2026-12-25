@@ -7,7 +7,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { test, type TestContext } from 'node:test';
 import { DEFAULT_FORMAT, TTS_STREAM_CONTENT_TYPE, TTS_STREAM_FORMAT } from '../src/tts/formats.ts';
 import {
-  ManagedTtsRouter, ManagedTtsRoutingError, SINGLE_SLOT_IMMEDIATE_GRACE_MS, type ManagedRoutingAccount, type ManagedRoutingGroup,
+  ManagedTtsRouter, ManagedTtsRoutingError, type ManagedRoutingAccount, type ManagedRoutingGroup,
   type ManagedRoutingVoice, type ManagedRouterOptions, type ManagedSpeakRequest,
 } from '../src/tts/managed-router.ts';
 import { TtsProviderError, type SynthesisResult } from '../src/tts/provider.ts';
@@ -131,7 +131,7 @@ test('native stream reserves concurrency until the consumer drains and finishes 
   });
   await atFirstChunk.waiting;
   assert.equal(router.listUsage().attempts[0].status, 'pending');
-  await assert.rejects(router.speakStream(streamRequest, async () => {}), errorCode('capacity'));
+  await assert.rejects(router.speakStream({ ...streamRequest, preview: true }, async () => {}), errorCode('capacity'));
   assert.equal(calls, 1);
   source.close();
   await atEof.waiting;
@@ -144,6 +144,35 @@ test('native stream reserves concurrency until the consumer drains and finishes 
   assert.equal(attempt.group_id, null);
   assert.equal(attempt.book_id, 'book');
   assert.equal(attempt.provider, 'azure');
+});
+
+test('native playback takes the next slot before refill across SQLite connections', { timeout: 2000 }, async (t) => {
+  const file = join(tempDirectory(t), 'capacity.sqlite');
+  const f = fixture(t, ['a'], file);
+  f.voices.get('voice-a')!.provider = 'azure';
+  f.accounts.get('a')!.connection = { provider: 'azure' };
+  const other = new DatabaseSync(file);
+  t.after(() => other.close());
+  const gate = deferred();
+  const order: string[] = [];
+  const worker = f.makeRouter(async (_, { text }) => {
+    order.push(text);
+    if (text === 'active') await gate.waiting;
+    return audio;
+  });
+  const playback = f.makeRouter(undefined, other, async () => {
+    order.push('stream');
+    return pcm(new ReadableStream({ start(controller) { controller.close(); } }));
+  });
+  const active = worker.speak({ ...request, background: true, text: 'active' });
+  const refill = worker.speak({ ...request, background: true, automatic: true, text: 'refill' });
+  const stream = playback.speakStream(streamRequest, async ({ stream }) => {
+    assert.equal((await stream.getReader().read()).done, true);
+  });
+  gate.resolve();
+  await Promise.all([active, refill, stream]);
+  assert.deepEqual(order, ['active', 'stream', 'refill']);
+  assert.equal(worker.listUsage().attempts.length, 3);
 });
 
 test('native stream rejects incompatible and unauthorized targets before provider invocation', async (t) => {
@@ -324,10 +353,9 @@ test('a waiting foreground cast gets the released account before the next backgr
   try {
     assert.deepEqual(f.calls, ['voice-a']);
     assert.deepEqual(router.listUsage().attempts.map(({ status, requested_chars }) => [status, requested_chars]), [['pending', 2]]);
+    assert.equal((await router.speak({ ...job, keepVoice: false })).accountId, 'b');
     provider.resolve();
     await active;
-    await assert.rejects(router.speak(job), errorCode('capacity'));
-    assert.equal((await router.speak({ ...job, keepVoice: false })).accountId, 'b');
     assert.equal((await waiting).accountId, 'a');
     assert.deepEqual(f.calls, ['voice-a', 'voice-b', 'voice-a']);
     assert.deepEqual(router.listUsage().attempts.map(({ account_id, status, requested_chars }) => [account_id, status, requested_chars]), [
@@ -353,12 +381,12 @@ test('canceling foreground waiters releases their account claims independently w
     const canceled = new Error('reader left');
     first.abort(canceled);
     await assert.rejects(waiting[0], (error) => error === canceled);
-    provider.resolve();
-    await active;
-    await assert.rejects(router.speak(job), errorCode('capacity'));
+    const background = router.speak(job);
     second.abort();
     await assert.rejects(waiting[1], { name: 'AbortError' });
-    assert.equal((await router.speak(job)).accountId, 'a');
+    provider.resolve();
+    await active;
+    assert.equal((await background).accountId, 'a');
     assert.deepEqual(f.calls, ['voice-a', 'voice-a']);
     assert.deepEqual(router.listUsage().attempts.map(({ status }) => status), ['succeeded', 'succeeded']);
   } finally {
@@ -423,7 +451,9 @@ test('busy accounts blocked by quota or cooldown do not trigger a foreground wai
   }
 });
 
-test('foreground capacity timeout clears the account claim and creates no attempt', { timeout: 12_000 }, async (t) => {
+test('cast capacity timeout is bounded, clears the queue and creates no attempt', { timeout: 2000 }, async (t) => {
+  let now = performance.now();
+  t.mock.method(performance, 'now', () => now);
   const f = fixture(t, ['a']);
   f.accounts.get('a')!.allowStorage = true;
   const provider = deferred();
@@ -431,7 +461,9 @@ test('foreground capacity timeout clears the account claim and creates no attemp
   const router = f.makeRouter(async () => { await provider.waiting; return audio; });
   const active = router.speak(job);
   try {
-    await assert.rejects(router.speak({ ...job, background: false }), errorCode('capacity'));
+    const waiting = router.speak({ ...job, background: false });
+    now += 92_000;
+    await assert.rejects(waiting, errorCode('capacity'));
     assert.deepEqual(f.calls, ['voice-a']);
     assert.deepEqual(router.listUsage().attempts.map(({ status }) => status), ['pending']);
   } finally {
@@ -508,11 +540,11 @@ test('a storage-enabled candidate remains eligible for a retry after quota or co
   clock.now += 1000;
   const active = router.speak(job);
   try {
-    await assert.rejects(router.speak(job), errorCode('capacity'));
+    await assert.rejects(router.speak({ ...job, preview: true }), errorCode('capacity'));
     assert.equal(router.canReplacePinnedVoice(job, 'voice-b', new ManagedTtsRoutingError('capacity')), false);
     const denied = new ManagedTtsRoutingError('voice_storage_disabled');
     assert.equal(router.canReplacePinnedVoice(job, 'voice-a', denied), true);
-    await assert.rejects(router.speak({ ...job, excludedVoiceId: 'voice-a' }), errorCode('capacity'));
+    await assert.rejects(router.speak({ ...job, excludedVoiceId: 'voice-a', preview: true }), errorCode('capacity'));
   } finally {
     provider.resolve();
     await active;
@@ -1310,7 +1342,6 @@ test('R1 dispatch budget persists by background job and work key, never resets o
   assert.equal(live.accountId, 'a');
   assert.equal(f.calls.length, 24);
   // A valid commit resets the same target budget so later refill can dispatch again.
-  f.clock.now += SINGLE_SLOT_IMMEDIATE_GRACE_MS + 1;
   const resetJob = { ...request, voiceId: 'voice-a', background: true, requireStorage: true, jobId: 'job-2', workKey: 'segment-2' };
   for (let index = 0; index < 2; index++) {
     const result = await router.speak(resetJob);
@@ -1500,58 +1531,52 @@ test('R4 input errors isolate the target while voice errors do not cool the acco
   assert.deepEqual(network.listUsage().attempts.map(({ status }) => status), ['succeeded', 'rejected']);
 });
 
-test('background concurrency leaves capacity for immediate callers and single-slot accounts still run background when idle', async (t) => {
+test('background uses all slots, then queued cast playback precedes automatic and manual work', { timeout: 2000 }, async (t) => {
+  let now = performance.now();
+  t.mock.method(performance, 'now', () => now);
   const f = fixture(t, ['a']);
-  const account = f.accounts.get('a')!;
-  account.allowStorage = true;
-  account.maxConcurrency = 2;
-  const provider = deferred();
-  const router = f.makeRouter(async (_, input) => {
-    if (input.text === '后台占用') await provider.waiting;
+  f.accounts.get('a')!.maxConcurrency = 2;
+  const sent: string[] = [];
+  const first = deferred();
+  const second = deferred();
+  const router = f.makeRouter(async (_, input, signal) => {
+    sent.push(input.text);
+    if (input.text === 'first') await first.waiting;
+    if (input.text === 'second') await second.waiting;
+    assert.equal(signal?.aborted, false);
     return audio;
   });
-  const background = router.speak({ ...request, voiceId: 'voice-a', background: true, requireStorage: true,
-    jobId: 'bg', workKey: 'bg-work', text: '后台占用' });
+  const background = { ...request, voiceId: 'voice-a', background: true };
+  const active = [router.speak({ ...background, text: 'first' }), router.speak({ ...background, text: 'second' })];
+  const immediate = router.speak({ ...request, text: 'playback', castAssigned: true });
+  const queued = [immediate];
   try {
-    await assert.rejects(router.speak({ ...request, voiceId: 'voice-a', background: true, requireStorage: true,
-      jobId: 'bg2', workKey: 'bg-work-2' }), errorCode('capacity'));
-    const immediate = await router.speak({ ...request, voiceId: 'voice-a', text: '即时' });
-    assert.equal(immediate.accountId, 'a');
+    assert.deepEqual(sent, ['first', 'second']);
+    assert.equal(router.listUsage().attempts.length, 2);
+    await assert.rejects(router.speak({ ...request, preview: true }), errorCode('capacity'));
+    now += 18_000;
+    const manual = router.speak({ ...background, text: 'manual' });
+    const automatic = router.speak({ ...background, text: 'automatic', automatic: true });
+    queued.push(manual, automatic);
+    assert.deepEqual(sent, ['first', 'second']);
+    first.resolve();
+    await Promise.all(queued);
+    assert.deepEqual(sent, ['first', 'second', 'playback', 'automatic', 'manual']);
+    assert.equal(router.listUsage().attempts.filter(({ status }) => status === 'pending').length, 1);
   } finally {
-    provider.resolve();
-    await background;
+    first.resolve();
+    second.resolve();
+    await Promise.allSettled([...active, ...queued]);
   }
-
-  const g = fixture(t, ['a']);
-  g.accounts.get('a')!.allowStorage = true;
-  g.accounts.get('a')!.maxConcurrency = 1;
-  const idle = g.makeRouter();
-  assert.equal((await idle.speak({ ...request, voiceId: 'voice-a', background: true, requireStorage: true,
-    jobId: 'idle-bg', workKey: 'idle-work' })).accountId, 'a');
 });
 
-test('single-slot accounts keep a bounded immediate grace window before background dispatch', async (t) => {
+test('a single-slot account can dispatch background immediately after playback', async (t) => {
   const f = fixture(t, ['a']);
-  const account = f.accounts.get('a')!;
-  account.allowStorage = true;
-  account.maxConcurrency = 1;
   const router = f.makeRouter();
-  await router.speak({ ...request, voiceId: 'voice-a' });
-  assert.equal(f.calls.length, 1);
-  const background = { ...request, voiceId: 'voice-a', background: true, requireStorage: true,
-    jobId: 'grace-job', workKey: 'grace-work' };
-  await assert.rejects(router.speak(background), (error) => {
-    assert.ok(error instanceof ManagedTtsRoutingError && error.code === 'capacity');
-    assert.equal((error as { retryAt?: string }).retryAt, stamp(START + SINGLE_SLOT_IMMEDIATE_GRACE_MS));
-    return true;
-  });
-  assert.equal(f.calls.length, 1, 'background does not steal the slot during immediate grace');
-  await router.speak({ ...request, voiceId: 'voice-a' });
-  f.clock.now += SINGLE_SLOT_IMMEDIATE_GRACE_MS - 1;
-  await assert.rejects(router.speak(background), errorCode('capacity'));
-  f.clock.now += 1;
-  assert.equal((await router.speak(background)).accountId, 'a');
-  assert.equal(f.calls.length, 3);
+  await router.speak(request);
+  assert.equal((await router.speak({ ...request, background: true })).accountId, 'a');
+  assert.equal(f.clock.now, START);
+  assert.deepEqual(f.calls, ['voice-a', 'voice-a']);
 });
 
 test('retryUncertain moves an uncertain timeout to the next group member instead of failing', { timeout: 5000 }, async (t) => {
@@ -1564,6 +1589,69 @@ test('retryUncertain moves an uncertain timeout to the next group member instead
   assert.equal(result.actualVoiceId, 'voice-b');
   assert.deepEqual(f.calls, ['voice-a', 'voice-b'], 'the uncertain account is not retried; the next member is used');
   assert.deepEqual(router.listUsage().attempts.map(({ status, error }) => [status, error]).reverse(), [['uncertain', 'timeout'], ['succeeded', null]]);
+});
+
+test('background yields its worker within a second without starting or advancing work', { timeout: 2000 }, async (t) => {
+  const f = fixture(t, ['a']);
+  f.accounts.get('a')!.allowStorage = true;
+  const gate = deferred();
+  const router = f.makeRouter(async () => { await gate.waiting; return audio; });
+  const active = router.speak(request);
+  const workKey = 'waiting-job';
+  try {
+    const started = performance.now();
+    await assert.rejects(router.speak({ ...request, background: true, automatic: true, jobId: 'job', workKey,
+      beforeAttempt() { assert.fail('a queued job cannot dispatch'); },
+    }), errorCode('capacity'));
+    assert.ok(performance.now() - started < 1_500);
+    assert.equal(getTtsPlanWork(f.db, workKey), null);
+    assert.equal(router.listUsage().attempts.length, 1);
+  } finally {
+    gate.resolve();
+    await active;
+  }
+});
+
+test('retryUncertain may switch an unpinned live group only after rechecking the inventory and grants', async (t) => {
+  const f = fixture(t);
+  let checks = 0;
+  const router = f.makeRouter(async (account) => {
+    if (account.id === 'a') throw new TtsProviderError('timeout', { uncertain: true });
+    return audio;
+  }, f.db, undefined, { retryUncertain: true });
+  const result = await router.speak({ ...request, castAssigned: true, preferredVoiceId: 'voice-a',
+    beforeAttempt() { checks++; }, recoverClip: () => null });
+  assert.equal(result.actualVoiceId, 'voice-b');
+  assert.deepEqual(f.calls, ['voice-a', 'voice-b']);
+  assert.ok(checks >= 3);
+});
+
+test('retryUncertain preserves hard voice pins for scheduled and live playback', { timeout: 5000 }, async (t) => {
+  for (const background of [true, false]) {
+    await t.test(background ? 'background pin' : 'live pin', async (t) => {
+      const f = fixture(t);
+      const router = f.makeRouter(async () => {
+        throw new TtsProviderError('timeout', { uncertain: true, delivery: 'unknown', scope: 'network' });
+      }, f.db, undefined, { retryUncertain: true });
+      await assert.rejects(router.speak({ ...request, background, castAssigned: true, keepVoice: true, preferredVoiceId: 'voice-a',
+        ...(!background && { recoverClip: () => null }),
+      }), (error) => error instanceof TtsProviderError && error.code === 'timeout' && error.uncertain);
+      assert.deepEqual(f.calls, ['voice-a']);
+      assert.deepEqual(router.listUsage().attempts.map(({ status }) => status), ['uncertain']);
+    });
+  }
+});
+
+test('retryUncertain rechecks grants and preserves the uncertain failure when fallback is denied', async (t) => {
+  const f = fixture(t);
+  const router = f.makeRouter(async () => {
+    f.grants.delete('b');
+    throw new TtsProviderError('unavailable', { delivery: 'unknown', scope: 'network' });
+  }, f.db, undefined, { retryUncertain: true });
+  await assert.rejects(router.speak({ ...request, background: true }),
+    (error) => error instanceof TtsProviderError && error.code === 'unavailable' && error.uncertain);
+  assert.deepEqual(f.calls, ['voice-a']);
+  assert.equal(router.listUsage().attempts.length, 1);
 });
 
 test('retryUncertain off keeps the uncertain stop so no second charge can happen', { timeout: 5000 }, async (t) => {

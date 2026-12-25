@@ -69,7 +69,7 @@ test('real Reader clocks reach the admin reports and an isolated stall opens in 
   const admin = await login('admin', f.adminPassphrase, 'zh-CN');
   await admin.getByRole('link', { name: '后台管理（书籍 / 用户）' }).click();
   await openAdminSection(admin, '任务');
-  await admin.getByRole('region', { name: '任务记录' }).waitFor();
+  await admin.getByLabel('全站运行摘要').waitFor();
   assert.equal(await admin.getByRole('region', { name: '按书统一任务' }).count(), 0);
   const logs = async () => {
     await admin.getByRole('heading', { level: 1, name: '运行记录', exact: true }).waitFor();

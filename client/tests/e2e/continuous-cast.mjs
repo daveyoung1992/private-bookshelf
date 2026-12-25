@@ -27,6 +27,8 @@ test('cached heading and live dialogue and narration share one scheduled output'
   const drained = Promise.withResolvers();
   let rejected = 0;
   if (recovery) {
+    // Only the gated range job should supply this clip. Normal playback now registers automatic refill.
+    f.app.db.prepare('INSERT OR REPLACE INTO audio_job_inventory_intents(book_id,paused) VALUES(?,1)').run(f.book.id);
     // The reader receives a cooldown response while a separate inventory job
     // is about to publish the missing narration. No new reader POST is safe.
     await page.route('**/book-cast/speak', async route => {

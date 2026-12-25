@@ -13,7 +13,7 @@ import {
 import { reservePersonalUsage } from './personal-usage.ts';
 import { listTtsAttemptUsage, type TtsAttemptUsage } from './usage.ts';
 import {
-  checkTtsPlanWorkDispatchable, failTtsPlanWorkCommit, getTtsPlanWork, ManagedTtsRoutingError,
+  checkTtsPlanWorkDispatchable, failTtsPlanWorkCommit, getActiveSharedTtsPlanWork, getTtsPlanWork, ManagedTtsRoutingError,
   recoverTtsPlanWork, reserveTtsPlanWork,
 } from './plan-work.ts';
 import { prepareSpeech, type Prepared, type PronunciationCapability, type SpeechMeter, type SpeechReading } from './prepare-speech.ts';
@@ -85,6 +85,12 @@ export type ManagedSpeakRequest = Omit<SynthesisRequest, 'voice' | 'prepared'> &
   excludedVoiceId?: string;
   requireStorage?: boolean;
   background?: boolean;
+  automatic?: boolean;
+  /** Physical clip identity shared by the live and inventory work rows. */
+  sharedSegmentKey?: string;
+  /** Synchronous store checks, including after a capacity wait. */
+  checkSharedClip?: () => void;
+  currentVoicePin?: () => string | undefined;
   /** Preview describes the source. Its monthly budget depends on the calling endpoint. */
   preview?: boolean;
   /** Set for personal usage only. Zero records usage without enforcing a cap. */
@@ -103,9 +109,7 @@ export type ManagedRouterOptions<Account extends ManagedRoutingAccount = Managed
   memberFilter?: (publicationId: string, characterId: string, targetId: string) =>
     ((voice: ManagedRoutingVoice, free: boolean) => boolean) | undefined;
   officialQuota?: ConstructorParameters<typeof TtsQuota>[1];
-  /** Grace after an immediate dispatch before background may take a single-slot shared account. */
-  immediateGraceMs?: number;
-  /** Retry an uncertain delivery (timeout, dropped connection) by moving to the next candidate. Off keeps the charge-safe stop. */
+  /** Allow an unpinned group to retry uncertain delivery on another account, with possible additional charges. */
   retryUncertain?: boolean;
 };
 
@@ -151,13 +155,67 @@ const MAX_ATTEMPTS = 3;
 /** One provider request must answer within this, or the slot is released. Shorter than the quota lease on purpose. */
 const PROVIDER_TIMEOUT_MS = 90_000;
 const FOREGROUND_WAIT_MS = 8_000;
+const CAST_PLAYBACK_WAIT_MS = PROVIDER_TIMEOUT_MS + 1_000;
+// Jobs return capacity to the durable scheduler before tying up a worker for a provider round trip.
+const BACKGROUND_WAIT_MS = 900;
+const CAPACITY_POLL_MS = 100;
 const RATE_LIMIT_COOLDOWN_MS = 30_000;
 const FAILURE_COOLDOWN_MS = 15_000;
 const LIVE_RECOVERY_MS = 1_000;
 const MAX_LIVE_RECOVERY_WAIT_MS = 3_000;
 const LIVE_RETRY_WINDOW_MS = 12_000;
-/** Single-slot providers cannot isolate channels; yield briefly to a continuous immediate reader instead. */
-export const SINGLE_SLOT_IMMEDIATE_GRACE_MS = 10_000;
+
+type CapacityWaiter = {
+  priority: number;
+  deadline: number;
+  tryReserve: () => void;
+};
+
+type CapacityCheck = { sharedAttemptId?: string };
+
+// Routers on separate connections to the same ledger must see the same waiting readers.
+// Only pending queues are retained. SQLite remains authoritative for in-flight counts.
+const capacityQueues = new Map<DatabaseSync | string, CapacityQueue>();
+
+class CapacityQueue {
+  readonly #waiters = new Set<CapacityWaiter>();
+  #timer: ReturnType<typeof setTimeout> | undefined;
+  readonly #key: DatabaseSync | string;
+
+  constructor(key: DatabaseSync | string) {
+    this.#key = key;
+  }
+
+  add(waiter: CapacityWaiter): void {
+    const contested = this.#waiters.size > 0;
+    this.#waiters.add(waiter);
+    capacityQueues.set(this.#key, this);
+    if (contested) this.#drain();
+    else this.wake(CAPACITY_POLL_MS);
+  }
+
+  remove(waiter: CapacityWaiter): void {
+    this.#waiters.delete(waiter);
+    if (this.#waiters.size === 0) {
+      clearTimeout(this.#timer);
+      capacityQueues.delete(this.#key);
+    }
+  }
+
+  wake(delay = 0): void {
+    clearTimeout(this.#timer);
+    if (!this.#waiters.size) return;
+    const now = performance.now();
+    for (const waiter of this.#waiters) delay = Math.min(delay, waiter.deadline - now);
+    this.#timer = setTimeout(() => this.#drain(), Math.max(0, delay));
+  }
+
+  #drain(): void {
+    // Stable order within each lane. Each reservation consumes only an eligible account's slot.
+    for (const waiter of [...this.#waiters].sort((a, b) => a.priority - b.priority)) waiter.tryReserve();
+    this.wake(CAPACITY_POLL_MS);
+  }
+}
 
 function routingError(code: ManagedRoutingErrorCode, retryAt?: string): ManagedTtsRoutingError {
   return new ManagedTtsRoutingError(code, retryAt);
@@ -304,10 +362,11 @@ export class ManagedTtsRouter<Account extends ManagedRoutingAccount = ManagedRou
   readonly #options: ManagedRouterOptions<Account>;
   readonly #quota: TtsQuota;
   readonly #turns = new Map<string, Turn>();
-  readonly #pendingForeground = new Map<string, number>();
+  readonly #capacityKey: DatabaseSync | string;
 
   constructor(db: DatabaseSync, settings: ManagedRoutingSettings<Account>, options: ManagedRouterOptions<Account>) {
     this.#db = db;
+    this.#capacityKey = db.location() ?? db;
     this.#settings = settings;
     this.#options = options;
     this.#quota = new TtsQuota(db, options.officialQuota);
@@ -337,6 +396,7 @@ export class ManagedTtsRouter<Account extends ManagedRoutingAccount = ManagedRou
     if (request.workKey !== undefined && (!request.workKey || !request.bookId)) throw new Error('shared TTS work requires a key and book');
     const attempted = new Set<string>();
     let lastError: TtsProviderError | null = null;
+    let uncertainError: TtsProviderError | null = null;
     const source = requestSource(request);
     const budget = requestBudget(source, request);
     const recover = source === 'immediate' && request.castAssigned && request.bookId ? request.recoverClip : undefined;
@@ -346,21 +406,20 @@ export class ManagedTtsRouter<Account extends ManagedRoutingAccount = ManagedRou
 
     while (sends < MAX_ATTEMPTS) {
       request.signal?.throwIfAborted();
-      const busyAccounts = request.castAssigned && !request.background && attempted.size === 0
-        ? new Set<string>() : undefined;
       let candidate: Selection<Account> | null;
       try {
-        candidate = this.#reserve(request, attempted, { busyAccounts });
-        if (!candidate && busyAccounts?.size) {
-          candidate = await this.#waitForCapacity(request, attempted, busyAccounts);
-        }
+        const selection = this.#select(request, attempted, sends === 0 && source !== 'preview');
+        candidate = selection instanceof Promise ? await selection : selection;
+        if (!candidate) break;
+        this.#preflight(request, candidate);
       } catch (error) {
-        // A failed recovery is never a preflight rejection that another caller may resend.
-        if (lastError && error instanceof ManagedTtsRoutingError && error.code === 'no_candidate') throw lastError;
+        // Routing errors after an uncertain charge must not turn into a fresh synthesis request.
+        if (error instanceof ManagedTtsRoutingError) {
+          if (uncertainError) throw uncertainError;
+          if (lastError && error.code === 'no_candidate') throw lastError;
+        }
         throw error;
       }
-      if (!candidate) break;
-      this.#preflight(request, candidate);
       if (candidate.turn && candidate.groupId) this.#turns.set(candidate.groupId, candidate.turn);
       attempted.add(candidate.account.id);
       sends++;
@@ -376,6 +435,7 @@ export class ManagedTtsRouter<Account extends ManagedRoutingAccount = ManagedRou
       } catch (failure) {
         if (request.signal?.aborted) {
           this.#quota.finish(candidate.attemptId, 'uncertain', 'canceled', this.#now());
+          this.#wakeCapacity();
           request.signal.throwIfAborted();
         }
         const transient = failure instanceof TtsProviderError && (failure.code === 'unavailable' || failure.code === 'timeout') &&
@@ -383,11 +443,8 @@ export class ManagedTtsRouter<Account extends ManagedRoutingAccount = ManagedRou
         // Only a proven not-sent failure is safe to send again: an uncertain or unknown-delivery
         // attempt may already have been charged, so resending it would double-bill. Uncertain
         // failures may still check inventory once in case another reader stocked the clip.
-        // With retryUncertain, accept that risk for stability: move to another candidate, never the same account twice.
-        const uncertainResend = this.#options.retryUncertain === true && failure instanceof TtsProviderError &&
-          (failure.uncertain || failure.delivery === 'unknown') &&
-          (failure.code === 'timeout' || failure.code === 'unavailable') &&
-          (candidate.fallback || (candidate.groupId !== null && this.#groupRouting(candidate.groupId) !== 'manual')) && !signal.aborted;
+        const uncertainResend = this.#options.retryUncertain === true && transient && candidate.fallback &&
+          (failure.uncertain || failure.delivery === 'unknown') && !signal.aborted && sends < MAX_ATTEMPTS;
         const willResend = transient && failure.delivery === 'not_sent' && !failure.uncertain && !signal.aborted &&
           !candidate.fallback && sends < MAX_ATTEMPTS;
         const shortRecovery = !!recover && transient && !recovered &&
@@ -408,29 +465,25 @@ export class ManagedTtsRouter<Account extends ManagedRoutingAccount = ManagedRou
           if (!willResend && !uncertainResend || performance.now() >= deadline) throw error;
           recovered = true;
           lastError = error;
-          // A proven not-sent failure may safely return to the same account; an uncertain one must not.
-          if (uncertainResend) attempted.add(candidate.account.id); else attempted.delete(candidate.account.id);
-          request = { ...request, preferredVoiceId: candidate.voice.id, keepVoice: true };
+          if (uncertainResend) uncertainError = error;
+          else {
+            attempted.delete(candidate.account.id);
+            request = { ...request, preferredVoiceId: candidate.voice.id, keepVoice: true };
+          }
           continue;
         }
-        if (error.scope === 'input' || error.code === 'pronunciation_unsupported') throw error;
-        if (error instanceof TtsProviderError && this.#options.retryUncertain === true && (error.uncertain || error.delivery === 'unknown') &&
-            (error.code === 'timeout' || error.code === 'unavailable') && !signal.aborted && !request.signal?.aborted &&
-            (candidate.fallback || (candidate.groupId !== null && this.#groupRouting(candidate.groupId) !== 'manual'))) {
-          // Background jobs have no live recovery window; hand the next group member to the retry loop instead.
-          // keepVoice would pin the next selection to the account that just timed out, so release it for this resend.
-          lastError = error;
-          attempted.add(candidate.account.id);
-          request = { ...request, keepVoice: false, preferredVoiceId: undefined };
+        if (uncertainResend) {
+          uncertainError = error;
           continue;
         }
-        if (error.uncertain) throw error;
-        if (error.delivery === 'unknown') throw error;
+        if (error.uncertain || error.delivery === 'unknown') throw error;
+        if (error.scope === 'input' || error.code === 'pronunciation_unsupported') throw uncertainError ?? error;
         lastError = error;
         if (!candidate.fallback) break;
         continue;
       }
       this.#quota.finish(candidate.attemptId, 'succeeded', null, this.#now());
+      this.#wakeCapacity();
       if (request.workKey) {
         const work = getTtsPlanWork(this.#db, request.workKey);
         if (request.signal?.aborted) {
@@ -462,7 +515,7 @@ export class ManagedTtsRouter<Account extends ManagedRoutingAccount = ManagedRou
         unresolvedCount: unresolved.length, attemptId: candidate.attemptId,
       };
     }
-    throw lastError ?? routingError('no_candidate');
+    throw uncertainError ?? lastError ?? routingError('no_candidate');
   }
 
   /** The consumer must drain through EOF and await delivery before resolving. */
@@ -473,7 +526,8 @@ export class ManagedTtsRouter<Account extends ManagedRoutingAccount = ManagedRou
     }
     if (request.bookId !== null && !request.beforeAttempt) throw new Error('book synthesis requires beforeAttempt');
     request.signal?.throwIfAborted();
-    const candidate = this.#reserve(request, new Set(), { streaming: true });
+    const selection = this.#select(request, new Set(), !request.preview, true);
+    const candidate = selection instanceof Promise ? await selection : selection;
     if (!candidate) throw routingError('no_candidate');
     this.#preflight(request, candidate);
 
@@ -493,6 +547,7 @@ export class ManagedTtsRouter<Account extends ManagedRoutingAccount = ManagedRou
       stop.abort();
       if (request.signal?.aborted) {
         this.#quota.finish(candidate.attemptId, 'uncertain', 'canceled', this.#now());
+        this.#wakeCapacity();
         request.signal.throwIfAborted();
       }
       throw this.#recordProviderFailure(candidate, failure, deadline.aborted);
@@ -556,6 +611,7 @@ export class ManagedTtsRouter<Account extends ManagedRoutingAccount = ManagedRou
     } finally {
       signal.removeEventListener('abort', onAbort);
       reader.releaseLock();
+      this.#wakeCapacity();
     }
   }
 
@@ -651,15 +707,24 @@ export class ManagedTtsRouter<Account extends ManagedRoutingAccount = ManagedRou
 
   #preflight(request: ManagedSpeakRequest, candidate: Selection<Account>): void {
     const dispatch = () => {
+      request.signal?.throwIfAborted();
+      request.checkSharedClip?.();
       request.beforeAttempt?.();
       request.signal?.throwIfAborted();
+      const pin = request.currentVoicePin?.();
+      if (pin && pin !== candidate.voice.id) throw routingError('capacity');
       const current = this.#settings.listRoutingAccounts().find((account) => account.id === candidate.account.id);
       if (!current?.enabled) throw routingError('no_candidate');
       const allowed = this.#memberFilter(request);
-      if (allowed) {
-        const voice = this.#settings.getRoutingVoice(candidate.voice.id);
-        if (!voice?.enabled || voice.accountId !== current.id || voice.providerVoiceId !== candidate.voice.providerVoiceId ||
-            !allowed(voice, current)) throw routingError('no_candidate');
+      const voice = this.#settings.getRoutingVoice(candidate.voice.id);
+      if (!voice?.enabled || voice.visibility === 'disabled' || voice.accountId !== current.id ||
+          voice.providerVoiceId !== candidate.voice.providerVoiceId || (allowed && !allowed(voice, current))) {
+        throw routingError('no_candidate');
+      }
+      if (candidate.groupId) {
+        const group = this.#settings.getRoutingGroup(candidate.groupId);
+        if (!group?.enabled || !group.members.some(({ voiceId }) => voiceId === voice.id) ||
+            (group.routing === 'manual' && group.manualVoiceId !== voice.id)) throw routingError('no_candidate');
       }
       if (request.bookId !== null && !this.#settings.canSendBook(request.bookId, current.id)) {
         throw routingError('no_candidate');
@@ -682,6 +747,7 @@ export class ManagedTtsRouter<Account extends ManagedRoutingAccount = ManagedRou
       try { request.observeDispatch?.(candidate.attemptId); } catch { /* Optional observation only. */ }
     } catch (error) {
       this.#quota.release(candidate.attemptId, this.#now());
+      this.#wakeCapacity();
       throw error;
     }
   }
@@ -718,6 +784,7 @@ export class ManagedTtsRouter<Account extends ManagedRoutingAccount = ManagedRou
         this.#quota.hold(candidate.account.id, key, error.code, now, retryAtTime);
       }
     });
+    this.#wakeCapacity();
     const retryAt = iso(retryAtTime) ?? (error.retryAt && quotaTime(error.retryAt) !== null && quotaTime(error.retryAt)! > now
       ? error.retryAt : undefined);
     return new TtsProviderError(error.code, {
@@ -726,49 +793,79 @@ export class ManagedTtsRouter<Account extends ManagedRoutingAccount = ManagedRou
     });
   }
 
-  async #waitForCapacity(request: ManagedSpeakRequest, attempted: ReadonlySet<string>, busyAccounts: Set<string>): Promise<Selection<Account> | null> {
-    const deadline = performance.now() + FOREGROUND_WAIT_MS;
-    let delay = 25;
-    while (busyAccounts.size) {
-      const remaining = deadline - performance.now();
-      if (remaining <= 0) throw routingError('capacity');
-      for (const id of busyAccounts) {
-        this.#pendingForeground.set(id, (this.#pendingForeground.get(id) ?? 0) + 1);
-      }
-      try {
-        await sleep(Math.min(delay, remaining), undefined, { signal: request.signal });
-      } catch (error) {
-        request.signal?.throwIfAborted();
-        throw error;
-      } finally {
-        for (const id of busyAccounts) {
-          const count = this.#pendingForeground.get(id)!;
-          if (count === 1) this.#pendingForeground.delete(id);
-          else this.#pendingForeground.set(id, count - 1);
-        }
-      }
+  #select(request: ManagedSpeakRequest, attempted: ReadonlySet<string>, wait: boolean, streaming = false):
+    Selection<Account> | null | Promise<Selection<Account> | null> {
+    const capacity: CapacityCheck = {};
+    const reserve = () => {
       request.signal?.throwIfAborted();
-      if (performance.now() >= deadline) throw routingError('capacity');
-      // Recheck eligibility and reserve synchronously between sleeps.
-      busyAccounts.clear();
-      const candidate = this.#reserve(request, attempted, { busyAccounts });
-      if (candidate) return candidate;
-      delay = Math.min(delay * 2, 100);
+      return this.#reserve(request, attempted, streaming, wait ? capacity : undefined);
+    };
+    let queue = capacityQueues.get(this.#capacityKey);
+    if (!queue) {
+      const result = reserve();
+      if (result !== 'wait') return result;
+      queue = new CapacityQueue(this.#capacityKey);
     }
-    return null;
+    const waitMs = request.background ? BACKGROUND_WAIT_MS
+      : request.castAssigned ? CAST_PLAYBACK_WAIT_MS : FOREGROUND_WAIT_MS;
+    const deadline = performance.now() + waitMs;
+    const pending = Promise.withResolvers<Selection<Account> | null>();
+    const cleanup = () => {
+      queue.remove(waiter);
+      request.signal?.removeEventListener('abort', cancel);
+    };
+    const cancel = () => {
+      cleanup();
+      pending.reject(request.signal?.reason);
+    };
+    const source = requestSource(request);
+    const waiter: CapacityWaiter = {
+      deadline,
+      priority: source === 'immediate' ? 0 : source === 'background' ? (request.automatic ? 1 : 2) : 3,
+      tryReserve: () => {
+        try {
+          if (performance.now() >= deadline) throw routingError('capacity');
+          const result = reserve();
+          if (result === 'wait') return;
+          cleanup();
+          pending.resolve(result);
+        } catch (error) {
+          cleanup();
+          pending.reject(error);
+        }
+      },
+    };
+    request.signal?.addEventListener('abort', cancel, { once: true });
+    queue.add(waiter);
+    return pending.promise;
   }
 
-  #reserve(request: ManagedSpeakRequest, attempted: ReadonlySet<string>,
-    { streaming = false, busyAccounts }: { streaming?: boolean; busyAccounts?: Set<string> } = {},
-  ): Selection<Account> | null {
+  #wakeCapacity(): void {
+    capacityQueues.get(this.#capacityKey)?.wake();
+  }
+
+  #reserve(request: ManagedSpeakRequest, attempted: ReadonlySet<string>, streaming: boolean, capacity?: CapacityCheck):
+    Selection<Account> | null | 'wait' {
     const now = this.#now();
     const work = request.workKey ? { workKey: request.workKey, bookId: request.bookId!, jobId: request.jobId } : null;
     const source = requestSource(request);
     const budget = requestBudget(source, request);
     const budgetKey = requestBudgetKey(request, source);
     return withImmediateTransaction(this.#db, () => {
+      request.checkSharedClip?.();
       if (work) recoverTtsPlanWork(this.#db, now);
       else this.#quota.recoverExpired(now);
+      if (work && request.sharedSegmentKey) {
+        const active = getActiveSharedTtsPlanWork(this.#db, request.sharedSegmentKey, work.bookId);
+        if (!active) {
+          const uncertain = capacity?.sharedAttemptId && this.#quota.uncertainFailure(capacity.sharedAttemptId);
+          if (uncertain) throw new TtsProviderError(uncertain, { uncertain: true });
+        } else {
+          if (!capacity) throw routingError('capacity');
+          capacity.sharedAttemptId = active.attempt_id ?? undefined;
+          return 'wait';
+        }
+      }
       if (work) checkTtsPlanWorkDispatchable(this.#db, work);
       if (budgetKey && this.#quota.dispatchesSinceSuccess(budgetKey) >= MAX_DISPATCHES_PER_TARGET) {
         throw routingError('dispatch_limit');
@@ -790,6 +887,8 @@ export class ManagedTtsRouter<Account extends ManagedRoutingAccount = ManagedRou
       if (request.keepVoice && request.preferredVoiceId) {
         members = members.filter(({ voiceId }) => voiceId === request.preferredVoiceId);
       }
+      const pin = request.currentVoicePin?.();
+      if (pin) members = members.filter(({ voiceId }) => voiceId === pin);
       if (request.excludedVoiceId) members = members.filter(({ voiceId }) => voiceId !== request.excludedVoiceId);
       const accounts = new Map(this.#settings.listRoutingAccounts().map((account) => [account.id, account]));
       const snapshots = new Map<string, AccountSnapshot>();
@@ -844,7 +943,6 @@ export class ManagedTtsRouter<Account extends ManagedRoutingAccount = ManagedRou
         if (eligibility.state === 'capacity') {
           busy = true;
           blocked.push({ code: 'capacity', retryAt: null });
-          busyAccounts?.add(account.id);
         } else if (eligibility.state === 'blocked') {
           blocked.push(eligibility.block);
         } else {
@@ -860,7 +958,7 @@ export class ManagedTtsRouter<Account extends ManagedRoutingAccount = ManagedRou
           if (storageForbidden && !fits) throw routingError('voice_storage_disabled');
         }
         if (!attempted.size && blocked.length) {
-          if (busy && busyAccounts?.size) return null;
+          if (busy && capacity) return 'wait';
           if (busy && request.background) throw routingError('capacity');
           if (busy && !attempted.size) {
             const resource = blocked.filter((block) => block.code === 'quota' || block.code === 'rate_limit');
@@ -891,14 +989,10 @@ export class ManagedTtsRouter<Account extends ManagedRoutingAccount = ManagedRou
       if (work) reserveTtsPlanWork(this.#db, work, attemptId, now);
       return {
         ...candidate, attemptId, groupId: group?.id ?? null,
-        fallback: !!group && group.routing !== 'manual' && !(request.keepVoice && request.preferredVoiceId),
+        fallback: !!group && group.routing !== 'manual' && !pin && !request.keepVoice,
         source, budget, budgetKey, turn,
       };
     });
-  }
-
-  #groupRouting(groupId: string): string | undefined {
-    return this.#settings.getRoutingGroup(groupId)?.routing;
   }
 
   #prepare(account: Account, voice: ManagedRoutingVoice, request: ManagedSpeakRequest): Prepared | null {
@@ -922,19 +1016,7 @@ export class ManagedTtsRouter<Account extends ManagedRoutingAccount = ManagedRou
       const block = quotaBlock(snapshot.quota, prepared, reserve, this.#now());
       return { state: 'blocked', block: block ?? { code: 'quota', retryAt: null } };
     }
-    const concurrent = request.background ? Math.max(1, account.maxConcurrency - 1) : account.maxConcurrency;
-    if ((request.background && this.#pendingForeground.has(account.id)) ||
-        this.#quota.inFlight(account.id) >= concurrent) {
-      return { state: 'capacity' };
-    }
-    if (request.background && account.maxConcurrency <= 1) {
-      const now = this.#now();
-      const lastImmediate = this.#quota.lastDispatchedAt(account.id, 'immediate');
-      const grace = this.#options.immediateGraceMs ?? SINGLE_SLOT_IMMEDIATE_GRACE_MS;
-      if (lastImmediate !== null && now - lastImmediate < grace) {
-        return { state: 'blocked', block: { code: 'capacity', retryAt: lastImmediate + grace } };
-      }
-    }
+    if (this.#quota.inFlight(account.id) >= account.maxConcurrency) return { state: 'capacity' };
     return { state: 'available' };
   }
 

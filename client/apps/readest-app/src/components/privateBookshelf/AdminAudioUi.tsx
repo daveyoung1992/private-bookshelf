@@ -1,7 +1,7 @@
 import { ChevronRight } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { VariableSizeList, type ListChildComponentProps } from 'react-window';
-import { aiReason } from './AdminAiState';
+import { aiReason, AiTime } from './AdminAiState';
 import { taskStyles } from './AdminTaskStyles';
 
 type AudioVersion = { content_version: number; cast_revision_id: string };
@@ -14,7 +14,7 @@ export const audioFailureLabels: Readonly<Record<string, string>> = {
   voice_unavailable: '当前配音音色不可用。',
   model_unavailable: '当前合成模型不可用，请检查供应商配置。',
   dispatch_limit: '已达到生成次数上限，请检查合成服务。',
-  capacity: '合成服务繁忙，正在等待。',
+  capacity: '等待合成服务释放可用容量。',
   unavailable: '合成供应商暂时无法连接。',
   storage_full: '音频存储空间不足。',
   storage_disabled: '暂未开启录音保存。',
@@ -34,7 +34,7 @@ export const audioFailureLabels: Readonly<Record<string, string>> = {
   voice_replacement_limit: '该片段已有换声结果，请查看当前配音和录音。',
   voice_replacement_in_progress: '这段录音已纳入正在处理的换声范围，任务会排队。',
   voice_replacement_expired: '暂存音频已过期，重试会重新准备该章的替换片段。',
-  regeneration_overlap: '这段音频已被其他任务处理，当前任务会等待并继续。',
+  regeneration_overlap: '其他任务正在处理同一章，完成后会自动继续。',
   regeneration_unverified_range: '无法核对现有片段与正文的对应关系，原录音仍可播放。',
   regeneration_ranges_changed: '章节片段在重录期间发生变化，原录音仍可播放。',
   no_candidate: '暂无可保存录音的音色。',
@@ -54,7 +54,7 @@ export const audioFailureLabels: Readonly<Record<string, string>> = {
 
 export function taskReason(code?: string | null, audio = false) {
   if (!code) return '';
-  if (code === 'capacity') return '等待可用的合成位置。';
+  if (code === 'capacity' && !audio) return '等待分析服务释放可用容量。';
   if (code === 'layout_mismatch') return '章节结构已变化，请重新核对。';
   if (code === 'unsplittable') return '无法拆分朗读片段，请检查章节内容。';
   if (audio && Object.hasOwn(audioFailureLabels, code)) return audioFailureLabels[code]!;
@@ -64,6 +64,13 @@ export function taskReason(code?: string | null, audio = false) {
   if (['usage_unknown', 'unknown_usage', 'uncertain', 'delivery_unknown'].includes(code)) return '用量不明，请先核对供应商记录，避免重复扣费。';
   if (['book_not_authorized', 'model_not_authorized', 'external_transfer_denied', 'book_ai_disabled'].includes(code)) return '分析未获授权，请核对书籍和模型设置。';
   return aiReason(code, '任务暂时无法继续，请核对任务详情和服务设置。');
+}
+
+export function TaskRetryTime({ value, paused }: { value?: string | null; paused?: boolean }) {
+  const retryAt = value ? Date.parse(value) : NaN;
+  if (!Number.isFinite(retryAt)) return null;
+  const label = paused ? '恢复后最早可重试' : retryAt <= Date.now() ? '已到重试时间' : '预计重试';
+  return <small>{label} <AiTime value={value} /></small>;
 }
 
 export function tasksHref({ view = 'active', book, blocked_by, category, status, page }: {

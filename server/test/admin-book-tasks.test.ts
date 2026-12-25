@@ -176,6 +176,7 @@ test('unified book task board reports real server states and never exposes inter
   const runningJob = insertAudioJob(app, runningSynthesis, {
     status: 'running', owner: 'audio-worker', lease_until: now + 30_000, chapters: 2, completed: 1, automatic: 1,
   });
+  insertAudioJob(app, runningSynthesis, { status: 'queued', automatic: 0 });
   const staleSynthesis = bookWithChapters(app, '合成租约过期');
   insertAudioJob(app, staleSynthesis, { status: 'running', owner: 'audio-worker', lease_until: now - 1 });
   const failedSynthesis = bookWithChapters(app, '合成失败');
@@ -412,6 +413,12 @@ test('single-book inventory uses only its index, reports focus and never dispatc
   assert.equal(db.prepare('SELECT total_changes() AS n').get()!.n, before);
   assert.equal(exec.mock.calls[0]!.arguments[0], 'BEGIN');
   assert.ok(exec.mock.calls.every(call => !/IMMEDIATE/i.test(call.arguments[0])));
+
+  const manual = insertAudioJob(app, book, { status: 'running', automatic: 0, owner: 'worker', lease_until: Date.now() + 60_000 });
+  const [withManual] = bookTaskBoard(sources, { book_id: book.id }).books;
+  assert.equal(withManual!.replenishment.state, 'pending');
+  assert.equal(withManual!.replenishment.next_ordinal, 3);
+  assert.deepEqual(withManual!.active_tasks?.map(task => [task.id, task.kind, task.status]), [[`audio:${manual}`, 'targeted', 'running']]);
 });
 
 test('chapter grid matches the directory, resolves overlapping work and hides old audio without analysis', async t => {

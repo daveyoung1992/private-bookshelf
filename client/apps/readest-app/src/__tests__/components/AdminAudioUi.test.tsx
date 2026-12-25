@@ -1,6 +1,6 @@
 import { cleanup, render, screen } from '@testing-library/react';
 import { afterEach, expect, test } from 'vitest';
-import { AudioProgress, castHref, taskReason } from '@/components/privateBookshelf/AdminAudioUi';
+import { AudioProgress, castHref, taskReason, TaskRetryTime } from '@/components/privateBookshelf/AdminAudioUi';
 
 afterEach(cleanup);
 
@@ -24,6 +24,19 @@ test('cast routes distinguish task records, inventory and ordinary book navigati
   expect(castHref('b/1', 'stock')).toBe('#books/b%2F1/cast/stock');
   expect(castHref('b/1', 'tasks')).toBe('#books/b%2F1/cast/tasks');
   expect(castHref('b/1')).toBe('#books/b%2F1/cast');
+});
+
+test('retry time distinguishes scheduled, due and paused retries', () => {
+  const future = new Date(Date.now() + 60_000).toISOString();
+  const past = new Date(Date.now() - 60_000).toISOString();
+  const { rerender, container } = render(<TaskRetryTime value={future} />);
+  expect(screen.getByText(/预计重试/).querySelector('time')).toHaveProperty('dateTime', future);
+  rerender(<TaskRetryTime value={past} />);
+  expect(screen.getByText(/已到重试时间/).querySelector('time')).toHaveProperty('dateTime', past);
+  rerender(<TaskRetryTime value={past} paused />);
+  expect(screen.getByText(/恢复后最早可重试/).querySelector('time')).toHaveProperty('dateTime', past);
+  rerender(<TaskRetryTime value='invalid' />);
+  expect(container.textContent).toBe('');
 });
 
 test('reasons present a safe explanation for unrecognized service responses', () => {

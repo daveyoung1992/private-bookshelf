@@ -81,7 +81,7 @@ test('per-book filtering reaches older failures and renders real audio and readi
   expect(link).toHaveProperty('hash', '#audio-jobs/%E6%96%B0%2F%E4%B9%A6/job%2F2');
   await waitFor(() => expect(link.textContent).toContain('序章 至 来信 · 共 3 章'));
   expect(screen.getByText('供应商额度不足。')).toBeTruthy();
-  expect(screen.getByText(/预计重试/).querySelector('time')?.dateTime).toBe(failure.retry_at);
+  expect(screen.getByText(/已到重试时间/).querySelector('time')?.dateTime).toBe(failure.retry_at);
   expect(load).toHaveBeenLastCalledWith({ view: 'history', category: undefined, status: undefined, book_id: '新/书', limit: 30, offset: 0 });
   expect(api.adminTaskBooks).not.toHaveBeenCalled();
 });

@@ -17,7 +17,7 @@ export class ManagedTtsRoutingError extends Error {
   }
 }
 
-/** Foreground in-flight identity, separate from the background work key for the same segment. */
+/** Live work keeps its own ledger key for commit tracking. */
 export function liveWorkKey(segmentKey: string): string {
   return `live:${segmentKey}`;
 }
@@ -37,6 +37,13 @@ export type TtsPlanWork = {
 
 export function getTtsPlanWork(db: DatabaseSync, workKey: string): TtsPlanWork | null {
   return (db.prepare('SELECT * FROM tts_plan_work WHERE work_key = ?').get(workKey) as TtsPlanWork | undefined) ?? null;
+}
+
+/** Both ledger keys represent the same clip. Check under the reservation transaction. */
+export function getActiveSharedTtsPlanWork(db: DatabaseSync, segmentKey: string, bookId: string): TtsPlanWork | null {
+  return (db.prepare(`SELECT * FROM tts_plan_work WHERE work_key IN (?, ?) AND book_id = ?
+    AND state IN ('reserved', 'dispatched', 'awaiting_commit') LIMIT 1`)
+    .get(segmentKey, liveWorkKey(segmentKey), bookId) as TtsPlanWork | undefined) ?? null;
 }
 
 /** Caller has checked for a usable object under its shared-audio lease. */

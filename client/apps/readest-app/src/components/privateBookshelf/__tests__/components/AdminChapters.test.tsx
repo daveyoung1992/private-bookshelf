@@ -51,11 +51,14 @@ test.each([false, true])('loads one book snapshot beside or before the unchanged
   expect(await panel.findByRole('link', { name: '灯塔' })).toHaveProperty('hash', `${root}/2/audio`);
   expect(panel.getByRole('link', { name: '海风' })).toHaveProperty('hash', `${root}/3/audio`);
   expect(panel.getByText('连续可播').nextElementSibling?.textContent).toBe('1 章');
-  expect(panel.getByText('库存待补需求')).toBeTruthy();
+  expect(panel.getByText('库存待补')).toBeTruthy();
+  expect(panel.getByRole('link', { name: '范围补齐' })).toHaveProperty('hash', '#tasks/fill/' + encodeURIComponent(book.id));
+  expect(panel.getByText(/暂无补货任务/)).toBeTruthy();
+  expect(panel.getByRole('link', { name: '第 4 章' })).toHaveProperty('hash', `${root}/4/audio`);
   expect(panel.getByRole('link', { name: '查看本书全部任务' })).toHaveProperty('hash', `#tasks?view=active&book=${encodeURIComponent(book.id)}`);
   const summary = within(panel.getByRole('region', { name: '本书活动任务' }));
   expect(summary.getAllByRole('article')).toHaveLength(2);
-  for (const label of ['范围补齐', '排队中', '序 · 共 2 章', '音频存储空间不足。', '章节音频更新', '待确认']) {
+  for (const label of ['范围补齐', '等待中', '序 · 共 2 章', '音频存储空间不足。', '章节音频更新', '待确认']) {
     expect(summary.getByText(label)).toBeTruthy();
   }
   expect(summary.getByRole('link', { name: '前往确认' })).toHaveProperty('hash', `${root}/3/audio`);
@@ -96,7 +99,7 @@ test('handles missing titles and no listening record, and only displays demand w
   render(<AdminChapters api={api} book={book} />);
   expect(await screen.findByText('尚无收听记录')).toBeTruthy();
   expect(screen.getByRole('link', { name: '第 8 章' })).toHaveProperty('hash', `${root}/8/audio`);
-  expect(screen.queryByText('库存待补需求')).toBeNull();
+  expect(screen.queryByText(/暂无补货任务/)).toBeNull();
   const pause = screen.getByRole('button', { name: '暂停库存' });
   fireEvent.click(pause);
   fireEvent.click(pause);
@@ -104,6 +107,38 @@ test('handles missing titles and no listening record, and only displays demand w
   fireEvent.click(screen.getByRole('button', { name: '恢复库存' }));
   await screen.findByText('自动准备已恢复。');
   expect(adminAudioInventoryAction.mock.calls).toEqual([[book.id, 'pause'], [book.id, 'resume']]);
+});
+
+test.each([
+  { state: 'none', paused: null, label: '未登记自动补货' },
+  { state: 'satisfied', paused: false, label: '库存已满足' },
+] as const)('shows $label without implying a replenishment job', async ({ state, paused, label }) => {
+  const { api, stock, tasks } = fixture();
+  const retryAt = new Date(Date.now() + 60_000).toISOString();
+  Object.assign(stock, { state, paused, next_ordinal: null });
+  Object.assign(tasks[0]!, { reason: 'capacity', retry_at: retryAt });
+  render(<AdminChapters api={api} book={book} />);
+  const panel = within(screen.getByRole('region', { name: '任务与库存总览' }));
+  expect(await panel.findByText(label)).toBeTruthy();
+  expect(panel.getByRole('button', { name: '暂停库存' })).toHaveProperty('disabled', paused === null);
+  expect(panel.queryByText(/暂无补货任务/)).toBeNull();
+  expect(panel.getByText('等待合成服务释放可用容量。')).toBeTruthy();
+  expect(panel.getByText(/预计重试/).querySelector('time')).toHaveProperty('dateTime', retryAt);
+});
+
+test('inventory capacity without an automatic job is separate from provider backoff, and failure links preserve book filters', async () => {
+  const { api, stock, tasks } = fixture();
+  tasks.length = 0;
+  Object.assign(stock, { state: 'waiting', next_ordinal: null, reason: 'capacity' });
+  const view = render(<AdminChapters api={api} book={book} />);
+  expect(await screen.findByText('当前没有可调度的补货章节。')).toBeTruthy();
+  expect(screen.getByText('暂无补货任务')).toBeTruthy();
+  expect(screen.queryByText(/合成服务/)).toBeNull();
+  view.unmount();
+  Object.assign(stock, { state: 'failed', reason: null });
+  render(<AdminChapters api={api} book={book} />);
+  expect(await screen.findByRole('link', { name: '查看音频任务失败记录' }))
+    .toHaveProperty('hash', `#tasks?view=history&book=${encodeURIComponent(book.id)}&category=audio&status=failed`);
 });
 
 test('defers the first snapshot while hidden, polls every five seconds while visible and stops on unmount', async () => {

@@ -101,7 +101,7 @@ function selectedAudio(overrides: Partial<ManagedSynthesisResult> = {}): Managed
     accountId: 'account', storageAllowed: true, attemptId: 'attempt', ...overrides };
 }
 
-test('foreground uses an independent live work key and does not wait for a background writer or pending work', { timeout: 2000 }, async (t) => {
+test('foreground passes the physical clip identity while keeping a distinct commit key', { timeout: 2000 }, async (t) => {
   const { db, store } = setup(t);
   const anchor = addManifest(db, 'manifest', [{ source: 'text', start: 0, end: 3 }]);
   const backgroundKey = segmentId(anchor);
@@ -118,6 +118,7 @@ test('foreground uses an independent live work key and does not wait for a backg
       seen.push(routing);
       routing.beforeAttempt?.();
       assert.equal(routing.workKey, `live:${backgroundKey}`);
+      assert.equal(routing.sharedSegmentKey, backgroundKey);
       attemptRow(db, routing.workKey!, 'live-attempt', 'awaiting_commit');
       return selectedAudio({ actualVoiceId: routing.preferredVoiceId ?? 'narrator', attemptId: 'live-attempt' });
     },
@@ -172,7 +173,7 @@ test('foreground sharing keeps the second reader alive when the first cancels af
   assert.equal(getTtsPlanWork(db, `live:${segmentId(anchor)}`)?.state, 'completed');
 });
 
-test('background uses its own work key beside a foreground row and completes without waiting for foreground', { timeout: 2000 }, async (t) => {
+test('automatic background passes the physical clip identity and priority to routing', { timeout: 2000 }, async (t) => {
   const { db, store } = setup(t);
   const anchor = addManifest(db, 'manifest', [{ source: 'text', start: 0, end: 3 }]);
   const backgroundKey = segmentId(anchor);
@@ -184,11 +185,13 @@ test('background uses its own work key beside a foreground row and completes wit
     speak: async (routing) => {
       routing.beforeAttempt?.();
       assert.equal(routing.workKey, backgroundKey);
+      assert.equal(routing.sharedSegmentKey, backgroundKey);
+      assert.equal(routing.automatic, true);
       attemptRow(db, backgroundKey, 'background-attempt', 'awaiting_commit');
       return selectedAudio({ actualVoiceId: routing.preferredVoiceId ?? 'narrator', attemptId: 'background-attempt' });
     },
   });
-  const result = await castAudio.renderJob(renderRequest(anchor, { beforeCommit: (voice) => commits.push(voice) }));
+  const result = await castAudio.renderJob(renderRequest(anchor, { automatic: true, beforeCommit: (voice) => commits.push(voice) }));
   assert.equal(result.actualVoiceId, 'narrator');
   assert.deepEqual(commits, ['narrator']);
   assert.equal(store.lookup(anchor)?.actual_voice_id, 'narrator');
@@ -265,13 +268,16 @@ test('background and staged replacement refuse to publish after storage permissi
     canReplacePinnedVoice: () => false,
     speak: async (routing) => {
       routing.beforeAttempt?.();
+      assert.equal(routing.sharedSegmentKey, undefined);
+      assert.equal(routing.automatic, false);
+      assert.equal(routing.workKey, segmentId(legacy, `replacement:${replacementId}`));
       attemptRow(db, routing.workKey!, 'replacement-attempt', 'awaiting_commit');
       allowed = false;
       return selectedAudio({ actualVoiceId: 'replacement-voice', attemptId: 'replacement-attempt' });
     },
   });
   await assert.rejects(replacementAudio.renderJob(renderRequest(legacy, {
-    role: 'speaker', replacement: { id: replacementId },
+    role: 'speaker', automatic: false, replacement: { id: replacementId },
   })), (error) => error instanceof ManagedTtsRoutingError && error.code === 'voice_storage_disabled');
   assert.equal(store.lookupReplacement(replacementId, legacy), null);
   assert.equal(getTtsPlanWork(db, segmentId(legacy, `replacement:${replacementId}`))?.state, 'ready');

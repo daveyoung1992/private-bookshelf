@@ -39,12 +39,12 @@ function book(app: TestApp, title: string) {
 }
 
 type Book = ReturnType<typeof book>;
-function audio(app: TestApp, b: Book, id: string, status: string, error: string | null = null, lease: number | null = null) {
+function audio(app: TestApp, b: Book, id: string, status: string, error: string | null = null, lease: number | null = null, automatic = false) {
   app.db.prepare(`INSERT INTO audio_jobs (id, book_id, content_hash, content_version, analysis_revision_id,
     cast_revision_id, language, format, selection_json, chapter_start, chapter_end, requested_by, status,
-    error, owner, lease_until, created_at, updated_at)
+    error, owner, lease_until, created_at, updated_at, automatic)
     VALUES (?, ?, ?, 1, 'analysis', 'cast', 'zh-CN', 'wav', '{"kind":"range","start":1,"end":3}',
-      1, 3, 'admin', ?, ?, ?, ?, ?, ?)`).run(id, b.id, b.contentHash, status, error, lease ? id : null, lease, at, at);
+      1, 3, 'admin', ?, ?, ?, ?, ?, ?, ?)`).run(id, b.id, b.contentHash, status, error, lease ? id : null, lease, at, at, Number(automatic));
 }
 
 function parent(app: TestApp, b: Book, id: string, status: string, error: string | null = null) {
@@ -172,35 +172,65 @@ test('reprocess follows its active child, preserves parent progress and never ex
   assert.equal(confirmation.summary.queued_count, 0);
 });
 
-test('worker and same-book blockers use visible IDs, ignore stale leases and leave independent waits alone', async t => {
+test('live leases block the same lane or current chapter, and snapshot capacity controls global blockers', async t => {
   const { app, db, jobs, read } = await fixture(t);
+  if (!db.prepare(`SELECT 1 FROM pragma_table_info('audio_jobs') WHERE name = 'worker_ordinal'`).get()) {
+    db.exec('ALTER TABLE audio_jobs ADD COLUMN worker_ordinal INTEGER');
+  }
+  const snapshot = jobs.snapshot.bind(jobs);
+  let workersLimit = 4;
+  t.mock.method(jobs, 'snapshot', (now: number) => ({ ...snapshot(now), workers_limit: workersLimit }));
   const a = book(app, '甲'), b = book(app, '乙'), c = book(app, '丙');
   const lease = Date.now() + 60_000;
   audio(app, a, 'owner', 'running', null, lease);
   parent(app, a, 'busy', 'waiting');
   link(app, a, 'busy', 'owner');
   audio(app, a, 'same', 'queued');
+  audio(app, a, 'different-chapter', 'queued');
+  audio(app, a, 'same-chapter', 'queued');
   audio(app, b, 'stale', 'running', null, 1);
-  audio(app, c, 'target', 'waiting', 'capacity');
+  audio(app, c, 'target', 'queued');
   parent(app, c, 'queued', 'running');
   link(app, c, 'queued', 'target');
+  // The lease holder is on chapter 2 even though its persisted range starts at chapter 1.
+  db.exec(`UPDATE audio_jobs SET worker_ordinal=2 WHERE id IN ('owner', 'stale');
+    UPDATE audio_jobs SET automatic=1, chapter_start=3, chapter_end=3, worker_ordinal=2 WHERE id='different-chapter';
+    UPDATE audio_jobs SET automatic=1, chapter_start=2, chapter_end=2 WHERE id='same-chapter';
+    INSERT INTO audio_job_chapters (job_id, ordinal, content_hash, completed)
+      VALUES ('same', 1, 'hash', 1), ('same', 2, 'hash', 0), ('same', 3, 'hash', 0);`);
   db.exec('PRAGMA query_only = ON');
   try {
-    assert.deepEqual(jobs.snapshot(), { workers_used: 1, workers_limit: 2 });
+    assert.deepEqual(jobs.snapshot(), { workers_used: 1, workers_limit: 4 });
   } finally { db.exec('PRAGMA query_only = OFF'); }
   const before = await read();
-  assert.deepEqual(before.tasks.find(task => task.id === 'audio:same').blocked_by_ids, ['reprocess:busy']);
-  assert.deepEqual(before.tasks.find(task => task.id === 'reprocess:queued').blocked_by_ids, []);
+  const byId = new Map(before.tasks.map(task => [task.id, task.blocked_by_ids]));
+  assert.deepEqual(byId.get('audio:same'), ['reprocess:busy']);
+  assert.deepEqual(byId.get('audio:same-chapter'), ['reprocess:busy']);
+  assert.deepEqual(byId.get('audio:different-chapter'), []);
+  assert.deepEqual(byId.get('reprocess:queued'), []);
   assert.equal(db.prepare("SELECT owner FROM audio_jobs WHERE id='stale'").get()!.owner, 'stale');
-  db.exec("UPDATE audio_jobs SET owner=NULL, status='ready' WHERE id='stale'");
+
+  audio(app, a, 'auto-owner', 'running', null, lease, true);
+  db.exec(`UPDATE audio_jobs SET worker_ordinal=3 WHERE id='auto-owner';
+    UPDATE audio_jobs SET owner=NULL, status='ready' WHERE id='stale'`);
+  const parallel = await read(`view=active&book_id=${a.id}`);
+  assert.equal(parallel.summary.workers_used, 2);
+  assert.deepEqual(parallel.tasks.find(task => task.id === 'audio:different-chapter').blocked_by_ids, ['audio:auto-owner']);
+  assert.deepEqual(parallel.tasks.find(task => task.id === 'audio:same').blocked_by_ids, ['reprocess:busy']);
+  db.exec("UPDATE audio_job_chapters SET completed=1 WHERE job_id='same' AND ordinal=2");
+  const next = await read(`view=active&book_id=${a.id}`);
+  assert.deepEqual(next.tasks.find(task => task.id === 'audio:same').blocked_by_ids, ['audio:auto-owner', 'reprocess:busy']);
+
+  workersLimit = 3;
   audio(app, b, 'other', 'running', null, lease);
-  for (const reason of ['rate_limit', 'quota', 'storage_full', 'chapter_analysis_pending', 'chapter_cast_pending']) {
+  for (const reason of ['capacity', 'rate_limit', 'quota', 'storage_full', 'chapter_analysis_pending', 'chapter_cast_pending']) {
     audio(app, c, reason, 'waiting', reason);
   }
+  db.prepare(`UPDATE audio_jobs SET retry_at=? WHERE id='capacity'`).run(lease);
   const filtered = await read(`view=active&book_id=${c.id}`);
-  assert.deepEqual(filtered.summary, { workers_used: 2, workers_limit: 2, running_count: 2, queued_count: 7, immediate_active_count: 0 });
+  assert.deepEqual(filtered.summary, { workers_used: 3, workers_limit: 3, running_count: 3, queued_count: 10, immediate_active_count: 0 });
   const target = filtered.tasks.find(task => task.id === 'reprocess:queued');
-  assert.deepEqual(target.blocked_by_ids.sort(), ['audio:other', 'reprocess:busy']);
+  assert.deepEqual(target.blocked_by_ids, ['audio:auto-owner', 'audio:other', 'reprocess:busy']);
   for (const task of filtered.tasks.filter(task => task !== target)) {
     assert.deepEqual(task.blocked_by_ids, []);
     assert.equal(task.wait_reason, task.reason);
@@ -209,6 +239,10 @@ test('worker and same-book blockers use visible IDs, ignore stale leases and lea
   assert.deepEqual(blockers.tasks.map(task => task.id).sort(), target.blocked_by_ids);
   assert.deepEqual(blockers.summary, filtered.summary);
   assert.deepEqual((await read('view=active&blocked_by=audio:owner,audio:gone')).tasks, []);
+
+  db.exec("UPDATE audio_jobs SET retry_at=1 WHERE id='capacity'");
+  const due = await read(`view=active&book_id=${c.id}`);
+  assert.deepEqual(due.tasks.find(task => task.id === 'audio:capacity').blocked_by_ids, target.blocked_by_ids);
 });
 
 test('immediate summary counts leased pending and committing work once, including unlinked attempts', async t => {

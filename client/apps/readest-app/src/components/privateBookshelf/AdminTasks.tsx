@@ -8,7 +8,7 @@ import type {
 import { AiTime, useAiRead } from './AdminAiState';
 import { AdminAudioForm, wholeBookRange } from './AdminAudioForm';
 import { AdminAudioJobs, audioJobName, useAudioRange } from './AdminAudioJobs';
-import { AudioProgress, audioJobsHref, bookHref, chapterHref, TaskDestination, taskHref, TaskLink, TaskPage, taskReason, TaskRows, tasksHref } from './AdminAudioUi';
+import { AudioProgress, audioJobsHref, bookHref, chapterHref, TaskDestination, taskHref, TaskLink, TaskPage, taskReason, TaskRetryTime, TaskRows, tasksHref } from './AdminAudioUi';
 import { AnalysisDetail, needsAttention, TaskActions, TaskDetail, TaskFeedback, taskStatuses } from './AdminTaskDetail';
 import { AdminEmpty, AdminTitle } from './AdminUi';
 
@@ -71,7 +71,6 @@ function reasonFor(task: AdminTask) {
   if (task.category === 'reclaim' && task.status === 'failed' && !task.reclaim) {
     return task.operation === 'audio_reclaim' ? '本次回收未完成，请到存储空间重新预览并执行回收。' : '本次回收未完成。';
   }
-  if (task.blocked_by_ids?.length && !task.wait_reason && !task.reason) return '等待阻塞任务结束。';
   return taskReason(task.wait_reason ?? task.reason, task.category === 'audio');
 }
 function resultOf(task: AdminTask) {
@@ -101,12 +100,15 @@ function RecordRow({ task, book, name, scope, completed, href }: RecordProps & {
   const summary = retrying ? '系统会自动重试，无需手动处理'
     : scope || resultOf(task) || formatOf(task, book) || (progress && progress.total > 0 ? `共 ${progress.total} 章` : '');
   const reason = reasonFor(task);
+  const blocked = !!task.blocked_by_ids?.length;
+  const status = partial ? '已按需准备' : retrying ? '系统自动处理' : task.status === 'waiting' ? '等待中' : taskStatuses[task.status];
   return <TaskLink href={href ?? recordHref(task)} name={name ?? operations[task.operation]} title={taskTitle(task)}
-    status={partial ? '已按需准备' : retrying ? '系统自动处理' : taskStatuses[task.status]} active={task.status === 'ready'}
+    status={status} active={task.status === 'ready'}
     warning={needsAttention(task.status, task.reason)} summary={summary || (!task.book_title && <AiTime value={task.updated_at} />)}>
     {progress && <AudioProgress {...progress} compact />}
-    {reason && <small className='pbs-task-alert'>{reason}</small>}
-    {task.retry_at && <small>预计重试 <AiTime value={task.retry_at} /></small>}
+    {blocked && <small className='pbs-task-alert'>等待阻塞任务释放占用。</small>}
+    {reason && <small className='pbs-task-alert'>{blocked ? `上次等待原因 · ${reason}` : reason}</small>}
+    <TaskRetryTime value={task.retry_at} paused={task.status === 'paused'} />
   </TaskLink>;
 }
 

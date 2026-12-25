@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import { test, type TestContext } from 'node:test';
+import { setImmediate as nextTurn } from 'node:timers/promises';
 import { createBook } from '../src/admin.ts';
 import { loadConfig } from '../src/config.ts';
 import { createDatabase, withImmediateTransaction } from '../src/db.ts';
@@ -8,7 +9,7 @@ import { segmentId } from '../src/tts/audio-identity.ts';
 import type { AudioJobAnchor, AudioJobRenderRequest } from '../src/tts/audio-jobs.ts';
 import { CastAudio } from '../src/tts/cast-audio.ts';
 import { DEFAULT_FORMAT } from '../src/tts/formats.ts';
-import { ManagedTtsRouter, type ManagedRoutingGroup, type ManagedRoutingVoice } from '../src/tts/managed-router.ts';
+import { ManagedTtsRouter, type ManagedRoutingGroup, type ManagedRoutingVoice, type ManagedSpeakRequest } from '../src/tts/managed-router.ts';
 import { TtsProviderError } from '../src/tts/provider.ts';
 import { ReadingPlanStore } from '../src/tts/reading-plan-store.ts';
 import { SharedAudio, type SharedAudioKey } from '../src/tts/shared-audio.ts';
@@ -22,7 +23,7 @@ const anchor = (ordinal: number, start = 0): AudioJobAnchor => ({
   chapter_ordinal: ordinal, source: 'text', start, end: start + 3, character_id: 'lead',
 });
 
-function fixture(t: TestContext, db = new DatabaseSync(':memory:')) {
+function fixture(t: TestContext, db = new DatabaseSync(':memory:'), retryUncertain = false) {
   t.after(() => db.close());
   const store = new SharedAudio(db, ':memory:', { capacityBytes: 16_777_216, minimumFreeBytes: 0 });
   const accounts = ['a', 'b', 'c'].map(id => ({ id, enabled: true, local: true, maxConcurrency: 2,
@@ -35,6 +36,7 @@ function fixture(t: TestContext, db = new DatabaseSync(':memory:')) {
   const denied = new Set<string>();
   const exhausted = new Set<string>();
   const failures = new Map<string, TtsProviderError>();
+  const holds = new Map<string, Promise<void>>();
   const sent: string[] = [];
   const router = new ManagedTtsRouter(db, {
     listRoutingAccounts: () => accounts,
@@ -44,8 +46,11 @@ function fixture(t: TestContext, db = new DatabaseSync(':memory:')) {
   }, {
     officialQuota: id => exhausted.has(id) ? { as_of: new Date(Date.now() - 1000).toISOString(),
       windows: [{ period: '5h', unit: 'characters', exhausted: true, reset_at: new Date(Date.now() + 60_000).toISOString() }] } : null,
-    async synthesize(_account, { voice }) {
+    retryUncertain,
+    async synthesize(_account, { voice, text }) {
       sent.push(voice.id);
+      const hold = holds.get(text);
+      if (hold) await hold;
       if (failures.has(voice.id)) throw failures.get(voice.id);
       return clip;
     },
@@ -56,12 +61,13 @@ function fixture(t: TestContext, db = new DatabaseSync(':memory:')) {
   };
   const request = { voiceId: group.id, userId: 'reader', text: 'abc', rate: 1, format: DEFAULT_FORMAT,
     castAssigned: true, signal: new AbortController().signal, beforeAttempt() {} } as const;
-  const live = (key: SharedAudioKey, role: string | null = 'lead', preferredVoiceId?: string) =>
-    cast.generateShared(key, role, { ...request, bookId: key.book_id, preferredVoiceId }, () => {});
+  const live = (key: SharedAudioKey, role: string | null = 'lead', preferredVoiceId?: string,
+    overrides: Partial<ManagedSpeakRequest & { signal: AbortSignal; beforeAttempt: () => void }> = {}) =>
+    cast.generateShared(key, role, { ...request, bookId: key.book_id, preferredVoiceId, ...overrides }, () => {});
   const job = (key: AudioJobAnchor, overrides: Partial<AudioJobRenderRequest> = {}) =>
     cast.renderJob({ ...request, anchor: key, bookId: key.book_id, role: key.character_id, jobId: 'job',
       workKey: segmentId(key), keepVoice: false, background: true, requireStorage: true, beforeCommit() {}, ...overrides });
-  return { store, router, group, accounts, denied, exhausted, failures, sent, put, live, job };
+  return { store, router, group, accounts, denied, exhausted, failures, holds, sent, put, live, job };
 }
 
 test('live and background carry the actual member forward and pin only the committed choice', async t => {
@@ -150,6 +156,137 @@ test('a concurrent foreground commit wins even when it differs from the backgrou
   assert.equal((await pending).actualVoiceId, 'c');
   assert.equal(f.store.chapterVoice(next, roleKey)?.actual_voice_id, 'c');
   assert.equal(f.store.isWriting(next), false);
+});
+
+test('live and background wait for the same clip in either direction without blocking another clip', { timeout: 2000 }, async (t) => {
+  for (const liveFirst of [false, true]) {
+    await t.test(liveFirst ? 'live starts first' : 'background starts first', async (t) => {
+      const f = fixture(t);
+      const key = anchor(1);
+      const gate = Promise.withResolvers<void>();
+      f.holds.set('abc', gate.promise);
+      const startLive = () => f.live(key);
+      const startJob = () => f.job(key, { automatic: true });
+      const first = liveFirst ? startLive() : startJob();
+      await nextTurn();
+      const second = liveFirst ? startJob() : startLive();
+      try {
+        await nextTurn();
+        assert.deepEqual(f.sent, ['a']);
+        assert.equal(f.store.isWriting(key), !liveFirst, 'waiting background has no write lease');
+        const different = await f.job(anchor(1, 3), { text: 'def' });
+        assert.equal(different.actualVoiceId, 'a');
+        assert.deepEqual(f.sent, ['a', 'a']);
+        gate.resolve();
+        const results = await Promise.all([first, second]);
+        const result = results.find((response) => 'cacheHit' in response)!;
+        assert.equal(result.cacheHit, !liveFirst);
+        assert.equal(result.audio.actualVoiceId, 'a');
+        assert.equal(f.store.lookup(key)?.actual_voice_id, 'a');
+        assert.equal(f.store.isWriting(key), false);
+        assert.deepEqual(f.sent, ['a', 'a']);
+        assert.equal(f.router.listUsage().attempts.length, 2);
+      } finally {
+        gate.resolve();
+        await Promise.allSettled([first, second]);
+      }
+    });
+  }
+});
+
+test('a waiting reader keeps a different hard pin and does not pay for another voice', { timeout: 2000 }, async t => {
+  const f = fixture(t);
+  const gate = Promise.withResolvers<void>();
+  f.holds.set('abc', gate.promise);
+  const key = anchor(1);
+  const job = f.job(key, { preferredVoiceId: 'a', keepVoice: true });
+  const live = f.live(key, 'lead', 'b', { keepVoice: true });
+  const rejected = assert.rejects(live, { code: 'voice_pin_mismatch' });
+  try {
+    await nextTurn();
+    assert.deepEqual(f.sent, ['a']);
+    gate.resolve();
+    await Promise.all([job, rejected]);
+    assert.equal(f.store.lookup(key)?.actual_voice_id, 'a');
+    assert.equal(f.router.listUsage().attempts.length, 1);
+  } finally {
+    gate.resolve();
+    await Promise.allSettled([job, rejected]);
+  }
+});
+
+test('an uncertain pinned attempt cannot trigger a second send, and a waiting reader may cancel', { timeout: 2000 }, async (t) => {
+  const f = fixture(t, new DatabaseSync(':memory:'), true);
+  const gate = Promise.withResolvers<void>();
+  f.holds.set('abc', gate.promise);
+  const key = anchor(1);
+  const job = f.job(key, { preferredVoiceId: 'a', keepVoice: true });
+  const rejectedJob = assert.rejects(job, { code: 'timeout', uncertain: true });
+  const live = f.live(key, 'lead', 'a', { keepVoice: true });
+  const rejectedLive = assert.rejects(live, { code: 'timeout', uncertain: true });
+  const controller = new AbortController();
+  const canceled = f.live(key, 'lead', undefined, { signal: controller.signal });
+  const rejectedCanceled = assert.rejects(canceled, { name: 'AbortError' });
+  try {
+    await nextTurn();
+    controller.abort();
+    await rejectedCanceled;
+    f.failures.set('a', new TtsProviderError('timeout', { uncertain: true }));
+    gate.resolve();
+    await Promise.all([rejectedJob, rejectedLive]);
+    assert.deepEqual(f.sent, ['a']);
+    assert.deepEqual(f.router.listUsage().attempts.map(({ status }) => status), ['uncertain']);
+    assert.equal(f.store.lookup(key), null);
+  } finally {
+    gate.resolve();
+    await Promise.allSettled([rejectedJob, rejectedLive, rejectedCanceled]);
+  }
+});
+
+test('a chapter pin added during a capacity wait constrains the next send', { timeout: 2000 }, async t => {
+  const f = fixture(t);
+  for (const account of f.accounts) account.maxConcurrency = 1;
+  const gate = Promise.withResolvers<void>();
+  f.holds.set('abc', gate.promise);
+  const active = f.job(anchor(2), { preferredVoiceId: 'a', keepVoice: true });
+  const other = f.job(anchor(3), { preferredVoiceId: 'b', keepVoice: true });
+  f.denied.add('c');
+  const live = f.live(anchor(1));
+  try {
+    await nextTurn();
+    f.put(anchor(1, 3), 'b');
+    gate.resolve();
+    const [, , result] = await Promise.all([active, other, live]);
+    assert.equal(result.audio.actualVoiceId, 'b');
+    assert.deepEqual(f.sent, ['a', 'b', 'b']);
+  } finally {
+    gate.resolve();
+    await Promise.allSettled([active, other, live]);
+  }
+});
+
+test('a same-clip waiter cannot take a shared result after reader access is revoked', { timeout: 2000 }, async (t) => {
+  const f = fixture(t);
+  const gate = Promise.withResolvers<void>();
+  f.holds.set('abc', gate.promise);
+  const key = anchor(1);
+  const job = f.job(key);
+  let canRead = true;
+  const live = f.live(key, 'lead', undefined, { beforeAttempt() {
+    if (!canRead) throw new Error('reader revoked');
+  } });
+  const rejected = assert.rejects(live, /reader revoked/);
+  try {
+    await nextTurn();
+    canRead = false;
+    gate.resolve();
+    await Promise.all([job, rejected]);
+    assert.deepEqual(f.sent, ['a']);
+    assert.equal(f.store.lookup(key)?.actual_voice_id, 'a');
+  } finally {
+    gate.resolve();
+    await Promise.allSettled([job, rejected]);
+  }
 });
 
 test('provider rejection can fall back without a rebuild, uncertain delivery never resends or pins', async t => {

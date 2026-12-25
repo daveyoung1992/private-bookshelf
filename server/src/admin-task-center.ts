@@ -70,18 +70,42 @@ type Filters = {
   blocked_by: Set<string> | null;
 };
 
+type AudioQueueRow = {
+  id: string; book_id: string; automatic: number | null; status: string; retry_at: number | null;
+  held: number; held_ordinal: number | null; next_ordinal: number | null;
+};
+
+function audioQueue(db: DatabaseSync, now: number): AudioQueueRow[] {
+  const hasWorkerOrdinal = db.prepare(`SELECT 1 FROM pragma_table_info('audio_jobs') WHERE name = 'worker_ordinal'`).get();
+  return db.prepare(`SELECT j.id, j.book_id, j.automatic, j.status, j.retry_at,
+      (j.owner IS NOT NULL AND coalesce(j.lease_until > :now, 0)) AS held,
+      ${hasWorkerOrdinal ? 'j.worker_ordinal' : 'NULL'} AS held_ordinal,
+      CASE WHEN j.status IN ('queued', 'waiting') THEN coalesce(
+        (SELECT ordinal FROM tts_manifest_replacements WHERE job_id = j.id AND state = 'staging'),
+        (SELECT ordinal FROM audio_job_replacements WHERE job_id = j.id AND published = 0),
+        (SELECT ordinal FROM audio_job_chapters WHERE job_id = j.id AND completed = 0 ORDER BY planned DESC, ordinal LIMIT 1),
+        CASE WHEN j.chapter_start = j.chapter_end THEN j.chapter_start END
+      ) END AS next_ordinal
+    FROM audio_jobs j
+    WHERE (j.owner IS NOT NULL AND j.lease_until > :now)
+      OR (j.status IN ('queued', 'waiting') AND j.error IS NOT 'cast_superseded')
+    ORDER BY j.id`).all({ now }) as AudioQueueRow[];
+}
+
 /** Called inside the route's read transaction, before applying any task filters. */
 export function activeTaskPage(db: DatabaseSync, audioJobs: Pick<AudioJobs, 'snapshot'>, tasks: Task[], filters: Filters) {
   const now = Date.now();
   const workers = audioJobs.snapshot(now);
   const folded = foldAudioChildren(db, tasks);
   const visible = new Set(tasks.filter(task => !folded.has(task.id)).map(task => task.id));
-  const holders = new Map<string, string>();
-  for (const row of db.prepare(`SELECT 'audio:' || id AS id, book_id FROM audio_jobs
-      WHERE owner IS NOT NULL AND lease_until > ? ORDER BY id`).all(now)) {
-    const id = folded.get(String(row.id)) ?? String(row.id);
-    if (visible.has(id)) holders.set(String(row.book_id), id);
-  }
+  const queue = audioQueue(db, now);
+  const byJob = new Map(queue.map(row => [row.id, row]));
+  const holders = queue.flatMap(row => {
+    if (!row.held) return [];
+    const child = `audio:${row.id}`;
+    const id = folded.get(child) ?? child;
+    return visible.has(id) ? [{ id, row }] : [];
+  });
   const full = workers.workers_used >= workers.workers_limit;
   const summary = { ...workers, running_count: 0, queued_count: 0, immediate_active_count: immediateActiveCount(db, now) };
   const matches = [];
@@ -95,10 +119,20 @@ export function activeTaskPage(db: DatabaseSync, audioJobs: Pick<AudioJobs, 'sna
         || (filters.blocked_by && !filters.blocked_by.has(task.id))) continue;
 
     const blocked = new Set<string>();
-    // Only the audio queue competes for these slots. Quota, storage and provider waits are independent.
-    if (queued && task.category === 'audio' && task.job_id && (!task.reason || task.reason === 'capacity')) {
-      for (const [book, id] of holders) {
-        if (id !== task.id && (full || book === task.book_id)) blocked.add(id);
+    const job = queued && task.category === 'audio' && task.job_id ? byJob.get(task.job_id) : undefined;
+    // A backoff only competes for a worker once the job can be retried.
+    const runnable = job?.status === 'queued' ? !task.reason
+      : job?.status === 'waiting' && job.retry_at !== null && job.retry_at <= now;
+    if (job && !job.held && runnable) {
+      for (const { id, row } of holders) {
+        if (id === task.id || row.book_id !== job.book_id) continue;
+        // The scheduler reserves the lane before it pins the chapter, briefly excluding both lanes.
+        if (!!row.automatic === !!job.automatic || row.held_ordinal === null || row.held_ordinal === job.next_ordinal) {
+          blocked.add(id);
+        }
+      }
+      if (full && !blocked.size) {
+        for (const { id } of holders) if (id !== task.id) blocked.add(id);
       }
     }
     const wait_reason = queued && task.reason !== 'task_error' ? task.reason : undefined;

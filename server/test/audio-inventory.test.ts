@@ -381,8 +381,8 @@ test('resource waits release other books, due and queued jobs can resume, and fa
   assert.equal(f.inventory.next()?.ordinal, 3);
   f.db.exec("UPDATE audio_jobs SET status='queued',retry_at=NULL");
   assert.equal(f.inventory.next()?.ordinal, 3);
-  f.db.exec("UPDATE audio_jobs SET status='running',automatic=0");
-  assert.equal(f.inventory.next(), null);
+  f.db.exec("UPDATE audio_jobs SET status='running',automatic=0,owner='manual'");
+  assert.equal(f.inventory.next()?.ordinal, 3, 'legacy manual ranges do not reserve the whole book');
   f.db.exec('DELETE FROM audio_jobs');
   f.event('first', 2, { sequence: 2 });
   f.event('first', 2, { session_id: 'new-run', user_id: 'third' });
@@ -393,6 +393,33 @@ test('resource waits release other books, due and queued jobs can resume, and fa
   f.ready('first', 3, 5_000);
   assert.equal(f.inventory.next()?.ordinal, 4);
   assert.equal(f.row('first').continuous_ready, 1);
+});
+
+test('urgent successors beat hotter distant work and only the manual worker’s held chapter conflicts', t => {
+  const f = fixture(t);
+  for (const id of ['hot', 'live', 'cold']) f.inventory.register(f.target(id));
+  f.event('hot', 5);
+  f.event('hot', 5, { user_id: 'another' });
+  f.ready('hot', 6, 10_000);
+  f.event('live', 8);
+  f.job('live', 1, { automatic: 0, state: 'running', owner: 'manual' });
+  f.db.exec('ALTER TABLE audio_jobs ADD COLUMN worker_ordinal INTEGER; UPDATE audio_jobs SET worker_ordinal=8');
+  const next = () => {
+    const claim = f.inventory.next();
+    return [claim?.book_id, claim?.ordinal, !!claim?.urgent];
+  };
+  assert.deepEqual(next(), ['live', 9, true]);
+  f.db.exec('UPDATE audio_jobs SET worker_ordinal=9');
+  assert.deepEqual(next(), ['hot', 7, false]);
+  assert.equal(f.row('live').reason, 'regeneration_overlap');
+  f.event('live', 8, { user_id: 'another' });
+  assert.equal(f.row('live').next_ordinal, 10, 'one held chapter leaves other inventory targets available');
+  f.db.exec('UPDATE audio_jobs SET automatic=1');
+  assert.equal(f.row('live').next_ordinal, null, 'one automatic worker per book');
+  f.db.exec("UPDATE audio_jobs SET automatic=0,owner=NULL,status='ready'");
+  assert.deepEqual(next(), ['live', 9, true]);
+  f.advance(7 * MINUTE);
+  assert.equal(!!f.inventory.next()?.urgent, false, 'dormant successors are ordinary inventory');
 });
 
 test('verified playable time uses the playback rate and a time target can exceed the heat target', t => {
@@ -560,6 +587,10 @@ test('continuous end follows the sparse catalog and uses the index past the phys
   const gap = inventory.list()[0]!;
   assert.equal(gap.focus_ordinal, 18);
   assert.equal(gap.continuous_end, null);
+  inventory.activity({ ...target, user_id: 'reader', session_id: 'run', ordinal: 660, state: 'playing',
+    sequence: 3, rate: 1, played_ms: 0, clip: { source: 'text', start: 380, end: 390 } });
+  assert.deepEqual(inventory.next(), { book_id: 'book', content_version: 1, cast_revision_id: 'cast', requested_by: 'admin',
+    ordinal: 660, clip: { manifest_id: 'manifest-660', position: 40 }, urgent: true });
 });
 
 test('upgrading a positions table preserves focus and accepts clip-less activity', t => {

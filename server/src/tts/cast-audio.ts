@@ -4,12 +4,14 @@ import { AudioJobError, AudioJobVoiceUnavailable, AudioJobWait, type AudioJobRen
 import { ManagedTtsRoutingError, type ManagedSpeakRequest, type ManagedSynthesisResult, type ManagedTtsRouter } from './managed-router.ts';
 import { liveWorkKey } from './plan-work.ts';
 import type {
-  SharedAudio, SharedAudioInput, SharedAudioKey, SharedAudioOptions, SharedAudioRead, SharedAudioRecord,
+  SharedAudio, SharedAudioInput, SharedAudioKey, SharedAudioLease, SharedAudioOptions, SharedAudioRead, SharedAudioRecord,
 } from './shared-audio.ts';
 
 type CastAudioRouter = Pick<ManagedTtsRouter, 'speak' | 'canReplacePinnedVoice'> & {
   canStore?: (bookId: string, accountId: string) => boolean;
 };
+
+class SharedClipAvailable extends Error {}
 
 function estimatedWavBytes(text: string): number {
   // Reserve roughly two seconds of overhead plus one second per four code points at 48 kHz mono PCM.
@@ -59,24 +61,40 @@ export class CastAudio {
     const { anchor, role, signal, beforeAttempt, beforeCommit } = request;
     const roleKey = JSON.stringify(role);
     this.#checkFormat(anchor, request.format);
+    const workKey = segmentId(anchor);
+    const currentVoicePin = () => request.voiceIndependent ? undefined : this.#store.chapterVoice(anchor, roleKey)?.actual_voice_id;
+    const pinned = currentVoicePin() ?? request.preferredVoiceId;
+    if (request.keepVoice && request.preferredVoiceId && pinned !== request.preferredVoiceId) {
+      throw new AudioJobError('voice_pin_mismatch');
+    }
+    const reuse = (record: SharedAudioRecord): AudioJobRenderResult => {
+      signal.throwIfAborted();
+      if (record.inherited || record.voice_independent) return { actualVoiceId: record.actual_voice_id ?? '', inherited: true };
+      if (!record.actual_voice_id || !this.#jobCompatible(record, roleKey, pinned ?? currentVoicePin())) {
+        throw new AudioJobError('voice_pin_mismatch');
+      }
+      beforeCommit(record.actual_voice_id);
+      return { actualVoiceId: record.actual_voice_id };
+    };
     const existing = this.#store.lookup(anchor);
-    if (existing?.inherited || existing?.voice_independent) {
-      return { actualVoiceId: existing.actual_voice_id ?? '', inherited: true };
-    }
-    if (existing?.actual_voice_id) {
-      beforeCommit(existing.actual_voice_id);
-      return { actualVoiceId: existing.actual_voice_id };
-    }
-    // Never wait for the foreground channel (or another writer) to finish its long-running work.
-    this.#checkBackgroundSpace();
-    const lease = this.#store.reserve(anchor, estimatedWavBytes(request.text));
-    if (!lease) {
-      throw new AudioJobWait(this.#store.isWriting(anchor) ? 'capacity' : 'storage_full');
-    }
-    const pinned = (request.voiceIndependent ? undefined : this.#store.chapterVoice(anchor, roleKey)?.actual_voice_id) ?? request.preferredVoiceId;
+    if (existing?.actual_voice_id || existing?.inherited || existing?.voice_independent) return reuse(existing);
+    if (this.#store.isWriting(anchor)) throw new AudioJobWait('capacity');
+    const reservation: { lease: SharedAudioLease | null } = { lease: null };
     const routing: ManagedSpeakRequest = { ...request, preferredVoiceId: pinned, keepVoice: !!pinned,
-      workKey: segmentId(anchor), beforeAttempt: () => {
-        if (!this.#store.canWritePart(anchor, lease)) throw new AudioJobWait('capacity');
+      workKey, currentVoicePin,
+      ...(!request.voiceIndependent && !request.excludedVoiceId && {
+        sharedSegmentKey: workKey,
+        checkSharedClip: () => {
+          if (this.#store.lookup(anchor)) throw new SharedClipAvailable();
+        },
+      }),
+      beforeAttempt: () => {
+        if (!reservation.lease) {
+          this.#checkBackgroundSpace();
+          reservation.lease = this.#store.reserve(anchor, estimatedWavBytes(request.text));
+          if (!reservation.lease) throw new AudioJobWait(this.#store.isWriting(anchor) ? 'capacity' : 'storage_full');
+        }
+        if (!this.#store.canWritePart(anchor, reservation.lease)) throw new AudioJobWait('capacity');
         beforeAttempt();
       } };
     let audio: ManagedSynthesisResult | undefined;
@@ -85,6 +103,7 @@ export class CastAudio {
       if (!pinned && !request.voiceIndependent) routing.preferredVoiceId = this.#previousVoiceId(anchor, roleKey, request);
       audio = await this.#router.speak(routing);
       signal.throwIfAborted();
+      if (!reservation.lease) throw new AudioJobWait('capacity');
       const actualVoiceId = audio.actualVoiceId;
       if (!this.#canStore(request.bookId, audio.accountId)) throw new ManagedTtsRoutingError('voice_storage_disabled');
       const saved = this.#store.put(anchor, {
@@ -94,27 +113,24 @@ export class CastAudio {
           if (!this.#canStore(request.bookId, audio!.accountId)) throw new ManagedTtsRoutingError('voice_storage_disabled');
           beforeCommit(actualVoiceId);
         },
-      }, lease);
+      }, reservation.lease);
       if (!saved) {
         this.#store.failCommit(anchor, audio.attemptId);
         const raced = this.#store.lookup(anchor);
-        if (raced) {
-          if (this.#jobCompatible(raced, roleKey, pinned)) {
-            if (!raced.inherited && !raced.voice_independent) beforeCommit(raced.actual_voice_id ?? '');
-            return { actualVoiceId: raced.actual_voice_id ?? '', ...(raced.inherited || raced.voice_independent ? { inherited: true } : {}) };
-          }
-          if (pinned && raced.actual_voice_id && raced.actual_voice_id !== pinned) {
-            throw new AudioJobError('voice_pin_mismatch');
-          }
-        }
+        if (raced) return reuse(raced);
         throw new AudioJobError('storage_full');
       }
       return { actualVoiceId: saved.actual_voice_id ?? actualVoiceId };
     } catch (error) {
       this.#store.failCommit(anchor, audio?.attemptId);
+      if (error instanceof SharedClipAvailable) {
+        const ready = this.#store.lookup(anchor);
+        if (ready) return reuse(ready);
+        throw new AudioJobWait('capacity');
+      }
       if (!audio && pinned && this.#router.canReplacePinnedVoice(routing, pinned, error)) throw new AudioJobVoiceUnavailable(pinned);
       throw error;
-    } finally { lease.release(); }
+    } finally { reservation.lease?.release(); }
   }
 
   async #renderReplacement(request: AudioJobRenderRequest, { id, previousVoiceId }: AudioJobReplacement): Promise<{ actualVoiceId: string }> {
@@ -173,38 +189,36 @@ export class CastAudio {
       initialPin ?? null, request.excludedVoiceId ?? null, request.reading ?? null]);
     const audio = await this.#flights.run(key, { signal: request.signal, authorize: request.beforeAttempt }, async (signal, authorize) => {
       signal.throwIfAborted();
-      const ready = this.#store.get(key);
-      if (ready) {
-        try { authorize(); return storedAudio(ready); }
-        finally { ready.release(); }
+      const currentVoicePin = () => this.#store.chapterVoice(key, roleKey)?.actual_voice_id;
+      const pinned = currentVoicePin();
+      if (pinned && request.keepVoice && request.preferredVoiceId && pinned !== request.preferredVoiceId) {
+        throw new AudioJobError('voice_pin_mismatch', 409);
       }
-      const pinned = this.#store.chapterVoice(key, roleKey)?.actual_voice_id;
       const preferredVoiceId = pinned ?? request.preferredVoiceId ?? this.#previousVoiceId(key, roleKey, request);
       const keepVoice = !!pinned || !!request.keepVoice;
       let beforeAttemptSeen = false;
+      const recoverClip = () => {
+        const current = this.#store.get(key);
+        if (!current) return null;
+        try {
+          authorize();
+          const expected = keepVoice ? preferredVoiceId : currentVoicePin();
+          if (!this.#canReuse(current.record, roleKey, expected)) throw new AudioJobError('voice_pin_mismatch', 409);
+          return storedAudio(current);
+        } finally { current.release(); }
+      };
       const routing: ManagedSpeakRequest = {
-        ...request, signal, requireStorage: true, workKey: liveWorkKey(segment),
-        preferredVoiceId, keepVoice,
-        beforeAttempt: () => { beforeAttemptSeen = true; authorize(); },
-        recoverClip: () => {
-          const current = this.#store.get(key);
-          if (!current) return null;
-          try {
-            if (!this.#canReuse(current.record, roleKey, keepVoice ? preferredVoiceId : undefined)) {
-              throw new AudioJobError('voice_pin_mismatch', 409);
-            }
-            return storedAudio(current);
-          } finally { current.release(); }
+        ...request, signal, requireStorage: true, workKey: liveWorkKey(segment), sharedSegmentKey: segment,
+        preferredVoiceId, keepVoice, currentVoicePin, recoverClip,
+        checkSharedClip: () => {
+          if (this.#store.lookup(key)) throw new SharedClipAvailable();
         },
+        beforeAttempt: () => { beforeAttemptSeen = true; authorize(); },
       };
       let selected: ManagedSynthesisResult | undefined;
       try {
-        // Recheck the shared inventory immediately before dispatch as well.
-        const raced = this.#store.get(key);
-        if (raced) {
-          try { authorize(); return storedAudio(raced); }
-          finally { raced.release(); }
-        }
+        const ready = recoverClip();
+        if (ready) return ready;
         selected = await this.#router.speak(routing);
         if (selected.recoveredFromInventory) return selected;
         generated = true;
@@ -229,6 +243,12 @@ export class CastAudio {
         return this.#commitImmediate(key, roleKey, request, selected, authorize, signal);
       } catch (error) {
         if (selected) this.#store.failCommit(key, selected.attemptId, undefined, true);
+        if (error instanceof SharedClipAvailable) {
+          signal.throwIfAborted();
+          const ready = recoverClip();
+          if (ready) return ready;
+          throw new ManagedTtsRoutingError('capacity');
+        }
         if (!selected && error instanceof ManagedTtsRoutingError && error.code === 'voice_storage_disabled') {
           // Only a pre-dispatch storage rejection may fall back to live routing without double-sending.
           if (!beforeAttemptSeen) throw new ManagedTtsRoutingError('no_candidate');

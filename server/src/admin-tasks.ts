@@ -163,7 +163,7 @@ const safeReasons = new Set([
   'book_ai_disabled', 'not_configured', 'quota_exceeded', 'insufficient_quota', 'rate_limited', 'timeout',
   'provider_unavailable', 'provider_error', 'invalid_response', 'invalid_output', 'invalid_credentials', 'auth',
   'unsupported_model', 'network_error', 'invalid_request', 'unauthorized', 'quota', 'rate_limit', 'unavailable',
-  'chapter_too_large', 'capacity', 'no_candidate', 'storage_full', 'storage_disabled', 'storage_incomplete',
+  'chapter_too_large', 'regeneration_overlap', 'capacity', 'no_candidate', 'storage_full', 'storage_disabled', 'storage_incomplete',
   'voice_storage_disabled', 'content_changed', 'analysis_changed', 'cast_changed', 'cast_superseded',
   'cast_not_published', 'analysis_not_published', 'chapter_analysis_pending', 'chapter_cast_pending', 'chapter_not_found',
   'layout_mismatch', 'unsplittable', 'plan_changed', 'diff_stale', 'dispatch_limit', 'invalid_input', 'inventory_obsolete',
@@ -173,6 +173,12 @@ const safeReasons = new Set([
 
 export function jobReason(error: string | null) {
   return error ? (safeReasons.has(error) ? error : 'task_error') : undefined;
+}
+
+export function jobRetryAt(value: string | number | null | undefined): string | null {
+  if (value == null) return null;
+  const date = new Date(value);
+  return Number.isFinite(date.getTime()) ? date.toISOString() : null;
 }
 
 function reclaimResult(operation: Operation, detail: string | null): ReclaimResult | undefined {
@@ -197,12 +203,13 @@ function publicTask(sources: Sources, { reclaim_detail, completed, total, error,
   }
   if (row.operation === 'reading_analysis' && row.job_id) {
     const job = sources.aiJobs.readingJobs.get(row.job_id);
-    return job ? { ...row, progress: { completed: job.completed, total: job.total }, retry_at: job.retry_at, reason: jobReason(job.error) } : row;
+    return job ? { ...row, progress: { completed: job.completed, total: job.total },
+      retry_at: jobRetryAt(job.retry_at), reason: jobReason(job.error) } : row;
   }
   if (row.category === 'ai' && row.job_id) {
     const job = sources.aiJobs.get(row.job_id);
     if (job) return { ...row, progress: { completed: job.completedChapters, total: job.totalChapters },
-      retry_at: job.retryAt, reason: jobReason(job.error) };
+      retry_at: jobRetryAt(job.retryAt), reason: jobReason(job.error) };
   }
   if (row.category === 'audio' && row.job_id) {
     const job = sources.audioJobs.get(row.job_id);

@@ -23,7 +23,7 @@ import { initBookCovers } from "./book-covers.ts";
 import { ManagedTtsSettings } from './tts/managed-settings.ts';
 import { ManagedTtsRouter } from './tts/managed-router.ts';
 import { providerForAccount, synthesizeStreamForAccount } from './tts/provider.ts';
-import { BookCast } from './tts/book-cast.ts';
+import { BookCast, type BookCastPublication } from './tts/book-cast.ts';
 import { DefaultBookCast } from './tts/default-book-cast.ts';
 import { CastPlayback } from './tts/cast-playback.ts';
 import { ChapterReprocess } from './tts/chapter-reprocess.ts';
@@ -83,7 +83,10 @@ export function createApp(env: NodeJS.ProcessEnv = process.env): {
       });
       // Bind inherited unversioned recordings in this same publication transaction.
       // Otherwise the next startup can change a running diff's previous manifest.
-      if (previous) plans.registerLegacy(publication);
+      if (previous) {
+        plans.registerLegacy(publication);
+        inventory.inherit(publication, previous);
+      }
     },
   });
   const plans = new ReadingPlanStore(db,sharedAudio,aiJobs);
@@ -99,6 +102,8 @@ export function createApp(env: NodeJS.ProcessEnv = process.env): {
   const inventory = new AudioInventory(db, sharedAudio);
   const audioJobs = new AudioJobs(db, bookCast, {
     inventory,
+    workerLimit: () => ttsSettings.listRoutingAccounts().filter(a => a.enabled && a.allowStorage)
+      .reduce((n, a) => n + a.maxConcurrency, 0),
     storageEnabled: () => ttsSettings.managed && ttsSettings.listRoutingAccounts().some((account) => account.enabled && account.allowStorage),
     render: (request) => castAudio.renderJob(request),
     regeneration: sharedAudio,
@@ -141,8 +146,15 @@ export function createApp(env: NodeJS.ProcessEnv = process.env): {
   const trackImport = (bookId: string, adminId: string) => defaultCast.trackImport(bookId, adminId);
   const imports = new TxtImports(db, config.dbPath, trackImport);
   const epubImports = new EpubImports(db, config.dbPath, trackImport);
-  const events = new InventoryEvents(db, event => {
-    inventory.activity(event);
+  const events = new InventoryEvents(db, (event, recoveredAt) => {
+    inventory.activity(event, () => {
+      if (!ttsSettings.managed) return;
+      const current = bookCast.publishedToken(event.book_id);
+      if (!current || current.content_version !== event.content_version || current.cast_revision_id !== event.cast_revision_id) return;
+      // Playback supplies a position, never the identity under which the server can commission audio.
+      const admin = inventoryAdmin(db, current, aiJobs.getCastAnalysis(event.book_id)?.roleSource?.jobId);
+      if (admin) audioJobs.ensureAutomatic(admin, event.book_id);
+    }, recoveredAt);
     aiJobs.refreshDemand(event.book_id);
   });
   const playback = new PlaybackSessions(env, sessions, plans, bookCast, events);
@@ -176,7 +188,8 @@ export function createApp(env: NodeJS.ProcessEnv = process.env): {
     readingFileGc.start();
     if (ttsSettings.managed) {
       lineage.recover();
-      migratePublishedInventory(db, audioJobs, playback);
+      events.recoverPlayback();
+      migratePublishedInventory(db, audioJobs);
     }
     defaultCast.reconcile();
     events.drain();
@@ -213,8 +226,22 @@ export function createApp(env: NodeJS.ProcessEnv = process.env): {
   return { server, db, config, bookCast };
 }
 
+// Only reuse administrators already associated with this publication or its source material.
+function inventoryAdmin(db: DatabaseSync, publication: BookCastPublication, analysisJob?: string) {
+  const row = db.prepare(`WITH candidates(id,priority) AS (
+    SELECT requested_by,1 FROM automatic_cast_progress WHERE book_id=?1 AND publication_id=?2
+    UNION ALL SELECT requested_by,2 FROM audio_jobs WHERE book_id=?1 AND content_version=?3 AND cast_revision_id=?2
+    UNION ALL SELECT r.user_id,3 FROM ai_analysis_publications p JOIN ai_analysis_revisions r ON r.id=p.revision_id
+      WHERE p.book_id=?1 AND p.content_version=?3 AND r.job_id=?4
+    UNION ALL SELECT requested_by,4 FROM ai_analysis_jobs WHERE book_id=?1 AND content_version=?3 AND id=?4
+  ) SELECT u.id FROM candidates c JOIN users u ON u.id=c.id WHERE u.role='admin' AND u.disabled=0 AND u.pending=0
+    ORDER BY c.priority,u.id LIMIT 1`).get({ '?1': publication.book_id, '?2': publication.cast_revision_id,
+      '?3': publication.content_version, '?4': analysisJob ?? null });
+  return row && findUserById(db, String(row.id));
+}
+
 // Only migrate actual whole-book requests. The old production cursor is not a listening position.
-function migratePublishedInventory(db: DatabaseSync, jobs: AudioJobs, playback: PlaybackSessions) {
+function migratePublishedInventory(db: DatabaseSync, jobs: AudioJobs) {
   const publications = db.prepare(`SELECT j.book_id,j.requested_by,j.cast_revision_id,j.content_version
     FROM book_cast_revisions r JOIN audio_jobs j ON j.rowid=(
       SELECT max(a.rowid) FROM audio_jobs a WHERE a.book_id=r.book_id AND a.cast_revision_id=r.id
@@ -224,23 +251,9 @@ function migratePublishedInventory(db: DatabaseSync, jobs: AudioJobs, playback: 
       AND i.cast_revision_id=r.id AND i.content_version=r.content_version)`).all();
   for (const row of publications) {
     const admin = findUserById(db, String(row.requested_by));
-    if (!admin || admin.disabled || admin.role !== 'admin') continue;
+    if (!admin || admin.disabled || admin.pending || admin.role !== 'admin') continue;
     try {
-      withImmediateTransaction(db, () => {
-        const book = String(row.book_id);
-        jobs.ensureAutomatic(admin, book);
-        const active = db.prepare(`SELECT p.id,p.user_id,c.chapter_ordinal,c.sid,c.sequence,c.state FROM media_processes p
-          JOIN media_chapters c ON c.process_id=p.id AND p.current_key='media:'||c.sid
-          WHERE p.book_id=? AND p.closed=0 AND c.content_version=? AND c.cast_revision_id=?
-            AND c.expires>? AND c.state='playing' AND c.played_ms>0 ORDER BY p.touched`)
-          .all(book, row.content_version, row.cast_revision_id, Date.now());
-        for (const session of active) {
-          playback.progress.report({ book_id: book, user_id: String(session.user_id), session_id: String(session.id),
-            ordinal: Number(session.chapter_ordinal), content_version: Number(row.content_version),
-            cast_revision_id: String(row.cast_revision_id) }, `media:${session.sid}`, 'playing',
-          { sequence: session.sequence, played_ms: 0 });
-        }
-      });
+      withImmediateTransaction(db, () => jobs.ensureAutomatic(admin, String(row.book_id)));
     } catch {
       console.warn('[private-bookshelf] could not register a prior publication for audio inventory');
     }

@@ -37,7 +37,7 @@ afterEach(() => {
 
 test('global counts, projected groups, blocker links and permitted actions use the active snapshot', async () => {
   const { load, adminTaskBooks, adminAudioJobAction, getChapterReprocess } = mount([
-    { ...audio, id: 'audio:b', job_id: 'b', status: 'waiting', wait_reason: 'chapter_cast_pending', actions: ['retry'], blocked_by_ids: ['audio:a', 'reprocess:r'] },
+    { ...audio, id: 'audio:b', job_id: 'b', status: 'queued', actions: ['retry'], blocked_by_ids: ['audio:a', 'reprocess:r'] },
     parent, audio,
     { ...parent, id: 'reprocess:confirm', status: 'awaiting_confirmation', actions: [], job_id: null },
     { ...audio, category: 'import', operation: 'invalid_preview', status: 'failed', id: 'draft:d', job_id: null, actions: [] },
@@ -52,7 +52,7 @@ test('global counts, projected groups, blocker links and permitted actions use t
   expect(screen.getAllByRole('heading', { level: 2 }).map(node => node.textContent)).toEqual(['进行中', '排队中', '已暂停', '待确认', '需处理']);
   expect(screen.getByRole('link', { name: '查看阻塞任务' })).toHaveProperty('hash', '#tasks?view=active&blocked_by=audio:a,reprocess:r');
   expect(screen.getByRole('link', { name: '清除筛选' })).toHaveProperty('hash', '#tasks?view=active');
-  expect(screen.getByText('等待章节配音。')).toBeTruthy();
+  expect(screen.getByText('等待阻塞任务释放占用。')).toBeTruthy();
   const running = within(screen.getByRole('article', { name: /自动补货/ }));
   expect(running.getByRole('progressbar')).toHaveProperty('value', 2);
   expect(running.getByText(/序言 至 归途/)).toBeTruthy();
@@ -64,6 +64,16 @@ test('global counts, projected groups, blocker links and permitted actions use t
   expect(paused.getAllByRole('button')).toHaveLength(1);
   fireEvent.click(paused.getByRole('button'));
   expect(adminAudioJobAction).toHaveBeenCalledExactlyOnceWith('child', 'resume');
+});
+
+test('supplier capacity shows its reason and retry time even without a blocker', async () => {
+  const retryAt = new Date(Date.now() + 60_000).toISOString();
+  mount([{ ...audio, id: 'audio:b', job_id: 'b', status: 'waiting', wait_reason: 'capacity', retry_at: retryAt, actions: [], blocked_by_ids: [] }]);
+  const row = within(await screen.findByRole('article', { name: /范围补齐/ }));
+  expect(row.getByText('等待合成服务释放可用容量。')).toBeTruthy();
+  expect(row.getByText('等待中')).toBeTruthy();
+  expect(row.getByText(/预计重试/).querySelector('time')).toHaveProperty('dateTime', retryAt);
+  expect(row.queryByRole('link', { name: '查看阻塞任务' })).toBeNull();
 });
 
 test('a replaced reprocess request never confirms the newer job or offers child controls', async () => {

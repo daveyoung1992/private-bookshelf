@@ -66,9 +66,3 @@ export async function openVoiceGroups(page) {
   await page.getByRole('tab', { name: '音色组', exact: true }).click();
   await page.getByRole('link', { name: '新建音色组', exact: true }).waitFor();
 }
-
-export async function openAutoPreparation(page) {
-  await openAdminSection(page, '任务');
-  await page.getByRole('link', { name: /^自动准备(?: 音频与分析库存)?$/ }).click();
-  await page.getByRole('heading', { level: 1, name: '自动准备', exact: true }).waitFor();
-}

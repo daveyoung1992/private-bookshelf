@@ -2,6 +2,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { canRead } from '../acl.ts';
 import { findUserById, getAdminBook } from '../db.ts';
 import type { Book } from '../types.ts';
+import type { BookCastPublication } from './book-cast.ts';
 import { activeAudioChapterId, audioTableExists, chapterId } from './audio-identity.ts';
 import { atomic } from './reading-plan-store.ts';
 import { readAdminChapterAudio, type AdminChapterAudio } from './admin-book-audio.ts';
@@ -26,7 +27,7 @@ type Revision = { book_id: string; content_version: number; cast_revision_id: st
 type Target = Revision & { requested_by: string; chapter_end: number };
 type Clip = { source: 'heading' | 'text'; start: number; end: number };
 export type InventoryClipTarget = { manifest_id: string; position: number };
-type Candidate = { ordinal: number; clip?: InventoryClipTarget };
+type Candidate = { ordinal: number; clip?: InventoryClipTarget; urgent?: boolean };
 type Claim = Revision & { requested_by: string } & Candidate;
 type Activity = Revision & {
   user_id: string;
@@ -51,7 +52,7 @@ type Position = Omit<Activity, keyof Revision | 'remaining_ms' | 'clip'> & {
 };
 type Chapter = { ordinal: number; words: number };
 type Job = Revision & { ordinal: number; status: string; error: string | null; retry_at: number | null; owner: string | null;
-  automatic: number | null; inventory_clip_json: string | null };
+  automatic: number | null; inventory_clip_json: string | null; worker_ordinal: number | null };
 type ClipPart = Clip & { position: number; indexed?: number };
 type Lookahead = { ordinal: number; manifest_id: string; reserved: number[]; parts: Array<ClipPart & { duration: number }> };
 type InventoryRow = {
@@ -186,22 +187,66 @@ export class AudioInventory {
     });
   }
 
-  activity(input: Activity): void {
+  /** Called after manifest inheritance, inside the publication transaction. */
+  inherit(next: BookCastPublication, previous: BookCastPublication): void {
+    if (previous.book_id !== next.book_id || previous.content_version !== next.content_version ||
+        previous.analysis_revision_id !== next.analysis_revision_id || previous.cast_revision_id === next.cast_revision_id) return;
+    const db = this.#db;
+    atomic(db, () => {
+      const book = this.#book(next.book_id);
+      if (!book || !sameVersion(book, previous) || !this.#current({ ...book, ...next })) return;
+      db.prepare(`UPDATE audio_inventory_books SET cast_revision_id=?, allocated_json='[]', desired_json='[]', runnable=NULL
+        WHERE book_id=?`).run(next.cast_revision_id, next.book_id);
+      db.prepare('DELETE FROM audio_inventory_failures WHERE book_id=?').run(next.book_id);
+      db.prepare(`UPDATE audio_inventory_protected SET cast_revision_id=? WHERE book_id=? AND content_version=? AND cast_revision_id=?`)
+        .run(next.cast_revision_id, next.book_id, previous.content_version, previous.cast_revision_id);
+      // A segment number is portable only if the new publication inherited the very same plan.
+      if (audioTableExists(db, 'tts_audio_manifests')) db.prepare(`UPDATE audio_inventory_positions AS p SET clip_json=(
+        SELECT json_object('manifest_id',m.id,'position',json_extract(p.clip_json,'$.position'))
+        FROM tts_audio_manifests old JOIN tts_audio_manifests m ON m.plan_id=old.plan_id AND m.format=old.format
+        WHERE old.id=json_extract(p.clip_json,'$.manifest_id') AND old.cast_revision_id=?
+          AND m.book_id=p.book_id AND m.chapter_ordinal=p.ordinal AND m.cast_revision_id=? AND m.state='active')
+        WHERE book_id=? AND clip_json IS NOT NULL`).run(previous.cast_revision_id, next.cast_revision_id, next.book_id);
+      this.#invalidate(next.book_id);
+    });
+  }
+
+  activity(input: Activity, repair?: () => void, recoveredAt?: number): void {
     if (!input.user_id || !input.session_id || !validInteger(input.ordinal, 1) || !validInteger(input.sequence) ||
         !validNumber(input.rate, 0.25) || input.rate > 5 || !validNumber(input.played_ms) ||
         (input.remaining_ms !== undefined && !validNumber(input.remaining_ms))) return;
     atomic(this.#db, () => {
       const db = this.#db;
-      const book = this.#book(input.book_id);
-      if (!book || !sameVersion(book, input) || input.ordinal > book.chapter_end || !this.#current(book)) return;
       if (audioTableExists(db, 'chapters') && !db.prepare('SELECT 1 FROM chapters WHERE book_id=? AND ordinal=?')
         .get(input.book_id, input.ordinal)) return;
-      const catalogBook = audioTableExists(db, 'books') ? getAdminBook(db, book.book_id) : undefined;
-      if (catalogBook && !this.#canRead(catalogBook, input.user_id)) return;
+      if (audioTableExists(db, 'books')) {
+        const catalogBook = getAdminBook(db, input.book_id);
+        if (!catalogBook || !this.#canRead(catalogBook, input.user_id)) return;
+      }
+      const dormant = input.state === 'paused' && recoveredAt !== undefined;
+      if (dormant && db.prepare(`SELECT 1 FROM audio_inventory_positions WHERE book_id=? AND superseded=0 AND seen_at>=?`)
+        .get(input.book_id, recoveredAt)) return;
+      let book = this.#book(input.book_id);
+      if (!book || !sameVersion(book, input) || !this.#current(book)) {
+        if (!repair || (input.state !== 'playing' && !dormant)) return;
+        repair();
+        book = this.#book(input.book_id);
+        if (!book || !sameVersion(book, input) || !this.#current(book)) return;
+      }
+      if (input.ordinal > book.chapter_end) return;
       const key = [input.book_id, input.user_id, input.session_id] as const;
       const previous = db.prepare('SELECT * FROM audio_inventory_positions WHERE book_id=? AND user_id=? AND session_id=?')
         .get(...key) as Position | undefined;
       if (previous && (previous.superseded || input.sequence <= previous.sequence)) return;
+      if (dormant) {
+        db.prepare(`UPDATE audio_inventory_positions SET superseded=1 WHERE book_id=? AND user_id=? AND session_id<>? AND superseded=0`)
+          .run(...key);
+        this.#savePosition(input.book_id, { ...input, clip_json: null, remaining_ms: null, played_ms: 0,
+          seen_at: recoveredAt, moved_at: recoveredAt, active_until: recoveredAt, since_warning: 0,
+          checked_at: null, warned: 0, warned_risk: 0, move_seq: this.#sequence(), served_seq: 0, superseded: 0 });
+        this.#invalidate(input.book_id);
+        return;
+      }
       if (!previous && input.state !== 'playing') return;
       const now = this.#now();
       const played = previous?.state === 'playing' && previous.active_until > now
@@ -288,7 +333,8 @@ export class AudioInventory {
           this.#idle.jobs === jobState) return null;
       const plans = this.#plans(now, budget, jobs, true);
       const candidates = plans.flatMap(({ book, candidate }) => candidate === null ? [] : [{ book, ...candidate }]);
-      candidates.sort((a, b) => b.book.priority - a.book.priority || a.book.turn_seq - b.book.turn_seq ||
+      candidates.sort((a, b) => Number(!!b.urgent) - Number(!!a.urgent) ||
+        b.book.priority - a.book.priority || a.book.turn_seq - b.book.turn_seq ||
         a.book.book_id.localeCompare(b.book.book_id));
       const candidate = candidates[0];
       if (!candidate) {
@@ -298,8 +344,8 @@ export class AudioInventory {
       }
       this.#idle = undefined;
       const { book_id, content_version, cast_revision_id, requested_by } = candidate.book;
-      const { ordinal, clip } = candidate;
-      return { book_id, content_version, cast_revision_id, requested_by, ordinal, ...(clip && { clip }) };
+      const { ordinal, clip, urgent } = candidate;
+      return { book_id, content_version, cast_revision_id, requested_by, ordinal, ...(clip && { clip }), ...(urgent && { urgent }) };
     });
   }
 
@@ -380,7 +426,8 @@ export class AudioInventory {
       const book = this.#book(bookId);
       if (!book || book.paused || !this.#current(book)) return false;
       const windows = this.#lookahead(book, this.#positions(book).valid, this.#now());
-      return windows.some(window => this.#firstClipGap(book, windows, window));
+      const manual = this.#manualWorker(this.#jobs(bookId));
+      return windows.some(window => window.ordinal !== manual?.worker_ordinal && this.#firstClipGap(book, windows, window));
     });
   }
 
@@ -454,7 +501,7 @@ export class AudioInventory {
     const { book, windows, blocked, candidate, focus } = plan;
     const playable = windows.flatMap(window => window.playable ?? []);
     const missing = [...plan.desired].filter(n => !plan.supply(n).complete);
-    const reason = book.paused ? 'paused' : blocked ? blocked.error ?? blocked.status
+    const reason = book.paused ? 'paused' : blocked ? (blocked.automatic ? blocked.error ?? blocked.status : 'regeneration_overlap')
       : candidate !== null || !missing.length ? null : missing.some(n => !plan.failed.has(n)) ? 'capacity' : 'failed';
     return {
       book_id: book.book_id, priority: book.priority,
@@ -492,7 +539,7 @@ export class AudioInventory {
       .get(book.book_id, book.content_version, book.registered_hidden)) return false;
     if (audioTableExists(db, 'book_cast_revisions') && !db.prepare(`SELECT 1 FROM book_cast_revisions
       WHERE book_id=? AND id=? AND content_version=? AND state='published'`).get(book.book_id, book.cast_revision_id, book.content_version)) return false;
-    if (audioTableExists(db, 'users') && !db.prepare("SELECT 1 FROM users WHERE id=? AND disabled=0 AND role='admin'")
+    if (audioTableExists(db, 'users') && !db.prepare("SELECT 1 FROM users WHERE id=? AND disabled=0 AND pending=0 AND role='admin'")
       .get(book.requested_by)) return false;
     return true;
   }
@@ -574,7 +621,7 @@ export class AudioInventory {
       ORDER BY ch.ordinal LIMIT 1
     ) SELECT max(ordinal) AS ordinal FROM chapters WHERE book_id=?1 AND ordinal>?4 AND ordinal<=?5
       AND ordinal<coalesce((SELECT ordinal FROM gap), ?5+1)`)
-      .get(book.book_id, book.content_version, book.cast_revision_id, end, book.chapter_end);
+      .get({ '?1': book.book_id, '?2': book.content_version, '?3': book.cast_revision_id, '?4': end, '?5': book.chapter_end });
     return typeof row?.ordinal === 'number' ? row.ordinal : end;
   }
 
@@ -716,8 +763,10 @@ export class AudioInventory {
 
   #jobs(bookId?: string): Job[] {
     if (!audioTableExists(this.#db, 'audio_jobs')) return [];
-    const clipColumn = this.#db.prepare("SELECT 1 FROM pragma_table_info('audio_jobs') WHERE name='inventory_clip_json'").get();
+    const columns = new Set(this.#db.prepare("SELECT name FROM pragma_table_info('audio_jobs')").all().map(row => row.name));
+    const clipColumn = columns.has('inventory_clip_json');
     return this.#db.prepare(`SELECT book_id,content_version,cast_revision_id,chapter_start AS ordinal,status,error,retry_at,owner,automatic,
+      ${columns.has('worker_ordinal') ? 'worker_ordinal' : 'NULL AS worker_ordinal'},
       ${clipColumn ? 'inventory_clip_json' : 'NULL AS inventory_clip_json'}
       FROM audio_jobs WHERE ${bookId === undefined ? '' : 'book_id=? AND '}(owner IS NOT NULL OR status='running' OR (automatic=1 AND chapter_start=chapter_end AND
         (status IN ('queued','waiting') ${clipColumn ? "OR (status='failed' AND inventory_clip_json IS NOT NULL)" : ''})))
@@ -797,12 +846,15 @@ export class AudioInventory {
       const waits = plan.jobs.filter(job => job.automatic && sameVersion(plan.book, job) &&
         job.status === 'waiting' && (job.retry_at ?? Infinity) > now);
       for (const wait of waits) if (wait.retry_at !== null) plan.evaluateAt = Math.min(plan.evaluateAt, wait.retry_at);
-      const running = plan.jobs.find(job => job.owner || job.status === 'running');
+      const running = plan.jobs.find(job => job.automatic && (job.owner || job.status === 'running'));
       const wholeWait = waits.find(job => !job.inventory_clip_json);
+      const manual = this.#manualWorker(plan.jobs);
+      const held = manual?.worker_ordinal;
       if (!running && !plan.book.paused) {
-        plan.candidate = this.#clipCandidate(plan, spare, waits) ?? (wholeWait ? null : this.#candidate(plan));
+        plan.candidate = this.#clipCandidate(plan, spare, waits, held) ?? (wholeWait ? null : this.#candidate(plan, held));
       }
-      plan.blocked = running ?? (plan.candidate === null ? wholeWait ?? waits[0] : undefined);
+      const conflict = held != null && (plan.desired.has(held) || plan.lookahead.some(w => w.ordinal === held)) && !plan.supply(held).complete;
+      plan.blocked = running ?? (plan.candidate === null ? wholeWait ?? waits[0] ?? (conflict ? manual : undefined) : undefined);
       if (commit) this.#publishAllocation(plan);
     }
     return plans;
@@ -881,6 +933,10 @@ export class AudioInventory {
     for (const ordinal of protectedOrdinals) insert.run(...revision, ordinal);
   }
 
+  #manualWorker(jobs: Job[]) {
+    return jobs.find(job => !job.automatic && job.owner !== null && job.worker_ordinal !== null);
+  }
+
   #running(plan: Plan): Job[] {
     return plan.jobs.filter(job => job.automatic && sameVersion(plan.book, job) && job.status === 'running');
   }
@@ -895,30 +951,33 @@ export class AudioInventory {
       !(part.indexed ?? this.#store.lookup({ ...chapter, ...part })));
   }
 
-  #clipCandidate(plan: Plan, budget: number, waits: Job[]): Candidate | null {
+  #clipCandidate(plan: Plan, budget: number, waits: Job[], manual?: number | null): Candidate | null {
     if (budget <= 0) return null;
     const waiting = new Set(waits.map(job => job.inventory_clip_json));
     const failed = new Set(plan.jobs.filter(job => job.status === 'failed').map(job => job.inventory_clip_json));
     for (const window of plan.lookahead) {
       const { ordinal, manifest_id } = window;
+      if (ordinal === manual) continue;
       const part = this.#firstClipGap(plan.book, plan.lookahead, window, failed);
       if (!part || part.duration * BYTES_PER_MS + 44 > budget) continue;
       const clip = { manifest_id, position: part.position };
-      if (!waiting.has(clipKey(clip))) return { ordinal, clip };
+      if (!waiting.has(clipKey(clip))) return { ordinal, clip, urgent: true };
     }
     return null;
   }
 
-  #candidate(plan: Plan): Candidate | null {
+  #candidate(plan: Plan, manual?: number | null): Candidate | null {
     const playing = new Set(plan.lookahead.map(window => window.ordinal));
     const choices = plan.windows.flatMap(window => {
-      const distance = window.chapters.findIndex(chapter => !playing.has(chapter.ordinal) &&
+      const distance = window.chapters.findIndex(chapter => chapter.ordinal !== manual && !playing.has(chapter.ordinal) &&
         plan.allocated.has(chapter.ordinal) && !plan.supply(chapter.ordinal).complete);
-      return distance < 0 ? [] : [{ window, distance, ordinal: window.chapters[distance]!.ordinal }];
+      return distance < 0 ? [] : [{ window, distance, ordinal: window.chapters[distance]!.ordinal,
+        urgent: window.kind === 'active' && distance === 0 }];
     });
-    choices.sort((a, b) => Number(b.window.continuous === 0) - Number(a.window.continuous === 0) || a.distance - b.distance ||
+    choices.sort((a, b) => Number(b.urgent) - Number(a.urgent) ||
+      Number(b.window.continuous === 0) - Number(a.window.continuous === 0) || a.distance - b.distance ||
       (a.window.position?.served_seq ?? 0) - (b.window.position?.served_seq ?? 0) ||
       (a.window.position?.move_seq ?? 0) - (b.window.position?.move_seq ?? 0) || a.ordinal - b.ordinal);
-    return choices[0] ? { ordinal: choices[0].ordinal } : null;
+    return choices[0] ? { ordinal: choices[0].ordinal, urgent: choices[0].urgent } : null;
   }
 }

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import {
-  ManagedTtsRoutingError, commitTtsPlanWork, failTtsPlanWorkCommit, getTtsPlanWork,
+  ManagedTtsRoutingError, commitTtsPlanWork, failTtsPlanWorkCommit, getActiveSharedTtsPlanWork, getTtsPlanWork,
   liveWorkKey, recoverTtsPlanWork, reserveTtsPlanWork,
 } from '../src/tts/plan-work.ts';
 
@@ -37,7 +37,28 @@ test('routing errors expose optional retry times for quota, rate limit and dispa
   assert.equal(new ManagedTtsRoutingError('no_candidate').retryAt, undefined);
 });
 
-test('foreground and background work rows have independent in-flight identities', (t) => {
+test('shared dispatch sees either in-flight row until commit and ignores other clips and replacements', (t) => {
+  const db = fixture(t);
+  const active = () => getActiveSharedTtsPlanWork(db, 'segment', 'book');
+  for (const workKey of ['segment', liveWorkKey('segment')]) {
+    const attemptId = `attempt:${workKey}`;
+    reserveTtsPlanWork(db, { workKey, bookId: 'book' }, attemptId, START);
+    assert.equal(active()?.attempt_id, attemptId);
+    assert.equal(getActiveSharedTtsPlanWork(db, 'segment', 'other-book'), null);
+    assert.equal(getActiveSharedTtsPlanWork(db, 'other-segment', 'book'), null);
+    db.prepare("UPDATE tts_plan_work SET state = 'dispatched' WHERE work_key = ?").run(workKey);
+    assert.equal(active()?.state, 'dispatched');
+    completeAttempt(db, attemptId);
+    db.prepare("UPDATE tts_plan_work SET state = 'awaiting_commit' WHERE work_key = ?").run(workKey);
+    assert.equal(active()?.state, 'awaiting_commit');
+    assert.equal(commitTtsPlanWork(db, { workKey, attemptId, committedHash: 'hash' }), true);
+    assert.equal(active(), null);
+  }
+  reserveTtsPlanWork(db, { workKey: 'replacement:segment', bookId: 'book' }, 'replacement', START);
+  assert.equal(active(), null);
+});
+
+test('independent ledger rows fence stale commits during recovery', (t) => {
   const db = fixture(t);
   const backgroundKey = 'segment';
   const foregroundKey = liveWorkKey(backgroundKey);

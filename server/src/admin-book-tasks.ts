@@ -3,7 +3,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { readAdminInt } from './admin-query.ts';
 import { requireAdmin } from './routes/access.ts';
 import type { AiJobs } from './analysis/ai-jobs.ts';
-import { jobReason } from './admin-tasks.ts';
+import { jobReason, jobRetryAt } from './admin-tasks.ts';
 import { withReadTransaction } from './db.ts';
 import { adminChapterTitle, readAdminChapterAudio, type AdminChapterAudio } from './tts/admin-book-audio.ts';
 import type { AudioInventory } from './tts/audio-inventory.ts';
@@ -225,7 +225,7 @@ function analysisTask(row: AiJobRow | undefined, now: number): AdminBookAnalysis
     job_id: row.id,
     progress: Number(row.chapter_count) > 0 ? { completed: Number(row.completed), total: Number(row.chapter_count) } : null,
     ...(reason && { reason }),
-    retry_at: timeText(row.retry_at),
+    retry_at: jobRetryAt(row.retry_at),
     updated_at: timeText(row.updated_at),
     stale,
   };
@@ -247,7 +247,7 @@ function readingTask(row: ReadingJobRow | undefined, now: number): AdminBookAnal
     job_id: row.id,
     progress,
     ...(reason && { reason }),
-    retry_at: timeText(row.retry_at),
+    retry_at: jobRetryAt(row.retry_at),
     updated_at: timeText(row.updated_at),
     stale,
   };
@@ -282,8 +282,13 @@ function audioKind(row: AudioJobRow): NonNullable<AdminBookSynthesis['kind']> {
   return 'targeted';
 }
 
+function audioLeaseActive(row: AudioJobRow, now: number): boolean {
+  return !!row.owner && row.lease_until !== null && row.lease_until > now;
+}
+
 function synthesisTask(rows: readonly AudioJobRow[], now: number): AdminBookSynthesis {
-  const active = rows.find((row) => AUDIO_ACTIVE.has(row.status));
+  const active = rows.find(row => row.status === 'running' && audioLeaseActive(row, now))
+    ?? rows.find(row => AUDIO_ACTIVE.has(row.status));
   const latest = rows[0];
   const row = active ?? (latest?.status === 'failed' ? latest : undefined);
   if (!row) {
@@ -292,7 +297,7 @@ function synthesisTask(rows: readonly AudioJobRow[], now: number): AdminBookSynt
       retry_at: null, updated_at: null, stale: false,
     };
   }
-  const stale = row.status === 'running' && (!row.owner || row.lease_until === null || Number(row.lease_until) <= now);
+  const stale = row.status === 'running' && !audioLeaseActive(row, now);
   const state: AdminBookSynthesis['state'] = stale ? 'stale'
     : row.status === 'queued' ? 'queued'
       : row.status === 'running' ? 'running'
@@ -311,18 +316,19 @@ function synthesisTask(rows: readonly AudioJobRow[], now: number): AdminBookSynt
       current_chapter_ordinal: row.current_chapter_ordinal === null ? null : Number(row.current_chapter_ordinal),
     },
     ...(reason && { reason }),
-    retry_at: iso(typeof row.retry_at === 'number' ? row.retry_at : null),
+    retry_at: jobRetryAt(row.retry_at),
     updated_at: timeText(row.updated_at),
     stale,
   };
 }
 
-function replenishmentTask(row: InventoryRow | undefined): AdminBookReplenishment {
+function replenishmentTask(row: InventoryRow | undefined, audio: readonly AudioJobRow[], now: number): AdminBookReplenishment {
   if (!row) return emptyReplenishment();
   const blocked = row.reason;
+  const running = audio.some(job => job.automatic && job.status === 'running' && audioLeaseActive(job, now));
   let state: AdminBookReplenishment['state'];
   if (row.paused) state = 'paused';
-  else if (blocked === 'running') state = 'running';
+  else if (running) state = 'running';
   else if (blocked === 'failed') state = 'failed';
   else if (blocked) state = 'waiting';
   else if (row.next_ordinal !== null) state = 'pending';
@@ -594,7 +600,7 @@ function projectReprocess(db: DatabaseSync, bookId: string, audio: Map<string, A
     const status = confirmation ? 'awaiting_confirmation' : activeStatus(child?.status ?? parent.status);
     const reason = confirmation ? null : jobReason(child ? child.error : parent.error) ?? null;
     if (status) active.push({ id, kind: 'chapter_reprocess', status, reason,
-      range_label: range(parent.start, parent.end - parent.start + 1), retry_at: confirmation ? null : iso(child?.retry_at) });
+      range_label: range(parent.start, parent.end - parent.start + 1), retry_at: confirmation ? null : jobRetryAt(child?.retry_at) });
     for (const row of chapters) {
       if (row.ordinal === null || row.chapter_status === 'ready') continue;
       if (row.chapter_status === 'failed' && parent.latest && !confirmation && row.chapter_error !== 'confirmation_required') {
@@ -620,7 +626,7 @@ function projectAnalysis(db: DatabaseSync, ordinals: number[], ai: AiJobRow[], r
     const status = activeStatus(job.status);
     if (status) {
       const task = { id, kind, status, reason, range_label: range(start, count),
-        retry_at: job.retry_at ? iso(Date.parse(job.retry_at)) : null };
+        retry_at: jobRetryAt(job.retry_at) };
       active.push(task);
       for (const ordinal of pending) cover(ordinal, task, 'analyzing');
     } else if (job.status === 'failed' && pending.length) {
@@ -683,7 +689,7 @@ function bookDetails(db: DatabaseSync, book: PageBook, index: AdminChapterAudio[
     const kind = audioKind(job);
     const task = { id: `audio:${job.id}`, kind, status: activeStatus(job.status)!, reason: jobReason(job.error) ?? null,
       range_label: kind === 'regeneration' ? '已有录音' : range(job.chapter_start, job.chapters_total || job.chapter_end - job.chapter_start + 1),
-      retry_at: iso(job.retry_at) };
+      retry_at: jobRetryAt(job.retry_at) };
     active.push(task);
     for (const row of byJob.get(job.id) ?? []) cover(row.ordinal, task, 'audio_processing');
   }
@@ -761,7 +767,8 @@ function readBoard(sources: BookTaskSources, query: AdminBookTaskQuery, now: num
       FROM audio_jobs j JOIN books b ON b.id = j.book_id
       WHERE j.book_id IN (SELECT value FROM json_each(?))
         AND j.content_version = b.content_version AND j.content_hash = b.content_hash
-        AND (j.status IN ('queued','running','waiting','paused') OR (j.status = 'failed' AND j.rowid = (
+        AND ((j.status IN ('queued','running','waiting','paused') AND j.error IS NOT 'cast_superseded')
+          OR (j.status = 'failed' AND j.rowid = (
           SELECT max(recent.rowid) FROM audio_jobs recent WHERE recent.book_id = b.id
             AND recent.content_version = b.content_version AND recent.content_hash = b.content_hash
         )))
@@ -805,7 +812,7 @@ function readBoard(sources: BookTaskSources, query: AdminBookTaskQuery, now: num
     }
     const reading = readingTask(readings[0], now);
     const inventory = inventoryRows.get(bookId);
-    const replenishment = replenishmentTask(inventory);
+    const replenishment = replenishmentTask(inventory, audio, now);
     if (index) replenishment.focus_ordinal = inventory?.focus_ordinal ?? null;
     books.set(bookId, {
       book_id: bookId,

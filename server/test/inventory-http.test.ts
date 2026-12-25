@@ -42,6 +42,142 @@ test('upgrade retires the old whole-book producer and restores real listening po
 });
 type Stock = { book_id: string; positions: number[]; priority: number; paused: boolean; continuous_ready: number; target: number };
 
+async function drainEvents(db: DatabaseSync) {
+  for (let i = 0; i < 100 && db.prepare('SELECT 1 FROM audio_inventory_events').get(); i++) await delay(10);
+  assert.equal(db.prepare('SELECT 1 FROM audio_inventory_events').get(), undefined);
+}
+
+test('voice publication transfers the listening position, paused intent and protection inside the transaction', async t => {
+  const { app, admin, reader, book, send, openVirtual } = await playbackFixture(t, { browser: true });
+  const { db } = app;
+  const chapter = await openVirtual();
+  await expectStatus(await send(`/api/playback-sessions/${chapter.sid}/activity`, reader, {
+    sequence: 1, state: 'playing', position_sample: 100, played_ms: 4, intervals: [[0, 100]],
+  }), 200);
+  await drainEvents(db);
+  await expectStatus(await send(`${inventory}/${book.id}/pause`, admin, {}), 200);
+  const before = db.prepare('SELECT * FROM audio_inventory_positions').get();
+  assert.equal(before?.ordinal, 1);
+  const old = app.bookCast.publishedToken(book.id)!;
+  db.prepare('INSERT INTO audio_inventory_failures VALUES(?,2,NULL)').run(book.id);
+  const changed = app.bookCast.saveBinding(book.id, { content_version: 1, analysis_revision_id: old.analysis_revision_id,
+    expected_revision_id: old.cast_revision_id, character_id: null, voice_id: 'character' });
+  assert.notEqual(changed.cast_revision_id, old.cast_revision_id);
+  const row = db.prepare('SELECT * FROM audio_inventory_books').get();
+  assert.equal(row?.cast_revision_id, changed.cast_revision_id);
+  assert.equal(row?.paused, 1);
+  assert.deepEqual(db.prepare('SELECT * FROM audio_inventory_positions').get(), before);
+  assert.equal(db.prepare('SELECT cast_revision_id FROM audio_inventory_protected WHERE ordinal=1').get()?.cast_revision_id,
+    changed.cast_revision_id);
+  assert.equal(db.prepare('SELECT 1 FROM audio_inventory_failures').get(), undefined);
+  const view = await json<{ inventory: Stock[] }>(await app.request(inventory, auth(admin)));
+  assert.deepEqual(view.inventory[0]?.positions, [1]);
+});
+
+test('trusted playback repairs missing registration without an all job, respecting the admin and pause intent', async t => {
+  const { app, admin, reader, book, send, openVirtual, owner } = await playbackFixture(t, { inventory: true });
+  const { db } = app;
+  const actor = db.prepare('SELECT requested_by FROM audio_inventory_books').get()!.requested_by;
+  await expectStatus(await send(`${inventory}/${book.id}/pause`, admin, {}), 200);
+  db.exec('DELETE FROM audio_inventory_books');
+  const chapter = await openVirtual();
+  const path = `/api/playback-sessions/${chapter.sid}`;
+  await expectStatus(await app.request(`${path}/next-audio`, auth(reader)), 204);
+  const report = async (sequence: number, state = 'playing') => {
+    await expectStatus(await send(`${path}/activity`, reader, {
+      sequence, state, position_sample: 100, played_ms: 4, intervals: [[0, 100]],
+    }), 200);
+    await drainEvents(db);
+  };
+  await report(1, 'paused');
+  assert.equal(db.prepare('SELECT 1 FROM audio_inventory_books').get(), undefined);
+  db.prepare('UPDATE users SET disabled=1 WHERE id=?').run(actor);
+  await report(2);
+  assert.equal(db.prepare('SELECT 1 FROM audio_inventory_books').get(), undefined);
+  db.prepare('UPDATE users SET disabled=0 WHERE id=?').run(actor);
+  await report(3);
+  const row = db.prepare('SELECT * FROM audio_inventory_books').get();
+  assert.equal(row?.requested_by, actor);
+  assert.notEqual(actor, owner.id);
+  assert.equal(row?.paused, 1);
+  assert.equal(row?.cast_revision_id, chapter.cast_revision_id);
+  assert.equal(db.prepare('SELECT user_id FROM audio_inventory_positions').get()?.user_id, owner.id);
+  assert.equal(db.prepare('SELECT role FROM users WHERE id=?').get(owner.id)?.role, 'member');
+});
+
+test('restart uses recent real playback after inventory and outbox loss, independent of production jobs', async t => {
+  const { app, reader, send, openVirtual, createBody, book } = await playbackFixture(t);
+  const chapter = await openVirtual({ ...createBody(), chapter_ordinal: 2 });
+  await expectStatus(await send(`/api/playback-sessions/${chapter.sid}/activity`, reader, {
+    sequence: 1, state: 'playing', position_sample: 100, played_ms: 4, intervals: [[0, 100]],
+  }), 200);
+  await drainEvents(app.db);
+  const dir = mkdtempSync(join(tmpdir(), 'pbs-playback-recovery-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, 'restart.db');
+  app.db.prepare('VACUUM INTO ?').run(file);
+  const previous = new DatabaseSync(file);
+  previous.exec(`DELETE FROM audio_inventory_books; DELETE FROM audio_jobs;
+    INSERT OR REPLACE INTO audio_job_inventory_intents(book_id,paused) SELECT id,1 FROM books;`);
+  previous.close();
+  const restarted = await startTestServer({ PBS_DB_PATH: file });
+  t.after(() => restarted.close());
+  const row = restarted.db.prepare('SELECT * FROM audio_inventory_books WHERE book_id=?').get(book.id);
+  assert.equal(row?.paused, 1);
+  assert.equal(row?.cast_revision_id, chapter.cast_revision_id);
+  assert.equal(restarted.db.prepare('SELECT ordinal FROM audio_inventory_positions').get()?.ordinal, 2);
+  assert.equal(restarted.db.prepare('SELECT 1 FROM audio_jobs').get(), undefined);
+});
+
+test('an expired real pause restores only the dormant successor, preserving time, authorization and newer positions', async t => {
+  const { app, reader, send, openVirtual, createBody, book, owner, adminPassphrase } = await playbackFixture(t);
+  const chapter = await openVirtual({ ...createBody(), chapter_ordinal: 2 });
+  for (const [i, state] of ['playing', 'paused'].entries()) {
+    await expectStatus(await send(`/api/playback-sessions/${chapter.sid}/activity`, reader, {
+      sequence: i + 1, state, position_sample: 100, played_ms: 4, intervals: [[0, 100]],
+    }), 200);
+  }
+  await drainEvents(app.db);
+  const dir = mkdtempSync(join(tmpdir(), 'pbs-pause-recovery-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, 'restart.db');
+  app.db.prepare('VACUUM INTO ?').run(file);
+  const db = new DatabaseSync(file);
+  const touched = Date.now() - 10 * 60_000;
+  db.exec('DELETE FROM audio_inventory_books; DELETE FROM audio_jobs; DELETE FROM media_processes');
+  db.prepare('UPDATE listening_progress SET touched=?').run(touched);
+  db.prepare('UPDATE users SET disabled=1 WHERE id=?').run(owner.id);
+  db.close();
+  const restart = () => startTestServer({ PBS_DB_PATH: file,
+    PBS_TTS_ACCOUNTS: JSON.stringify([{ id: 'tts', provider: 'mock', label: 'Fixture', local: true, allow_storage: false,
+      voices: [{ id: 'narrator', provider_voice_id: 'fixture', label: 'Narrator', gender: 'neutral', language: 'zh-CN' }] }]),
+  });
+  const revoked = await restart();
+  assert.equal(revoked.db.prepare('SELECT 1 FROM audio_inventory_books').get(), undefined);
+  revoked.db.prepare('UPDATE users SET disabled=0 WHERE id=?').run(owner.id);
+  await revoked.close();
+  const restored = await restart();
+  const row = restored.db.prepare('SELECT * FROM audio_inventory_books WHERE book_id=?').get(book.id);
+  assert.equal(row?.priority, 0);
+  assert.equal(row?.played, 0);
+  assert.equal(row?.warnings, 0);
+  const position = restored.db.prepare('SELECT * FROM audio_inventory_positions').get();
+  assert.equal(position?.ordinal, 2);
+  assert.equal(position?.state, 'paused');
+  assert.equal(position?.seen_at, touched);
+  assert.equal(position?.active_until, touched);
+  assert.equal(position?.played_ms, 0);
+  const token = await restored.login('admin', adminPassphrase);
+  const view = await json<{ inventory: Array<Stock & { next_ordinal: number }> }>(await restored.request(inventory, auth(token)));
+  assert.equal(view.inventory[0]?.target, 1);
+  assert.equal(view.inventory[0]?.next_ordinal, 3);
+  restored.db.prepare('UPDATE audio_inventory_positions SET ordinal=1,seen_at=?').run(Date.now());
+  await restored.close();
+  const latest = await restart();
+  t.after(() => latest.close());
+  assert.equal(latest.db.prepare('SELECT ordinal FROM audio_inventory_positions').get()?.ordinal, 1);
+});
+
 test('inventory event delivery is deferred, deduplicated, and atomic across consumer restart', () => {
   const db = new DatabaseSync(':memory:');
   db.exec(`CREATE TABLE books(id TEXT PRIMARY KEY); INSERT INTO books VALUES('a'),('b');
