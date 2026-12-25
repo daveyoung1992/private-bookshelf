@@ -132,3 +132,28 @@ test('a failed usage migration rolls back schema and records even inside a calle
     assert.equal(rows().length, before.length);
   }
 });
+
+test('upgrading a plugin-era usage table accepts character_brief calls', async () => {
+  using db = new DatabaseSync(':memory:');
+  db.exec(`CREATE TABLE ai_usage_calls (
+    id INTEGER PRIMARY KEY, account_id TEXT NOT NULL, model_id TEXT NOT NULL, at TEXT NOT NULL,
+    source TEXT NOT NULL CHECK (source IN ('connection_test', 'voice_tag_classification', 'plugin')),
+    plugin_id TEXT, operation TEXT,
+    status TEXT NOT NULL CHECK (status IN ('succeeded', 'failed', 'canceled')), error TEXT,
+    input_reported INTEGER NOT NULL, output_reported INTEGER NOT NULL, total_reported INTEGER NOT NULL,
+    input_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL, total_tokens INTEGER NOT NULL,
+    CHECK ((source = 'plugin' AND plugin_id IS NOT NULL) OR
+      (source <> 'plugin' AND plugin_id IS NULL AND operation IS NULL)));
+    INSERT INTO ai_usage_calls VALUES
+      (3, 'a', 'm', '2025-01-01T00:00:00.000Z', 'plugin', 'sample', 'op', 'succeeded', NULL, 1, 1, 1, 1, 2, 3)`);
+  initAiUsage(db);
+  initAiUsage(db);
+  await trackAiUsage(db, { accountId: 'a', modelId: 'm' }, 'character_brief', async () => ({
+    usage: { input_tokens: 11, output_tokens: 2, total_tokens: 13, calls: 1 },
+  }));
+  const rows = db.prepare('SELECT id, source, plugin_id, operation FROM ai_usage_calls ORDER BY id').all();
+  assert.deepEqual(rows.map((row) => ({ ...row })), [
+    { id: 3, source: 'plugin', plugin_id: 'sample', operation: 'op' },
+    { id: 4, source: 'character_brief', plugin_id: null, operation: null },
+  ]);
+});

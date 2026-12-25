@@ -20,7 +20,7 @@ export function recordAnalysisUsage(db: DatabaseSync, jobId: string, chapterId: 
 
 export type AiUsageRow = AiUsage & { account_id: string; model_id: string; month: string };
 
-const coreSources = ['connection_test', 'voice_tag_classification'] as const;
+const coreSources = ['connection_test', 'voice_tag_classification', 'character_brief'] as const;
 export const standaloneAiSources = [...coreSources, 'plugin'] as const;
 export type PluginAiOrigin = { pluginId: string; operation: string };
 
@@ -44,7 +44,12 @@ export function initAiUsage(db: DatabaseSync) {
 function initUsageTables(db: DatabaseSync) {
   // SQLite cannot extend the existing source CHECK constraint in place.
   const columns = db.prepare('PRAGMA table_info(ai_usage_calls)').all();
-  const migrate = columns.length > 0 && !columns.some(column => column.name === 'plugin_id');
+  const tableSql = (db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'ai_usage_calls'")
+    .get() as { sql: string } | undefined)?.sql ?? '';
+  const hasPluginColumns = columns.some(column => column.name === 'plugin_id');
+  // Also rebuild tables created before a core source was added, so the
+  // source CHECK accepts it; CREATE TABLE IF NOT EXISTS cannot widen it.
+  const migrate = columns.length > 0 && (!hasPluginColumns || !tableSql.includes("'character_brief'"));
   if (migrate) db.exec('ALTER TABLE ai_usage_calls RENAME TO ai_usage_calls_old');
   db.exec(`CREATE TABLE IF NOT EXISTS ai_analysis_usage (
     id INTEGER PRIMARY KEY, job_id TEXT NOT NULL, chapter_id TEXT NOT NULL,
@@ -70,11 +75,16 @@ function initUsageTables(db: DatabaseSync) {
   );`);
   if (migrate) {
     const core = `source IN ('${coreSources.join("', '")}')`;
+    const pluginId = hasPluginColumns
+      ? `CASE WHEN ${core} THEN NULL WHEN source = 'plugin' THEN plugin_id ELSE replace(source, '_', '-') END`
+      : `CASE WHEN ${core} THEN NULL ELSE replace(source, '_', '-') END`;
+    const operation = hasPluginColumns
+      ? `CASE WHEN source = 'plugin' THEN operation ELSE NULL END` : 'NULL';
     db.exec(`INSERT INTO ai_usage_calls
       (id, account_id, model_id, at, source, plugin_id, operation, status, error,
        input_reported, output_reported, total_reported, input_tokens, output_tokens, total_tokens)
       SELECT id, account_id, model_id, at, CASE WHEN ${core} THEN source ELSE 'plugin' END,
-        CASE WHEN ${core} THEN NULL ELSE replace(source, '_', '-') END, NULL, status, error,
+        ${pluginId}, ${operation}, status, error,
         input_reported, output_reported, total_reported, input_tokens, output_tokens, total_tokens
       FROM ai_usage_calls_old;
       DROP TABLE ai_usage_calls_old;`);
