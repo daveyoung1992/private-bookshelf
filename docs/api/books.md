@@ -34,8 +34,13 @@
 `not_triggered`（未觸發或簡介已過期）/`pending`（產出中）/`failed`（產出失敗）；
 `analysis_incomplete` 為 `true` 表示分析未全部完成、尚不可產出；
 `brief_updated_at` 在 `ready` 時為生成完成時間，在 `pending`/`failed` 時為狀態
-更新時間（不是已生成時間），`not_triggered` 時為 `null`。簡介只由管理員明確
-觸發、且分析全部章節完成後產出，本接口不觸發產出，部分分析時一律降級。
+更新時間，`not_triggered` 時為 `null`。
+
+目前正文版本的有效分析完成全書所有章節後，服務端自動生成人物簡介與關係，
+漸進式分析也無須手動發布。發布完整分析修訂或合併角色後亦會自動生成。
+部分分析不生成簡介。全書及章節 GET 均只讀，換聲也不觸發生成。
+[簡介生成](admin-ai.md#人物簡介與關係)失敗不影響閱讀。
+
 同版重生成 `pending`/`failed` 時仍回上一份簡介，成功後才替換；無上一份
 簡介且未 ready 時 `tier`/`identity`/`intro` 為 `null`，關係邊為「同章对白」共現
 fallback；ready 時只回語義關係邊（全本無語義邊、或章節視圖子集為空時回共現 fallback），

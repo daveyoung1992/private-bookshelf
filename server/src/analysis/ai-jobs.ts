@@ -73,6 +73,8 @@ export type AiJobOptions = {
   analyzeChapter: (input: AiChapterInput) => Promise<AiChapterCandidate>;
   beforeChapterVisible?: (bookId: string, jobId: string, chapterId: string) => void;
   onChapterAnalyzed?: (bookId: string) => void;
+  /** Persist the derived work alongside its input. Dispatch only after commit. */
+  onAnalysisComplete?: (bookId: string, jobId: string) => void;
   /** Apply the live budget to the selected account/model before every request. */
   checkQuota?: (selection: AiSelection) => void;
   minStartIntervalMs?: number;
@@ -562,6 +564,19 @@ export class AiJobs {
     return { jobId, published, id: role?.analysis_id ?? published?.id ?? `progressive:${jobId}` };
   }
 
+  /** Use the same characters and IDs as the reader, including unreviewed progressive jobs. */
+  getBriefSource(bookId: string) {
+    const binding = this.currentCastJob(bookId);
+    if (!binding) return null;
+    const { jobId, published, id } = binding;
+    const job = this.row(jobId)!;
+    return {
+      id, jobId, completedChapters: job.completed,
+      complete: job.chapter_count > 0 && job.completed === job.chapter_count,
+      read: () => published ? published.read() : mergeChapters(jobId, this.chapterCandidates(jobId)),
+    };
+  }
+
   getCastAnalysisId(bookId: string): string | null {
     return this.currentCastJob(bookId)?.id ?? null;
   }
@@ -636,6 +651,9 @@ export class AiJobs {
         if (binding && edit?.mergeInto) this.onRoleMerge?.({ bookId: job.book_id, previous: binding.id, next: analysisId,
           source: edit.id, target: edit.mergeInto, expectedCastRevisionId: input.expectedCastRevisionId,
           expectedDraftRevisionId: input.expectedDraftRevisionId });
+        if (job.completed === job.chapter_count && (!edit || edit.mergeInto)) {
+          this.options.onAnalysisComplete?.(job.book_id, job.id);
+        }
       }
       return revision;
     });
@@ -1037,6 +1055,10 @@ export class AiJobs {
           .run(job.id, chapter.id);
         this.db.prepare("UPDATE ai_analysis_jobs SET updated_at = ?, retry_count = 0, retry_history = '[]' WHERE id = ?").run(new Date().toISOString(), job.id);
         if (candidate.dialogue.length) this.options.beforeChapterVisible?.(job.book_id, job.id, chapter.id);
+        // An automatic job can be ready after just its current listening window.
+        if (this.options.onAnalysisComplete && !this.db.prepare(
+          'SELECT 1 FROM ai_analysis_chapters WHERE job_id = ? AND candidate_json IS NULL LIMIT 1',
+        ).get(job.id)) this.options.onAnalysisComplete(job.book_id, job.id);
       });
       this.options.onChapterAnalyzed?.(job.book_id);
       if (job.automatic) {

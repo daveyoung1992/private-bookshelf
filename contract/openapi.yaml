@@ -301,8 +301,6 @@ paths:
     $ref: './paths/admin-ai.yaml#/~1api~1admin~1ai~1settings'
   /api/admin/ai/books/{bookId}/policy:
     $ref: './paths/admin-ai.yaml#/~1api~1admin~1ai~1books~1%7BbookId%7D~1policy'
-  /api/admin/ai/books/{bookId}/character-brief:
-    $ref: './paths/admin-ai.yaml#/~1api~1admin~1ai~1books~1%7BbookId%7D~1character-brief'
   /api/admin/ai/jobs:
     $ref: './paths/admin-ai.yaml#/~1api~1admin~1ai~1jobs'
   /api/admin/ai/jobs/{jobId}:

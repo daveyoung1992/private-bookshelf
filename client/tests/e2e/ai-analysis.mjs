@@ -31,6 +31,11 @@ const upstream = createServer(async (request, response) => {
     requests.push(['probe', payload.model]);
     assert.doesNotMatch(JSON.stringify(payload), /小猫|蝴蝶/);
     output = { ok: true };
+  } else if (JSON.parse(payload.messages.at(-1).content).characters?.[0]?.character_id) {
+    const { characters } = JSON.parse(payload.messages.at(-1).content);
+    requests.push(['brief', payload.model, characters.length]);
+    output = { characters: characters.map(({ character_id, name }) =>
+      ({ character_id, tier: 'main', identity: name, intro: '自动生成的人物简介' })), relations: [] };
   } else {
     requests.push(['chapter', payload.model]);
     if (requests.filter(([kind]) => kind === 'chapter').length === 1) {
@@ -116,8 +121,17 @@ try {
   await link('查看人物分析结果').click();
   await page.getByText('小猫在院子里追蝴蝶', { exact: true }).waitFor();
   await page.getByText('全书分析完成', { exact: true }).first().waitFor();
+  async function waitForBrief(count) {
+    for (let i = 0; i < 200; i++) {
+      const row = db.prepare('SELECT status, brief_json FROM book_character_briefs WHERE book_id=?').get(bookId);
+      if (row?.status === 'ready' && JSON.parse(row.brief_json).characters.length === count) return;
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    assert.fail('automatic character brief did not finish');
+  }
+  await waitForBrief(2);
   assert.deepEqual(requests, [
-    ['probe', 'story-test'], ['chapter', 'story-test'], ['chapter', 'story-backup'],
+    ['probe', 'story-test'], ['chapter', 'story-test'], ['chapter', 'story-backup'], ['brief', 'story-backup', 2],
   ], 'the next chapter call after a 503 must use the second model');
   await link('最近使用 local-backup / story-backup').first().waitFor();
   assert.ok(jobViews.includes('status') && jobViews.includes('page'));
@@ -157,6 +171,10 @@ try {
   await page.reload();
   await button('小猫详情').waitFor();
   assert.equal(await button('小家伙详情').count(), 0);
+  await waitForBrief(1);
+  assert.deepEqual(requests.filter(([kind]) => kind === 'brief'), [
+    ['brief', 'story-backup', 2], ['brief', 'story-backup', 1],
+  ]);
   const savedAliases = await editRole('小猫');
   const aliases = savedAliases.getByRole('button', { name: /^编辑别名/ });
   assert.deepEqual((await aliases.allTextContents()).sort(), ['小家伙', '小猫咪'].sort());
@@ -168,10 +186,10 @@ try {
   for (const model of models) {
     await link(model.label).click();
     await link('用量与额度').click();
-    await page.getByText('20 Token', { exact: true }).waitFor();
+    await page.getByText(model === models[0] ? '20 Token' : '60 Token', { exact: true }).waitFor();
     await link('调用明细').click();
     // Chapter usage records carry attribution and token counts, without a response status.
-    const count = model === models[0] ? 2 : 1;
+    const count = model === models[0] ? 2 : 3;
     await page.getByText(`共 ${count} 次调用`, { exact: true }).waitFor();
     await page.getByRole('link', { name: new RegExp(`^${model.id} · 章节分析 · `) }).waitFor();
     if (model === models[0]) await link(`${model.id} · 连接测试 · 成功`).waitFor();
@@ -181,11 +199,11 @@ try {
   await link('分析模型顺序').click();
   const modelRow = (id) => page.getByRole('group', { name: `${models.find(model => model.id === id).account} / ${id}`, exact: true });
   await modelRow('story-test').getByText('20 Token · 2 次', { exact: true }).waitFor();
-  await modelRow('story-backup').getByText('20 Token · 1 次', { exact: true }).waitFor();
+  await modelRow('story-backup').getByText('60 Token · 3 次', { exact: true }).waitFor();
   await modelRow('story-test').getByText('冷却中', { exact: true }).waitFor();
   await modelRow('story-test').getByText('供应商当前不可用。', { exact: true }).waitFor();
   await modelRow('story-backup').getByText('当前生效', { exact: true }).waitFor();
-  assert.equal(requests.length, 3, 'viewing results and usage must not dispatch another analysis');
+  assert.equal(requests.length, 5, 'viewing results and usage must not dispatch another analysis');
   assert.deepEqual([...origins].sort(), [api, shelf.origin].sort());
   assert.deepEqual(errors, []);
   console.log('[ai] PASS: first model 503, immediate fallback, task attribution, per-model usage, cooldown and saved aliases and role merge');

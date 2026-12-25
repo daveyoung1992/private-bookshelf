@@ -454,7 +454,7 @@
     summary: 儲存書籍的外部 AI 帳戶授權政策
     description: |
       完整替換書籍的 allowed_account_ids，重複 id 合併，空陣列清除授權。僅接受已配置的外部帳戶（local 為 false），帳戶停用與否不影響儲存。
-      授權綁定目前連線目的地，成功時審計。當前人物分析及補充分析排程使用站點啟用的模型池，這份逐書政策仍可管理，但排程不以此政策篩選模型。
+      授權綁定目前連線目的地，成功時審計。章節人物分析及補充分析排程使用站點啟用的模型池，不以此政策篩選模型。人物簡介使用外部模型時，服務端在發送前校驗逐書授權。
     requestBody:
       required: true
       content:
@@ -478,33 +478,6 @@
       '403': { $ref: '../openapi.yaml#/components/responses/Forbidden' }
       '404': { $ref: '../openapi.yaml#/components/responses/NotFound' }
       '413': { $ref: '../openapi.yaml#/components/responses/BodyTooLarge' }
-      '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
-
-/api/admin/ai/books/{bookId}/character-brief:
-  parameters:
-    - $ref: '../openapi.yaml#/components/parameters/BookId'
-  post:
-    operationId: postAdminAiBooksByBookIdCharacterBrief
-    tags: [admin]
-    summary: 重新產出該書人物簡介與關係
-    description: |
-      以已發布且全部章節完成的分析為輸入排隊產出全書重要人物簡介與關係
-      （每本一次模型調用，走模型池選擇與逐書外送授權，用量記入 AI 用量）。
-      這是簡介產出的唯一觸發入口：啟動、分析發布與讀者讀取都不觸發產出，
-      存量書不自動回填。無完整已發布分析時回 404。成功時審計。
-    responses:
-      '202':
-        description: 已排隊產出
-        content:
-          application/json:
-            schema:
-              type: object
-              required: [status]
-              properties:
-                status: { type: string, const: pending }
-      '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
-      '403': { $ref: '../openapi.yaml#/components/responses/Forbidden' }
-      '404': { $ref: '../openapi.yaml#/components/responses/NotFound' }
       '500': { $ref: '../openapi.yaml#/components/responses/InternalError' }
 
 /api/admin/ai/jobs:
@@ -540,6 +513,7 @@
     description: |
       任務固定書籍的目前內容版本，按章持久化結果。若已有同版本活動任務可直接回傳該任務；未完成的自動庫存分析亦可轉為手動全書分析。
       建立或取得任務後喚醒排程並審計，202 僅表示接受請求。實際模型由排程在分段呼叫時選擇，可能產生供應商費用。
+      目前正文版本的有效分析完成全書所有章節時，服務端自動生成重要人物簡介與關係。漸進式分析同樣適用，無須手動發布。僅部分章節完成時即使任務為 ready 也不生成。簡介用量記為 character_brief。
     requestBody:
       required: true
       content:
@@ -663,6 +637,7 @@
       接受完整 characters/dialogue 或 patch。一般修訂要求目前正文版本且全書分析已 ready、全部章節已完成。
       已完成至少一章時，可發布狹義角色編輯（單一人物的 aliases 或 mergeInto，無對白變更），須符合目前分析來源、最新修訂、現行已發布配音及可選的已完成章數；合併人物時另校驗草稿配音版本。
       baseRevisionId 須等於最新修訂 id（無修訂時省略或 null）。publish 為 true 時原子替換此正文版本的發布結果。合併會遷移對白及適用的配音綁定，後續章節仍可併入已審閱的角色資料。修訂作者取自登入管理員，成功時審計。
+      發布完整分析修訂或合併角色後，服務端依目前有效的全書分析自動生成簡介與關係。僅儲存草稿或分析尚未覆蓋全書時不生成。
     parameters:
       - $ref: '#/components/parameters/AiJobId'
     requestBody:

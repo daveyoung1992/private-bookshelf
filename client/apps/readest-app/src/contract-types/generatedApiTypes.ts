@@ -796,12 +796,14 @@ export interface paths {
          * 讀者向人物與關係（全本或指定章節）
          * @description 讀者主動開啟，無進度門檻。只讀目前正文版本的分析與相容的已發布配音，不排程或合成。
          *     缺省按全書對白量排序，指定 chapter 時取該章主要人物（最多 12 人）。
-         *     brief_status 四態：ready（管理員觸發產出的正式簡介，tier/identity/intro
+         *     brief_status 四態：ready（已生成正式簡介，tier/identity/intro
          *     與語義關係邊，id 為公開人物 id）、not_triggered（未觸發或簡介已過期）、
          *     pending（產出中）、failed（產出失敗）。analysis_incomplete 為 true 表示
          *     分析未全部完成、尚不可產出；brief_updated_at 在 ready 時為生成完成時間，
          *     pending/failed 時為狀態更新時間（不是已生成時間），not_triggered 時為 null。
-         *     簡介只由管理員明確觸發且分析全部完成後產出，本接口不觸發產出。
+         *     目前正文版本的有效分析完成全書所有章節後自動生成簡介與關係，漸進式分析也無須手動發布。
+         *     發布完整分析修訂或合併角色後亦自動生成。部分分析不生成，換聲、服務啟動及讀者 GET 均不新建任務。
+         *     重啟只恢復確定尚未發送的待處理任務。生成失敗不影響閱讀。
          *     同版重生成 pending/failed 時仍回上一份簡介（tier/identity/intro 與
          *     語義邊照舊），成功後才替換；無上一份簡介且未 ready 時 tier、identity、
          *     intro 為 null，關係邊為「同章对白」無向共現
@@ -2904,36 +2906,10 @@ export interface paths {
         /**
          * 儲存書籍的外部 AI 帳戶授權政策
          * @description 完整替換書籍的 allowed_account_ids，重複 id 合併，空陣列清除授權。僅接受已配置的外部帳戶（local 為 false），帳戶停用與否不影響儲存。
-         *     授權綁定目前連線目的地，成功時審計。當前人物分析及補充分析排程使用站點啟用的模型池，這份逐書政策仍可管理，但排程不以此政策篩選模型。
+         *     授權綁定目前連線目的地，成功時審計。章節人物分析及補充分析排程使用站點啟用的模型池，不以此政策篩選模型。人物簡介使用外部模型時，服務端在發送前校驗逐書授權。
          */
         put: operations["putAdminAiBooksByBookIdPolicy"];
         post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/admin/ai/books/{bookId}/character-brief": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description 書籍 id（URL-encoded） */
-                bookId: components["parameters"]["BookId"];
-            };
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * 重新產出該書人物簡介與關係
-         * @description 以已發布且全部章節完成的分析為輸入排隊產出全書重要人物簡介與關係
-         *     （每本一次模型調用，走模型池選擇與逐書外送授權，用量記入 AI 用量）。
-         *     這是簡介產出的唯一觸發入口：啟動、分析發布與讀者讀取都不觸發產出，
-         *     存量書不自動回填。無完整已發布分析時回 404。成功時審計。
-         */
-        post: operations["postAdminAiBooksByBookIdCharacterBrief"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2957,6 +2933,7 @@ export interface paths {
          * 啟動指定書籍的人物分析任務
          * @description 任務固定書籍的目前內容版本，按章持久化結果。若已有同版本活動任務可直接回傳該任務；未完成的自動庫存分析亦可轉為手動全書分析。
          *     建立或取得任務後喚醒排程並審計，202 僅表示接受請求。實際模型由排程在分段呼叫時選擇，可能產生供應商費用。
+         *     目前正文版本的有效分析完成全書所有章節時，服務端自動生成重要人物簡介與關係。漸進式分析同樣適用，無須手動發布。僅部分章節完成時即使任務為 ready 也不生成。簡介用量記為 character_brief。
          */
         post: operations["postAdminAiJobs"];
         delete?: never;
@@ -3022,6 +2999,7 @@ export interface paths {
          * @description 接受完整 characters/dialogue 或 patch。一般修訂要求目前正文版本且全書分析已 ready、全部章節已完成。
          *     已完成至少一章時，可發布狹義角色編輯（單一人物的 aliases 或 mergeInto，無對白變更），須符合目前分析來源、最新修訂、現行已發布配音及可選的已完成章數；合併人物時另校驗草稿配音版本。
          *     baseRevisionId 須等於最新修訂 id（無修訂時省略或 null）。publish 為 true 時原子替換此正文版本的發布結果。合併會遷移對白及適用的配音綁定，後續章節仍可併入已審閱的角色資料。修訂作者取自登入管理員，成功時審計。
+         *     發布完整分析修訂或合併角色後，服務端依目前有效的全書分析自動生成簡介與關係。僅儲存草稿或分析尚未覆蓋全書時不生成。
          */
         put: operations["putAdminAiJobsByJobIdResult"];
         post?: never;
@@ -14486,36 +14464,6 @@ export interface operations {
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
             413: components["responses"]["BodyTooLarge"];
-            500: components["responses"]["InternalError"];
-        };
-    };
-    postAdminAiBooksByBookIdCharacterBrief: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description 書籍 id（URL-encoded） */
-                bookId: components["parameters"]["BookId"];
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description 已排隊產出 */
-            202: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        /** @constant */
-                        status: "pending";
-                    };
-                };
-            };
-            401: components["responses"]["Unauthorized"];
-            403: components["responses"]["Forbidden"];
-            404: components["responses"]["NotFound"];
             500: components["responses"]["InternalError"];
         };
     };

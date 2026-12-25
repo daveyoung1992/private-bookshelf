@@ -509,8 +509,13 @@ test('admin HTTP preview, confirm and polling use the same staged operation and 
   let analyses = 0, recordings = 0;
   t.mock.method(globalThis, 'fetch', async (url: string | URL, options: RequestInit) => {
     if (String(url) === `${aiHost}/chat/completions`) {
-      analyses++;
       const prompt = JSON.parse(JSON.parse(String(options.body)).messages.at(-1).content);
+      if (prompt.characters?.[0]?.character_id) {
+        const characters = [{ character_id: prompt.characters[0].character_id, tier: 'main', identity: '主角' }];
+        return Response.json({ choices: [{ message: { content: JSON.stringify({ characters, relations: [] }) } }],
+          usage: { prompt_tokens: 5, completion_tokens: 6, total_tokens: 11 } });
+      }
+      analyses++;
       const output = { characters: [{ name: '小鱼', evidence: [{ passage: prompt.passages[0].id, quote: '小鱼' }] }],
         dialogue: analyses === 1 ? [] : prompt.dialogueTargets.map(({ id }: { id: number }) => ({ id, speaker: '小鱼', tags: ['轻声'] })),
         ...(analyses > 1 && { reading: { breaks: [], pronunciations: [], expressions: [] } }) };
@@ -546,6 +551,12 @@ test('admin HTTP preview, confirm and polling use the same staged operation and 
   const path = `/api/admin/ai/jobs/${job.id}`;
   for (let i = 0; i < 200 && (await call(path)).job.status !== 'ready'; i++) await delay(15);
   const { revision } = await call(`${path}/result`, { publish: true, patch: {} }, 'PUT');
+  const charactersPath = '/api/books/' + book.id + '/characters';
+  for (let i = 0; i < 250 && (await call(charactersPath)).brief_status === 'pending'; i++) await delay(20);
+  const people = await call(charactersPath);
+  assert.equal(people.brief_status, 'ready');
+  assert.equal(people.characters[0].identity, '主角');
+  assert.equal(app.db.prepare("SELECT total_tokens FROM ai_usage_calls WHERE source='character_brief' AND status='succeeded'").get()!.total_tokens, 11);
   const character_id = app.bookCast.getAdmin(book.id).characters[0]!.id;
   app.bookCast.saveDraft(book.id, { analysis_revision_id: revision.id, content_version: 1, narration_voice_id: 'reader',
     fallback: 'sentence', assignments: [{ character_id, voice_id: 'actor' }] }, { publish: true });

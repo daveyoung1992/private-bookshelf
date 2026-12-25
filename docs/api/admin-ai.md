@@ -25,7 +25,6 @@ POST、PUT 請求以 `application/json` 傳送，大小上限 64 KiB，服務端
 | `PUT /api/admin/ai/settings` | `200` `{selection, models}` |
 | `GET /api/admin/ai/books/{bookId}/policy` | `200` `{policy}` |
 | `PUT /api/admin/ai/books/{bookId}/policy` | `200` `{policy}` |
-| `POST /api/admin/ai/books/{bookId}/character-brief` | `202` `{status}`，重新產出人物簡介與關係 |
 | `GET /api/admin/ai/jobs` | `200` `{jobs}` |
 | `POST /api/admin/ai/jobs` | `202` `{job}`，接受分析任務 |
 | `GET /api/admin/ai/jobs/{jobId}` | `200` 完整結果或指定檢視 |
@@ -206,7 +205,7 @@ POST、PUT 請求以 `application/json` 傳送，大小上限 64 KiB，服務端
 
 `GET /books/{bookId}/policy` 回 `{policy: {book_id, allowed_account_ids}}`。`PUT` 接受且只接受 `{"allowed_account_ids":["example-ai"]}` 形狀的物件，陣列中的 id 必須指向已配置的外部帳戶，允許停用帳戶，重複項合併。空陣列清空授權。回傳的有效授權 id 按字典序排列，連線目的地變更後先前的授權不再返回。書籍不存在回 `404`，非法欄位、本地帳戶或不存在的帳戶回 `400`。
 
-當前服務端分析排程直接使用站點啟用的模型池，逐書政策的讀寫仍存在，人物分析及閱讀補充分析的模型選擇未使用這份逐書授權清單。管理員啟用外部分析模型時，服務端可向該供應商傳送分析所需書籍內容。 [部署說明](../deployment.md)
+章節人物分析及閱讀補充分析直接使用站點啟用的模型池，選擇模型時不使用逐書授權清單。[人物簡介](#人物簡介與關係)使用外部模型時須校驗逐書授權。管理員啟用外部分析模型時，服務端可向該供應商傳送分析所需書籍內容。 [部署說明](../deployment.md)
 
 ## 人物分析任務
 
@@ -299,6 +298,14 @@ POST、PUT 請求以 `application/json` 傳送，大小上限 64 KiB，服務端
 ```
 
 成功回 `200 {revision}`，內含新修訂 id、父修訂 id、使用者 id、建立時間、`published`、`note`、完整人物與對白。儲存新修訂與更新目前發布指標在同一交易執行。若正文已變更、任務未就緒、基礎修訂或分析進度已變更、別名衝突、已發布配音或草稿變更，分別回 `409 book_changed`、`job_not_ready`、`revision_conflict`、`alias_conflict`、`cast_changed` 或 `draft_changed`。收到衝突時重新查詢目前章節結果、配音和修訂版本後再次核對。無效欄位或原文座標回 `400 invalid_revision`，任務不存在回 `404`。
+
+## 人物簡介與關係
+
+目前正文版本的有效分析完成全書所有章節後，服務端自動排程生成人物簡介與關係。漸進式分析完成最後一章時同樣適用，無須管理員手動發布。發布完整分析修訂或合併角色後，服務端也會依有效的全書分析自動生成。若分析只覆蓋部分章節，即使任務已標記 `ready` 或已合併角色，也不生成。
+
+換聲及[讀者查詢](books.md#人物與關係)不建立簡介任務。服務啟動時不為存量書籍補建任務。重啟只恢復能確定尚未向供應商發送請求的 `pending` 任務，可能已發送或發送狀態不明時不重發。
+
+服務端從啟用的模型池選擇模型，向外部帳戶發送前重新校驗逐書授權、連線目的地及分析版本。呼叫用量可用 `GET /api/admin/ai/usage/calls?source=character_brief` 查詢。簡介生成失敗不影響閱讀。
 
 ## 錯誤回應
 

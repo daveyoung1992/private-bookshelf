@@ -116,12 +116,14 @@
     description: |
       讀者主動開啟，無進度門檻。只讀目前正文版本的分析與相容的已發布配音，不排程或合成。
       缺省按全書對白量排序，指定 chapter 時取該章主要人物（最多 12 人）。
-      brief_status 四態：ready（管理員觸發產出的正式簡介，tier/identity/intro
+      brief_status 四態：ready（已生成正式簡介，tier/identity/intro
       與語義關係邊，id 為公開人物 id）、not_triggered（未觸發或簡介已過期）、
       pending（產出中）、failed（產出失敗）。analysis_incomplete 為 true 表示
       分析未全部完成、尚不可產出；brief_updated_at 在 ready 時為生成完成時間，
       pending/failed 時為狀態更新時間（不是已生成時間），not_triggered 時為 null。
-      簡介只由管理員明確觸發且分析全部完成後產出，本接口不觸發產出。
+      目前正文版本的有效分析完成全書所有章節後自動生成簡介與關係，漸進式分析也無須手動發布。
+      發布完整分析修訂或合併角色後亦自動生成。部分分析不生成，換聲、服務啟動及讀者 GET 均不新建任務。
+      重啟只恢復確定尚未發送的待處理任務。生成失敗不影響閱讀。
       同版重生成 pending/failed 時仍回上一份簡介（tier/identity/intro 與
       語義邊照舊），成功後才替換；無上一份簡介且未 ready 時 tier、identity、
       intro 為 null，關係邊為「同章对白」無向共現

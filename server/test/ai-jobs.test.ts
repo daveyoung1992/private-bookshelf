@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { test, type TestContext } from 'node:test';
 import { AiJobError, AiJobs, type AiChapterInput, type AiJobOptions, type AiJobSettings, type AiJobStatus } from '../src/analysis/ai-jobs.ts';
+import { CharacterBriefs } from '../src/analysis/character-briefs.ts';
 import { AiSettings } from '../src/analysis/ai-settings.ts';
 import { AiProviderError, analyzeChapter, deferAiAccount } from '../src/analysis/ai-provider.ts';
 import { updateBook } from '../src/admin.ts';
@@ -56,6 +57,41 @@ function grounded(input: AiChapterInput, name = '林青', aliases: string[] = []
 }
 
 const usage = { input_tokens: 8, output_tokens: 2, total_tokens: 10, calls: 1 };
+
+test('automatic briefs follow complete progressive runs, never partial chapters or reads', async t => {
+  let briefs: CharacterBriefs;
+  let calls = 0;
+  const f = fixture({
+    async analyzeChapter(input) {
+      if (input.chapter.ordinal === 2) {
+        assert.equal(briefs.get(f.book).analysisIncomplete, true);
+        assert.equal(f.db.prepare('SELECT count(*) n FROM book_character_briefs').get()!.n, calls);
+      }
+      return grounded(input);
+    },
+    onAnalysisComplete: (bookId, jobId) => briefs.schedule(bookId, jobId),
+  });
+  briefs = new CharacterBriefs(f.db, f.jobs, settingsFixture().settings, async ({ candidate }) => {
+    assert.equal(f.db.isTransaction, false);
+    calls++;
+    return { characters: [{ character_id: candidate.characters[0]!.id, tier: 'main', identity: String(calls) }] };
+  });
+  t.after(() => { briefs.close(); f.close(); });
+  for (const round of [1, 2]) {
+    const job = f.jobs.start(f.book.id, 'admin');
+    await waitFor(f.jobs, job.id, 'ready');
+    await briefs.idle();
+    assert.equal(f.jobs.getPublishedRevision(f.book.id), null);
+    const result = briefs.get(f.book);
+    assert.equal(result.status, 'ready');
+    assert.equal(result.brief?.characters[0]?.identity, String(round));
+    assert.equal(result.brief?.characters[0]?.character_id, f.jobs.getCastAnalysis(f.book.id)?.read().characters[0]?.id);
+    briefs.schedule(f.book.id, job.id);
+    assert.equal(briefs.recover(), 0);
+    await briefs.idle();
+    assert.equal(calls, round);
+  }
+});
 
 test('AI jobs checkpoint chapters in order and retry just the unfinished chapter', async (t) => {
   const calls: number[] = [];

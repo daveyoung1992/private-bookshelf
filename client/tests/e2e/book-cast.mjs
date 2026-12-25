@@ -34,6 +34,12 @@ const upstream = createServer(async (request, response) => {
   const payload = JSON.parse(Buffer.concat(chunks).toString('utf8'));
   if (request.url === '/v1/chat/completions') {
     const material = JSON.parse(payload.messages.at(-1).content);
+    if (material.characters?.[0]?.character_id) {
+      const characters = material.characters.map(({ character_id }) => ({ character_id, tier: 'main' }));
+      response.writeHead(200, { 'content-type': 'application/json' })
+        .end(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ characters, relations: [] }) } }] }));
+      return;
+    }
     if (material.voices) {
       const assignments = material.characters.map(({ id, name }) => ({
         character_id: id, voice_id: name === '林舟' ? material.voices.find(({ kind }) => kind === 'group')?.id : 'support-voice',

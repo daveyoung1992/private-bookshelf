@@ -11,11 +11,16 @@ const pass = randomUUID();
 const upstream = 'http://127.0.0.1:55149/v1';
 const quote = '「下午好。」';
 const original = globalThis.fetch;
-let analyses = 0, syntheses = 0;
+let analyses = 0, briefs = 0, syntheses = 0;
 globalThis.fetch = async (url, init) => {
   if (String(url) === `${upstream}/chat/completions`) {
+    const { passages, characters } = JSON.parse(JSON.parse(init.body).messages.at(-1).content);
+    if (characters?.[0]?.character_id) {
+      briefs++;
+      const result = { characters: [{ character_id: characters[0].character_id, tier: 'main', identity: '访客' }] };
+      return Response.json({ choices: [{ message: { content: JSON.stringify(result) }, finish_reason: 'stop' }] });
+    }
     analyses++;
-    const { passages } = JSON.parse(JSON.parse(init.body).messages.at(-1).content);
     const passage = passages[0].id;
     const result = { characters: [{ name: '阿青', aliases: [], evidence: [{ passage, quote }] }],
       dialogue: [{ passage, quote, character_name: '阿青' }] };
@@ -61,6 +66,12 @@ try {
   app.bookCast.saveDraft(book.id,{analysis_revision_id:revision.id,content_version:1,narration_voice_id:'voice0',fallback:'sentence',assignments:[{character_id,voice_id:'voice1'}]},{publish:true});
   const audio='/api/admin/tts/audio-jobs';
   const seed=await call(audio,{book_id:book.id,selection:{kind:'range',start:1,end:1}});await ready(`${audio}/${seed.job.id}`);
+  // Wait for the published analysis's automatic brief before measuring the cost of voice changes.
+  const people = `/api/books/${book.id}/characters`;
+  for (let i = 0; i < 150 && (await call(people)).brief_status === 'pending'; i++) await delay(30);
+  assert.equal((await call(people)).characters[0].identity, '访客');
+  assert.equal(analyses, 1);
+  const initialBriefs = briefs;
   const baseline=[analyses,syntheses];
   await page.addInitScript(base=>localStorage.setItem('private-bookshelf:base-url',base),app.base);
   await page.goto(shelf.href);await page.getByLabel('用户名',{exact:true}).fill('admin');await page.getByLabel('密码',{exact:true}).fill(pass);
@@ -103,6 +114,7 @@ try {
   await page.getByText(/本章录音已回收/).waitFor();
   await click('link','分析');await page.getByText(quote,{exact:true}).waitFor();
   assert.deepEqual([analyses,syntheses],[baseline[0],baseline[1]+1]);
+  assert.equal(briefs, initialBriefs, 'voice changes must not regenerate character briefs');
   assert.deepEqual(errors,[]);console.log('Chapter playback, analysis, role replacement, reload and responsive layout OK');
 } catch(error){console.error(errors,(await page.locator('body').innerText()).slice(-500));throw error;}
 finally{await browser.close();await app.close();globalThis.fetch=original;}

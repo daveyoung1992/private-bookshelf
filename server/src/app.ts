@@ -62,6 +62,7 @@ export function createApp(env: NodeJS.ProcessEnv = process.env): {
     analysisWindow: bookId => inventory.analysisWindow(bookId),
     beforeChapterVisible: (bookId, jobId, chapterId) => defaultCast.extend(bookId, jobId, chapterId),
     onChapterAnalyzed: bookId => defaultCast.reconcile(bookId),
+    onAnalysisComplete: (bookId, jobId) => characterBriefs.schedule(bookId, jobId),
   });
   const characterBriefs = new CharacterBriefs(db, aiJobs, aiSettings);
   const ttsSettings = new ManagedTtsSettings(db, env, providerConfigs);

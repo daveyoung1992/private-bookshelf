@@ -150,7 +150,7 @@ test('brief generation queues once, stores ready, and does not retry after failu
     INSERT INTO chapters VALUES ('c1', 'b1', 1), ('c2', 'b1', 2);`);
   let complete = true;
   const aiJobs = {
-    getPublishedRevision: () => ({ id: 'rev1', read: () => candidate,
+    getBriefSource: () => ({ id: 'rev1', read: () => candidate,
       complete, completedChapters: complete ? 2 : 1, totalChapters: 2 }),
   } as unknown as AiJobs;
   const settings = { getDefault: () => null, resolveModel: () => null };
@@ -164,7 +164,7 @@ test('brief generation queues once, stores ready, and does not retry after failu
       relations: [],
     };
   });
-  // Reads never trigger paid generation; only the admin trigger does.
+  // Reads never trigger paid generation.
   const untriggered = briefs.get(book);
   assert.equal(untriggered.status, 'not_triggered');
   assert.equal(untriggered.analysisIncomplete, false);
@@ -213,7 +213,7 @@ test('pending brief resumes after restart and stale generations cannot overwrite
     INSERT INTO chapters VALUES ('c1', 'b1', 1), ('c2', 'b1', 2);`);
   let revisionId = 'rev1';
   const aiJobs = {
-    getPublishedRevision: () => ({ id: revisionId, read: () => candidate,
+    getBriefSource: () => ({ id: revisionId, read: () => candidate,
       complete: true, completedChapters: 2, totalChapters: 2 }),
   } as unknown as AiJobs;
   const settings = { getDefault: () => null, resolveModel: () => null };
@@ -291,7 +291,7 @@ function briefFixture() {
     INSERT INTO books VALUES ('b1', '虛構書', '佚名', '', 'hash1', 1);
     INSERT INTO chapters VALUES ('c1', 'b1', 1), ('c2', 'b1', 2);`);
   const aiJobs = {
-    getPublishedRevision: () => ({ id: 'rev1', read: () => candidate,
+    getBriefSource: () => ({ id: 'rev1', read: () => candidate,
       complete: true, completedChapters: 2, totalChapters: 2 }),
   } as unknown as AiJobs;
   const settings = { getDefault: () => null, resolveModel: () => null };
@@ -332,12 +332,46 @@ test('a maybe-sent pending brief is failed as result_unknown on recovery, never 
   assert.deepEqual([row.status, row.error], ['failed', 'result_unknown']);
   assert.equal(restarted.get(book).status, 'failed');
 
-  // An explicit admin retry is a new decision and may send again.
+  // A deliberate regeneration is distinct from recovery.
   assert.equal(restarted.ensureByBookId('b1', true), true);
   await restarted.idle();
   assert.equal(sends, 2);
   assert.equal(restarted.get(book).brief?.characters[0]?.identity, '重試結果');
   restarted.close();
+  db.close();
+});
+
+test('a rolled back completion cannot dispatch or leave a task for recovery', async () => {
+  const { db, aiJobs, settings, book, output } = briefFixture();
+  const source = aiJobs.getBriefSource(book.id)!;
+  aiJobs.getBriefSource = () => ({ ...source, jobId: 'job' });
+  let calls = 0;
+  const briefs = new CharacterBriefs(db, aiJobs, settings, async () => { calls++; return output('简介'); });
+  db.exec('BEGIN IMMEDIATE');
+  briefs.schedule(book.id, 'job');
+  assert.equal(briefs.get(book).status, 'pending');
+  assert.equal(calls, 0);
+  db.exec('ROLLBACK');
+  await briefs.idle();
+  assert.equal(briefs.recover(), 0);
+  assert.equal(briefs.get(book).status, 'not_triggered');
+  assert.equal(calls, 0);
+  briefs.close();
+  db.close();
+});
+
+test('an unreadable analysis fails the brief without sending or leaving it pending', async () => {
+  const { db, aiJobs, settings, book } = briefFixture();
+  const source = aiJobs.getBriefSource(book.id)!;
+  aiJobs.getBriefSource = () => ({ ...source, read() { throw new Error('unable to read'); } });
+  let calls = 0;
+  const briefs = new CharacterBriefs(db, aiJobs, settings, async () => { calls++; });
+  assert.equal(briefs.ensureByBookId(book.id), true);
+  await briefs.idle();
+  assert.equal(briefs.get(book).status, 'failed');
+  assert.equal(calls, 0);
+  assert.equal(briefs.recover(), 0);
+  briefs.close();
   db.close();
 });
 
@@ -376,7 +410,7 @@ test('brief generation refuses ungranted external accounts before any model call
     INSERT INTO books VALUES ('b1', '虛構書', '佚名', '', 'hash1', 1);
     INSERT INTO chapters VALUES ('c1', 'b1', 1), ('c2', 'b1', 2);`);
   const aiJobs = {
-    getPublishedRevision: () => ({ id: 'rev1', read: () => candidate,
+    getBriefSource: () => ({ id: 'rev1', read: () => candidate,
       complete: true, completedChapters: 2, totalChapters: 2 }),
   } as unknown as AiJobs;
   const settings = {
@@ -422,7 +456,7 @@ test('characters endpoint requires auth, hides unreadable books, and never gener
     assert.equal(app.db.prepare('SELECT count(*) AS n FROM book_character_briefs')
       .get()!.n, 0);
 
-    // Admin rerun without a complete published analysis is 404; readers 403.
+    // The retired route is unavailable. The admin prefix still rejects readers.
     assert.equal((await app.request(`/api/admin/ai/books/${book.id}/character-brief`,
       auth(kid, { method: 'POST' }))).status, 403);
     assert.equal((await app.request(`/api/admin/ai/books/${book.id}/character-brief`,
@@ -442,7 +476,7 @@ function modelFixture(accountId: string, granted: () => boolean) {
     INSERT INTO chapters VALUES ('c1', 'b1', 1), ('c2', 'b1', 2);`);
   initAiUsage(db);
   const aiJobs = {
-    getPublishedRevision: () => ({ id: 'rev1', read: () => candidate,
+    getBriefSource: () => ({ id: 'rev1', read: () => candidate,
       complete: true, completedChapters: 2, totalChapters: 2 }),
   } as unknown as AiJobs;
   const settings = {

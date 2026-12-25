@@ -7,11 +7,10 @@ import type { Book } from '../types.ts';
 
 /**
  * Whole-book character brief: important characters (tier/identity/intro) and
- * their relations, generated once per complete published analysis with a
- * single model call. Generation is an explicit admin action only: startup,
- * publication and reader reads never trigger paid model work (a pending row
- * left by an interrupted admin-triggered task is resumed, not recreated).
- * Input is the published character table plus dialogue
+ * their relations, generated automatically when the active analysis is complete.
+ * The final chapter or a published revision queues the work. Startup only
+ * resumes unsent work and reader requests never schedule generation.
+ * Input is the active character table plus dialogue
  * statistics and evidence — never the full text (cost, not spoiler control:
  * the reader page is opt-in and shows the full book view directly).
  * Validation is quality-only: unknown ids, overlong text and excess entries
@@ -213,20 +212,12 @@ export class CharacterBriefs {
       .get(book.id, book.contentHash, book.contentVersion) as BriefRow | undefined;
   }
 
-  /**
-   * Current brief for the book's published revision. Read-only: a missing or
-   * stale brief degrades to the dialogue-sorted list and never queues paid
-   * generation, and never resumes a pending row either: recovery of an
-   * interrupted admin-triggered task happens at startup (recover()) or via
-   * the admin trigger, not on a reader read. A brief is only served when
-   * the analysis is complete and the row was generated from that complete
-   * input (same revision, same completed-chapter count).
-   */
+  /** Pure read. Only serve results for the current complete analysis. */
   get(book: Book): {
     status: BriefApiStatus; brief: CharacterBrief | null;
     analysisIncomplete: boolean; updatedAt: string | null;
   } {
-    const published = this.#aiJobs.getPublishedRevision(book.id);
+    const published = this.#aiJobs.getBriefSource(book.id);
     const analysisIncomplete = !published?.complete;
     if (!published || analysisIncomplete) {
       return { status: 'not_triggered', brief: null, analysisIncomplete, updatedAt: null };
@@ -254,41 +245,37 @@ export class CharacterBriefs {
     return { status: row.status, brief: null, analysisIncomplete, updatedAt: row.updated_at };
   }
 
-  /**
-   * Admin-triggered generation for a book by id. Returns false when there is
-   * no complete published analysis to generate from. A same-revision
-   * pending task absorbs repeat triggers; any other enqueue bumps the
-   * task generation so an in-flight older attempt cannot overwrite the new
-   * pending row when it eventually finishes.
-   */
-  ensureByBookId(bookId: string, force = false): boolean {
+  /** Called inside the analysis transaction. Never let optional work fail the chapter. */
+  schedule(bookId: string, jobId: string): void {
+    try {
+      this.ensureByBookId(bookId, false, jobId);
+    } catch {
+      console.warn('Could not queue character brief');
+    }
+  }
+
+  ensureByBookId(bookId: string, force = false, expectedJobId?: string): boolean {
     const book = this.#db.prepare('SELECT id, content_hash, content_version FROM books WHERE id = ?')
       .get(bookId) as { id: string; content_hash: string; content_version: number } | undefined;
-    const published = book && this.#aiJobs.getPublishedRevision(bookId);
-    if (!book || !published || !published.complete) return false;
+    const published = book && this.#aiJobs.getBriefSource(bookId);
+    if (!book || !published?.complete || (expectedJobId && published.jobId !== expectedJobId)) return false;
     const identity = { id: book.id, contentHash: book.content_hash, contentVersion: book.content_version };
     const row = this.#row(identity);
     const current = row && row.revision_id === published.id
       && row.input_completed === published.completedChapters;
     if (!force && current && row.status === 'ready') return true;
-    // A same-revision pending task absorbs repeat triggers (admin double
-    // click while waiting on the account slot): merging instead of
-    // bumping the generation is what keeps it to a single provider send.
+    // Repeated completion signals must not create another paid request.
     if (current && row.status === 'pending') { this.#resume(bookId); return true; }
     if (!force && current && row.status === 'failed') return true;
     this.#enqueue(identity, published.id, published.completedChapters);
     return true;
   }
 
-  /**
-   * Resume pending rows left by a restart. These were already authorized by
-   * an admin trigger; recovery never creates new paid work for books that
-   * have no pending row.
-   */
+  /** Resume only work persisted by a committed analysis. */
   recover(): number {
     // A pending row that may already have been sent (or predates the
     // send_state column, so its outcome is equally unknown) is failed
-    // as result_unknown for an admin to retry explicitly; resuming it
+    // as result_unknown until the next analysis; resuming it
     // could bill the provider twice for one brief. Only rows proven
     // unsent resume automatically.
     this.#db.prepare(`UPDATE book_character_briefs
@@ -309,7 +296,9 @@ export class CharacterBriefs {
       this.#queued.add(bookId);
       this.#queue.push(bookId);
     }
-    void this.#drain();
+    // A rollback leaves no pending row. Never read candidates or send inside the write transaction.
+    if (this.#db.isTransaction) queueMicrotask(() => { void this.#drain(); });
+    else void this.#drain();
   }
 
   #enqueue(book: BookIdentity, revisionId: string, inputCompleted: number): void {
@@ -357,32 +346,22 @@ export class CharacterBriefs {
         id: string; title: string; author: string; summary: string;
         content_hash: string; content_version: number;
       } | undefined;
-    const published = book && this.#aiJobs.getPublishedRevision(bookId);
-    if (!book || !published) return;
+    if (!book) return;
     const identity = { id: book.id, contentHash: book.content_hash, contentVersion: book.content_version };
     const row = this.#row(identity);
-    if (!row || row.revision_id !== published.id || row.status !== 'pending'
-      || !published.complete || row.input_completed !== published.completedChapters) return;
+    if (!row || row.status !== 'pending') return;
     const generation = row.generation;
-    if (row.send_state !== 'unsent') {
-      // Resumed without recover() having classified it (or a legacy row):
-      // the previous attempt may already have been sent, so fail it as
-      // result_unknown instead of sending again.
-      this.#db.prepare(`UPDATE book_character_briefs SET status = 'failed',
-        error = 'result_unknown', send_state = NULL, updated_at = ?
-        WHERE book_id = ? AND content_hash = ? AND content_version = ?
-        AND revision_id = ? AND generation = ? AND status = 'pending'`)
-        .run(new Date().toISOString(), book.id, book.content_hash, book.content_version,
-          published.id, generation);
-      return;
-    }
-
-    const candidate = published.read();
-    const chapterOrdinals = new Map(
-      (this.#db.prepare('SELECT id, ordinal FROM chapters WHERE book_id = ?').all(bookId) as
-        Array<{ id: string; ordinal: number }>).map((chapter) => [chapter.id, chapter.ordinal]));
-    this.#controller = new AbortController();
     try {
+      if (row.send_state !== 'unsent') throw new Error('result_unknown');
+      const published = this.#aiJobs.getBriefSource(bookId);
+      if (!published?.complete || row.revision_id !== published.id
+        || row.input_completed !== published.completedChapters) throw new Error('book_changed');
+      const candidate = published.read();
+      if (!candidate.characters.length) throw new Error('no_characters');
+      const chapterOrdinals = new Map(
+        (this.#db.prepare('SELECT id, ordinal FROM chapters WHERE book_id = ?').all(bookId) as
+          Array<{ id: string; ordinal: number }>).map((chapter) => [chapter.id, chapter.ordinal]));
+      this.#controller = new AbortController();
       let output: unknown;
       if (this.#generate) {
         this.#markMaybeSent(identity, published.id, generation);
@@ -410,7 +389,7 @@ export class CharacterBriefs {
         WHERE book_id = ? AND content_hash = ? AND content_version = ? AND revision_id = ?
         AND generation = ? AND status = 'pending'`)
         .run(code, new Date().toISOString(), book.id, book.content_hash, book.content_version,
-          published.id, generation);
+          row.revision_id, generation);
     }
   }
 
@@ -447,7 +426,7 @@ export class CharacterBriefs {
       }
       const current = this.#db.prepare('SELECT content_hash, content_version FROM books WHERE id = ?')
         .get(book.id) as { content_hash: string; content_version: number } | undefined;
-      const revision = this.#aiJobs.getPublishedRevision(book.id);
+      const revision = this.#aiJobs.getBriefSource(book.id);
       if (!current || current.content_hash !== book.content_hash
         || current.content_version !== book.content_version
         || !revision || revision.id !== published.id || !revision.complete

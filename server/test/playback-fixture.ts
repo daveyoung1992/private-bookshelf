@@ -77,7 +77,16 @@ export async function playbackFixture(t: Pick<TestContext, 'after'>, options: {
     for await (const chunk of request) chunks.push(chunk as Buffer);
     const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
     if (request.url === '/v1/chat/completions') {
-      const material = JSON.parse(body.messages.at(-1).content) as { passages: { id: number; text: string }[] };
+      const material = JSON.parse(body.messages.at(-1).content) as {
+        passages: { id: number; text: string }[]; characters?: { character_id: string }[];
+      };
+      if (material.characters?.[0]?.character_id) {
+        const characters = material.characters.map(({ character_id }) => ({ character_id, tier: 'main' }));
+        response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
+          choices: [{ message: { content: JSON.stringify({ characters, relations: [] }) } }],
+        }));
+        return;
+      }
       const evidence = options.browser ? material.passages.flatMap(({ id, text }) =>
         dialogue.filter((quote) => text.includes(quote)).map((quote) => ({ passage: id, quote }))) : [];
       const result = {
