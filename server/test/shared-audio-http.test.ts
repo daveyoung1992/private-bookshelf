@@ -80,7 +80,7 @@ test('two readers share a missing segment, cached audio survives disabled suppli
   const app = await startTestServer({ [adminKey]: passphrase, PBS_AUDIO_MAX_BYTES: '10485760', PBS_AUDIO_MIN_FREE_BYTES: '0',
     PBS_AI_ACCOUNTS: JSON.stringify([{ id: 'ai', label: 'Test', base_url: `${base}/v1`, local: true,
       models: [{ id: 'model', label: 'Test', structured: true }] }]),
-    PBS_TTS_ACCOUNTS: JSON.stringify([{ id: 'audio', label: 'Test', base_url: base, local: true, provider: 'qwen', allow_storage: true,
+    PBS_TTS_ACCOUNTS: JSON.stringify([{ id: 'audio', label: 'Test', base_url: base, local: true, provider: 'qwen',
       voices: [{ id: 'narrator', label: 'Narrator', gender: 'neutral', language: 'zh-CN', provider_voice_id: 'fixture' }] }]),
   });
   t.after(() => app.close());
@@ -231,7 +231,7 @@ test('chapter failover publishes a complete replacement for one role while other
     PBS_AI_ACCOUNTS: JSON.stringify([{ id: 'ai', label: 'Test', base_url: `${base}/v1`, local: true,
       models: [{ id: 'model', label: 'Test', structured: true }] }]),
     PBS_TTS_ACCOUNTS: JSON.stringify(['primary', 'backup', 'actor'].map((id) => ({
-      id, label: id, base_url: `${base}/${id}`, local: true, provider: 'qwen', allow_storage: true,
+      id, label: id, base_url: `${base}/${id}`, local: true, provider: 'qwen',
       voices: [{ id: `voice-${id}`, label: id, gender: 'neutral', language: 'zh-CN', provider_voice_id: id }],
     }))),
   });
@@ -315,7 +315,7 @@ test('active readers finish an old cast chapter and only the next chapter takes 
   const app = await startTestServer({ [adminKey]: passphrase, PBS_AUDIO_MAX_BYTES: '16777216', PBS_AUDIO_MIN_FREE_BYTES: '0',
     PBS_AI_ACCOUNTS: JSON.stringify([{ id: 'ai', label: 'Test', base_url: `${base}/v1`, local: true,
       models: [{ id: 'model', label: 'Test', structured: true }] }]),
-    PBS_TTS_ACCOUNTS: JSON.stringify([{ id: 'tts', label: 'Test', base_url: base, local: true, provider: 'qwen', allow_storage: true,
+    PBS_TTS_ACCOUNTS: JSON.stringify([{ id: 'tts', label: 'Test', base_url: base, local: true, provider: 'qwen',
       voices: ['old', 'new'].map((id) => ({ id, label: id, gender: 'neutral', language: 'zh-CN', provider_voice_id: id })) }]),
   });
   t.after(() => app.close());

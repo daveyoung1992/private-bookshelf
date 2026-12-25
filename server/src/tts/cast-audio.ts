@@ -105,12 +105,12 @@ export class CastAudio {
       signal.throwIfAborted();
       if (!reservation.lease) throw new AudioJobWait('capacity');
       const actualVoiceId = audio.actualVoiceId;
-      if (!this.#canStore(request.bookId, audio.accountId)) throw new ManagedTtsRoutingError('voice_storage_disabled');
+      if (!this.#canStore(request.bookId, audio.accountId)) throw new ManagedTtsRoutingError('no_candidate');
       const saved = this.#store.put(anchor, {
         ...audio, roleKey, cacheable: audio.storageAllowed, voiceIndependent: request.voiceIndependent,
         characterId: anchor.character_id, attemptId: audio.attemptId,
         beforeCommit: () => {
-          if (!this.#canStore(request.bookId, audio!.accountId)) throw new ManagedTtsRoutingError('voice_storage_disabled');
+          if (!this.#canStore(request.bookId, audio!.accountId)) throw new ManagedTtsRoutingError('no_candidate');
           beforeCommit(actualVoiceId);
         },
       }, reservation.lease);
@@ -151,11 +151,11 @@ export class CastAudio {
       audio = await this.#router.speak(routing);
       signal.throwIfAborted();
       const actualVoiceId = audio.actualVoiceId;
-      if (!this.#canStore(request.bookId, audio.accountId)) throw new ManagedTtsRoutingError('voice_storage_disabled');
+      if (!this.#canStore(request.bookId, audio.accountId)) throw new ManagedTtsRoutingError('no_candidate');
       const saved = this.#store.putReplacement(id, anchor, {
         ...audio, roleKey: JSON.stringify(role), cacheable: audio.storageAllowed, attemptId: audio.attemptId,
         beforeCommit: () => {
-          if (!this.#canStore(request.bookId, audio!.accountId)) throw new ManagedTtsRoutingError('voice_storage_disabled');
+          if (!this.#canStore(request.bookId, audio!.accountId)) throw new ManagedTtsRoutingError('no_candidate');
           beforeCommit(actualVoiceId);
         },
       }, lease);
@@ -249,11 +249,6 @@ export class CastAudio {
           if (ready) return ready;
           throw new ManagedTtsRoutingError('capacity');
         }
-        if (!selected && error instanceof ManagedTtsRoutingError && error.code === 'voice_storage_disabled') {
-          // Only a pre-dispatch storage rejection may fall back to live routing without double-sending.
-          if (!beforeAttemptSeen) throw new ManagedTtsRoutingError('no_candidate');
-          throw new AudioJobError('voice_storage_disabled');
-        }
         throw error;
       }
     }, { channel: 'live', variant });
@@ -280,7 +275,7 @@ export class CastAudio {
           try {
             authorize();
             if (!this.#canStore(request.bookId, selected.accountId) || selected.storageAllowed !== true) {
-              throw new ManagedTtsRoutingError('voice_storage_disabled');
+              throw new ManagedTtsRoutingError('no_candidate');
             }
           } catch (error) {
             commitError = error;
@@ -293,7 +288,7 @@ export class CastAudio {
       this.#store.failCommit(key, selected.attemptId, undefined, true);
       if (error === commitError) {
         signal.throwIfAborted();
-        if (error instanceof ManagedTtsRoutingError && error.code === 'voice_storage_disabled') return selected;
+        if (error instanceof ManagedTtsRoutingError && error.code === 'no_candidate') return selected;
         throw error;
       }
       if (signal.aborted) throw error;

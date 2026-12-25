@@ -252,7 +252,7 @@ export type TtsRouting = 'smart' | 'order' | 'rotate' | 'usage' | 'pace' | 'weig
 export type TtsBilling = 'auto' | 'plan' | 'payg';
 export type TtsAccount = {
   id: string; label: string; provider: 'qwen' | 'azure' | 'mock' | 'fish' | 'speechify'; local: boolean;
-  enabled: boolean; max_parallel: number; free: boolean; billing?: TtsBilling; model_label?: string; allow_storage?: boolean;
+  enabled: boolean; max_parallel: number; free: boolean; billing?: TtsBilling; model_label?: string;
   voices: (Voice & { visibility: TtsVisibility })[];
 };
 export type TtsAccountConfigInput = {
@@ -266,7 +266,6 @@ export type TtsAccountConfigInput = {
   max_parallel?: number;
   billing?: TtsBilling;
   free?: boolean;
-  allow_storage?: boolean;
   background_reserve_chars?: number;
   api_key?: string;
 };

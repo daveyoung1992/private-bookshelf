@@ -39,7 +39,6 @@ export type ManagedRoutingAccount = {
   maxRenderedChars?: number;
   maxRequestBytes?: number;
   speechMeters?: readonly SpeechMeter[];
-  allowStorage?: boolean;
   backgroundReserveChars?: number;
   /** Free-only account policy. Known paid models are rejected; candidate ordering uses actual model capability. */
   free?: boolean;
@@ -501,7 +500,7 @@ export class ManagedTtsRouter<Account extends ManagedRoutingAccount = ManagedRou
         if (request.workKey) {
           failTtsPlanWorkCommit(this.#db, { workKey: request.workKey, attemptId: candidate.attemptId }, this.#now());
         }
-        throw routingError('voice_storage_disabled');
+        throw routingError('no_candidate');
       }
       const { renderDigest, appliedDigest, modelKey, unresolved } = candidate.prepared;
       return {
@@ -622,11 +621,10 @@ export class ManagedTtsRouter<Account extends ManagedRoutingAccount = ManagedRou
       failure.delivery !== 'unknown' && failure.scope !== 'input' &&
       (failure.code === 'auth' || failure.code === 'quota' || failure.code === 'rate_limit' ||
         failure.code === 'voice_unavailable' || failure.code === 'model_unavailable');
-    const storageRejection = failure instanceof ManagedTtsRoutingError && failure.code === 'voice_storage_disabled';
     const routingRejection = failure instanceof ManagedTtsRoutingError &&
       (failure.code === 'no_candidate' || failure.code === 'unsupported_format' ||
         failure.code === 'quota' || failure.code === 'rate_limit');
-    if (!knownRejection && !routingRejection && !storageRejection) return false;
+    if (!knownRejection && !routingRejection) return false;
     return withImmediateTransaction(this.#db, () => {
       const group = this.#settings.getRoutingGroup(request.voiceId);
       if (!group?.enabled || group.routing === 'manual') return false;
@@ -647,7 +645,7 @@ export class ManagedTtsRouter<Account extends ManagedRoutingAccount = ManagedRou
         const voice = this.#settings.getRoutingVoice(voiceId);
         if (!voice?.enabled || voice.visibility === 'disabled' || !voice.formats.includes(request.format)) return;
         const account = accounts.get(voice.accountId);
-        if (!account?.enabled || account.allowStorage !== true || !this.#settings.canSendBook(request.bookId!, account.id)) return;
+        if (!account?.enabled || !this.#settings.canSendBook(request.bookId!, account.id)) return;
         if (allowed && !allowed(voice, account)) return;
         if (account.free && ttsModelBilling(voice.provider, account.connection?.model) === 'paid') return;
         const prepared = this.#prepare(account, voice, request);
@@ -667,8 +665,6 @@ export class ManagedTtsRouter<Account extends ManagedRoutingAccount = ManagedRou
         if (voiceId === pinnedVoiceId) return false;
         const candidate = prepare(voiceId);
         if (!candidate) return false;
-        // A replacement for a storage-forbidden pin can wait in staging for its usable account.
-        if (storageRejection) return true;
         const { account, prepared } = candidate;
         return this.#availability(account, this.#snapshot(account, now), request, prepared).state === 'available';
       });
@@ -692,8 +688,7 @@ export class ManagedTtsRouter<Account extends ManagedRoutingAccount = ManagedRou
   }
 
   #storagePermitted(bookId: string | null, account: Account | undefined): boolean {
-    return !!account?.enabled && account.allowStorage === true &&
-      (bookId === null || this.#settings.canSendBook(bookId, account.id));
+    return !!account?.enabled && (bookId === null || this.#settings.canSendBook(bookId, account.id));
   }
 
   #memberFilter(request: ManagedSpeakRequest) {
@@ -728,9 +723,6 @@ export class ManagedTtsRouter<Account extends ManagedRoutingAccount = ManagedRou
       }
       if (request.bookId !== null && !this.#settings.canSendBook(request.bookId, current.id)) {
         throw routingError('no_candidate');
-      }
-      if (this.#requiresStorage(request) && !this.#storagePermitted(request.bookId, current)) {
-        throw routingError('voice_storage_disabled');
       }
       if (candidate.budgetKey && this.#quota.dispatchesSinceSuccess(candidate.budgetKey) >= MAX_DISPATCHES_PER_TARGET) {
         throw routingError('dispatch_limit');
@@ -897,7 +889,6 @@ export class ManagedTtsRouter<Account extends ManagedRoutingAccount = ManagedRou
       const blocked: Block[] = [];
       let foundVoice = false;
       let foundFormat = false;
-      let storageForbidden = false;
       let tooLong = false;
       let fits = false;
       let busy = false;
@@ -914,10 +905,6 @@ export class ManagedTtsRouter<Account extends ManagedRoutingAccount = ManagedRou
             (request.bookId !== null && !this.#settings.canSendBook(request.bookId, account.id))) continue;
         if (allowed && !allowed(voice, account)) continue;
         if (account.free && ttsModelBilling(voice.provider, account.connection?.model) === 'paid') continue;
-        if (this.#requiresStorage(request) && account.allowStorage !== true) {
-          storageForbidden = true;
-          continue;
-        }
         const prepared = this.#prepare(account, voice, request);
         if (!prepared) {
           tooLong = true;
@@ -954,9 +941,6 @@ export class ManagedTtsRouter<Account extends ManagedRoutingAccount = ManagedRou
       }
       if (!candidates.length) {
         if (!attempted.size && tooLong && !fits) throw routingError('speech_too_long');
-        if (!attempted.size && this.#requiresStorage(request)) {
-          if (storageForbidden && !fits) throw routingError('voice_storage_disabled');
-        }
         if (!attempted.size && blocked.length) {
           if (busy && capacity) return 'wait';
           if (busy && request.background) throw routingError('capacity');

@@ -420,11 +420,10 @@ test('creates an Azure account with explicit billing, concurrency and storage pe
   expect(form.queryByLabelText('服务地址')).toBeNull();
   for (const [label, value] of Object.entries({ '账号 ID': 'second', 账号名称: '语音套餐', 'Azure 区域': 'eastus',
     并发上限: '5', 后台预留字符数: '10000', 计费方式: 'plan', 'API 密钥': 'example' })) type(form.getByLabelText(label), value);
-  fireEvent.click(form.getByLabelText('允许保存共享音频'));
   click('保存 TTS 账号');
   await waitFor(() => expect(calls.adminCreateTtsAccount).toHaveBeenCalledExactlyOnceWith({
     id: 'second', label: '语音套餐', provider: 'azure', region: 'eastus', max_parallel: 5, local: false, free: false,
-    background_reserve_chars: 10000, billing: 'plan', allow_storage: true, api_key: 'example',
+    background_reserve_chars: 10000, billing: 'plan', api_key: 'example',
   }));
   expect(window.location.hash).toBe('#speech/account/second');
 });

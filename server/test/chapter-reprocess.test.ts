@@ -60,7 +60,7 @@ async function fixture(t: TestContext) {
   })!;
   const settings = new ManagedTtsSettings(db, { PBS_TTS_ACCOUNTS: JSON.stringify([
     { id: 'local', label: 'Local', provider: 'qwen', local: true, base_url: 'http://localhost:1234',
-      allow_storage: true, voices: [voice('reader'), voice('actor'), voice('local-actor')] },
+      voices: [voice('reader'), voice('actor'), voice('local-actor')] },
   ]) });
   const audio = new SharedAudio(db, ':memory:', { capacityBytes: 16_777_216, minimumFreeBytes: 0 });
   const store = new ReadingPlanStore(db, audio, ai);
@@ -530,7 +530,7 @@ test('admin HTTP preview, confirm and polling use the same staged operation and 
     PBS_AI_ACCOUNTS: JSON.stringify([{ id: 'local', label: 'Fixture', local: true, base_url: aiHost,
       models: [{ id: 'model', label: 'Local', structured: true }] }]),
     TTS_FIXTURE_KEY: randomUUID(), PBS_TTS_ACCOUNTS: JSON.stringify([{ id: 'fish', label: 'Fish', provider: 'fish',
-      local: false, api_key_env: 'TTS_FIXTURE_KEY', allow_storage: true, voices: [voice('reader'), voice('actor')] }]),
+      local: false, api_key_env: 'TTS_FIXTURE_KEY', voices: [voice('reader'), voice('actor')] }]),
   });
   t.after(() => app.close());
   const token = await app.login('admin', pass);

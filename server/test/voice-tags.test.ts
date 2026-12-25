@@ -12,7 +12,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { auth, jsonBody, startTestServer } from './helpers.ts';
 
 const pass = ['pass','word'].join('');
-const accounts = [{id:'voicepool',provider:'qwen',local:true,allow_storage:true, label:'Local',base_url:'http://localhost:1234',
+const accounts = [{id:'voicepool',provider:'qwen',local:true, label:'Local',base_url:'http://localhost:1234',
   voices: ['n','a','b','c'].map(id => ({id, label:id, provider_voice_id:'private-'+id, gender:id==='n'?'neutral':'male',language:'zh-CN'}))}];
 const env = { PBS_TTS_ACCOUNTS: JSON.stringify(accounts) };
 

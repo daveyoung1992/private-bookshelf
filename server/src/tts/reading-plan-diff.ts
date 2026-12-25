@@ -123,7 +123,6 @@ export class ReadingPlanDiffs {
         .map((a) => [
           a.id,
           a.enabled,
-          a.allowStorage,
           settings.canSendBook(bookId, a.id),
           a.maxChars,
           a.maxRenderedChars,
@@ -197,7 +196,7 @@ export class ReadingPlanDiffs {
         options = allowed.flatMap((c) => {
           const account = accounts.get(c.account.id);
           const voice = this.settings.getRoutingVoice(c.voice.id);
-          if (!account || !voice || !account.allowStorage || !this.settings.canSendBook(bookId, account.id)) return [];
+          if (!account || !voice || !this.settings.canSendBook(bookId, account.id)) return [];
           return [
             {
               provider: account.provider,
@@ -426,8 +425,8 @@ export class ReadingPlanDiffs {
         const eligible =
           this.settings
             .resolveTarget(logical, { admin: true, format: DEFAULT_FORMAT })
-            ?.candidates.filter((c) => c.account.allowStorage && this.settings.canSendBook(bookId, c.account.id)) ?? [];
-        if (recordings && !eligible.length) throw new PlanConflict('voice_storage_disabled');
+            ?.candidates.filter((c) => this.settings.canSendBook(bookId, c.account.id)) ?? [];
+        if (recordings && !eligible.length) throw new PlanConflict('voice_unavailable');
         const candidates = eligible.map((c) => prepare(p, c.voice.id)).filter((c): c is Prepared => !!c);
         if (eligible.length && !candidates.length) throw new PlanConflict('speech_too_long', 422);
         result.unresolved += candidates.length

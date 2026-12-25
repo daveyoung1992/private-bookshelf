@@ -29,7 +29,7 @@ export function castCandidates(data: BookCastAdminDto, language: string,
     let free = true;
     const eligible = members.every(({ account, voice, connection }) => {
       const billing = ttsModelBilling(voice.provider, 'model' in connection ? connection.model : undefined);
-      if (!account.allowStorage || !settings.canSendBook(data.book_id, account.id) || (account.free && billing === 'paid') ||
+      if (!settings.canSendBook(data.book_id, account.id) || (account.free && billing === 'paid') ||
           languageOf(voice.language) !== languageOf(language)) return false;
       free &&= account.local || account.free || billing === 'free';
       sources.add(JSON.stringify([voice.provider, voice.providerVoiceId]));

@@ -59,7 +59,7 @@ function IssueHelp({ code, bookId, mode }: { code?: string; bookId: string; mode
     return <a href={bookHref(bookId, 'cast')}>人物与配音</a>;
   if (['chapter_analysis_pending', 'analysis_not_published'].includes(code))
     return <a href={bookHref(bookId, 'characters')}>查看分析任务</a>;
-  if (['storage_disabled', 'storage_full', 'voice_storage_disabled'].includes(code))
+  if (['storage_disabled', 'storage_full'].includes(code))
     return <a href='#storage'>音频存储</a>;
   if (['book_not_authorized', 'model_not_authorized', 'external_transfer_denied', 'book_ai_disabled', 'not_configured'].includes(code))
     return <a href='#analysis-settings'>分析设置</a>;

@@ -135,7 +135,7 @@ POST 和 PUT 使用 JSON 物件，請求體上限 64 KiB。JSON 與路徑編碼�
 | `401` | `unauthorized`，登入無效或過期，`error` 為 `authentication required`。配音試聽期間原會話失效也可返回此狀態 |
 | `403` | `forbidden`（角色不足，朗讀試聽期間會話失效）、`admin_required`（錄音或音頻任務管理員校驗）、`book_not_authorized`（補充分析原申請者失去管理員資格） |
 | `404` | `book_not_found`、`chapter_not_found`、`job_not_found`（任務不存在或屬其他書）；配音試聽角色不存在為 `invalid_character`，合成期間書籍被刪除可為 `not_found` |
-| `409` | `diff_stale`、`plan_changed`、`content_changed`、`analysis_changed`、`cast_changed`、`draft_changed`（版本、代次、依賴或確認衝突），`layout_mismatch`（閱讀檔與原文不符），`range_dependency`（選擇與其他錄音依賴衝突），`regeneration_overlap`、`no_recordings`、`storage_incomplete`、`voice_storage_disabled`（錄音流程衝突），`analysis_not_published`、`cast_not_published`、`chapter_analysis_pending`、`voice_unavailable`、`narrator_required`（配音未就緒），`active_job_exists`、`invalid_transition`、`book_changed`、`revision_conflict`、`not_configured`、`model_unavailable`（補充分析建立或操作衝突） |
+| `409` | `diff_stale`、`plan_changed`、`content_changed`、`analysis_changed`、`cast_changed`、`draft_changed`（版本、代次、依賴或確認衝突），`layout_mismatch`（閱讀檔與原文不符），`range_dependency`（選擇與其他錄音依賴衝突），`regeneration_overlap`、`no_recordings`、`storage_incomplete`（錄音流程衝突），`analysis_not_published`、`cast_not_published`、`chapter_analysis_pending`、`voice_unavailable`、`narrator_required`（配音未就緒），`active_job_exists`、`invalid_transition`、`book_changed`、`revision_conflict`、`not_configured`、`model_unavailable`（補充分析建立或操作衝突） |
 | `413` | `payload_too_large`，JSON 請求體超過 64 KiB |
 | `422` | `unsplittable`（無法安全切分朗讀片段）、`speech_too_long`（合成文字超過候選限制）、`pronunciation_unsupported`（供應商不支援讀音控制） |
 | `429` | `rate_limit`、`quota`，合成請求頻率或配額受限 |

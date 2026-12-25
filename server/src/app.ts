@@ -102,9 +102,9 @@ export function createApp(env: NodeJS.ProcessEnv = process.env): {
   const inventory = new AudioInventory(db, sharedAudio);
   const audioJobs = new AudioJobs(db, bookCast, {
     inventory,
-    workerLimit: () => ttsSettings.listRoutingAccounts().filter(a => a.enabled && a.allowStorage)
+    workerLimit: () => ttsSettings.listRoutingAccounts().filter(a => a.enabled)
       .reduce((n, a) => n + a.maxConcurrency, 0),
-    storageEnabled: () => ttsSettings.managed && ttsSettings.listRoutingAccounts().some((account) => account.enabled && account.allowStorage),
+    storageEnabled: () => ttsSettings.managed && ttsSettings.listRoutingAccounts().some((account) => account.enabled),
     render: (request) => castAudio.renderJob(request),
     regeneration: sharedAudio,
     assertPlanDiffCurrent: (jobId,id,chapter) => diffs.check(jobId,id,chapter),

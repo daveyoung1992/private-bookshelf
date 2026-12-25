@@ -319,17 +319,11 @@ export async function routeBookCast(ctx: Ctx, bookId: string, user: User, mode: 
     .filter(({ account }) => ttsSettings.canSendBook(bookId, account.id)) ?? [];
   if (castAudio && !target.temporary && target.manifest?.state==='active' && storageKey.cast_revision_id === key.cast_revision_id && result.cacheable !== false && !cached &&
       (!retainVoice || pinned === previous?.voiceId) &&
-      candidates.some(({ account }) => account.allowStorage)) {
-    try {
-      const { audio, cacheHit } = await castAudio.generateShared(key, role, request, onSynthesis);
-      if (!canUseVoice(audio.actualVoiceId)) throw new AudioJobError('voice_pin_mismatch', 409);
-      send(audio, audio.actualVoiceId, cacheHit);
-      return;
-    } catch (error) {
-      // Only a pre-dispatch rejection may select a non-storing real-time candidate.
-      if (!(error instanceof ManagedTtsRoutingError) || error.code !== 'no_candidate' ||
-          !candidates.some(({ account }) => !account.allowStorage)) throw error;
-    }
+      candidates.length > 0) {
+    const { audio, cacheHit } = await castAudio.generateShared(key, role, request, onSynthesis);
+    if (!canUseVoice(audio.actualVoiceId)) throw new AudioJobError('voice_pin_mismatch', 409);
+    send(audio, audio.actualVoiceId, cacheHit);
+    return;
   }
   const audio = await ttsRouter.speak(request);
   onSynthesis();

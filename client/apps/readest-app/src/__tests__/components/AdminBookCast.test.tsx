@@ -385,7 +385,8 @@ test('searches one hundred aliases, edits one, removes one and returns through d
 });
 
 test('alias tabs keep unsaved input, prevent conflicts and merge only after explicit confirmation', async () => {
-  const state = setup();
+  // An existing third-party alias must not prevent merging in either direction.
+  const state = setup(cast({ characters: [...characters, { ...characters[0]!, id: 'other', name: '路人', aliases: ['林舟', '小秋'] }] }));
   render(<AdminBookCast api={state.api} book={book} chapterOrdinal={1} chapterCharacters={['lin', 'qiu', 'lin']} />);
   fireEvent.click(await screen.findByRole('button', { name: '林舟详情' }));
   fireEvent.click(await screen.findByRole('button', { name: '别名与合并' }));
@@ -395,6 +396,7 @@ test('alias tabs keep unsaved input, prevent conflicts and merge only after expl
   expect(input).toHaveProperty('value', '');
   fireEvent.change(input, { target: { value: 'Lin Zhou, Lin Zhou\n秋秋' } });
   expect(aliasDialog.getByRole('button', { name: '保存别名' })).toHaveProperty('disabled', true);
+  expect(aliasDialog.getByRole('alert').textContent).toMatch(/秋秋.*小秋/);
   fireEvent.click(aliasDialog.getByRole('tab', { name: '角色合并' }));
   expect(aliasDialog.getByRole('button', { name: '确认合并人物' })).toHaveProperty('disabled', true);
   fireEvent.click(aliasDialog.getByRole('tab', { name: /^别名$/ }));

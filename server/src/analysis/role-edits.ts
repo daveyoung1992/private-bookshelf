@@ -30,16 +30,32 @@ export function distinctAliases(names: string[]) {
   return [...unique.values()];
 }
 
-export function checkRoleNames(characters: AiCharacter[], edited: Set<string>) {
-  const owners = new Map<string, string>();
-  for (const role of characters) {
+function nameOwners(roles: AiCharacter[], { merges, edited }: { merges?: Map<string, string>; edited?: Set<string> }) {
+  const index = new Map<string, Set<string>>();
+  for (const role of roles) {
+    const id = merges?.get(role.id) ?? role.id;
     for (const name of [role.name, ...role.aliases]) {
       const key = nameKey(name);
-      const owner = owners.get(key);
-      // Unrelated ambiguities in model output must not block their incremental repair.
-      if ((edited.has(role.id) && (!key || key === '旁白' || !name.isWellFormed())) ||
-          (owner && (edited.has(owner) || edited.has(role.id)))) throw new AiJobError('alias_conflict');
-      owners.set(key, role.id);
+      const owners = index.get(key) ?? new Set<string>();
+      if (edited?.has(id) && (!key || key === '旁白' || !name.isWellFormed() || owners.has(id))) {
+        throw new AiJobError('alias_conflict');
+      }
+      owners.add(id);
+      index.set(key, owners);
+    }
+  }
+  return index;
+}
+
+export function checkRoleNames(before: AiCharacter[], after: AiCharacter[], edited: Set<string>, merges: Map<string, string>) {
+  if (!edited.size) return;
+  // Compare both versions under the surviving IDs so inherited ambiguities can be repaired incrementally.
+  const previous = nameOwners(before, { merges });
+  for (const [key, owners] of nameOwners(after, { edited })) {
+    if (owners.size < 2) continue;
+    const prior = previous.get(key);
+    for (const id of owners) {
+      if (!prior?.has(id)) throw new AiJobError('alias_conflict');
     }
   }
 }

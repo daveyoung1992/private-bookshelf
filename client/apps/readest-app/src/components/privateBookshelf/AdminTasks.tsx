@@ -293,7 +293,7 @@ function ActiveRecord({ labels, refresh, disabled, ...props }: RecordProps & {
       {!!blocked_by_ids?.length && <a href={tasksHref({ blocked_by: blocked_by_ids.join(',') })}>查看阻塞任务</a>}
       {parent && book_id && (status === 'awaiting_confirmation' || status === 'failed') && <ReprocessLink {...props} />}
       {job_id && !!actions?.length && <TaskActions key={job_id} compact name={name} title={taskTitle(task)} kind='语音' status={status}
-        range={scope} actions={actions} disabled={disabled} refresh={refresh} uncertain={actions.includes('retry')}
+        range={scope} actions={actions} disabled={disabled} refresh={refresh}
         act={action => api.adminAudioJobAction(job_id, action)} />}
     </div>
   </article>;

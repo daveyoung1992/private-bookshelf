@@ -18,7 +18,6 @@ export const audioFailureLabels: Readonly<Record<string, string>> = {
   unavailable: '合成供应商暂时无法连接。',
   storage_full: '音频存储空间不足。',
   storage_disabled: '暂未开启录音保存。',
-  voice_storage_disabled: '当前音色不允许保存录音。',
   storage_incomplete: '部分录音缺失。',
   content_changed: '正文已更新，请核对当前章节。',
   analysis_changed: '人物分析已更新，请核对当前配音。',
@@ -61,7 +60,7 @@ export function taskReason(code?: string | null, audio = false) {
   if (['configuration_changed', 'config_changed'].includes(code)) return '服务设置已变化，请重新核对。';
   if (['account_disabled', 'model_disabled', 'model_unavailable'].includes(code)) return '分析服务暂不可用，请检查服务设置。';
   if (code === 'invalid_output') return '无法使用本次分析结果，请检查分析服务。';
-  if (['usage_unknown', 'unknown_usage', 'uncertain', 'delivery_unknown'].includes(code)) return '用量不明，请先核对供应商记录，避免重复扣费。';
+  if (['usage_unknown', 'unknown_usage', 'uncertain', 'delivery_unknown'].includes(code)) return '未能确认请求结果。';
   if (['book_not_authorized', 'model_not_authorized', 'external_transfer_denied', 'book_ai_disabled'].includes(code)) return '分析未获授权，请核对书籍和模型设置。';
   return aiReason(code, '任务暂时无法继续，请核对任务详情和服务设置。');
 }

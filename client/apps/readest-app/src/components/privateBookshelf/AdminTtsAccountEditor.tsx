@@ -50,7 +50,7 @@ export function AdminTtsAccountForm({ config, disabled, save, close }: {
         ...(baseUrl && { base_url: baseUrl }), ...(region && { region }),
         ...(model && { model }), ...(modelLabel && { model_label: modelLabel }),
         max_parallel: Number(fields.get('max_parallel')), billing: configText(fields, 'billing') as TtsBilling,
-        free: fields.has('free'), allow_storage: fields.has('allow_storage'),
+        free: fields.has('free'),
         background_reserve_chars: Number(fields.get('background_reserve_chars')),
         ...(apiKey && { api_key: apiKey }),
       });
@@ -92,8 +92,6 @@ export function AdminTtsAccountForm({ config, disabled, save, close }: {
     </div>
     {allowsLocal && <label className='pbs-admin-check'><input name='local' type='checkbox'
       defaultChecked={config?.local} />本地合成</label>}
-    <label className='pbs-admin-check'><input name='allow_storage' type='checkbox'
-      defaultChecked={config?.allow_storage} />允许保存共享音频</label>
     <label className='pbs-admin-check'><input name='free' type='checkbox' defaultChecked={config?.free} />免费账号</label>
     {provider !== 'mock' && <section className='pbs-admin-inset pbs-admin-stack'>
       <h3>账号授权</h3>
@@ -164,7 +162,7 @@ export function AdminTtsAccountSettings({ api, account, disabled, onSave }: {
       <strong>{ttsProviderLabel(account.provider)}</strong>
       <ProviderFlag label='启用' name='启用此供应商账号' checked={account.enabled} disabled={disabled || testing} onChange={onSave} />
     </div>
-    <small>{account.id} · {account.local ? '本地服务' : '外部服务'} · {account.max_parallel} 并发 · {account.allow_storage ? '允许保存' : '禁止保存'}</small>
+    <small>{account.id} · {account.local ? '本地服务' : '外部服务'} · {account.max_parallel} 并发</small>
     <ProviderRefresh probe disabled={disabled || !account.enabled || !voice} run={testConnection}>
       <strong role='status'>{!account.enabled ? '账号已停用' : !voice ? '暂无可用音色' : testing ? '正在测试…' : result || '尚未测试'}</strong>
       {account.enabled && voice && <small>使用「{voice.label}」合成试听，可能消耗额度。</small>}

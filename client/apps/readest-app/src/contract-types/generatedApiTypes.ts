@@ -4158,7 +4158,7 @@ export interface components {
          * @description 經服務端允許清單淨化的錯誤原因，未知非空原因映射為 task_error
          * @enum {string}
          */
-        TaskReason: "book_not_found" | "book_changed" | "book_not_authorized" | "model_not_authorized" | "model_unavailable" | "configuration_changed" | "config_changed" | "account_disabled" | "model_disabled" | "external_transfer_denied" | "book_ai_disabled" | "not_configured" | "quota_exceeded" | "insufficient_quota" | "rate_limited" | "timeout" | "provider_unavailable" | "provider_error" | "invalid_response" | "invalid_output" | "invalid_credentials" | "auth" | "unsupported_model" | "network_error" | "invalid_request" | "unauthorized" | "quota" | "rate_limit" | "unavailable" | "chapter_too_large" | "regeneration_overlap" | "capacity" | "no_candidate" | "storage_full" | "storage_disabled" | "storage_incomplete" | "voice_storage_disabled" | "content_changed" | "analysis_changed" | "cast_changed" | "cast_superseded" | "cast_not_published" | "analysis_not_published" | "chapter_analysis_pending" | "chapter_cast_pending" | "chapter_not_found" | "layout_mismatch" | "unsplittable" | "plan_changed" | "diff_stale" | "dispatch_limit" | "invalid_input" | "inventory_obsolete" | "pronunciation_unsupported" | "speech_too_long" | "voice_pin_mismatch" | "voice_replacement_limit" | "voice_replacement_in_progress" | "voice_replacement_expired" | "voice_unavailable" | "voice_not_found" | "attempt_interrupted" | "admin_required" | "render_failed" | "task_error";
+        TaskReason: "book_not_found" | "book_changed" | "book_not_authorized" | "model_not_authorized" | "model_unavailable" | "configuration_changed" | "config_changed" | "account_disabled" | "model_disabled" | "external_transfer_denied" | "book_ai_disabled" | "not_configured" | "quota_exceeded" | "insufficient_quota" | "rate_limited" | "timeout" | "provider_unavailable" | "provider_error" | "invalid_response" | "invalid_output" | "invalid_credentials" | "auth" | "unsupported_model" | "network_error" | "invalid_request" | "unauthorized" | "quota" | "rate_limit" | "unavailable" | "chapter_too_large" | "regeneration_overlap" | "capacity" | "no_candidate" | "storage_full" | "storage_disabled" | "storage_incomplete" | "content_changed" | "analysis_changed" | "cast_changed" | "cast_superseded" | "cast_not_published" | "analysis_not_published" | "chapter_analysis_pending" | "chapter_cast_pending" | "chapter_not_found" | "layout_mismatch" | "unsplittable" | "plan_changed" | "diff_stale" | "dispatch_limit" | "invalid_input" | "inventory_obsolete" | "pronunciation_unsupported" | "speech_too_long" | "voice_pin_mismatch" | "voice_replacement_limit" | "voice_replacement_in_progress" | "voice_replacement_expired" | "voice_unavailable" | "voice_not_found" | "attempt_interrupted" | "admin_required" | "render_failed" | "task_error";
         TaskProgress: {
             completed: number;
             total: number;
@@ -4935,7 +4935,6 @@ export interface components {
             free: boolean;
             billing: components["schemas"]["Billing"];
             model_label?: string;
-            allow_storage: boolean;
         };
         AdminVoice: components["schemas"]["VoiceFields"] & {
             /** @constant */
@@ -4970,8 +4969,6 @@ export interface components {
             model?: components["schemas"]["DeploymentId"];
             model_label?: components["schemas"]["NonemptyText"];
             max_parallel?: components["schemas"]["TtsPositiveSafeInteger"];
-            /** @description 是否允許該帳戶合成結果保存為共享錄音 */
-            allow_storage?: boolean;
             billing?: components["schemas"]["Billing"];
             /** @description 免費帳戶政策，已知付費模型不可設為 true（例如 Fish s3-pro、Speechify simba-3.5 或 simba-3.2） */
             free?: boolean;
@@ -4985,7 +4982,7 @@ export interface components {
             /** @description 僅寫入的供應商憑據。不得包含空白或控制字元，不回傳。省略時沿用現有憑據（建立時依供應商決定是否必填） */
             api_key?: string;
         };
-        /** @description max_parallel 預設 1，allow_storage/free 預設 false，billing 預設 auto，background_reserve_chars 預設 0；Fish model 預設 s3-pro-free，Speechify 預設 simba-3.5 */
+        /** @description max_parallel 預設 1，free 預設 false，billing 預設 auto，background_reserve_chars 預設 0；Fish model 預設 s3-pro-free，Speechify 預設 simba-3.5 */
         CreateAccountInput: components["schemas"]["AccountConfigFields"] & ({
             id: components["schemas"]["DeploymentId"];
             provider: components["schemas"]["Provider"];
@@ -8272,7 +8269,7 @@ export interface components {
                 "application/json": components["schemas"]["Error"];
             };
         };
-        /** @description 預覽過期、非原建立者或基礎依賴變動（diff_stale、plan_changed、cast_changed、draft_changed、analysis_changed、content_changed）、尚無有效發布（analysis_not_published、cast_not_published、voice_unavailable、chapter_analysis_pending）、缺少符合共享儲存許可的路由（voice_storage_disabled）、正有重錄或暫存清單（regeneration_overlap）、無可重錄錄音（no_recordings）、旁白未就緒（narrator_required）、範圍依賴衝突（range_dependency）、版面不符（layout_mismatch）或錄音未齊（storage_incomplete） */
+        /** @description 預覽過期、非原建立者或基礎依賴變動（diff_stale、plan_changed、cast_changed、draft_changed、analysis_changed、content_changed）、尚無有效發布（analysis_not_published、cast_not_published、voice_unavailable、chapter_analysis_pending）、正有重錄或暫存清單（regeneration_overlap）、無可重錄錄音（no_recordings）、旁白未就緒（narrator_required）、範圍依賴衝突（range_dependency）、版面不符（layout_mismatch）或錄音未齊（storage_incomplete） */
         RoleConflict: {
             headers: {
                 [name: string]: unknown;
@@ -15390,7 +15387,7 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["CastAdminForbidden"];
             404: components["responses"]["BookOrChapterNotFound"];
-            /** @description 發布版或計劃已變更（cast_changed、diff_stale、plan_changed），配音未就緒（例如 voice_unavailable）、章節分析未完成（chapter_analysis_pending）、音色無符合儲存許可的路由（voice_storage_disabled），或已有重錄暫存清單（regeneration_overlap）。無選中錄音時仍可回 200 空估算 */
+            /** @description 發布版或計劃已變更（cast_changed、diff_stale、plan_changed），配音未就緒（例如 voice_unavailable）、章節分析未完成（chapter_analysis_pending），或已有重錄暫存清單（regeneration_overlap）。無選中錄音時仍可回 200 空估算 */
             409: {
                 headers: {
                     [name: string]: unknown;

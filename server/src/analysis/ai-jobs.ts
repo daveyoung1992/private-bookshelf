@@ -1149,7 +1149,7 @@ export class AiJobs {
       });
       characters.delete(sourceId);
     }
-    checkRoleNames([...characters.values()], checkNames);
+    checkRoleNames(base.characters, [...characters.values()], checkNames, merges);
     const dialogue = new Map(base.dialogue.map((line) => [spanKey(line), {
       ...line, characterId: line.characterId === null ? null : merges.get(line.characterId) ?? line.characterId,
     }]));

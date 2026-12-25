@@ -30,7 +30,7 @@ const DEPLOYMENT_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const CONTROL_CHARACTERS = /[\x00-\x1f\x7f]/;
 const MAX_ACCOUNTS_FILE_BYTES = 4 * 1024 * 1024;
 const ACCOUNT_FIELDS = ["label", "local", "base_url", "region", "model", "model_label", "max_parallel",
-  "allow_storage", "billing", "free", "background_reserve_chars", "max_rendered_chars", "max_request_bytes", "speech_meters"] as const;
+  "billing", "free", "background_reserve_chars", "max_rendered_chars", "max_request_bytes", "speech_meters"] as const;
 const VOICE_FIELDS = ["label", "language", "gender", "provider_voice_id", "visibility", "pronunciation"] as const;
 export const MANAGED_TTS_PROVIDERS = ['qwen', 'azure', 'mock', 'fish', 'speechify'] as const;
 
@@ -89,7 +89,6 @@ export type TtsAccountDto = {
   free: boolean;
   billing: TtsBillingMode;
   model_label?: string;
-  allow_storage: boolean;
   voices: TtsVoiceDto[];
 };
 export type TtsBillingMode = typeof BILLING_MODES[number];
@@ -114,7 +113,6 @@ export type TtsRoutingAccount = {
   free: boolean;
   billing: TtsBillingMode;
   connectionKey: string;
-  allowStorage: boolean;
   backgroundReserveChars: number;
   quotaFile?: string;
   maxRenderedChars?: number;
@@ -309,8 +307,8 @@ function targetFields(connection: TtsConnection): { base_url?: string; region?: 
 }
 
 function accountFields(entry: ConfiguredAccount) {
-  const { local, maxParallel, free, billing, allowStorage, backgroundReserveChars, maxRenderedChars, maxRequestBytes, speechMeters } = entry.account;
-  return { label: entry.label, local, max_parallel: maxParallel, free, billing, allow_storage: allowStorage,
+  const { local, maxParallel, free, billing, backgroundReserveChars, maxRenderedChars, maxRequestBytes, speechMeters } = entry.account;
+  return { label: entry.label, local, max_parallel: maxParallel, free, billing,
     background_reserve_chars: backgroundReserveChars, model_label: entry.modelLabel, max_rendered_chars: maxRenderedChars,
     max_request_bytes: maxRequestBytes, speech_meters: speechMeters, ...connectionFields(entry.connection) };
 }
@@ -393,7 +391,6 @@ function parseAccount(
     fail(`${path}.max_parallel must be a positive safe integer`);
   }
   const free = input.free === undefined ? false : flag(input.free, `${path}.free`, fail);
-  const allowStorage = input.allow_storage === undefined ? false : flag(input.allow_storage, `${path}.allow_storage`, fail);
   const backgroundReserveChars = input.background_reserve_chars === undefined ? 0 : input.background_reserve_chars;
   if (typeof backgroundReserveChars !== "number" || !Number.isSafeInteger(backgroundReserveChars) || backgroundReserveChars < 0) {
     fail(`${path}.background_reserve_chars must be a nonnegative safe integer`);
@@ -407,7 +404,7 @@ function parseAccount(
   const connectionKey = createHash("sha256")
     .update(JSON.stringify([provider, local, connectionTarget(connection), credential.reference])).digest("hex");
   return { account: { id, provider, local, maxParallel, free, billing, quotaFile, connectionKey,
-    allowStorage, backgroundReserveChars, maxRenderedChars: optionalLimit(input.max_rendered_chars, `${path}.max_rendered_chars`, fail),
+    backgroundReserveChars, maxRenderedChars: optionalLimit(input.max_rendered_chars, `${path}.max_rendered_chars`, fail),
     maxRequestBytes: optionalLimit(input.max_request_bytes, `${path}.max_request_bytes`, fail),
     speechMeters: parseSpeechMeters(input.speech_meters, `${path}.speech_meters`, fail) },
     connection, label, modelLabel, credentialReference: credential.reference, voices: new Map() };
@@ -904,9 +901,9 @@ export class ManagedTtsSettings implements ManagedRoutingSettings<TtsRouterAccou
   }
 
   #accountSummary(entry: ConfiguredAccount): Omit<TtsAccountDto, "voices"> {
-    const { id, provider, local, maxParallel, free, billing, allowStorage } = entry.account;
+    const { id, provider, local, maxParallel, free, billing } = entry.account;
     return { id, label: entry.label, provider, local, enabled: this.#accountEnabled(id), max_parallel: maxParallel, free, billing,
-      allow_storage: allowStorage, ...(entry.modelLabel ? { model_label: entry.modelLabel } : {}) };
+      ...(entry.modelLabel ? { model_label: entry.modelLabel } : {}) };
   }
 
   #accountDto(entry: ConfiguredAccount): TtsAccountDto {

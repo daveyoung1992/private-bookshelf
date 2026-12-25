@@ -1068,7 +1068,6 @@ components:
         model: { $ref: '#/components/schemas/DeploymentId', description: 僅 Fish 或 Speechify }
         model_label: { $ref: '#/components/schemas/NonemptyText' }
         max_parallel: { $ref: '#/components/schemas/TtsPositiveSafeInteger' }
-        allow_storage: { type: boolean, description: 是否允許該帳戶合成結果保存為共享錄音 }
         billing: { $ref: '#/components/schemas/Billing' }
         free:
           type: boolean
@@ -1131,10 +1130,10 @@ components:
                 model: false
                 api_key: false
       unevaluatedProperties: false
-      description: max_parallel 預設 1，allow_storage/free 預設 false，billing 預設 auto，background_reserve_chars 預設 0；Fish model 預設 s3-pro-free，Speechify 預設 simba-3.5
+      description: max_parallel 預設 1，free 預設 false，billing 預設 auto，background_reserve_chars 預設 0；Fish model 預設 s3-pro-free，Speechify 預設 simba-3.5
     AccountSummary:
       type: object
-      required: [id, label, provider, local, enabled, max_parallel, free, billing, allow_storage]
+      required: [id, label, provider, local, enabled, max_parallel, free, billing]
       properties:
         id: { type: string }
         label: { type: string }
@@ -1145,7 +1144,6 @@ components:
         free: { type: boolean }
         billing: { $ref: '#/components/schemas/Billing' }
         model_label: { type: string }
-        allow_storage: { type: boolean }
     TtsAccount:
       allOf:
         - $ref: '#/components/schemas/AccountSummary'

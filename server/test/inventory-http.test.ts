@@ -13,7 +13,7 @@ import { playbackFixture, completeChapters, expectStatus, json } from './playbac
 const inventory = '/api/admin/tts/inventory';
 
 test('upgrade retires the old whole-book producer and restores real listening position without using the production cursor', async t => {
-  const { app, reader, openVirtual, send } = await playbackFixture(t);
+  const { app, admin, reader, openVirtual, send } = await playbackFixture(t);
   const chapter = await openVirtual();
   await expectStatus(await send(`/api/playback-sessions/${chapter.sid}/activity`, reader, {
     sequence: 1, state: 'playing', position_sample: 100, played_ms: 4, intervals: [[0, 100]],
@@ -21,6 +21,7 @@ test('upgrade retires the old whole-book producer and restores real listening po
   const dir = mkdtempSync(join(tmpdir(), 'pbs-upgrade-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const file = join(dir, 'upgrade.db');
+  await expectStatus(await send('/api/admin/tts/accounts/tts', admin, { enabled: false }, 'PUT'), 200);
   // Snapshot synchronously so pending playback callbacks cannot reuse the connection mid-copy.
   app.db.prepare('VACUUM INTO ?').run(file);
   const previous = new DatabaseSync(file);
@@ -31,7 +32,7 @@ test('upgrade retires the old whole-book producer and restores real listening po
   previous.close();
   const upgraded = await startTestServer({ PBS_DB_PATH: file,
     PBS_TTS_ACCOUNTS: JSON.stringify([{ id: 'tts', provider: 'mock', label: 'Fixture', local: true,
-      allow_storage: false, voices: [{ id: 'narrator', provider_voice_id: 'fixture', label: 'Narrator', gender: 'neutral', language: 'zh-CN' }] }]),
+      voices: [{ id: 'narrator', provider_voice_id: 'fixture', label: 'Narrator', gender: 'neutral', language: 'zh-CN' }] }]),
   });
   t.after(() => upgraded.close());
   const { db } = upgraded;
@@ -130,7 +131,7 @@ test('restart uses recent real playback after inventory and outbox loss, indepen
 });
 
 test('an expired real pause restores only the dormant successor, preserving time, authorization and newer positions', async t => {
-  const { app, reader, send, openVirtual, createBody, book, owner, adminPassphrase } = await playbackFixture(t);
+  const { app, admin, reader, send, openVirtual, createBody, book, owner, adminPassphrase } = await playbackFixture(t);
   const chapter = await openVirtual({ ...createBody(), chapter_ordinal: 2 });
   for (const [i, state] of ['playing', 'paused'].entries()) {
     await expectStatus(await send(`/api/playback-sessions/${chapter.sid}/activity`, reader, {
@@ -141,6 +142,8 @@ test('an expired real pause restores only the dormant successor, preserving time
   const dir = mkdtempSync(join(tmpdir(), 'pbs-pause-recovery-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const file = join(dir, 'restart.db');
+  // Keep the worker from filling the successor while the test inspects restored demand.
+  await expectStatus(await send('/api/admin/tts/accounts/tts', admin, { enabled: false }, 'PUT'), 200);
   app.db.prepare('VACUUM INTO ?').run(file);
   const db = new DatabaseSync(file);
   const touched = Date.now() - 10 * 60_000;
@@ -149,7 +152,7 @@ test('an expired real pause restores only the dormant successor, preserving time
   db.prepare('UPDATE users SET disabled=1 WHERE id=?').run(owner.id);
   db.close();
   const restart = () => startTestServer({ PBS_DB_PATH: file,
-    PBS_TTS_ACCOUNTS: JSON.stringify([{ id: 'tts', provider: 'mock', label: 'Fixture', local: true, allow_storage: false,
+    PBS_TTS_ACCOUNTS: JSON.stringify([{ id: 'tts', provider: 'mock', label: 'Fixture', local: true,
       voices: [{ id: 'narrator', provider_voice_id: 'fixture', label: 'Narrator', gender: 'neutral', language: 'zh-CN' }] }]),
   });
   const revoked = await restart();

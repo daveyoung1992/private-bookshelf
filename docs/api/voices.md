@@ -190,7 +190,6 @@ GET 標籤綁定、PUT bindings 成功回 `200` 和同一結構。
 | `model_label` | 非空白且無控制字元的字串 | 可選顯示名稱 |
 | `api_key` | 非空可列印 ASCII，不含空白，≤4096 字元 | Azure、Fish、Speechify 建立時必填，Qwen 可選，mock 禁止。僅寫入 |
 | `max_parallel` | 正安全整數 | 1，帳戶最大併發 |
-| `allow_storage` | boolean | false，是否允許保存共享錄音 |
 | `billing` | `auto` / `plan` / `payg` | auto |
 | `free` | boolean | false，已知付費模型禁止 true |
 | `background_reserve_chars` | 非負安全整數 | 0，留給即時朗讀的字數 |
@@ -205,7 +204,7 @@ Azure/Fish/Speechify 只允許 `local=false`；Fish/Speechify 使用固定服務
 虛構本地 mock 帳戶建立示例，不含供應商憑據。
 
 ```json
-{"id":"demo-account","provider":"mock","label":"示例帳戶","local":true,"allow_storage":true}
+{"id":"demo-account","provider":"mock","label":"示例帳戶","local":true}
 ```
 
 返回 `201`，配置物件也可由 `GET /api/admin/tts/accounts/{accountId}/config` 取得（200）。
@@ -214,7 +213,7 @@ Azure/Fish/Speechify 只允許 `local=false`；Fish/Speechify 使用固定服務
 {
   "config": {
     "id":"demo-account","label":"示例帳戶","provider":"mock","local":true,
-    "enabled":true,"max_parallel":1,"free":false,"billing":"auto","allow_storage":true,
+    "enabled":true,"max_parallel":1,"free":false,"billing":"auto",
     "background_reserve_chars":0,"credential_configured":false
   }
 }
@@ -222,7 +221,7 @@ Azure/Fish/Speechify 只允許 `local=false`；Fish/Speechify 使用固定服務
 
 ### 帳戶響應及狀態修改
 
-`TtsAccount` 與 `TtsAccountConfig` 都包含 `id`、`label`、`provider`、`local`、`enabled`、`max_parallel`、`free`、`billing`、`allow_storage`，可選 `model_label`（字串）。`TtsAccount` 額外包含 `voices` 陣列。`TtsAccountConfig` 額外包含 `background_reserve_chars` 整數、`credential_configured` boolean、Azure 的 `region` 或 Fish/Speechify 的 `model`（只在對應供應商存在）。配置的 GET、POST 和 PUT 回應用 `{config}` 包裹，不包含 voices、base_url、api_key、內部渲染限制、speech_meters 或 quota_file。
+`TtsAccount` 與 `TtsAccountConfig` 都包含 `id`、`label`、`provider`、`local`、`enabled`、`max_parallel`、`free`、`billing`，可選 `model_label`（字串）。`TtsAccount` 額外包含 `voices` 陣列。`TtsAccountConfig` 額外包含 `background_reserve_chars` 整數、`credential_configured` boolean、Azure 的 `region` 或 Fish/Speechify 的 `model`（只在對應供應商存在）。配置的 GET、POST 和 PUT 回應用 `{config}` 包裹，不包含 voices、base_url、api_key、內部渲染限制、speech_meters 或 quota_file。
 
 `PUT /api/admin/tts/accounts/{accountId}` 僅接受 `{"enabled":false}` 或 true，要求已配置托管 TTS，回 `{account}`（含該帳戶所有音色及其最新 enabled）。停用會讓該帳戶音色退出後續合成候選。可以先呼叫 impact 核對影響。
 

@@ -4,7 +4,6 @@
     "label": "CI Mock TTS",
     "provider": "mock",
     "local": true,
-    "allow_storage": true,
     "voices": [
       {
         "id": "zh-female-1",

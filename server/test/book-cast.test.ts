@@ -391,7 +391,7 @@ test('newly analyzed roles use the narrator while existing live reader leases ke
   assert.deepEqual(character.evidence.map(({ chapterId, quote }) => [chapterId, quote]), [[firstChapter.id, '序🦉']]);
   const draft = { ...input(analysisId), assignments: [{ character_id: character.id, voice_id: group.id }] };
   const preview = cast.suggest(book.id, review);
-  assert.equal(preview.suggested, undefined, 'preview-only voices do not qualify for automatic storage');
+  assert.equal(preview.suggested?.narration_voice_id, 'narrator');
   assert.equal(preview.match_notes[0].character_id, character.id);
   assert.equal(cast.getAdmin(book.id).published, undefined);
   const invalid = { ...draft, assignments: [{ character_id: 'missing', voice_id: group.id }] };

@@ -253,7 +253,7 @@ test('background and staged replacement refuse to publish after storage permissi
     },
   });
   await assert.rejects(castAudio.renderJob(renderRequest(anchor)),
-    (error) => error instanceof ManagedTtsRoutingError && error.code === 'voice_storage_disabled');
+    (error) => error instanceof ManagedTtsRoutingError && error.code === 'no_candidate');
   assert.equal(store.lookup(anchor), null);
   assert.equal(getTtsPlanWork(db, segmentId(anchor))?.state, 'ready');
 
@@ -278,7 +278,7 @@ test('background and staged replacement refuse to publish after storage permissi
   });
   await assert.rejects(replacementAudio.renderJob(renderRequest(legacy, {
     role: 'speaker', automatic: false, replacement: { id: replacementId },
-  })), (error) => error instanceof ManagedTtsRoutingError && error.code === 'voice_storage_disabled');
+  })), (error) => error instanceof ManagedTtsRoutingError && error.code === 'no_candidate');
   assert.equal(store.lookupReplacement(replacementId, legacy), null);
   assert.equal(getTtsPlanWork(db, segmentId(legacy, `replacement:${replacementId}`))?.state, 'ready');
 });
@@ -433,28 +433,29 @@ test('filling the last missing segment atomically completes the chapter and back
   assert.equal(backgroundCalls, 0);
 });
 
-test('foreground only marks a pre-dispatch storage rejection as fallbackable routing failure', { timeout: 2000 }, async (t) => {
+test('foreground propagates no_candidate before and after dispatch without caching audio', { timeout: 2000 }, async (t) => {
   const { db, store } = setup(t);
   const anchor = addManifest(db, 'manifest', [{ source: 'text', start: 0, end: 3 }]);
   const preDispatch = new CastAudio(store, {
     canStore: () => false,
     canReplacePinnedVoice: () => false,
-    speak: async () => { throw new ManagedTtsRoutingError('voice_storage_disabled'); },
+    speak: async () => { throw new ManagedTtsRoutingError('no_candidate'); },
   });
   await assert.rejects(preDispatch.generateShared(anchor, 'role', speakRequest(), () => {}),
     (error) => error instanceof ManagedTtsRoutingError && error.code === 'no_candidate');
 
+  const denial = new ManagedTtsRoutingError('no_candidate');
   const postDispatch = new CastAudio(store, {
     canStore: () => false,
     canReplacePinnedVoice: () => false,
     speak: async (routing) => {
       routing.beforeAttempt?.();
       attemptRow(db, routing.workKey!, 'live-attempt', 'ready');
-      throw new ManagedTtsRoutingError('voice_storage_disabled');
+      throw denial;
     },
   });
   await assert.rejects(postDispatch.generateShared(anchor, 'role', speakRequest(), () => {}),
-    (error) => !(error instanceof ManagedTtsRoutingError) && (error as { code?: string }).code === 'voice_storage_disabled');
+    (error) => error === denial);
   assert.equal(store.lookup(anchor), null);
 });
 

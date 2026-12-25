@@ -8,7 +8,7 @@ export async function startTestServer(env: NodeJS.ProcessEnv = {}) {
   const app = createApp({
     PBS_DB_PATH: ":memory:",
     PBS_TTS_ACCOUNTS: JSON.stringify([{ id: 'test-mock', label: 'Test Mock', provider: 'mock', local: true,
-      allow_storage: true, voices: [
+      voices: [
         { id: 'test-voice', label: 'Test Voice', language: 'zh-CN', gender: 'neutral', provider_voice_id: 'test-voice' },
         { id: 'zh-female-1', label: 'Test Female', language: 'zh-CN', gender: 'female', provider_voice_id: 'zh-female-1' },
         { id: 'zh-male-1', label: 'Test Male', language: 'zh-CN', gender: 'male', provider_voice_id: 'zh-male-1' },

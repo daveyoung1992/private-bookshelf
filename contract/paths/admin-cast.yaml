@@ -593,7 +593,7 @@
       '403': { $ref: '#/components/responses/CastAdminForbidden' }
       '404': { $ref: '#/components/responses/BookOrChapterNotFound' }
       '409':
-        description: 發布版或計劃已變更（cast_changed、diff_stale、plan_changed），配音未就緒（例如 voice_unavailable）、章節分析未完成（chapter_analysis_pending）、音色無符合儲存許可的路由（voice_storage_disabled），或已有重錄暫存清單（regeneration_overlap）。無選中錄音時仍可回 200 空估算
+        description: 發布版或計劃已變更（cast_changed、diff_stale、plan_changed），配音未就緒（例如 voice_unavailable）、章節分析未完成（chapter_analysis_pending），或已有重錄暫存清單（regeneration_overlap）。無選中錄音時仍可回 200 空估算
         content:
           application/json:
             schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
@@ -1427,7 +1427,7 @@ components:
         application/json:
           schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
     RoleConflict:
-      description: 預覽過期、非原建立者或基礎依賴變動（diff_stale、plan_changed、cast_changed、draft_changed、analysis_changed、content_changed）、尚無有效發布（analysis_not_published、cast_not_published、voice_unavailable、chapter_analysis_pending）、缺少符合共享儲存許可的路由（voice_storage_disabled）、正有重錄或暫存清單（regeneration_overlap）、無可重錄錄音（no_recordings）、旁白未就緒（narrator_required）、範圍依賴衝突（range_dependency）、版面不符（layout_mismatch）或錄音未齊（storage_incomplete）
+      description: 預覽過期、非原建立者或基礎依賴變動（diff_stale、plan_changed、cast_changed、draft_changed、analysis_changed、content_changed）、尚無有效發布（analysis_not_published、cast_not_published、voice_unavailable、chapter_analysis_pending）、正有重錄或暫存清單（regeneration_overlap）、無可重錄錄音（no_recordings）、旁白未就緒（narrator_required）、範圍依賴衝突（range_dependency）、版面不符（layout_mismatch）或錄音未齊（storage_incomplete）
       content:
         application/json:
           schema: { $ref: '../openapi.yaml#/components/schemas/Error' }

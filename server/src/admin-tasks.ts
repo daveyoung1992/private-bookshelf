@@ -164,7 +164,7 @@ const safeReasons = new Set([
   'provider_unavailable', 'provider_error', 'invalid_response', 'invalid_output', 'invalid_credentials', 'auth',
   'unsupported_model', 'network_error', 'invalid_request', 'unauthorized', 'quota', 'rate_limit', 'unavailable',
   'chapter_too_large', 'regeneration_overlap', 'capacity', 'no_candidate', 'storage_full', 'storage_disabled', 'storage_incomplete',
-  'voice_storage_disabled', 'content_changed', 'analysis_changed', 'cast_changed', 'cast_superseded',
+  'content_changed', 'analysis_changed', 'cast_changed', 'cast_superseded',
   'cast_not_published', 'analysis_not_published', 'chapter_analysis_pending', 'chapter_cast_pending', 'chapter_not_found',
   'layout_mismatch', 'unsplittable', 'plan_changed', 'diff_stale', 'dispatch_limit', 'invalid_input', 'inventory_obsolete',
   'pronunciation_unsupported', 'speech_too_long', 'voice_pin_mismatch', 'voice_replacement_limit', 'voice_replacement_in_progress', 'voice_replacement_expired',

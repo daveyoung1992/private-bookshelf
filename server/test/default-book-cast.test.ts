@@ -55,11 +55,11 @@ for (const scenario of ['automatic', 'manual draft', 'audit failure']) test('TXT
     PBS_AI_ACCOUNTS: JSON.stringify([{ id: 'ai', label: 'Fixture', base_url: `${base}/v1`, local: true,
       models: [{ id: 'fixture', label: 'Fixture', structured: true }] }]),
     PBS_TTS_ACCOUNTS: JSON.stringify([
-      { id: 'tts', label: 'Fixture', base_url: base, local: true, provider: 'qwen', allow_storage: true,
+      { id: 'tts', label: 'Fixture', base_url: base, local: true, provider: 'qwen',
         voices: [{ id: 'narrator', label: '旁白', gender: 'neutral', language: 'zh-CN', provider_voice_id: 'fixture' },
           { id: 'voice-b', label: '男声', gender: 'male', language: 'zh-CN', provider_voice_id: 'male' }] },
-      { id: 'stream', label: 'Stream only', base_url: base, local: true, provider: 'qwen', allow_storage: false,
-        voices: [{ id: 'aaa', label: '仅即时朗读', gender: 'neutral', language: 'zh-CN', provider_voice_id: 'stream' }] },
+      { id: 'disabled', label: 'Disabled', base_url: base, local: true, provider: 'qwen',
+        voices: [{ id: 'aaa', label: '已停用', gender: 'neutral', language: 'zh-CN', provider_voice_id: 'disabled' }] },
     ]),
   });
   t.after(async () => {
@@ -69,6 +69,7 @@ for (const scenario of ['automatic', 'manual draft', 'audit failure']) test('TXT
     await rm(directory, { recursive: true, force: true });
   });
   const token = await app.login('admin', passphrase);
+  assert.equal((await app.request('/api/admin/tts/accounts/disabled', auth(token, jsonBody({ enabled: false }, { method: 'PUT' })))).status, 200);
   const send = (path: string, body: unknown, method = 'POST') => app.request(path, auth(token, jsonBody(body, { method })));
   assert.equal((await send('/api/admin/ai/settings', { account_id: 'ai', model_id: 'fixture' }, 'PUT')).status, 200);
   const extra = scenario === 'automatic' ? Array.from({length:6},(_,i)=>'\n第'+(i+3)+'章 远方\n新的章节。').join('') : '';

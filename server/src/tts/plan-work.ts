@@ -3,7 +3,7 @@ import { withImmediateTransaction } from '../db.ts';
 import { recoverExpiredTtsAttempts } from './tts-quota.ts';
 
 export type ManagedTtsRoutingErrorCode = 'voice_not_found' | 'unsupported_format' | 'no_candidate' |
-  'voice_storage_disabled' | 'capacity' | 'speech_too_long' | 'pronunciation_unsupported' |
+  'capacity' | 'speech_too_long' | 'pronunciation_unsupported' |
   'quota' | 'rate_limit' | 'dispatch_limit';
 
 export class ManagedTtsRoutingError extends Error {

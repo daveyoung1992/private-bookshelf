@@ -34,7 +34,7 @@ const controls = {
 type Action = AudioJobAction;
 type Props = {
   name: string; title: string; kind: string; status: AdminTaskStatus; range?: ReactNode; reason?: string;
-  progress?: { completed: number; total: number }; retryAt?: string | null; note?: ReactNode; uncertain?: boolean;
+  progress?: { completed: number; total: number }; retryAt?: string | null; note?: ReactNode;
   actions?: Action[]; act?: (action: Action) => Promise<unknown>; refresh?: () => Promise<void>; disabled?: boolean;
   children?: ReactNode; source?: ReactNode; statusLabel?: string;
 };
@@ -53,8 +53,8 @@ function taskNote(status: AdminTaskStatus, actions: Action[]) {
   }
 }
 
-export function TaskActions({ name, title, kind, status, range, uncertain, actions = [], act, refresh, disabled, compact }: Props & { compact?: boolean }) {
-  const [confirm, setConfirm] = useState<Action>();
+export function TaskActions({ name, title, kind, status, range, actions = [], act, refresh, disabled, compact }: Props & { compact?: boolean }) {
+  const [confirm, setConfirm] = useState<'cancel'>();
   const mutation = useAiMutation();
   const [failure, setFailure] = useState('');
   const blocked = disabled || mutation.busy;
@@ -78,7 +78,7 @@ export function TaskActions({ name, title, kind, status, range, uncertain, actio
           const { icon: Icon, label } = controls[action];
           const cancel = action === 'cancel';
           return <Button key={action} className={`pbs-admin-button ${cancel ? 'danger' : 'primary'}`} disabled={blocked}
-            onClick={() => cancel || (action === 'retry' && uncertain) ? setConfirm(action) : perform(action)}>
+            onClick={() => cancel ? setConfirm('cancel') : perform(action)}>
             {!cancel && <Icon aria-hidden size={16} />}{label}
           </Button>;
         })}
@@ -87,16 +87,16 @@ export function TaskActions({ name, title, kind, status, range, uncertain, actio
     {confirm && available.includes(confirm) && <ChapterPanel variant='operation' title={controls[confirm].label} manageBack close={() => setConfirm(undefined)}>
       <strong>{name} · {title}</strong>
       {range && <small>{range}</small>}
-      <p>{confirm === 'cancel' ? '停止后续处理，保留已完成的分析和录音。' : '请先核对用量，重新提交可能重复扣费。'}</p>
+      <p>停止后续处理，保留已完成的分析和录音。</p>
       <Button className='pbs-admin-button primary' style={{ width: '100%', background: '#a6392b', borderColor: '#a6392b' }}
-        disabled={blocked} onClick={() => perform(confirm)}>{confirm === 'cancel' ? '确认取消任务' : '确认重试'}</Button>
+        disabled={blocked} onClick={() => perform(confirm)}>确认取消任务</Button>
       <Button className='pbs-admin-button' style={{ width: '100%' }} onClick={() => setConfirm(undefined)}>{compact ? '返回列表' : '返回详情'}</Button>
     </ChapterPanel>}
   </>;
 }
 
 export function TaskDetail(props: Props) {
-  const { name, title, kind, status, statusLabel, range, progress, reason, retryAt, note, uncertain, actions = [], children, source } = props;
+  const { name, title, kind, status, statusLabel, range, progress, reason, retryAt, note, actions = [], children, source } = props;
   const warning = needsAttention(status, reason);
   return <TaskPage>
     <AdminTitle title={name} actions={<a href='#tasks'>返回任务列表</a>} />
@@ -112,8 +112,7 @@ export function TaskDetail(props: Props) {
       <TaskActions {...props} />
       <div className={`pbs-admin-message pbs-task-note${warning ? ' error' : ''}`}>
         {(reason || status === 'failed') && <strong><TriangleAlert aria-hidden size={16} className='inline' /> {reason || '处理暂时中断。'}</strong>}
-        {uncertain ? <p>重试前请核对供应商用量，避免重复扣费。 <a href='#tts-usage'>查看用量</a></p>
-          : <p>{note ?? taskNote(status, actions)}</p>}
+        <p>{note ?? taskNote(status, actions)}</p>
         {retryAt && <small>预计重试 <AiTime value={retryAt} /></small>}
       </div>
       <dl><dt>任务类型</dt><dd>{kind}</dd>{range && <><dt>处理范围</dt><dd>{range}</dd></>}{children}</dl>

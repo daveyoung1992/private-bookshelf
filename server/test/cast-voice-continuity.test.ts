@@ -27,7 +27,7 @@ function fixture(t: TestContext, db = new DatabaseSync(':memory:'), retryUncerta
   t.after(() => db.close());
   const store = new SharedAudio(db, ':memory:', { capacityBytes: 16_777_216, minimumFreeBytes: 0 });
   const accounts = ['a', 'b', 'c'].map(id => ({ id, enabled: true, local: true, maxConcurrency: 2,
-    connectionKey: id, billing: 'auto' as const, allowStorage: true }));
+    connectionKey: id, billing: 'auto' as const }));
   const voices: ManagedRoutingVoice[] = accounts.map(({ id }) => ({ id, accountId: id, enabled: true,
     label: id, provider: 'mock', providerVoiceId: id, visibility: 'standalone', gender: 'neutral',
     language: 'zh-CN', formats: [DEFAULT_FORMAT] }));
@@ -131,15 +131,15 @@ test('explicit choices, current pins, manual routing, exclusions and independent
   assert.deepEqual(f.sent, ['c', 'c', 'c', 'a', 'a', 'c']);
 });
 
-test('ineligible members are skipped before dispatch under book grants, storage policy and group membership', async t => {
+test('ineligible members are skipped before dispatch under book grants, account status and group membership', async t => {
   const f = fixture(t);
   for (const n of [1, 3, 5]) f.put(anchor(n), 'b');
   f.denied.add('b');
   await f.live(anchor(2));
   f.denied.clear();
-  f.accounts[1]!.allowStorage = false;
+  f.accounts[1]!.enabled = false;
   await f.job(anchor(4));
-  f.accounts[1]!.allowStorage = true;
+  f.accounts[1]!.enabled = true;
   f.group.members = [{ voiceId: 'a' }];
   await f.live(anchor(6));
   assert.deepEqual(f.sent, ['a', 'a', 'a']);

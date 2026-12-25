@@ -239,7 +239,7 @@ test('cast plan_protocol:1 returns plan and manifest identities and rejects forg
     PBS_AI_ACCOUNTS: JSON.stringify([{ id: 'ai', label: 'Local AI', base_url: `${base}/v1`, local: true,
       models: [{ id: 'model', label: 'Local model', structured: true }] }]),
     PBS_TTS_ACCOUNTS: JSON.stringify([{ id: 'tts', label: 'Local TTS', base_url: base, local: true,
-      provider: 'qwen', allow_storage: true, max_parallel: 2,
+      provider: 'qwen', max_parallel: 2,
       voices: [{ id: 'narrator', label: 'Narrator', gender: 'neutral', language: 'zh-CN', provider_voice_id: 'fixture' }] }]),
   });
   t.after(() => app.close());

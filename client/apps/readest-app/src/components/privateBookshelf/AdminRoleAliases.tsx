@@ -94,16 +94,23 @@ export function AdminRoleAliases({ api, data, character, mobile, voiceLabel, onB
   const changed = baseAnalysis.current !== data.analysis_revision_id;
   const matchingAliases = aliases.filter((alias) => matchesSearch(aliasQuery, alias));
   const others = useMemo(() => data.characters.filter(({ id }) => id !== character.id), [data, character.id]);
-  const occupied = useMemo(() => new Set([character.name, '旁白', ...others.flatMap((role) => [role.name, ...role.aliases])].map(nameKey)), [character.name, others]);
+  const occupied = useMemo(() => {
+    const owners = new Map<string, string>();
+    for (const role of others) {
+      for (const name of [role.name, ...role.aliases]) owners.set(nameKey(name), role.name);
+    }
+    for (const alias of character.aliases) owners.delete(nameKey(alias));
+    owners.set('旁白', '旁白');
+    owners.set(nameKey(character.name), character.name);
+    return owners;
+  }, [character, others]);
   const choices = others.filter((role) => matchesSearch(query, role.name, ...role.aliases));
   const targetRole = choices.find(({ id }) => id === target);
   const conflict = aliases.find((alias) => occupied.has(nameKey(alias)));
   const invalid = aliases.some((alias) => alias.length > 200);
-  const mergeConflict = targetRole && [character.name, ...character.aliases].find((alias) =>
-    others.some((role) => role.id !== targetRole.id && [role.name, ...role.aliases].some((name) => nameKey(name) === nameKey(alias))));
 
   async function save(merge = false) {
-    if (!source || changed || writing.current || (merge ? dirty || !targetRole || !!mergeConflict : !dirty || !!conflict || invalid)) return;
+    if (!source || changed || writing.current || (merge ? dirty || !targetRole : !dirty || !!conflict || invalid)) return;
     writing.current = true;
     setBusy(true); onBusyChange(true);
     setError('');
@@ -119,7 +126,9 @@ export function AdminRoleAliases({ api, data, character, mobile, voiceLabel, onB
         patch: { characters: [{ id: character.id, ...(merge ? { mergeInto: target } : { aliases }) }], dialogue: [] } });
       await onSaved(merge ? target : undefined);
     } catch (failure) {
-      setError(failure instanceof ApiError && failure.code === 'analysis_changed'
+      setError(failure instanceof ApiError && failure.code === 'alias_conflict'
+        ? '姓名或别名冲突，请重新打开人物详情核对别名。'
+        : failure instanceof ApiError && failure.code === 'analysis_changed'
         ? '当前分析暂不可编辑，或已被更新。请核对分析进度并重新打开人物详情。'
         : castError(failure, '保存结果暂未确认，请重新读取人物信息后核对。'));
     } finally { writing.current = false; setBusy(false); onBusyChange(false); setConfirm(false); }
@@ -171,7 +180,7 @@ export function AdminRoleAliases({ api, data, character, mobile, voiceLabel, onB
                 edit: (name) => selectAlias(name, true), remove: (name) => selectAlias(name, false) }} key={`${page}/${aliasQuery}`}>{AliasRow}</FixedSizeList>
               : <small>{aliasQuery ? '没有匹配的别名' : '尚未添加别名'}</small>}
             {names.controls}
-            {conflict && <p role='alert'>“{conflict}”与已有姓名或别名冲突。</p>}
+            {conflict && <p role='alert'>“{conflict}”与「{occupied.get(nameKey(conflict))}」的姓名或别名冲突。</p>}
             {invalid && <p role='alert'>每个别名最多 200 字。</p>}
             <Button className='pbs-admin-button primary' disabled={!source || changed || !dirty || !!conflict || invalid || busy} onClick={() => void save()}>保存别名</Button>
           </TabPanel>
@@ -186,16 +195,15 @@ export function AdminRoleAliases({ api, data, character, mobile, voiceLabel, onB
               key={`${mergePage}/${query}`}>{MergeRow}</FixedSizeList> : <small>没有符合条件的人物</small>}
             {targets.controls}
             {dirty && <small role='alert'>别名有未保存的改动，请先切回「别名」保存。</small>}
-            {mergeConflict && <p role='alert'>“{mergeConflict}”与其他人物的姓名或别名冲突，请先整理别名。</p>}
             {targetRole && <p>{character.name}和已保存的别名将归入{targetRole.name}，统一使用{voiceLabel(targetRole.id)}。</p>}
-            <Button className='pbs-role-danger' disabled={!source || changed || busy || dirty || !targetRole || !!mergeConflict} onClick={() => setConfirm(true)}>确认合并人物</Button>
+            <Button className='pbs-role-danger' disabled={!source || changed || busy || dirty || !targetRole} onClick={() => setConfirm(true)}>确认合并人物</Button>
           </TabPanel>
         </TabPanels>
       </TabGroup>
     </div>
     {confirm && targetRole && <CastDialog open title='确认角色合并' onClose={() => { if (!busy) setConfirm(false); }}
       actions={<><Button className='pbs-cast-button' disabled={busy} onClick={() => setConfirm(false)}>取消</Button>
-        <Button className='pbs-cast-button danger' disabled={!source || changed || busy || dirty || !!mergeConflict} onClick={() => void save(true)}>确认合并</Button></>}>
+        <Button className='pbs-cast-button danger' disabled={!source || changed || busy || dirty} onClick={() => void save(true)}>确认合并</Button></>}>
       <p>将 {character.name} 的别名、发言和证据归到 {targetRole.name}，保留 {targetRole.name} 的配音 {voiceLabel(targetRole.id)}。分析更新后需核对并启用配音。</p>
     </CastDialog>}
   </>;

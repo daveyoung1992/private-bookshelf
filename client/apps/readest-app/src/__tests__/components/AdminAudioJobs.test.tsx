@@ -23,7 +23,7 @@ function detail(job = {}, extra = {}) {
 }
 afterEach(cleanup);
 
-test('detail resolves real titles, follows the current chapter and confirms uncertain retries', async () => {
+test('detail resolves real titles, follows the current chapter and retries once without a billing prompt', async () => {
   const { adminAudioJob, adminAudioJobAction } = detail({ dispatch_count: 7, max_dispatches_per_segment: 11, retry_count: 0 });
   expect(await screen.findByRole('link', { name: /查看源章节.*旧港/ })).toHaveProperty('hash', '#books/book%2F1/chapters/3/audio');
   expect(screen.getByRole('link', { name: '查看章节分析' })).toHaveProperty('hash', '#books/book%2F1/chapters/3/analysis');
@@ -34,10 +34,8 @@ test('detail resolves real titles, follows the current chapter and confirms unce
   expect(screen.getByText('需处理')).toBeTruthy();
   expect(screen.queryByRole('button', { name: '暂停任务' })).toBeNull();
   fireEvent.click(screen.getByRole('button', { name: '重试任务' }));
-  expect(adminAudioJobAction).not.toHaveBeenCalled();
-  const dialog = within(await screen.findByRole('dialog'));
-  expect(dialog.getByText(/重复扣费/)).toBeTruthy();
-  fireEvent.click(dialog.getByRole('button', { name: '确认重试' }));
+  expect(screen.queryByRole('dialog')).toBeNull();
+  expect(region.textContent).not.toMatch(/重复扣费|核对供应商用量/);
   await waitFor(() => expect(adminAudioJob).toHaveBeenCalledTimes(2));
   expect(adminAudioJobAction).toHaveBeenCalledExactlyOnceWith(audioJob.id, 'retry');
 });
@@ -93,7 +91,7 @@ test('reading analysis links recover by book and job ID, honor server actions an
 });
 
 test.each([
-  ['timeout', /重试前请核对供应商用量，避免重复扣费/],
+  ['timeout', /供应商响应超时/],
   ['invalid_input', /无法朗读所选内容/],
   ['invalid_request', /合成服务未接受本次请求/],
   ['voice_unavailable', /当前配音音色不可用/],

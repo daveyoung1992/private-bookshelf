@@ -61,7 +61,7 @@ test('paid alternatives never displace an eligible free voice solely to avoid re
 
 test('all potential group members must be eligible and private provider keys never enter suggestions', () => {
   const data = book('a');
-  const candidate = (id: string, gender = 'male') => ({ account:{ id, local:true, allowStorage:true },
+  const candidate = (id: string, gender = 'male') => ({ account:{ id, local:true },
     voice:{ provider:'qwen',providerVoiceId:'private-source',language:'zh',gender }, connection:{} }) as TtsCandidate;
   const entries = new Map([['allowed',[candidate('one'),candidate('two')]],['mixed',[candidate('one'),candidate('two','female')]],
     ['denied',[candidate('one'),candidate('denied')]],['foreign',[candidate('one')]]]);

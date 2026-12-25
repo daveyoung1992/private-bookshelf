@@ -50,10 +50,10 @@ async function fixture(t: TestContext, { actor = 'actor', maxRequestBytes }: { a
     TTS_FIXTURE_KEY: 'offline',
     PBS_TTS_ACCOUNTS: JSON.stringify([
       { id: 'fish', label: 'Fish', provider: 'fish', api_key_env: 'TTS_FIXTURE_KEY', local: false,
-        allow_storage: true, voices: [voice('actor')], max_request_bytes: maxRequestBytes,
+        voices: [voice('actor')], max_request_bytes: maxRequestBytes,
         speech_meters: [{ unit: 'credits', basis: 'request_bytes', multiplier: 1 }] },
       { id: 'local', label: 'Local', provider: 'qwen', local: true, base_url: 'http://localhost:1234',
-        allow_storage: true, voices: [voice('reader')] },
+        voices: [voice('reader')] },
     ]),
   });
   const audio = new SharedAudio(db, ':memory:', { capacityBytes: 16_777_216, minimumFreeBytes: 0 });

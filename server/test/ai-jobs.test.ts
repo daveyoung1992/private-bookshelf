@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import { AiJobError, AiJobs, type AiChapterInput, type AiJobOptions, type AiJobSettings, type AiJobStatus } from '../src/analysis/ai-jobs.ts';
 import { AiSettings } from '../src/analysis/ai-settings.ts';
 import { AiProviderError, analyzeChapter, deferAiAccount } from '../src/analysis/ai-provider.ts';
@@ -720,6 +720,16 @@ test('merge aliases, verify offsets, preserve evidence, and publish immutable re
   assert.equal(jobs.result(newJob.id)?.revision, null);
 });
 
+function roleCast(f: ReturnType<typeof fixture>) {
+  return new BookCast(f.db, f.jobs, {
+    getRoutingGroup: () => undefined, getRoutingVoice: (id: string) => ['narrator', 'role-voice'].includes(id) ? { enabled: true, visibility: 'standalone' } : undefined,
+    resolveTarget: () => ({ candidates: [{ account: { id: 'local' }, maxTextCodepoints: 240 }] }),
+    canSendBook: () => true, publicVoices: () => [{ id: 'narrator', label: '旁白', kind: 'voice', language: 'zh-CN', provider: 'local' },
+      { id: 'role-voice', label: '角色音色', kind: 'voice', language: 'zh-CN', provider: 'local' }],
+    listGroups: () => [],
+  } as any);
+}
+
 test('role edits work at a partial checkpoint and keep the ID through continuation', async (t) => {
   const entered = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
@@ -740,13 +750,7 @@ test('role edits work at a partial checkpoint and keep the ID through continuati
     return grounded(input, '小青');
   }});
   t.after(f.close);
-  const cast = new BookCast(f.db, f.jobs, {
-    getRoutingGroup: () => undefined, getRoutingVoice: (id: string) => ['narrator', 'role-voice'].includes(id) ? { enabled: true, visibility: 'standalone' } : undefined,
-    resolveTarget: () => ({ candidates: [{ account: { id: 'local' }, maxTextCodepoints: 240 }] }),
-    canSendBook: () => true, publicVoices: () => [{ id: 'narrator', label: '旁白', kind: 'voice', language: 'zh-CN', provider: 'local' },
-      { id: 'role-voice', label: '角色音色', kind: 'voice', language: 'zh-CN', provider: 'local' }],
-    listGroups: () => [],
-  } as any);
+  const cast = roleCast(f);
   const job = f.jobs.start(f.book.id, 'admin');
   await entered.promise;
   await waitFor(f.jobs, job.id, 'running');
@@ -782,6 +786,56 @@ test('role edits work at a partial checkpoint and keep the ID through continuati
   assert.equal(continued.characters[0]!.id, characterId);
   assert.ok(continued.characters[0]!.evidence.length >= 2);
   assert.equal(continued.dialogue.at(-1)!.characterId, characterId);
+});
+
+async function ambiguousRolesFixture(t: TestContext) {
+  const f = fixture({ analyzeChapter: ambiguousRoles });
+  t.after(f.close);
+  roleCast(f);
+  const job = f.jobs.start(f.book.id, 'admin');
+  await waitFor(f.jobs, job.id, 'ready');
+  return { jobs: f.jobs, job, roles: f.jobs.result(job.id)!.candidate.characters };
+}
+
+async function ambiguousRoles(input: AiChapterInput) {
+  const result = grounded(input, input.chapter.ordinal === 1 ? '林青' : '小青');
+  if (input.chapter.ordinal === 1) {
+    const role = result.characters[0];
+    result.characters.push({ ...role, name: '小青' }, { ...role, name: '林远', aliases: ['林青', '阿远'] });
+  }
+  return result;
+}
+
+for (const [sourceName, targetName] of [['林青', '小青'], ['小青', '林青']]) {
+  test(`merging ${sourceName} into ${targetName} preserves a third role's existing alias`, async (t) => {
+    const { jobs, job, roles } = await ambiguousRolesFixture(t);
+    const source = roles.find((role) => role.name === sourceName)!;
+    const target = roles.find((role) => role.name === targetName)!;
+    const third = roles.find((role) => role.name === '林远')!;
+    const merged = jobs.saveRevision(job.id, { userId: 'admin', publish: true, expectedCastRevisionId: null,
+      patch: { characters: [{ id: source.id, mergeInto: target.id }] } })!;
+    assert.equal(merged.characters.length, 2);
+    assert.deepEqual(merged.characters.find((role) => role.id === third.id), third);
+    assert.deepEqual(merged.characters.find((role) => role.id === target.id)?.aliases, [sourceName]);
+    assert.deepEqual(merged.dialogue.map((line) => line.characterId), [target.id, target.id]);
+  });
+}
+
+test('role edits reject new name owners and reserved names even with existing ambiguity', async (t) => {
+  const { jobs, job, roles: [first, second, third] } = await ambiguousRolesFixture(t);
+  for (const characters of [
+    [{ id: second.id, aliases: [first.name] }],
+    [{ id: third.id, aliases: [] }, { id: second.id, aliases: [first.name] }],
+    [{ id: first.id, mergeInto: second.id, aliases: [third.name] }],
+    [{ id: second.id, aliases: [second.name] }],
+    [{ id: second.id, aliases: ['旁白'] }],
+  ]) {
+    assert.throws(() => jobs.saveRevision(job.id, { userId: 'admin', publish: true, expectedCastRevisionId: null,
+      patch: { characters } }), { code: 'alias_conflict' });
+  }
+  const edited = jobs.saveRevision(job.id, { userId: 'admin', publish: true, expectedCastRevisionId: null,
+    patch: { characters: [{ id: third.id, aliases: [first.name] }] } })!;
+  assert.deepEqual(edited.characters.find((role) => role.id === third.id)?.aliases, [first.name]);
 });
 
 test('an unlisted book supports deferred scheduling and publication through a small review patch', async (t) => {

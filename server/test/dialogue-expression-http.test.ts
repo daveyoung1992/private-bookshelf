@@ -40,7 +40,7 @@ test('post-dialogue evidence reaches audition, fixed live and stored cast parts,
       models: [{ id: 'model', label: 'Local', structured: true }] }]),
     TTS_FIXTURE_KEY: randomUUID(),
     PBS_TTS_ACCOUNTS: JSON.stringify([{ id: 'fish', label: 'Fish', provider: 'fish', local: false,
-      api_key_env: 'TTS_FIXTURE_KEY', allow_storage: true, voices: ['narrator', 'dialogue'].map(id => ({
+      api_key_env: 'TTS_FIXTURE_KEY', voices: ['narrator', 'dialogue'].map(id => ({
         id, label: id, language: 'zh-CN', gender: 'female', provider_voice_id: id,
       })) }]),
   });

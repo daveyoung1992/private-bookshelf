@@ -23,7 +23,7 @@ export type AudioJobErrorCode = BookCastError['code'] | AudioJobWaitReason
   | 'invalid_audio_job' | 'invalid_selection' | 'unsupported_format' | 'admin_required'
   | 'storage_disabled' | 'storage_incomplete' | 'audio_job_not_found' | 'invalid_audio_job_action' | 'audio_job_inactive'
   | 'attempt_interrupted' | 'dispatch_limit' | 'inventory_obsolete' | 'cast_superseded' | 'voice_pin_mismatch' | 'voice_replacement_limit' | 'voice_replacement_in_progress' | 'voice_replacement_expired'
-  | 'voice_storage_disabled' | 'voice_not_found'
+  | 'voice_not_found'
   | 'regeneration_confirmation_required' | 'regeneration_overlap' | 'regeneration_unverified_range' | 'regeneration_ranges_changed'
   | TtsFailure | 'render_failed' | 'diff_stale' | 'plan_changed' | 'layout_mismatch' | 'unsplittable'
   | 'pronunciation_unsupported' | 'speech_too_long';
@@ -444,8 +444,10 @@ export class AudioJobs {
       migrateAudioJobPlans(db);
       this.#retireLegacyJobs();
       this.#recoverJobs(Date.now());
+      // Let inventory reselect the current target before consuming an internal abort.
       this.#stopUncertainJobs(`j.owner IS NULL AND j.status IN ('queued', 'waiting', 'paused')
-        AND (j.retry_at IS NOT NULL OR j.uncertain_retry_attempt_id IS NOT NULL) AND NOT (${LEGACY_WHOLE_BOOK})`);
+        AND (j.retry_at IS NOT NULL OR j.uncertain_retry_attempt_id IS NOT NULL) AND NOT (${LEGACY_WHOLE_BOOK})
+        AND NOT (a.error IS 'canceled' AND j.inventory_abort_attempt_id IS a.id)`);
     });
     if (options.autoStart !== false) this.startScheduler();
   }
@@ -472,6 +474,9 @@ export class AudioJobs {
   #abort(id: string): void {
     const active = this.#active.get(id);
     if (!active) return;
+    if (this.#closed) {
+      try { this.#recordInventoryAbort(id, active.owner); } catch { /* Missing proof keeps the charge-safe stop. */ }
+    }
     active.controller.abort();
     this.#active.delete(id);
     try { this.#release(id, active.owner); } catch { /* The lease expires if SQLite is busy. */ }
@@ -1008,6 +1013,21 @@ export class AudioJobs {
       AND coalesce(automatic, 0) = 0 AND error IN ('reconciliation_required', 'redispatch_required')`).run(updatedAt);
   }
 
+  /** Pin the pending send before an internal abort. For an unmarked send, require
+   * cancellation to have finished strictly after the chapter lost its lease.
+   * A prior pause followed by a later jump must not authorize a resend. */
+  #recordInventoryAbort(id: string, owner: string | null): void {
+    if (!this.#hasAttemptHistory) return;
+    const evidence = owner === null
+      ? `j.status = 'superseded' AND j.error = 'inventory_obsolete' AND a.status = 'uncertain' AND a.error = 'canceled'
+        AND a.finished_at > round(unixepoch(j.finished_at, 'subsec') * 1000)`
+      : "j.status = 'running' AND a.status = 'pending'";
+    this.#db.prepare(`UPDATE audio_jobs AS j SET inventory_abort_attempt_id = a.id FROM managed_tts_attempts a
+      WHERE j.id = ? AND j.owner IS ? AND j.automatic = 1 AND j.chapter_start = j.chapter_end
+        AND j.inventory_clip_json IS NULL AND j.attempt_started = 1 AND j.attempt_work_key = j.dispatch_work_key
+        AND a.rowid = (${LATEST_JOB_DISPATCH}) AND a.book_id = j.book_id AND ${evidence}`).run(id, owner);
+  }
+
   #rememberUncertainRetry(id: string, manual = false): void {
     if (!this.#hasAttemptHistory) return;
     const column = manual ? 'manual_retry_attempt_id' : 'uncertain_retry_attempt_id';
@@ -1020,24 +1040,28 @@ export class AudioJobs {
   #stopUncertainJobs(condition: string, ...params: string[]): boolean {
     if (!this.#hasAttemptHistory) return false;
     const rows = this.#db.prepare(`SELECT j.id, j.uncertain_retry_attempt_id, j.attempt_started, j.retry_at, j.retry_count,
-      j.error AS job_error, a.id AS attempt_id, a.error FROM audio_jobs j JOIN managed_tts_attempts a
+      j.error AS job_error, j.inventory_abort_attempt_id, j.dispatch_work_key, a.work_key, a.id AS attempt_id, a.error
+      FROM audio_jobs j JOIN managed_tts_attempts a
       ON a.rowid = (${LATEST_JOB_DISPATCH})
       WHERE ${condition} AND a.status = 'uncertain' AND j.manual_retry_attempt_id IS NOT a.id`).all(...params);
     let stopped = false;
     for (const row of rows) {
       const { id, error, attempt_id, uncertain_retry_attempt_id } = row;
-      if (this.#options.retryUncertain === true && isRetryableUncertainty(error)) {
+      const interrupted = error === 'canceled' && row.inventory_abort_attempt_id === attempt_id &&
+        row.work_key === row.dispatch_work_key;
+      const retryCode = interrupted ? 'attempt_interrupted' : isRetryableUncertainty(error) ? error : null;
+      if (this.#options.retryUncertain === true && retryCode) {
         if (uncertain_retry_attempt_id === attempt_id) continue;
         // A crash can leave a dispatched attempt pending. Its lease may expire during a capacity wait,
         // after the original worker has gone away and before any retry has been authorized.
-        if (uncertain_retry_attempt_id === null && row.attempt_started === 0 && row.retry_at !== null
+        if (!interrupted && uncertain_retry_attempt_id === null && row.attempt_started === 0 && row.retry_at !== null
             && Number(row.retry_count) > 0 && row.job_error === error) {
           this.#rememberUncertainRetry(String(id));
           continue;
         }
         const job = this.#row(String(id));
         if (job && job.status !== 'paused') {
-          this.#retryFailure(job, error, { code: error, kind: 'retry', uncertain: true });
+          this.#retryFailure(job, retryCode, { code: retryCode, kind: 'retry', uncertain: true });
           stopped = true;
           continue;
         }
@@ -1091,9 +1115,10 @@ export class AudioJobs {
       AND inventory_clip_json IS ? AND NOT (${LEGACY_WHOLE_BOOK}) ORDER BY rowid DESC LIMIT 1`)
       .get(book_id, content_version, cast_revision_id, ordinal, ordinal, clip ? JSON.stringify(clip) : null) as JobRow | undefined;
     if (prior?.status === 'paused') return;
-    const reusable = prior && ['queued', 'waiting', 'superseded'].includes(prior.status) && this.#inventoryManifestCurrent(prior);
+    const reusable = prior && ['queued', 'waiting', 'superseded'].includes(prior.status) &&
+      this.#isCurrentInventoryJob(prior) && this.#inventoryManifestCurrent(prior);
     if (reusable && (prior.retry_at ?? 0) > now) {
-      this.#db.prepare("UPDATE audio_jobs SET status = 'waiting' WHERE id = ?").run(prior.id);
+      this.#db.prepare("UPDATE audio_jobs SET status = 'waiting', finished_at = NULL WHERE id = ?").run(prior.id);
       return;
     }
     try {
@@ -1104,7 +1129,10 @@ export class AudioJobs {
         return;
       }
       // Selection already reconciled recorded failures with the current manifest and physical inventory.
-      if (reusable) return prior.id;
+      if (reusable) {
+        if (prior.status === 'superseded' && prior.attempt_started && !clip) this.#recordInventoryAbort(prior.id, null);
+        return prior.id;
+      }
       return this.#create(admin, { book_id, selection: { kind: 'range', start: ordinal, end: ordinal } }, { automatic: true, clip }).id;
     } catch (error) {
       if (!(error instanceof AudioJobError || error instanceof BookCastError)) throw error;
@@ -1147,8 +1175,10 @@ export class AudioJobs {
           const released = withImmediateTransaction(this.#db, () => {
             const current = this.#row(id);
             if (current?.owner !== owner || current.status !== 'running') return false;
-            if (!this.#wanted(current, Boolean(current.attempt_started))) this.#obsolete(current);
-            else if (!current.attempt_started && shouldYield(true)) yieldChapter();
+            if (!this.#wanted(current, Boolean(current.attempt_started))) {
+              this.#recordInventoryAbort(id, owner);
+              this.#obsolete(current);
+            } else if (!current.attempt_started && shouldYield(true)) yieldChapter();
             else return false;
             return true;
           });
@@ -1612,7 +1642,7 @@ export class AudioJobs {
 
   #resetAttempt(id: string): void {
     this.#db.prepare(`UPDATE audio_jobs SET attempt_started = 0, attempt_work_key = NULL, dispatch_work_key = NULL,
-      manual_retry_attempt_id = NULL, uncertain_retry_attempt_id = NULL,
+      manual_retry_attempt_id = NULL, uncertain_retry_attempt_id = NULL, inventory_abort_attempt_id = NULL,
       wait_count = 0, retry_count = 0, error = NULL, retry_at = NULL, updated_at = ? WHERE id = ?`).run(new Date().toISOString(), id);
   }
 
@@ -2022,7 +2052,7 @@ export class AudioJobs {
     }
     this.#db.prepare(`UPDATE audio_jobs SET status = ?, error = ?, retry_at = ?, retry_count = retry_count + ?,
       wait_count = wait_count + ?, publication_retry_count = publication_retry_count + ?, updated_at = ?,
-      owner = NULL, lease_until = NULL WHERE id = ?`)
+      finished_at = NULL, owner = NULL, lease_until = NULL WHERE id = ?`)
       .run(status === 'paused' ? 'paused' : 'waiting', code, retryAt, Number(retry && !publication), Number(!retry), Number(publication),
         new Date().toISOString(), id);
   }
@@ -2041,7 +2071,7 @@ function migrateAudioJobPlans(db: DatabaseSync): void {
   };
   addColumns('audio_jobs', { worker_ordinal: 'INTEGER', workflow_version: 'INTEGER NOT NULL DEFAULT 1', diff_id: 'TEXT', attempt_work_key: 'TEXT',
     publication_retry_count: 'INTEGER NOT NULL DEFAULT 0', dispatch_work_key: 'TEXT', inventory_clip_json: 'TEXT',
-    manual_retry_attempt_id: 'TEXT', uncertain_retry_attempt_id: 'TEXT' });
+    manual_retry_attempt_id: 'TEXT', uncertain_retry_attempt_id: 'TEXT', inventory_abort_attempt_id: 'TEXT' });
   addColumns('audio_job_chapters', { key_version: 'INTEGER NOT NULL DEFAULT 1', plan_revision_id: 'TEXT', manifest_id: 'TEXT',
     format: 'TEXT', target_manifest_id: 'TEXT', plan_generation: 'INTEGER', regeneration_frozen: 'INTEGER NOT NULL DEFAULT 0' });
   addColumns('audio_job_segments', { voice_independent: 'INTEGER NOT NULL DEFAULT 0' });

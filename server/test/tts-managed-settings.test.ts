@@ -355,7 +355,7 @@ test("durable TTS accounts activate an already-created router and preserve cast 
         },
       });
       const config = settings.createAccount({ id: accountId, provider: "azure", label: "Native voice", local: false,
-        region: "eastus", api_key: key, max_parallel: 3, model_label: "Neural", allow_storage: true, background_reserve_chars: 50 });
+        region: "eastus", api_key: key, max_parallel: 3, model_label: "Neural", background_reserve_chars: 50 });
       assert.equal(config.credential_configured, true);
       assert.equal(config.enabled, true);
       assert.equal(config.background_reserve_chars, 50);

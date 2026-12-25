@@ -74,7 +74,7 @@ await once(upstream, 'listening');
 const base = `http://127.0.0.1:${upstream.address().port}`;
 const accounts = [['narrator', '温和旁白', 'public'], ['lead', '男声主选', 'group'],
   ['backup', '男声替补', 'group'], ['support', '清亮女声', 'public']].map(([id, label, visibility]) => ({
-  id, label, provider: 'qwen', local: true, allow_storage: true, base_url: `${base}/${id}`,
+  id, label, provider: 'qwen', local: true, base_url: `${base}/${id}`,
   voices: [{ id: `${id}-voice`, label, visibility, language: 'zh-CN', gender: 'unknown', provider_voice_id: `internal-${id}` }],
 }));
 const { server, db } = createApp({ PBS_DB_PATH: join(directory, 'books.sqlite'), PBS_DEMO_MODE: '1',

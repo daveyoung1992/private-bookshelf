@@ -32,7 +32,7 @@ const app = await startTestServer({ PBS_CORS_ORIGINS: shelf.origin, [['PBS_ADMIN
   PBS_AUDIO_MIN_FREE_BYTES: '0', PBS_AUDIO_MAX_BYTES: '16777216',
   PBS_AI_ACCOUNTS: JSON.stringify([{id:'ai', label:'示例分析',local:true,base_url:upstream,models:[{id:'model',label:'Mock',structured:true}]}]),
   TTS_FIXTURE_KEY: randomUUID(), PBS_TTS_ACCOUNTS: JSON.stringify([{id:'fish',label:'示例合成',provider:'fish',local:false,
-    api_key_env:'TTS_FIXTURE_KEY',allow_storage:true,voices:['旁白声','清风','新声'].map((label,index)=>({id:'voice'+index,label,language:'zh-CN',gender:'neutral',provider_voice_id:'fixture'+index}))}]) });
+    api_key_env:'TTS_FIXTURE_KEY',voices:['旁白声','清风','新声'].map((label,index)=>({id:'voice'+index,label,language:'zh-CN',gender:'neutral',provider_voice_id:'fixture'+index}))}]) });
 const browser = await launchBrowser();
 const page = await browser.newPage({viewport:{width:390,height:844},hasTouch:true,locale:'zh-CN'});
 const errors=[];

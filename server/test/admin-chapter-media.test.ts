@@ -36,7 +36,7 @@ async function fixture(t: TestContext) {
   const admin = findUserByUsername(db, 'admin')!;
   const settingsEnv = { PBS_TTS_ACCOUNTS: JSON.stringify([
     { id: 'local', label: 'Local', provider: 'qwen', local: true, base_url: 'http://localhost:1234',
-      allow_storage: true, voices: [voice('reader'), voice('actor')] },
+      voices: [voice('reader'), voice('actor')] },
   ]) };
   const open = () => {
     const ai = new AiJobs(db, {
@@ -241,7 +241,7 @@ test('HTTP chapter DELETE rejects a live reference and stale confirmation, then 
   const app = await startTestServer({ [['PBS_ADMIN', 'PASS' + 'WORD'].join('_')]: passphrase,
     PBS_AUDIO_MAX_BYTES: '32000000', PBS_AUDIO_MIN_FREE_BYTES: '0',
     PBS_TTS_ACCOUNTS: JSON.stringify([{ id: 'local', label: 'Local', provider: 'qwen', local: true,
-      base_url: 'http://localhost:1234', allow_storage: true, voices: [voice('reader')] }]),
+      base_url: 'http://localhost:1234', voices: [voice('reader')] }]),
   });
   const { db, bookCast } = app;
   const ai = new AiJobs(db, {

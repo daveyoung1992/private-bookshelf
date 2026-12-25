@@ -14,7 +14,6 @@ import { AdminTitle } from './AdminUi';
 type Props = { api: PrivateBookshelfApi; books: AdminBook[]; initialBookId?: string; jobId?: string };
 type Job = AudioJob | ReadingPlanAnalysisJob;
 const poll = (job: Job) => ['queued', 'running', 'waiting', 'waiting_quota'].includes(job.status);
-const uncertainErrors = ['timeout', 'unavailable', 'invalid_output', 'attempt_interrupted', 'usage_unknown', 'unknown_usage', 'uncertain', 'delivery_unknown'];
 
 export function audioJobName(job: AudioJob) {
   if (job.selection?.kind === 'recordings') return '角色重录';
@@ -57,7 +56,6 @@ function AudioDetail({ api, book, job, disabled, refresh }: {
 }) {
   const { current: range, source, range: rangeLabel, labels, sparse } = useAudioRange(api, book, job);
   const status = job.error === 'cast_superseded' ? 'superseded' : job.status;
-  const uncertain = status === 'failed' && uncertainErrors.includes(job.error ?? '');
   const { chapters_completed, chapters_total, segments_completed, segments_total } = job.progress;
   const replacement = job.replacement;
   const segments = replacement?.completed_segments ?? segments_completed;
@@ -67,7 +65,7 @@ function AudioDetail({ api, book, job, disabled, refresh }: {
   const live = job.current;
   return <TaskDetail name={audioJobName(job)} title={book?.title ?? '书籍已不可用'} kind='语音' status={status}
     progress={{ completed: chapters_completed, total: chapters_total }} range={rangeLabel} reason={taskReason(job.error, true)}
-    retryAt={job.retry_at} uncertain={uncertain} disabled={disabled} refresh={refresh}
+    retryAt={job.retry_at} disabled={disabled} refresh={refresh}
     note={!range ? '原章节已不可用，仅可查看任务记录。' : live ? `${live.live ? '正在合成' : '等待中'} ${roleName ?? ''} · ${live.chapter_title}` : undefined}
     actions={range && status !== 'superseded' ? job.actions : []} act={(action) => api.adminAudioJobAction(job.id, action)}
     source={range && <>

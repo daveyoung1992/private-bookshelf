@@ -172,7 +172,7 @@ export async function routeAdminTtsBook(
     return;
   }
   if (action === 'cast' && parts.length === 4 && parts[3] === 'regenerate' && method === 'POST') {
-    if (!ctx.castAudio || !ttsSettings.listRoutingAccounts().some(({ enabled, allowStorage }) => enabled && allowStorage)) {
+    if (!ctx.castAudio || !ttsSettings.listRoutingAccounts().some(({ enabled }) => enabled)) {
       throw new AudioJobError('storage_disabled', 503);
     }
     const result = ctx.bookCast.regenerate(id, objectBody(ctx));

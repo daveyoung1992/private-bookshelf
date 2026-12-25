@@ -41,7 +41,7 @@ test('retry time distinguishes scheduled, due and paused retries', () => {
 
 test('reasons present a safe explanation for unrecognized service responses', () => {
   expect(taskReason('provider/private/key', true)).not.toContain('provider');
-  expect(taskReason('unknown_usage', true)).toMatch(/避免重复扣费/);
+  expect(taskReason('unknown_usage', true)).toMatch(/未能确认请求结果/);
   expect(taskReason('capacity', true)).not.toMatch(/并发|派发/);
   expect(taskReason('toString')).toMatch(/核对/);
 });

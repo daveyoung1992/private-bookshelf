@@ -115,7 +115,7 @@ export async function playbackFixture(t: Pick<TestContext, 'after'>, options: {
     PBS_AUDIO_MIN_FREE_BYTES: '0',
     PBS_AI_ACCOUNTS: JSON.stringify([{ id: 'ai', label: 'Test', base_url: `${base}/v1`, local: true,
       models: [{ id: 'model', label: 'Test', structured: true }] }]),
-    PBS_TTS_ACCOUNTS: JSON.stringify([{ id: 'tts', label: 'Test', base_url: base, local: true, provider: 'qwen', allow_storage: true, max_parallel: options.missingSentences || options.parallelRefill ? 2 : 1,
+    PBS_TTS_ACCOUNTS: JSON.stringify([{ id: 'tts', label: 'Test', base_url: base, local: true, provider: 'qwen', max_parallel: options.missingSentences || options.parallelRefill ? 2 : 1,
       voices: [
         { id: 'narrator', label: 'Narrator', gender: 'neutral', language: 'zh-CN', provider_voice_id: 'fixture' },
         ...(options.browser ? [{ id: 'character', label: characterName, gender: 'neutral', language: 'zh-CN',

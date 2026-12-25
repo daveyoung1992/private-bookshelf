@@ -40,7 +40,7 @@ function fixture(t: TestContext) {
   }) };
   const ai = { getCastAnalysis: () => analysis };
   const settings = new ManagedTtsSettings(db, { PBS_TTS_ACCOUNTS: JSON.stringify([{ id: 'local', label: 'Local',
-    provider: 'qwen', local: true, base_url: 'http://localhost:1234', allow_storage: true,
+    provider: 'qwen', local: true, base_url: 'http://localhost:1234',
     voices: ['reader', 'actor', 'new', 'guest'].map(id => ({ id, label: id, language: 'zh-CN', gender: 'neutral', provider_voice_id: id })),
   }]) });
   const directory = mkdtempSync(join(tmpdir(), 'pbs-role-audio-'));
@@ -306,7 +306,7 @@ test('admin HTTP binding and sparse regeneration use one billed request and no n
     PBS_AI_ACCOUNTS: JSON.stringify([{ id: 'ai', label: 'Fixture', local: true, base_url: aiHost,
       models: [{ id: 'model', label: 'Mock', structured: true }] }]),
     TTS_FIXTURE_KEY: randomUUID(), PBS_TTS_ACCOUNTS: JSON.stringify([{ id: 'fish', label: 'Fish', provider: 'fish',
-      local: false, api_key_env: 'TTS_FIXTURE_KEY', allow_storage: true, voices: ['reader', 'actor', 'new'].map(id => ({
+      local: false, api_key_env: 'TTS_FIXTURE_KEY', voices: ['reader', 'actor', 'new'].map(id => ({
         id, label: id, language: 'zh-CN', gender: 'neutral', provider_voice_id: id })) }]),
   });
   t.after(() => app.close());

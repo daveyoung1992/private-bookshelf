@@ -92,7 +92,7 @@ test('an annotation migrates only its occurrence, reuses old audio, previews fre
     PBS_AI_ACCOUNTS: JSON.stringify([{ id: 'ai', label: 'Local AI', base_url: `${baseUrl}/v1`, local: true,
       models: [{ id: 'model', label: 'Local model', structured: true }] }]),
     PBS_TTS_ACCOUNTS: JSON.stringify([{ id: 'tts', label: 'Local TTS', base_url: baseUrl, local: true,
-      provider: 'qwen', allow_storage: true, max_parallel: 2, voices: [
+      provider: 'qwen', max_parallel: 2, voices: [
         { id: 'narrator', label: 'Narrator', gender: 'neutral', language: 'zh-CN', provider_voice_id: 'narrator' },
         { id: 'actor', label: 'Actor', gender: 'neutral', language: 'zh-CN', provider_voice_id: 'actor' },
       ] }]),
@@ -387,7 +387,7 @@ test('legacy shared audio without a manifest is registered once and survives res
     PBS_AI_ACCOUNTS: JSON.stringify([{ id: 'ai', label: 'Local AI', base_url: `${baseUrl}/v1`, local: true,
       models: [{ id: 'model', label: 'Local model', structured: true }] }]),
     PBS_TTS_ACCOUNTS: JSON.stringify([{ id: 'tts', label: 'Local TTS', base_url: baseUrl, local: true,
-      provider: 'qwen', allow_storage: true,
+      provider: 'qwen',
       voices: [{ id: 'narrator', label: 'Narrator', gender: 'neutral', language: 'zh-CN', provider_voice_id: 'narrator' }] }]),
   };
   const opened: TestApp[] = [];

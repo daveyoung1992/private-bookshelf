@@ -340,7 +340,6 @@ test('book cast can retain the last actual voice or wait for it instead of switc
 
 test('a waiting foreground cast gets the released account before the next background job', { timeout: 2000 }, async (t) => {
   const f = fixture(t);
-  for (const account of f.accounts.values()) account.allowStorage = true;
   const provider = deferred();
   const job = { ...request, castAssigned: true, background: true, requireStorage: true, preferredVoiceId: 'voice-a', keepVoice: true };
   const foreground = { ...job, background: false };
@@ -369,7 +368,6 @@ test('a waiting foreground cast gets the released account before the next backgr
 
 test('canceling foreground waiters releases their account claims independently without billing', { timeout: 2000 }, async (t) => {
   const f = fixture(t, ['a']);
-  f.accounts.get('a')!.allowStorage = true;
   const provider = deferred();
   const job = { ...request, castAssigned: true, background: true, requireStorage: true };
   const router = f.makeRouter(async () => { await provider.waiting; return audio; });
@@ -429,7 +427,6 @@ test('busy accounts blocked by quota or cooldown do not trigger a foreground wai
   const f = fixture(t);
   const [a, b] = [...f.accounts.values()];
   b.maxConcurrency = 2;
-  a.allowStorage = b.allowStorage = true;
   const provider = deferred();
   const router = f.makeRouter(async (_account, input) => {
     if (input.text === '冷却') throw new TtsProviderError('rate_limit');
@@ -455,7 +452,6 @@ test('cast capacity timeout is bounded, clears the queue and creates no attempt'
   let now = performance.now();
   t.mock.method(performance, 'now', () => now);
   const f = fixture(t, ['a']);
-  f.accounts.get('a')!.allowStorage = true;
   const provider = deferred();
   const job = { ...request, castAssigned: true, background: true, requireStorage: true };
   const router = f.makeRouter(async () => { await provider.waiting; return audio; });
@@ -493,42 +489,41 @@ test('foreground fallback does not enter a capacity wait after a provider was ca
   }
 });
 
-test('storage permission respects format, book access and the selected voice in a group', async (t) => {
+test('shared synthesis respects format, book access and the selected voice in a group', async (t) => {
   const f = fixture(t);
   const router = f.makeRouter();
   const voice = { ...request, voiceId: 'voice-a', requireStorage: true };
   const job = { ...request, castAssigned: true, background: true, requireStorage: true };
-  f.accounts.get('a')!.allowStorage = false;
-  await assert.rejects(router.speak(voice), errorCode('voice_storage_disabled'));
-  await assert.rejects(router.speak(job), errorCode('voice_storage_disabled'));
   await assert.rejects(router.speak({ ...voice, format: 'another-format' }), errorCode('unsupported_format'));
   f.grants.delete('a');
   await assert.rejects(router.speak(voice), errorCode('no_candidate'));
   f.grants.add('a');
   f.accounts.get('a')!.enabled = false;
   await assert.rejects(router.speak(voice), errorCode('no_candidate'));
-  f.accounts.get('a')!.enabled = true;
+  f.grants.delete('b');
+  await assert.rejects(router.speak(job), errorCode('no_candidate'));
   assert.deepEqual(f.calls, []);
   assert.deepEqual(router.listUsage().attempts, []);
 
-  f.accounts.get('b')!.allowStorage = true;
+  f.grants.add('b');
   const preferred = { ...job, preferredVoiceId: 'voice-a' };
   assert.equal((await router.speak(preferred)).actualVoiceId, 'voice-b');
-  await assert.rejects(router.speak({ ...preferred, keepVoice: true }), errorCode('voice_storage_disabled'));
+  await assert.rejects(router.speak({ ...preferred, keepVoice: true }), errorCode('no_candidate'));
   f.group.routing = 'manual';
   f.group.manualVoiceId = 'voice-a';
-  await assert.rejects(router.speak(job), errorCode('voice_storage_disabled'));
+  await assert.rejects(router.speak(job), errorCode('no_candidate'));
   assert.deepEqual(f.calls, ['voice-b']);
+  f.accounts.get('a')!.enabled = true;
   const live = await router.speak({ ...request, castAssigned: true });
   assert.equal(live.actualVoiceId, 'voice-a');
-  assert.equal(live.storageAllowed, false);
+  assert.equal(live.storageAllowed, true);
 });
 
-test('a storage-enabled candidate remains eligible for a retry after quota or concurrency clears', async (t) => {
+test('a granted candidate remains eligible for a retry after quota or concurrency clears', async (t) => {
   const f = fixture(t);
   const { accounts, clock } = f;
+  f.grants.delete('a');
   const account = accounts.get('b')!;
-  account.allowStorage = true;
   snapshot(account, tempDirectory(t), { as_of: stamp(START - 1000), windows: [
     { period: '5h', unit: 'characters', exhausted: true, reset_at: stamp(START + 1000) },
   ] });
@@ -542,20 +537,20 @@ test('a storage-enabled candidate remains eligible for a retry after quota or co
   try {
     await assert.rejects(router.speak({ ...job, preview: true }), errorCode('capacity'));
     assert.equal(router.canReplacePinnedVoice(job, 'voice-b', new ManagedTtsRoutingError('capacity')), false);
-    const denied = new ManagedTtsRoutingError('voice_storage_disabled');
-    assert.equal(router.canReplacePinnedVoice(job, 'voice-a', denied), true);
+    const denied = new ManagedTtsRoutingError('no_candidate');
+    assert.equal(router.canReplacePinnedVoice(job, 'voice-a', denied), false);
     await assert.rejects(router.speak({ ...job, excludedVoiceId: 'voice-a', preview: true }), errorCode('capacity'));
   } finally {
     provider.resolve();
     await active;
   }
+  assert.equal(router.canReplacePinnedVoice(job, 'voice-a', new ManagedTtsRoutingError('no_candidate')), true);
   assert.equal((await router.speak({ ...job, excludedVoiceId: 'voice-a' })).actualVoiceId, 'voice-b');
   assert.deepEqual(f.calls, ['voice-b', 'voice-b']);
 });
 
 test('chapter rebuild requires a known rejection and an eligible substitute; concurrency and uncertain billing do not trigger it', async (t) => {
   const f = fixture(t);
-  for (const account of f.accounts.values()) account.allowStorage = true;
   const job = { ...request, background: true, requireStorage: true, castAssigned: true };
   const speaking = deferred();
   const router = f.makeRouter(async () => { await speaking.waiting; return audio; });
@@ -1171,7 +1166,6 @@ test('candidate size and same-unit quota are evaluated per voice even on the sam
 
 test('a confirmed pronunciation rejection is terminal and leaves no account hold', async (t) => {
   const f = fixture(t);
-  for (const account of f.accounts.values()) account.allowStorage = true;
   const router = f.makeRouter(async () => { throw new TtsProviderError('pronunciation_unsupported'); });
   const job = { ...request, castAssigned: true, background: true, requireStorage: true, workKey: 'reading' };
   await assert.rejects(router.speak(job), (error) => {
@@ -1189,7 +1183,6 @@ test('shared work restores unsent reservations, then recovers expired dispatch a
   const f = fixture(t, ['a'], path);
   const otherDb = new DatabaseSync(path);
   t.after(() => otherDb.close());
-  f.accounts.get('a')!.allowStorage = true;
   const provider = deferred();
   const router = f.makeRouter(async () => { await provider.waiting; return audio; });
   const other = f.makeRouter(undefined, otherDb);
@@ -1230,7 +1223,6 @@ test('shared work restores unsent reservations, then recovers expired dispatch a
 
 test('upgrade releases blocked work without touching a live reservation or a committed object', async (t) => {
   const f = fixture(t, ['a']);
-  f.accounts.get('a')!.allowStorage = true;
   f.db.exec(`CREATE TABLE tts_plan_work (
     work_key TEXT PRIMARY KEY, book_id TEXT, manifest_id TEXT, attempt_id TEXT, job_id TEXT, retry_job_id TEXT,
     state TEXT, committed_hash TEXT, updated_at INTEGER);
@@ -1249,7 +1241,6 @@ test('upgrade releases blocked work without touching a live reservation or a com
 
 test('foreground uncertainty preserves the attempt and cooldown but releases the work key', async (t) => {
   const f = fixture(t, ['a']);
-  f.accounts.get('a')!.allowStorage = true;
   const router = f.makeRouter(async () => { throw new TtsProviderError('unavailable', { uncertain: true }); });
   const free = { ...request, workKey: 'free' };
   await assert.rejects(router.speak(free), providerCode('unavailable'));
@@ -1263,7 +1254,6 @@ test('foreground uncertainty preserves the attempt and cooldown but releases the
 
 test('a failed commit preserves usage and allows a new attempt without accepting stale commits', async (t) => {
   const f = fixture(t, ['a']);
-  f.accounts.get('a')!.allowStorage = true;
   const router = f.makeRouter();
   const work = { ...request, workKey: 'shared' };
   const { attemptId } = await router.speak(work);
@@ -1311,7 +1301,6 @@ test('rotate follows order, weight interleaves configured shares, and fast uses 
 
 test('R1 dispatch budget persists by background job and work key, never resets on failed publication, and resets after a valid commit', async (t) => {
   const f = fixture(t, ['a']);
-  f.accounts.get('a')!.allowStorage = true;
   let success = true;
   const router = f.makeRouter(async () => {
     if (!success) throw new TtsProviderError('invalid_input');
@@ -1416,7 +1405,6 @@ test('R2 reports rate-limit recovery and the earliest candidate wake time', asyn
 
 test('U1 usage queries are strictly read-only for reservations, plan work and quota holds', async (t) => {
   const f = fixture(t, ['a']);
-  f.accounts.get('a')!.allowStorage = true;
   const provider = deferred();
   const router = f.makeRouter(async () => { await provider.waiting; return audio; });
   const job = { ...request, voiceId: 'voice-a', background: true, requireStorage: true, jobId: 'job', workKey: 'pending-work' };
@@ -1442,7 +1430,6 @@ test('U1 usage queries are strictly read-only for reservations, plan work and qu
 
 test('U4 records source and budget attribution for immediate, background and preview calls with filters', async (t) => {
   const f = fixture(t, ['a']);
-  f.accounts.get('a')!.allowStorage = true;
   f.accounts.get('a')!.maxConcurrency = 2;
   const router = f.makeRouter();
   await router.speak({ ...request, voiceId: 'voice-a' });
@@ -1462,37 +1449,33 @@ test('U4 records source and budget attribution for immediate, background and pre
   }
 });
 
-test('canStore and in-flight storage revocation prevent publishing while retaining real usage', async (t) => {
+test('revoking a book grant during synthesis prevents publishing while retaining real usage', async (t) => {
   const f = fixture(t, ['a']);
-  const account = f.accounts.get('a')!;
   const router = f.makeRouter(async () => {
-    account.allowStorage = false;
+    f.grants.delete('a');
     return audio;
   });
-  assert.equal(router.canStore('book', 'a'), false);
-  account.allowStorage = true;
   assert.equal(router.canStore('book', 'a'), true);
   assert.equal(router.canStore('missing', 'a'), false);
   await assert.rejects(router.speak({ ...request, voiceId: 'voice-a', background: true, requireStorage: true,
-    jobId: 'job', workKey: 'revoked-during-call' }), errorCode('voice_storage_disabled'));
+    jobId: 'job', workKey: 'revoked-during-call' }), errorCode('no_candidate'));
+  assert.equal(router.canStore('book', 'a'), false);
   assert.equal(f.calls.length, 1);
   const usage = router.listUsage();
   assert.equal(usage.attempts[0].status, 'succeeded');
   assert.equal(getTtsPlanWork(f.db, 'revoked-during-call')?.state, 'ready');
 
   const g = fixture(t, ['a']);
-  g.accounts.get('a')!.allowStorage = true;
-  const live = g.makeRouter(async () => { g.accounts.get('a')!.allowStorage = false; return audio; });
+  const live = g.makeRouter(async () => { g.accounts.get('a')!.enabled = false; return audio; });
   const result = await live.speak({ ...request, voiceId: 'voice-a' });
   assert.equal(result.storageAllowed, false);
 
   const h = fixture(t, ['a']);
-  h.accounts.get('a')!.allowStorage = true;
   const preflight = h.makeRouter();
   await assert.rejects(preflight.speak({ ...request, voiceId: 'voice-a', background: true, requireStorage: true,
     jobId: 'job', workKey: 'revoked-before-send', beforeAttempt() {
-      h.accounts.get('a')!.allowStorage = false;
-    } }), errorCode('voice_storage_disabled'));
+      h.grants.delete('a');
+    } }), errorCode('no_candidate'));
   assert.equal(h.calls.length, 0);
   assert.deepEqual(preflight.listUsage().attempts, []);
 });
@@ -1593,7 +1576,6 @@ test('retryUncertain moves an uncertain timeout to the next group member instead
 
 test('background yields its worker within a second without starting or advancing work', { timeout: 2000 }, async (t) => {
   const f = fixture(t, ['a']);
-  f.accounts.get('a')!.allowStorage = true;
   const gate = deferred();
   const router = f.makeRouter(async () => { await gate.waiting; return audio; });
   const active = router.speak(request);
