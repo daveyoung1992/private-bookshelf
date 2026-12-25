@@ -36,7 +36,8 @@
 `brief_updated_at` 在 `ready` 時為生成完成時間，在 `pending`/`failed` 時為狀態
 更新時間（不是已生成時間），`not_triggered` 時為 `null`。簡介只由管理員明確
 觸發、且分析全部章節完成後產出，本接口不觸發產出，部分分析時一律降級。
-未 ready 時 `tier`/`identity`/`intro` 為 `null`，關係邊為「同章对白」共現
+同版重生成 `pending`/`failed` 時仍回上一份簡介，成功後才替換；無上一份
+簡介且未 ready 時 `tier`/`identity`/`intro` 為 `null`，關係邊為「同章对白」共現
 fallback；ready 時只回語義關係邊（全本無語義邊、或章節視圖子集為空時回共現 fallback），
 兩者不混列。人物 `id` 為公開人物 id，與臨時換聲共用，不回內部角色 id。
 `voice_id` 只暴露公開目錄 id，隱藏群組目標回 `null` 且 `has_voice` 為 `true`。

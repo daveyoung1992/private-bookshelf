@@ -211,8 +211,9 @@ test('pending brief resumes after restart and stale generations cannot overwrite
     CREATE TABLE chapters (id TEXT PRIMARY KEY, book_id TEXT, ordinal INTEGER);
     INSERT INTO books VALUES ('b1', '虛構書', '佚名', '', 'hash1', 1);
     INSERT INTO chapters VALUES ('c1', 'b1', 1), ('c2', 'b1', 2);`);
+  let revisionId = 'rev1';
   const aiJobs = {
-    getPublishedRevision: () => ({ id: 'rev1', read: () => candidate,
+    getPublishedRevision: () => ({ id: revisionId, read: () => candidate,
       complete: true, completedChapters: 2, totalChapters: 2 }),
   } as unknown as AiJobs;
   const settings = { getDefault: () => null, resolveModel: () => null };
@@ -221,9 +222,8 @@ test('pending brief resumes after restart and stale generations cannot overwrite
     characters: [{ character_id: 'shen', tier: 'main', identity }], relations: [],
   });
 
-  // First attempt hangs (simulating a crash mid-generation); a forced rerun
-  // bumps the generation, and the hung attempt finishing later must not
-  // overwrite the newer result.
+  // Repeat triggers merge into the same-revision pending task: a second
+  // forced click while the first attempt is in flight sends nothing more.
   let release!: (value: unknown) => void;
   const hung = new Promise<unknown>((resolve) => { release = resolve; });
   let calls = 0;
@@ -236,13 +236,33 @@ test('pending brief resumes after restart and stale generations cannot overwrite
   assert.equal(inFlight.status, 'pending');
   assert.ok(inFlight.updatedAt);
   assert.equal(briefs.ensureByBookId('b1', true), true);
-  release(output('舊結果'));
+  assert.equal(briefs.ensureByBookId('b1', true), true);
+  release(output('第一結果'));
   await briefs.idle();
-  assert.equal(briefs.get(book).brief?.characters[0]?.identity, '新結果');
-  briefs.close();
+  assert.equal(calls, 1);
+  assert.equal(briefs.get(book).brief?.characters[0]?.identity, '第一結果');
 
-  // A pending row left in the database is resumed by a fresh instance.
-  db.prepare("UPDATE book_character_briefs SET status = 'pending', brief_json = NULL").run();
+  // A new revision supersedes: the hung old attempt finishing later must
+  // not overwrite the newer generation's result.
+  let releaseOld!: (value: unknown) => void;
+  const hungOld = new Promise<unknown>((resolve) => { releaseOld = resolve; });
+  const superseding = new CharacterBriefs(db, aiJobs, settings, async () => {
+    calls += 1;
+    return calls === 2 ? hungOld : output('新版結果');
+  });
+  assert.equal(superseding.ensureByBookId('b1', true), true);
+  revisionId = 'rev2';
+  assert.equal(superseding.ensureByBookId('b1', true), true);
+  releaseOld(output('舊版結果'));
+  await superseding.idle();
+  assert.equal(superseding.get(book).brief?.characters[0]?.identity, '新版結果');
+  superseding.close();
+  briefs.close();
+  revisionId = 'rev1';
+
+  // A pending row proven unsent is resumed by a fresh instance.
+  db.prepare(`UPDATE book_character_briefs
+    SET status = 'pending', brief_json = NULL, revision_id = 'rev1', send_state = 'unsent'`).run();
   let recoverCalls = 0;
   const restarted = new CharacterBriefs(db, aiJobs, settings, async () => {
     recoverCalls += 1;
@@ -260,6 +280,91 @@ test('pending brief resumes after restart and stale generations cannot overwrite
   await restarted.idle();
   assert.equal(restarted.get(book).brief?.characters[0]?.identity, '恢復結果');
   restarted.close();
+  db.close();
+});
+
+function briefFixture() {
+  const db = new DatabaseSync(':memory:');
+  db.exec(`CREATE TABLE books (id TEXT PRIMARY KEY, title TEXT, author TEXT, summary TEXT,
+    content_hash TEXT, content_version INTEGER);
+    CREATE TABLE chapters (id TEXT PRIMARY KEY, book_id TEXT, ordinal INTEGER);
+    INSERT INTO books VALUES ('b1', '虛構書', '佚名', '', 'hash1', 1);
+    INSERT INTO chapters VALUES ('c1', 'b1', 1), ('c2', 'b1', 2);`);
+  const aiJobs = {
+    getPublishedRevision: () => ({ id: 'rev1', read: () => candidate,
+      complete: true, completedChapters: 2, totalChapters: 2 }),
+  } as unknown as AiJobs;
+  const settings = { getDefault: () => null, resolveModel: () => null };
+  const book = { id: 'b1', contentHash: 'hash1', contentVersion: 1 } as Book;
+  const output = (identity: string) => ({
+    characters: [{ character_id: 'shen', tier: 'main', identity }], relations: [],
+  });
+  return { db, aiJobs, settings, book, output };
+}
+
+test('a maybe-sent pending brief is failed as result_unknown on recovery, never resent', async () => {
+  const { db, aiJobs, settings, book, output } = briefFixture();
+  // First process: the request leaves (marker persisted) and then hangs,
+  // simulating a crash after sending but before the result is stored.
+  let sends = 0;
+  const crashed = new CharacterBriefs(db, aiJobs, settings, async () => {
+    sends += 1;
+    return new Promise<unknown>(() => undefined);
+  });
+  assert.equal(crashed.ensureByBookId('b1', true), true);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(sends, 1);
+  const marked = db.prepare('SELECT status, send_state FROM book_character_briefs').get() as
+    { status: string; send_state: string };
+  assert.deepEqual([marked.status, marked.send_state], ['pending', 'maybe_sent']);
+  crashed.close();
+
+  // Restart: recovery must not send a second request for the same brief.
+  const restarted = new CharacterBriefs(db, aiJobs, settings, async () => {
+    sends += 1;
+    return output('重試結果');
+  });
+  assert.equal(restarted.recover(), 0);
+  await restarted.idle();
+  assert.equal(sends, 1);
+  const row = db.prepare('SELECT status, error FROM book_character_briefs').get() as
+    { status: string; error: string };
+  assert.deepEqual([row.status, row.error], ['failed', 'result_unknown']);
+  assert.equal(restarted.get(book).status, 'failed');
+
+  // An explicit admin retry is a new decision and may send again.
+  assert.equal(restarted.ensureByBookId('b1', true), true);
+  await restarted.idle();
+  assert.equal(sends, 2);
+  assert.equal(restarted.get(book).brief?.characters[0]?.identity, '重試結果');
+  restarted.close();
+  db.close();
+});
+
+test('failed regeneration keeps serving the previous brief', async () => {
+  const { db, aiJobs, settings, book, output } = briefFixture();
+  const briefs = new CharacterBriefs(db, aiJobs, settings, async () => output('原簡介'));
+  assert.equal(briefs.ensureByBookId('b1', true), true);
+  await briefs.idle();
+  assert.equal(briefs.get(book).brief?.characters[0]?.identity, '原簡介');
+  briefs.close();
+
+  let release!: () => void;
+  const failing = new CharacterBriefs(db, aiJobs, settings, async () => {
+    await new Promise<void>((resolve) => { release = resolve; });
+    throw new Error('model_unavailable');
+  });
+  assert.equal(failing.ensureByBookId('b1', true), true);
+  // While the rerun is pending, readers still get the previous brief.
+  const pending = failing.get(book);
+  assert.equal(pending.status, 'pending');
+  assert.equal(pending.brief?.characters[0]?.identity, '原簡介');
+  release();
+  await failing.idle();
+  const failed = failing.get(book);
+  assert.equal(failed.status, 'failed');
+  assert.equal(failed.brief?.characters[0]?.identity, '原簡介');
+  failing.close();
   db.close();
 });
 
@@ -397,6 +502,60 @@ test('a cooling model is not sent to', async () => {
     const row = db.prepare('SELECT status, error FROM book_character_briefs').get() as
       { status: string; error: string };
     assert.deepEqual([row.status, row.error], ['failed', 'model_unavailable']);
+    briefs.close();
+  } finally {
+    globalThis.fetch = originalFetch;
+    db.close();
+  }
+});
+
+test('double trigger while waiting for the account slot sends once', async () => {
+  const { db, aiJobs, settings, book } = modelFixture('double-acct', () => true);
+  let fetches = 0;
+  const originalFetch = globalThis.fetch;
+  const originalInterval = process.env.PBS_AI_MIN_START_INTERVAL_MS;
+  process.env.PBS_AI_MIN_START_INTERVAL_MS = '0';
+  globalThis.fetch = async () => {
+    fetches += 1;
+    return providerResponse(JSON.stringify({
+      characters: [{ character_id: 'shen', tier: 'main', identity: '醫館學徒' }], relations: [],
+    }));
+  };
+  try {
+    deferAiAccount('double-acct', Date.now() + 180);
+    const briefs = new CharacterBriefs(db, aiJobs, settings);
+    assert.equal(briefs.ensureByBookId('b1', true), true);
+    assert.equal(briefs.ensureByBookId('b1', true), true);
+    assert.equal(briefs.ensureByBookId('b1', true), true);
+    await briefs.idle();
+    assert.equal(fetches, 1);
+    assert.equal(briefs.get(book).status, 'ready');
+    briefs.close();
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (originalInterval === undefined) delete process.env.PBS_AI_MIN_START_INTERVAL_MS;
+    else process.env.PBS_AI_MIN_START_INTERVAL_MS = originalInterval;
+    db.close();
+  }
+});
+
+test('a superseded generation waiting for the slot sends nothing', async () => {
+  const { db, aiJobs, settings } = modelFixture('stale-acct', () => true);
+  let fetches = 0;
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => { fetches += 1; return providerResponse('{}'); };
+  try {
+    deferAiAccount('stale-acct', Date.now() + 180);
+    const briefs = new CharacterBriefs(db, aiJobs, settings);
+    assert.equal(briefs.ensureByBookId('b1', true), true);
+    // A newer enqueue (generation bump) wins while this attempt waits;
+    // the stale attempt must refuse at send time, not fetch.
+    db.prepare('UPDATE book_character_briefs SET generation = generation + 1').run();
+    await briefs.idle();
+    assert.equal(fetches, 0);
+    const row = db.prepare('SELECT status, send_state FROM book_character_briefs').get() as
+      { status: string; send_state: string };
+    assert.deepEqual([row.status, row.send_state], ['pending', 'unsent']);
     briefs.close();
   } finally {
     globalThis.fetch = originalFetch;

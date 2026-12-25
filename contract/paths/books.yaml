@@ -122,7 +122,9 @@
       分析未全部完成、尚不可產出；brief_updated_at 在 ready 時為生成完成時間，
       pending/failed 時為狀態更新時間（不是已生成時間），not_triggered 時為 null。
       簡介只由管理員明確觸發且分析全部完成後產出，本接口不觸發產出。
-      未 ready 時 tier、identity、intro 為 null，關係邊為「同章对白」無向共現
+      同版重生成 pending/failed 時仍回上一份簡介（tier/identity/intro 與
+      語義邊照舊），成功後才替換；無上一份簡介且未 ready 時 tier、identity、
+      intro 為 null，關係邊為「同章对白」無向共現
       fallback，僅表示兩人各自在同一章有對白，不推斷語義關係；語義邊與共現邊
       不混列，ready 時只回語義邊；ready 但全本無語義邊、或章節視圖取兩端均在
       名單內的子集為空時，回共現 fallback。

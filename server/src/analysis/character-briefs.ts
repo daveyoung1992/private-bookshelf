@@ -47,6 +47,11 @@ type BriefRow = {
   revision_id: string; status: BriefStatus; brief_json: string | null;
   error: string | null; updated_at: string;
   generation: number; input_completed: number | null;
+  /** 'unsent' = definitely not sent yet (safe to resume after a restart);
+   *  'maybe_sent' = persisted immediately before the provider request, so
+   *  a crash after that point has an unknown outcome and must not resend.
+   *  NULL on terminal rows and on rows predating this column. */
+  send_state: 'unsent' | 'maybe_sent' | null;
 };
 
 export type BriefGenerate = (input: {
@@ -192,6 +197,9 @@ export class CharacterBriefs {
     if (!columns.has('input_completed')) {
       db.exec('ALTER TABLE book_character_briefs ADD COLUMN input_completed INTEGER');
     }
+    if (!columns.has('send_state')) {
+      db.exec('ALTER TABLE book_character_briefs ADD COLUMN send_state TEXT');
+    }
   }
 
   close(): void {
@@ -229,21 +237,27 @@ export class CharacterBriefs {
       || row.input_completed !== published.completedChapters) {
       return { status: 'not_triggered', brief: null, analysisIncomplete, updatedAt: null };
     }
-    if (row.status === 'ready' && row.brief_json) {
+    if (row.brief_json) {
       try {
+        // A same-revision brief survives regeneration: while a rerun is
+        // pending, and if it fails, readers keep the previous brief; only
+        // a successful rerun replaces it. Status still reports the rerun.
         return {
-          status: 'ready', brief: JSON.parse(row.brief_json) as CharacterBrief,
+          status: row.status, brief: JSON.parse(row.brief_json) as CharacterBrief,
           analysisIncomplete, updatedAt: row.updated_at,
         };
-      } catch { /* fall through to failed */ }
-      return { status: 'failed', brief: null, analysisIncomplete, updatedAt: row.updated_at };
+      } catch { /* fall through */ }
+      if (row.status === 'ready') {
+        return { status: 'failed', brief: null, analysisIncomplete, updatedAt: row.updated_at };
+      }
     }
     return { status: row.status, brief: null, analysisIncomplete, updatedAt: row.updated_at };
   }
 
   /**
    * Admin-triggered generation for a book by id. Returns false when there is
-   * no complete published analysis to generate from. Each enqueue bumps the
+   * no complete published analysis to generate from. A same-revision
+   * pending task absorbs repeat triggers; any other enqueue bumps the
    * task generation so an in-flight older attempt cannot overwrite the new
    * pending row when it eventually finishes.
    */
@@ -257,7 +271,10 @@ export class CharacterBriefs {
     const current = row && row.revision_id === published.id
       && row.input_completed === published.completedChapters;
     if (!force && current && row.status === 'ready') return true;
-    if (!force && current && row.status === 'pending') { this.#resume(bookId); return true; }
+    // A same-revision pending task absorbs repeat triggers (admin double
+    // click while waiting on the account slot): merging instead of
+    // bumping the generation is what keeps it to a single provider send.
+    if (current && row.status === 'pending') { this.#resume(bookId); return true; }
     if (!force && current && row.status === 'failed') return true;
     this.#enqueue(identity, published.id, published.completedChapters);
     return true;
@@ -269,10 +286,20 @@ export class CharacterBriefs {
    * have no pending row.
    */
   recover(): number {
+    // A pending row that may already have been sent (or predates the
+    // send_state column, so its outcome is equally unknown) is failed
+    // as result_unknown for an admin to retry explicitly; resuming it
+    // could bill the provider twice for one brief. Only rows proven
+    // unsent resume automatically.
+    this.#db.prepare(`UPDATE book_character_briefs
+      SET status = 'failed', error = 'result_unknown', send_state = NULL, updated_at = ?
+      WHERE status = 'pending' AND (send_state IS NULL OR send_state <> 'unsent')`)
+      .run(new Date().toISOString());
     const rows = this.#db.prepare(`SELECT brief.book_id AS id FROM book_character_briefs brief
       JOIN books b ON b.id = brief.book_id AND b.content_hash = brief.content_hash
         AND b.content_version = brief.content_version
-      WHERE brief.status = 'pending'`).all() as Array<{ id: string }>;
+      WHERE brief.status = 'pending' AND brief.send_state = 'unsent'`)
+      .all() as Array<{ id: string }>;
     for (const row of rows) this.#resume(row.id);
     return rows.length;
   }
@@ -289,13 +316,16 @@ export class CharacterBriefs {
     const now = new Date().toISOString();
     this.#db.prepare(`INSERT INTO book_character_briefs
       (book_id, content_hash, content_version, revision_id, status, brief_json, error, updated_at,
-       generation, input_completed)
-      VALUES (?, ?, ?, ?, 'pending', NULL, NULL, ?, 1, ?)
+       generation, input_completed, send_state)
+      VALUES (?, ?, ?, ?, 'pending', NULL, NULL, ?, 1, ?, 'unsent')
       ON CONFLICT (book_id, content_hash, content_version)
       DO UPDATE SET revision_id = excluded.revision_id, status = 'pending',
-        brief_json = NULL, error = NULL, updated_at = excluded.updated_at,
+        brief_json = CASE WHEN book_character_briefs.revision_id = excluded.revision_id
+            AND book_character_briefs.input_completed = excluded.input_completed
+          THEN book_character_briefs.brief_json ELSE NULL END,
+        error = NULL, updated_at = excluded.updated_at,
         generation = book_character_briefs.generation + 1,
-        input_completed = excluded.input_completed`)
+        input_completed = excluded.input_completed, send_state = 'unsent'`)
       .run(book.id, book.contentHash, book.contentVersion, revisionId, now, inputCompleted);
     this.#resume(book.id);
   }
@@ -334,6 +364,18 @@ export class CharacterBriefs {
     if (!row || row.revision_id !== published.id || row.status !== 'pending'
       || !published.complete || row.input_completed !== published.completedChapters) return;
     const generation = row.generation;
+    if (row.send_state !== 'unsent') {
+      // Resumed without recover() having classified it (or a legacy row):
+      // the previous attempt may already have been sent, so fail it as
+      // result_unknown instead of sending again.
+      this.#db.prepare(`UPDATE book_character_briefs SET status = 'failed',
+        error = 'result_unknown', send_state = NULL, updated_at = ?
+        WHERE book_id = ? AND content_hash = ? AND content_version = ?
+        AND revision_id = ? AND generation = ? AND status = 'pending'`)
+        .run(new Date().toISOString(), book.id, book.content_hash, book.content_version,
+          published.id, generation);
+      return;
+    }
 
     const candidate = published.read();
     const chapterOrdinals = new Map(
@@ -341,12 +383,19 @@ export class CharacterBriefs {
         Array<{ id: string; ordinal: number }>).map((chapter) => [chapter.id, chapter.ordinal]));
     this.#controller = new AbortController();
     try {
-      const output = this.#generate
-        ? await this.#generate({ book, candidate, chapterOrdinals, signal: this.#controller.signal })
-        : await this.#generateWithModel(book, published, candidate, chapterOrdinals, this.#controller.signal);
+      let output: unknown;
+      if (this.#generate) {
+        this.#markMaybeSent(identity, published.id, generation);
+        output = await this.#generate(
+          { book, candidate, chapterOrdinals, signal: this.#controller.signal });
+      } else {
+        output = await this.#generateWithModel(book, published, candidate, chapterOrdinals,
+          this.#controller.signal, generation);
+      }
       const brief = validateBrief(output, candidate, chapterOrdinals);
       this.#db.prepare(`UPDATE book_character_briefs SET status = 'ready', brief_json = ?,
-        error = NULL, updated_at = ? WHERE book_id = ? AND content_hash = ? AND content_version = ?
+        error = NULL, send_state = NULL, updated_at = ?
+        WHERE book_id = ? AND content_hash = ? AND content_version = ?
         AND revision_id = ? AND generation = ? AND status = 'pending'`)
         .run(JSON.stringify(brief), new Date().toISOString(), book.id, book.content_hash,
           book.content_version, published.id, generation);
@@ -354,19 +403,40 @@ export class CharacterBriefs {
       if (this.#closed) return;
       const code = error instanceof AiJobModelChanged ? 'model_unavailable'
         : error instanceof Error && error.message ? error.message.slice(0, 80) : 'failed';
+      // brief_json is deliberately untouched: a failed regeneration keeps
+      // serving the previous same-revision brief.
       this.#db.prepare(`UPDATE book_character_briefs SET status = 'failed', error = ?,
-        updated_at = ? WHERE book_id = ? AND content_hash = ? AND content_version = ? AND revision_id = ?
+        send_state = NULL, updated_at = ?
+        WHERE book_id = ? AND content_hash = ? AND content_version = ? AND revision_id = ?
         AND generation = ? AND status = 'pending'`)
         .run(code, new Date().toISOString(), book.id, book.content_hash, book.content_version,
           published.id, generation);
     }
   }
 
+  /**
+   * Persist "may have been sent" for this generation, immediately before
+   * the provider request leaves. Throws 'superseded' when the row is no
+   * longer this generation's unsent pending task (a newer enqueue won
+   * while this attempt waited), so the stale attempt sends nothing and
+   * its terminal update cannot overwrite the newer row.
+   */
+  #markMaybeSent(book: BookIdentity, revisionId: string, generation: number): void {
+    const result = this.#db.prepare(`UPDATE book_character_briefs
+      SET send_state = 'maybe_sent'
+      WHERE book_id = ? AND content_hash = ? AND content_version = ?
+      AND revision_id = ? AND generation = ? AND status = 'pending'
+      AND send_state = 'unsent'`)
+      .run(book.id, book.contentHash, book.contentVersion, revisionId, generation);
+    if (!result.changes) throw new Error('superseded');
+  }
+
   async #generateWithModel(
     book: { id: string; title: string; author: string; summary: string;
       content_hash: string; content_version: number },
     published: { id: string; complete: boolean; completedChapters: number },
-    candidate: AiCandidate, chapterOrdinals: Map<string, number>, signal: AbortSignal): Promise<unknown> {
+    candidate: AiCandidate, chapterOrdinals: Map<string, number>, signal: AbortSignal,
+    generation: number): Promise<unknown> {
     // requestModel refuses a cooling-only pool instead of returning a
     // cooldown candidate to send to.
     const planned = requestModel(this.#settings);
@@ -416,6 +486,12 @@ export class CharacterBriefs {
           beforeRequest: (requestConnection) => {
             assertRequestModel(planned, requestModel(this.#settings), requestConnection);
             assertStillAuthorized();
+            // Last step before fetch: verify this generation is still
+            // current and persist maybe_sent, so a crash from here on
+            // is result_unknown on recovery, never a resend.
+            this.#markMaybeSent(
+              { id: book.id, contentHash: book.content_hash, contentVersion: book.content_version },
+              published.id, generation);
           },
         }));
       return output;
