@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, expect, test, vi } from 'vitest';
 import { AdminTasks } from '@/components/privateBookshelf/AdminTasks';
 import type { AdminBook, PrivateBookshelfApi } from '@/services/privateBookshelf';
@@ -26,7 +26,7 @@ test('history shows real progress and navigates to analysis, with no zero queue,
   render(<AdminTasks {...props} load={load} search={history} />);
   expect(screen.getByRole('tab', { name: '历史记录', selected: true })).toBeTruthy();
   const link = await screen.findByRole('link', { name: /分析章节 · 任务测试书 · 已暂停/ });
-  expect(link).toHaveProperty('hash', '#tasks/detail/ai%3Aanalysis%2F1');
+  expect(link).toHaveProperty('hash', '#tasks/detail/ai%3Aanalysis%2F1?view=history');
   expect(within(link).getByRole('progressbar')).toHaveProperty('value', 2);
   expect(within(link).getByText('67%')).toBeTruthy();
   expect(screen.queryByRole('link', { name: /自动准备/ })).toBeNull();
@@ -38,19 +38,50 @@ test('history shows real progress and navigates to analysis, with no zero queue,
   expect(window.location.hash).toBe('#tasks?view=history&page=2');
 });
 
-test('history restores selected filters from the URL after returning', async () => {
-  const load = vi.fn(async () => page([analysis, { ...analysis, id: 'ai:new', job_id: 'new', book_title: '历史任务书' }]));
-  const view = render(<AdminTasks {...props} load={load} search='view=history&category=ai' />);
-  expect(screen.getByLabelText('按类型筛选')).toHaveProperty('value', 'ai');
-  const link = await screen.findByRole('link', { name: /历史任务书/ });
-  expect(screen.queryByRole('button', { name: '下一页' })).toBeNull();
-  link.addEventListener('click', (event) => event.preventDefault());
-  fireEvent.click(link);
-  view.unmount();
-  render(<AdminTasks {...props} load={load} search='view=history&category=ai' />);
-  expect(screen.getByLabelText('按类型筛选')).toHaveProperty('value', 'ai');
-  expect(await screen.findByRole('link', { name: /历史任务书/ })).toBeTruthy();
-  expect(screen.getByRole('link', { name: /任务测试书/ })).toBeTruthy();
+test('history keeps a whole page mounted and only resolves nearby audio rows once', async () => {
+  const callbacks = new Map<Element, (visible: boolean) => void>();
+  vi.stubGlobal('IntersectionObserver', class {
+    constructor(private readonly notify: (items: { isIntersecting: boolean }[]) => void) {}
+    observe(el: Element) { callbacks.set(el, visible => this.notify([{ isIntersecting: visible }])); }
+    disconnect() {}
+  });
+  const tasks = Array.from({ length: 30 }, (_, i): AdminTask => ({ ...analysis, category: 'audio', operation: 'audio',
+    id: 'audio:' + i, job_id: String(i), status: 'ready' }));
+  const load = vi.fn(async () => page(tasks, 30));
+  const adminAudioJob = vi.fn(async (id: string) => ({ id, book_id: book.id, progress: { chapters_total: 3 } }));
+  render(<AdminTasks {...props} api={{ ...api, adminAudioJob } as unknown as PrivateBookshelfApi} load={load} search={history} />);
+  const rows = await screen.findAllByRole('listitem');
+  expect(rows).toHaveLength(30);
+  expect(adminAudioJob).not.toHaveBeenCalled();
+  const last = rows[29]!;
+  const show = callbacks.get(last)!;
+  await act(async () => show(true));
+  expect(adminAudioJob).toHaveBeenCalledExactlyOnceWith('29');
+  await act(async () => { show(false); show(true); });
+  expect(adminAudioJob).toHaveBeenCalledTimes(1);
+  expect(load).toHaveBeenCalledTimes(1);
+  expect(screen.getAllByRole('listitem')[29]).toBe(last);
+});
+
+test('history details read only the opening page and return with its filters and page', async () => {
+  const task: AdminTask = { ...analysis, id: 'audit:9', category: 'reclaim', operation: 'audio_reclaim', job_id: null, status: 'failed' };
+  const load = vi.fn(async ({ offset }: AdminTaskQuery) => page(offset === 60 ? [task] : [], 90));
+  const search = 'view=history&book=book%2F1&category=reclaim&status=failed&page=3';
+  const expectedQuery = { view: 'history', book_id: book.id, category: 'reclaim', status: 'failed', limit: 30, offset: 60 };
+  const { rerender } = render(<AdminTasks {...props} load={load} search={search} />);
+  const row = await screen.findByRole<HTMLAnchorElement>('link', { name: '回收录音 · 任务测试书 · 需处理 · 详情' });
+  const [route, detailSearch] = row.hash.slice(1).split('?');
+  load.mockClear();
+  rerender(<AdminTasks {...props} load={load} route={route} search={detailSearch} />);
+  expect(await screen.findByRole('heading', { name: '回收录音' })).toBeTruthy();
+  expect(load).toHaveBeenCalledExactlyOnceWith(expectedQuery);
+  const back = screen.getByRole<HTMLAnchorElement>('link', { name: '返回任务列表' });
+  expect(back.hash).toBe(`#tasks?${search}`);
+  rerender(<AdminTasks {...props} load={load} search={back.hash.split('?')[1]} />);
+  expect(screen.getByLabelText('按类型筛选')).toHaveProperty('value', 'reclaim');
+  expect(screen.getByLabelText('任务状态')).toHaveProperty('value', 'failed');
+  expect(screen.getByLabelText('按书筛选')).toHaveProperty('value', book.id);
+  expect(await screen.findByText('第 3 页')).toBeTruthy();
 });
 
 test('import details resolve by stable ID and show only the matching original directory and format', async () => {
@@ -78,7 +109,7 @@ test('per-book filtering reaches older failures and renders real audio and readi
   render(<AdminTasks api={{ ...api, adminAudioJob } as unknown as PrivateBookshelfApi} load={load} books={[book, { ...book, id: '新/书', title: '旧港' }]}
     search='view=history&book=%E6%96%B0%2F%E4%B9%A6' />);
   const link = await screen.findByRole('link', { name: /重新生成音频/ });
-  expect(link).toHaveProperty('hash', '#audio-jobs/%E6%96%B0%2F%E4%B9%A6/job%2F2');
+  expect(link).toHaveProperty('hash', '#tasks/detail/audio%3A2?view=history&book=%E6%96%B0%2F%E4%B9%A6');
   await waitFor(() => expect(link.textContent).toContain('序章 至 来信 · 共 3 章'));
   expect(screen.getByText('供应商额度不足。')).toBeTruthy();
   expect(screen.getByText(/已到重试时间/).querySelector('time')?.dateTime).toBe(failure.retry_at);

@@ -288,25 +288,61 @@ test('browser back closes the confirmation and then the picker without leaving t
   await screen.findByRole('dialog', { name: '为林舟选择音色' });
   expect(window.location.href).toBe(route);
   window.history.back();
-  await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+  await waitFor(() => {
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(window.history.state?.pbsRoleDialog).toBeUndefined();
+  });
   expect(window.location.href).toBe(route);
   expect(state.binding).not.toHaveBeenCalled();
   expect(state.execute).not.toHaveBeenCalled();
 });
 
-test('future only saves the selected assignment, returns to the original chapter and shows the difference', async () => {
+test('future only saves the selected assignment, returns from role detail and shows the recording difference', async () => {
   const state = setup();
-  render(<AdminBookCast api={state.api} book={book} chapterOrdinal={1} chapterCharacters={['lin']} />);
-  fireEvent.click(await screen.findByRole('button', { name: '为林舟换声' }));
+  const origin = '#books/book%2F1/chapters/1/roles';
+  window.history.replaceState(null, '', origin);
+  render(<AdminBookCast api={state.api} book={book} chapterOrdinal={1} chapterCharacters={['lin', 'qiu']} />);
+  fireEvent.click(await screen.findByRole('button', { name: '林舟详情' }));
+  fireEvent.click(screen.getByRole('button', { name: '换声试听' }));
   const confirm = await selectVoice(true);
   expect(confirm.getByText(/闻舟 → 海棠/)).toBeTruthy();
   fireEvent.click(confirm.getByRole('button', { name: '保存配音，不重录' }));
   await screen.findByText(/林舟的配音已保存/);
   expect(state.binding).toHaveBeenCalledWith(book.id, { content_version: 3, analysis_revision_id: 'analysis-1', expected_revision_id: 'cast-1', character_id: 'lin', voice_id: 'group' });
   expect(state.execute).not.toHaveBeenCalled();
+  const row = within(await screen.findByRole('group', { name: '林舟' }));
   expect(screen.queryByRole('dialog')).toBeNull();
-  expect(screen.getByText('海棠（音色组）')).toBeTruthy();
-  expect(await screen.findByText('录音仍用闻舟')).toBeTruthy();
+  expect(window.location.hash).toBe(origin);
+  expect(row.getByText('海棠（音色组）')).toBeTruthy();
+  expect(await row.findByText('录音仍用闻舟')).toBeTruthy();
+  expect(within(screen.getByRole('group', { name: '小秋' })).getByText('使用旁白 · 青原')).toBeTruthy();
+});
+
+test.each(['future', 'chapter'] as const)('returns from full-book casting to the source chapter after %s', async (scope) => {
+  const state = setup();
+  window.history.replaceState(null, '', '#books/book%2F1/cast/100');
+  render(<AdminBookCast api={state.api} book={book} returnTo={100} />);
+  fireEvent.click(await screen.findByRole('button', { name: '林舟详情' }));
+  fireEvent.click(screen.getByRole('button', { name: '换声试听' }));
+  const confirm = await selectVoice();
+  await confirm.findByText('共 1 章');
+  expect(state.preview).toHaveBeenCalledWith(book.id, {
+    expected_cast_revision_id: 'cast-1', scope: 'chapter', chapter_ordinal: 100, character_id: 'lin', voice_id: 'new',
+  }, expect.any(AbortSignal));
+  if (scope === 'future') {
+    fireEvent.click(confirm.getByRole('button', { name: '保存配音，不重录' }));
+    await waitFor(() => expect(state.binding).toHaveBeenCalledWith(book.id, {
+      content_version: 3, analysis_revision_id: 'analysis-1', expected_revision_id: 'cast-1', character_id: 'lin', voice_id: 'new',
+    }));
+    expect(state.execute).not.toHaveBeenCalled();
+  } else {
+    fireEvent.click(confirm.getByRole('radio', { name: '仅重录本章' }));
+    fireEvent.click(confirm.getByRole('button', { name: '确认换声重录 1 章' }));
+    await waitFor(() => expect(state.execute).toHaveBeenCalledWith(book.id, { diff_id: 'chapter', confirm: true }));
+    expect(state.binding).not.toHaveBeenCalled();
+  }
+  await waitFor(() => expect(window.location.hash).toBe('#books/book%2F1/chapters/100/roles'));
+  expect(screen.queryByRole('dialog')).toBeNull();
 });
 
 test('confirmed role recording executes once and never separately saves a binding', async () => {

@@ -120,7 +120,11 @@ test('duplicate search hits resolve their actual neighbours and retain the filte
 
 test('focuses the listening position without opening an old chapter and separates missing analysis from missing audio', async () => {
   const { api, detail, list, inventory } = fixture();
-  inventory.mockResolvedValue({ active: true, current: [147], ready: [147], audio: [], analysis: [] });
+  inventory.mockResolvedValue({ active: true, current: [147, 191], ready: [147], audio: [], analysis: [] });
+  const adminTaskBooks = vi.fn().mockResolvedValueOnce({ books: [] }).mockResolvedValue({
+    books: [{ book_id: book.id, content_version: 1, replenishment: { focus_ordinal: 191 } }],
+  });
+  api.adminTaskBooks = adminTaskBooks;
   list.mockImplementation(async (_id, query) => {
     const result = page(query);
     for (const row of result.chapters) row.status = 'empty';
@@ -136,6 +140,12 @@ test('focuses the listening position without opening an old chapter and separate
   fireEvent.click(button('下一页'));
   await screen.findByText('标题151');
   expect(screen.queryByText('标题147')).toBeNull();
+  fireEvent.change(screen.getByLabelText('筛选状态'), { target: { value: 'failed' } });
+  await screen.findByText('标题1500');
+  fireEvent.click(button('定位最近收听'));
+  expect((await screen.findByRole('link', { name: '标题191 待分析' })).getAttribute('aria-current')).toBe('true');
+  expect(adminTaskBooks).toHaveBeenLastCalledWith({ book_id: book.id });
+  expect(screen.getByLabelText('筛选状态')).toHaveProperty('value', '');
   expect(detail).not.toHaveBeenCalled();
 });
 
@@ -156,6 +166,10 @@ test('mobile directory virtualizes, loads near the end and restores the selected
   expect(screen.getAllByRole('listitem').length).toBeLessThan(24);
   view.rerender(<AdminChapters api={api} book={book} ordinal={33} tab='analysis' />);
   await screen.findByRole('heading', { name: '标题33' });
+  const tabs = within(screen.getByRole('navigation', { name: '章节内容' }));
+  expect(tabs.getAllByRole('link').map((link) => link.textContent)).toEqual(['音频', '分析', '角色']);
+  expect(tabs.getByRole('link', { name: '分析' }).getAttribute('aria-current')).toBe('page');
+  expect(screen.queryByRole('list', { name: '章节' })).toBeNull();
   expect(link('章节列表')).toBe(`${root}/chapters`);
   view.rerender(<AdminChapters api={api} book={book} />);
   const row = await screen.findByText('标题33');
@@ -396,6 +410,11 @@ test('task details are scoped to the chapter and link to its actual audio job', 
   expect(entry.getAttribute('href')).toBe(`${root}/chapters/2/task`);
   fireEvent.click(entry);
   await waitFor(() => expect(window.location.hash).toBe(`${root}/chapters/2/task`));
+  view.rerender(<AdminChapters api={api} book={book} ordinal={2} tab='task' />);
+  const panel = within(screen.getByRole('region', { name: '任务详情' }));
+  expect(panel.getByRole('link', { name: '查看音频任务' })).toHaveProperty('hash', '#audio-jobs/book%2F%E4%B8%80/audio%2Fjob');
+  expect(panel.getByRole('link', { name: '返回章节' })).toHaveProperty('hash', `${root}/chapters/2/analysis`);
+  expect(screen.queryByRole('navigation', { name: '章节内容' })).toBeNull();
   view.rerender(<AdminChapters api={api} book={book} ordinal={1} tab='roles' />);
   await screen.findByRole('heading', { name: '标题1' });
   expect(screen.queryByText(/等待中/)).toBeNull();

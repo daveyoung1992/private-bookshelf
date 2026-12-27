@@ -1,5 +1,5 @@
-import { Button } from '@headlessui/react';
-import { ChevronLeft, ChevronRight, RefreshCw, ScanText, Trash2 } from 'lucide-react';
+import { Button, Disclosure, DisclosureButton, DisclosurePanel } from '@headlessui/react';
+import { ChevronDown, ChevronLeft, ChevronRight, Ellipsis, RefreshCw, ScanText, Trash2 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type ComponentProps } from 'react';
 import { ApiError, type AdminBook, type PrivateBookshelfApi } from '@/services/privateBookshelf';
 import type { Expression } from '@/services/privateBookshelf/readingPlanAdmin';
@@ -7,17 +7,17 @@ import { aiError, useAiRead } from './AdminAiState';
 import { AudioProgress, audioJobsHref, taskReason } from './AdminAudioUi';
 import { AdminBookCast } from './AdminBookCast';
 import { AdminBookOverview } from './AdminBookOverview';
+import { BookActions, BookStatus, bookHref, useBookActionMenu } from './AdminBooks';
 import { ChapterPanel } from './AdminChapterRange';
 import { AdminChapterReprocess } from './AdminChapterReprocess';
 import { ChapterPlayer, RecordingDetails } from './AdminChaptersAudio';
 import { AdminChaptersList } from './AdminChaptersList';
 import { AdminChaptersStyles } from './AdminChaptersStyles';
+import { ShelfBookCover } from './ShelfBookCover';
 
 type Props = { api: PrivateBookshelfApi; book: AdminBook; ordinal?: number; tab?: string };
 const tabs = { audio: '音频', analysis: '分析', roles: '角色' };
-const panels = {
-  detail: '录音详情', delete: '删除本章音频', task: '任务详情',
-};
+const panels = { detail: '录音详情', delete: '删除本章音频' };
 type Panel = keyof typeof panels;
 type Job = Awaited<ReturnType<PrivateBookshelfApi['getChapterReprocess']>>;
 const states: Record<string, string> = {
@@ -44,23 +44,44 @@ function subscribe(listener: () => void) {
 
 export function AdminChapters({ api, book, ordinal, tab }: Props) {
   const mobile = useSyncExternalStore(subscribe, () => window.matchMedia(mobileQuery).matches, () => false);
-  const root = `#books/${encodeURIComponent(book.id)}/chapters`;
+  const root = bookHref(book.id);
   const view = tab === 'analysis' || tab === 'roles' || tab === 'task' ? tab : 'audio';
   const overview = ordinal === undefined && <AdminBookOverview key={`${book.id}/${book.content_version}`} api={api} book={book} mobile={mobile} />;
+  const landing = mobile && ordinal === undefined;
+  const menu = useBookActionMenu();
+  const loadCover = useCallback((id: string, signal: AbortSignal) => api.adminBookCover(id, signal), [api]);
   return <div className='pbs-chapters'>
     <AdminChaptersStyles />
-    <header className='pbs-ch-spread'>
-      <a href={mobile && ordinal ? root : '#books'}><ChevronLeft size={18} />{mobile && ordinal ? '章节列表' : '书库'}</a>
-      <h1 tabIndex={-1}>{book.title}</h1>
+    <header className={landing ? 'pbs-ch-book-header' : 'pbs-ch-spread'}>
+      <a href={mobile && ordinal ? root : '#books'}><ChevronLeft size={18} aria-hidden />{mobile && ordinal ? '章节列表' : '书库'}</a>
+      {landing ? <div className='pbs-ch-book'>
+        <ShelfBookCover bookId={book.id} title={book.title} loadCover={book.has_cover ? loadCover : undefined} />
+        <div className='pbs-ch-book-copy'>
+          <h1 tabIndex={-1}>{book.title}</h1>
+          <p>{book.author || '作者未填写'}</p>
+          <div className='pbs-admin-actions'>
+            {book.chapter_count != null && <small>共 {book.chapter_count.toLocaleString('zh-CN')} 章</small>}
+            <BookStatus enabled={book.enabled} />
+          </div>
+          <Button className='pbs-admin-button' aria-haspopup='dialog' onClick={() => menu.open(book)}>
+            <Ellipsis size={18} aria-hidden />更多操作
+          </Button>
+        </div>
+      </div> : <h1 tabIndex={-1}>{book.title}</h1>}
     </header>
     <div className='pbs-ch-columns'>
-      {mobile && overview}
+      {landing && <Disclosure as='section' className='pbs-admin-panel pbs-ch-collapse'>
+        <h2><DisclosureButton className='pbs-ch-collapse-trigger'>任务与库存总览<ChevronDown size={18} aria-hidden /></DisclosureButton></h2>
+        <DisclosurePanel unmount={false}>{overview}</DisclosurePanel>
+      </Disclosure>}
       <AdminChaptersList key={`${book.id}/${mobile}`} api={api} bookId={book.id} ordinal={ordinal} tab={view} mobile={mobile}>
         {(total, reset, refresh) => ordinal && <Chapter key={ordinal} api={api} book={book} ordinal={ordinal}
           root={root} tab={view} total={total} reset={reset} refreshList={refresh} />}
       </AdminChaptersList>
       {!mobile && overview}
     </div>
+    {menu.selected && <BookActions book={menu.selected} category={menu.selected.category_name ?? '未分类'}
+      loadCover={loadCover} close={menu.close} />}
   </div>;
 }
 
@@ -184,13 +205,13 @@ function Chapter({ api, book, ordinal, tab, total, root, reset, refreshList }: R
           disabled={ordinal + step < 1 || ordinal + step > total} onClick={() => {
             reset(ordinal + step);
             window.location.hash = `${root}/${ordinal + step}/${tab}`;
-          }}>{step === 1 ? <ChevronRight size={20} /> : <ChevronLeft size={20} />}</Button>)}
+          }}>{step === 1 ? <ChevronRight size={20} aria-hidden /> : <ChevronLeft size={20} aria-hidden />}</Button>)}
       </div>
     </div>
-    <nav className='pbs-ch-tabs' aria-label='章节内容' data-tab={tab}>
+    {tab !== 'task' && <nav className='pbs-ch-tabs' aria-label='章节内容' data-tab={tab}>
       {Object.entries(tabs).map(([key, label]) => <a key={key} href={`${href}/${key}`}
         aria-current={tab === key ? 'page' : undefined}>{label}</a>)}
-    </nav>
+    </nav>}
     <div key={tab} className='pbs-admin-stack pbs-ch-content'>
       {notice && <p role='status' className='pbs-admin-message'>{notice}</p>}
       {failure && <p role='alert' className='pbs-admin-message error'>{failure}</p>}
@@ -229,14 +250,19 @@ function Chapter({ api, book, ordinal, tab, total, root, reset, refreshList }: R
         </>}
       </>}
       {tab === 'task' && <section className='pbs-admin-stack' aria-label='任务详情'>
-        {!job ? <p>本章任务已变化，请到<a href='#tasks'>全部任务</a>查看。</p> : <>
+        <h3>任务详情</h3>
+        {!job ? <p>{task.loading ? '正在读取任务…' : '本章已无可查看的任务。'}</p> : <>
           <strong>{jobName} · {status}</strong>
           <AudioProgress label='章已处理' completed={job.completed} total={job.end - job.start + 1} />
           {taskChapter?.changes?.added !== undefined && <p>新增对白 {taskChapter.changes.added} 段，调整归属 {taskChapter.changes.reassigned ?? 0} 段。</p>}
           {taskChapter?.changes?.reuse !== undefined && <p>复用 {taskChapter.changes.reuse} 段，需录制 {(taskChapter.changes.replace ?? 0) + (taskChapter.changes.missing ?? 0)} 段。</p>}
           {(job.error || job.status === 'failed') && <p role='alert'>{job.error === 'confirmation_required' ? '用量或范围已变化，请重新预览并确认。' : taskReason(job.error || 'unknown', job.mode !== 'analysis')}</p>}
-          <div className='pbs-admin-actions'><a className='pbs-admin-button' href={`${href}/analysis`}>返回章节</a><a className='pbs-admin-button' href='#tasks'>查看全部任务</a></div>
         </>}
+        <div className='pbs-admin-actions'>
+          <a className='pbs-admin-button' href={`${href}/analysis`}>返回章节</a>
+          {audioJob && <a className='pbs-admin-button' href={audioJobsHref(book.id, audioJob)}>查看音频任务</a>}
+          <a className='pbs-admin-button' href='#tasks'>查看全部任务</a>
+        </div>
       </section>}
       {tab === 'roles' && (!analyzed ? <>
         <p>尚未分析本章，暂时没有角色信息。</p>
@@ -246,7 +272,7 @@ function Chapter({ api, book, ordinal, tab, total, root, reset, refreshList }: R
         <a className='pbs-ch-link' href={`#books/${encodeURIComponent(book.id)}/cast/${ordinal}`}>全书人物与配音</a>
       </>)}
       {task.error && <p role='alert'>{task.error}<Button className='pbs-admin-button' onClick={() => void task.refresh()}>重试</Button></p>}
-      {job && <a className='pbs-ch-task' href={`${href}/task`}>
+      {job && tab !== 'task' && <a className='pbs-ch-task' href={`${href}/task`}>
         <span title={jobName}>{jobName}</span><span data-warning={job.status === 'failed'}>{status}</span>
         <ChevronRight size={18} aria-hidden />
       </a>}
@@ -264,20 +290,6 @@ function Chapter({ api, book, ordinal, tab, total, root, reset, refreshList }: R
           <Button className='pbs-admin-button pbs-ch-confirm' disabled={deleteBlocked || pendingRevision !== media.media_revision}
             onClick={() => void remove()}>{deleting ? '正在删除…' : '确认删除音频'}</Button>
           <Button data-autofocus disabled={deleting} onClick={close}>取消</Button>
-        </>}
-        {panel === 'task' && !job && <p>本章任务已变化，请到<a href='#tasks'>全部任务</a>查看。</p>}
-        {panel === 'task' && job && <>
-          <strong>{jobName} · {status}</strong>
-          <AudioProgress label='章已处理' completed={job.completed} total={job.end - job.start + 1} />
-          {taskChapter?.changes?.added !== undefined && <p>新增对白 {taskChapter.changes.added} 段，调整归属 {taskChapter.changes.reassigned ?? 0} 段。</p>}
-          {taskChapter?.changes?.reuse !== undefined && <p>复用 {taskChapter.changes.reuse} 段，需录制 {(taskChapter.changes.replace ?? 0) + (taskChapter.changes.missing ?? 0)} 段。</p>}
-          {(job.error || job.status === 'failed') && <p role='alert'>
-            {job.error === 'confirmation_required'
-              ? '用量或范围已变化，请重新预览并确认。'
-              : taskReason(job.error || 'unknown', job.mode !== 'analysis')}
-          </p>}
-          {audioJob && <a href={audioJobsHref(book.id, audioJob)}>查看音频任务</a>}
-          <a href='#tasks'>查看全部任务</a>
         </>}
     </ChapterPanel>}
   </section>;

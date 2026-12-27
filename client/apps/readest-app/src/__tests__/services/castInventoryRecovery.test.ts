@@ -27,14 +27,14 @@ describe('read-only recovery while background audio is being published', () => {
     expect(fetchImpl).toHaveBeenCalledOnce();
   });
 
-  it('recovers after the four-second cooldown with only one billable dispatch', async () => {
+  it('counts a waited recovery as a miss with only one billable dispatch', async () => {
     const readyAt = Date.now() + 4000;
     const { start, fetchImpl, dispatch } = setup(() => Date.now() < readyAt ? miss() : new Response(new Uint8Array([1, 2]), {
       headers: { 'content-type': 'audio/wav', 'x-pbs-audio-source': 'shared', 'x-pbs-audio-rate': 'client' },
     }));
     const result = start();
     await vi.advanceTimersByTimeAsync(4500);
-    expect(await result).toMatchObject({ cacheHit: true, contentType: 'audio/wav', localRate: true });
+    expect(await result).toMatchObject({ cacheHit: false, contentType: 'audio/wav', localRate: true });
     expect(dispatch).toHaveBeenCalledOnce();
     const [first, ...reads] = fetchImpl.mock.calls;
     expect(first?.[1]?.method).toBe('POST');
@@ -53,7 +53,7 @@ describe('read-only recovery while background audio is being published', () => {
     }), 'rate_limit', 429);
     const result = start();
     await vi.advanceTimersByTimeAsync(500);
-    expect(await result).toMatchObject({ cacheHit: true });
+    expect(await result).toMatchObject({ cacheHit: false });
     expect(dispatch).toHaveBeenCalledOnce();
     expect(fetchImpl.mock.calls.map(([, init]) => init?.method)).toEqual(['POST', 'GET']);
   });
@@ -70,7 +70,7 @@ describe('read-only recovery while background audio is being published', () => {
     const dispatch = vi.fn();
     const result = api.speakBookCast('book', range, new AbortController().signal, dispatch);
     await vi.advanceTimersByTimeAsync(500);
-    await expect(result).resolves.toMatchObject({ cacheHit: true });
+    await expect(result).resolves.toMatchObject({ cacheHit: false });
     expect(dispatch).toHaveBeenCalledOnce();
     const calls = fetchImpl.mock.calls;
     expect(calls.map(([url, init]) => [init?.method, new URL(String(url)).pathname])).toEqual([

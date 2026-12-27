@@ -1,8 +1,8 @@
 import { Button, Input, Select } from '@headlessui/react';
-import { Plus } from 'lucide-react';
+import { ChevronRight, Mail, Plus } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import {
-  ApiError, PrivateBookshelfApi, loadHostConfig, loadSession,
+  ApiError, type PrivateBookshelfApi,
   type AccessPreview, type AccessSettings, type AdminBook, type AdminUser, type BookGroup,
 } from '@/services/privateBookshelf';
 import { AdminEmpty, AdminStatus, matchesSearch, type AdminMutation } from './AdminUi';
@@ -30,20 +30,14 @@ const defaultAccess: AccessSettings = {
 };
 
 // The list route supplies users only. Fetch the supplemental counts via the same authenticated API.
-export function AdminMembers({ users, settings, api: suppliedApi, initialPending = false }: {
-  users: AdminUser[]; settings: AuthSettings; api?: PrivateBookshelfApi; initialPending?: boolean;
+export function AdminMembers({ users, settings, api, initialPending = false }: {
+  users: AdminUser[]; settings: AuthSettings; api: PrivateBookshelfApi; initialPending?: boolean;
 }) {
-  const [api] = useState(() => {
-    if (suppliedApi) return suppliedApi;
-    const host = loadHostConfig();
-    return host && loadSession() ? new PrivateBookshelfApi({ host, session: loadSession }) : null;
-  });
   const [counts, setCounts] = useState<Record<string, number>>({});
   const [groupCount, setGroupCount] = useState<number>();
   const [failed, setFailed] = useState(false);
   const [retry, setRetry] = useState(0);
   useEffect(() => {
-    if (!api) return;
     const controller = new AbortController();
     setCounts({});
     setGroupCount(undefined);
@@ -69,6 +63,8 @@ export function AdminMembers({ users, settings, api: suppliedApi, initialPending
     return () => controller.abort();
   }, [api, users, retry]);
   const [search, setSearch] = useState('');
+  const [quickInvite, setQuickInvite] = useState(false);
+  const canInvite = localMethods(settings.methods).length > 0;
   const byId = new Map(settings.members.map((item) => [item.id, item]));
   const [pendingOnly, setPendingOnly] = useState(initialPending);
   useEffect(() => { setPendingOnly(initialPending); }, [initialPending]);
@@ -77,21 +73,43 @@ export function AdminMembers({ users, settings, api: suppliedApi, initialPending
   const trial = users.find((user) => user.role === 'member') ?? users[0];
   return <SettingsPage title='成员与权限'>
     <section className='set-panel' aria-label='成员列表'>
-      <div className='set-spread'><h2>成员</h2>{settings.methods.includes('password') && <a href='#new-user' className='set-text'><Plus size={18} aria-hidden />添加</a>}</div>
-      {!!localMethods(settings.methods).length && <div className='set-spread'><a href='#invite' className='set-text'>邀请成员</a>
-        <a href='#invitations' className='set-text'>邀请管理</a></div>}
+      <div className='set-spread'><h2>成员</h2><small>共 {users.length} 人</small></div>
+      {canInvite && <div className='flex flex-wrap items-center gap-x-3 gap-y-1'>
+        <Button type='button' className='pbs-admin-button primary' aria-haspopup='dialog' onClick={() => setQuickInvite(true)}>
+          <Mail size={18} aria-hidden />邀请成员
+        </Button>
+        {settings.methods.includes('password') && <a href='#new-user' className='set-text'><Plus size={18} aria-hidden />添加</a>}
+        <a href='#invitations' className='set-text'>邀请管理</a>
+      </div>}
       {settings.methods.includes('oidc') && <small>统一账号用户首次登录后填写用户名，{settings.auto_approve ? '自动加入' : '等待审批'}。书籍需单独授权。</small>}
       <label className='set-field'><Input type='search' aria-label='搜索成员' placeholder='搜索用户名或称呼'
         value={search} onChange={(event) => setSearch(event.target.value)} /></label>
       {(pending > 0 || pendingOnly) && <SettingsCheck checked={pendingOnly} onChange={setPendingOnly}>仅显示待审批（{pending}）</SettingsCheck>}
-      {visible.map((user) => <div className='set-item set-spread' key={user.id}>
-        <div><strong>{memberName(user)}</strong>
-          <small>{methodNames(byId.get(user.id)?.methods.filter((method) => settings.methods.includes(method)) ?? []) || '暂无可用登录方式'}</small>
-          <small>{user.disabled ? '停用' : byId.get(user.id)?.status === 'pending' ? '待审批' : '启用'}{user.role === 'admin' ? ' · 管理员' : ''} · {counts[user.id] !== undefined ? `${counts[user.id]} 本可读` : failed || !api ? '可读数量待查询' : '计算中…'}</small>
-        </div>
-        <div className='set-actions'><a className='set-text' href={memberHref(user.id)} aria-label={`${memberName(user)} 权限`}>权限</a>
-          <a className='set-text neutral' href={`${memberHref(user.id)}/account`} aria-label={`${memberName(user)} 账号`}>{byId.get(user.id)?.status === 'pending' ? '审批' : '账号'}</a></div>
-      </div>)}
+      {!!visible.length && <ul className='m-0 list-none p-0'>
+        {visible.map((user) => {
+          const name = memberName(user);
+          const member = byId.get(user.id);
+          const awaitingApproval = member?.status === 'pending';
+          const readable = counts[user.id];
+          return <li className='set-item set-spread' key={user.id}>
+            <a className='set-edit' href={memberHref(user.id)} aria-label={`${name} 权限`}>
+              <span className='grid size-11 shrink-0 place-items-center rounded-full bg-[var(--set-soft)] font-semibold text-[var(--set-green)]' aria-hidden>
+                {Array.from(user.display_name || user.username)[0]}
+              </span>
+              <span className='min-w-0 flex-1'>
+                <span className='flex flex-wrap items-center gap-x-2 gap-y-1'>
+                  <strong className='min-w-0'>{name}</strong>
+                  <AdminStatus active={user.role === 'admin'}>{user.role === 'admin' ? '管理员' : '普通成员'}</AdminStatus>
+                </span>
+                <small>{methodNames(member?.methods.filter((method) => settings.methods.includes(method)) ?? []) || '暂无可用登录方式'}</small>
+                <small>{user.disabled ? '停用' : awaitingApproval ? '待审批' : '启用'} · {readable !== undefined ? `${readable} 本可读` : failed ? '可读数量待查询' : '计算中…'}</small>
+              </span>
+              <ChevronRight size={18} aria-hidden />
+            </a>
+            <a className='set-text neutral shrink-0' href={`${memberHref(user.id)}/account`} aria-label={`${name} 账号`}>{awaitingApproval ? '审批' : '账号'}</a>
+          </li>;
+        })}
+      </ul>}
       {!visible.length && <AdminEmpty>{users.length ? '没有符合条件的成员。' : '暂无成员。'}</AdminEmpty>}
       {failed && <Button className='set-text' onClick={() => setRetry((value) => value + 1)}>重试读取可读数量</Button>}
     </section>
@@ -100,6 +118,7 @@ export function AdminMembers({ users, settings, api: suppliedApi, initialPending
       <SettingsRow title='书籍分组' sub={groupCount === undefined ? '管理授权分组' : `${groupCount} 个授权分组`} href='#collections' />
       <SettingsRow title='权限试算' sub='按成员查看命中来源与排除原因' href={trial ? `${memberHref(trial.id)}/trial` : undefined} disabled={!trial} />
     </section>
+    {canInvite && quickInvite && <InviteForm api={api} settings={settings} quick close={() => setQuickInvite(false)} />}
   </SettingsPage>;
 }
 
@@ -336,9 +355,16 @@ type DetailProps = {
 };
 
 export function MemberDetail(props: DetailProps) {
-  const { user, api, books, groups, settings, invite } = props;
+  const { user, api, books, groups, settings, invite, initialBookId } = props;
   if (!user && !(invite ? localMethods(settings.methods).length : settings.methods.includes('password'))) {
     return <SettingsPage title='成员与权限' back={backToMembers}><p>当前登录方式不支持此开户操作。</p></SettingsPage>;
+  }
+  if (!user && invite) {
+    const book = books.find(({ id }) => id === initialBookId);
+    return <SettingsPage title='邀请成员' back={backToMembers}>
+      {book && <p>成员加入后，可在成员权限中单独授权《{book.title}》。</p>}
+      <InviteForm api={api} settings={settings} close={() => { window.location.hash = 'invitations'; }} />
+    </SettingsPage>;
   }
   const hash = typeof window !== 'undefined' ? window.location.hash : '';
   const prefix = user ? `${memberHref(user.id)}/` : '';
@@ -348,8 +374,9 @@ export function MemberDetail(props: DetailProps) {
   return <MemberEditor {...props} />;
 }
 
-function MemberEditor({ api, user, books, groups, initialBookId, busy, mutate, onCreate, invite, settings }: DetailProps) {
-  const initial = user ? accessSettings(user) : initialBookId ? { ...defaultAccess, allowed_book_ids: [initialBookId] } : defaultAccess;
+function MemberEditor({ api, user, books, groups, initialBookId, busy, mutate, onCreate }: DetailProps) {
+  const initial = user ? accessSettings(user) : defaultAccess;
+  const bookContext = !user && books.find(({ id }) => id === initialBookId);
   const [access, setAccess] = useState<AccessSettings>(initial);
   const [ageEnabled, setAgeEnabled] = useState(initial.age_limit !== null);
   const [age, setAge] = useState(initial.age_limit?.toString() ?? '12');
@@ -363,6 +390,7 @@ function MemberEditor({ api, user, books, groups, initialBookId, busy, mutate, o
   const { users } = useMemberDirectory(api, user);
   const [createAdmin, setCreateAdmin] = useState(false);
   const admin = user?.role === 'admin' || createAdmin;
+  const canEditAccess = !!user && !admin;
   const renamed = user && user.username !== username.trim();
   const needsConfirmation = createAdmin || renamed;
   const formRef = useRef<HTMLFormElement>(null);
@@ -382,7 +410,7 @@ function MemberEditor({ api, user, books, groups, initialBookId, busy, mutate, o
     setUsername(user?.username ?? ''); setDisplayName(user?.display_name ?? ''); setPassword(''); setFeedback('');
   };
   async function saveMember() {
-    if (invite || !valid || busy || !formRef.current?.reportValidity()) return;
+    if (!valid || busy || !formRef.current?.reportValidity()) return;
     const identity = { username: username.trim(), display_name: displayName.trim() || username.trim() };
     if (user) {
       const accessChanged = !admin && JSON.stringify(authorization) !== JSON.stringify(initial);
@@ -390,13 +418,13 @@ function MemberEditor({ api, user, books, groups, initialBookId, busy, mutate, o
         setUsername(identity.username); setDisplayName(identity.display_name);
         setFeedback('保存成员成功。');
       }
-    } else await onCreate({ ...identity, ...(createAdmin ? { role: 'admin' } : authorization), password });
+    } else await onCreate({ ...identity, ...(createAdmin ? { role: 'admin' } : { role: 'member', ...defaultAccess }), password });
   }
-  return <SettingsPage title={user ? '编辑成员' : invite ? '邀请成员' : '添加成员'} back={backToMembers}>
-    {invite && <p>邀请将创建普通成员。可预设阅读权限，用户名由受邀人填写。</p>}
-    {!user && !invite && <section className='set-panel'>
+  return <SettingsPage title={user ? '编辑成员' : '添加成员'} back={backToMembers}>
+    {!user && <section className='set-panel'>
       <SettingsCheck checked={createAdmin} disabled={busy} onChange={setCreateAdmin}>创建管理员账号</SettingsCheck>
-      {createAdmin && <p className='set-feedback error'>该账号将有权管理全站并访问全部上架书籍。</p>}
+      {createAdmin ? <p className='set-feedback error'>该账号将有权管理全站并访问全部上架书籍。</p>
+        : <small>普通成员开户时无书籍权限。开户后可在成员权限中{bookContext ? <>单独授权《{bookContext.title}》</> : '单独授权'}。</small>}
     </section>}
     {renamed && <p>修改用户名会撤销该账号的所有会话。</p>}
     <form ref={formRef} className='set-stack' onSubmit={(event) => {
@@ -405,15 +433,16 @@ function MemberEditor({ api, user, books, groups, initialBookId, busy, mutate, o
     }}>
       <fieldset disabled={busy} className='set-stack'>
         <section className='set-panel'>
-          {!invite && <label className='set-field'>账号名称<Input autoComplete='off' name='username' required maxLength={100} value={username} onChange={(e) => { setUsername(e.target.value); setFeedback(''); }} /></label>}
+          <label className='set-field'>账号名称<Input autoComplete='off' name='username' required maxLength={100} value={username} onChange={(e) => { setUsername(e.target.value); setFeedback(''); }} /></label>
           {duplicate && <small role='alert' className='set-feedback error'>账号名称已存在。</small>}
-          {admin ? <p>管理员可访问全部上架书籍。</p> : <label className='set-field'>访问范围<Select value={access.access_scope} onChange={(e) => set({ access_scope: e.target.value === 'all' ? 'all' : 'selected' })}>
+          {user?.role === 'admin' && <p>管理员可访问全部上架书籍。</p>}
+          {canEditAccess && <label className='set-field'>访问范围<Select value={access.access_scope} onChange={(e) => set({ access_scope: e.target.value === 'all' ? 'all' : 'selected' })}>
             <option value='all'>全部</option><option value='selected'>指定</option></Select></label>}
-          {!invite && <SettingsOptions title='显示名称' defaultOpen={!!user?.display_name && user.display_name !== user.username}>
+          <SettingsOptions title='显示名称' defaultOpen={!!user?.display_name && user.display_name !== user.username}>
             <label className='set-field'>显示名称<Input name='display_name' maxLength={100} value={displayName} onChange={(e) => { setDisplayName(e.target.value); setFeedback(''); }} /></label>
-          </SettingsOptions>}
+          </SettingsOptions>
         </section>
-        {!admin && access.access_scope === 'selected' && <section className='set-panel'>
+        {canEditAccess && access.access_scope === 'selected' && <section className='set-panel'>
           <h2>书籍分组</h2>
           {groups.map((group) => <SettingsCheck key={group.id} checked={access.allowed_group_ids.includes(group.id)} disabled={busy}
             onChange={(checked) => set({ allowed_group_ids: toggle(access.allowed_group_ids, group.id, checked) })}>{group.name}</SettingsCheck>)}
@@ -427,7 +456,7 @@ function MemberEditor({ api, user, books, groups, initialBookId, busy, mutate, o
             {!books.length && <small>书库暂无书籍。</small>}
           </SettingsOptions>
         </section>}
-        {!admin && <section className='set-panel'>
+        {canEditAccess && <section className='set-panel'>
           <SettingsCheck checked={ageEnabled} disabled={busy} onChange={(checked) => { setAgeEnabled(checked); set({ include_unknown: false }); }}>开启年龄限制</SettingsCheck>
           {ageEnabled && <><label className='set-field'>适龄上限<Select value={customAge ? 'custom' : age} onChange={(e) => {
             setCustomAge(e.target.value === 'custom'); if (e.target.value !== 'custom') setAge(e.target.value); setFeedback('');
@@ -435,16 +464,15 @@ function MemberEditor({ api, user, books, groups, initialBookId, busy, mutate, o
             {customAge && <label className='set-field'>自定义年龄上限<Input type='number' min={0} max={120} required value={age} onChange={(e) => { setAge(e.target.value); setFeedback(''); }} /></label>}
             <SettingsCheck checked={access.include_unknown} disabled={busy} onChange={(checked) => set({ include_unknown: checked })}>允许未标注适龄的书</SettingsCheck></>}
         </section>}
-        {!invite && !user && <section className='set-panel'><label className='set-field'>初始口令（至少 8 字符）<Input name='password' type='password' autoComplete='new-password' maxLength={200} value={password} onChange={(e) => setPassword(e.target.value)} /></label></section>}
+        {!user && <section className='set-panel'><label className='set-field'>初始口令（至少 8 字符）<Input name='password' type='password' autoComplete='new-password' maxLength={200} value={password} onChange={(e) => setPassword(e.target.value)} /></label></section>}
         <MemberPreview api={api} input={preview} books={books} groups={groups} />
-        {!invite && (needsConfirmation
+        {needsConfirmation
           ? <AdminConfirm api={api} className='set-primary' disabled={!valid || busy} onConfirm={saveMember}>保存成员</AdminConfirm>
-          : <Button type='submit' className='set-primary' disabled={!valid || busy}>保存成员</Button>)}
+          : <Button type='submit' className='set-primary' disabled={!valid || busy}>保存成员</Button>}
         {feedback && <small role='status' className='set-feedback'>{feedback}</small>}
         {dirty && <Button type='button' className='set-text' onClick={reset}>放弃草稿</Button>}
       </fieldset>
     </form>
-    {invite && <InviteForm api={api} settings={settings} access={validAge ? authorization : null} close={() => { window.location.hash = 'invitations'; }} />}
     {user && <a href={`${memberHref(user.id)}/account`} className='set-text'>账号安全</a>}
   </SettingsPage>;
 }

@@ -7,7 +7,7 @@ import { BookCastError, type BookCast, type BookCastPart, type BookCastPublicati
 import { DEFAULT_FORMAT } from './formats.ts';
 import { ManagedTtsRoutingError } from './managed-router.ts';
 import { TtsProviderError, type TtsFailure } from './provider.ts';
-import { audioTableExists, segmentId } from './audio-identity.ts';
+import { audioTableExists, chapterId, segmentId } from './audio-identity.ts';
 import type { AudioInventory, InventoryClipTarget } from './audio-inventory.ts';
 import { getTtsPlanWork, recoverTtsPlanWork } from './plan-work.ts';
 import type { SharedAudio } from './shared-audio.ts';
@@ -235,6 +235,8 @@ type JobRow = BookCastSharedToken & {
   workflow_version: number;
   attempt_work_key: string | null;
   dispatch_work_key: string | null;
+  manual_retry_attempt_id: string | null;
+  uncertain_retry_attempt_id: string | null;
   chapter_start: number;
   chapter_end: number;
   requested_by: string;
@@ -964,7 +966,7 @@ export class AudioJobs {
       ordinal = this.#db.prepare(`SELECT min(ordinal) AS ordinal FROM audio_job_chapters
         WHERE job_id = ? AND completed = 0`).get(row.id)?.ordinal as number | null ?? 0;
       if (!ordinal) return undefined;
-      segment = this.#pendingSegment(row.id, ordinal);
+      segment = this.#pendingSegment(row, ordinal);
     }
     if (!segment) return undefined;
     // Role jobs only own their role's lines; count progress against what this job will actually produce.
@@ -1157,7 +1159,8 @@ export class AudioJobs {
     const shouldYield = (jumpOnly: boolean) => {
       if (!inventory) return false;
       const clip = inventory.playingClip(job.book_id);
-      return clip && (clip.ordinal !== initialClip?.ordinal || (!jumpOnly && clip.clip_json !== initialClip.clip_json)) &&
+      return clip && clip.ordinal !== job.chapter_start &&
+        (clip.ordinal !== initialClip?.ordinal || (!jumpOnly && clip.clip_json !== initialClip.clip_json)) &&
         inventory.hasClipGap(job.book_id);
     };
     const yieldChapter = () => {
@@ -1330,7 +1333,7 @@ export class AudioJobs {
         this.#guard(job, signal, ordinal);
         if (this.#leased(job.id).status !== 'running') return;
         this.#guardManifest(job, this.#boundChapter(job, ordinal));
-        return { ordinal, segment: this.#pendingSegment(job.id, ordinal) };
+        return { ordinal, segment: this.#pendingSegment(job, ordinal) };
       });
     }
     const source = getChapter(this.#db, job.book_id, ordinal);
@@ -1366,13 +1369,34 @@ export class AudioJobs {
         this.#db.prepare('DELETE FROM audio_job_segments WHERE job_id = ? AND ordinal = ?').run(job.id, ordinal);
         this.#writeChapterPlan(job, ordinal, plan?.parts ?? boundaries, plan);
       } else if (plan && row.plan_revision_id !== plan.plan_revision_id) throw new AudioJobError('plan_changed');
-      return { ordinal, segment: this.#pendingSegment(job.id, ordinal) };
+      return { ordinal, segment: this.#pendingSegment(job, ordinal) };
     });
   }
 
-  #pendingSegment(jobId: string, ordinal: number): SegmentRow | undefined {
-    return this.#db.prepare(`SELECT position, source, start, end, character_id, voice_independent FROM audio_job_segments
-      WHERE job_id = ? AND ordinal = ? AND completed = 0 ORDER BY position LIMIT 1`).get(jobId, ordinal) as SegmentRow | undefined;
+  #pendingSegment(job: JobRow, ordinal: number): SegmentRow | undefined {
+    const pending = `SELECT position, source, start, end, character_id, voice_independent FROM audio_job_segments
+      WHERE job_id = ? AND ordinal = ? AND completed = 0`;
+    const first = 'ORDER BY position LIMIT 1';
+    const inventory = job.automatic && !job.inventory_clip_json ? this.#options.inventory : undefined;
+    const manifest = inventory && this.#chapterRow(job.id, ordinal).manifest_id;
+    if (manifest) {
+      // Recovery must resume the original dispatch even if playback moved while it was waiting.
+      const work = job.attempt_work_key ??
+        (job.uncertain_retry_attempt_id || job.manual_retry_attempt_id ? job.dispatch_work_key : null);
+      if (work) {
+        const interrupted = this.#db.prepare(`${pending} AND json_array(?,source,start,end,1) = ? ${first}`)
+          .get(job.id, ordinal, chapterId(this.#boundChapter(job, ordinal)), work) as SegmentRow | undefined;
+        if (interrupted) return interrupted;
+      }
+      const range = inventory.forwardRange(job.book_id, ordinal, manifest);
+      if (range) {
+        const forward = this.#db.prepare(`${pending} AND position >= ?
+          AND position NOT IN (SELECT value FROM json_each(?)) ${first}`)
+          .get(job.id, ordinal, range.start, JSON.stringify(range.reserved)) as SegmentRow | undefined;
+        if (forward || range.reserved.length) return forward;
+      }
+    }
+    return this.#db.prepare(`${pending} ${first}`).get(job.id, ordinal) as SegmentRow | undefined;
   }
 
   reprocessed(bookId: string, ordinal: number) {
@@ -1914,9 +1938,13 @@ export class AudioJobs {
       this.#guardManifest(job, chapter);
       const parts = this.#chapterSegments(job.id, ordinal);
       const anchors = parts.map(({ position: _position, ...part }) => ({ ...chapter, ...part }));
-      const lookup = this.#options.lookupSharedAudio;
-      if (lookup && this.#recheckChapter(job, chapter, parts)) {
-        this.#retryPublication(job.id);
+      const missing = this.#options.lookupSharedAudio ? this.#recheckChapter(job, chapter, parts)
+        : Boolean(this.#db.prepare('SELECT 1 FROM audio_job_segments WHERE job_id = ? AND ordinal = ? AND completed = 0')
+          .get(job.id, ordinal));
+      if (missing) {
+        // A playback refill can finish its forward work while earlier or immediate clips are still missing.
+        if (job.automatic && !this.#pendingSegment(job, ordinal)) this.#release(job.id, job.owner!);
+        else this.#retryPublication(job.id);
         return;
       }
       if (job.diff_id) {
@@ -1928,6 +1956,8 @@ export class AudioJobs {
         this.#retryPublication(job.id);
         return;
       }
+      this.#db.prepare('UPDATE audio_job_segments SET completed = 1 WHERE job_id = ? AND ordinal = ? AND completed = 0')
+        .run(job.id, ordinal);
       this.#markChapterComplete(job.id, ordinal);
       if (!this.#db.prepare('SELECT 1 FROM audio_job_chapters WHERE job_id = ? AND completed = 0').get(job.id)) this.#finish(job.id, 'ready');
     });

@@ -478,12 +478,7 @@ export function AdminTtsStyles() {
   return <style>{`
     .pbs-tts-root { max-width: 960px; margin-inline: auto; font-size: 16px; }
     .pbs-tts-root.pbs-tts-provider { max-width: 800px; }
-    @media (prefers-color-scheme: light) {
-      .pbs-tts-root { --admin-paper: #fffefa; --admin-line: #dfe6df; --admin-subtle: #e7ece7; --admin-muted: #597268; }
-      .pbs-tts-provider { --admin-ink: #193b30; --admin-green: #174c3d; --admin-primary: #174c3d; --admin-subtle: #eef1e9;
-        --admin-line: #e2e2d8; --admin-control: var(--admin-line); --admin-muted: #63716a; --admin-paper: #fffdf8; }
-      .pbs-admin .pbs-tts-provider .pbs-admin-field :is(input,select) { background: #f3f2eb; }
-    }
+    .pbs-admin .pbs-tts-provider .pbs-admin-field :is(input,select) { background: var(--admin-subtle); }
     .pbs-tts-root .pbs-admin-title { margin-bottom: 16px; }
     .pbs-admin .pbs-tts-provider h1 { font-size: clamp(28px,4vw,36px); font-weight: 680; letter-spacing: -.035em; }
     .pbs-tts-root .pbs-admin-panel { border-radius: 18px; }

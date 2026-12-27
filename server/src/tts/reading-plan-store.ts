@@ -89,6 +89,7 @@ export class ReadingPlanStore {
   readonly drafts: ReadingDrafts;
   // Initial plans with delivery cues must respect the same provider byte limits as review.
   expressionLimits?: (bookId: string) => ((part: ReadingPart, text: string) => boolean) | undefined;
+  reusePreviousAnalysis?: (manifest: Manifest, plan: Plan) => void;
   readonly ai: Pick<AiJobs, 'getCastAnalysis'>;
   readonly #headings = new Map<string, boolean>();
   #analysis?: {
@@ -563,6 +564,7 @@ export class ReadingPlanStore {
       if (race) return { plan: this.load(race.plan_id), manifest: race };
       const manifest = this.createManifest(plan, castId, 'active', null);
       this.inheritParts(manifest, plan);
+      if (prior && prior.analysis_revision_id !== plan.analysis_revision_id) this.reusePreviousAnalysis?.(manifest, plan);
       return { plan, manifest };
     });
   }

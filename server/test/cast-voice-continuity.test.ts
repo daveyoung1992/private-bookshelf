@@ -180,8 +180,11 @@ test('live and background wait for the same clip in either direction without blo
         gate.resolve();
         const results = await Promise.all([first, second]);
         const result = results.find((response) => 'cacheHit' in response)!;
-        assert.equal(result.cacheHit, !liveFirst);
+        assert.equal(result.cacheHit, false, 'a request that waited for generation missed inventory');
         assert.equal(result.audio.actualVoiceId, 'a');
+        const stored = await startLive();
+        assert.equal(stored.cacheHit, true, 'a later request hits the finished inventory');
+        assert.deepEqual(stored.audio.audio, result.audio.audio);
         assert.equal(f.store.lookup(key)?.actual_voice_id, 'a');
         assert.equal(f.store.isWriting(key), false);
         assert.deepEqual(f.sent, ['a', 'a']);
@@ -241,6 +244,19 @@ test('an uncertain pinned attempt cannot trigger a second send, and a waiting re
     gate.resolve();
     await Promise.allSettled([rejectedJob, rejectedLive, rejectedCanceled]);
   }
+});
+
+test('a clip found during uncertain-dispatch recovery is live and avoids a resend', { timeout: 4000 }, async t => {
+  const f = fixture(t);
+  const key = anchor(1);
+  f.failures.set('a', new TtsProviderError('unavailable', { uncertain: true }));
+  const recovered = await f.live(key, 'lead', undefined, { observeDispatch: () => f.put(key, 'a') });
+  assert.equal(recovered.cacheHit, false);
+  assert.equal(recovered.audio.recoveredFromInventory, true);
+  assert.deepEqual(recovered.audio.audio, clip.audio);
+  assert.equal((await f.live(key)).cacheHit, true);
+  assert.deepEqual(f.sent, ['a']);
+  assert.deepEqual(f.router.listUsage().attempts.map(({ status }) => status), ['uncertain']);
 });
 
 test('a chapter pin added during a capacity wait constrains the next send', { timeout: 2000 }, async t => {

@@ -172,6 +172,7 @@ export default function AdminPage() {
   const [writing, setWriting] = useState(false);
   const [route, setRoute] = useState('overview');
   const [openedImport, setOpenedImport] = useState(false);
+  const [failureCount, setFailureCount] = useState<string>();
   const [taskVersion, setTaskVersion] = useState(0);
   const [sessionVersion, setSessionVersion] = useState(0);
   const bookFilters = useRef<BookFilters>({ query: '', status: '', category: '', age: '', format: '' });
@@ -191,6 +192,7 @@ export default function AdminPage() {
     fresh.current.clear();
     stale.current.clear();
     setData({});
+    setFailureCount(undefined);
     setNotice('');
     setLoading(false);
     setOpenedImport(false);
@@ -425,7 +427,7 @@ export default function AdminPage() {
       if (removed && activeRoute.current.name === route && pathId) window.location.hash = 'books';
       return removed;
     };
-    if (section === 'overview' && !pathId) content = <AdminOverview api={api} books={books} users={users} />;
+    if (section === 'overview' && !pathId) content = <AdminOverview onFailures={setFailureCount} api={api} books={books} users={users} />;
     if (section === 'service' && !pathId) content = <AdminService />;
     if (section === 'logs' && !pathId) content = <AdminLogs api={api} />;
     if (section === 'tasks') content = <AdminTasks key={taskVersion} api={api} route={pageRoute} search={routeSearch} load={loadTasks} books={books} />;
@@ -509,7 +511,7 @@ export default function AdminPage() {
 
   return <>
     <Head><title>后台管理 · 私有书架</title></Head>
-    <AdminLayout key={sessionVersion} current={current} route={pageRoute} ready={ready} sourceUrl={sourceUrl}>
+    <AdminLayout failureCount={failureCount} key={sessionVersion} current={current} route={pageRoute} ready={ready} sourceUrl={sourceUrl}>
       {!ready && <AdminTitle title='后台管理' />}
       <div className='pbs-admin-feedback'>
         {error && <p role='alert' className='pbs-admin-message error'>{error.message}</p>}

@@ -3,7 +3,7 @@ import {
   Input, Select, Textarea,
 } from '@headlessui/react';
 import {
-  Download, Ellipsis, FilePen, Folder, Library, Pencil, Plus, Search, SlidersHorizontal,
+  ChevronRight, Download, Ellipsis, FilePen, Folder, Library, Pencil, Plus, Search, SlidersHorizontal,
   Trash2, Users, X,
 } from 'lucide-react';
 import { useDeferredValue, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
@@ -38,7 +38,7 @@ const emptyFilters = { query: '', status: '', category: '', age: '', format: '' 
 const batch = 32;
 // The parent retains the current filters across routes and replaces them on logout.
 const positions = new WeakMap<BookFilters, { page: number; top: number; count: number; mobile: boolean; perPage: number }>();
-const mobileRowHeight = 116;
+const mobileRowHeight = 96;
 const libraryFormats = bookExtensions.map((ext) => ext.toUpperCase()).sort();
 const noBooks: AdminBook[] = [];
 type RowOptions = {
@@ -57,12 +57,15 @@ function BookRow({ data, index, style }: ListChildComponentProps<RowData>) {
         <span className='library-copy'>
           <strong>{book.title}</strong>
           <small>{book.author || '作者未填写'} · {categories.get(book.category_id ?? '') ?? book.category_name ?? '未分类'}</small>
-          <small>{[book.chapter_count != null ? `${book.chapter_count.toLocaleString('zh-CN')} 章` : book.format, book.age_min != null && `${book.age_min} 岁以上`].filter(Boolean).join(' · ')}
-            <BookStatus enabled={book.enabled} /></small>
+          <span className='library-row-state'>
+            <BookStatus enabled={book.enabled} />
+            <small>{[book.chapter_count != null ? `${book.chapter_count.toLocaleString('zh-CN')} 章` : book.format, book.age_min != null && `${book.age_min} 岁以上`].filter(Boolean).join(' · ')}</small>
+          </span>
         </span>
+        <ChevronRight className='library-row-chevron' aria-hidden size={16} />
       </a>
-      <Button aria-label={`《${book.title}》更多操作`} aria-haspopup='dialog' onClick={() => more(book)}>
-        <Ellipsis aria-hidden size={21} />
+      <Button className='library-row-more' aria-label={`《${book.title}》更多操作`} aria-haspopup='dialog' onClick={() => more(book)}>
+        <Ellipsis aria-hidden size={21} /><span>更多</span>
       </Button>
     </div>
   </div>;
@@ -199,7 +202,25 @@ function BookRows({ data, filters, books, loadPage }: {
   </>;
 }
 
-function BookActions({ book, category, close, loadCover, onDelete }: {
+export function useBookActionMenu() {
+  const [selected, setMenu] = useState<AdminBook>();
+  function open(book: AdminBook) {
+    window.history.pushState({ ...window.history.state, bookMenu: true }, '');
+    setMenu(book);
+  }
+  function close() {
+    setMenu(undefined);
+    if (window.history.state?.bookMenu) window.history.back();
+  }
+  useEffect(() => {
+    const dismiss = () => setMenu(undefined);
+    window.addEventListener('popstate', dismiss);
+    return () => window.removeEventListener('popstate', dismiss);
+  }, []);
+  return { selected, open, close };
+}
+
+export function BookActions({ book, category, close, loadCover, onDelete }: {
   book: AdminBook; category: string; close: () => void; loadCover?: ShelfCoverLoader; onDelete?: BooksProps['onDelete'];
 }) {
   const [deleting, setDeleting] = useState(false);
@@ -241,32 +262,42 @@ function BookActions({ book, category, close, loadCover, onDelete }: {
         </>}
       </DialogPanel>
     </div>
+    <LibraryStyles />
+    <style jsx global>{`
+      .library-menu { position: fixed; inset: 0; z-index: 100; }
+      .library-shade, .library-overlay { position: fixed; inset: 0; }
+      .library-shade { background: #0b29255c; backdrop-filter: blur(2px); }
+      .library-overlay { display: grid; place-items: center; }
+      .library-actions { width: min(540px, 100%); max-height: 95dvh; overflow: auto; padding: 16px 20px max(20px, env(safe-area-inset-bottom));
+        border-radius: 24px; background: var(--admin-paper); overscroll-behavior: contain; }
+      .library-actions header, .library-summary, .library-actions header button { display: flex; gap: 10px; align-items: center; min-width: 0; }
+      .library-actions header { margin-bottom: 16px; justify-content: space-between; }
+      .library-actions h2 { font-size: 21px; }
+      .library-actions header button { justify-content: center; border: 0; border-radius: 50%; background: var(--admin-subtle); color: var(--admin-green); flex: none; }
+      .library-summary { margin-bottom: 10px; }
+      .library-summary > span:first-child { width: 62px; height: 88px; flex: none; border-radius: 4px; }
+      .library-summary small { display: block; margin-top: 4px; }
+      .library-grip { display: none; }
+      @media (max-width: 879px) {
+        .library-overlay { align-items: end; }
+        .library-actions { border-radius: 24px 24px 0 0; padding-top: 0; }
+        .library-grip { display:grid; place-items:center; height:24px; touch-action:none; }
+        .library-grip:after { content:''; width:38px; height:4px; background:var(--admin-control); border-radius:5px; }
+      }
+    `}</style>
   </Dialog>;
 }
 
 export function AdminBooks({ books = noBooks, loadPage, categories, loadCover, initialFilters, onFiltersChange, onDelete }: BooksProps) {
   const [revision, reload] = useState(0);
   const [filters, setFilters] = useState(() => initialFilters ?? { ...emptyFilters });
-  const [selected, setMenu] = useState<AdminBook>();
+  const { selected, open: more, close } = useBookActionMenu();
   const { query, status, category, age, format } = filters;
   function filter(change: Partial<BookFilters>) {
     const next = { ...filters, ...change };
     setFilters(next);
     onFiltersChange?.(next);
   }
-  function more(book: AdminBook) {
-    window.history.pushState({ ...window.history.state, bookMenu: true }, '');
-    setMenu(book);
-  }
-  function close() {
-    setMenu(undefined);
-    if (window.history.state?.bookMenu) window.history.back();
-  }
-  useEffect(() => {
-    const dismiss = () => setMenu(undefined);
-    window.addEventListener('popstate', dismiss);
-    return () => window.removeEventListener('popstate', dismiss);
-  }, []);
   const filterCount = [status, category, age, format].filter(Boolean).length;
   const formats = useMemo(() => loadPage ? libraryFormats : Array.from(new Set(books.flatMap((book) => book.format ? [book.format] : []))).sort(), [books, loadPage]);
   const categoryNames = useMemo(() => new Map(categories.map(({ id, name }) => [id, name])), [categories]);
@@ -319,23 +350,21 @@ export function AdminBooks({ books = noBooks, loadPage, categories, loadCover, i
         if (removed) { close(); reload((value) => value + 1); }
         return removed;
       })} />}
-    <LibraryStyles />
     <style jsx global>{`
       .library-view .pbs-admin-title .pbs-admin-button { border-radius: 24px; padding-inline:17px; }
       .library-view .pbs-admin-title h1 { font-size:clamp(28px,6vw,34px); }
       .library-view .pbs-admin-title { margin-bottom:16px; }
       .library-view .library-line input[type=search] { border-color:var(--admin-line); }
       .library-view .library-line a { gap:6px; padding-inline:8px; }
-      .library-row a > span:first-child, .library-summary > span:first-child { flex:none; border-radius:4px; box-shadow:0 3px 6px #132d2920; }
-      .library-row a > span:first-child > span, .library-summary > span:first-child > span {
+      .library-row a > span:first-child { flex:none; border-radius:4px; box-shadow:0 3px 6px #132d2920; }
+      .library-row a > span:first-child > span {
         display:block; position:static; width:auto; max-height:84%; writing-mode:vertical-rl; font-size:14px; line-height:1.3;
         letter-spacing:.08em; white-space:nowrap; text-overflow:ellipsis; text-shadow:0 1px 2px #0006;
       }
-      .library-row a > span:first-child, .library-summary > span:first-child {
+      .library-row a > span:first-child {
         background-image:linear-gradient(90deg,#0002 4%,transparent 6%),linear-gradient(145deg,transparent 45%,#ffffff42);
       }
-      .library-line, .library-row, .library-row a, .library-line label, .library-line a, .library-line button,
-      .library-row button, .library-actions header, .library-summary, .library-actions header button {
+      .library-line, .library-row, .library-row a, .library-line label, .library-line a, .library-line button, .library-row button {
         display: flex; gap: 10px; align-items: center; min-width: 0;
       }
       .library-line { justify-content: space-between; margin: 12px 0; }
@@ -343,7 +372,7 @@ export function AdminBooks({ books = noBooks, loadPage, categories, loadCover, i
       .library-view .library-line label { flex: 1; position: relative; }
       .library-line label svg { position: absolute; left: 14px; color: var(--admin-muted); }
       .library-view .library-line input[type=search] { padding-left: 44px; border-radius: 14px; min-height: 48px; }
-      .library-view button:not(.pbs-admin-button), .library-actions header button {
+      .library-view button:not(.pbs-admin-button) {
         background: transparent; color: var(--admin-green, #165947); font: inherit; border: 0;
         cursor: pointer; min-width: 44px; min-height: 44px; justify-content: center; border-radius: 12px;
       }
@@ -358,30 +387,19 @@ export function AdminBooks({ books = noBooks, loadPage, categories, loadCover, i
       .library-copy { display: grid; gap: 4px; min-width: 0; font-size: 17px; }
       .library-copy :is(strong,small) { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
       .library-copy small { font-size: 13px; font-weight: 400; }
-      .library-copy .pbs-admin-status { padding: 0 6px; margin-left: 6px; font-weight: 500; }
-      .library-menu { position: fixed; inset: 0; z-index: 100; color: #17342c; font: 16px/1.5 system-ui, sans-serif; }
-      .library-shade, .library-overlay { position: fixed; inset: 0; }
-      .library-shade { background: #0b29255c; backdrop-filter: blur(2px); }
-      .library-overlay { display: grid; place-items: center; }
-      .library-actions { width:min(540px,100%); max-height:95dvh; overflow:auto; padding:16px 20px max(20px,env(safe-area-inset-bottom));
-        border-radius:24px; background:#fcfcf9; overscroll-behavior:contain; }
-      .library-actions header { margin-bottom:16px; justify-content:space-between; }
-      .library-actions h2 { font-size:21px; }
-      .library-actions header button { border-radius:50%; background:#edf2eb; flex:none; }
-      .library-summary { margin-bottom:10px; }
-      .library-summary > span:first-child { width:62px; height:88px; }
-      .library-summary small { display:block; margin-top:4px; }
-      .library-grip { display:none; }
-      .library-row:hover { background:#246c5110; }
-      @media(max-width: 879px) {
-        .library-row { margin-inline: 11px; gap: 4px; }
-        .library-row a > span:first-child > span { font-size:12px; letter-spacing:.04em; }
-        .library-view .library-row a { gap: 12px; }
-        .library-row a > span:first-child { width: 59px; height: 80px; }
-        .library-overlay { align-items: end; }
-        .library-actions { border-radius:24px 24px 0 0; padding-top:0; }
-        .library-grip { display:grid; place-items:center; height:24px; touch-action:none; }
-        .library-grip:after { content:''; width:38px; height:4px; background:#c6d1c9; border-radius:5px; }
+      .library-row-state { display: flex; align-items: center; gap: 6px; min-width: 0; }
+      .library-copy .pbs-admin-status { flex: none; padding: 0 6px; font-size: 12px; font-weight: 500; }
+      .library-row:hover { background: var(--admin-subtle); }
+      .library-row-chevron, .library-row-more span { display: none; }
+      @media (max-width: 879px) {
+        .library-row { margin-inline: 11px; gap: 6px; }
+        .library-row a > span:first-child > span { font-size: 12px; letter-spacing: .04em; }
+        .library-view .library-row a { gap: 10px; }
+        .library-row a > span:first-child { width: 44px; height: 62px; }
+        .library-row-chevron { display: block; margin-left: auto; flex: none; color: var(--admin-muted); }
+        .library-view .library-row-more { flex: none; padding-inline: 8px; }
+        .library-row-more svg { display: none; }
+        .library-row-more span { display: block; font-size: 13px; font-weight: 600; }
       }
     `}</style>
   </div>;

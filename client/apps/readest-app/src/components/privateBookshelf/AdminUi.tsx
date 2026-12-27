@@ -113,22 +113,16 @@ export function BookPicker({ books, selected, onChange }: {
 const themeRoots = '.pbs-admin, .pbs-model-options, .pbs-cast-dialog-root';
 const theme = `
   ${themeRoots} {
-    color-scheme: light;
-    --admin-bg: #f5f6f2; --admin-paper: #fff; --admin-ink: #182f2a; --admin-muted: #586d66;
-    --admin-line: #e3e8e2; --admin-control: #c5d3cc; --admin-green: #126351; --admin-primary: #126351;
-    --admin-hover: #084f41; --admin-soft: #e6f2eb; --admin-subtle: #f1f5f1;
-    --admin-red: #9b302c; --admin-error-bg: #fff0ec; --admin-warn: #8a4316; --admin-warn-bg: #fff1df;
-    --admin-focus: #197d73; --pbs-source-link: var(--admin-green);
-  }
-  @media (prefers-color-scheme: dark) {
-    ${themeRoots} {
-      color-scheme: dark;
-      --admin-bg: #0d1917; --admin-paper: #152522; --admin-ink: #eff8f5; --admin-muted: #b0c5bf;
-      --admin-line: #344a45; --admin-control: #59756d; --admin-green: #8de0c8; --admin-primary: #146d5b;
-      --admin-hover: #177665; --admin-soft: #1c4239; --admin-subtle: #20342f;
-      --admin-red: #ffb4a9; --admin-error-bg: #452725; --admin-warn: #ffca8d; --admin-warn-bg: #47331f;
-      --admin-focus: #88e7d1;
-    }
+    color-scheme: var(--pbs-chrome-scheme, light);
+    --admin-bg: var(--pbs-chrome-bg, #f1e7d2); --admin-paper: var(--pbs-chrome-surface, #faf2df);
+    --admin-ink: var(--pbs-chrome-ink, #3c3122); --admin-muted: var(--pbs-chrome-sub, #75644a);
+    --admin-line: var(--pbs-chrome-line, #dfd0ae); --admin-control: color-mix(in srgb, var(--admin-muted) 46%, var(--admin-paper));
+    --admin-green: var(--pbs-chrome-accent, #12685a); --admin-primary: light-dark(var(--admin-green), #146d5b);
+    --admin-hover: color-mix(in srgb, var(--admin-primary) 85%, black);
+    --admin-soft: var(--pbs-chrome-accent-soft, #e6dcbc); --admin-subtle: var(--pbs-chrome-surface2, #eadfc6);
+    --admin-red: light-dark(#9b302c, #ffb4a9); --admin-error-bg: light-dark(#fff0ec, #452725);
+    --admin-warn: light-dark(#8a4316, #ffca8d); --admin-warn-bg: light-dark(#fff1df, #47331f);
+    --admin-focus: var(--admin-green); --pbs-source-link: var(--admin-green);
   }
   .pbs-admin {
     color: var(--admin-ink); font: 15px/1.55 system-ui, 'PingFang SC', 'Microsoft YaHei', sans-serif;
@@ -197,7 +191,7 @@ const theme = `
   .pbs-admin-options { display: grid; max-height: 280px; overflow: auto; padding-inline: 4px; }
   .pbs-admin .pbs-admin-button, .pbs-admin .txt-import button {
     display: inline-flex; align-items: center; justify-content: center; gap: 7px; width: fit-content; min-height: 44px; min-width: 44px;
-    padding: 7px 14px; border: 1px solid var(--admin-line); border-radius: 10px; background: var(--admin-paper);
+    padding: 7px 14px; border: 1px solid var(--admin-line); border-radius: 999px; background: var(--admin-paper);
     color: var(--admin-green); font: inherit; font-weight: 600; text-decoration: none; cursor: pointer;
   }
   .pbs-admin :is(.pbs-admin-button:hover,.pbs-admin-button[aria-expanded=true],.txt-import .txt-secondary:hover) { background: var(--admin-soft); }

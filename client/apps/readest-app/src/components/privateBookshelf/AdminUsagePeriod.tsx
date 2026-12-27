@@ -36,13 +36,18 @@ export function UsagePeriodFields({ period, change }: PeriodProps) {
   </>;
 }
 
+// Both date fields include the selected day. The API excludes the UTC end boundary.
+export function usageDateRange(from: string, through: string) {
+  return { from, to: new Date(Date.parse(through) + 86400000).toISOString().slice(0, 10) };
+}
+
 export function useTtsPage(api: PrivateBookshelfApi, period: UsagePeriod, filters: Record<string, string | undefined>, enabled = true) {
   const query = new URLSearchParams({ limit: '25' });
   const invalid = period.month === 'custom' && (!period.from || !period.to || period.from > period.to);
   if (period.month === 'custom' && !invalid) {
-    query.set('from', period.from);
-    // The date picker includes both days. The API uses an exclusive UTC end boundary.
-    query.set('to', new Date(Date.parse(period.to) + 86400000).toISOString().slice(0, 10));
+    const range = usageDateRange(period.from, period.to);
+    query.set('from', range.from);
+    query.set('to', range.to);
   } else if (period.month) query.set('month', period.month);
   for (const [field, value] of Object.entries(filters)) {
     if (value === '') query.set(`${field}_missing`, '1');

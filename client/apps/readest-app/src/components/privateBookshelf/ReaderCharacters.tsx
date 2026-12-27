@@ -21,6 +21,18 @@ export type ReaderCharactersProps = {
 
 const colors = ['#1d7968', '#486989', '#a45f33', '#5d4c8a', '#67783e'];
 const initial = (name: string) => Array.from(name.trim()).at(-1);
+const sharedDialogue = '同章对白';
+
+function briefStatusMessage(data: BookCharacters) {
+  if (data.brief_status === 'ready') return null;
+  if (data.brief_status === 'not_triggered') {
+    return data.analysis_incomplete ? '全书分析完成后会自动生成人物简介。' : '人物简介待自动生成。';
+  }
+  const status = data.brief_status === 'pending' ? '人物简介生成中。' : '人物简介生成失败。';
+  const hasPrevious = data.characters.some(({ tier, identity, intro }) => tier || identity || intro) ||
+    data.relations.some(({ label }) => label !== sharedDialogue);
+  return hasPrevious ? `${status}当前展示上一份人物资料。` : status;
+}
 
 function Relations({ data }: { data: BookCharacters }) {
   const people = new Map(data.characters.map((person, index) => [person.id, {
@@ -32,7 +44,7 @@ function Relations({ data }: { data: BookCharacters }) {
     return from && to && from !== to && label ? [{ from, to, label }] : [];
   });
   if (!links.length) return null;
-  const coOccurrence = links.every(({ label }) => label === '同章对白');
+  const coOccurrence = links.every(({ label }) => label === sharedDialogue);
   // Keep both ends of each displayed line. A simple slice can leave five isolated nodes.
   const adjacent = new Map<string, Set<string>>();
   for (const { from, to } of links) {
@@ -194,6 +206,7 @@ function CharactersPage({ client, bookId, bookTitle, chapterIndex, initialView =
     return () => controller.abort();
   }, [request, client, bookId, chapter, login, missingChapter]);
 
+  const briefStatus = current?.data && briefStatusMessage(current.data);
   const back = backLabel ?? (initialView === 'chapter' ? '阅读' : '详情');
   return (
     <section className={s['page']} style={shelfSchemeVars(themeColor, themeMode, isDarkMode)}
@@ -218,8 +231,10 @@ function CharactersPage({ client, bookId, bookTitle, chapterIndex, initialView =
               <RefreshCw size={16} aria-hidden='true' />重试
             </Button>
           </div>
-        ) : current?.data ? <CharacterList client={client} bookId={bookId} login={login} data={current.data} labels={current.labels} />
-          : <p role='status'>正在读取人物资料…</p>}
+        ) : current?.data ? <>
+          {briefStatus && <p className={s['brief-status']} role='status'>{briefStatus}</p>}
+          <CharacterList client={client} bookId={bookId} login={login} data={current.data} labels={current.labels} />
+        </> : <p role='status'>正在读取人物资料…</p>}
     </section>
   );
 }

@@ -139,13 +139,11 @@ type PickerProps = {
 export function CastVoicePicker({ api, bookId, target, options, current, narration, recent, suggested, onSelect, onClose, paused }: PickerProps) {
   const preview = useRolePreview(api, bookId);
   const [sample, setSample] = useState<string>();
-  const [value, setValue] = useState(current ?? '');
   const [resource, setResource] = useState<'voice' | 'group'>(() =>
     options.find(({ id }) => id === current)?.kind === 'group' ? 'group' : 'voice');
   const tooLong = sample !== undefined && [...sample].length > 120;
   const { characterId, name } = target;
   const stop = preview.stop;
-  const sampleLoaded = useRef(false);
   const shownOptions = options.filter(({ kind = 'voice' }) => kind === resource);
   const actualVoiceLabel = resource === 'group' ? preview.active?.actualVoiceLabel : undefined;
   const suggestion = options.find(({ id }) => id === suggested);
@@ -153,17 +151,16 @@ export function CastVoicePicker({ api, bookId, target, options, current, narrati
   useEffect(() => {
     const controller = new AbortController();
     void api.adminBookCastPreviewSample(bookId, characterId, controller.signal).then(({ text }) => {
-      if (!controller.signal.aborted) { sampleLoaded.current = true; setSample(text); }
+      if (!controller.signal.aborted) setSample(text);
     }).catch(() => {
-      if (!controller.signal.aborted) { sampleLoaded.current = true; setSample(''); }
+      if (!controller.signal.aborted) setSample('');
     });
     return () => controller.abort();
   }, [api, bookId, characterId]);
   useEffect(() => { if (paused) stop(); }, [paused, stop]);
   function choose(id: string) {
     stop();
-    setValue(id);
-    onSelect(id);
+    if (id !== current) onSelect(id);
   }
   function switchResource(next: 'voice' | 'group') {
     if (next === resource) return;
@@ -187,10 +184,10 @@ export function CastVoicePicker({ api, bookId, target, options, current, narrati
     </div>}
     <div className={`pbs-cast-picker-catalog ${resource}`}>
       <VoiceCatalog key={resource} rolePicker progress={preview.active?.progress} actualVoiceLabel={actualVoiceLabel}
-        previewId={preview.active?.id} onFilterChange={stop} voices={shownOptions} current={current ?? ''} value={value} recent={recent}
+        previewId={preview.active?.id} onFilterChange={stop} voices={shownOptions} current={current ?? ''} value={current ?? ''} recent={recent}
         mode={resource === 'voice' ? 'book' : 'plan'} searchLabel={`搜索${name}的${resource === 'group' ? '音色组' : '音色'}`} onSelect={choose}
-        onPreview={(id) => { if (!tooLong) preview.play(id, characterId, id, sample); }}
-        previewBusy={tooLong || !sampleLoaded.current} playingId={preview.playingId} loadingId={preview.loadingId} />
+        onPreview={(id) => { if (sample !== undefined && !tooLong) preview.play(id, characterId, id, sample); }}
+        previewBusy={tooLong || sample === undefined} playingId={preview.playingId} loadingId={preview.loadingId} />
     </div>
     <small role='status' className='pbs-cast-feedback'>
       {preview.error || (preview.active?.phase === 'ready' ? '再次轻点播放' : '')}

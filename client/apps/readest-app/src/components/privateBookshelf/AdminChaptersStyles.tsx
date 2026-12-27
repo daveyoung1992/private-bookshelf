@@ -4,6 +4,18 @@ export function AdminChaptersStyles() {
     .pbs-chapters > header { margin-bottom: 20px; }
     .pbs-chapters > header h1 { text-align: right; font-size: 20px; }
     .pbs-chapters > header a, .pbs-ch-list .pbs-ch-spread a { flex: none; gap: 8px; font-weight: 550; text-decoration: none; }
+    .pbs-ch-book { display: grid; grid-template-columns: 58px minmax(0, 1fr); gap: 14px; align-items: start; }
+    .pbs-ch-book > span { width: 58px; height: 80px; border-radius: 7px; }
+    .pbs-ch-book-copy { display: grid; gap: 4px; justify-items: start; min-width: 0; }
+    .pbs-chapters > .pbs-ch-book-header h1 { text-align: start; font-size: 22px; }
+    .pbs-ch-book-copy p { color: var(--admin-muted); }
+    .pbs-ch-book-copy .pbs-admin-button { margin-top: 4px; }
+    .pbs-ch-collapse-trigger { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%;
+      min-height: 52px; text-align: start; color: var(--admin-ink); }
+    .pbs-ch-collapse-trigger svg { flex: none; color: var(--admin-muted); }
+    .pbs-ch-collapse-trigger[aria-expanded=true] svg { transform: rotate(180deg); }
+    .pbs-ch-collapse .pbs-ch-overview { margin: 0; padding: 0 0 14px; border: 0; background: transparent; }
+    .pbs-ch-collapse .pbs-ch-overview > .pbs-ch-spread:first-child h2 { display: none; }
     .pbs-ch-spread { display: flex; align-items: center; gap: 10px; justify-content: space-between; min-width: 0; }
     .pbs-ch-spread > button, .pbs-ch-spread > .pbs-admin-actions { flex: none; }
     .pbs-ch-spread > button { display: inline-flex; align-items: center; justify-content: center; gap: 8px; color: var(--admin-green); }
@@ -13,6 +25,8 @@ export function AdminChaptersStyles() {
     }
     .pbs-chapters .pbs-ch-columns > .pbs-ch-list { padding: 20px 20px 4px; overflow: hidden; }
     .pbs-ch-list .pbs-ch-spread select { width: auto; border: none; color: var(--admin-green); font-size: 14px; padding-inline: 6px; }
+    .pbs-ch-filters { flex-wrap: wrap; }
+    .pbs-ch-filters select { margin-inline-start: auto; }
     .pbs-ch-search { display: flex; align-items: center; gap: 12px; margin: 6px 0; padding-inline: 14px 4px;
       background: color-mix(in srgb, var(--admin-subtle) 60%, var(--admin-paper)); color: var(--admin-muted);
       border: 1px solid var(--admin-line); border-radius: 14px; min-height: 48px; }
@@ -31,6 +45,7 @@ export function AdminChaptersStyles() {
     .pbs-ch-row > span, .pbs-ch-task > span:first-child, .pbs-ch-row small { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .pbs-ch-row small { display: block; font-size: 12px; font-weight: 400; }
     .pbs-ch-row small[data-ready=true] { color: var(--admin-green); }
+    .pbs-ch-row-chevron { display: none; }
     .pbs-ch-list [role=list] + .pbs-ch-spread { border-top: 1px solid var(--admin-line); padding-top: 4px; }
     .pbs-ch-placeholder p, .pbs-ch-content > p:not([role]), .pbs-admin-panel:has(> .pbs-ch-context) > p { color: var(--admin-muted); line-height: 1.7; }
     .pbs-ch-detail > .pbs-ch-spread h2 { font-size: 22px; }
@@ -102,8 +117,11 @@ export function AdminChaptersStyles() {
       .pbs-ch-columns { grid-template-columns: minmax(0, 1fr); }
       .pbs-chapters .pbs-ch-columns > .pbs-admin-panel { padding: 16px; }
       .pbs-chapters .pbs-ch-columns > .pbs-ch-list { padding: 14px 14px 0; }
+      .pbs-chapters .pbs-ch-columns > .pbs-ch-collapse { padding: 0 14px; }
       .pbs-ch-list [role=list] { margin-inline: -14px; }
-      .pbs-ch-list a.pbs-ch-row { padding-inline: 12px; font-size: 15px; }
+      .pbs-ch-list a.pbs-ch-row { padding-inline: 12px; font-size: 15px; line-height: 1.25; align-content: center; column-gap: 12px; row-gap: 3px; }
+      .pbs-ch-row-status { grid-column: 1; }
+      .pbs-ch-row-chevron { display: block; grid-column: 2; grid-row: 1 / 3; align-self: center; color: var(--admin-muted); }
       .pbs-ch-list a.pbs-ch-row[aria-current] { box-shadow: none; }
       .pbs-ch-detail > .pbs-ch-spread h2 { font-size: 18px; }
       .pbs-ch-detail > .pbs-ch-spread .pbs-admin-actions { gap: 0; }

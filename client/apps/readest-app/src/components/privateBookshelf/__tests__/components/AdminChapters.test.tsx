@@ -46,6 +46,15 @@ test.each([false, true])('loads one book snapshot beside or before the unchanged
   vi.spyOn(window, 'matchMedia').mockReturnValue({ ...window.matchMedia(''), matches: mobile });
   const { api, adminTaskBooks } = fixture();
   const view = render(<AdminChapters api={api} book={book} />);
+  const directory = screen.getByRole('heading', { name: '章节列表' }).closest('section');
+  const toggle = screen.queryByRole('button', { name: '任务与库存总览' });
+  if (mobile) {
+    expect(toggle).toHaveProperty('ariaExpanded', 'false');
+    expect(screen.queryByRole('region', { name: '任务与库存总览' })).toBeNull();
+    expect(toggle?.closest('section')?.nextElementSibling).toBe(directory);
+    fireEvent.click(toggle!);
+    expect(toggle).toHaveProperty('ariaExpanded', 'true');
+  } else expect(toggle).toBeNull();
   const overview = screen.getByRole('region', { name: '任务与库存总览' });
   const panel = within(overview);
   expect(await panel.findByRole('link', { name: '灯塔' })).toHaveProperty('hash', `${root}/2/audio`);
@@ -64,14 +73,37 @@ test.each([false, true])('loads one book snapshot beside or before the unchanged
   expect(summary.getByRole('link', { name: '前往确认' })).toHaveProperty('hash', `${root}/3/audio`);
   expect(overview.textContent).not.toMatch(/audio:a|reprocess:b|storage_full/);
   expect(panel.getByRole('button', { name: /海风.*待确认/ })).toBeTruthy();
-  const directory = screen.getByRole('heading', { name: '章节列表' }).closest('section');
-  expect(mobile ? overview.nextElementSibling : overview.previousElementSibling).toBe(directory);
+  if (mobile) {
+    fireEvent.click(toggle!);
+    expect(screen.queryByRole('region', { name: '任务与库存总览' })).toBeNull();
+  } else expect(overview.previousElementSibling).toBe(directory);
   expect(screen.getByRole('link', { name: /灯塔 待分析/ })).toHaveProperty('hash', `${root}/2/audio`);
   expect(adminTaskBooks).toHaveBeenCalledExactlyOnceWith({ book_id: book.id });
   view.rerender(<AdminChapters api={api} book={book} ordinal={2} />);
   await screen.findByRole('heading', { name: '灯塔' });
   expect(screen.queryByRole('region', { name: '任务与库存总览' })).toBeNull();
   expect(adminTaskBooks).toHaveBeenCalledOnce();
+});
+
+test('mobile book heading exposes the same direct management routes as the shelf menu', async () => {
+  vi.spyOn(window, 'matchMedia').mockReturnValue({ ...window.matchMedia(''), matches: true });
+  const { api, adminAudioInventoryAction } = fixture();
+  const details = { ...book, author: '林舟', chapter_count: 3 };
+  window.history.replaceState(null, '', root);
+  render(<AdminChapters api={api} book={details} />);
+  expect(screen.getByRole('heading', { level: 1, name: book.title })).toBeTruthy();
+  expect(screen.getByText('林舟')).toBeTruthy();
+  expect(screen.getByText('已上架')).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: '更多操作' }));
+  const menu = within(await screen.findByRole('dialog', { name: book.title }));
+  const access = menu.getByRole('link', { name: '读者权限' });
+  const info = `#books/${encodeURIComponent(book.id)}/info`;
+  expect(access).toHaveProperty('hash', `${info}/access`);
+  expect(menu.getByRole('link', { name: '永久删除' })).toHaveProperty('hash', `${info}/delete`);
+  expect(window.location.hash).toBe(root);
+  fireEvent.click(access);
+  expect(window.location.hash).toBe(`${info}/access`);
+  expect(adminAudioInventoryAction).not.toHaveBeenCalled();
 });
 
 test('can navigate from the overview to a different page while the first directory request is pending', async () => {

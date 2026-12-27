@@ -43,9 +43,9 @@ function ChapterRow({ index, style, data }: ListChildComponentProps<Rows>) {
           {flags.length > 0 && <span className='pbs-ch-flags'>
             {flags.map(({ field, Icon: Flag }) => <Flag key={field} size={13} strokeWidth={2.5} />)}
           </span>}
-          {partial && <span>部分可播</span>}
         </span>
         <span className='pbs-ch-cell-title'>{title}</span>
+        <span className='pbs-ch-cell-status'>{partial ? '部分可播' : label}</span>
       </Button>;
     })}
   </div>;
@@ -79,8 +79,11 @@ export function AdminChapterGrid({ bookId, chapters, mobile }: Props) {
       {Object.entries(states).map(([state, { label, Icon }]) => <span key={state} className='badge badge-outline' data-state={state}>
         {Icon ? <Icon size={14} aria-hidden /> : <span className='pbs-ch-hollow' aria-hidden />}{label}
       </span>)}
-      <span className='badge badge-outline'><Clock size={14} aria-hidden />排队中</span>
+      {badges.map(({ field, label, Icon }) => <span key={field} className='badge badge-outline'>
+        <Icon size={14} aria-hidden />{label}
+      </span>)}
     </div>
+    {rows === 0 && <p className='pbs-admin-caption'>暂无章节状态。</p>}
     <FixedSizeList<Rows> width='100%' height={Math.min(rows, mobile ? 4 : 5) * rowHeight}
       innerRef={inner} itemCount={rows} itemSize={rowHeight} overscanCount={2}
       itemData={{ bookId, chapters, mobile, columns }}>{ChapterRow}</FixedSizeList>

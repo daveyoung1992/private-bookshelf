@@ -46,17 +46,17 @@ test('uses the current listening chapter at the full-book entry and executes onl
   expect(state.onFuture).not.toHaveBeenCalled();
 });
 
-test('disables zero targets and prevents submitting a repeated voice until explicitly confirmed', async () => {
+test('disables zero targets and includes same-voice consent in the re-record action', async () => {
   const state = setup({ same_voice_count: 2 });
   state.preview.mockImplementationOnce(async () => ({ diff_id: 'none', expires_at: Date.now() + 60000, chapter_count: 0, segment_count: 0,
     same_voice_count: 0, estimated_chars: 0, estimates: [], unknown_estimates: 0 }));
   render(<AdminCastRegeneration {...state} {...props} onFuture={undefined} voiceId={undefined} characterId={null} />);
   await screen.findByText('共 0 章');
   expect(screen.getByRole('radio', { name: '仅重录当前收听章' }).getAttribute('aria-disabled')).toBe('true');
-  const button = screen.getByRole('button', { name: '确认换声重录 2 章' }) as HTMLButtonElement;
-  expect(button.disabled).toBe(true);
-  fireEvent.click(screen.getByRole('checkbox', { name: '我仍要用相同音色重新录制并消耗合成额度' }));
-  fireEvent.click(button);
+  expect(screen.getByText(/重录这些片段也会消耗合成额度/)).toBeTruthy();
+  expect(screen.queryByRole('checkbox')).toBeNull();
+  expect(state.execute).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole('button', { name: '确认换声重录 2 章（含相同音色）' }));
   await waitFor(() => expect(state.execute).toHaveBeenCalledWith('book-1', { diff_id: 'diff-all', confirm: true, confirm_same_voice: true }));
   expect(state.preview.mock.calls[1]?.[1]).toEqual({ expected_cast_revision_id: 'cast-1', character_id: null, scope: 'all' });
 });

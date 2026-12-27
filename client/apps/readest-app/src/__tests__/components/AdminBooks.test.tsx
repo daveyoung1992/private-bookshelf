@@ -13,6 +13,7 @@ const book: AdminBook = {
 const base = `#books/${encodeURIComponent(book.id)}`;
 const books = Array.from({ length: 150 }, (_, i) => ({ ...book, id: String(i), title: '书目' + i }));
 const filters = { query: '', status: '', category: '', age: '', format: '' };
+const mobileRowHeight = 96;
 function props(overrides: Partial<BookDetailProps> = {}): BookDetailProps {
   return {
     book, busy: false, categories: [{ id: 'fiction', name: '小说' }],
@@ -65,9 +66,15 @@ test('opens chapters from the card and offers direct info and content actions wi
   expect(screen.getByRole('combobox', { name: '选择成员' })).toBeTruthy();
 });
 
-test('system back closes the sheet without opening a book', async () => {
-  render(<AdminBooks books={[{ ...book, enabled: false }]} categories={[]} />);
-  fireEvent.click(button('《雾港来信》更多操作'));
+test('mobile exposes a separate more action and system back closes it without opening a book', async () => {
+  vi.stubGlobal('matchMedia', () => ({ matches: true, addEventListener() {}, removeEventListener() {} }));
+  render(<AdminBooks books={[{ ...book, enabled: false, chapter_count: 48 }]} categories={[]} />);
+  expect(link(book.title)).toBe(`${base}/chapters`);
+  expect(screen.getByRole('link', { name: book.title }).textContent).toContain('48 章');
+  const more = button('《雾港来信》更多操作');
+  expect(more.closest('a')).toBeNull();
+  expect(more.textContent).toBe('更多');
+  fireEvent.click(more);
   expect(link('上架')).toBe(`${base}/info/listing`);
   window.history.back();
   await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
@@ -129,9 +136,9 @@ test('mobile scrolling grows the virtual list in batches, restores position and 
     clientHeight: { value: Number.parseFloat(viewport.style.height) },
     scrollHeight: { get: () => Number.parseFloat(inner.style.height) },
   });
-  expect(inner.style.height).toBe(`${32 * 116}px`);
-  for (const i of [28, 60, 92]) fireEvent.scroll(viewport, { target: { scrollTop: i * 116 } });
-  expect(inner.style.height).toBe(`${128 * 116}px`);
+  expect(inner.style.height).toBe(`${32 * mobileRowHeight}px`);
+  for (const i of [28, 60, 92]) fireEvent.scroll(viewport, { target: { scrollTop: i * mobileRowHeight } });
+  expect(inner.style.height).toBe(`${128 * mobileRowHeight}px`);
   expect(screen.getAllByRole('listitem').length).toBeLessThan(20);
   expect(screen.queryByRole('link', { name: '书目0' })).toBeNull();
   expect(link('书目92')).toBe('#books/92/chapters');
@@ -220,16 +227,16 @@ test('mobile loads only nearby pages, retries a failed append in place and resto
     clientHeight: { value: Number.parseFloat(viewport.style.height) },
     scrollHeight: { get: () => Number.parseFloat(inner.style.height) },
   });
-  const scroll = (i: number) => fireEvent.scroll(viewport, { target: { scrollTop: i * 116 } });
+  const scroll = (i: number) => fireEvent.scroll(viewport, { target: { scrollTop: i * mobileRowHeight } });
   scroll(26);
   expect((await screen.findByRole('alert')).textContent).not.toContain('private');
   expect(link('书目26')).toBe('#books/26/chapters');
   expect(loadPage).toHaveBeenCalledTimes(2);
   fireEvent.click(button('重试'));
-  await waitFor(() => expect(inner.style.height).toBe(`${64 * 116}px`));
+  await waitFor(() => expect(inner.style.height).toBe(`${64 * mobileRowHeight}px`));
   for (const page of [3, 4, 5, 6, 7]) {
     scroll((page - 1) * 32 - 6);
-    await waitFor(() => expect(inner.style.height).toBe(`${page * 32 * 116}px`));
+    await waitFor(() => expect(inner.style.height).toBe(`${page * 32 * mobileRowHeight}px`));
   }
   scroll(203);
   expect(link('书目203')).toBe('#books/203/chapters');
@@ -240,9 +247,9 @@ test('mobile loads only nearby pages, retries a failed append in place and resto
   expect(loadPage.mock.calls.map(([{ page }]) => page)).toEqual(['1', '2', '2', '3', '4', '5', '6', '7', '7']);
   expect(loadPage.mock.calls.at(-1)![0]['status']).toBe('listed');
   const restored = screen.getByRole('list').firstElementChild as HTMLElement;
-  expect(restored.scrollTop).toBe(203 * 116);
-  Object.defineProperties(restored, { clientHeight: { value: 460 }, scrollHeight: { value: 224 * 116 } });
-  fireEvent.scroll(restored, { target: { scrollTop: 170 * 116 } });
+  expect(restored.scrollTop).toBe(203 * mobileRowHeight);
+  Object.defineProperties(restored, { clientHeight: { value: 460 }, scrollHeight: { value: 224 * mobileRowHeight } });
+  fireEvent.scroll(restored, { target: { scrollTop: 170 * mobileRowHeight } });
   await screen.findByRole('link', { name: '书目170' });
   expect(loadPage.mock.calls.at(-1)![0]['page']).toBe('6');
 });

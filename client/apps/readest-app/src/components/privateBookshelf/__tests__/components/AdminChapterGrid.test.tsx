@@ -27,7 +27,7 @@ test('uses the server state, complete titles and independent badges, without exp
   render(<AdminChapterGrid bookId={bookId} chapters={chapters} mobile={false} />);
   const legend = within(screen.getByRole('group', { name: '状态图例' }));
   const labels = ['需处理', '音频处理中', '分析中', '可播放', '待合成', '已回收', '未开始'];
-  for (const text of [...labels, '排队中']) expect(legend.getByText(text)).toBeTruthy();
+  for (const text of [...labels, '排队中', '已暂停', '待确认']) expect(legend.getByText(text)).toBeTruthy();
   const buttons = screen.getAllByRole('button');
   expect(buttons).toHaveLength(7);
   buttons.forEach((button, i) => {
@@ -36,6 +36,7 @@ test('uses the server state, complete titles and independent badges, without exp
     expect(button.title).toContain(labels[i]);
     expect(button.getAttribute('aria-label')).toBe(button.title);
     expect(`${button.textContent} ${button.title}`).not.toMatch(/\d|private/);
+    expect(within(button).getByText(chapter.audio_partial ? '部分可播' : labels[i]!)).toBeTruthy();
     expect(getComputedStyle(within(button).getByText(chapter.title)).textOverflow).toBe('ellipsis');
   });
   expect(buttons[1]!.title).toContain('排队中');

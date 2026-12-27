@@ -231,9 +231,17 @@ test('cancelling a mobile choice restores the row and unavailable narration cann
     true,
   );
   expect(document.activeElement).not.toBe(panel.getByRole('combobox', { name: '搜索小秋的音色' }));
-  fireEvent.click(panel.getByRole('button', { name: '绑定音色组' }));
-  fireEvent.mouseDown(await panel.findByRole('option', { name: /海棠/ }));
+  expect(panel.getByRole('option', { name: /云舒0/, selected: true })).toBeTruthy();
+  fireEvent.mouseDown(panel.getByRole('option', { name: /^云舒1 / }));
+  const firstConfirmation = within(await screen.findByRole('dialog', { name: '小秋换声' }));
+  expect(firstConfirmation.getByText('云舒0 → 云舒1')).toBeTruthy();
+  fireEvent.click(firstConfirmation.getByRole('button', { name: '重新选声' }));
+  const reopened = within(await screen.findByRole('dialog', { name: '为小秋选择音色' }));
+  expect(reopened.getByRole('option', { name: /云舒0/, selected: true })).toBeTruthy();
+  fireEvent.click(reopened.getByRole('button', { name: '绑定音色组' }));
+  fireEvent.mouseDown(await reopened.findByRole('option', { name: /海棠/ }));
   const confirmation = within(await screen.findByRole('dialog', { name: '小秋换声' }));
+  expect(confirmation.getByText('云舒0 → 海棠（音色组）')).toBeTruthy();
   fireEvent.click(confirmation.getByRole('button', { name: '重新选声' }));
   const restored = await screen.findByRole('dialog', { name: '为小秋选择音色' });
   fireEvent.click(within(restored).getByRole('button', { name: '取消' }));
@@ -319,4 +327,11 @@ test('keeps one editable sample across voices, cancels stale responses and stops
   await waitFor(() => expect(button('绑定音色组').getAttribute('aria-pressed')).toBe('true'));
   fireEvent.click(await screen.findByRole('button', { name: '试听候选 · 海棠' }));
   expect(requests[2]?.signal.aborted).toBe(true);
+  fireEvent.click(button('试听候选 · 海棠'));
+  await waitFor(() => expect(requests).toHaveLength(4));
+  requests[3]!.resolve(Object.assign(new Blob(['group-preview']), { actualVoiceLabel: '云舒5' }));
+  expect(await screen.findByText('实际发声 · 云舒5')).toBeTruthy();
+  expect(onChange).not.toHaveBeenCalled();
+  fireEvent.mouseDown(screen.getByRole('option', { name: /海棠/ }));
+  expect(onChange).toHaveBeenCalledExactlyOnceWith('group');
 });

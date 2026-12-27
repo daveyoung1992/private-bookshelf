@@ -10,7 +10,7 @@ import type {
   AudioJobs,
 } from './audio-jobs.ts';
 import { BookCastError, type BookCast, type BookCastAssignment } from './book-cast.ts';
-import type { ManagedTtsSettings } from './managed-settings.ts';
+import { ttsModelBilling, type ManagedTtsSettings } from './managed-settings.ts';
 import { DEFAULT_FORMAT } from './formats.ts';
 import type { ReadingPart } from './reading-plan.ts';
 import { prepareSpeech, type Prepared } from './prepare-speech.ts';
@@ -106,6 +106,78 @@ export class ReadingPlanDiffs {
     this.db = store.db;
     this.cast = cast;
     this.settings = settings;
+    store.reusePreviousAnalysis = (manifest, plan) => this.reusePreviousAnalysis(manifest, plan);
+  }
+  // A final analysis can replace a progressive one after the reader already filled part of a chapter.
+  // Only consider the preceding plan and never cross an explicit recast, replacement or cleanup.
+  private reusePreviousAnalysis(target: Manifest, plan: Plan) {
+    const previousId = this.store.previousPlan(plan);
+    if (!previousId || target.parent_id || plan.origin === 'legacy' || this.store.audio.isReclaimed(target) ||
+        this.db.prepare('SELECT 1 FROM tts_plan_inheritance WHERE cast_revision_id=?').get(target.cast_revision_id)) return;
+    const source = this.db.prepare(`SELECT m.* FROM tts_audio_manifests m JOIN tts_reading_plans p ON p.id=m.plan_id
+      WHERE m.plan_id=? AND m.book_id=? AND m.content_version=? AND m.content_hash=? AND m.chapter_ordinal=?
+        AND p.chapter_hash=? AND p.analysis_revision_id<>? AND p.origin<>'legacy' AND m.state='active' AND m.format=?
+      ORDER BY m.created_at DESC,m.rowid DESC LIMIT 1`).get(previousId, plan.book_id, plan.content_version,
+        plan.content_hash, plan.chapter_ordinal, plan.chapter_hash, plan.analysis_revision_id, target.format) as Manifest | undefined;
+    if (!source) return;
+    const chapter = getChapter(this.db, plan.book_id, plan.chapter_ordinal);
+    if (!chapter || chapter.contentHash !== plan.chapter_hash) return;
+    const local = this.cast.manifestCast(target.id);
+    const { published, assignments, accounts } = this.constraints(plan.book_id, target.cast_revision_id, undefined, local);
+    if (!published || published.analysis_revision_id !== plan.analysis_revision_id) return;
+    const { compatible } = this.inventory(chapter, source, accounts);
+    const missing = new Set(this.db.prepare(`SELECT position FROM tts_manifest_entries
+      WHERE manifest_id=? AND state='missing' AND skip=0`).all(target.id).map(row => row.position));
+    const voices = new Map<string, Set<string>>();
+    let copied = false;
+    for (const part of plan.parts) {
+      if (!missing.has(part.position)) continue;
+      const from = this.store.key(source, part);
+      const clip = this.store.audio.lookup(from);
+      if (!clip?.actual_voice_id) continue;
+      const logical = (part.character_id && assignments.get(part.character_id)) ?? published.narration_voice_id;
+      const role = JSON.stringify([part.character_id, logical]);
+      let allowed = voices.get(role);
+      if (!allowed) {
+        const filter = part.character_id ? this.cast.tags.memberFilter(local ? target.id : target.cast_revision_id,
+          part.character_id, logical) : undefined;
+        const candidates = this.settings.resolveTarget(logical, { admin: true, format: DEFAULT_FORMAT })?.candidates ?? [];
+        allowed = new Set(candidates.filter(c => {
+          if (!filter) return true;
+          const voice = this.settings.getRoutingVoice(c.voice.id);
+          const account = accounts.get(c.account.id);
+          if (!voice || !account) return false;
+          const model = 'model' in account.connection ? account.connection.model : undefined;
+          return filter(voice, account.local || !!account.free || ttsModelBilling(voice.provider, model) === 'free');
+        }).map(c => c.voice.id));
+        voices.set(role, allowed);
+      }
+      if (!allowed.has(clip.actual_voice_id) || !compatible(part, clip)) continue;
+      if (this.store.audio.copyPart(from, this.store.key(target, part), false)) copied = true;
+    }
+    if (copied) this.store.audio.markComplete(physical(target));
+  }
+  recoverAnalysisInventory() {
+    if (this.db.prepare('SELECT 1 FROM tts_plan_schema WHERE version=4').get()) return;
+    const targets = this.db.prepare(`SELECT m.* FROM tts_audio_manifests m
+      JOIN book_cast_revisions r ON r.book_id=m.book_id AND r.id=m.cast_revision_id AND r.state='published'
+      JOIN tts_plan_heads h ON h.book_id=m.book_id AND h.plan_id=m.plan_id AND h.generation>1
+      JOIN books b ON b.id=m.book_id AND b.content_version=m.content_version AND b.content_hash=m.content_hash
+      WHERE m.state='active' AND m.parent_id IS NULL AND m.format=?
+        AND EXISTS(SELECT 1 FROM tts_manifest_entries e WHERE e.manifest_id=m.id AND e.state='missing' AND e.skip=0)
+        AND NOT EXISTS(SELECT 1 FROM tts_audio_manifests s WHERE s.parent_id=m.id AND s.state='staging')`)
+      .all(DEFAULT_FORMAT) as Manifest[];
+    let failed = false;
+    for (const target of targets) {
+      try {
+        if (this.cast.publishedToken(target.book_id)?.cast_revision_id !== target.cast_revision_id) continue;
+        atomic(this.db, () => this.reusePreviousAnalysis(target, this.store.load(target.plan_id)));
+      } catch {
+        failed = true;
+        console.warn('[private-bookshelf] could not restore compatible chapter audio, will retry on restart');
+      }
+    }
+    if (!failed) this.db.prepare("INSERT OR IGNORE INTO tts_plan_schema VALUES (4,datetime('now'))").run();
   }
   replacementGrants(bookId: string) {
     if (!this.db.prepare("SELECT 1 FROM sqlite_schema WHERE name='ai_book_grants'").get()) return undefined;

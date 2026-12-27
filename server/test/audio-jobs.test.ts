@@ -1610,7 +1610,7 @@ test('ordinary v2 jobs fill the active manifest through the real plan and shared
     .get(manifest.id, 'ready')?.count, canonical.length);
 });
 
-test('real inventory queue fills a bounded window after playback starts, then follows progress and chapter jumps', async (t) => {
+test('with clip-sized capacity the real inventory queue keeps a bounded window and follows progress and chapter jumps', async (t) => {
   const longText = Array.from({ length: 35 }, (_, i) =>
     `In scene ${i + 1}, the lantern illuminated the stairway and the travelers kept walking.`).join('\n');
   const f = await fixture(t, ':memory:', [
@@ -1652,7 +1652,10 @@ test('real inventory queue fills a bounded window after playback starts, then fo
       inFlight = true;
       await completion.promise;
     }
-    return { audio: wav, provider: 'mock', contentType: 'audio/wav', actualVoiceId: request.preferredVoiceId ?? request.voiceId,
+    // Distinct objects keep the chapter estimate above the clip-only budget as the window fills.
+    const position = [...first, ...second].findIndex(anchor => segmentId(anchor) === request.workKey);
+    const audio = position < 0 ? wav : buildSineWav({ sampleRate: 24_000, durationMs: 1_000, frequencyHz: 440 + position });
+    return { audio, provider: 'mock', contentType: 'audio/wav', actualVoiceId: request.preferredVoiceId ?? request.voiceId,
       accountId: 'mock', storageAllowed: true };
   } });
   const published: number[] = [];
@@ -1679,11 +1682,10 @@ test('real inventory queue fills a bounded window after playback starts, then fo
   jobs.ensureAutomatic(admin, book.id);
   assert.equal(store.chapterUsage(key(4)).status, 'empty');
   report(4, first[6]!);
-  const inventoryBudget = store.inventoryBudget.bind(store);
   const words = Number(db.prepare('SELECT word_count FROM chapters WHERE book_id=? AND ordinal=5').get(book.id)?.word_count);
   store.inventoryBudget = () => words * 300 * 48;
   assert.equal(inventory.next()?.ordinal, 5, 'the next whole chapter keeps its storage allocation');
-  store.inventoryBudget = inventoryBudget;
+  store.inventoryBudget = () => 900_000;
   assert.equal(inventory.next()?.clip?.position, 8);
   jobs.startScheduler();
   await until(() => inFlight);

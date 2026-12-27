@@ -1,4 +1,4 @@
-import { Button, Disclosure, DisclosureButton, DisclosurePanel, Field, Fieldset, Input, Label, Radio, RadioGroup } from '@headlessui/react';
+import { Button, Disclosure, DisclosureButton, DisclosurePanel, Field, Label, Radio, RadioGroup } from '@headlessui/react';
 import { useEffect, useRef, useState } from 'react';
 import { ApiError, type PrivateBookshelfApi } from '@/services/privateBookshelf';
 import type {
@@ -48,17 +48,17 @@ export function AdminCastRegeneration({ api, bookId, characterId, name, castRevi
   const [scope, setScope] = useState<Scope>(onFuture ? 'future' : 'all');
   const [previews, setPreviews] = useState<Partial<Record<'chapter' | 'all', PreviewState>>>({});
   const [refresh, setRefresh] = useState(0);
-  const [same, setSame] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [uncertain, setUncertain] = useState(false);
   const writing = useRef(false);
   const recordings = api.adminRoleRecordings;
   const selected = scope === 'future' ? undefined : previews[scope]?.data;
+  const includesSameVoice = !!selected?.same_voice_count;
+  const canSubmit = scope === 'future' ? !!onFuture : !!recordings && !!selected?.segment_count;
 
   useEffect(() => {
     setPreviews({});
-    setSame(false);
     if (!castRevisionId || !recordings) return;
     const controller = new AbortController();
     const base = { expected_cast_revision_id: castRevisionId, character_id: characterId,
@@ -79,13 +79,11 @@ export function AdminCastRegeneration({ api, bookId, characterId, name, castRevi
 
   function renew() {
     setError('');
-    setSame(false);
     setRefresh((value) => value + 1);
   }
 
   async function submit() {
-    if (writing.current) return;
-    if (scope === 'future' ? !onFuture : !selected?.segment_count || !recordings || (selected.same_voice_count > 0 && !same)) return;
+    if (writing.current || !canSubmit) return;
     if (selected && !uncertain && selected.expires_at <= Date.now()) {
       renew();
       setError('录音范围已过期，请核对重新读取的范围后确认。');
@@ -97,7 +95,7 @@ export function AdminCastRegeneration({ api, bookId, characterId, name, castRevi
     try {
       if (scope === 'future') await onFuture!();
       else onQueued(await recordings.execute(bookId, { diff_id: selected!.diff_id, confirm: true,
-        ...(same && { confirm_same_voice: true }) }));
+        ...(includesSameVoice && { confirm_same_voice: true }) }));
     } catch (failure) {
       if (scope !== 'future' && failure instanceof ApiError && failure.status === 409) {
         setUncertain(false);
@@ -118,14 +116,15 @@ export function AdminCastRegeneration({ api, bookId, characterId, name, castRevi
   }
 
   const choices = [
-    ...(onFuture ? [{ id: 'future' as const, label: '只用于今后生成的录音' }] : []),
+    ...(onFuture ? [{ id: 'future' as const, label: '仅今后生效' }] : []),
     { id: 'chapter' as const, label: chapterOrdinal === undefined ? '仅重录当前收听章' : '仅重录本章' },
     { id: 'all' as const, label: '该角色的全部已有录音' },
   ];
-  const canSubmit = scope === 'future' ? !!onFuture : !!selected?.segment_count && (!selected.same_voice_count || same);
   const sameVoice = currentLabel === nextLabel;
+  const updatingVoice = !!onFuture || !sameVoice;
+  const rerunLabel = updatingVoice ? '确认换声重录' : '确认同音色重录';
   const submitLabel = scope === 'future' ? '保存配音，不重录'
-    : `${onFuture || !sameVoice ? '确认换声重录' : '确认同音色重录'} ${selected?.chapter_count ?? 0} 章`;
+    : `${rerunLabel} ${selected?.chapter_count ?? 0} 章${updatingVoice && includesSameVoice ? '（含相同音色）' : ''}`;
   return <>
     <CastVoiceStyles />
     <CastDialog open title={onFuture ? `${name}换声` : `${name} · ${sameVoice ? '用相同音色重录' : '换声后更新录音'}`}
@@ -142,9 +141,8 @@ export function AdminCastRegeneration({ api, bookId, characterId, name, castRevi
           <span>{onFuture
             ? `保存后，本书中${name}的新录音都使用「${nextLabel}」。`
             : '已有录音在更新完成前仍可播放，后续新录音自动使用当前配音。'}</span>
-          {!onFuture && sameVoice && <span>所选录音已使用当前音色，无需更新配音。</span>}
         </div>
-        <RadioGroup value={scope} onChange={(value: Scope) => { setScope(value); setSame(false); setError(''); }}
+        <RadioGroup value={scope} onChange={(value: Scope) => { setScope(value); setError(''); }}
           disabled={busy || uncertain} aria-label='已有录音处理方式' className='pbs-admin-stack'>
           {choices.map(({ id, label }) => {
             const state = id === 'future' ? undefined : previews[id];
@@ -169,10 +167,7 @@ export function AdminCastRegeneration({ api, bookId, characterId, name, castRevi
             </DisclosurePanel>
           </Disclosure>
         </>}
-        {!!selected?.same_voice_count && <Fieldset disabled={busy || uncertain} className='pbs-role-same'>
-          <Field className='pbs-admin-check'><Input type='checkbox' checked={same} onChange={(event) => setSame(event.target.checked)} />
-            <Label>我仍要用相同音色重新录制并消耗合成额度</Label></Field>
-        </Fieldset>}
+        {includesSameVoice && <p className='pbs-admin-caption'>所选范围含相同音色的录音，重录这些片段也会消耗合成额度。</p>}
         {error && <p role='alert' className='pbs-cast-dialog-error'>{error}</p>}
         {(uncertain || previews.chapter?.error || previews.all?.error) && <a href={bookHref(bookId)}>查看本书任务</a>}
       </div>
@@ -188,7 +183,6 @@ export function AdminCastRegeneration({ api, bookId, characterId, name, castRevi
         .pbs-role-radio[data-checked] { background: var(--admin-green); box-shadow: inset 0 0 0 4px var(--admin-paper); }
         .pbs-role-estimate > button { min-height: 44px; }
         .pbs-role-estimate p { margin: 8px 0 0; }
-        .pbs-role-same { min-width: 0; margin: 0; padding: 0; border: 0; }
       `}</style>
     </CastDialog>
   </>;

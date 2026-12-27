@@ -133,6 +133,50 @@ async function fixture(t: TestContext, { actor = 'actor', maxRequestBytes }: { a
     admin, review, edit, preview, apply, finish, jobs };
 }
 
+async function transitionAnalysis(t: TestContext, actor: string, beforeUpgrade = false) {
+  const f = await fixture(t);
+  if (beforeUpgrade) f.store.reusePreviousAnalysis = undefined;
+  // The partial analysis has the same text ranges as the final publication.
+  f.db.prepare(`UPDATE tts_reading_plans SET analysis_revision_id='progressive:prior',input_digest='prior' WHERE id=?`)
+    .run(f.original.plan_id);
+  f.db.prepare(`UPDATE book_cast_revisions SET analysis_revision_id='progressive:prior' WHERE id=?`)
+    .run(f.token.cast_revision_id);
+  const next = f.publishCast(actor).published!;
+  const current = f.store.ensureCurrent(f.book.id, 1, next.id, f.token.analysis_revision_id);
+  return { ...f, current, target: current.manifest! };
+}
+
+test('analysis publication reuses matching recordings and leaves changed voices missing', async t => {
+  const f = await transitionAnalysis(t, 'reader');
+  for (const part of f.current.plan.parts) {
+    const clip = f.audio.lookup(f.store.key(f.target, part));
+    if (part.source === 'heading' || part.character_id) assert.equal(clip, null);
+    else assert.equal(clip?.actual_voice_id, 'reader');
+  }
+  assert.equal(f.calls.length, 0);
+});
+
+test('startup fills only compatible analysis gaps once, preserving existing audio and mismatched renders', async t => {
+  const f = await transitionAnalysis(t, 'actor', true);
+  const parts = f.current.plan.parts.filter(p => p.source === 'text');
+  const [first, other, last] = parts;
+  assert.ok(first && other && last);
+  assert.equal(f.audio.lookup(f.key(f.target)), null);
+  assert.ok(f.audio.putImmediate(f.store.key(f.target, first), {
+    actualVoiceId: 'actor', accountId: 'fish', provider: 'fish', roleKey: JSON.stringify('lead'),
+    audio: wav(900), contentType: 'audio/wav',
+  }));
+  const saved = f.audio.lookup(f.store.key(f.target, first));
+  f.db.prepare(`UPDATE tts_manifest_entries SET render_digest='changed' WHERE manifest_id=? AND position=?`)
+    .run(f.original.id, last.position);
+  f.diffs.recoverAnalysisInventory();
+  assert.deepEqual(f.audio.lookup(f.store.key(f.target, first)), saved);
+  assert.ok(f.audio.lookup(f.store.key(f.target, other)));
+  assert.equal(f.audio.lookup(f.store.key(f.target, last)), null);
+  f.diffs.recoverAnalysisInventory();
+  assert.equal(f.calls.length, 0);
+});
+
 test('chapter recast rerenders every part, keeps the book binding and follows the active manifest only', async t => {
   const f = await fixture(t);
   const chapterCast = { narration_voice_id: 'actor', assignments: [{ character_id: 'lead', voice_id: 'reader' }] };

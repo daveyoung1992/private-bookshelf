@@ -320,7 +320,7 @@ export async function routeBookCast(ctx: Ctx, bookId: string, user: User, mode: 
   if (castAudio && !target.temporary && target.manifest?.state==='active' && storageKey.cast_revision_id === key.cast_revision_id && result.cacheable !== false && !cached &&
       (!retainVoice || pinned === previous?.voiceId) &&
       candidates.length > 0) {
-    const { audio, cacheHit } = await castAudio.generateShared(key, role, request, onSynthesis);
+    const { audio, cacheHit } = await castAudio.generateShared(key, role, request, onSynthesis, { inventoryMiss: true });
     if (!canUseVoice(audio.actualVoiceId)) throw new AudioJobError('voice_pin_mismatch', 409);
     send(audio, audio.actualVoiceId, cacheHit);
     return;

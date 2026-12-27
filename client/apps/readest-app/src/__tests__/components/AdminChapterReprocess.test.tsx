@@ -60,12 +60,9 @@ async function reviewRange() {
   await waitFor(() => expect(next()).toHaveProperty('disabled', false));
   fireEvent.click(next());
 }
-async function approveCost() {
-  const checkbox = await screen.findByRole('checkbox', { name: confirmLabel });
-  expect(checkbox).toHaveProperty('checked', false);
-  expect(submit()).toHaveProperty('disabled', true);
-  fireEvent.click(checkbox);
-  expect(submit()).toHaveProperty('disabled', false);
+async function expectReadyToSubmit() {
+  await waitFor(() => expect(submit()).toHaveProperty('disabled', false));
+  expect(screen.queryByRole('checkbox', { name: confirmLabel })).toBeNull();
 }
 
 afterEach(async () => {
@@ -100,7 +97,7 @@ test('whole-book confirmation shows only the summary, keeps the range on return,
   expect(await within(dialog).findByText('至 终章')).toBeTruthy();
   fireEvent.click(screen.getByLabelText('完整录制每一章'));
   await reviewRange();
-  await approveCost();
+  await expectReadyToSubmit();
   expect(screen.getByText('全书 · 共 12 章')).toBeTruthy();
   expect(screen.getByText('预计 AI 字符数 1,200')).toBeTruthy();
   expect(screen.queryByRole('button', { name: nextLabel })).toBeNull();
@@ -115,7 +112,7 @@ test('whole-book confirmation shows only the summary, keeps the range on return,
   expect(screen.queryByText(/预计 AI 字符数/)).toBeNull();
   expect(screen.queryByLabelText(confirmLabel)).toBeNull();
   await reviewRange();
-  await approveCost();
+  await expectReadyToSubmit();
   const button = submit();
   fireEvent.click(button);
   fireEvent.click(button);
@@ -150,7 +147,7 @@ test.each([
     expect(methods.previewChapterReprocess).not.toHaveBeenCalled();
     await reviewRange();
   }
-  await approveCost();
+  await expectReadyToSubmit();
   if (action !== 'analysis') {
     expect(screen.queryByText(/预计 AI 字符数/)).toBeNull();
     expect(screen.getByText(`预计合成 ${force ? 90 : 20} 字符`)).toBeTruthy();
@@ -170,13 +167,13 @@ test('analysis can explicitly include audio changes, and a changed scope needs a
   render(<AdminChapterReprocess api={api} bookId={bookId} total={total} initialOrdinal={2} action='analysis' />);
   await open('重新分析');
   await reviewRange();
-  await approveCost();
+  await expectReadyToSubmit();
   click('修改范围');
   fireEvent.click(screen.getByRole('checkbox', { name: '同时更新受影响的音频' }));
   expect(screen.getByText('分析和语音合成可能消耗额度。')).toBeTruthy();
   await reviewRange();
   expect(screen.queryByRole('checkbox', { name: '同时更新受影响的音频' })).toBeNull();
-  await approveCost();
+  await expectReadyToSubmit();
   expect(screen.getByText('重新分析，只重录有变化的片段。')).toBeTruthy();
   expect(screen.getByText(/分析后如需超出已确认范围的合成，将重新请求确认/)).toBeTruthy();
   expect(methods.previewChapterReprocess).toHaveBeenLastCalledWith(bookId, { start: 2, end: 2, mode: 'update', force: false });
@@ -192,7 +189,7 @@ test('conflicting submit reads the latest task without automatically resending a
   render(<AdminChapterReprocess api={api} bookId={bookId} total={total} initialOrdinal={1} action='audio' />);
   await open('重新生成音频');
   await reviewRange();
-  await approveCost();
+  await expectReadyToSubmit();
   fireEvent.click(submit());
   expect(await screen.findByText(/这本书已有进行中的任务/)).toBeTruthy();
   expect(await screen.findByText('等待处理')).toBeTruthy();
@@ -241,13 +238,13 @@ test('expired and stale confirmations require fresh estimates and consent for au
   expect(await screen.findByText('用量信息已过期，请重新核对并确认。')).toBeTruthy();
   expect(submit()).toHaveProperty('disabled', true);
   click('重新核对用量');
-  await approveCost();
+  await expectReadyToSubmit();
   click('确认更新音频');
   expect(await screen.findByText(/范围、分析或配音已变化/)).toBeTruthy();
   expect(submit()).toHaveProperty('disabled', true);
   expect(methods.startChapterReprocess).toHaveBeenCalledTimes(1);
   click('重新核对用量');
-  await approveCost();
+  await expectReadyToSubmit();
   click('确认更新音频');
   await screen.findByText('已提交音频任务。');
   expect(methods.startChapterReprocess).toHaveBeenCalledTimes(2);
@@ -260,7 +257,7 @@ test('an estimate that expires after consent still blocks the final click', asyn
   render(<AdminChapterReprocess api={api} bookId={bookId} total={total} action='audio' initialOrdinal={2} />);
   await open('重新生成音频');
   await reviewRange();
-  await approveCost();
+  await expectReadyToSubmit();
   const clock = vi.spyOn(Date, 'now').mockReturnValue(expiresAt + 1);
   try {
     click('确认录制 1 章');
@@ -279,7 +276,7 @@ test('unknown submit plus failed status read blocks a fresh check until status i
   render(<AdminChapterReprocess api={api} bookId={bookId} total={total} action='audio' initialOrdinal={2} />);
   await open('重新生成音频');
   await reviewRange();
-  await approveCost();
+  await expectReadyToSubmit();
   fireEvent.click(submit());
   expect(await screen.findByText(/提交结果暂不明确/)).toBeTruthy();
   const recheck = screen.getByRole('button', { name: '重新核对用量' });
@@ -338,7 +335,7 @@ test('system Back closes the picker, returns from review to the selected range, 
   expect(screen.getByRole('dialog', { name: '重新分析' })).toBeTruthy();
   expect(window.history.state?.pbsChapterDialog).toBe(outer);
   await reviewRange();
-  await approveCost();
+  await expectReadyToSubmit();
   await act(async () => window.history.back());
   await screen.findByRole('button', { name: nextLabel });
   expect(screen.getByRole('button', { name: '连续章节', pressed: true })).toBeTruthy();

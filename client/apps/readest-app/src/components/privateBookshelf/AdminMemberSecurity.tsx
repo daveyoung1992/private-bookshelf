@@ -52,11 +52,11 @@ export function AdminMemberSecurity({ api, user, settings, reload, mutate, busy 
       <h2>登录凭据与会话</h2>
       {settings.methods.includes('password') && <p>密码 · {result.has_password ? '已设置' : '未设置'}</p>}
       {credentials.map(({ id, method, title }) => <div className='set-spread set-item' key={`${method}/${id}`}>
-        <span>{title}{!settings.methods.includes(method) && <small>未开放登录</small>}</span>
-        <Button className='set-text danger' aria-label={`撤销${title}`} onClick={() => setOperation({ action: 'revoke', title: `撤销${title}`,
+        <span className='min-w-0'>{title}{!settings.methods.includes(method) && <small>未开放登录</small>}</span>
+        <Button className='set-text danger shrink-0' aria-label={`撤销${title}`} onClick={() => setOperation({ action: 'revoke', title: `撤销${title}`,
           credential: { method, credential_id: id } })}>撤销</Button>
       </div>)}
-      <Button className='set-text danger' onClick={() => setOperation({ action: 'revoke', title: '撤销全部会话' })}>撤销全部会话</Button>
+      <Button className='set-text danger justify-self-start' onClick={() => setOperation({ action: 'revoke', title: '撤销全部会话' })}>撤销全部会话</Button>
     </section>
     {settings.methods.includes('password') && result.has_password && !user.disabled && member?.status !== 'pending' &&
       <SettingsOptions standalone title='修改密码'>
@@ -73,7 +73,7 @@ export function AdminMemberSecurity({ api, user, settings, reload, mutate, busy 
       <h2>为原账号补办</h2>
       {local.map((method) => {
         const registered = method === 'passkey' ? result.passkeys.length > 0 : result.has_password;
-        return <Button key={method} className={registered ? 'set-text danger' : 'set-text'}
+        return <Button key={method} className={`set-text justify-self-start text-left${registered ? ' danger' : ''}`}
           onClick={() => setInvite({ method, purpose: registered ? 'recover' : 'activate' })}>
           {registered ? '恢复账号' : '添加登录方式'} · {methodLabels[method]}</Button>;
       })}

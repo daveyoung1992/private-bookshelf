@@ -7,6 +7,8 @@ import { test } from 'node:test';
 import { createBook, createUser, parseUserInput } from '../src/admin.ts';
 import { buildSineWav } from '../src/tts/wav.ts';
 import { AudioFlights } from '../src/tts/audio-flights.ts';
+import { CastAudio } from '../src/tts/cast-audio.ts';
+import { ManagedTtsRouter, type ManagedSpeakRequest } from '../src/tts/managed-router.ts';
 import { auth, jsonBody, startTestServer } from './helpers.ts';
 
 const passField = ['pass', 'word'].join('');
@@ -125,14 +127,22 @@ test('two readers share a missing segment, cached audio survives disabled suppli
   const play = (token: string, rate = 1) => post(`${path}/speak`, token, { chapter_ordinal: 1, source: 'text', start: 0, end: text.length,
     content_version: 1, cast_revision_id: cast.cast_revision_id, playback_id: randomUUID(), sentence_start: 0, rate });
 
+  const bothMissing = Promise.withResolvers<void>();
+  const generateShared = CastAudio.prototype.generateShared;
+  let missing = 0;
+  t.mock.method(CastAudio.prototype, 'generateShared', function (this: CastAudio, ...args: Parameters<typeof generateShared>) {
+    if (++missing === 2) bothMissing.resolve();
+    return generateShared.apply(this, args);
+  });
   const firstAudio = play(first, 1.1);
   await started.promise;
   const secondAudio = play(second, 1.5);
+  await bothMissing.promise;
   assert.equal((await play(denied)).status, 404);
   resume.resolve();
   const both = await Promise.all([firstAudio, secondAudio]);
   assert.ok(both.every((response) => response.ok && response.headers.get('x-pbs-audio-rate') === 'client'));
-  assert.deepEqual(both.map((response) => response.headers.get('x-pbs-audio-source')).sort(), ['live', 'shared']);
+  assert.deepEqual(both.map((response) => response.headers.get('x-pbs-audio-source')), ['live', 'live']);
   for (const response of both) assert.deepEqual(Buffer.from(await response.arrayBuffer()), wave);
   assert.equal(synthesisCount, 1);
   assert.equal(app.db.prepare('SELECT SUM(requests) AS total FROM tts_usage').get()?.total, 1);
@@ -179,6 +189,101 @@ test('two readers share a missing segment, cached audio survives disabled suppli
   await saved.arrayBuffer();
   assert.equal((await play(denied)).status, 404);
   assert.equal(synthesisCount, 1);
+});
+
+test('waiting for background cast audio records a live delivery and later inventory hits are shared', { timeout: 10_000 }, async (t) => {
+  const heading = '车站';
+  const wave = buildSineWav({ sampleRate: 24_000, durationMs: 100, frequencyHz: 440 });
+  const started = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  const calls: string[] = [];
+  const upstream = createServer(async (request, response) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of request) chunks.push(chunk as Buffer);
+    if (request.url === '/v1/chat/completions') {
+      response.writeHead(200, { 'content-type': 'application/json' })
+        .end(JSON.stringify({ choices: [{ message: { content: '{"characters":[],"dialogue":[]}' } }] }));
+      return;
+    }
+    const { text } = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { text: string };
+    calls.push(text);
+    if (text === heading) {
+      started.resolve();
+      await finish.promise;
+    }
+    response.writeHead(200, { 'content-type': 'audio/wav' }).end(wave);
+  });
+  upstream.listen(0, '127.0.0.1');
+  await once(upstream, 'listening');
+  t.after(() => {
+    finish.resolve();
+    return new Promise<void>((resolve) => upstream.close(() => resolve()));
+  });
+  const base = `http://127.0.0.1:${(upstream.address() as { port: number }).port}`;
+  const passphrase = 'local-background-delivery-test';
+  const app = await startTestServer({ [adminKey]: passphrase, PBS_AUDIO_MAX_BYTES: '10485760', PBS_AUDIO_MIN_FREE_BYTES: '0',
+    PBS_PLAYBACK_QUALITY_ENABLED: 'true',
+    PBS_AI_ACCOUNTS: JSON.stringify([{ id: 'ai', label: 'Test', base_url: `${base}/v1`, local: true,
+      models: [{ id: 'model', label: 'Test', structured: true }] }]),
+    PBS_TTS_ACCOUNTS: JSON.stringify([{ id: 'tts', label: 'Test', base_url: base, local: true, provider: 'qwen',
+      voices: [{ id: 'narrator', label: 'Narrator', gender: 'neutral', language: 'zh-CN', provider_voice_id: 'fixture' }] }]),
+  });
+  t.after(() => app.close());
+  const text = '列车进站。';
+  const book = createBook(app.db, { title: 'Test novel', language: 'zh-CN', chapters: [{ title: heading, text }] });
+  const admin = await app.login('admin', passphrase);
+  const post = (path: string, data: unknown, method = 'POST') => app.request(path, auth(admin, jsonBody(data, { method })));
+  await object(await post('/api/admin/ai/settings', { account_id: 'ai', model_id: 'model' }, 'PUT'));
+  const { job } = await object(await post('/api/admin/ai/jobs', { book_id: book.id }), 202);
+  const aiPath = `/api/admin/ai/jobs/${job.id}`;
+  await waitUntil(async () => object(await app.request(aiPath, auth(admin))), data => data.job.status === 'ready');
+  const { revision } = await object(await post(`${aiPath}/result`, { publish: true, patch: {} }, 'PUT'));
+  const cast = await object(await post(`/api/admin/tts/books/${book.id}/cast`, {
+    content_version: 1, analysis_revision_id: revision.id, narration_voice_id: 'narrator', fallback: 'sentence', publish: true,
+  }, 'PUT'));
+  await started.promise;
+  assert.deepEqual(calls, [heading]);
+
+  const checkedInventory = Promise.withResolvers<void>();
+  const speak = ManagedTtsRouter.prototype.speak;
+  t.mock.method(ManagedTtsRouter.prototype, 'speak', function (this: ManagedTtsRouter, request: ManagedSpeakRequest) {
+    if (request.background || !request.checkSharedClip) return speak.call(this, request);
+    const checkSharedClip = request.checkSharedClip;
+    return speak.call(this, { ...request, checkSharedClip: () => {
+      checkSharedClip();
+      checkedInventory.resolve();
+    } });
+  });
+  const play = () => post(`/api/books/${book.id}/book-cast/speak`, {
+    chapter_ordinal: 1, source: 'heading', start: 0, end: heading.length, content_version: 1,
+    cast_revision_id: cast.cast_revision_id, playback_id: randomUUID(), rate: 1, sentence_start: 0,
+  });
+  const pending = play();
+  await checkedInventory.promise;
+  finish.resolve();
+  const readDelivery = async (response: Response) => {
+    assert.equal(response.status, 200);
+    assert.deepEqual(Buffer.from(await response.arrayBuffer()), wave);
+    const id = response.headers.get('x-pbs-delivery-id');
+    assert.ok(id);
+    const delivery = await waitUntil(async () => app.db.prepare(`SELECT source, attempt_ids, synthesis_ms, server_buffer_ms
+      FROM playback_quality_deliveries WHERE id=?`).get(id), Boolean);
+    return { header: response.headers.get('x-pbs-audio-source'), ...delivery };
+  };
+  const waited = await readDelivery(await pending);
+  const stocked = await readDelivery(await play());
+  assert.deepEqual([waited.header, waited.source, stocked.header, stocked.source], ['live', 'live', 'shared', 'shared']);
+  for (const delivery of [waited, stocked]) {
+    assert.equal(delivery.attempt_ids, '[]');
+    assert.equal(delivery.synthesis_ms, null);
+    assert.ok(Number(delivery.server_buffer_ms) >= 100);
+  }
+  const audioJobsPath = `/api/admin/tts/audio-jobs?book_id=${book.id}`;
+  await waitUntil(async () => object(await app.request(audioJobsPath, auth(admin))), data => data.jobs[0]?.status === 'ready');
+  assert.deepEqual(calls, [heading, text]);
+  const attempts = app.db.prepare('SELECT source, status FROM managed_tts_attempts WHERE book_id=? ORDER BY rowid').all(book.id);
+  assert.deepEqual(attempts.map(({ source, status }) => [source, status]), [['background', 'succeeded'], ['background', 'succeeded']]);
+  assert.equal(app.db.prepare('SELECT SUM(requests) AS total FROM tts_usage').get()?.total, null);
 });
 
 test('chapter failover publishes a complete replacement for one role while other audio stays available', { timeout: 15_000 }, async (t) => {

@@ -15,7 +15,7 @@ import { assignmentValue, baseRevision, castError, castSuggestion, characterTrai
 type Character = BookCastAdmin['characters'][number];
 type Props = { api: PrivateBookshelfApi; book: AdminBook; chapterOrdinal?: number; chapterCharacters?: string[]; returnTo?: 'info' | 'tasks' | 'stock' | number };
 type Role = string | null;
-type Flow = { id: Role; fromDetail: boolean };
+type Flow = { id: Role; fromDetail: boolean; origin: string };
 type ListLocation = { query: string; page: number; scroll: number };
 const locations = new WeakMap<PrivateBookshelfApi, Map<string, ListLocation>>();
 const pageSize = 30;
@@ -203,8 +203,9 @@ function BookCast({ api, book, chapterOrdinal, chapterCharacters, returnTo }: Pr
   const chapter = chapterOrdinal !== undefined;
   const bookRoot = `#books/${encodeURIComponent(book.id)}`;
   const chapterCastHref = `${bookRoot}/cast/${chapterOrdinal}`;
+  const returnChapter = typeof returnTo === 'number' ? returnTo : undefined;
   const [returnHref, returnLabel] = returnTo === 'info' ? [`${bookRoot}/info`, '返回书籍资料'] :
-    typeof returnTo === 'number' ? [`${bookRoot}/chapters/${returnTo}/roles`, '返回本章角色'] :
+    returnChapter !== undefined ? [`${bookRoot}/chapters/${returnChapter}/roles`, '返回本章角色'] :
     returnTo === 'tasks' ? ['#tasks', '返回任务'] :
     [`${bookRoot}/chapters`, '返回章节列表'];
   const [data, setData] = useState<BookCastAdmin>();
@@ -428,7 +429,9 @@ function BookCast({ api, book, chapterOrdinal, chapterCharacters, returnTo }: Pr
     heading.current?.focus({ preventScroll: true });
   }, [view]);
   function showPicker(id: Role, fromDetail: boolean, trigger?: HTMLElement) {
-    stopPreview(); if (trigger) listTrigger.current = trigger; setPicker({ id, fromDetail });
+    stopPreview();
+    if (trigger) listTrigger.current = trigger;
+    setPicker({ id, fromDetail, origin: window.location.href });
   }
   function focusList() {
     requestAnimationFrame(() => {
@@ -439,10 +442,19 @@ function BookCast({ api, book, chapterOrdinal, chapterCharacters, returnTo }: Pr
     });
   }
   function closePicker() { setPicker(undefined); if (!picker?.fromDetail) focusList(); }
-  function complete(flow: Flow) {
+  function closeFlow() {
     stopPreview(); setConfirmation(undefined); setPicker(undefined);
+  }
+  function complete(flow: Flow) {
+    closeFlow();
+    if (window.location.href !== flow.origin) return;
     if (chapter && flow.fromDetail) back();
+    else if (!chapter && returnChapter !== undefined) window.location.hash = returnHref;
     else if (!flow.fromDetail) focusList();
+  }
+  function showRegeneration(id: Role) {
+    stopPreview();
+    setConfirmation({ id, fromDetail: true, origin: window.location.href });
   }
 
   async function saveFuture(flow: Flow & { voiceId?: string }) {
@@ -465,13 +477,12 @@ function BookCast({ api, book, chapterOrdinal, chapterCharacters, returnTo }: Pr
         }, false);
       } else saved = await api.adminSaveBookCastBinding(book.id, input);
       setData(saved);
-      await read().catch(() => saved);
     } catch (failure) {
       const latest = await read().catch(() => undefined);
       const saved = latest && displayRevision(latest);
       const actual = flow.id === null ? saved?.narration_voice_id : assignmentValue(saved, flow.id);
       if (actual !== flow.voiceId || failure instanceof ApiError && failure.status === 409) {
-        if (!latest) { setError('保存结果暂未确认，请刷新配音后核对。'); complete(flow); }
+        if (!latest) { setError('保存结果暂未确认，请刷新配音后核对。'); closeFlow(); }
         throw failure;
       }
     }
@@ -693,12 +704,12 @@ function BookCast({ api, book, chapterOrdinal, chapterCharacters, returnTo }: Pr
             </Button>
           </>}
           {status.outdated ? <Button className='pbs-role-action' aria-label='更新已有录音' disabled={!enabled || loading}
-            onClick={() => { stopPreview(); setConfirmation({ id: detail, fromDetail: true }); }}>
+            onClick={() => showRegeneration(detail)}>
             <MicVocal size={19} aria-hidden /><span><strong>更新已有录音</strong><small className='pbs-role-old'>{status.old || status.description}</small></span><ChevronRight size={18} aria-hidden />
           </Button> : <Disclosure>
             <DisclosureButton className='pbs-role-more'>更多操作</DisclosureButton>
             <DisclosurePanel><Button className='pbs-role-action' disabled={!enabled || loading}
-              onClick={() => { stopPreview(); setConfirmation({ id: detail, fromDetail: true }); }}>
+              onClick={() => showRegeneration(detail)}>
               <MicVocal size={19} aria-hidden /><span><strong>用当前配音重录</strong></span><ChevronRight size={18} aria-hidden />
             </Button></DisclosurePanel>
           </Disclosure>}
@@ -722,9 +733,9 @@ function BookCast({ api, book, chapterOrdinal, chapterCharacters, returnTo }: Pr
     {picker && data && <CastVoicePicker api={api} bookId={book.id} target={{ characterId: picker.id, name: roleName(picker.id) }}
       options={data.voice_options} recent={recent} current={binding(picker.id)} narration={voices.has(narration) ? narration : ''}
       suggested={picker.id === null ? suggestion?.narrator?.narration : suggestion?.assignments.get(picker.id)}
-      paused={!!confirmation} onClose={closePicker} onSelect={(value) => { if (value !== binding(picker.id)) setConfirmation({ ...picker, voiceId: value }); }} />}
+      paused={!!confirmation} onClose={closePicker} onSelect={(value) => setConfirmation({ ...picker, voiceId: value })} />}
     {confirmation && data && <AdminCastRegeneration key={JSON.stringify([confirmation.id, confirmation.voiceId, data.cast_revision_id])}
-      api={api} bookId={book.id} name={roleName(confirmation.id)} characterId={confirmation.id} chapterOrdinal={chapterOrdinal}
+      api={api} bookId={book.id} name={roleName(confirmation.id)} characterId={confirmation.id} chapterOrdinal={chapterOrdinal ?? returnChapter}
       castRevisionId={enabled ? data.published!.id : null}
       currentLabel={refreshingOld ? `${voiceLabel(confirmation.id)} · ${status.old || status.description}` : voiceLabel(confirmation.id)}
       nextLabel={voiceLabel(confirmation.id, confirmation.voiceId ?? binding(confirmation.id))}

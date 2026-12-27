@@ -1,5 +1,5 @@
 import { Button, Input, Select } from '@headlessui/react';
-import { MicVocal, Search, X } from 'lucide-react';
+import { ChevronRight, LocateFixed, MicVocal, Search, X } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { FixedSizeList, type ListChildComponentProps } from 'react-window';
 import type { BookAudioChapter, BookAudioPage, PrivateBookshelfApi } from '@/services/privateBookshelf';
@@ -37,7 +37,8 @@ function ChapterRow({ index, style, data }: ListChildComponentProps<Rows>) {
   return <div style={style} role='listitem' aria-posinset={at + 1} aria-setsize={page?.filtered_total}>
     <a href={`${data.href}/${ordinal}/${data.tab}`} className='pbs-ch-row' aria-current={data.selected === ordinal || undefined}>
       <span title={title}>{title}{hint && <small>{hint}</small>}</span>
-      <small data-ready={status === 'complete'}>{label}</small>
+      <small className='pbs-ch-row-status' data-ready={status === 'complete'}>{label}</small>
+      <ChevronRight className='pbs-ch-row-chevron' size={16} aria-hidden />
     </a>
   </div>;
 }
@@ -58,6 +59,9 @@ export function AdminChaptersList({ api, bookId, ordinal, tab, mobile, children 
   });
   const initial = useRef(!ordinal && !locations.get(api)?.has(bookId));
   const [ready, setReady] = useState<Set<number>>();
+  const [locating, setLocating] = useState(false);
+  const [locateFeedback, setLocateFeedback] = useState<{ text: string; error?: boolean }>();
+  const locatingRecent = useRef(false);
   const { q, status } = location;
   const page = Math.floor(location.top / height / size) + 1;
   const [pages, setPages] = useState(new Map<number, BookAudioPage>());
@@ -92,10 +96,33 @@ export function AdminChaptersList({ api, bookId, ordinal, tab, mobile, children 
     setLocation(value);
     setVisible({ first: next, last: next });
     setError('');
+    setLocateFeedback(undefined);
     loaded.current = new Map();
     setPages(loaded.current);
   }, [size]);
   function reset(target?: number) { change(locate(size, target ?? ordinal ?? saved.current.selected)); }
+  async function locateRecent() {
+    if (!result || locatingRecent.current) return;
+    locatingRecent.current = true;
+    setLocating(true);
+    setLocateFeedback(undefined);
+    const locationAtClick = saved.current;
+    const topAtClick = scroll.current;
+    const stillHere = () => saved.current === locationAtClick && scroll.current === topAtClick && route.current === ordinal;
+    try {
+      const { books } = await api.adminTaskBooks({ book_id: bookId });
+      if (!stillHere()) return;
+      const snapshot = books.find((book) => book.book_id === bookId && book.content_version === result.content_version);
+      const recent = snapshot?.replenishment.focus_ordinal;
+      if (recent != null && recent > 0 && recent <= result.total_chapters) reset(recent);
+      else setLocateFeedback({ text: snapshot ? '暂无最近收听记录。' : '暂时无法确认当前版本的收听位置。' });
+    } catch (failure) {
+      if (stillHere()) setLocateFeedback({ text: aiError(failure, '最近收听位置读取失败。'), error: true });
+    } finally {
+      locatingRecent.current = false;
+      setLocating(false);
+    }
+  }
   const refresh = useCallback(() => {
     loaded.current = new Map();
     retry((n) => n + 1);
@@ -204,8 +231,11 @@ export function AdminChaptersList({ api, bookId, ordinal, tab, mobile, children 
           onChange={(event) => change({ ...saved.current, q: event.target.value, top: 0 })} />
         {q && <Button aria-label='清空' onClick={() => reset()}><X size={18} /></Button>}
       </div>
-      <div className='pbs-ch-spread'>
+      <div className='pbs-ch-spread pbs-ch-filters'>
         <small aria-live='polite'>{result ? `共 ${total} 章` : !error && '正在查找…'}</small>
+        {!!result?.total_chapters && <Button disabled={locating} onClick={() => void locateRecent()}>
+          <LocateFixed size={16} aria-hidden />{locating ? '正在定位…' : '定位最近收听'}
+        </Button>}
         <Select aria-label='筛选状态' value={status}
           onChange={(event) => change({ ...saved.current, status: event.target.value as Location['status'], top: 0 })}>
           <option value=''>全部</option>
@@ -213,10 +243,12 @@ export function AdminChaptersList({ api, bookId, ordinal, tab, mobile, children 
         </Select>
       </div>
       {retryList}
+      {locateFeedback && <p className='pbs-admin-caption' role={locateFeedback.error ? 'alert' : 'status'}>{locateFeedback.text}</p>}
       <div ref={host} role='list' aria-label='章节'>
         {count > 0 && !(mobile && ordinal) && <FixedSizeList<Rows> width='100%' height={Math.min(count * height, capacity)}
           itemSize={height} itemCount={count} overscanCount={4} initialScrollOffset={Math.max(0, Math.min(scroll.current - start * height, count * height - capacity))}
-          itemData={{ pages, start, context, size, ready, href: `#books/${encodeURIComponent(bookId)}/chapters`, tab, selected: ordinal ?? saved.current.selected }}
+          itemData={{ pages, start, context, size, ready,
+            href: `#books/${encodeURIComponent(bookId)}/chapters`, tab, selected: ordinal ?? saved.current.selected }}
           onScroll={({ scrollOffset }) => {
             if (scrollOffset > 0) initial.current = false;
             saved.current.top = scroll.current = start * height + Math.max(0, scrollOffset);

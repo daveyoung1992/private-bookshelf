@@ -1,12 +1,23 @@
 import { Button } from '@headlessui/react';
 import { ListChecks, Pause, Play, RefreshCw, TriangleAlert, X } from 'lucide-react';
-import { useCallback, useState, type ReactNode } from 'react';
+import { createContext, useCallback, useContext, useState, type ReactNode } from 'react';
 import { ApiError, type AdminBook, type AiJob, type AudioJobAction, type PrivateBookshelfApi } from '@/services/privateBookshelf';
 import type { AdminTaskStatus } from '@/services/privateBookshelf/adminTasks';
-import { AiTime, isPartialAnalysisReady, useAiMutation, useAiRead } from './AdminAiState';
-import { aiJobHref, AudioFeedback, AudioProgress, castHref, chapterHref, TaskDestination, TaskPage, taskHref, taskReason } from './AdminAudioUi';
+import { isPartialAnalysisReady, useAiMutation, useAiRead } from './AdminAiState';
+import { aiJobHref, AudioFeedback, AudioProgress, castHref, chapterHref, TaskDestination, TaskPage, taskHref, taskReason, TaskRetryTime } from './AdminAudioUi';
 import { ChapterPanel, chapterTitle, useAdminChapterTitles } from './AdminChapterRange';
-import { AdminEmpty, AdminTitle } from './AdminUi';
+import { AdminEmpty, AdminStatus, AdminTitle } from './AdminUi';
+
+export const TaskDetailNavigation = createContext<{ blockers: { id: string; href: string }[] } | null>(null);
+
+export function TaskProgress({ completed, total }: { completed: number; total: number }) {
+  if (total <= 0) return null;
+  if (completed > 0) return <AudioProgress completed={completed} total={total} />;
+  return <div className='pbs-task-progress' aria-live='polite'>
+    <small>0 / {total.toLocaleString('zh-CN')} 章</small>
+    <div className='pbs-task-progress-track'><progress aria-label='任务进度' value={0} max={total} /><span>0%</span></div>
+  </div>;
+}
 
 export const taskStatuses = {
   queued: '排队中', running: '进行中', awaiting_confirmation: '待确认', paused: '已暂停', waiting: '排队中',
@@ -32,6 +43,12 @@ const controls = {
 };
 
 type Action = AudioJobAction;
+const allowedStatuses: Record<Action, AdminTaskStatus[]> = {
+  pause: ['queued', 'running', 'waiting'],
+  resume: ['paused', 'waiting'],
+  retry: ['failed', 'waiting', 'awaiting_confirmation'],
+  cancel: ['queued', 'running', 'waiting', 'paused', 'failed'],
+};
 type Props = {
   name: string; title: string; kind: string; status: AdminTaskStatus; range?: ReactNode; reason?: string;
   progress?: { completed: number; total: number }; retryAt?: string | null; note?: ReactNode;
@@ -58,7 +75,7 @@ export function TaskActions({ name, title, kind, status, range, actions = [], ac
   const mutation = useAiMutation();
   const [failure, setFailure] = useState('');
   const blocked = disabled || mutation.busy;
-  const available = actions.filter((action) => Object.hasOwn(controls, action));
+  const available = act ? actions.filter(action => Object.hasOwn(allowedStatuses, action) && allowedStatuses[action].includes(status)) : [];
   function perform(action: Action) {
     if (!act || blocked || !available.includes(action)) return;
     setConfirm(undefined);
@@ -79,7 +96,7 @@ export function TaskActions({ name, title, kind, status, range, actions = [], ac
           const cancel = action === 'cancel';
           return <Button key={action} className={`pbs-admin-button ${cancel ? 'danger' : 'primary'}`} disabled={blocked}
             onClick={() => cancel ? setConfirm('cancel') : perform(action)}>
-            {!cancel && <Icon aria-hidden size={16} />}{label}
+            <Icon aria-hidden size={16} />{label}
           </Button>;
         })}
       </div>}
@@ -88,7 +105,7 @@ export function TaskActions({ name, title, kind, status, range, actions = [], ac
       <strong>{name} · {title}</strong>
       {range && <small>{range}</small>}
       <p>停止后续处理，保留已完成的分析和录音。</p>
-      <Button className='pbs-admin-button primary' style={{ width: '100%', background: '#a6392b', borderColor: '#a6392b' }}
+      <Button className='pbs-admin-button danger' style={{ width: '100%' }}
         disabled={blocked} onClick={() => perform(confirm)}>确认取消任务</Button>
       <Button className='pbs-admin-button' style={{ width: '100%' }} onClick={() => setConfirm(undefined)}>{compact ? '返回列表' : '返回详情'}</Button>
     </ChapterPanel>}
@@ -97,25 +114,31 @@ export function TaskActions({ name, title, kind, status, range, actions = [], ac
 
 export function TaskDetail(props: Props) {
   const { name, title, kind, status, statusLabel, range, progress, reason, retryAt, note, actions = [], children, source } = props;
+  const navigation = useContext(TaskDetailNavigation);
   const warning = needsAttention(status, reason);
+  const blocked = !!navigation?.blockers.length;
   return <TaskPage>
-    <AdminTitle title={name} actions={<a href='#tasks'>返回任务列表</a>} />
+    <AdminTitle title={name} actions={!navigation && <a href='#tasks'>返回任务列表</a>} />
     <section className='pbs-admin-panel pbs-admin-stack' aria-label='任务详情'>
       <div className='pbs-admin-inset pbs-admin-stack'>
-        <div className='pbs-admin-actions'><strong>{title}</strong>
-          <small aria-live='polite' style={{ color: warning ? 'var(--admin-red)' : status === 'ready' ? 'var(--admin-green)' : undefined }}>
-            {statusLabel ?? taskStatuses[status]}
-          </small>
+        <div className='pbs-task-summary'><strong>{title}</strong>
+          <span aria-live='polite'><AdminStatus warning={warning || blocked} active={status === 'ready' || status === 'running'}>
+            {statusLabel ?? (status === 'waiting' ? '等待中' : taskStatuses[status])}
+          </AdminStatus></span>
         </div>
-        {progress && <AudioProgress {...progress} />}
+        {progress && <TaskProgress {...progress} />}
       </div>
-      <TaskActions {...props} />
-      <div className={`pbs-admin-message pbs-task-note${warning ? ' error' : ''}`}>
+      <div className={`pbs-admin-message pbs-task-note${warning || blocked ? ' error' : ''}`}>
+        {blocked && <strong>等待阻塞任务释放占用。</strong>}
         {(reason || status === 'failed') && <strong><TriangleAlert aria-hidden size={16} className='inline' /> {reason || '处理暂时中断。'}</strong>}
-        <p>{note ?? taskNote(status, actions)}</p>
-        {retryAt && <small>预计重试 <AiTime value={retryAt} /></small>}
+        {(note || !blocked) && <p>{note ?? taskNote(status, actions)}</p>}
+        <TaskRetryTime value={retryAt} paused={status === 'paused'} />
+        {navigation?.blockers.map(({ id, href }) => <a key={id} className='pbs-admin-button pbs-task-blocker' href={href}>
+          查看阻塞任务 · {id}
+        </a>)}
       </div>
       <dl><dt>任务类型</dt><dd>{kind}</dd>{range && <><dt>处理范围</dt><dd>{range}</dd></>}{children}</dl>
+      <TaskActions {...props} />
     </section>
     {source}
   </TaskPage>;

@@ -134,7 +134,7 @@ try {
   const save = async (role, voice, group = false) => {
     await selectVoice(role, voice, group);
     const dialog = confirmation(role);
-    await dialog.getByRole('radio', { name: '只用于今后生成的录音' }).click();
+    await dialog.getByRole('radio', { name: '仅今后生效' }).click();
     await dialog.getByRole('button', { name: '保存配音，不重录', exact: true }).click();
     await admin.getByRole('status').filter({ hasText: `${role}的配音已保存。` }).waitFor();
     await roleRow(role).getByText(new RegExp(voice)).waitFor();
@@ -308,7 +308,7 @@ try {
   await admin.getByText('暂无进行中的任务。').waitFor();
   await admin.getByRole('tab', { name: '历史记录' }).click();
   const history = admin.getByRole('region', { name: '任务记录', exact: true });
-  const fillTask = history.getByRole('link').and(history.locator(`a[href$="/${encodeURIComponent(fillJob.id)}"]`));
+  const fillTask = history.getByRole('link').and(history.locator(`a[href^="#tasks/detail/${encodeURIComponent(`audio:${fillJob.id}`)}?"]`));
   await fillTask.click();
   await admin.getByRole('heading', { name: '范围补齐', level: 1, exact: true }).waitFor();
   await admin.getByRole('region', { name: '任务详情' }).getByText('已完成', { exact: true }).waitFor();

@@ -24,7 +24,7 @@ function PrivateChrome({ reading }: { reading: boolean }) {
     <meta name='apple-mobile-web-app-status-bar-style' content='black-translucent' />
     <meta name='apple-mobile-web-app-title' content='私有书架' />
     <link rel='manifest' href={`${privateShelfUrl}private-bookshelf.webmanifest`} />
-    <style>{`html:root { ${tokens} }
+    <style>{`html:root { ${tokens} --pbs-chrome-scheme:${shelf.colorScheme}; }
       dialog.modal:not([open]) > .dialog-overlay { display: none; }
       html:root, html:root body, html:root #__next { border-radius: 0; background-color: ${background}; }`}</style>
   </Head>;

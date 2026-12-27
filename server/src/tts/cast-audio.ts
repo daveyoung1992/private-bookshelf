@@ -178,10 +178,12 @@ export class CastAudio {
 
   async generateShared(key: SharedAudioKey, role: string | null,
     request: ManagedSpeakRequest & { signal: AbortSignal; beforeAttempt: () => void },
-    onSynthesis: (result: ManagedSynthesisResult) => void): Promise<{ audio: ManagedSynthesisResult; cacheHit: boolean }> {
+    onSynthesis: (result: ManagedSynthesisResult) => void,
+    { inventoryMiss = false } = {}): Promise<{ audio: ManagedSynthesisResult; cacheHit: boolean }> {
     this.#checkFormat(key, request.format);
     const roleKey = JSON.stringify(role);
-    let generated = false;
+    // Requests joining in-flight work also waited for synthesis. Only count inventory present on entry.
+    const cacheHit = !inventoryMiss && !!this.#store.lookup(key);
     const segment = segmentId(key);
     const initialPin = this.#store.chapterVoice(key, roleKey)?.actual_voice_id;
     // Same-channel readers reuse only identical targets. Voice policy and pronunciation participate in the identity.
@@ -196,7 +198,6 @@ export class CastAudio {
       }
       const preferredVoiceId = pinned ?? request.preferredVoiceId ?? this.#previousVoiceId(key, roleKey, request);
       const keepVoice = !!pinned || !!request.keepVoice;
-      let beforeAttemptSeen = false;
       const recoverClip = () => {
         const current = this.#store.get(key);
         if (!current) return null;
@@ -213,7 +214,7 @@ export class CastAudio {
         checkSharedClip: () => {
           if (this.#store.lookup(key)) throw new SharedClipAvailable();
         },
-        beforeAttempt: () => { beforeAttemptSeen = true; authorize(); },
+        beforeAttempt: authorize,
       };
       let selected: ManagedSynthesisResult | undefined;
       try {
@@ -221,7 +222,6 @@ export class CastAudio {
         if (ready) return ready;
         selected = await this.#router.speak(routing);
         if (selected.recoveredFromInventory) return selected;
-        generated = true;
         onSynthesis(selected);
         signal.throwIfAborted();
         authorize();
@@ -255,7 +255,7 @@ export class CastAudio {
     if (request.keepVoice && request.preferredVoiceId && audio.actualVoiceId !== request.preferredVoiceId) {
       throw new AudioJobError('voice_pin_mismatch', 409);
     }
-    return { audio, cacheHit: !generated };
+    return { audio, cacheHit };
   }
 
   #commitImmediate(key: SharedAudioKey, roleKey: string, request: ManagedSpeakRequest,

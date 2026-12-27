@@ -82,10 +82,6 @@ export function ProviderRefresh({ children, disabled, loading, failed, probe, te
 
 const styles = `
   .pbs-admin .pbs-pv {width:min(100%,800px);gap:16px;color:var(--admin-ink)}
-  @media (prefers-color-scheme:light) {
-    .pbs-admin .pbs-pv {--admin-ink:#193b30;--admin-green:#174c3d;--admin-primary:#174c3d;--admin-paper:#fffdf8;
-      --admin-line:#e2e2d8;--admin-muted:#63716a;--admin-subtle:#f3f2eb;--admin-soft:#eef1e9}
-  }
   .pbs-pv .pv-heading,.pbs-pv .pv-spread,.pbs-pv .pv-row,.pbs-pv .pv-actions,.pbs-pv .pv-flag {display:flex;align-items:center;gap:8px}
   .pbs-pv .pv-heading>a {justify-content:center;margin-left:-12px}
   .pbs-pv .pbs-admin-title {flex:1;margin:0;min-width:0}

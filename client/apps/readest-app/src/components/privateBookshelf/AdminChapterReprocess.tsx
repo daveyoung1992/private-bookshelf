@@ -186,7 +186,6 @@ function ReprocessDialog({ api, bookId, book, total, initialOrdinal, action, job
   const count = end - start + 1;
   const [mode, setMode] = useState<Mode>(action === 'analysis' ? 'analysis' : action ? 'audio' : 'update');
   const [force, setForce] = useState(action === 'audio');
-  const [confirmed, setConfirmed] = useState(false);
   const [estimate, setEstimate] = useState<Preview>();
   const [estimateError, setEstimateError] = useState<Issue>();
   const [checking, setChecking] = useState(false);
@@ -221,7 +220,6 @@ function ReprocessDialog({ api, bookId, book, total, initialOrdinal, action, job
     setEstimate(undefined);
     setEstimateError(undefined);
     setChecking(false);
-    setConfirmed(false);
     setExpired(false);
   }, []);
 
@@ -291,7 +289,7 @@ function ReprocessDialog({ api, bookId, book, total, initialOrdinal, action, job
     onBack={review && !updateAudio ? () => { editRange(); return true; } : undefined}>
     <form className='pbs-admin-stack' onSubmit={async (event) => {
       event.preventDefault();
-      if (!canConfirm || !confirmed) return;
+      if (!canConfirm) return;
       if (expiresAt !== undefined && expiresAt <= Date.now()) { setExpired(true); return; }
       clearEstimate();
       setSubmissionError(undefined);
@@ -325,10 +323,6 @@ function ReprocessDialog({ api, bookId, book, total, initialOrdinal, action, job
         <p>{quota}可能消耗额度。{start === 1 && end === total && count > 1 && '已选全书，请核对数量。'}</p>
         {checking && <p role='status'>正在核对用量…</p>}
         {estimate && <Usage preview={estimate} mode={mode} />}
-        {canConfirm && <label className='pbs-admin-check text-[var(--admin-ink)]'>
-          <input type='checkbox' checked={confirmed} onChange={(event) => setConfirmed(event.target.checked)} />
-          我已核对范围和用量，确认可能产生的费用
-        </label>}
       </div>
       {estimateError && <p role='alert' className='pbs-admin-message error'>{estimateError.message} <IssueHelp code={estimateError.code} bookId={bookId} mode={mode} /></p>}
       {!!conflicts.length && <p role='alert' className='pbs-admin-message error'>这些章节已有未完成的任务：{titleList(titles.titles, conflicts)}。 <a href='#tasks'>查看任务</a></p>}
@@ -347,7 +341,7 @@ function ReprocessDialog({ api, bookId, book, total, initialOrdinal, action, job
       {review ? <>
         {(expired || estimateError || submissionError || blockedRange) && <Button type='button' className='pbs-admin-button' disabled={!canCheck}
           onClick={() => void checkUsage()}>重新核对用量</Button>}
-        <Button type='submit' className={primaryButton} disabled={!canConfirm || !confirmed}>
+        <Button type='submit' className={primaryButton} disabled={!canConfirm}>
           {mutation.busy ? '正在提交…' : confirmation}
         </Button>
         <Button type='button' className={secondaryButton} disabled={mutation.busy} onClick={updateAudio ? close : editRange}>

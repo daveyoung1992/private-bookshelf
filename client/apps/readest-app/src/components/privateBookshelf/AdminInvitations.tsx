@@ -1,7 +1,7 @@
-import { Button, Input } from '@headlessui/react';
+import { Button, Dialog, DialogBackdrop, DialogPanel, DialogTitle, Input, Label, Radio, RadioGroup } from '@headlessui/react';
 import { QRCodeSVG } from 'qrcode.react';
 import { useState } from 'react';
-import type { AccessSettings, PrivateBookshelfApi } from '@/services/privateBookshelf';
+import type { PrivateBookshelfApi } from '@/services/privateBookshelf';
 import { authRequest } from '@/services/privateBookshelf/authFlows';
 import { AdminConfirm, localMethods, methodLabels, methodNames, useAdminAction, useAdminRead,
   type AuthSettings, type Method } from './AdminAuth';
@@ -16,6 +16,7 @@ type Invitation = {
 type Receipt = { id: string; url: string; expires_at: number };
 type Props = { api: PrivateBookshelfApi; settings: AuthSettings };
 const date = (ms: number) => new Date(ms).toLocaleString('zh-CN');
+const quickLifetimes = [1, 3, 7];
 
 function InvitationReceipt({ receipt, close }: { receipt: Receipt; close: () => void }) {
   const [feedback, setFeedback] = useState('');
@@ -24,7 +25,7 @@ function InvitationReceipt({ receipt, close }: { receipt: Receipt; close: () => 
     <h2>邀请已签发</h2>
     <p>链接和二维码仅在此展示一次。持有链接的人可办理邀请，请通过可信渠道转交。</p>
     <small>有效期至 {date(receipt.expires_at)}</small>
-    <QRCodeSVG value={url} title='邀请二维码' role='img' size={216} marginSize={4} style={{ maxWidth: '100%', height: 'auto' }} />
+    <QRCodeSVG value={url} title='邀请二维码' role='img' size={216} marginSize={4} className='mx-auto h-auto max-w-full' />
     <label className='set-field'>邀请链接<Input value={url} readOnly autoComplete='off' onFocus={(e) => e.target.select()} /></label>
     <Button className='set-primary' onClick={async () => {
       try { await navigator.clipboard.writeText(url); setFeedback('链接已复制。'); }
@@ -36,9 +37,12 @@ function InvitationReceipt({ receipt, close }: { receipt: Receipt; close: () => 
 }
 
 type Target = { purpose: 'activate' | 'recover'; user_id: string; method: Method };
-export function InviteForm({ api, settings, target, access, replace, close }: Props & {
-  target?: Target; access?: AccessSettings | null; replace?: Invitation; close: () => void;
-}) {
+type InviteFormProps = Props & { close: () => void } & (
+  | { quick: true; target?: never; replace?: never }
+  | { quick?: false; target?: Target; replace?: Invitation }
+);
+
+export function InviteForm({ api, settings, target, replace, quick, close }: InviteFormProps) {
   const purpose = replace?.purpose ?? target?.purpose ?? 'new';
   const userId = replace?.user_id ?? target?.user_id;
   const available = localMethods(settings.methods).filter((method) =>
@@ -51,23 +55,30 @@ export function InviteForm({ api, settings, target, access, replace, close }: Pr
   const [receipt, setReceipt] = useState<Receipt>();
   const { run, writing, feedback } = useAdminAction();
   const max = purpose === 'new' ? 10080 : 60;
-  const valid = access !== null && selected.length > 0 && Number.isInteger(Number(ttl)) && Number(ttl) > 0 && Number(ttl) <= max;
-  if (receipt) return <InvitationReceipt receipt={receipt} close={close} />;
-  return <>
-    <section className='set-panel'>
-      <h2>{replace ? '重新签发' : purposes[purpose]} · {userId ? settings.members.find((member) => member.id === userId)?.username : '新成员'}</h2>
+  const valid = selected.length > 0 && Number.isInteger(Number(ttl)) && Number(ttl) > 0 && Number(ttl) <= max;
+  const content = receipt ? <InvitationReceipt receipt={receipt} close={close} /> : <>
+    <section className={quick ? 'set-stack' : 'set-panel'}>
+      {!quick && <h2>{replace ? '重新签发' : purposes[purpose]} · {userId ? settings.members.find((member) => member.id === userId)?.username : '新成员'}</h2>}
       {replace && <p>原链接将立即失效，保留原邀请的授权范围。</p>}
-      {purpose === 'new' && !replace && <label className='set-field'>显示名称（可选）<Input maxLength={100} value={displayName} onChange={(e) => setDisplayName(e.target.value)} /></label>}
-      {purpose === 'new' && <small>受邀人填写用户名，并选择一种允许的方式注册。默认无书籍权限。</small>}
+      {purpose === 'new' && !replace && <>
+        <p>受邀人将以普通成员身份加入，默认无书籍权限。加入后可单独授权。</p>
+        {!quick && <label className='set-field'>显示名称（可选）<Input maxLength={100} value={displayName} onChange={(e) => setDisplayName(e.target.value)} /></label>}
+      </>}
       {available.length === 1 ? <p>登记方式 · {methodNames(available)}</p> : available.map((method) =>
         <SettingsCheck key={method} checked={selected.includes(method)} onChange={(checked) =>
           setSelected(available.filter((item) => item === method ? checked : selected.includes(item)))}>{methodLabels[method]}</SettingsCheck>)}
-      <label className='set-field'>有效期（分钟）<Input type='number' min={1} max={max} value={ttl} onChange={(e) => setTtl(e.target.value)} /></label>
+      {quick ? <RadioGroup value={ttl} onChange={setTtl} disabled={writing} className='grid grid-cols-3 gap-2'>
+        <Label className='col-span-3 text-sm'>链接有效期（最长 7 天）</Label>
+        {quickLifetimes.map((days) => <Radio as='button' type='button' key={days} value={String(days * 1440)}
+          className='min-h-11 rounded-lg border border-[var(--set-line)] px-2 data-[checked]:border-[var(--set-green)] data-[checked]:bg-[var(--set-soft)] data-[checked]:font-semibold data-[checked]:text-[var(--set-green)]'>
+          {days} 天
+        </Radio>)}
+      </RadioGroup> : <label className='set-field'>有效期（分钟）<Input type='number' min={1} max={max} value={ttl} onChange={(e) => setTtl(e.target.value)} /></label>}
       {purpose === 'recover' && <p className='set-feedback error'>恢复成功后，将替换原账号的{methodNames(selected)}并撤销该成员的全部旧会话。</p>}
       {purpose !== 'new' && <SettingsCheck checked={checked} onChange={setChecked}>已核实成员本人身份，确认向原账号签发链接</SettingsCheck>}
     </section>
     <AdminConfirm api={api} className='set-primary' disabled={!valid || writing || (purpose !== 'new' && !checked)} onConfirm={() => run(async () => {
-      const input = replace ? { replace_id: replace.id } : { ...access, ...(purpose === 'new' && displayName.trim() && { display_name: displayName.trim() }) };
+      const input = replace ? { replace_id: replace.id } : displayName.trim() ? { display_name: displayName.trim() } : {};
       setReceipt(await authRequest<Receipt>(api, '/api/admin/invitations/create', {
         ...input, purpose, methods: selected, ttl_minutes: Number(ttl), ...(userId && { user_id: userId }),
       }));
@@ -75,6 +86,17 @@ export function InviteForm({ api, settings, target, access, replace, close }: Pr
     {feedback}
     <Button className='set-text' disabled={writing} onClick={close}>取消邀请</Button>
   </>;
+  if (!quick) return content;
+  return <Dialog open onClose={() => { if (!writing) close(); }} className='fixed inset-0 z-[120]'>
+    <DialogBackdrop className='fixed inset-0 bg-black/40' />
+    <div className='fixed inset-0 flex items-end justify-center sm:items-center sm:p-4'>
+      <DialogPanel className='pbs-admin pbs-settings-section max-h-[100dvh] w-full max-w-md overflow-y-auto overscroll-contain rounded-t-3xl p-5 pb-[max(1.25rem,env(safe-area-inset-bottom))] shadow-xl sm:max-h-[calc(100dvh-2rem)] sm:rounded-3xl'
+        style={{ margin: 0, backgroundColor: 'var(--set-paper)' }}>
+        <DialogTitle as='h2'>邀请成员</DialogTitle>
+        {content}
+      </DialogPanel>
+    </div>
+  </Dialog>;
 }
 
 export function AdminInvitations({ api, settings }: Props) {
@@ -84,18 +106,24 @@ export function AdminInvitations({ api, settings }: Props) {
   const members = new Map(settings.members.map((member) => [member.id, member]));
   function close() { setSelection(undefined); clearError(); refresh(); }
   return <SettingsPage title='邀请管理' back={<a className='set-text' href='#users'>返回成员</a>}>
-    {!selection && <div className='set-spread'><a className='set-text' href='#invite'>邀请成员</a>
-      <Button className='set-text' onClick={refresh}>刷新邀请</Button></div>}
+    {!selection && <div className='flex flex-wrap items-center justify-between gap-x-3'>
+      <a className='set-text' href='#invite'>邀请成员</a>
+      <Button className='set-text' onClick={refresh}>刷新邀请</Button>
+    </div>}
     {!result ? loading : !result.invitations.length ? <p>暂无邀请。</p> : result.invitations.map((item) => {
       if (selection && item.id !== selection.item.id) return null;
       const target = item.user_id ? members.get(item.user_id) : undefined;
       const canReplace = item.status !== 'used' && item.methods.some((method) => settings.methods.includes(method)) &&
         (!item.user_id || (target?.role === 'member' && !['pending', 'disabled'].includes(target.status)));
       return <section className='set-panel' key={item.id}>
-        <div className='set-spread'><h2>{purposes[item.purpose]} · {target?.username || item.display_name || '新成员'}</h2><strong>{statuses[item.status]}</strong></div>
+        <div className='flex flex-wrap items-center justify-between gap-2'>
+          <h2 className='min-w-0'>{purposes[item.purpose]} · {target?.username || item.display_name || '新成员'}</h2>
+          <strong>{statuses[item.status]}</strong>
+        </div>
         <p>{methodNames(item.methods)}</p>
-        <small>签发人 · {members.get(item.created_by)?.username ?? '未知'}　有效期至 {date(item.expires_at)}</small>
-        {!selection && <div className='set-spread'>
+        <div className='flex flex-wrap gap-x-3'><small>签发人 · {members.get(item.created_by)?.username ?? '未知'}</small>
+          <small>有效期至 {date(item.expires_at)}</small></div>
+        {!selection && <div className='flex flex-wrap items-center gap-x-3'>
           {item.status === 'active' && <Button className='set-text danger' onClick={() => setSelection({ item, action: 'revoke' })}>撤销邀请</Button>}
           {canReplace && <Button className='set-text' onClick={() => setSelection({ item, action: 'replace' })}>重新签发</Button>}
         </div>}

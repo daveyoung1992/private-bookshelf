@@ -22,7 +22,7 @@ const services = [
   ]],
   ['模型与用量', [
     ['ai-providers', '分析服务', Cloud, '模型顺序、连接和额度'],
-    ['speech', '合成供应商', MicVocal, '供应商账号、音色列表和保存许可'],
+    ['speech', '合成供应商', MicVocal, '供应商账号、音色列表和并发设置'],
     ['tts-usage', '用量与额度', SlidersHorizontal, '分析和语音的调用明细与账期'],
   ]],
   ['系统维护', [
@@ -35,10 +35,14 @@ const services = [
 export function AdminService() {
   return <div className='pbs-settings'>
     <AdminTitle title='服务' />
-    {services.map(([title, links]) => <section className='pbs-admin-panel' key={title}>
+    {services.map(([title, links]) => <section className='pbs-service-group' key={title}>
       <h2>{title}</h2>
-      {links.map(([id, label, Icon, note]) => <a key={id} aria-label={label} href={`#${id}`}>
-        <Icon size={19} aria-hidden /><span>{label}<small>{note}</small></span><ChevronRight size={17} aria-hidden /></a>)}
+      <div className='pbs-admin-panel'>
+        {links.map(([id, label, Icon, note]) => <a key={id} aria-label={label} href={`#${id}`}>
+          <span className='pbs-service-icon'><Icon size={20} aria-hidden /></span>
+          <span>{label}<small>{note}</small></span><ChevronRight size={17} aria-hidden />
+        </a>)}
+      </div>
     </section>)}
   </div>;
 }
@@ -72,8 +76,8 @@ export function AdminLogs({api}: {api: PrivateBookshelfApi}) {
   </div>;
 }
 
-export function AdminLayout({ route, current, ready, sourceUrl, children }: {
-  route: string; current?: string; ready: boolean; sourceUrl?: string | null; children: ReactNode;
+export function AdminLayout({ route, current, ready, sourceUrl, failureCount, children }: {
+  route: string; current?: string; failureCount?: string; ready: boolean; sourceUrl?: string | null; children: ReactNode;
 }) {
   const main = useRef<HTMLElement>(null);
   const positions = useRef(new Map<string, number>());
@@ -84,8 +88,11 @@ export function AdminLayout({ route, current, ready, sourceUrl, children }: {
   const lastRoute = useRef(route);
   const selected = sections.indexOf(section);
   const links = sections.map(({ id, label, icon: Icon }) => <a href={`#${id}`} key={id}
+    aria-description={id === 'tasks' && failureCount ? failureCount + ' 个失败任务' : undefined}
     aria-current={id === section.id ? route === id ? 'page' : 'location' : undefined}>
-    <span><Icon size={20} aria-hidden /></span>{label}
+    <span className='pbs-nav-icon'><Icon size={23} aria-hidden />
+      {id === 'tasks' && failureCount && <span aria-hidden className='badge badge-error badge-sm' data-count={failureCount} />}
+    </span>{label}
   </a>);
   useLayoutEffect(() => {
     const element = main.current;

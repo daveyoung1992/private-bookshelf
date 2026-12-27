@@ -192,6 +192,7 @@ export function createApp(env: NodeJS.ProcessEnv = process.env): {
     readingFileGc.start();
     if (ttsSettings.managed) {
       lineage.recover();
+      diffs.recoverAnalysisInventory();
       events.recoverPlayback();
       migratePublishedInventory(db, audioJobs);
     }

@@ -267,10 +267,34 @@ try {
   await admin.getByText('书籍已上架。', { exact: true }).waitFor();
 
   await setting('成员与权限');
+  await admin.setViewportSize({ width: 390, height: 844 });
+  await button('邀请成员').click();
+  const invite = admin.getByRole('dialog', { name: '邀请成员', exact: true });
+  await invite.waitFor();
+  await invite.getByRole('radio', { name: '3 天' }).click();
+  const invitationCount = () => db.prepare('SELECT count(*) AS n FROM auth_invitations').get().n;
+  const before = invitationCount();
+  await button('生成邀请链接').click();
+  await admin.getByRole('dialog', { name: '验证管理员身份' }).getByRole('button', { name: '取消' }).click();
+  assert.equal(invitationCount(), before);
+  assert.equal(await invite.getByLabel('邀请链接', { exact: true }).count(), 0);
+  await button('生成邀请链接').click();
+  await admin.getByLabel('管理员密码', { exact: true }).fill('dev-admin-change-me');
+  await button('验证并执行').click();
+  await invite.getByLabel('邀请链接', { exact: true }).waitFor();
+  assert.equal(invitationCount(), before + 1);
+  await button('关闭链接和二维码').click();
+  await invite.waitFor({ state: 'hidden' });
+  await admin.setViewportSize({ width: 1120, height: 900 });
   await admin.getByRole('region', { name: '成员列表', exact: true }).getByRole('link', { name: '添加', exact: true }).click();
   await admin.getByLabel('账号名称', { exact: true }).fill(readerName);
   await admin.getByLabel('初始口令（至少 8 字符）', { exact: true }).fill(readerPassphrase);
-  await admin.getByLabel('访问范围').selectOption('selected');
+  assert.equal(await admin.getByLabel('访问范围').count(), 0);
+  await button('保存成员').click();
+  await admin.getByText('用户已创建。', { exact: true }).waitFor();
+  await admin.getByRole('heading', { name: '编辑成员', exact: true }).waitFor();
+  assert.equal(await admin.getByLabel('访问范围').inputValue(), 'selected');
+  assert.equal(await admin.getByRole('checkbox', { name: '家庭小说', exact: true }).isChecked(), false);
   await admin.getByRole('checkbox', { name: '家庭小说', exact: true }).check();
   await admin.getByRole('checkbox', { name: '开启年龄限制' }).check();
   await admin.getByLabel('适龄上限').selectOption('custom');
@@ -281,8 +305,7 @@ try {
   await bookPreview.getByText('适龄 12+，超过上限', { exact: true }).waitFor();
   await bookPreview.getByText('排除', { exact: true }).waitFor();
   await button('保存成员').click();
-  await admin.getByText('用户已创建。', { exact: true }).waitFor();
-  await admin.getByRole('heading', { name: '编辑成员', exact: true }).waitFor();
+  await admin.getByText('保存成员成功。', { exact: true }).waitFor();
 
   const reader = await openShelf(readerName, readerPassphrase, { width: 390, height: 844 }, 'en-US');
   await reader.getByText('暂无可读书籍。', { exact: true }).waitFor();
@@ -386,12 +409,41 @@ try {
   }
   assert.deepEqual(errors.filter((message) => !message.startsWith('Transition was aborted')), []);
   await admin.screenshot({ path: '/tmp/pbs-book-content.png', fullPage: true });
+  await admin.setViewportSize({ width: 390, height: 844 });
   await go('任务');
+  // A full history page must reach the last record in a single scroll, even with wrapped errors.
+  const historyPage = '**/api/admin/tasks?view=history*';
+  let historyReads = 0;
+  await admin.route(historyPage, route => {
+    historyReads++;
+    return route.fulfill({ json: {
+      tasks: Array.from({ length: 30 }, (_, i) => ({
+        id: 'ai:' + i, job_id: String(i), category: 'ai', operation: 'analysis', status: 'failed',
+        book_id: 'sample', book_title: '测试长书名 · 章节与范围重新生成的内容测试任务列表滚动 ' + i,
+        updated_at: '2026-01-01T00:00:00Z', reason: 'voice_unavailable', progress: { completed: 100, total: 100 },
+      })), next_offset: 30, reading_file_queue: null,
+    } });
+  });
   await admin.getByRole('tab', { name: '历史记录' }).click();
+  const history = admin.getByRole('region', { name: '任务记录', exact: true });
+  const rows = history.getByRole('link');
+  await rows.first().waitFor();
+  await rows.first().evaluate(row => {
+    let viewport = row.parentElement;
+    while (viewport && getComputedStyle(viewport).overflowY !== 'auto') viewport = viewport.parentElement;
+    viewport.scrollTop = viewport.scrollHeight;
+  });
+  await admin.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(resolve)))));
+  const last = history.locator('a[href*="ai%3A29?"]');
+  assert.ok(await last.evaluateAll(links => links.length === 1 && links[0].getBoundingClientRect().bottom <=
+    document.querySelector('.pbs-admin-bottom').getBoundingClientRect().top + 1), 'history moved away from the last task');
+  assert.equal(historyReads, 1);
+  await admin.unroute(historyPage);
+  await admin.setViewportSize({ width: 1120, height: 900 });
   await admin.getByLabel('按类型筛选', { exact: true }).selectOption('cleanup');
   await admin.getByLabel('任务状态').selectOption('ready');
   const updateTask = admin.getByRole('region', { name: '任务记录', exact: true })
-    .getByRole('link', { name: `更新正文 · ${bookTitle} · 已完成`, exact: true });
+    .getByRole('link', { name: `更新正文 · ${bookTitle} · 已完成 · 详情`, exact: true });
   await updateTask.waitFor();
   await admin.screenshot({ path: '/tmp/pbs-task-center.png', fullPage: true });
   await updateTask.click();
