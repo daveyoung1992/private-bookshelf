@@ -25,6 +25,8 @@ export const taskStyles = `
   .pbs-task-page a.pbs-task-link { display:grid; grid-template-columns:auto minmax(0,1fr) auto; gap:12px; padding:14px; }
   .pbs-task-link small { display:block; margin-top:2px; }
   .pbs-task-history {display:grid;grid-template-columns:minmax(0,1fr);gap:8px;margin:0;padding:0;list-style:none}
+  .pbs-task-mobile-history { overflow-anchor:none; }
+  .pbs-task-mobile-history .pbs-task-history > li[data-index] { position:absolute; inset:0 0 auto; padding-bottom:8px; }
   .pbs-task-history .pbs-task-range {height:1.55em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   .pbs-task-page .pbs-task-item { padding:4px 0!important; border:0!important; }
   .pbs-task-page a.pbs-task-row { padding:12px clamp(10px,3.5vw,18px); min-height:96px; }

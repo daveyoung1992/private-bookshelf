@@ -1,6 +1,6 @@
 import { Button, Disclosure, DisclosureButton, DisclosurePanel } from '@headlessui/react';
 import { BookOpen, ChevronDown, Headphones, List, RefreshCw, Users } from 'lucide-react';
-import { useEffect, useEffectEvent, useMemo, useRef, useState } from 'react';
+import { useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ShelfBookCover, type ShelfCoverLoader } from './ShelfBookCover';
 import { ApiError, type PrivateBookshelfApi } from '@/services/privateBookshelf/api';
 import type { NowPlaying } from '@/services/privateBookshelf/playbackNavigation';
@@ -17,6 +17,7 @@ type ShelfBookDetailProps = {
   isCurrent: () => Session | null;
   onOpen?: () => void;
   onCharacters?: (chapterIndex: number) => void;
+  onReadyChange?: (book: Book | undefined) => void;
   onSessionExpired?: () => void;
   onUnavailable?: (id: string) => void;
 };
@@ -34,7 +35,7 @@ function accessFailure(error: unknown) {
 
 export function ShelfBookDetail({
   bookId, api, loadCover, readerHref, nowPlaying, isCurrent,
-  onOpen, onSessionExpired, onUnavailable, onCharacters,
+  onOpen, onSessionExpired, onUnavailable, onCharacters, onReadyChange,
 }: ShelfBookDetailProps) {
   const [attempt, setAttempt] = useState(0);
   const request = useMemo(() => ({ api, bookId, isCurrent, attempt }), [api, bookId, isCurrent, attempt]);
@@ -48,6 +49,14 @@ export function ShelfBookDetail({
   const result = resolved?.request === request ? resolved.result : undefined;
   const summary = resume?.request === request ? resume.summary : undefined;
   const status = result?.status ?? 'loading';
+  const book = result?.status === 'ready' ? result.book : undefined;
+
+  // The shelf list can be stale. Only expose tools while this detail request grants access.
+  useLayoutEffect(() => {
+    if (!book) return;
+    onReadyChange?.(book);
+    return () => onReadyChange?.(undefined);
+  }, [book, onReadyChange]);
 
   useEffect(() => {
     if (!request.isCurrent()) return;
@@ -58,7 +67,8 @@ export function ShelfBookDetail({
     const fail = (status: AccessFailure | 'error') => {
       if (!active()) return;
       setResolved({ request, result: { status } });
-      controller.abort();
+      // A pending resume request can still report a definitive access failure.
+      if (status !== 'error') controller.abort();
     };
 
     void api.book(bookId, signal).then((book) => {
@@ -83,7 +93,6 @@ export function ShelfBookDetail({
     }
   }, [status]);
 
-  const book = result?.status === 'ready' ? result.book : undefined;
   const savedOrdinal = summary?.chapter;
   const savedTitle = savedOrdinal == null ? '' : summary?.title || `第 ${savedOrdinal} 章`;
   const listeningTitle = nowPlaying?.chapter;
@@ -96,9 +105,10 @@ export function ShelfBookDetail({
     <div data-testid='shelf-book-detail' data-state={status}>
       {status === 'loading' && <p role='status'>正在读取书籍详情…</p>}
       {status === 'expired' && <p role='alert'>登录已过期，请重新登录。</p>}
-      {(status === 'error' || status === 'unavailable') && (
+      {status === 'unavailable' && <p role='alert'>此书暂不可用。</p>}
+      {status === 'error' && (
         <div className={s['row']}>
-          <p role='alert'>{status === 'unavailable' ? '此书暂不可用。' : '无法读取书籍详情，请稍后重试。'}</p>
+          <p role='alert'>无法读取书籍详情，请稍后重试。</p>
           <Button className={s['secondary']} onClick={() => setAttempt((value) => value + 1)}>
             <RefreshCw size={16} />重试
           </Button>

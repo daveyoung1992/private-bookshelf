@@ -223,6 +223,7 @@ try {
   const transport = phone.getByTestId('global-player');
   const tabbar = phone.getByTestId('pbs-dockbar');
   await transport.waitFor();
+  await transport.evaluate(el => Promise.all(el.getAnimations().map(animation => animation.finished)));
   const [transportBox, tabbarBox] = await Promise.all([transport.boundingBox(), tabbar.boundingBox()]);
   assert.ok(Math.abs(transportBox.y + transportBox.height - tabbarBox.y) <= 1, 'player and tab bar meet at the progress divider');
   assert.equal(await transport.evaluate(el => getComputedStyle(el).backgroundColor),

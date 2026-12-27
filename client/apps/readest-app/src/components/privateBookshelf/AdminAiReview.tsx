@@ -1,8 +1,12 @@
-import { useCallback, useState, type ReactNode } from 'react';
+import { useCallback, useMemo, useState, type ReactNode } from 'react';
 import type { AiCharacter as Character, AiDialogue, AiEvidence as Evidence, AiRevision, PrivateBookshelfApi } from '@/services/privateBookshelf';
 import { AdminEmpty, AdminStatus, AdminTable, ConfirmAction } from './AdminUi';
 import { AiFeedback, AiTime, canReviewAiJob, isPartialAnalysisReady, useAiMutation, useAiRead } from './AdminAiState';
+import { useAdminMobile } from './AdminMobile';
+import { AdminMobileRows } from './AdminMobileRows';
+import { useEditorPages } from './useEditorPages';
 
+type JobPage = Awaited<ReturnType<PrivateBookshelfApi['adminAiJobPage']>>;
 type JobStatus = Awaited<ReturnType<PrivateBookshelfApi['adminAiJobStatus']>>;
 type JobReview = Awaited<ReturnType<PrivateBookshelfApi['adminAiJobReview']>>;
 
@@ -64,9 +68,17 @@ function Chapters({ chapters }: Pick<JobReview, 'chapters'>) {
   </details>;
 }
 
-function DialogueTable({ dialogue, chapters, speaker }: {
+function DialogueTable({ dialogue, chapters, speaker, more }: {
+  more?: () => void;
   dialogue: AiDialogue[]; chapters: ChapterNumbers; speaker: (line: AiDialogue, index: number) => ReactNode;
 }) {
+  const mobile = useAdminMobile();
+  if (mobile) return <AdminMobileRows items={dialogue} keyOf={evidenceKey} estimate={148} more={more}
+    render={(line, index) => <div className='pbs-admin-inset pbs-admin-stack' style={{ marginBottom: 10 }}>
+      <small><EvidenceLocation evidence={line} chapters={chapters} /></small>
+      <p className='whitespace-pre-wrap break-words'>{line.quote}</p>
+      <div className='pbs-admin-field'>发言归属 · {speaker(line, index)}</div>
+    </div>} />;
   return <AdminTable headings={['位置', '原文', '发言归属']}>
     {dialogue.map((line, index) => <tr key={evidenceKey(line)}>
       <td><EvidenceLocation evidence={line} chapters={chapters} /></td>
@@ -106,7 +118,8 @@ function ReviewForm({ api, status, detail, disabled, onSaved, close, mutation }:
   const currentConfirmed = !!confirmed && confirmed.id === detail.revision?.id;
   const pageSize = 20;
   const lastPage = Math.max(0, Math.ceil(source.dialogue.length / pageSize) - 1);
-  const currentPage = Math.min(page, lastPage);
+  const mobile = useAdminMobile();
+  const currentPage = mobile ? 0 : Math.min(page, lastPage);
 
   function updateField(character: Character, name: keyof Attributes, value: string) {
     setEdits((current) => ({ ...current, [character.id]: { ...(current[character.id] ?? fieldsOf(character)), [name]: value } }));
@@ -212,7 +225,7 @@ function ReviewForm({ api, status, detail, disabled, onSaved, close, mutation }:
     </div> : <section className='pbs-admin-panel'><AdminEmpty>已完成的章节暂未识别到有原文证据的人物。</AdminEmpty></section>}
     {source.dialogue.length > 0 && <section className='pbs-admin-panel pbs-admin-stack'>
       <h2>发言证据</h2>
-      <DialogueTable chapters={chapters} dialogue={source.dialogue.slice(currentPage * pageSize, (currentPage + 1) * pageSize)}
+      <DialogueTable chapters={chapters} dialogue={mobile ? source.dialogue : source.dialogue.slice(currentPage * pageSize, (currentPage + 1) * pageSize)}
         speaker={(line, index) => {
           const key = evidenceKey(line);
           const speaker = Object.hasOwn(speakers, key) ? speakers[key] : line.characterId;
@@ -225,7 +238,7 @@ function ReviewForm({ api, status, detail, disabled, onSaved, close, mutation }:
             {Array.from(names, ([id, name]) => <option key={id} value={id}>{name}</option>)}
           </select> : (speaker && names.get(speaker)) || '未知';
         }} />
-      <DialoguePages page={currentPage} pageSize={pageSize} count={source.dialogue.length} setPage={setPage} />
+      {!mobile && <DialoguePages page={currentPage} pageSize={pageSize} count={source.dialogue.length} setPage={setPage} />}
     </section>}
     {(source.characters.length > 0 || source.dialogue.length > 0) && <section className='pbs-admin-panel pbs-admin-stack'>
       <h2>复核与确认</h2>
@@ -264,9 +277,22 @@ function ReviewBrowse({ api, status, disabled, edit }: Omit<ReviewProps, 'refres
   const [page, setPage] = useState(0);
   const [selectedId, setSelectedId] = useState<string>();
   const { job, resultVersion } = status;
-  const load = useCallback((signal: AbortSignal) => api.adminAiJobPage(job.id, page, selectedId, signal),
-    [api, job.id, page, selectedId, resultVersion]);
+  const mobile = useAdminMobile();
+  const requestedPage = mobile ? 0 : page;
+  const load = useCallback((signal: AbortSignal) => api.adminAiJobPage(job.id, requestedPage, selectedId, signal),
+    [api, job.id, requestedPage, selectedId, resultVersion]);
   const { data, error, loading, refresh } = useAiRead(load, '暂时无法读取人物与发言。');
+  const readNext = useCallback(async (last: JobPage, signal: AbortSignal) => {
+    const next = await api.adminAiJobPage(job.id, last.page + 1, selectedId, signal);
+    if (next.resultVersion !== last.resultVersion || next.page !== last.page + 1 || next.pageSize !== last.pageSize ||
+      next.dialogueCount !== last.dialogueCount || next.dialogue.length !== Math.min(next.pageSize, next.dialogueCount - next.page * next.pageSize)) {
+      throw new Error('dialogue changed');
+    }
+    return next;
+  }, [api, job.id, selectedId]);
+  const batches = useEditorPages(data, mobile && !loading && !error && data?.page === 0,
+    last => last.pageSize > 0 && last.dialogue.length === last.pageSize && (last.page + 1) * last.pageSize < last.dialogueCount, readNext, '发言读取失败或结果已变化，请重试或刷新结果。');
+  const dialogue = useMemo(() => batches.pages.flatMap(batch => batch.dialogue), [batches.pages]);
   const chapters = new Map(data?.chapters.map((chapter) => [chapter.chapterId, chapterLabel(chapter)]));
   const names = new Map(data?.characters.map(({ id, name }) => [id, name]));
   const selected = data?.character;
@@ -293,8 +319,10 @@ function ReviewBrowse({ api, status, disabled, edit }: Omit<ReviewProps, 'refres
       </section>
       {data.dialogueCount > 0 && <section className='pbs-admin-panel pbs-admin-stack'>
         <h2>发言证据</h2>
-        <DialogueTable dialogue={data.dialogue} chapters={chapters} speaker={(line) => (line.characterId && names.get(line.characterId)) || '未知'} />
-        <DialoguePages page={data.page} pageSize={data.pageSize} count={data.dialogueCount} setPage={setPage} disabled={loading} />
+        <DialogueTable dialogue={mobile ? dialogue : data.dialogue} more={batches.more} chapters={chapters}
+          speaker={(line) => (line.characterId && names.get(line.characterId)) || '未知'} />
+        {mobile ? <AiFeedback loading={batches.loading} error={batches.error} retry={() => void batches.retry()} /> :
+          <DialoguePages page={data.page} pageSize={data.pageSize} count={data.dialogueCount} setPage={setPage} disabled={loading} />}
       </section>}
     </>}
   </>;

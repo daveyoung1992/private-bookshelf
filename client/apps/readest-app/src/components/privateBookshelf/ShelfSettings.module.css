@@ -34,7 +34,7 @@
   padding: 2px 8px;
   border-radius: 999px;
   background: var(--accent-soft);
-  color: var(--accent);
+  color: var(--accent-text);
   font-size: 12px;
   font-weight: 700;
   vertical-align: middle;
@@ -78,7 +78,7 @@
   flex: none;
   border-radius: 12px;
   background: var(--accent-soft);
-  color: var(--accent);
+  color: var(--accent-text);
 }
 .rowValue {
   display: inline-flex;
@@ -108,11 +108,11 @@
 .fontRow output { white-space: nowrap; font-weight: 700; font-variant-numeric: tabular-nums; }
 .settings input[type=range] {
   width: 100%;
-  min-height: 28px;
+  min-height: 44px;
   padding: 0;
   border: 0;
   background: transparent;
-  accent-color: var(--accent);
+  accent-color: var(--accent-text);
   cursor: pointer;
 }
 .segments {
@@ -132,7 +132,7 @@
   font-weight: 650;
 }
 .settings .segments button[data-checked] {
-  color: var(--accent);
+  color: var(--accent-text);
   background: var(--surface);
   box-shadow: 0 1px 4px color-mix(in srgb, var(--ink) 17%, transparent);
 }
@@ -153,7 +153,7 @@
   min-height: 44px;
   margin-bottom: 8px;
   font-weight: 650;
-  color: var(--accent);
+  color: var(--accent-text);
 }
 .about h2 { margin: 22px 0 7px; font-size: 20px; }
 .about p, .about li { color: var(--ink); font-size: 16px; line-height: 1.85; }

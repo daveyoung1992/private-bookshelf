@@ -1,7 +1,8 @@
+import { useAdminMobile } from './AdminMobile';
+import { AdminMobileRows } from './AdminMobileRows';
 import { Button, Checkbox, Disclosure, DisclosureButton, DisclosurePanel } from '@headlessui/react';
 import { Check, ChevronDown, ChevronRight } from 'lucide-react';
 import { useLayoutEffect, useRef, useState, type ReactNode } from 'react';
-import { useMediaQuery } from 'react-responsive';
 import { FixedSizeList, type ListChildComponentProps } from 'react-window';
 
 export function SettingsPage({ title, back, children }: { title: string; back?: ReactNode; children: ReactNode }) {
@@ -55,21 +56,21 @@ function WindowRow<T>({ data, index, style }: ListChildComponentProps<WindowData
 export function SettingsWindow<T>({ items, label, rowHeight, height, render }: {
   items: readonly T[]; label: string; rowHeight: number; height: number; render: (item: T) => ReactNode;
 }) {
-  const mobile = useMediaQuery({ maxWidth: 879 });
+  const mobile = useAdminMobile();
   const [page, setPage] = useState(0);
-  const [loaded, setLoaded] = useState(batch);
   const pages = Math.ceil(items.length / batch);
   const current = Math.max(0, Math.min(page, pages - 1));
-  const start = mobile ? 0 : current * batch;
-  const count = Math.min(items.length - start, mobile ? loaded : batch);
+  if (mobile) return <div role='list' aria-label={label} className='set-window'>
+    <AdminMobileRows items={items} keyOf={(_, index) => index} estimate={rowHeight} render={(_, index) =>
+      <WindowRow index={index} style={{ minHeight: rowHeight }} data={{ items, start: 0, render }} />} />
+  </div>;
+  const start = current * batch;
+  const count = Math.min(items.length - start, batch);
   if (!count) return null;
   return <div role='list' aria-label={label} className='set-window'>
     <FixedSizeList<WindowData<T>> key={`${mobile}-${current}`} width='100%' height={Math.min(count * rowHeight, height)}
-      itemCount={count} itemSize={rowHeight} itemData={{ items, start, render }} overscanCount={4}
-      onItemsRendered={({ visibleStopIndex }) => {
-        if (mobile && count < items.length && visibleStopIndex >= count - 6) setLoaded((value) => Math.max(value, count + batch));
-      }}>{WindowRow}</FixedSizeList>
-    {!mobile && pages > 1 && <div className='set-spread'>
+      itemCount={count} itemSize={rowHeight} itemData={{ items, start, render }} overscanCount={4}>{WindowRow}</FixedSizeList>
+    {pages > 1 && <div className='set-spread'>
       <Button className='set-text neutral' disabled={!current} onClick={() => setPage(current - 1)}>上一页</Button>
       <small>{current + 1} / {pages}</small>
       <Button className='set-text neutral' disabled={current + 1 === pages} onClick={() => setPage(current + 1)}>下一页</Button>

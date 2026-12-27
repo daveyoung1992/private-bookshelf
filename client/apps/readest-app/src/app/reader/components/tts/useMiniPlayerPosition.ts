@@ -6,7 +6,7 @@ import { isForcedMobileLayout } from '../../utils/mobileLayout';
 import { getTTSMiniPlayerBottomOffset } from '../../utils/ttsMiniPlayerPosition';
 
 // The reader's toolbars and expanded footer panels share the bottom edge.
-export function useMiniPlayerPosition(bookKey: string, gridInsets: Insets) {
+export function useMiniPlayerPosition(bookKey: string, gridInsets: Insets, privateMobile = false) {
   const { appService } = useEnv();
   const { hoveredBookKey, getViewSettings, bottomBarTab } = useReaderStore();
   const viewSettings = getViewSettings(bookKey);
@@ -24,6 +24,9 @@ export function useMiniPlayerPosition(bookKey: string, gridInsets: Insets) {
   const [dockHeight, setDockHeight] = useState(0);
   const [panelTopOffset, setPanelTopOffset] = useState(0);
   useLayoutEffect(() => {
+    // Mobile private panels take the player's place. The dock and player
+    // share the CSS dock height, including its safe-area padding.
+    if (privateMobile) return;
     const cell = document.getElementById(`gridcell-${bookKey}`);
     // The private reader shares the shelf Dock. Panels open above the player.
     const dock = barVisible && cell?.querySelector<HTMLElement>('.pbs-reading-tools');
@@ -58,8 +61,14 @@ export function useMiniPlayerPosition(bookKey: string, gridInsets: Insets) {
       Math.max(0, Math.round(cell.getBoundingClientRect().bottom - settledTop - safeAreaMargin)),
     );
     return undefined;
-  }, [barVisible, bottomBarTab, bookKey, safeAreaMargin, usesMobileBar]);
+  }, [barVisible, bottomBarTab, bookKey, privateMobile, safeAreaMargin, usesMobileBar]);
 
+  if (privateMobile) {
+    return {
+      bottomOffset: viewSettings ? getTTSMiniPlayerBottomOffset(viewSettings) : 16,
+      safeAreaMargin,
+    };
+  }
   const bottomOffset = viewSettings
     ? getTTSMiniPlayerBottomOffset(viewSettings, { barVisible, usesMobileBar, panelTopOffset })
     : 16;

@@ -1,3 +1,5 @@
+import { useAdminMobile } from './AdminMobile';
+import { AdminMobileRows } from './AdminMobileRows';
 import { Button, Input } from '@headlessui/react';
 import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { FixedSizeList, type ListChildComponentProps } from 'react-window';
@@ -249,7 +251,7 @@ export function TtsRows<T extends { id: string }>({ items, height = 88, children
 }) {
   const host = useRef<HTMLDivElement>(null);
   const top = useRef(offset);
-  const [mobile, setMobile] = useState(() => typeof window !== 'undefined' && window.innerWidth < 880);
+  const mobile = useAdminMobile();
   const [capacity, resize] = useState(5 * height);
   const [page, setPage] = useState(() => Math.floor(offset / height / pageSize));
   const pages = Math.ceil(items.length / pageSize);
@@ -259,16 +261,11 @@ export function TtsRows<T extends { id: string }>({ items, height = 88, children
   const paginated = !mobile && pages > 1;
   useEffect(() => {
     const update = () => {
-      const narrow = window.innerWidth < 880;
-      if (mobile !== narrow) {
-        setPage(Math.floor(top.current / height / pageSize));
-        setMobile(narrow);
-      }
       const element = host.current;
       if (!element) return;
       const main = element.closest('.pbs-admin-main');
       const y = element.getBoundingClientRect().top + (main?.scrollTop ?? 0);
-      resize(Math.max(2 * height, window.innerHeight - y - (narrow ? 108 : pages > 1 ? 84 : 32)));
+      resize(Math.max(2 * height, window.innerHeight - y - (pages > 1 ? 84 : 32)));
     };
     update();
     window.addEventListener('resize', update);
@@ -279,6 +276,10 @@ export function TtsRows<T extends { id: string }>({ items, height = 88, children
     top.current = next * pageSize * height;
     setPage(next);
   }
+  if (mobile) return <div className='pbs-tts-list'>
+    <AdminMobileRows items={items} initialIndex={Math.floor(top.current / height)} keyOf={entry => entry.id} estimate={height} render={entry =>
+      <div className='pbs-tts-row' style={{ minHeight: height }}>{children(entry)}</div>} />
+  </div>;
   return <div ref={host} className='pbs-tts-list'>
     <FixedSizeList<RowData> key={`${mobile}:${start}`} height={Math.min(count * height, capacity)} width='100%' itemSize={height}
       itemCount={count} overscanCount={3} initialScrollOffset={Math.max(0, Math.min(top.current - start * height, count * height - capacity))}

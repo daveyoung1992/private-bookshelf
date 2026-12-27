@@ -1,6 +1,6 @@
 import { Button, Disclosure, DisclosureButton, DisclosurePanel } from '@headlessui/react';
 import { ChevronDown, ChevronLeft, ChevronRight, Ellipsis, RefreshCw, ScanText, Trash2 } from 'lucide-react';
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type ComponentProps } from 'react';
+import { useCallback, useEffect, useRef, useState, type ComponentProps } from 'react';
 import { ApiError, type AdminBook, type PrivateBookshelfApi } from '@/services/privateBookshelf';
 import type { Expression } from '@/services/privateBookshelf/readingPlanAdmin';
 import { aiError, useAiRead } from './AdminAiState';
@@ -9,6 +9,8 @@ import { AdminBookCast } from './AdminBookCast';
 import { AdminBookOverview } from './AdminBookOverview';
 import { BookActions, BookStatus, bookHref, useBookActionMenu } from './AdminBooks';
 import { ChapterPanel } from './AdminChapterRange';
+import { ChapterGridNavigation, type GridNavigation } from './AdminChapterGrid';
+import { useAdminMobile } from './AdminMobile';
 import { AdminChapterReprocess } from './AdminChapterReprocess';
 import { ChapterPlayer, RecordingDetails } from './AdminChaptersAudio';
 import { AdminChaptersList } from './AdminChaptersList';
@@ -35,22 +37,29 @@ function tone(expression: Expression | null) {
     .map((value) => value && tones[value]).filter(Boolean).join(' · ') || '自然';
 }
 
-const mobileQuery = '(max-width: 879px)';
-function subscribe(listener: () => void) {
-  const query = window.matchMedia(mobileQuery);
-  query.addEventListener('change', listener);
-  return () => query.removeEventListener('change', listener);
+// The overview unmounts while a chapter is open. Retain only its clicked cell
+// and viewport offset, scoped to this authenticated client and book version.
+const grids = new WeakMap<PrivateBookshelfApi, Map<string, GridNavigation>>();
+function gridNavigation(api: PrivateBookshelfApi, book: AdminBook) {
+  let books = grids.get(api);
+  if (!books) grids.set(api, books = new Map());
+  const key = `${book.id}/${book.content_version}`;
+  let navigation = books.get(key);
+  if (!navigation) books.set(key, navigation = {});
+  return navigation;
 }
 
 export function AdminChapters({ api, book, ordinal, tab }: Props) {
-  const mobile = useSyncExternalStore(subscribe, () => window.matchMedia(mobileQuery).matches, () => false);
+  const mobile = useAdminMobile();
+  const grid = gridNavigation(api, book);
+  const gridDetail = mobile && !!ordinal && !!grid.target;
   const root = bookHref(book.id);
   const view = tab === 'analysis' || tab === 'roles' || tab === 'task' ? tab : 'audio';
   const overview = ordinal === undefined && <AdminBookOverview key={`${book.id}/${book.content_version}`} api={api} book={book} mobile={mobile} />;
   const landing = mobile && ordinal === undefined;
   const menu = useBookActionMenu();
   const loadCover = useCallback((id: string, signal: AbortSignal) => api.adminBookCover(id, signal), [api]);
-  return <div className='pbs-chapters'>
+  return <div className='pbs-chapters' data-managed-scroll={landing || undefined}>
     <AdminChaptersStyles />
     <header className={landing ? 'pbs-ch-book-header' : 'pbs-ch-spread'}>
       <a href={mobile && ordinal ? root : '#books'}><ChevronLeft size={18} aria-hidden />{mobile && ordinal ? '章节列表' : '书库'}</a>
@@ -70,11 +79,15 @@ export function AdminChapters({ api, book, ordinal, tab }: Props) {
       </div> : <h1 tabIndex={-1}>{book.title}</h1>}
     </header>
     <div className='pbs-ch-columns'>
-      {landing && <Disclosure as='section' className='pbs-admin-panel pbs-ch-collapse'>
-        <h2><DisclosureButton className='pbs-ch-collapse-trigger'>任务与库存总览<ChevronDown size={18} aria-hidden /></DisclosureButton></h2>
-        <DisclosurePanel unmount={false}>{overview}</DisclosurePanel>
+      {landing && <Disclosure as='section' className='pbs-admin-panel pbs-ch-collapse' defaultOpen={!!grid.target}>
+        <h2><DisclosureButton className='pbs-ch-collapse-trigger' onClick={() => { grid.target = undefined; }}>
+          任务与库存总览<ChevronDown size={18} aria-hidden /></DisclosureButton></h2>
+        <DisclosurePanel unmount={false}>{({ open }) =>
+          <ChapterGridNavigation.Provider value={open ? grid : null}>{overview}</ChapterGridNavigation.Provider>
+        }</DisclosurePanel>
       </Disclosure>}
-      <AdminChaptersList key={`${book.id}/${mobile}`} api={api} bookId={book.id} ordinal={ordinal} tab={view} mobile={mobile}>
+      <AdminChaptersList key={`${book.id}/${book.content_version}/${mobile}/${gridDetail}`} api={api} bookId={book.id}
+        ordinal={ordinal} tab={view} mobile={mobile} grid={grid}>
         {(total, reset, refresh) => ordinal && <Chapter key={ordinal} api={api} book={book} ordinal={ordinal}
           root={root} tab={view} total={total} reset={reset} refreshList={refresh} />}
       </AdminChaptersList>

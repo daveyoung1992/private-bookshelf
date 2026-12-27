@@ -34,11 +34,11 @@ export type ColorScheme = {
 export const COLOR_SCHEMES: ColorScheme[] = [
   {
     id: 'paper-white', label: '纸白', themeColor: 'default', mode: 'light',
-    tokens: { bg: '#f6f6f2', surface: '#ffffff', surface2: '#eef1ec', ink: '#1d2c27', sub: '#5f7068', faint: '#7c8d84', line: '#e0e6df', accent: '#106454', onAccent: '#ffffff', accentSoft: '#dcebe2', hl: '#cfe5d6' },
+    tokens: { bg: '#f6f6f2', surface: '#ffffff', surface2: '#eef1ec', ink: '#1d2c27', sub: '#58695f', faint: '#7c8d84', line: '#e0e6df', accent: '#106454', onAccent: '#ffffff', accentSoft: '#dcebe2', hl: '#cfe5d6' },
   },
   {
     id: 'rice-yellow', label: '米黄', themeColor: 'sepia', mode: 'light',
-    tokens: { bg: '#f1e7d2', surface: '#faf2df', surface2: '#eadfc6', ink: '#3c3122', sub: '#75644a', faint: '#94805c', line: '#dfd0ae', accent: '#12685a', onAccent: '#fff8ea', accentSoft: '#e6dcbc', hl: '#ecd9a4' },
+    tokens: { bg: '#f1e7d2', surface: '#faf2df', surface2: '#eadfc6', ink: '#3c3122', sub: '#6a5942', faint: '#94805c', line: '#dfd0ae', accent: '#12685a', onAccent: '#fff8ea', accentSoft: '#e6dcbc', hl: '#ecd9a4' },
   },
   {
     id: 'eye-green', label: '护眼绿', themeColor: 'grass', mode: 'light',
@@ -50,15 +50,15 @@ export const COLOR_SCHEMES: ColorScheme[] = [
   },
   {
     id: 'parchment', label: '羊皮纸', themeColor: 'gruvbox', mode: 'light',
-    tokens: { bg: '#e9dcc0', surface: '#f4ead2', surface2: '#e0cfab', ink: '#40331d', sub: '#77643f', faint: '#968257', line: '#d8c294', accent: '#7c4f16', onAccent: '#fff8ea', accentSoft: '#e8d9b4', hl: '#e3cb92' },
+    tokens: { bg: '#e9dcc0', surface: '#f4ead2', surface2: '#e0cfab', ink: '#40331d', sub: '#655334', faint: '#968257', line: '#d8c294', accent: '#7c4f16', onAccent: '#fff8ea', accentSoft: '#e8d9b4', hl: '#e3cb92' },
   },
   {
     id: 'mist-blue', label: '雾蓝', themeColor: 'sky', mode: 'light',
-    tokens: { bg: '#dfe8ee', surface: '#eef4f8', surface2: '#cfdde8', ink: '#22333f', sub: '#4e6678', faint: '#70899c', line: '#c2d3df', accent: '#2f6385', onAccent: '#ffffff', accentSoft: '#c9dcea', hl: '#bcd4e6' },
+    tokens: { bg: '#dfe8ee', surface: '#eef4f8', surface2: '#cfdde8', ink: '#22333f', sub: '#425c6e', faint: '#70899c', line: '#c2d3df', accent: '#2f6385', onAccent: '#ffffff', accentSoft: '#c9dcea', hl: '#bcd4e6' },
   },
   {
     id: 'bean-pink', label: '豆沙粉', themeColor: 'cherry', mode: 'light',
-    tokens: { bg: '#f0e0dc', surface: '#faf0ec', surface2: '#e8d2cc', ink: '#3f2a28', sub: '#7a5a55', faint: '#9c7a73', line: '#e0c4bc', accent: '#9c4a52', onAccent: '#ffffff', accentSoft: '#eed3cd', hl: '#ecc7bd' },
+    tokens: { bg: '#f0e0dc', surface: '#faf0ec', surface2: '#e8d2cc', ink: '#3f2a28', sub: '#6d4f4a', faint: '#9c7a73', line: '#e0c4bc', accent: '#9c4a52', onAccent: '#ffffff', accentSoft: '#eed3cd', hl: '#ecc7bd' },
   },
   {
     id: 'night-black', label: '夜间黑', themeColor: 'default', mode: 'dark',
@@ -79,8 +79,12 @@ export function readerPalette(scheme: ColorScheme) {
 }
 
 /** The scheme matching the current store state, if it is one of the presets. */
+function resolvedMode(mode: ThemeMode, isDarkMode: boolean) {
+  return mode === 'light' || mode === 'dark' ? mode : isDarkMode ? 'dark' : 'light';
+}
+
 export function activeScheme(themeColor: string, mode: ThemeMode, isDarkMode: boolean) {
-  const effective = mode === 'light' || mode === 'dark' ? mode : isDarkMode ? 'dark' : 'light';
+  const effective = resolvedMode(mode, isDarkMode);
   return COLOR_SCHEMES.find(
     (scheme) => scheme.themeColor === themeColor && scheme.mode === effective,
   );
@@ -93,8 +97,9 @@ export function activeScheme(themeColor: string, mode: ThemeMode, isDarkMode: bo
  */
 export function shelfSchemeVars(themeColor: string, mode: ThemeMode, isDarkMode: boolean) {
   const scheme = activeScheme(themeColor, mode, isDarkMode)
-    ?? COLOR_SCHEMES.find((entry) => entry.mode === (isDarkMode ? 'dark' : 'light'))!;
+    ?? COLOR_SCHEMES.find((entry) => entry.mode === resolvedMode(mode, isDarkMode))!;
   const t = scheme.tokens;
+  const dark = scheme.mode === 'dark';
   return {
     '--bg': t.bg,
     '--surface': t.surface,
@@ -108,7 +113,14 @@ export function shelfSchemeVars(themeColor: string, mode: ThemeMode, isDarkMode:
     '--wash': t.surface2,
     '--accent': t.accent,
     '--on-accent': t.onAccent,
+    '--accent-text': dark ? t.accent : `color-mix(in srgb, ${t.accent} 82%, ${t.ink})`,
+    '--accent-hover': `color-mix(in srgb, ${t.accent} 88%, ${t.ink})`,
+    '--accent-pressed': `color-mix(in srgb, ${t.accent} 78%, ${t.ink})`,
+    '--accent-shadow': `color-mix(in srgb, ${t.accent} 30%, transparent)`,
     '--accent-soft': t.accentSoft,
+    '--danger': dark ? '#ffaaa0' : '#9b2e25',
+    '--on-danger': dark ? '#2b1110' : '#ffffff',
+    '--danger-soft': dark ? '#422b2c' : '#fbeae2',
     '--hl': t.hl,
     colorScheme: scheme.mode,
   } satisfies React.CSSProperties & Record<`--${string}`, string>;

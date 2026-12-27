@@ -3,6 +3,7 @@ import type { ComponentProps } from 'react';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { AdminBooks, BookDetail, ManualBook } from '@/components/privateBookshelf/AdminBooks';
 import type { AdminBook } from '@/services/privateBookshelf';
+import { bookViewport } from './adminBookViewport';
 
 type BookDetailProps = ComponentProps<typeof BookDetail>;
 const book: AdminBook = {
@@ -125,29 +126,28 @@ test('bounds desktop rows, restores the page, and resets pagination on a new fil
 });
 
 test('mobile scrolling grows the virtual list in batches, restores position and searches all books', async () => {
-  vi.stubGlobal('matchMedia', () => ({ matches: true, addEventListener() {}, removeEventListener() {} }));
   const initialFilters = { ...filters };
-  const view = () => render(<AdminBooks books={books} categories={[]} initialFilters={initialFilters} />);
+  const { main, scroll } = bookViewport();
+  const view = () => render(<AdminBooks books={books} categories={[]} initialFilters={initialFilters} />, { baseElement: main });
   const first = view();
   expect(screen.queryByText('下一页')).toBeNull();
-  const viewport = screen.getByRole('list').firstElementChild as HTMLElement;
-  const inner = viewport.firstElementChild as HTMLElement;
-  Object.defineProperties(viewport, {
-    clientHeight: { value: Number.parseFloat(viewport.style.height) },
-    scrollHeight: { get: () => Number.parseFloat(inner.style.height) },
-  });
+  const inner = screen.getByRole('list').firstElementChild as HTMLElement;
   expect(inner.style.height).toBe(`${32 * mobileRowHeight}px`);
-  for (const i of [28, 60, 92]) fireEvent.scroll(viewport, { target: { scrollTop: i * mobileRowHeight } });
+  for (const i of [28, 60, 92]) scroll(i * mobileRowHeight + 17);
   expect(inner.style.height).toBe(`${128 * mobileRowHeight}px`);
   expect(screen.getAllByRole('listitem').length).toBeLessThan(20);
   expect(screen.queryByRole('link', { name: '书目0' })).toBeNull();
   expect(link('书目92')).toBe('#books/92/chapters');
   first.unmount();
+  main.scrollTop = 0;
   view();
+  expect(main.scrollTop).toBe(180 + 92 * mobileRowHeight + 17);
+  fireEvent.scroll(main);
   expect(link('书目92')).toBe('#books/92/chapters');
   fireEvent.change(screen.getByRole('searchbox'), { target: { value: '书目149' } });
   expect(await screen.findByRole('link', { name: '书目149' })).toBeTruthy();
   expect(screen.queryByRole('link', { name: '书目92' })).toBeNull();
+  expect(main.scrollTop).toBe(0);
 });
 
 type PageLoader = NonNullable<ComponentProps<typeof AdminBooks>['loadPage']>;
@@ -209,7 +209,6 @@ test('forwards all filters, resets to page one, and ignores a late response afte
 });
 
 test('mobile loads only nearby pages, retries a failed append in place and restores the visible page first', async () => {
-  vi.stubGlobal('matchMedia', () => ({ matches: true, addEventListener() {}, removeEventListener() {} }));
   const initialFilters = { ...filters, status: 'listed' };
   const source = Array.from({ length: 2000 }, (_, index) => ({ ...book, id: String(index), title: `书目${index}` }));
   let fail = true;
@@ -217,17 +216,14 @@ test('mobile loads only nearby pages, retries a failed append in place and resto
     if (page === '2' && fail) { fail = false; throw new Error('private upstream detail'); }
     return remotePage(Number(page), source);
   });
-  const view = () => render(<AdminBooks categories={[]} initialFilters={initialFilters} loadPage={loadPage} />);
+  const { main, scroll: move } = bookViewport();
+  const view = () => render(<AdminBooks categories={[]} initialFilters={initialFilters} loadPage={loadPage} />, { baseElement: main });
   const first = view();
   await screen.findByRole('link', { name: '书目0' });
   expect(screen.queryByText('下一页')).toBeNull();
-  const viewport = screen.getByRole('list').firstElementChild as HTMLElement;
-  const inner = viewport.firstElementChild as HTMLElement;
-  Object.defineProperties(viewport, {
-    clientHeight: { value: Number.parseFloat(viewport.style.height) },
-    scrollHeight: { get: () => Number.parseFloat(inner.style.height) },
-  });
-  const scroll = (i: number) => fireEvent.scroll(viewport, { target: { scrollTop: i * mobileRowHeight } });
+  const inner = screen.getByRole('list').firstElementChild as HTMLElement;
+  expect(inner.closest('[data-managed-scroll="true"]')).toBeTruthy();
+  const scroll = (i: number) => move(i * mobileRowHeight);
   scroll(26);
   expect((await screen.findByRole('alert')).textContent).not.toContain('private');
   expect(link('书目26')).toBe('#books/26/chapters');
@@ -242,16 +238,35 @@ test('mobile loads only nearby pages, retries a failed append in place and resto
   expect(link('书目203')).toBe('#books/203/chapters');
   expect(screen.getAllByRole('listitem').length).toBeLessThan(20);
   first.unmount();
+  main.scrollTop = 0;
   view();
+  await waitFor(() => expect(main.scrollTop).toBe(180 + 203 * mobileRowHeight));
+  fireEvent.scroll(main);
   await screen.findByRole('link', { name: '书目203' });
   expect(loadPage.mock.calls.map(([{ page }]) => page)).toEqual(['1', '2', '2', '3', '4', '5', '6', '7', '7']);
   expect(loadPage.mock.calls.at(-1)![0]['status']).toBe('listed');
-  const restored = screen.getByRole('list').firstElementChild as HTMLElement;
-  expect(restored.scrollTop).toBe(203 * mobileRowHeight);
-  Object.defineProperties(restored, { clientHeight: { value: 460 }, scrollHeight: { value: 224 * mobileRowHeight } });
-  fireEvent.scroll(restored, { target: { scrollTop: 170 * mobileRowHeight } });
+  scroll(170);
   await screen.findByRole('link', { name: '书目170' });
   expect(loadPage.mock.calls.at(-1)![0]['page']).toBe('6');
+});
+
+test('restores a mobile book by ID when the visible batch has changed order', async () => {
+  const { main, scroll } = bookViewport();
+  const source = [...books];
+  const initialFilters = { ...filters };
+  const loadPage = vi.fn<PageLoader>(async ({ page }) => remotePage(Number(page), source));
+  const view = () => render(<AdminBooks categories={[]} initialFilters={initialFilters} loadPage={loadPage} />, { baseElement: main });
+  const first = view();
+  await screen.findByRole('link', { name: '书目0' });
+  scroll(12 * mobileRowHeight + 7);
+  first.unmount();
+  main.scrollTop = 0;
+  source.unshift(book);
+  view();
+  await waitFor(() => expect(main.scrollTop).toBe(180 + 13 * mobileRowHeight + 7));
+  fireEvent.scroll(main);
+  expect(link('书目12')).toBe('#books/12/chapters');
+  expect(loadPage).toHaveBeenCalledTimes(2);
 });
 
 test('reports initial read errors separately from empty results and recovers a removed last page', async () => {

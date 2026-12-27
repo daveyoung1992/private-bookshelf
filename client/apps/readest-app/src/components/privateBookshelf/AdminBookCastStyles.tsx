@@ -1,3 +1,4 @@
+import { adminMobileQuery } from './AdminMobile';
 export function AdminBookCastStyles() {
   return <style>{`
     .pbs-admin .pbs-role-panel { gap: 16px; min-width: 0; color: var(--admin-ink); }
@@ -76,7 +77,7 @@ export function AdminBookCastStyles() {
     .pbs-role-chips button { border: 1px solid var(--admin-line); border-radius: 10px; padding: 6px 10px; font-weight: 600; }
     .pbs-role-option[aria-pressed=true], .pbs-role-chips button[aria-pressed=true] { background: var(--admin-soft); color: var(--admin-green); }
     .pbs-role-list button:focus-visible, .pbs-role-box button:focus-visible { outline-offset: -3px; }
-    @media(max-width: 860px) {
+    @media ${adminMobileQuery} {
       .pbs-admin .pbs-role-page { gap: 12px; }
       .pbs-role-panel h1 { font-size: 22px; }
       .pbs-role-box { padding: 14px; }

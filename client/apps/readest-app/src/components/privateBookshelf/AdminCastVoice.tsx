@@ -1,3 +1,4 @@
+import { adminMobileQuery } from './AdminMobile';
 import { Button, Dialog, DialogBackdrop, DialogDescription, DialogPanel, DialogTitle, Disclosure, DisclosureButton, DisclosurePanel } from '@headlessui/react';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { LuLoaderCircle, LuPlay, LuSquare, LuX } from 'react-icons/lu';
@@ -61,7 +62,7 @@ export function CastDialog({ open, title, description, onClose, children, action
     const viewport = window.visualViewport;
     if (!root || !viewport) return;
     const resize = () => {
-      if (window.matchMedia('(max-width: 860px)').matches) {
+      if (window.matchMedia(adminMobileQuery).matches) {
         root.style.height = `${viewport.height}px`;
         root.style.top = `${viewport.offsetTop}px`;
       } else { root.style.height = ''; root.style.top = ''; }
@@ -213,7 +214,7 @@ export function CastVoiceStyles() {
     @keyframes pbs-cast-in { from {opacity:0;transform:scale(.97)} }
     @media(prefers-reduced-motion:no-preference){
       .pbs-cast-dialog-panel {animation:pbs-cast-in .24s ease-out}
-      @media(max-width:860px){ .pbs-cast-dialog-panel {animation:pbs-cast-rise .31s cubic-bezier(.22,.75,.28,1)} }
+      @media ${adminMobileQuery}{ .pbs-cast-dialog-panel {animation:pbs-cast-rise .31s cubic-bezier(.22,.75,.28,1)} }
     }
     .pbs-cast-dialog-panel { position: relative; box-sizing: border-box; display: flex; flex-direction: column; gap: 12px; min-width: 0;
       width: min(560px,94vw); max-height: 92dvh; border: 1px solid var(--admin-line,#dce5e1); border-radius: 16px; padding: 16px;
@@ -251,7 +252,7 @@ export function CastVoiceStyles() {
     .pbs-role-preview-status small { display: block; white-space: nowrap; text-overflow: ellipsis; overflow: hidden; font-size: 12px; }
     .pbs-role-preview-status[data-loading=true] { border-color: var(--admin-green,#106757); }
     .pbs-role-preview-status progress { position: absolute; bottom: -1px; left: 0; width: 100%; height: 3px; accent-color: var(--admin-green,#106757); }
-    @media (max-width: 860px) {
+    @media ${adminMobileQuery} {
       .pbs-cast-dialog-root { align-items: end; }
       .pbs-cast-grip {display:flex;touch-action:none;position:absolute;inset:0 62px auto;height:20px;justify-content:center;padding-top:8px}
       .pbs-cast-grip:before {content:'';width:38px;height:4px;background:#c7ceca;border-radius:4px}

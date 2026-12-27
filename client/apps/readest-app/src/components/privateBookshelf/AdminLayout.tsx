@@ -76,8 +76,8 @@ export function AdminLogs({api}: {api: PrivateBookshelfApi}) {
   </div>;
 }
 
-export function AdminLayout({ route, current, ready, sourceUrl, failureCount, children }: {
-  route: string; current?: string; failureCount?: string; ready: boolean; sourceUrl?: string | null; children: ReactNode;
+export function AdminLayout({ route, scrollKey = route, current, ready, sourceUrl, failureCount, children }: {
+  route: string; scrollKey?: string; current?: string; failureCount?: string; ready: boolean; sourceUrl?: string | null; children: ReactNode;
 }) {
   const main = useRef<HTMLElement>(null);
   const positions = useRef(new Map<string, number>());
@@ -107,13 +107,34 @@ export function AdminLayout({ route, current, ready, sourceUrl, failureCount, ch
       body.animate([{opacity:0.52,transform:'translateX('+x+'px)'},{opacity:1,transform:'none'}],
         {duration:x ? 230 : 165, easing:'cubic-bezier(.22,.75,.28,1)'});
     }
-    const saved = positions.current.get(route) ?? 0;
-    element.scrollTop = saved;
     element.querySelector<HTMLElement>('h1')?.focus({ preventScroll: true });
-    const remember = () => positions.current.set(route, element.scrollTop);
-    element.addEventListener('scroll', remember);
-    return () => element.removeEventListener('scroll', remember);
-  }, [route, ready, nestedService, nestedUsers, fromLogs]);
+    const managed = () => body?.querySelector('[data-managed-scroll="true"]');
+    if (managed()) return;
+    // An async page may mount at a fraction of its previous height. Preserve the
+    // requested position until the content fits or the visitor takes control.
+    const saved = positions.current.get(scrollKey) ?? 0;
+    const events = new AbortController();
+    let pending = saved > 0;
+    const finish = () => {
+      pending = false;
+      observer?.disconnect();
+    };
+    const restore = () => {
+      if (managed()) return finish();
+      element.scrollTop = saved;
+      if (Math.abs(element.scrollTop - saved) < 1 || !observer) finish();
+    };
+    const observer = pending && body && typeof ResizeObserver !== 'undefined' ? new ResizeObserver(restore) : null;
+    if (observer && body) observer.observe(body);
+    restore();
+    if (pending) for (const event of ['wheel', 'touchstart', 'pointerdown', 'keydown']) {
+      element.addEventListener(event, finish, { passive: true, signal: events.signal });
+    }
+    element.addEventListener('scroll', () => {
+      if (!pending && !managed()) positions.current.set(scrollKey, element.scrollTop);
+    }, { signal: events.signal });
+    return () => { finish(); events.abort(); };
+  }, [route, scrollKey, ready, nestedService, nestedUsers, fromLogs]);
   return <div className='pbs-admin pbs-admin-shell' lang='zh-CN' data-ready={ready}>
     <aside className='pbs-admin-sidebar'>
       <div className='pbs-admin-brand'><BookOpen aria-hidden size={28} />

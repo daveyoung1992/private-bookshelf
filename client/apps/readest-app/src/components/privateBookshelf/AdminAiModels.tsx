@@ -38,7 +38,7 @@ export function AdminAiCatalog({ api, id }: { api: PrivateBookshelfApi; id: stri
   }, [api, id]), '暂时无法读取模型列表。');
   const entry = catalog.data?.entry;
   const filtered = (entry?.models ?? []).filter((model) => matchesSearch(query, model.id, model.label));
-  const { pageRows, pagination } = useAdminPage(filtered, query);
+  const { pageRows, pagination, renderRows } = useAdminPage(filtered, query);
   const added = new Set(models.filter((model) => model.account_id === id).map((model) => model.model_id));
   return <ProviderPage title='模型列表' back={aiAccountHref(id)}>
     <ProviderPanel>
@@ -51,7 +51,7 @@ export function AdminAiCatalog({ api, id }: { api: PrivateBookshelfApi; id: stri
       <Input type='search' aria-label='搜索模型' placeholder='搜索模型 ID' value={query}
         onChange={(event) => setQuery(event.target.value)} />
       <small>{entry && !entry.enabled ? '账号已停用' : '支持结构化输出'}</small>
-      {pageRows.map((model) => {
+      {renderRows(model => model.id, (model) => {
         const exists = added.has(model.id);
         const reason = !model.enabled ? '模型已停用' : model.structured === false ? '不支持结构化输出' : '';
         return <div className='pv-item' key={model.id}>

@@ -1,6 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, expect, test, vi } from 'vitest';
 import { AdminChapters } from '@/components/privateBookshelf/AdminChapters';
+import { bookViewport } from './adminBookViewport';
 import { ApiError, PrivateBookshelfApi, type AdminBook, type BookAudioPage } from '@/services/privateBookshelf';
 import type { ChapterClip, ChapterMedia, ChapterQuery } from '@/services/privateBookshelf/adminChapterMedia';
 
@@ -150,18 +151,16 @@ test('focuses the listening position without opening an old chapter and separate
 });
 
 test('mobile directory virtualizes, loads near the end and restores the selected row on return', async () => {
-  const original = window.matchMedia('');
-  vi.spyOn(window, 'matchMedia').mockReturnValue({ ...original, matches: true });
+  const { main, scroll } = bookViewport();
   const { api, list, detail } = fixture();
-  const view = render(<AdminChapters api={api} book={book} />);
+  const view = render(<AdminChapters api={api} book={book} />, { baseElement: main });
   await screen.findByText('标题1');
   expect(screen.queryByText('下一页')).toBeNull();
   expect(detail).not.toHaveBeenCalled();
-  const viewport = screen.getByRole('list').firstElementChild!;
-  Object.defineProperties(viewport, { scrollHeight: { value: 2000 * 62 }, clientHeight: { value: 360 } });
-  fireEvent.scroll(viewport, { target: { scrollTop: 25 * 62 } });
+  expect(screen.getByRole('list').closest('[data-managed-scroll="true"]')).toBeTruthy();
+  scroll(25 * 62);
   await waitFor(() => expect(list.mock.calls.some(([, query]) => query?.page === 2)).toBe(true));
-  fireEvent.scroll(viewport, { target: { scrollTop: 32 * 62 } });
+  scroll(32 * 62 + 9);
   await screen.findByText('标题33');
   expect(screen.getAllByRole('listitem').length).toBeLessThan(24);
   view.rerender(<AdminChapters api={api} book={book} ordinal={33} tab='analysis' />);
@@ -171,10 +170,68 @@ test('mobile directory virtualizes, loads near the end and restores the selected
   expect(tabs.getByRole('link', { name: '分析' }).getAttribute('aria-current')).toBe('page');
   expect(screen.queryByRole('list', { name: '章节' })).toBeNull();
   expect(link('章节列表')).toBe(`${root}/chapters`);
+  expect(main.querySelector('[data-managed-scroll="true"]')).toBeNull();
+  main.scrollTop = 0;
   view.rerender(<AdminChapters api={api} book={book} />);
+  expect(main.scrollTop).toBe(180 + 32 * 62 + 9);
+  fireEvent.scroll(main);
   const row = await screen.findByText('标题33');
   expect(row.closest('a')?.getAttribute('aria-current')).toBe('true');
-  expect(screen.getByRole('list').firstElementChild?.scrollTop).toBe(32 * 62);
+});
+
+test('mobile locates a distant chapter without scanning and keeps a new filter when an older lookup finishes', async () => {
+  const { main, scroll } = bookViewport(412);
+  const { api, list } = fixture();
+  const recent = { books: [{ book_id: book.id, content_version: 1, replenishment: { focus_ordinal: 1696 } }] };
+  const pending = Promise.withResolvers<typeof recent>();
+  api.adminTaskBooks = vi.fn().mockResolvedValueOnce({ books: [] }).mockResolvedValueOnce(recent).mockReturnValue(pending.promise);
+  render(<AdminChapters api={api} book={book} />, { baseElement: main });
+  await screen.findByText('标题1');
+  main.scrollTop = 17;
+  fireEvent.click(button('定位最近收听'));
+  fireEvent.scroll(main);
+  await waitFor(() => expect(main.scrollTop).toBe(412 + 1693 * 62));
+  fireEvent.scroll(main);
+  expect((await screen.findByText('标题1696')).closest('a')?.getAttribute('aria-current')).toBe('true');
+  expect(list.mock.calls.map(([, query]) => query?.page)).toEqual([1, 53, 54]);
+  scroll(1994 * 62);
+  expect(await screen.findByText('标题2000')).toBeTruthy();
+  scroll(-165);
+  fireEvent.click(button('定位最近收听'));
+  fireEvent.change(screen.getByLabelText('筛选状态'), { target: { value: 'failed' } });
+  await screen.findByText('标题1500');
+  await act(async () => pending.resolve(recent));
+  expect(screen.getByLabelText('筛选状态')).toHaveProperty('value', 'failed');
+  expect(screen.queryByText('标题1696')).toBeNull();
+});
+
+test('a delayed mobile grid restores the clicked row independently of a filtered directory', async () => {
+  const { main, scroll } = bookViewport(730);
+  const { api } = fixture();
+  const snapshot = { books: [{ book_id: book.id, content_version: 1, replenishment: { state: 'none' },
+    chapters: Array.from({ length: 2000 }, (_, i) => ({ ordinal: i + 1, title: `网格${i + 1}`, state: 'empty' })) }] };
+  const delayed = Promise.withResolvers<typeof snapshot>();
+  api.adminTaskBooks = vi.fn().mockResolvedValueOnce(snapshot).mockReturnValue(delayed.promise);
+  const view = render(<AdminChapters api={api} book={book} />, { baseElement: main });
+  fireEvent.change(screen.getByLabelText('查找章节'), { target: { value: '标题1500' } });
+  await screen.findByText('标题1500');
+  fireEvent.click(button('任务与库存总览'));
+  await screen.findByText('网格1');
+  scroll(412 * 66 + 9);
+  fireEvent.click(button('网格1241 · 未开始'));
+  view.rerender(<AdminChapters api={api} book={book} ordinal={1241} />);
+  await screen.findByRole('heading', { name: '标题1241' });
+  main.scrollTop = 0;
+  view.rerender(<AdminChapters api={api} book={book} />);
+  await screen.findByText('标题1500');
+  expect(button('任务与库存总览')).toHaveProperty('ariaExpanded', 'true');
+  await act(async () => delayed.resolve(snapshot));
+  expect(main.scrollTop).toBe(730 + 412 * 66 + 9);
+  fireEvent.scroll(main);
+  expect(button('网格1241 · 未开始')).toBeTruthy();
+  fireEvent.click(button('任务与库存总览'));
+  expect(screen.getByLabelText('查找章节')).toHaveProperty('value', '标题1500');
+  expect(screen.queryByText('网格1241')).toBeNull();
 });
 
 test('renders every utterance, links corrections, and passes only distinct speaker IDs to the shared cast', async () => {

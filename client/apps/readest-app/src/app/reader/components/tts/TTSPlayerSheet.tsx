@@ -71,7 +71,7 @@ type SheetView = 'main' | 'speed' | 'voice' | 'timer' | 'chapters';
 const privateIconButton =
   'btn btn-ghost btn-circle size-11 min-h-11 shrink-0 text-inherit hover:bg-[var(--player-wash)]';
 const privateOptionButton =
-  'btn h-auto min-h-11 min-w-0 rounded-xl border-[var(--player-line)] bg-[var(--player-surface)] px-2 text-inherit shadow-none hover:border-[var(--player-accent)] hover:bg-[var(--player-wash)] aria-pressed:border-[var(--player-accent)] aria-pressed:bg-[var(--player-wash)] aria-pressed:text-[color:var(--player-accent)]';
+  'btn h-auto min-h-11 min-w-0 rounded-xl border-[var(--player-line)] bg-[var(--player-surface)] px-2 text-inherit shadow-none hover:border-[var(--player-accent)] hover:bg-[var(--player-wash)] aria-pressed:border-[var(--player-accent)] aria-pressed:bg-[var(--player-wash)] aria-pressed:text-[color:var(--player-accent-text)]';
 const speedPresets = [0.75, 1, 1.25, 1.5, 2, 2.5];
 
 // Shared with the audiobook player route.
@@ -360,7 +360,7 @@ const TTSPlayerSheet = ({
       </button>
       {privateMain ? (
         playbackFailure ? (
-          <p role='alert' className='whitespace-pre-wrap text-center text-sm font-semibold text-error [overflow-wrap:anywhere]'>
+          <p role='alert' className='pbs-playback-error whitespace-pre-wrap text-center text-sm font-semibold [overflow-wrap:anywhere]'>
             {playbackFailure}
           </p>
         ) : (
@@ -428,11 +428,9 @@ const TTSPlayerSheet = ({
       boxClassName={isPrivateMode ? clsx(
         'pbs-tts-surface sm:!w-[460px] sm:!min-w-0 !overflow-hidden',
         (view === 'speed' || view === 'timer') && 'pbs-tts-options',
-        '[--player-surface:#fff] [--player-top:#dfefe9] [--player-ink:#16352f] [--player-muted:#49645c] [--player-wash:#eaf4ef] [--player-line:#d5e4de] [--player-accent:#106552]',
-        'bg-[var(--player-surface)] text-[color:var(--player-ink)]',
         privatePicker
           ? 'sm:!h-[min(88%,820px)] [&_.drag-handle]:hidden'
-          : 'bg-[linear-gradient(var(--player-top),var(--player-surface)_65%)] sm:!h-auto sm:!max-h-[92%] sm:pt-2 [&_.drag-handle]:mb-0 [&_.dialog-header]:pt-[env(safe-area-inset-top)] sm:[&_.dialog-header]:pt-0',
+          : 'sm:!h-auto sm:!max-h-[92%] sm:pt-2 [&_.drag-handle]:mb-0 [&_.dialog-header]:pt-[env(safe-area-inset-top)] sm:[&_.dialog-header]:pt-0',
       ) : 'sm:!h-auto sm:!max-h-[85%] sm:!w-[420px] sm:!min-w-0'}
       contentClassName={isPrivateMode ? clsx(
         '!my-0 flex min-h-0 flex-col !px-4 !text-[color:var(--player-ink)] sm:!px-6',
@@ -463,7 +461,7 @@ const TTSPlayerSheet = ({
                 {[book?.title && sectionLabel, book?.author].filter(Boolean).join(' · ')}
               </p>
               <button type='button'
-                className='btn mt-3 min-h-11 rounded-full border-0 bg-[var(--player-accent)] px-5 text-white shadow-none hover:bg-[#0c5142]'
+                className='btn mt-3 min-h-11 rounded-full border-0 bg-[var(--player-wash)] px-5 text-[color:var(--player-accent-text)] shadow-none'
                 onClick={() => { onClose(); if (controllerReady) returnToReading(); }}>
                 <BookOpen size={18} aria-hidden='true' />回到原文
               </button>
@@ -519,7 +517,7 @@ const TTSPlayerSheet = ({
               <TTSPlayPauseButton
                 bookshelf={isPrivateMode}
                 className={isPrivateMode
-                  ? 'btn btn-circle size-14 min-h-14 border-0 bg-[#106552] text-white shadow-none hover:bg-[#0c5142] min-[360px]:size-16'
+                  ? 'btn btn-circle pbs-sheet-toggle size-14 min-h-14 border-0 min-[360px]:size-16'
                   : 'btn btn-primary btn-circle mx-2 h-14 min-h-14 w-14'}
                 isPlaying={isPlaying}
                 isWaiting={isWaiting}
@@ -556,7 +554,7 @@ const TTSPlayerSheet = ({
                   {selectedVoice === BOOK_CAST_VOICE ? '分角色朗读' : ['单人朗读', languageLabel].filter(Boolean).join(' · ')}
                 </span>
               </span>
-              <span className='flex shrink-0 items-center gap-0.5 text-xs text-[color:var(--player-accent)] sm:text-sm'>
+              <span className='flex shrink-0 items-center gap-0.5 text-xs text-[color:var(--player-accent-text)] sm:text-sm'>
                 切换音色<ChevronRight size={17} className='rtl:rotate-180' />
               </span>
             </button>
@@ -657,7 +655,7 @@ const TTSPlayerSheet = ({
       {view === 'speed' && (
         isPrivateMode ? (
           <div className='grid w-full gap-3 py-4'>
-            <div className='rounded-2xl border border-[var(--player-line)] bg-[var(--player-wash)] p-3 [&:has(input:focus-visible)]:ring-2 [&:has(input:focus-visible)]:ring-[var(--player-accent)] [&_.font-semibold]:text-[color:var(--player-accent)] [&_span:not(.font-semibold)]:text-[color:var(--player-muted)]'>
+            <div className='rounded-2xl border border-[var(--player-line)] bg-[var(--player-wash)] p-3 [&:has(input:focus-visible)]:ring-2 [&:has(input:focus-visible)]:ring-[var(--player-accent)] [&_.font-semibold]:text-[color:var(--player-accent-text)] [&_span:not(.font-semibold)]:text-[color:var(--player-muted)]'>
               <SpeedRuler rate={rate} onSelect={handleSelectRate} />
             </div>
             <div className='grid grid-cols-3 gap-2'>

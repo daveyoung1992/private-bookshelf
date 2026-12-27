@@ -4,7 +4,7 @@ import { useRouter } from 'next/router';
 import { Button, Input, Select } from '@headlessui/react';
 import { BookOpen, ChevronLeft, CircleUserRound, Headphones, Library, List, ListFilter, Palette, Play, Search, Settings, Type, Users, X } from 'lucide-react';
 import { DockBar } from '@/components/privateBookshelf/DockBar';
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { ShelfBookCover, scopeShelfCover, type ShelfCoverLoader } from '@/components/privateBookshelf/ShelfBookCover';
 import { ReaderCharacters } from '@/components/privateBookshelf/ReaderCharacters';
 import { ShelfBookDetail } from '@/components/privateBookshelf/ShelfBookDetail';
@@ -48,6 +48,11 @@ function bookFromHash(hash: string): string | null {
   catch { return null; }
 }
 
+function openDirectory() {
+  document.querySelector<HTMLButtonElement>('#shelf-book-toc button[aria-expanded="false"]')?.click();
+  document.getElementById('shelf-book-toc')?.scrollIntoView({ behavior: 'smooth' });
+}
+
 export default function PrivateBookshelfHome() {
   const router = useRouter();
   const [stage, setStage] = useState<Stage>('loading');
@@ -88,7 +93,13 @@ export default function PrivateBookshelfHome() {
   const nowPlaying = useNowPlaying();
 
 
-  useEffect(() => { setDetailTool(null); setSchemeOpen(false); }, [detailId]);
+  const [loadedDetail, setLoadedDetail] = useState<Book>();
+  const detailBook = loadedDetail?.id === detailId ? loadedDetail : undefined;
+  useEffect(() => {
+    if (detailBook) return;
+    setDetailTool(null);
+    setSchemeOpen(false);
+  }, [detailBook, detailId, loginId]);
 
   const getShelfSession = useCallback(() => {
     if (!loginId || loadHostConfig()?.baseUrl !== baseUrl) return null;
@@ -355,8 +366,14 @@ export default function PrivateBookshelfHome() {
   const removeBook = useCallback((id: string) => {
     if (!getShelfSession()) return;
     setBooks(current => current.filter(book => book.id !== id));
+    setRecentId(current => current === id ? null : current);
+    try {
+      if (recentKey && localStorage.getItem(recentKey) === id) localStorage.removeItem(recentKey);
+    } catch {
+      // Storage may be unavailable in a private window.
+    }
     if (getNowPlaying()?.bookId === id) window.dispatchEvent(new Event('pbs:replace'));
-  }, [getShelfSession]);
+  }, [getShelfSession, recentKey]);
   const categories = useMemo(() => {
     const names = new Map<string, string>();
     for (const book of books) {
@@ -396,27 +413,62 @@ export default function PrivateBookshelfHome() {
     </form>
   );
   const accountLinks = <ShelfAccountLinks ready={ready} admin={user?.role === 'admin'} onLogout={onLogout} />;
-  const scrollTo = (id: string, block: ScrollLogicalPosition = 'start') =>
-    document.getElementById(id)?.scrollIntoView({ behavior: 'smooth', block });
   const continueBook = playingBook ?? recentBook;
-  const detailBook = books.find(book => book.id === detailId);
   const [peopleChapter, setPeopleChapter] = useState<number>();
-  const showPeople = (chapterIndex?: number) => {
-    setPeopleChapter(chapterIndex ?? (nowPlaying?.bookId === detailId ? nowPlaying.chapterOrdinal ?? 1 :
-      detailBook?.progress?.reading?.chapter ?? 1) - 1);
-    setDetailTool('people');
-    window.scrollTo(0, 0);
-  };
   const peopleOpen = !!detailBook && detailTool === 'people';
+  const returnPosition = useRef<{
+    book: Book; top: number; tocTop: number; focus: Element | null; openToc: boolean;
+  } | null>(null);
+  const showPeople = (chapterIndex?: number) => {
+    if (!detailBook || peopleOpen) return;
+    const savedChapter = books.find(book => book.id === detailId)?.progress?.reading?.chapter;
+    setPeopleChapter(chapterIndex ?? (nowPlaying?.bookId === detailId ? nowPlaying.chapterOrdinal ?? 1 : savedChapter ?? 1) - 1);
+    returnPosition.current = {
+      book: detailBook, top: window.scrollY, tocTop: document.querySelector('#shelf-book-toc ul')?.scrollTop ?? 0,
+      focus: document.activeElement, openToc: false,
+    };
+    // Keep the book URL and let system Back close the in-page view first.
+    history.pushState({ pbsPeople: detailId }, '');
+    setDetailTool('people');
+  };
+  const hidePeople = (openToc = false) => {
+    if (returnPosition.current) returnPosition.current.openToc = openToc;
+    if (history.state?.pbsPeople === detailId) history.back();
+    else setDetailTool(openToc ? 'toc' : null);
+  };
+  useLayoutEffect(() => {
+    if (peopleOpen) {
+      window.scrollTo({ top: 0, behavior: 'instant' });
+      const back = () => setDetailTool(returnPosition.current?.openToc ? 'toc' : null);
+      window.addEventListener('popstate', back);
+      return () => window.removeEventListener('popstate', back);
+    }
+    // The detail and its disclosure stay mounted. Restore once React has removed `hidden`.
+    const position = returnPosition.current;
+    returnPosition.current = null;
+    if (!position) return undefined;
+    if (position.book !== detailBook) {
+      if (history.state?.pbsPeople === position.book.id) history.back();
+      return undefined;
+    }
+    const list = document.querySelector('#shelf-book-toc ul');
+    if (list) list.scrollTop = position.tocTop;
+    if (position.openToc) {
+      requestAnimationFrame(openDirectory);
+    } else {
+      window.scrollTo({ top: position.top, behavior: 'instant' });
+      if (position.focus instanceof HTMLElement) position.focus.focus({ preventScroll: true });
+    }
+    return undefined;
+  }, [peopleOpen, detailBook]);
   // One bottom bar, contents follow scope: home outside a book, book tools inside.
-  const dockItems = detailId && !settingsOpen ? [
+  const insideBook = detailId && !settingsOpen;
+  const dockItems = insideBook && detailBook ? [
     { id: 'toc', label: '目录', icon: List, active: detailTool === 'toc',
       onClick: () => {
+        if (peopleOpen) return hidePeople(true);
         setDetailTool('toc');
-        requestAnimationFrame(() => {
-          document.querySelector<HTMLButtonElement>('#shelf-book-toc button[aria-expanded="false"]')?.click();
-          scrollTo('shelf-book-toc');
-        });
+        requestAnimationFrame(openDirectory);
       } },
     { id: 'people', label: '人物', icon: Users, active: detailTool === 'people',
       onClick: () => showPeople() },
@@ -426,6 +478,9 @@ export default function PrivateBookshelfHome() {
       href: `${privateReaderUrl(detailId)}&tool=font`, onClick: () => { rememberBook(detailId); setDetailTool('font'); } },
     { id: 'tts', label: '听书', icon: Headphones, active: detailTool === 'tts',
       href: `${privateReaderUrl(detailId)}&tool=tts`, onClick: () => { rememberBook(detailId); setDetailTool('tts'); } },
+  ] : insideBook ? [
+    { id: 'shelf', label: '书架', icon: Library, href: '#books' },
+    { id: 'settings', label: '设置', icon: Settings, onClick: () => { window.location.hash = 'books'; openSettings(); } },
   ] : [
     { id: 'shelf', label: '书架', icon: Library, active: !settingsOpen && homeTab === 'shelf',
       onClick: () => { closeSettings(); setHomeTab('shelf'); window.scrollTo(0, 0); } },
@@ -495,13 +550,13 @@ export default function PrivateBookshelfHome() {
           )}
           {ready && api && <AccountTransition key={`${loginId}:${securityVersion}`} api={api} onOpen={() => setSecurity('setup')} />}
           {ready && detailId && api && loginId && (
-            <div hidden={peopleOpen}><ShelfBookDetail key={detailId} onCharacters={showPeople}
+            <div hidden={peopleOpen}><ShelfBookDetail key={detailId} onCharacters={showPeople} onReadyChange={setLoadedDetail}
               bookId={detailId} api={api} loadCover={loadCover} readerHref={privateReaderUrl(detailId)}
               nowPlaying={nowPlaying?.bookId === detailId ? nowPlaying : null} isCurrent={getShelfSession}
               onOpen={() => rememberBook(detailId)} onSessionExpired={reloadBooks} onUnavailable={removeBook} /></div>
           )}
           {ready && api && peopleOpen && <ReaderCharacters bookId={detailBook.id} bookTitle={detailBook.title}
-            client={api} chapterIndex={peopleChapter} onBack={() => setDetailTool(null)} />}
+            client={api} chapterIndex={peopleChapter} onBack={() => hidePeople()} />}
           {ready && !detailId && (
             <section aria-labelledby='books-heading'>
               {homeTab === 'continue' && !continueBook && !booksLoading && (
@@ -569,7 +624,7 @@ export default function PrivateBookshelfHome() {
             <div className={s['service']}><SourceLink url={capabilities?.source_url ?? null} /></div>
           </footer>}
         </div>}
-        {ready && <DockBar label={detailId && !settingsOpen ? '书内工具' : '主导航'} items={dockItems} />}
+        {ready && <DockBar label={detailBook && !settingsOpen ? '书内工具' : '主导航'} items={dockItems} />}
         {stage !== 'loading' && <ColorSchemeSheet open={schemeOpen} onClose={() => setSchemeOpen(false)} />}
         {baseUrl && settingsOpen && <div className={s['shell']}
           onKeyDown={event => { if (event.key === 'Escape' && !event.defaultPrevented && !document.querySelector('dialog[open], [role="dialog"]')) closeSettings(); }}>

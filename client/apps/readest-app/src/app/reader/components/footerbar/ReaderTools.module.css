@@ -34,22 +34,21 @@
 .moreGrid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(86px, 100%), 1fr)); gap: 6px; }
 .moreGrid :global(.pbs-dockbar-item) { min-height: 72px; padding: 8px; border-radius: 14px; background: var(--surface2); }
 .moreGrid :global(.pbs-dockbar-item) span { white-space: normal; overflow-wrap: anywhere; max-width: 100%; }
-.moreGrid :global(.pbs-dockbar-item) svg { color: var(--accent); }
-:global(body:has(.pbs-people-page)) .dock [data-includes-people] { color: var(--accent); }
+.moreGrid :global(.pbs-dockbar-item) svg { color: var(--accent-text); }
+:global(body:has(.pbs-people-page)) .dock [data-includes-people] { color: var(--accent-text); }
 
 .panel {
   position: absolute;
   inset-inline: 14px;
   bottom: calc(100% + 12px + var(--player-space));
-  max-height: calc(100dvh - var(--pbs-dockbar-height, 74px) - var(--player-space) - 86px - env(safe-area-inset-bottom) - env(safe-area-inset-top));
+  max-height: max(88px, calc(100dvh - var(--pbs-dockbar-height, 74px) - var(--player-space) - 86px - env(safe-area-inset-bottom) - env(safe-area-inset-top)));
   overflow: auto;
   overscroll-behavior: contain;
   padding: 16px 18px;
   border-radius: 20px;
   border: 1px solid var(--line);
-  background: color-mix(in srgb, var(--surface) 95%, transparent);
-  backdrop-filter: blur(22px) saturate(1.4);
-  box-shadow: 0 8px 28px #21180725;
+  background: var(--surface);
+  box-shadow: 0 8px 28px color-mix(in srgb, var(--ink) 15%, transparent);
   color: var(--sub);
   font: 500 14px/1.45 system-ui, sans-serif;
   font-variant-numeric: tabular-nums;
@@ -80,8 +79,15 @@
 
 .contents [role='treeitem'][aria-current] {
   background: var(--accent-soft);
-  color: var(--accent);
+  color: var(--accent-text);
   font-weight: 700;
+}
+
+.spacing :global(.slider) { min-width: 0; color: var(--ink); }
+.spacing :global(.slider-input) { min-height: 44px; }
+.spacing :global(.slider) span { margin: 0; }
+@media (max-width: 359px) {
+  .spacing { flex-direction: column; gap: 12px; }
 }
 
 .stepper {

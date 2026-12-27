@@ -6,13 +6,17 @@ import {
   ChevronRight, Download, Ellipsis, FilePen, Folder, Library, Pencil, Plus, Search, SlidersHorizontal,
   Trash2, Users, X,
 } from 'lucide-react';
-import { useDeferredValue, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import {
+  useCallback, useDeferredValue, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState,
+  type CSSProperties, type ReactNode,
+} from 'react';
 import { FixedSizeList, type ListChildComponentProps } from 'react-window';
 import type { AdminBook, BookCategory, BookDeletionInput, BookGroup } from '@/services/privateBookshelf';
 import { bookExtensions } from '@/services/privateBookshelf/bookImports';
 import { ShelfBookCover, type ShelfCoverLoader } from './ShelfBookCover';
 import { AdminEmpty, AdminStatus, AdminTitle, ConfirmAction, matchesSearch, type AdminMutation } from './AdminUi';
 import { LibraryAction, LibraryOptions, LibraryPage, LibraryStyles } from './AdminLibraryUi';
+import { adminMobileQuery, useAdminMobile, useAdminWindow } from './AdminMobile';
 
 export type BookFilters = { query: string; status: string; category: string; age: string; format: string };
 type LibraryResult = { books: AdminBook[]; total: number; page: number; per_page: number };
@@ -37,7 +41,7 @@ export function bookHref(id: string, section: 'chapters' | 'info' | 'versions' |
 const emptyFilters = { query: '', status: '', category: '', age: '', format: '' };
 const batch = 32;
 // The parent retains the current filters across routes and replaces them on logout.
-const positions = new WeakMap<BookFilters, { page: number; top: number; count: number; mobile: boolean; perPage: number }>();
+const positions = new WeakMap<BookFilters, { page: number; top: number; count: number; mobile: boolean; perPage: number; id?: string }>();
 const mobileRowHeight = 96;
 const libraryFormats = bookExtensions.map((ext) => ext.toUpperCase()).sort();
 const noBooks: AdminBook[] = [];
@@ -73,17 +77,66 @@ function BookRow({ data, index, style }: ListChildComponentProps<RowData>) {
 
 type PageCache = { total: number; perPage: number; pages: Map<number, AdminBook[]> };
 
+const indexKey = (index: number) => index;
+// All three book views have fixed-height rows. Keep their positions relative to the
+// first row, since the filters and book header can change height between visits.
+export function MobileBookRows({ count, height, initialTop, onPosition, children }: {
+  count: number; height: number; initialTop?: number | 'start' | (() => number | 'start');
+  onPosition?: (top: number, first: number, last: number) => void;
+  children: (index: number, style: CSSProperties) => ReactNode;
+}) {
+  const windowed = count > 16;
+  const before = useRef(0);
+  const { ref, virtualizer } = useAdminWindow({ count, estimate: height, keyOf: indexKey, enabled: windowed });
+  const attach = useCallback((node: HTMLDivElement | null) => {
+    ref.current = node;
+    if (node) before.current = node.closest('.pbs-admin-main')?.scrollTop ?? 0;
+  }, [ref]);
+  const report = useEffectEvent((main: HTMLElement, node: HTMLElement) => {
+    const top = main.getBoundingClientRect().top - node.getBoundingClientRect().top;
+    const first = Math.max(0, Math.min(count - 1, Math.floor(top / height)));
+    const last = Math.min(count - 1, Math.ceil((top + main.clientHeight) / height) - 1);
+    onPosition?.(top, first, Math.max(first, last));
+  });
+  const [target] = useState(initialTop);
+  const track = !!onPosition;
+  useLayoutEffect(() => {
+    const node = ref.current;
+    const main = node?.closest<HTMLElement>('.pbs-admin-main');
+    if (!node || !main) return;
+    // A late grid can attach a second virtualizer to the already scrolled main.
+    const margin = node.getBoundingClientRect().top - main.getBoundingClientRect().top + main.scrollTop;
+    main.scrollTop = target === 'start' ? 0 : target == null ? before.current : Math.max(0, margin + target);
+  }, [ref, target]);
+  useLayoutEffect(() => {
+    const node = ref.current;
+    const main = node?.closest<HTMLElement>('.pbs-admin-main');
+    if (!node || !main || !count || !track) return;
+    const update = () => report(main, node);
+    update();
+    main.addEventListener('scroll', update);
+    const observer = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(update);
+    observer?.observe(main);
+    return () => { main.removeEventListener('scroll', update); observer?.disconnect(); };
+  }, [ref, count, track]);
+  const items = virtualizer.getVirtualItems();
+  return <div ref={attach} style={windowed ? { position: 'relative', height: count * height } : undefined}>
+    {items.length ? items.map(({ index }) => children(index, { position: 'absolute', top: index * height, width: '100%', height }))
+      : Array.from({ length: Math.min(count, 16) }, (_, index) => children(index, { height }))}
+  </div>;
+}
+
 function BookRows({ data, filters, books, loadPage }: {
   data: RowOptions; filters: BookFilters; books: AdminBook[]; loadPage: BooksProps['loadPage'];
 }) {
   const host = useRef<HTMLDivElement>(null);
-  const [mobile, setMobile] = useState(() => typeof window !== 'undefined' && !!window.matchMedia?.('(max-width: 879px)').matches);
+  const mobile = useAdminMobile();
   const [height, setHeight] = useState(460);
   const [saved] = useState(() => positions.get(filters));
   const [page, setPage] = useState(saved?.page ?? 1);
   const [count, setCount] = useState(saved?.count ?? (loadPage ? 0 : batch));
   const [range, setRange] = useState(() => {
-    const first = saved?.mobile ? Math.floor(saved.top / mobileRowHeight) : 0;
+    const first = saved?.mobile ? Math.max(0, Math.floor(saved.top / mobileRowHeight)) : 0;
     return { first, last: first };
   });
   const [cache, setCache] = useState<PageCache>();
@@ -94,7 +147,7 @@ function BookRows({ data, filters, books, loadPage }: {
   const current = mobile ? 1 : pages ? Math.min(page, pages) : page;
   const start = (current - 1) * perPage;
   const loaded = Math.max(0, Math.min(size - start, mobile ? count : perPage));
-  const rowHeight = mobile ? mobileRowHeight : 154;
+  const rowHeight = 154;
   const viewport = Math.min(height, loaded * rowHeight);
   const offset = saved && saved.mobile === mobile && saved.page === current ? saved.top : 0;
 
@@ -132,7 +185,7 @@ function BookRows({ data, filters, books, loadPage }: {
         setFailed(needed);
         return;
       }
-      const visibleRows = Math.ceil((host.current?.clientHeight ?? 0) / mobileRowHeight);
+      const visibleRows = Math.ceil((host.current?.closest('.pbs-admin-main')?.clientHeight ?? 0) / mobileRowHeight);
       const radius = 2 + Math.ceil((visibleRows + 12) / limit);
       setCache((before) => {
         const next = new Map(before?.perPage === limit && before.total === total ? before.pages : undefined);
@@ -153,39 +206,47 @@ function BookRows({ data, filters, books, loadPage }: {
   }
 
   useEffect(() => {
-    const media = window.matchMedia?.('(max-width: 879px)');
+    if (mobile) return;
     const resize = () => {
-      const narrow = !!media?.matches;
-      setMobile(narrow);
       const top = (host.current?.getBoundingClientRect().top ?? 0) + window.scrollY;
-      setHeight(Math.max(230, Math.floor(window.innerHeight - top - (narrow ? 108 : 84))));
+      setHeight(Math.max(230, Math.floor(window.innerHeight - top - 84)));
     };
     resize();
     window.addEventListener('resize', resize);
-    media?.addEventListener?.('change', resize);
-    return () => {
-      window.removeEventListener('resize', resize);
-      media?.removeEventListener?.('change', resize);
-    };
-  }, []);
+    return () => window.removeEventListener('resize', resize);
+  }, [mobile]);
+
+  const rows = { ...data, bookAt, start, total: size };
+  function mobileTop(): number | 'start' {
+    if (!saved?.mobile) return 'start';
+    if (saved.top < 0 || !saved.id) return saved.top;
+    // Only look inside the restored batch. A missing anchor falls back to its old index.
+    const index = Math.floor(saved.top / mobileRowHeight);
+    const page = pageAt(index);
+    const offset = loadPage ? (page - 1) * perPage : 0;
+    const found = (loadPage ? cache?.pages.get(page) : books)?.findIndex(book => book.id === saved.id) ?? -1;
+    return found < 0 ? saved.top : (offset + found) * mobileRowHeight + saved.top % mobileRowHeight;
+  }
 
   return <>
     <div className='library-line'>
       <strong role='status'>{loadPage && !cache ? '书籍列表' : `${size} 本书`}</strong>
       <a href='#collections'><Folder size={19} aria-hidden />分类与分组</a>
     </div>
-    <div ref={host} className='library-list'>
+    <div ref={host} className='library-list' data-managed-scroll={mobile || undefined}>
       {size > 0 && <div role='list' aria-label='书籍列表' aria-busy={loading}>
-        <FixedSizeList<RowData> key={`${mobile}-${current}`} width='100%' height={viewport} itemSize={rowHeight}
-          itemCount={loaded} overscanCount={4} itemData={{ ...data, bookAt, start, total: size }}
+        {mobile ? <MobileBookRows count={loaded} height={mobileRowHeight} initialTop={mobileTop}
+          onPosition={(top, first, last) => {
+            positions.set(filters, { page: current, top, count, mobile, perPage, id: bookAt(first)?.id });
+            if (loadPage) setRange(old => old.first === first && old.last === last ? old : { first, last });
+            else if (loaded < size && last >= loaded - 7) setCount(loaded + batch);
+          }}>{(index, style) => <BookRow key={bookAt(index)?.id ?? index} index={index} style={style} data={rows} />}</MobileBookRows>
+        : <FixedSizeList<RowData> key={current} width='100%' height={viewport} itemSize={rowHeight}
+          itemCount={loaded} overscanCount={4} itemData={rows}
           itemKey={(index, rows) => rows.bookAt(index)?.id ?? `loading-${index}`}
           initialScrollOffset={Math.min(offset, loaded * rowHeight - viewport)}
-          onScroll={({ scrollOffset }) => positions.set(filters, { page: current, top: scrollOffset, count, mobile, perPage })}
-          onItemsRendered={({ visibleStartIndex, visibleStopIndex }) => {
-            if (!mobile) return;
-            if (loadPage) setRange({ first: visibleStartIndex, last: visibleStopIndex });
-            else if (loaded < size && visibleStopIndex >= loaded - 6) setCount(loaded + batch);
-          }}>{BookRow}</FixedSizeList>
+          onScroll={({ scrollOffset }) => positions.set(filters, { page: current, top: scrollOffset, count, mobile, perPage })}>
+          {BookRow}</FixedSizeList>}
       </div>}
       {loading && <p className='pbs-admin-caption' role='status'>正在加载书籍…</p>}
       {unavailable && <div className='pbs-admin-actions'>
@@ -278,7 +339,7 @@ export function BookActions({ book, category, close, loadCover, onDelete }: {
       .library-summary > span:first-child { width: 62px; height: 88px; flex: none; border-radius: 4px; }
       .library-summary small { display: block; margin-top: 4px; }
       .library-grip { display: none; }
-      @media (max-width: 879px) {
+      @media ${adminMobileQuery} {
         .library-overlay { align-items: end; }
         .library-actions { border-radius: 24px 24px 0 0; padding-top: 0; }
         .library-grip { display:grid; place-items:center; height:24px; touch-action:none; }
@@ -391,7 +452,9 @@ export function AdminBooks({ books = noBooks, loadPage, categories, loadCover, i
       .library-copy .pbs-admin-status { flex: none; padding: 0 6px; font-size: 12px; font-weight: 500; }
       .library-row:hover { background: var(--admin-subtle); }
       .library-row-chevron, .library-row-more span { display: none; }
-      @media (max-width: 879px) {
+      @media ${adminMobileQuery} {
+        .library-list { overflow: clip; }
+        .library-list > .pbs-admin-actions { position: sticky; bottom: var(--admin-bottom); background: var(--admin-paper); }
         .library-row { margin-inline: 11px; gap: 6px; }
         .library-row a > span:first-child > span { font-size: 12px; letter-spacing: .04em; }
         .library-view .library-row a { gap: 10px; }

@@ -12,8 +12,10 @@ import { bookHref, chapterHref, TaskDestination, taskHref, TaskPage, taskReason,
 import { AnalysisDetail, needsAttention, TaskActions, TaskDetail, TaskDetailNavigation, TaskFeedback, TaskProgress, taskStatuses } from './AdminTaskDetail';
 import { chapterRangeTitle, useAdminChapterTitles } from './AdminChapterRange';
 import { AdminEmpty, AdminStatus, AdminTitle } from './AdminUi';
+import { useAdminMobile } from './AdminMobile';
+import { locateHistory, PAGE_SIZE, type HistoryReturn } from './AdminTaskHistory';
+import { AdminTaskHistoryMobile, type HistoryMeasure } from './AdminTaskHistoryMobile';
 
-const PAGE_SIZE = 30;
 const categories = {
   audio: '语音', ai: '分析', import: '导入', cleanup: '正文清理', reclaim: '文件回收',
 } satisfies Record<AdminTaskCategory, string>;
@@ -48,6 +50,9 @@ function taskParams(search = '') {
     try { decodeURIComponent(pair); return true; } catch { return false; }
   }).join('&'));
 }
+function validPage(value: string) {
+  return /^[1-9]\d*$/.test(value) && Number.isSafeInteger((Number(value) - 1) * PAGE_SIZE) ? Number(value) : undefined;
+}
 function parseFilters(search?: string) {
   const params = taskParams(search);
   const single = (key: string) => params.getAll(key).length === 1 ? params.get(key)! : '';
@@ -62,7 +67,8 @@ function parseFilters(search?: string) {
     blocked_by: view === 'active' && ids.split(',').every(validBlockerId) ? ids : undefined,
     category: Object.hasOwn(categories, category) ? category as AdminTaskCategory : undefined,
     status: historyStatuses.find(value => value === status),
-    page: /^[1-9]\d*$/.test(page) && Number.isSafeInteger((Number(page) - 1) * PAGE_SIZE) ? Number(page) : 1,
+    page: validPage(page) ?? 1,
+    returnPage: view === 'history' ? validPage(single('return_page')) : undefined,
   } as const;
 }
 type Filters = ReturnType<typeof parseFilters>;
@@ -70,7 +76,8 @@ type Filters = ReturnType<typeof parseFilters>;
 function detailHref(id: string, filters: Filters, trail: string[] = []) {
   const query = tasksHref(filters).slice('#tasks?'.length);
   const back = trail.map(task => `&return_task=${encodeURIComponent(task)}`).join('');
-  return `${taskHref('detail', id)}?${query}${back}`;
+  const entry = filters.returnPage && filters.returnPage !== filters.page ? `&return_page=${filters.returnPage}` : '';
+  return `${taskHref('detail', id)}?${query}${entry}${back}`;
 }
 
 function blockerIds(task: AdminTask) {
@@ -163,9 +170,14 @@ function ImportRecord({ visible, ...props }: RowProps & { visible: boolean }) {
   return <RecordRow {...props} completed={count ?? undefined} scope={range ? `${range.title} · 共 ${range.count} 章` : ''} />;
 }
 
-// The API caps each page at 30 rows. Keep their native layout and load extra details once, near the viewport.
-function HistoryRecord(props: RowProps) {
+// Resolve extra details only as the row approaches the viewport.
+function HistoryRecord({ layout, ...props }: RowProps & { layout?: HistoryMeasure }) {
   const row = useRef<HTMLLIElement>(null);
+  const measure = layout?.measure;
+  const attach = useCallback((node: HTMLLIElement | null) => {
+    row.current = node;
+    measure?.(node);
+  }, [measure]);
   const audio = props.task.operation === 'audio' && !!props.task.job_id;
   const imported = ['import', 'cleanup'].includes(props.task.category) && props.task.status === 'ready';
   const [visible, setVisible] = useState(typeof IntersectionObserver === 'undefined');
@@ -177,7 +189,7 @@ function HistoryRecord(props: RowProps) {
     observer.observe(row.current);
     return () => observer.disconnect();
   }, [audio, imported, visible]);
-  return <li ref={row}>
+  return <li ref={attach} data-index={layout?.index} style={layout && { transform: `translateY(${layout.start}px)` }}>
     {audio ? <AudioRecord {...props} visible={visible} />
       : imported ? <ImportRecord {...props} visible={visible} /> : <RecordRow {...props} />}
   </li>;
@@ -296,8 +308,11 @@ function TaskRouteDetail({ api, load, books, search, id }: Props & { id: string 
       if (task || draft) return { task, active: !!task };
       if (id.startsWith('audio:') || id.startsWith('ai:')) return {};
     }
-    const query: AdminTaskQuery = fromHistory ? { view: 'history', category, status, book_id: book, offset: (page - 1) * PAGE_SIZE, limit: PAGE_SIZE }
-      : { view: 'history', offset: 0, limit: PAGE_SIZE };
+    if (fromHistory) {
+      const batch = await locateHistory(load, { view: 'history', category, status, book_id: book, offset: (page - 1) * PAGE_SIZE }, signal, id);
+      return { task: batch.tasks.find(entry => entry.id === id) };
+    }
+    const query: AdminTaskQuery = { view: 'history', offset: 0, limit: PAGE_SIZE };
     const history = await load(query);
     signal.throwIfAborted();
     const task = history.tasks.find(entry => entry.id === id);
@@ -309,7 +324,7 @@ function TaskRouteDetail({ api, load, books, search, id }: Props & { id: string 
   }, [load, id, fromHistory, category, status, book, page, search]);
   const read = useAiRead(lookup, '无法读取任务详情。', pollTask);
   const task = read.data?.task;
-  const back = previous ? detailHref(previous, filters, trail.slice(0, -1)) : tasksHref(filters);
+  const back = previous ? detailHref(previous, filters, trail.slice(0, -1)) : tasksHref({ ...filters, page: filters.returnPage ?? page });
   const blockers = task ? blockerIds(task).map(blocker => {
     const existing = trail.indexOf(blocker);
     return { id: blocker, href: detailHref(blocker, filters, existing >= 0 ? trail.slice(0, existing) : [...trail, id]) };
@@ -329,7 +344,9 @@ function TaskRouteDetail({ api, load, books, search, id }: Props & { id: string 
   } else if (read.data && id.startsWith('ai:')) {
     detail = <AnalysisDetail api={api} books={books} jobId={id.slice('ai:'.length)} />;
   } else {
-    detail = <><AdminTitle title='任务详情' />{read.data && <AdminEmpty>任务不存在或已失效。</AdminEmpty>}</>;
+    detail = <><AdminTitle title='任务详情' />{read.data && <AdminEmpty>{fromHistory ? <>
+      任务列表已变化，未找到这条记录。<Button className='pbs-admin-button' disabled={read.loading} onClick={() => void read.refresh()}>刷新</Button>
+    </> : '任务不存在或已失效。'}</AdminEmpty>}</>;
   }
   return <TaskPage>
     <nav aria-label='任务导航'><a className='pbs-admin-button pbs-task-back' href={back}>
@@ -456,17 +473,18 @@ function ActiveTasks({ api, load, books, filters }: Props & { filters: Filters }
   </div>;
 }
 
-function TaskHistory({ api, load, books, filters }: Props & { filters: Filters }) {
+function TaskHistory({ api, load, books, filters, position }: Props & { filters: Filters; position: HistoryReturn }) {
+  const mobile = useAdminMobile();
   const { category, status, book, page } = filters;
-  const offset = (page - 1) * PAGE_SIZE;
-  const loadPage = useCallback(() => load({ view: 'history', category, status, book_id: book, limit: PAGE_SIZE, offset }),
-    [load, category, status, book, offset]);
-  const read = useAiRead(loadPage, '暂时无法读取任务。');
-  const { data } = read;
-  const queue = data?.reading_file_queue;
+  const query = useMemo(() => ({ view: 'history' as const, category, status, book_id: book, limit: PAGE_SIZE, offset: (page - 1) * PAGE_SIZE }),
+    [category, status, book, page]);
   const byId = new Map(books.map(entry => [entry.id, entry]));
   const change = (next: Partial<Filters>) => changeFilters(filters, next);
-  return <section className='pbs-admin-stack' aria-label='任务记录'>
+  const empty = <AdminEmpty>{mobile && page > 1 ? <>当前页没有记录。<a href={tasksHref({ ...filters, page: 1 })}>返回最新记录</a></> : category || status || book ? <>没有匹配任务。<a href={tasksHref({ view: 'history' })}>清除筛选</a></> : '暂无任务记录。'}</AdminEmpty>;
+  const queue = ({ reading_file_queue: info }: AdminTaskPage) => !book && info && info.pending > 0 && <small>
+    {info.pending} 个阅读文件待回收{info.due > 0 ? `，其中 ${info.due} 个已到检查时间` : info.next_eligible_at && <>，最早检查时间 <AiTime value={info.next_eligible_at} /></>}
+  </small>;
+  return <section className='pbs-admin-stack' aria-label='任务记录' data-managed-scroll={mobile || undefined}>
     <div className='pbs-task-filters'>
       <Select aria-label='任务状态' value={status ?? ''} onChange={event => change({ status: historyStatuses.find(value => value === event.target.value) })}>
         <option value=''>全部状态</option>
@@ -478,24 +496,34 @@ function TaskHistory({ api, load, books, filters }: Props & { filters: Filters }
       </Select>
       <TaskBookFilter books={books} filters={filters} />
     </div>
+    {mobile ? <AdminTaskHistoryMobile entry={tasksHref(filters)} position={position} query={query} load={load} empty={empty} queue={queue}
+      render={({ task, offset }, layout) => <HistoryRecord key={task.id} task={task} api={api} layout={layout} book={byId.get(task.book_id ?? '')}
+        href={detailHref(task.id, { ...filters, page: Math.floor(offset / PAGE_SIZE) + 1, returnPage: page })} />} />
+      : <DesktopHistory query={query} load={load} page={page} change={change} empty={empty} queue={queue}
+        render={task => <HistoryRecord key={task.id} task={task} api={api} href={detailHref(task.id, filters)} book={byId.get(task.book_id ?? '')} />} />}
+  </section>;
+}
+
+function DesktopHistory({ query, load, page, change, render, empty, queue }: {
+  query: AdminTaskQuery; load: Props['load']; page: number; change: (next: Partial<Filters>) => void;
+  render: (task: AdminTask) => React.ReactNode; empty: React.ReactNode; queue: (batch: AdminTaskPage) => React.ReactNode;
+}) {
+  const loadPage = useCallback(() => load(query), [load, query]);
+  const read = useAiRead(loadPage, '暂时无法读取任务。');
+  const { data } = read;
+  return <>
     <TaskFeedback {...read} />
-    {!!data?.tasks.length && <ul className='pbs-task-history'>
-      {data.tasks.map(task => <HistoryRecord key={task.id} task={task} api={api}
-        href={detailHref(task.id, filters)} book={byId.get(task.book_id ?? '')} />)}
-    </ul>}
-    {data && !data.tasks.length && <AdminEmpty>{category || status || book ? <>没有匹配任务。<a href={tasksHref({ view: 'history' })}>清除筛选</a></> : '暂无任务记录。'}</AdminEmpty>}
+    {data && (data.tasks.length ? <ul className='pbs-task-history'>{data.tasks.map(render)}</ul> : empty)}
     {(page > 1 || data?.next_offset != null) && <div className='pbs-admin-actions pbs-task-pagination' role='group' aria-label='任务分页'>
       <Button className='pbs-admin-button' disabled={read.loading || page === 1} onClick={() => change({ page: page - 1 })}>上一页</Button>
       <span>第 {page} 页</span>
       <Button className='pbs-admin-button' disabled={read.loading || data?.next_offset == null} onClick={() => change({ page: page + 1 })}>下一页</Button>
     </div>}
-    {!book && queue && queue.pending > 0 && <small>
-      {queue.pending} 个阅读文件待回收{queue.due > 0 ? `，其中 ${queue.due} 个已到检查时间` : queue.next_eligible_at && <>，最早检查时间 <AiTime value={queue.next_eligible_at} /></>}
-    </small>}
-  </section>;
+    {data && queue(data)}
+  </>;
 }
 
-function TaskList(props: Props) {
+function TaskList(props: Props & { position: HistoryReturn }) {
   const filters = parseFilters(props.search);
   const selected = props.books.find(book => book.id === filters.book) ?? props.books.find(book => book.enabled);
   return <TaskPage>
@@ -516,12 +544,13 @@ export function AdminTasks(props: Props) {
   const [, page, arg, extra] = route.split('/');
   let id = '';
   try { id = decodeURIComponent(arg ?? ''); } catch { /* malformed link */ }
-  if (!page) return <TaskList {...props} />;
+  const position = useMemo<HistoryReturn>(() => ({}), [api]);
+  if (!page) return <TaskList {...props} position={position} />;
   if (page === 'analysis' || page === 'fill') return <AdminAudioForm key={route} api={api} books={books} mode={page} initialBookId={id}
     onSubmitted={book => { window.location.hash = tasksHref({ book }); }} />;
   if (page === 'detail' && extra === undefined && validId(id)) {
     if (!props.search && id.startsWith('ai:') && validBlockerId(id)) return <AnalysisDetail key={id} api={api} books={books} jobId={id.slice(3)} />;
-    if (!/^(audio|ai|reading|reprocess):/u.test(id) || validBlockerId(id)) return <TaskRouteDetail key={id} {...props} id={id} />;
+    if (!/^(audio|ai|reading|reprocess):/u.test(id) || validBlockerId(id)) return <TaskRouteDetail key={`${id}?${props.search}`} {...props} id={id} />;
   }
   return <TaskPage><AdminEmpty>任务不存在。</AdminEmpty><a href={tasksHref(parseFilters(props.search))}>返回任务列表</a></TaskPage>;
 }

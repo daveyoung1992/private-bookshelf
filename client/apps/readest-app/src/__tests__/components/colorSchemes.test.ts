@@ -32,3 +32,28 @@ describe('unified colour schemes', () => {
     expect(night['--bg']).toBe('#0c211b');
   });
 });
+
+function luminance(hex: string) {
+  const channels = [1, 3, 5].map(start => parseInt(hex.slice(start, start + 2), 16) / 255);
+  return channels.reduce((sum, channel, index) => {
+    const linear = channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
+    return sum + linear * [0.2126, 0.7152, 0.0722][index]!;
+  }, 0);
+}
+
+it.each(COLOR_SCHEMES)('keeps $label captions, controls and errors at 4.5:1 on their surfaces', scheme => {
+  const vars = shelfSchemeVars(scheme.themeColor, scheme.mode, scheme.mode === 'dark');
+  const check = (fg: string, bg: string) => {
+    const [darker, lighter] = [luminance(fg), luminance(bg)].sort((a, b) => a - b);
+    expect((lighter! + 0.05) / (darker! + 0.05), `${fg} on ${bg}`).toBeGreaterThanOrEqual(4.5);
+  };
+  for (const surface of [vars['--bg'], vars['--surface'], vars['--surface2'], vars['--accent-soft']]) {
+    check(vars['--ink'], surface);
+    check(vars['--sub'], surface);
+    check(vars['--danger'], surface);
+  }
+  check(vars['--danger'], vars['--danger-soft']);
+  check(vars['--on-danger'], vars['--danger']);
+  check(vars['--on-accent'], vars['--accent']);
+  expect(vars['--accent-shadow']).toContain(scheme.tokens.accent);
+});

@@ -32,6 +32,17 @@ const saved = (page, accept) => page.waitForResponse((response) => isStateWrite(
 const button = (page, name) => page.getByRole('button', { name, exact: true });
 const ready = (page) => page.waitForFunction(() => document.querySelector('foliate-view')?.lastLocation?.cfi);
 
+async function openFontSettings(page) {
+  const toolbar = page.locator('[data-pbs-mobile-toolbar]');
+  await toolbar.waitFor({ state: 'attached' });
+  // Let the desktop sidebar finish resizing before invoking the mobile tools.
+  await page.locator('[aria-label="Sidebar"]').waitFor({ state: 'hidden' });
+  if (await toolbar.evaluate(el => el.inert)) await page.mouse.click(290, 425);
+  await page.locator('[data-pbs-mobile-toolbar]:not([inert])').waitFor();
+  await button(page, 'Font & Layout').press('Enter');
+  await page.getByRole('slider', { name: 'Font Size' }).waitFor();
+}
+
 async function open(username = 'preferences-reader', shelfScheme) {
   const page = await browser.newPage({ viewport: { width: 1050, height: 850 }, locale: 'en-US' });
   page.setDefaultTimeout(12_000);
@@ -76,8 +87,7 @@ try {
   assert.equal(bookmark.status, 'exact');
 
   await original.setViewportSize({ width: 580, height: 850 });
-  await original.mouse.move(280, 841);
-  await button(original, 'Font & Layout').press('Enter');
+  await openFontSettings(original);
   const font = original.getByRole('slider', { name: 'Font Size' });
   const preferenceWrite = saved(original, (data) => data.preferences?.defaultFontSize !== undefined);
   await font.press('End');
@@ -129,8 +139,7 @@ try {
   await button(fresh, 'Remove Bookmark').waitFor();
   await fresh.waitForFunction(() => document.documentElement.getAttribute('data-theme') === 'grass-dark');
   await fresh.setViewportSize({ width: 580, height: 850 });
-  await fresh.mouse.move(280, 841);
-  await button(fresh, 'Font & Layout').press('Enter');
+  await openFontSettings(fresh);
   assert.equal(Number(await fresh.getByRole('slider', { name: 'Font Size' }).getAttribute('aria-valuenow')), fontSize);
   await button(fresh, 'Font & Layout').press('Enter');
   await fresh.setViewportSize({ width: 1050, height: 850 });
@@ -169,8 +178,7 @@ try {
   await degraded.getByRole('status').filter({ hasText: /暂时无法读取已保存的书签、阅读偏好和音色/ }).waitFor();
   await ready(degraded);
   await degraded.setViewportSize({ width: 580, height: 850 });
-  await degraded.mouse.move(280, 841);
-  await button(degraded, 'Font & Layout').press('Enter');
+  await openFontSettings(degraded);
   assert.deepEqual(writes, [], 'initial layout does not upload defaults after a state fault');
   const degradedFont = degraded.getByRole('slider', { name: 'Font Size' });
   const explicitWrite = saved(degraded, (data) => data.preferences?.defaultFontSize !== undefined);

@@ -166,6 +166,9 @@ it('keeps the dock visible, seeks within the current chapter, and returns to tex
 it('saves font steps through reader settings and keeps spacing and margin controls available', () => {
   render(footer('font'));
   expect(screen.getByText('19 px')).toBeTruthy();
+  const size = screen.getByRole('slider', { name: 'Font Size' });
+  fireEvent.change(size, { target: { value: '24' } });
+  expect(state.save).toHaveBeenCalledWith({}, 'hash-view', 'defaultFontSize', 24);
   fireEvent.click(screen.getByLabelText('增大字号'));
   expect(state.save).toHaveBeenCalledWith({}, 'hash-view', 'defaultFontSize', 20);
   fireEvent.click(screen.getByLabelText('减小字号'));
@@ -197,4 +200,16 @@ it.each([390, 1280])('opens the shared ten-scheme dialog from the %i px toolbar'
   expect(sheet.getByRole('radio', { name: '米黄' }).getAttribute('aria-checked')).toBe('true');
   fireEvent.click(sheet.getByRole('button', { name: '关闭' }));
   expect(state.reader.setBottomBarTab).toHaveBeenCalledWith('');
+});
+
+it('removes the offscreen mobile tools from focus order and restores them with the toolbar', () => {
+  const page = render(footer());
+  const footerBar = screen.getByRole('contentinfo');
+  expect(footerBar.hasAttribute('inert')).toBe(false);
+  state.reader.hoveredBookKey = '';
+  page.rerender(footer());
+  expect(footerBar.hasAttribute('inert')).toBe(true);
+  state.reader.hoveredBookKey = 'hash-view';
+  page.rerender(footer());
+  expect(footerBar.hasAttribute('inert')).toBe(false);
 });

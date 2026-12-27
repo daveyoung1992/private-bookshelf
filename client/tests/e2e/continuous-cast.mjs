@@ -92,8 +92,11 @@ test('cached heading and live dialogue and narration share one scheduled output'
   await chooseLockScreenTitle(page, '逐句');
   await page.getByRole('link', { name: f.book.title, exact: true }).click();
   await page.waitForFunction(() => document.querySelector('foliate-view')?.lastLocation?.cfi);
-  if (phone) await button('Speak').press('Enter');
-  else {
+  if (phone) {
+    const toolbar = page.locator('[data-pbs-mobile-toolbar]');
+    if (await toolbar.evaluate(el => el.inert)) await page.keyboard.press('Enter');
+    await button('Speak').tap();
+  } else {
     await page.mouse.move(450, 732);
     await button('Speak').click();
   }

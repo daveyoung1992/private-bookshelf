@@ -1,3 +1,4 @@
+import { adminMobileQuery } from './AdminMobile';
 import { Button } from '@headlessui/react';
 import {
   AlertCircle, AudioLines, CheckCircle2, ChevronRight, Cloud, LibraryBig,
@@ -296,7 +297,7 @@ const styles = `
   .pbs-overview-audit li + li { border-top: 1px solid var(--admin-line); }
   .pbs-overview-audit-main { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
   .pbs-overview-audit small { color: var(--admin-muted); font-size: 12px; white-space: nowrap; }
-  @media (max-width: 800px) {
+  @media ${adminMobileQuery} {
     .pbs-admin .pbs-overview-tile {padding-inline:clamp(10px, 3.8vw, 16px)}
     .pbs-overview-tile strong {font-size:25px;font-weight:800}
     .pbs-overview-tile span {align-items:baseline;line-height:1.4;text-wrap:balance}

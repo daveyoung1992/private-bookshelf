@@ -1,3 +1,5 @@
+import { adminMobileQuery } from './AdminMobile';
+
 export const chapterGridStyles = `
   .pbs-ch-overview .pbs-ch-spread { flex-wrap: wrap; gap: 4px 12px; }
   .pbs-ch-overview .pbs-ch-spread a { gap: 5px; font-size: 14px; }
@@ -32,10 +34,10 @@ export const chapterGridStyles = `
   .pbs-ch-flags { display: flex; gap: 1px; color: var(--admin-ink); }
   .pbs-ch-cell-title { width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .pbs-ch-cell-status { font-size: 11px; color: var(--admin-muted); }
-  @media (max-width: 879px) {
+  @media ${adminMobileQuery} {
     .pbs-ch-cell { font-size: 13px; padding-inline: 4px; }
   }
-  @media (max-width: 520px), (min-width: 880px) and (max-width: 1140px) {
+  @media (max-width: 520px), (min-width: 801px) and (max-width: 1140px) {
     .pbs-ch-stock { grid-template-columns: minmax(0, 1fr); gap: 6px; }
     .pbs-ch-stock > div { display: grid; grid-template-columns: 6em minmax(0, 1fr); align-items: baseline; }
   }

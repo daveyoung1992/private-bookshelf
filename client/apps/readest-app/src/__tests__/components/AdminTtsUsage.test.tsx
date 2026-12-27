@@ -1,7 +1,7 @@
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, expect, test, vi } from 'vitest';
 import { AdminTtsUsage } from '@/components/privateBookshelf/AdminTtsUsage';
-import type { AiUsageCall, PrivateBookshelfApi, TtsUsageAttempt } from '@/services/privateBookshelf';
+import { ApiError, type AiUsageCall, type PrivateBookshelfApi, type TtsUsageAttempt } from '@/services/privateBookshelf';
 
 const month = new Date().toISOString().slice(0, 7);
 const id = 'same/id';
@@ -30,7 +30,7 @@ const analysis: AiUsageCall = {
   job_id: 'job/1', book_id: 'book', chapter_id: 'chapter/1',
   input_tokens: 12480, output_tokens: 1820, total_tokens: 14300, calls: 4, granularity: 'aggregate',
 };
-function setup(hash = '#tts-usage', call = analysis, ttsAttempt = attempt) {
+function setup(hash = '#tts-usage', call = analysis, ttsAttempt = attempt, overrides: Partial<PrivateBookshelfApi> = {}) {
   const methods = {
     adminAiAccounts: vi.fn(async () => [ai]),
     adminTtsAccounts: vi.fn(async () => ({ accounts: [tts] })),
@@ -50,12 +50,171 @@ function setup(hash = '#tts-usage', call = analysis, ttsAttempt = attempt) {
     adminAiUsageCall: vi.fn(async () => call),
   };
   window.history.replaceState(null, '', hash);
-  render(<AdminTtsUsage api={methods as unknown as PrivateBookshelfApi} />);
+  render(<main className='pbs-admin-main'><AdminTtsUsage api={{ ...methods, ...overrides } as unknown as PrivateBookshelfApi} /></main>);
   return { ...methods, query: () => Object.fromEntries(methods.adminTtsUsage.mock.calls.at(-1)![0]) };
 }
 const link = (name: string) => screen.findByRole('link', { name });
 const select = (name: string, value: string) => fireEvent.change(screen.getByRole('combobox', { name }), { target: { value } });
-afterEach(() => { cleanup(); window.history.replaceState(null, '', '/'); });
+afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals(); window.history.replaceState(null, '', '/'); });
+
+function mobileTail() {
+  vi.stubGlobal('matchMedia', () => ({ matches: true }));
+  let intersect: (() => void) | undefined;
+  vi.stubGlobal('IntersectionObserver', class {
+    constructor(callback: (entries: { isIntersecting: boolean }[]) => void) {
+      intersect = () => callback([{ isIntersecting: true }]);
+    }
+    observe() {}
+    disconnect() { intersect = undefined; }
+  });
+  return () => act(() => {
+    const notify = intersect;
+    notify?.();
+    notify?.();
+  });
+}
+
+const aiSummary = { input_tokens: 9, output_tokens: 3, total_tokens: 12, calls: 3 };
+const summary = { ...aiSummary, detailed: aiSummary, analysis_batches: aiSummary, monthly: aiSummary };
+const cursors = (requests: [URLSearchParams][]) => requests.map(([params]) => params.get('cursor'));
+
+test('mobile appends three TTS pages after AI ends, deduplicates by source and restores details from any page', async () => {
+  const tail = mobileTail();
+  const calls = vi.fn(async (_query: URLSearchParams) => ({ calls: [analysis], summary, next_cursor: null }));
+  const methods = setup('#tts-usage/calls', analysis, { ...attempt, id: analysis.id }, { adminAiUsageCalls: calls });
+  await screen.findByText('共 8 次调用');
+  expect(screen.queryByText('下一页')).toBeNull();
+  methods.adminTtsUsage.mockResolvedValueOnce({ accounts: [], attempts: [
+    { ...attempt, id: analysis.id }, { ...attempt, id: 'middle', voice_id: '第二批' },
+  ], next_cursor: 'third', summary: { requests: 2, chars: 990 } });
+  tail();
+  await link('第二批 · 结果未知');
+  tail();
+  await link('青川 · 成功');
+  expect(screen.getAllByText('青川 · 结果未知')).toHaveLength(1);
+  expect(screen.getByText('model/one · 章节分析 · 成功')).toBeTruthy();
+  expect(screen.getByText('共 8 次调用')).toBeTruthy();
+  expect(screen.getByText('24 Token · 990 字符')).toBeTruthy();
+  const main = screen.getByRole('main');
+  for (const [name, request] of [['青川 · 结果未知', analysis.id], ['青川 · 成功', 'next']] as const) {
+    main.scrollTop = 380;
+    const row = await link(name);
+    vi.spyOn(row.parentElement!, 'getBoundingClientRect').mockReturnValue({ top: -12, bottom: 60 } as DOMRect);
+    fireEvent.click(row);
+    await screen.findByText(request);
+    main.scrollTop = 0;
+    fireEvent.click(await link('返回'));
+    await link(name);
+    expect(main.scrollTop).toBe(380);
+  }
+  tail();
+  expect(cursors(methods.adminTtsUsage.mock.calls)).toEqual([null, 'second', 'third']);
+  expect(calls).toHaveBeenCalledTimes(1);
+});
+
+test('mobile keeps loading AI while TTS fails, retries only the failed cursor and stops on a repeated cursor', async () => {
+  const tail = mobileTail();
+  const methods = setup('#tts-usage/calls');
+  await screen.findByText('共 6 次调用');
+  methods.adminTtsUsage.mockRejectedValueOnce(new ApiError(503, 'unavailable'));
+  methods.adminAiUsageCalls.mockResolvedValueOnce({ calls: [{ ...analysis, id: 'two', model_id: 'model/two' }],
+    summary, next_cursor: 'third' });
+  tail();
+  await screen.findByText(/语音合成 · 暂时无法读取/);
+  await link('model/two · 章节分析 · 成功');
+  tail();
+  await link('model/two · 章节分析 · 成功');
+  await waitFor(() => expect(methods.adminAiUsageCalls).toHaveBeenCalledTimes(3));
+  expect(methods.adminTtsUsage).toHaveBeenCalledTimes(2);
+  expect(screen.getByText('青川 · 结果未知')).toBeTruthy();
+  methods.adminTtsUsage.mockResolvedValueOnce({ accounts: [], attempts: [{ ...attempt, id: 'more', voice_id: '重试成功' }],
+    next_cursor: 'second', summary: { requests: 2, chars: 990 } });
+  fireEvent.click(screen.getByText('重新读取'));
+  await link('重试成功 · 结果未知');
+  tail();
+  expect(cursors(methods.adminAiUsageCalls.mock.calls)).toEqual([null, 'ai-next', 'third']);
+  expect(cursors(methods.adminTtsUsage.mock.calls)).toEqual([null, 'second', 'second']);
+  expect(screen.getByText('14,300 Token · 990 字符')).toBeTruthy();
+  expect(methods.adminBooks).toHaveBeenCalledTimes(1);
+});
+
+test('mobile ignores an old page after changing filters and clears earlier TTS detail rows', async () => {
+  const tail = mobileTail();
+  const methods = setup('#tts-usage/calls');
+  await screen.findByText('共 6 次调用');
+  const pending = Promise.withResolvers<Awaited<ReturnType<typeof methods.adminAiUsageCalls>>>();
+  methods.adminAiUsageCalls.mockReturnValueOnce(pending.promise);
+  tail();
+  await link('青川 · 成功');
+  select('书籍', 'value:book');
+  await screen.findByText('共 2 次调用');
+  await act(async () => pending.resolve({ calls: [analysis], summary, next_cursor: null }));
+  expect(screen.queryByText(/model\/one/)).toBeNull();
+  expect(methods.query()).toEqual({ month, limit: '25', book_id: 'book' });
+  window.location.hash = '#tts-usage/calls/detail/tts/next';
+  await screen.findByText('调用记录不可用');
+  fireEvent.click(await link('查看调用明细'));
+  await link('青川 · 结果未知');
+  expect((screen.getByLabelText('书籍') as HTMLSelectElement).value).toBe('value:book');
+  expect(methods.adminTtsUsage).toHaveBeenCalledTimes(3);
+});
+
+test('mobile ends TTS on its first response and retries an initial AI failure without re-reading TTS', async () => {
+  const tail = mobileTail();
+  const ttsRead = vi.fn(async () => ({ accounts: [], attempts: [attempt], next_cursor: null }));
+  const aiRead = vi.fn(async (query: URLSearchParams) => ({ calls: [query.has('cursor')
+    ? { ...analysis, id: 'two', model_id: 'second' } : analysis], summary, next_cursor: query.has('cursor') ? null : 'more' }))
+    .mockRejectedValueOnce(new ApiError(503, 'unavailable'));
+  setup('#tts-usage/calls', analysis, attempt, { adminTtsUsage: ttsRead, adminAiUsageCalls: aiRead });
+  await link('青川 · 结果未知');
+  fireEvent.click(await screen.findByText('重新读取'));
+  await link('model/one · 章节分析 · 成功');
+  tail();
+  await link('second · 章节分析 · 成功');
+  expect(cursors(aiRead.mock.calls)).toEqual([null, null, 'more']);
+  expect(ttsRead).toHaveBeenCalledTimes(1);
+});
+
+test('direct TTS detail without list context checks only the first page', async () => {
+  const tail = mobileTail();
+  const methods = setup('#tts-usage/calls/detail/tts/next');
+  await screen.findByText('调用记录不可用');
+  tail();
+  expect((await link('查看调用明细')).getAttribute('href')).toBe('#tts-usage/calls');
+  expect(methods.adminTtsUsage).toHaveBeenCalledTimes(1);
+  expect(methods.adminAiUsageCalls).not.toHaveBeenCalled();
+});
+
+test('resumes the pending cursor after navigating to a loaded detail and discards a late result', async () => {
+  const tail = mobileTail();
+  const methods = setup('#tts-usage/calls');
+  await screen.findByText('共 6 次调用');
+  const pending = Promise.withResolvers<Awaited<ReturnType<typeof methods.adminTtsUsage>>>();
+  methods.adminTtsUsage.mockReturnValueOnce(pending.promise);
+  tail();
+  await link('model/two · 章节分析 · 成功');
+  fireEvent.click(await link('青川 · 结果未知'));
+  await screen.findByText('t/103');
+  await act(async () => pending.reject(new DOMException('Route changed', 'AbortError')));
+  fireEvent.click(await link('返回'));
+  await link('青川 · 成功');
+  expect(screen.queryByRole('alert')).toBeNull();
+  expect(cursors(methods.adminTtsUsage.mock.calls)).toEqual([null, 'second', 'second']);
+  expect(cursors(methods.adminAiUsageCalls.mock.calls)).toEqual([null, 'ai-next']);
+});
+
+test('permission loss clears both ledgers, totals and the TTS detail lookup', async () => {
+  const tail = mobileTail();
+  const methods = setup('#tts-usage/calls');
+  await screen.findByText('共 6 次调用');
+  methods.adminTtsUsage.mockRejectedValueOnce(new ApiError(403, 'forbidden'));
+  tail();
+  await screen.findByText('0 Token · 0 字符');
+  expect(screen.queryByText(/model\/one|青川/)).toBeNull();
+  window.location.hash = '#tts-usage/calls/detail/tts/t%2F103';
+  await screen.findByText('调用记录不可用');
+  expect(screen.queryByText('t/103')).toBeNull();
+});
 
 test('unifies usage and separates AI and TTS with the same ID, including AI monthly detail without invented requests', async () => {
   const methods = setup();

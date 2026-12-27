@@ -1,3 +1,5 @@
+import { useAdminMobile } from './AdminMobile';
+import { AdminMobileRows } from './AdminMobileRows';
 import { ChevronRight } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { VariableSizeList, type ListChildComponentProps } from 'react-window';
@@ -170,18 +172,7 @@ export function TaskLink({ href, name, title, status, warning, active, summary, 
   </a>;
 }
 
-export function useTaskMobile() {
-  const [mobile, setMobile] = useState(false);
-  useEffect(() => {
-    const media = window.matchMedia?.('(max-width: 800px)');
-    if (!media) return;
-    const update = () => setMobile(media.matches);
-    update();
-    media.addEventListener?.('change', update);
-    return () => media.removeEventListener?.('change', update);
-  }, []);
-  return mobile;
-}
+export { useAdminMobile as useTaskMobile } from './AdminMobile';
 
 type Rows<T> = { items: T[]; render: (item: T) => ReactNode; keyOf: (item: T) => string; more?: () => void;
   estimate?: number; position?: { top: number }; fit?: boolean; paginated?: boolean };
@@ -206,6 +197,13 @@ function TaskRow<T>({ data, index, style }: ListChildComponentProps<MeasuredRows
 
 // Allow long failure messages and expanded confirmations to wrap without nested row scrollbars.
 export function TaskRows<T>(props: Rows<T>) {
+  const mobile = useAdminMobile();
+  if (mobile) return <AdminMobileRows position={props.position} items={props.items} keyOf={props.keyOf} more={props.more} estimate={props.estimate ?? 150}
+    render={item => <div className='pbs-task-item' style={{ borderBottom: '1px solid var(--admin-line)', padding: '10px 2px' }}>{props.render(item)}</div>} />;
+  return <DesktopTaskRows {...props} />;
+}
+
+function DesktopTaskRows<T>(props: Rows<T>) {
   const { items, keyOf, more, estimate = 150, position } = props;
   const list = useRef<VariableSizeList>(null);
   const viewport = useRef<HTMLDivElement>(null);

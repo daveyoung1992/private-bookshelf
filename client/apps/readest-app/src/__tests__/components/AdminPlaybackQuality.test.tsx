@@ -1,3 +1,4 @@
+import { mockListHeight } from './mobileListHeight';
 import { useEffect, useState } from 'react';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, expect, test, vi } from 'vitest';
@@ -43,7 +44,7 @@ function mount(hash: string, load: Load) {
     return <AdminPlaybackQuality section={section as QualitySection} search={search} id={id ? decodeURIComponent(id) : undefined}
       load={load} books={[{ id: session.book_id, title: session.book_title }]} users={[{ id: session.user_id, username: session.username }]} />;
   }
-  return render(<Route />);
+  return render(<main className='pbs-admin-main'><Route /></main>);
 }
 
 function navigate(name: string) {
@@ -277,6 +278,7 @@ test('shows loading failures and retries into a no-sample overview', async () =>
 });
 
 test('mobile sessions load near the end, show only real chapter titles and restore the loaded position', async () => {
+  mockListHeight(120);
   const media = window.matchMedia;
   vi.spyOn(window, 'matchMedia').mockImplementation((query) => ({ ...media(query), matches: true }));
   const rows = Array.from({ length: 26 }, (_, index) => ({
@@ -292,12 +294,7 @@ test('mobile sessions load near the end, show only real chapter titles and resto
   const list = await screen.findByRole('list', { name: '收听记录列表' });
   expect(screen.queryByRole('link', { name: '下一页' })).toBeNull();
   expect(screen.queryByText(/第\s*\d+\s*项/)).toBeNull();
-  const viewport = list.firstElementChild as HTMLElement;
-  const inner = viewport.firstElementChild as HTMLElement;
-  Object.defineProperties(viewport, {
-    clientHeight: { value: Number.parseFloat(viewport.style.height) },
-    scrollHeight: { get: () => Number.parseFloat(inner.style.height) },
-  });
+  const viewport = list.closest('main')!;
   fireEvent.scroll(viewport, { target: { scrollTop: 20 * 120 } });
   const last = await screen.findByRole('link', { name: '读者甲 · 长篇测试书 26' });
   expect(screen.getByText(/正文的原书标题 26 ·/)).toBeTruthy();

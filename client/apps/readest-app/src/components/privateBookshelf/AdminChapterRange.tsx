@@ -1,3 +1,4 @@
+import { useAdminMobile } from './AdminMobile';
 import { Button, Dialog, DialogBackdrop, DialogPanel, DialogTitle, Input } from '@headlessui/react';
 import { Check, ChevronLeft, ChevronRight, Search, X } from 'lucide-react';
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
@@ -287,7 +288,8 @@ function ChapterPicker({ api, bookId, field, value, choose, close }: {
   api: PrivateBookshelfApi; bookId: string; field: Field; value: ChapterRange;
   choose: (ordinal: number) => void; close: () => void;
 }) {
-  const readViewport = () => ({ mobile: window.innerWidth < 880, height: window.visualViewport?.height ?? window.innerHeight });
+  const mobile = useAdminMobile();
+  const readViewport = () => ({ height: window.visualViewport?.height ?? window.innerHeight });
   const [viewport, setViewport] = useState(readViewport);
   const [query, setQuery] = useState('');
   const term = normalize(query);
@@ -308,9 +310,9 @@ function ChapterPicker({ api, bookId, field, value, choose, close }: {
         className='!min-h-12 !pl-10' value={query} onChange={(event) => setQuery(event.target.value)} />
     </label>
     {field === 'end' && term && <p className='pbs-admin-caption'>请选择起始章节及之后的章节。</p>}
-    <ChapterResults key={JSON.stringify([term, viewport.mobile])} api={api} bookId={bookId} term={term} selected={value[field]}
-      minimum={field === 'end' ? value.start : 1} choose={choose} mobile={viewport.mobile}
-      height={Math.max(132, Math.min(648, viewport.height - (viewport.mobile ? 210 : 258)))} />
+    <ChapterResults key={JSON.stringify([term, mobile])} api={api} bookId={bookId} term={term} selected={value[field]}
+      minimum={field === 'end' ? value.start : 1} choose={choose} mobile={mobile}
+      height={Math.max(132, Math.min(648, viewport.height - (mobile ? 210 : 258)))} />
   </ChapterPanel>;
 }
 

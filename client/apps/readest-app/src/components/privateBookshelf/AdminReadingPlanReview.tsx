@@ -1,5 +1,6 @@
 import { Button, Field, Input, Label, Select, Textarea } from '@headlessui/react';
-import { useEffect, useRef, useState } from 'react';
+import { useVirtualizer } from '@tanstack/react-virtual';
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import type { PrivateBookshelfApi } from '@/services/privateBookshelf';
 import type {
   ReadingPlanAnnotation,
@@ -9,6 +10,7 @@ import type {
   ReadingPlanPauseAnnotation,
 } from '@/services/privateBookshelf/readingPlanAdmin';
 import { ChapterPanel, useAdminChapterTitles } from './AdminChapterRange';
+import { useAdminMobile } from './AdminMobile';
 import { ConfirmAction, useAdminPage } from './AdminUi';
 
 type DialogProps = { busy: boolean; error: string; close: () => void };
@@ -27,7 +29,8 @@ function selectedText(input: HTMLTextAreaElement, part: ReadingPlanPart): Excerp
     original: part.text.slice(selectionStart, selectionEnd) };
 }
 
-export function ReadingPlanAnnotationEditor({ part, pronunciation, pause, chapter, joinAt, busy, error, close, save }: DialogProps & {
+export function ReadingPlanAnnotationEditor({ part, pronunciation, pause, chapter, joinAt, busy, blocked = false, error, close, save }: DialogProps & {
+  blocked?: boolean;
   part: ReadingPlanPart;
   pronunciation?: ReadingPlanPronunciation;
   pause?: PauseExcerpt;
@@ -73,7 +76,7 @@ export function ReadingPlanAnnotationEditor({ part, pronunciation, pause, chapte
   }
 
   async function submit(op: ReadingPlanAnnotation['op']) {
-    if (!range || busy) return false;
+    if (!range || busy || blocked) return false;
     if ((!pronunciation && !pinyin.trim()) || (pause && !validPinyin)) {
       if (pauseValue === 'natural') return pause ? removePause() : false;
       return save({ op: 'set', scope: 'pause', apply_to: pause?.apply_to ?? 'occurrence', chapter_ordinal: chapter, source: part.source,
@@ -91,7 +94,7 @@ export function ReadingPlanAnnotationEditor({ part, pronunciation, pause, chapte
   }
 
   async function removePause() {
-    if (!range || busy) return false;
+    if (!range || busy || blocked) return false;
     return save({ op: 'remove', scope: 'pause', apply_to: pause?.apply_to ?? 'occurrence', chapter_ordinal: chapter,
       source: part.source, start: range.start, end: range.end, original: range.original });
   }
@@ -144,18 +147,58 @@ export function ReadingPlanAnnotationEditor({ part, pronunciation, pause, chapte
     </Field>
     {error && <p role='alert' className='pbs-admin-message error'>{error}</p>}
     <div className='pbs-admin-actions'>
-      <Button className='pbs-admin-button primary' disabled={busy || !range ||
+      <Button className='pbs-admin-button primary' disabled={busy || blocked || !range ||
         (pauseOnly ? false : !validPinyin || !validReplacement || !validScope)}
         onClick={() => void submit('set')}>保存调整</Button>
       <Button className='pbs-admin-button' disabled={busy} onClick={close}>取消</Button>
-      {part.pause_after_ms && <Button className='pbs-admin-button' disabled={busy || !range}
+      {part.pause_after_ms && <Button className='pbs-admin-button' disabled={busy || blocked || !range}
         onClick={() => void removePause()}>恢复停顿默认</Button>}
     </div>
-    {canRemove && <ConfirmAction label='恢复默认' confirm='确认恢复默认' disabled={busy || !validScope}
+    {canRemove && <ConfirmAction label='恢复默认' confirm='确认恢复默认' disabled={busy || blocked || !validScope}
       onConfirm={() => submit('remove')}>
       将移除「{range?.original}」的{bookRule ? '全书同词规则' : '本处标音'}，重新按其余规则朗读。
     </ConfirmAction>}
   </ChapterPanel>;
+}
+
+type DiffChapter = ReadingPlanDiff['chapters'][number];
+
+// ChapterPanel scrolls its inner panel. The Headless UI dialog root has zero height.
+function MobileDiffChapters({ chapters, render, more }: {
+  chapters: readonly DiffChapter[]; render: (row: DiffChapter) => ReactNode; more?: () => void;
+}) {
+  const list = useRef<HTMLDivElement>(null);
+  const panel = () => list.current?.closest<HTMLElement>('.pbs-admin-panel') ?? null;
+  const [margin, setMargin] = useState(0);
+  useLayoutEffect(() => {
+    const node = list.current;
+    const parent = panel();
+    if (!node || !parent) return;
+    const measure = () => setMargin(node.getBoundingClientRect().top - parent.getBoundingClientRect().top + parent.scrollTop);
+    measure();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(parent);
+    observer.observe(node);
+    for (let el = node.previousElementSibling; el; el = el.previousElementSibling) observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+  const windowed = chapters.length > 24;
+  const virtualizer = useVirtualizer({ count: chapters.length, getScrollElement: panel, enabled: windowed,
+    estimateSize: () => 130, scrollMargin: margin, overscan: 6, getItemKey: index => chapters[index]!.chapter_ordinal });
+  const rows = virtualizer.getVirtualItems();
+  const atEnd = rows.at(-1)?.index === chapters.length - 1;
+  useEffect(() => {
+    if (atEnd) more?.();
+  }, [atEnd, more]);
+  return <div ref={list} style={{ minWidth: 0 }}>
+    {windowed ? <div style={{ height: virtualizer.getTotalSize(), position: 'relative' }}>
+      {rows.map(row => <div key={row.key} data-index={row.index} ref={virtualizer.measureElement}
+        style={{ position: 'absolute', width: '100%', top: 0, paddingBottom: 10, transform: `translateY(${row.start - margin}px)` }}>
+        {render(chapters[row.index]!)}
+      </div>)}
+    </div> : chapters.map(render)}
+  </div>;
 }
 
 export function ReadingPlanDiffReview({ api, bookId, ordinal, title, diff, busy, error, close, apply }: DialogProps & {
@@ -171,10 +214,27 @@ export function ReadingPlanDiffReview({ api, bookId, ordinal, title, diff, busy,
     const timeout = window.setTimeout(() => setExpired(true), Math.max(0, diff.expires_at - Date.now()));
     return () => window.clearTimeout(timeout);
   }, [diff.expires_at]);
-  const { pageRows, pagination } = useAdminPage(diff.chapters, diff.diff_id);
+  const mobile = useAdminMobile();
+  const desktop = useAdminPage(diff.chapters, diff.diff_id);
+  // Each successful batch keeps its titles. Only request the next directory pages at the tail.
+  const [loaded, setLoaded] = useState({ count: 0, titles: new Map<number, string>() });
+  const pageRows = mobile ? diff.chapters.slice(loaded.count, loaded.count + 32) : desktop.pageRows;
   const directory = useAdminChapterTitles(api, bookId, pageRows.map(row => row.chapter_ordinal).filter(id => id !== ordinal || !title));
-  const name = (id: number) => id === ordinal && title ? title : directory.titles.get(id);
+  const name = (id: number) => id === ordinal && title ? title : directory.titles.get(id) ?? (mobile ? loaded.titles.get(id) : undefined);
   const missingTitle = pageRows.some(row => !name(row.chapter_ordinal));
+  const end = loaded.count + pageRows.length;
+  const more = mobile && !missingTitle && end < diff.chapters.length ? () => {
+    setLoaded({ count: end, titles: new Map([...loaded.titles, ...directory.titles]) });
+  } : undefined;
+  const renderChapter = (row: DiffChapter) => <div key={row.chapter_ordinal} className='pbs-admin-inset'>
+    <strong>{name(row.chapter_ordinal)}</strong>
+    <p>复用 {row.reuse} 段 · 补录 {row.missing} 段 · 替换 {row.replace} 段 · 移除 {row.retire} 段</p>
+    <p>预计合成 {row.chars} 字符</p>
+    {row.estimates?.map(({ unit, min, max, incomplete }) => <p key={unit}>
+      {min === max ? max : `${min}–${max}`} {unit}{incomplete ? '（部分候选）' : ''}
+    </p>)}
+    {!!row.unknown_estimates && <small>{row.unknown_estimates} 段费用暂无法估算</small>}
+  </div>;
   return <ChapterPanel manageBack variant='operation' busy={busy} title='差量预览' close={() => { if (!busy) close(); }}>
     <p>共 {diff.chapters.length} 章，预计合成 {diff.estimated_chars.toLocaleString('zh-CN')} 字符。已有可用录音将复用。</p>
     {diff.unresolved_count > 0 && <p>有 {diff.unresolved_count} 处读音可能无法应用，请核对。</p>}
@@ -182,21 +242,13 @@ export function ReadingPlanDiffReview({ api, bookId, ordinal, title, diff, busy,
       <p role='alert'>{directory.error || '部分章名暂不可用。'}</p>
       <Button className='pbs-admin-button' onClick={() => void directory.refresh()}>重试读取章名</Button>
     </div>)}
-    {pageRows.map(row => <div key={row.chapter_ordinal} className='pbs-admin-inset'>
-      <strong>{name(row.chapter_ordinal)}</strong>
-      <p>复用 {row.reuse} 段 · 补录 {row.missing} 段 · 替换 {row.replace} 段 · 移除 {row.retire} 段</p>
-      <p>预计合成 {row.chars} 字符</p>
-      {row.estimates?.map(({ unit, min, max, incomplete }) => <p key={unit}>
-        {min === max ? max : `${min}–${max}`} {unit}{incomplete ? '（部分候选）' : ''}
-      </p>)}
-      {!!row.unknown_estimates && <small>{row.unknown_estimates} 段费用暂无法估算</small>}
-    </div>)}
-    {pagination}
+    {mobile ? <MobileDiffChapters chapters={diff.chapters.slice(0, end)}
+      render={renderChapter} more={more} /> : <>{pageRows.map(renderChapter)}{desktop.pagination}</>}
     <p className='pbs-admin-caption'>应用范围内已保存的调整。新录音可能产生费用，实际以供应商用量为准。预览有效至 {new Date(diff.expires_at).toLocaleString('zh-CN')}。</p>
     {error && <p role='alert' className='pbs-admin-message error'>{error}</p>}
     {expired && <p role='alert'>预览已过期，请关闭后重新预览。</p>}
     <div className='pbs-admin-actions'>
-      <Button className='pbs-admin-button primary' disabled={busy || expired || !pageRows.length || missingTitle}
+      <Button className='pbs-admin-button primary' disabled={busy || expired || !pageRows.length || missingTitle || (mobile && end < diff.chapters.length)}
         onClick={() => {
           if (Date.now() >= diff.expires_at) setExpired(true);
           else void apply();

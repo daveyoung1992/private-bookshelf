@@ -28,11 +28,14 @@ function transport(overrides: Partial<Props['tts']> = {}) {
     ...overrides,
   } as unknown as Props['tts'];
 }
-function mount(tts: Props['tts'], mounted = true, away = false) {
-  return render(<PlaybackAway.Provider value={away}>
+function player(tts: Props['tts'], mounted = true, away = false, layout: Partial<Props> = {}) {
+  return (<PlaybackAway.Provider value={away}>
     <GlobalPlayback bookKey='book-view' tts={tts} mounted={mounted}
-      visible gridInsets={{ top: 0, right: 0, bottom: 0, left: 0 }} expand={vi.fn()} stop={vi.fn()} />
+      visible gridInsets={{ top: 0, right: 0, bottom: 0, left: 0 }} expand={vi.fn()} stop={vi.fn()} {...layout} />
   </PlaybackAway.Provider>);
+}
+function mount(tts: Props['tts'], mounted = true, away = false) {
+  return render(player(tts, mounted, away));
 }
 afterEach(() => {
   cleanup();
@@ -367,4 +370,81 @@ it('can dock without a tab bar in a safe-area-constrained landscape portal', () 
   } finally {
     frame.remove();
   }
+});
+
+it('docks and floats the same mobile transport without waiting for the desktop timer', () => {
+  const tts = transport();
+  const draw = (mobileToolbarVisible: boolean, overrides: Partial<Props['tts']> = {}) =>
+    player({ ...tts, ...overrides }, true, false, { mobileToolbarVisible, visible: false });
+  const { rerender } = render(draw(true));
+  const bar = screen.getByTestId('global-player');
+  const toggle = screen.getByRole('button', { name: '暂停朗读' });
+  toggle.focus();
+  expect(bar.dataset['readingMobile']).toBe('docked');
+  rerender(draw(false));
+  expect(bar.dataset['readingMobile']).toBe('floating');
+  expect(bar.hasAttribute('inert')).toBe(false);
+  expect(document.activeElement).toBe(toggle);
+  rerender(draw(false, { isPlaying: false }));
+  expect(screen.queryByTestId('global-player')).toBeNull();
+  rerender(draw(true, { isPlaying: false }));
+  expect(screen.getByRole('button', { name: '继续朗读' })).toBeTruthy();
+  expect(tts.handleTogglePlay).not.toHaveBeenCalled();
+});
+
+it.each([
+  { isWaiting: true, caption: '缓冲中', action: '暂停朗读' },
+  { castPreparationStatus: '准备角色朗读', caption: '准备角色朗读', action: '取消准备' },
+  { playbackFailure: '本章朗读失败', caption: '本章朗读失败', action: '继续朗读' },
+])('keeps $caption available over the book, including the transport action', ({ caption, action, ...state }) => {
+  const tts = transport({ isPlaying: false, ...state });
+  render(player(tts, true, false, { mobileToolbarVisible: false, visible: false }));
+  expect(screen.getByTestId('global-player').textContent).toContain(caption);
+  fireEvent.click(screen.getByRole('button', { name: action }));
+  expect(tts.handleTogglePlay).toHaveBeenCalledOnce();
+});
+
+it('closes a portaled menu even with focus inside, then restores a single player after panel dismissal', async () => {
+  const tts = transport();
+  const draw = (readerPanelOpen: boolean) => player(tts, true, false, { mobileToolbarVisible: true, readerPanelOpen });
+  const { rerender } = render(draw(false));
+  fireEvent.click(screen.getByRole('button', { name: '更多播放操作' }));
+  await screen.findByRole('menu');
+  rerender(draw(true));
+  expect(screen.queryByTestId('global-player')).toBeNull();
+  expect(screen.queryByRole('menu')).toBeNull();
+  rerender(draw(false));
+  expect(screen.getAllByTestId('global-player')).toHaveLength(1);
+  expect(screen.queryByRole('menu')).toBeNull();
+  expect(tts.handleTogglePlay).not.toHaveBeenCalled();
+});
+
+it('hides the floating ball and restore action behind characters and keeps the same ball on return', async () => {
+  const tts = transport();
+  const draw = (people: boolean) => <>
+    {player(tts, true, false, { mobileToolbarVisible: true })}
+    {people && <div className='pbs-people-page' />}
+  </>;
+  const { rerender } = render(draw(false));
+  fireEvent.click(screen.getByRole('button', { name: '收起播放器' }));
+  const ball = screen.getByTestId('pbs-floating-ball');
+  rerender(draw(true));
+  await vi.waitFor(() => expect(ball.closest('[hidden][inert]')).toBeTruthy());
+  expect(screen.queryByRole('button', { name: '恢复播放器' })).toBeNull();
+  rerender(draw(false));
+  await vi.waitFor(() => expect(ball.closest('[hidden]')).toBeNull());
+  expect(screen.getByTestId('pbs-floating-ball')).toBe(ball);
+  expect(screen.queryByTestId('global-player')).toBeNull();
+  expect(tts.handleTogglePlay).not.toHaveBeenCalled();
+});
+
+it('leaves desktop linger and shelf visibility under their original controls', () => {
+  mockDockLayout();
+  const tts = transport();
+  const { rerender } = render(player(tts, true, false, { visible: false }));
+  expect(screen.getByTestId('global-player').hasAttribute('inert')).toBe(true);
+  rerender(player(tts, true, true, { mobileToolbarVisible: false, readerPanelOpen: true }));
+  const bar = screen.getByTestId('global-player');
+  expect(bar.hasAttribute('inert')).toBe(false);
+  expect(bar.hasAttribute('data-reading-mobile')).toBe(false);
 });

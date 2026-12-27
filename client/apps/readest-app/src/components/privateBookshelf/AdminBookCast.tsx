@@ -1,3 +1,5 @@
+import { useAdminMobile } from './AdminMobile';
+import { AdminMobileRows } from './AdminMobileRows';
 import { Button, Disclosure, DisclosureButton, DisclosurePanel, Input, Select } from '@headlessui/react';
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { FixedSizeList, type ListChildComponentProps } from 'react-window';
@@ -16,7 +18,7 @@ type Character = BookCastAdmin['characters'][number];
 type Props = { api: PrivateBookshelfApi; book: AdminBook; chapterOrdinal?: number; chapterCharacters?: string[]; returnTo?: 'info' | 'tasks' | 'stock' | number };
 type Role = string | null;
 type Flow = { id: Role; fromDetail: boolean; origin: string };
-type ListLocation = { query: string; page: number; scroll: number };
+type ListLocation = { query: string; page: number; scroll: number; mobilePosition: { top: number } };
 const locations = new WeakMap<PrivateBookshelfApi, Map<string, ListLocation>>();
 const pageSize = 30;
 type Rows = { roles: (Character | null)[]; render: (role: Character | null) => ReactNode };
@@ -213,10 +215,10 @@ function BookCast({ api, book, chapterOrdinal, chapterCharacters, returnTo }: Pr
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const locationKey = JSON.stringify([book.id, chapterOrdinal]);
-  const savedLocation = useRef(locations.get(api)?.get(locationKey) ?? { query: '', page: 0, scroll: 0 });
+  const savedLocation = useRef(locations.get(api)?.get(locationKey) ?? { query: '', page: 0, scroll: 0, mobilePosition: { top: 0 } });
   const [query, setQuery] = useState(savedLocation.current.query);
   const [page, setPage] = useState(savedLocation.current.page);
-  const [mobile, setMobile] = useState(() => typeof window !== 'undefined' && window.matchMedia('(max-width: 860px)').matches);
+  const mobile = useAdminMobile();
   const [recent, setRecent] = useState(readCastRecents);
   const [view, setView] = useState<CastPage>(() => {
     const saved = typeof window !== 'undefined' && window.history.state?.pbsCastPage;
@@ -260,12 +262,6 @@ function BookCast({ api, book, chapterOrdinal, chapterCharacters, returnTo }: Pr
     }).finally(() => { if (!controller.signal.aborted) setLoading(false); });
     return () => controller.abort();
   }, [read]);
-  useEffect(() => {
-    const media = window.matchMedia('(max-width: 860px)');
-    const change = () => setMobile(media.matches);
-    media.addEventListener('change', change);
-    return () => media.removeEventListener('change', change);
-  }, []);
 
   async function refresh() {
     setLoading(true); setError('');
@@ -366,7 +362,10 @@ function BookCast({ api, book, chapterOrdinal, chapterCharacters, returnTo }: Pr
   function resetList(next: string, index = 0) {
     stopPreview();
     (matching ? setMatchQuery : setQuery)(next); changePage(index);
-    if (!matching) savedLocation.current.scroll = 0;
+    if (!matching) {
+      savedLocation.current.scroll = 0;
+      savedLocation.current.mobilePosition.top = 0;
+    }
     list.current?.scrollTo(0);
   }
   const canChange = (id: Role) => !!data?.analysis_revision_id && voices.size > 0 && (id === null || !!(stale ? narration : baseRevision(data)?.narration_voice_id));
@@ -436,7 +435,7 @@ function BookCast({ api, book, chapterOrdinal, chapterCharacters, returnTo }: Pr
   function focusList() {
     requestAnimationFrame(() => {
       const trigger = listTrigger.current?.isConnected ? listTrigger.current : detail !== undefined ? rowTriggers.current.get(`list:${detail ?? 'narration'}`) : searchInput.current;
-      const main = trigger?.closest('main');
+      const main = (trigger ?? searchInput.current)?.closest('main');
       if (main && view.kind !== 'list') main.scrollTop = mainScroll.current;
       (trigger ?? searchInput.current)?.focus({ preventScroll: true });
     });
@@ -650,7 +649,8 @@ function BookCast({ api, book, chapterOrdinal, chapterCharacters, returnTo }: Pr
           {searching && <small role='status'>正在搜索人物标签…</small>}
           {searchError && <small role='alert'>部分人物标签暂时无法读取。</small>}
           <div className={chapter ? 'pbs-role-list' : 'pbs-role-list pbs-role-box'} key={view.kind}>
-            {pageRows.length > 6 ? <FixedSizeList<Rows> ref={list} itemCount={pageRows.length} itemSize={rowHeight} height={Math.min(558, pageRows.length * rowHeight)} width='100%' overscanCount={4}
+            {mobile ? <AdminMobileRows position={matching ? undefined : savedLocation.current.mobilePosition} items={pageRows} estimate={rowHeight} keyOf={role => role?.id ?? 'narration'} render={row} />
+              : pageRows.length > 6 ? <FixedSizeList<Rows> ref={list} itemCount={pageRows.length} itemSize={rowHeight} height={Math.min(558, pageRows.length * rowHeight)} width='100%' overscanCount={4}
               initialScrollOffset={matching ? 0 : Math.min(savedLocation.current.scroll, pageRows.length * rowHeight - 558)}
               onScroll={({ scrollOffset }) => { if (!matching) savedLocation.current.scroll = scrollOffset; }}
               itemData={{ roles: pageRows, render: row }} itemKey={(index) => pageRows[index]?.id ?? 'narration'}>{WindowRole}</FixedSizeList>

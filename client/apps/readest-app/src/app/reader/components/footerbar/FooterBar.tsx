@@ -1,6 +1,7 @@
 import clsx from 'clsx';
 import React, { useCallback, useMemo, useEffect, useRef, useState } from 'react';
 import { useSearchParams } from 'next/navigation';
+import { useMediaQuery } from 'react-responsive';
 import { useEnv } from '@/context/EnvContext';
 import { useSpatialNavigation } from '@/app/reader/hooks/useSpatialNavigation';
 import { useReaderStore } from '@/store/readerStore';
@@ -228,7 +229,24 @@ const FooterBar: React.FC<FooterBarProps> = ({
   const footerBarRef = useRef<HTMLDivElement>(null);
   useSpatialNavigation(footerBarRef, isVisible);
 
-  const forceMobileLayout = isForcedMobileLayout(appService?.isMobile);
+  const phoneViewport = useMediaQuery({
+    query: '(max-width: 639px), (pointer: coarse) and (hover: none) and (max-height: 500px) and (orientation: landscape)',
+  });
+  const forceMobileLayout = isForcedMobileLayout(appService?.isMobile) ||
+    (isPrivateReader && phoneViewport && window.innerWidth >= 640);
+  const privateMobileTools = isPrivateReader && (forceMobileLayout || window.innerWidth < 640);
+  // A pinned desktop sidebar otherwise becomes a full-screen layer on rotation.
+  // Suspend it without changing the saved desktop preference.
+  const suspendedSidebar = useRef(false);
+  useEffect(() => {
+    if (privateMobileTools && isSideBarPinned && isSideBarVisible) {
+      suspendedSidebar.current = true;
+      setSideBarVisible(false);
+    } else if (!privateMobileTools && suspendedSidebar.current) {
+      suspendedSidebar.current = false;
+      if (isSideBarPinned) setSideBarVisible(true);
+    }
+  }, [privateMobileTools, isSideBarPinned, isSideBarVisible, setSideBarVisible]);
   const searchParams = useSearchParams();
   const away = React.useContext(PlaybackAway);
   useEffect(() => {
@@ -331,7 +349,7 @@ const FooterBar: React.FC<FooterBarProps> = ({
         : 'pointer-events-none translate-y-full opacity-0 sm:translate-y-0',
   );
 
-  const isMobile = appService?.isMobile || window.innerWidth < 640;
+  const isMobile = appService?.isMobile || window.innerWidth < 640 || privateMobileTools;
 
   return (
     <>
@@ -354,6 +372,8 @@ const FooterBar: React.FC<FooterBarProps> = ({
         role='contentinfo'
         aria-label={_('Footer Bar')}
         className={containerClasses}
+        data-pbs-mobile-toolbar={privateMobileTools || undefined}
+        inert={privateMobileTools && !isVisible}
         dir={viewSettings?.rtl ? 'rtl' : 'ltr'}
         onFocus={() => !appService?.isMobile && setHoveredBookKey(bookKey)}
         onMouseLeave={() => {
@@ -368,7 +388,9 @@ const FooterBar: React.FC<FooterBarProps> = ({
         <div className='bg-base-100 pointer-events-none absolute bottom-0 left-0 hidden h-3 w-full sm:block' />
       )}
 
-      <TTSControl bookKey={bookKey} gridInsets={gridInsets} openRequest={playerOpenRequest} />
+      <TTSControl bookKey={bookKey} gridInsets={gridInsets} openRequest={playerOpenRequest}
+        mobileToolbarVisible={privateMobileTools ? isVisible : undefined}
+        readerPanelOpen={privateMobileTools && (!!actionTab || (isSideBarVisible && !isSideBarPinned))} />
       {!isPrivateReader && <RSVPControl bookKey={bookKey} gridInsets={gridInsets} />}
     </>
   );

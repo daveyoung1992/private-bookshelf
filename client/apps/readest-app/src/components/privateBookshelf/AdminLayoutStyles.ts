@@ -1,3 +1,5 @@
+import { adminMobileQuery } from './AdminMobile';
+
 export const layoutStyles = `
   .pbs-admin-shell {
     --pbs-nav-height: 0px;
@@ -82,7 +84,11 @@ export const layoutStyles = `
   .pbs-admin-book-cell > [aria-hidden] { width: 50px; }
   .pbs-admin-book-cell > span:last-child { min-width: 0; }
   .pbs-admin .pbs-book-status { white-space: nowrap; }
-  @media (max-width: 800px) {
+  @media ${adminMobileQuery} {
+    html:has(.pbs-admin-shell), body:has(.pbs-admin-shell) { overflow: clip; }
+    .pbs-admin-shell { overflow: clip; }
+    .pbs-admin-main { min-height: 0; }
+    body:has(.pbs-admin-bottom) .pbs-player:not([data-reading]) { bottom: calc(74px + env(safe-area-inset-bottom, 0px)); }
     .pbs-admin-shell {
       --admin-gutter: clamp(12px, 5vw, 20px); grid-template-columns: minmax(0,1fr);
     }

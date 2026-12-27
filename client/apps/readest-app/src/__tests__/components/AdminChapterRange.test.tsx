@@ -125,6 +125,8 @@ test('desktop pages the search results, search changes abort stale reads, and ca
 
 test('mobile opens deep in the directory, preloads near the visible page boundary and keeps the mounted list bounded', async () => {
   vi.stubGlobal('innerWidth', 390);
+  const media = window.matchMedia;
+  vi.spyOn(window, 'matchMedia').mockImplementation(query => ({ ...media(query), matches: query.includes('max-width: 800px') }));
   const { api, list, onChange } = setup();
   render(<Harness api={api} onChange={onChange} initialOrdinal={1600} />);
   await screen.findByText('航行日记 1600');

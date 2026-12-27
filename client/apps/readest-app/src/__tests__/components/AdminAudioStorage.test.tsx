@@ -1,3 +1,4 @@
+import { mockListHeight } from './mobileListHeight';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, expect, test, vi } from 'vitest';
 import { AdminAudioStorage } from '@/components/privateBookshelf/AdminAudioStorage';
@@ -90,23 +91,19 @@ test('policy displays real watermarks and reclaim is unavailable without candida
 });
 
 test('mobile virtualizes storage chapters and reveals the next batch near the end', async () => {
+  mockListHeight(110);
   vi.stubGlobal('matchMedia', () => ({ matches: true, addEventListener() {}, removeEventListener() {} }));
   const { api } = apiWith(fixture(Array.from({ length: 80 }, (_, index) => candidate(index + 1))));
   window.history.replaceState(null, '', '#storage/reclaim');
-  render(<AdminAudioStorage api={api} books={books} />);
+  render(<main className='pbs-admin-main'><AdminAudioStorage api={api} books={books} /></main>);
   await waitFor(() => expect(screen.queryByRole('button', { name: '下一页' })).toBeNull());
   const list = await screen.findByRole('list', { name: '回收候选章节' });
   await waitFor(() => expect(list.firstElementChild).toHaveProperty('style'));
-  await waitFor(() => expect((list.firstElementChild as HTMLElement).style.height).toBe('560px'));
+  expect(list.closest('main')).toBeTruthy();
   expect(screen.queryByRole('button', { name: '下一页' })).toBeNull();
   expect(screen.queryByRole('listitem', { name: /真实标题 40$/ })).toBeNull();
 
-  const viewport = list.firstElementChild as HTMLElement;
-  const inner = viewport.firstElementChild as HTMLElement;
-  Object.defineProperties(viewport, {
-    clientHeight: { value: Number.parseFloat(viewport.style.height) },
-    scrollHeight: { get: () => Number.parseFloat(inner.style.height) },
-  });
+  const viewport = list.closest('main')!;
   fireEvent.scroll(viewport, { target: { scrollTop: 28 * 110 } });
   expect(await screen.findByRole('listitem', { name: /真实标题 32$/ })).toBeTruthy();
   fireEvent.scroll(viewport, { target: { scrollTop: 38 * 110 } });

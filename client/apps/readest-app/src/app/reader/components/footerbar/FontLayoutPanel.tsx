@@ -144,7 +144,7 @@ export const FontLayoutPanel: React.FC<FontLayoutPanelProps> = ({
   if (isPrivateReader && actionTab !== 'font') return null;
   const advanced = (
     <>
-      <div className='flex w-full items-center justify-between gap-x-6'>
+      <div className={clsx('flex w-full items-center justify-between gap-x-6', isPrivateReader && styles['spacing'])}>
         <Slider
           label={_('Page Margin')}
           initialValue={getMarginProgressValue(
@@ -173,7 +173,8 @@ export const FontLayoutPanel: React.FC<FontLayoutPanelProps> = ({
           tucked closer. `self-end` follows `dir`, so it mirrors in RTL. */}
       <button
         type='button'
-        className='btn btn-ghost btn-sm text-base-content/70 -mt-4 h-8 min-h-8 gap-1.5 self-end px-2 font-normal'
+        className={clsx('btn btn-ghost gap-1.5 self-end px-2 font-normal',
+          isPrivateReader ? 'min-h-11 min-w-11 text-inherit' : 'btn-sm text-base-content/70 -mt-4 h-8 min-h-8')}
         onClick={handleOpenSettings}
       >
         <PiGear size={16} />
@@ -190,9 +191,9 @@ export const FontLayoutPanel: React.FC<FontLayoutPanelProps> = ({
         <div className={styles['stepper']}>
           <Button className='btn' aria-label='减小字号' disabled={size <= MIN_READING_FONT_SIZE}
             onClick={() => handlePrivateFontSizeChange(size - 1)}>A−</Button>
-          <div className='mx-4 flex flex-col items-center'>
+          <div className='mx-2 flex min-w-0 flex-col items-center'>
             <output aria-live='polite'>{size} px</output>
-            <input type='range' className='h-6 w-full max-w-36 cursor-pointer accent-[var(--accent)]'
+            <input type='range' className='h-11 min-h-11 w-full min-w-11 max-w-36 cursor-pointer accent-[var(--accent)]'
               aria-label={_('Font Size')} aria-valuenow={size} aria-valuetext={`${size} px`}
               min={MIN_READING_FONT_SIZE} max={MAX_READING_FONT_SIZE} step={1} value={size}
               onChange={event => handlePrivateFontSizeChange(event.currentTarget.valueAsNumber)} />
@@ -202,12 +203,12 @@ export const FontLayoutPanel: React.FC<FontLayoutPanelProps> = ({
         </div>
         <Disclosure>
           <div className='flex items-center justify-between'>
-            <span>行距 {viewSettings?.lineHeight ?? 1.6}</span>
-            <DisclosureButton className='btn btn-ghost btn-sm gap-1'>
+            <span className='min-w-0'>行距 {viewSettings?.lineHeight ?? 1.6}</span>
+            <DisclosureButton className='btn btn-ghost min-h-11 min-w-11 shrink-0 gap-1 px-2 text-inherit'>
               进阶排版 <ChevronDown size={16} />
             </DisclosureButton>
           </div>
-          <DisclosurePanel className='flex flex-col gap-8 pt-4'>{advanced}</DisclosurePanel>
+          <DisclosurePanel className='flex flex-col gap-3 pt-4'>{advanced}</DisclosurePanel>
         </Disclosure>
       </section>
     );

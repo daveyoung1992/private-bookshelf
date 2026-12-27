@@ -33,6 +33,7 @@ afterEach(() => {
   cleanup();
   vi.useRealTimers();
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
   window.location.hash = '';
 });
 
@@ -193,4 +194,91 @@ test('cross-page edits preserve the original revision and survive a conflicting 
   });
   fireEvent.click(button('上一页'));
   expect(screen.getByRole<HTMLSelectElement>('combobox', { name: '第 1 条发言的归属' }).value).toBe('second');
+});
+
+function phone() {
+  const media = window.matchMedia('');
+  vi.spyOn(window, 'matchMedia').mockReturnValue({ ...media, matches: true });
+  vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(4000);
+  let tail: (() => void) | undefined;
+  vi.stubGlobal('IntersectionObserver', class {
+    constructor(private notify: (entries: { isIntersecting: boolean }[]) => void) {}
+    observe() { tail = () => this.notify([{ isIntersecting: true }]); }
+    disconnect() { tail = undefined; }
+  });
+  return () => tail;
+}
+
+test.each([0, 1, 20, 21])('mobile browsing stops at the exact end of %i lines', async count => {
+  const tail = phone();
+  const adminAiJobPage = vi.fn(async (_id: string, index: number) => ({ ...page, page: index, dialogueCount: count,
+    dialogue: dialogue.slice(index * 20, Math.min(count, (index + 1) * 20)) }));
+  const api = { adminAiJobStatus: async () => status, adminAiJobPage } as unknown as PrivateBookshelfApi;
+  render(<main className='pbs-admin-main'><AdminAiJobs api={api} books={[]} jobId={job.id} /></main>);
+  await screen.findByRole('button', { name: '开始复核' });
+  if (count > 20) {
+    const more = tail()!;
+    act(() => { more(); more(); });
+    await screen.findByText('发言 21');
+  }
+  expect(screen.queryByRole('button', { name: '下一页' })).toBeNull();
+  expect(tail()).toBeUndefined();
+  expect(adminAiJobPage.mock.calls.map(call => call[1])).toEqual(count > 20 ? [0, 1] : [0]);
+});
+
+test('mobile discards the old continuation after a character change and retries only the failed batch', async () => {
+  const tail = phone();
+  const pending = Promise.withResolvers<typeof page>();
+  const adminAiJobPage = vi.fn(async (_id: string, index: number, selected?: string, _signal?: AbortSignal) => {
+    if (!index) return { ...page, character: characters[selected ? 1 : 0]! };
+    if (!selected) return pending.promise;
+    throw new ApiError(503, 'unavailable');
+  });
+  const api = { adminAiJobStatus: async () => status, adminAiJobPage } as unknown as PrivateBookshelfApi;
+  render(<main className='pbs-admin-main'><AdminAiJobs api={api} books={[]} jobId={job.id} /></main>);
+  await screen.findByText('发言 1');
+  act(() => tail()!());
+  fireEvent.change(screen.getByLabelText('选择人物'), { target: { value: 'second' } });
+  await waitFor(() => expect(adminAiJobPage).toHaveBeenCalledTimes(3));
+  expect(adminAiJobPage.mock.calls[1]?.[3]?.aborted).toBe(true);
+  await act(async () => pending.resolve({ ...page, page: 1, dialogue: [{ ...dialogue[20]!, quote: '过期结果' }] }));
+  expect(screen.queryByText('过期结果')).toBeNull();
+  act(() => tail()!());
+  await screen.findByText(/发言读取失败/);
+  expect(screen.getByText('发言 1')).toBeTruthy();
+  adminAiJobPage.mockResolvedValueOnce({ ...page, page: 1, dialogue: dialogue.slice(20) });
+  fireEvent.click(button('重新读取'));
+  await screen.findByText('发言 21');
+  expect(adminAiJobPage.mock.calls.map(call => call[1])).toEqual([0, 1, 0, 1, 1]);
+});
+
+test('mobile review changes survive virtual row unmount and submit only on explicit save', async () => {
+  phone();
+  vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(400);
+  vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockReturnValue(148);
+  const lines = Array.from({ length: 81 }, (_, index) => ({ ...dialogue[0]!, quote: `复核行 ${index + 1}`,
+    start: index * 10, end: index * 10 + 2 }));
+  const adminSaveAiResult = vi.fn(async () => { throw new ApiError(409, 'conflict', 'revision_conflict'); });
+  const api = { adminAiJobStatus: async () => status, adminAiJobPage: async () => page, adminSaveAiResult,
+    adminAiJobReview: async () => ({ ...review, result: { characters, dialogue: lines } }) } as unknown as PrivateBookshelfApi;
+  const { container } = render(<main className='pbs-admin-main'><AdminAiJobs api={api} books={[]} jobId={job.id} /></main>);
+  fireEvent.click(await screen.findByRole('button', { name: '开始复核' }));
+  await screen.findByText('发言证据');
+  const first = await screen.findByRole('combobox', { name: '第 1 条发言的归属' });
+  fireEvent.change(first, { target: { value: 'second' } });
+  const main = container.querySelector('main')!;
+  fireEvent.scroll(main, { target: { scrollTop: 11600 } });
+  fireEvent.change(await screen.findByRole('combobox', { name: '第 81 条发言的归属' }), { target: { value: '' } });
+  expect(first.isConnected).toBe(false);
+  fireEvent.scroll(main, { target: { scrollTop: 0 } });
+  expect(await screen.findByRole('combobox', { name: '第 1 条发言的归属' })).toHaveProperty('value', 'second');
+  expect(adminSaveAiResult).not.toHaveBeenCalled();
+  fireEvent.click(button('保存复核草稿'));
+  await screen.findByRole('alert');
+  expect(adminSaveAiResult).toHaveBeenCalledExactlyOnceWith(job.id, {
+    baseRevisionId: null, publish: false, patch: { characters: [], dialogue: [
+      { chapterId: 'chapter', start: 0, end: 2, characterId: 'second' },
+      { chapterId: 'chapter', start: 800, end: 802, characterId: null },
+    ] },
+  });
 });

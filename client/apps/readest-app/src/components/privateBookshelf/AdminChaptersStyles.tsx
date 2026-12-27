@@ -1,3 +1,5 @@
+import { adminMobileQuery } from './AdminMobile';
+
 export function AdminChaptersStyles() {
   return <style>{`
     .pbs-chapters { max-width: 1052px; margin: auto; }
@@ -111,14 +113,16 @@ export function AdminChaptersStyles() {
     .pbs-admin-panel:has(> .pbs-ch-context) > button { font-weight: 550; }
     .pbs-admin .pbs-admin-button.pbs-ch-confirm { background: #ac392b; }
     .pbs-admin .pbs-admin-button.pbs-ch-confirm:enabled:hover { background: #922d21; }
-    @media (max-width: 879px) {
+    @media ${adminMobileQuery} {
       .pbs-chapters > header { margin-bottom: 12px; }
       .pbs-chapters > header h1 { font-size: 16px; }
       .pbs-ch-columns { grid-template-columns: minmax(0, 1fr); }
       .pbs-chapters .pbs-ch-columns > .pbs-admin-panel { padding: 16px; }
-      .pbs-chapters .pbs-ch-columns > .pbs-ch-list { padding: 14px 14px 0; }
+      .pbs-chapters .pbs-ch-columns > .pbs-ch-list { padding: 14px 14px 0; overflow: clip; }
       .pbs-chapters .pbs-ch-columns > .pbs-ch-collapse { padding: 0 14px; }
       .pbs-ch-list [role=list] { margin-inline: -14px; }
+      .pbs-ch-list [role=list] > div { overscroll-behavior: auto; }
+      .pbs-ch-list .pbs-ch-retry { position: sticky; top: 0; z-index: 1; background: var(--admin-paper); }
       .pbs-ch-list a.pbs-ch-row { padding-inline: 12px; font-size: 15px; line-height: 1.25; align-content: center; column-gap: 12px; row-gap: 3px; }
       .pbs-ch-row-status { grid-column: 1; }
       .pbs-ch-row-chevron { display: block; grid-column: 2; grid-row: 1 / 3; align-self: center; color: var(--admin-muted); }
@@ -139,8 +143,8 @@ export function AdminChaptersStyles() {
       .pbs-ch-content { animation: pbs-ch-tab 200ms ease-out; }
       .pbs-ch-wave i { transition: background-color 160ms; }
       .pbs-admin-panel:has(> .pbs-ch-context) { animation: pbs-ch-modal 240ms ease-out; }
-      @media (max-width: 879px) {
-        .pbs-ch-columns > :not([hidden]) { animation: pbs-ch-tab 230ms ease-out; }
+      @media ${adminMobileQuery} {
+        .pbs-ch-columns > .pbs-ch-detail { animation: pbs-ch-tab 230ms ease-out; }
         .pbs-admin-panel:has(> .pbs-ch-context) { animation: pbs-ch-rise 310ms cubic-bezier(.22,.88,.25,1); }
       }
     }

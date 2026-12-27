@@ -5,6 +5,8 @@ import { FixedSizeList, type ListChildComponentProps } from 'react-window';
 import type { BookAudioChapter, BookAudioPage, PrivateBookshelfApi } from '@/services/privateBookshelf';
 import { aiError } from './AdminAiState';
 import { useAdminChapterTitles } from './AdminChapterRange';
+import { MobileBookRows } from './AdminBooks';
+import type { GridNavigation } from './AdminChapterGrid';
 
 const height = 62;
 const mobileSize = 32;
@@ -44,26 +46,28 @@ function ChapterRow({ index, style, data }: ListChildComponentProps<Rows>) {
 }
 
 type Props = {
-  api: PrivateBookshelfApi; bookId: string; ordinal?: number; tab: string; mobile: boolean;
+  api: PrivateBookshelfApi; bookId: string; ordinal?: number; tab: string; mobile: boolean; grid: GridNavigation;
   children: (total: number, reset: (ordinal: number) => void, refresh: () => void) => ReactNode;
 };
 
-export function AdminChaptersList({ api, bookId, ordinal, tab, mobile, children }: Props) {
+export function AdminChaptersList({ api, bookId, ordinal, tab, mobile, grid, children }: Props) {
   const size = mobile ? mobileSize : 50;
+  const fromGrid = mobile && !!grid.target;
   const [location, setLocation] = useState(() => {
     const saved = locations.get(api)?.get(bookId);
-    if (!saved || (ordinal && saved.selected !== ordinal)) return locate(size, ordinal);
+    if (!saved || (ordinal && (fromGrid || saved.selected !== ordinal))) return locate(size, ordinal);
     if (ordinal && !mobile && !saved.q && !saved.status &&
         Math.floor(saved.top / height / size) !== Math.floor((ordinal - 1) / size)) return locate(size, ordinal);
     return { ...saved };
   });
-  const initial = useRef(!ordinal && !locations.get(api)?.has(bookId));
+  const initial = useRef(!ordinal && !fromGrid && !locations.get(api)?.has(bookId));
+  const atStart = useRef(initial.current);
   const [ready, setReady] = useState<Set<number>>();
   const [locating, setLocating] = useState(false);
   const [locateFeedback, setLocateFeedback] = useState<{ text: string; error?: boolean }>();
   const locatingRecent = useRef(false);
   const { q, status } = location;
-  const page = Math.floor(location.top / height / size) + 1;
+  const page = Math.floor(Math.max(0, location.top) / height / size) + 1;
   const [pages, setPages] = useState(new Map<number, BookAudioPage>());
   const [error, setError] = useState('');
   const [attempt, retry] = useState(0);
@@ -82,15 +86,17 @@ export function AdminChaptersList({ api, bookId, ordinal, tab, mobile, children 
   const scroll = useRef(location.top);
   const saved = useRef(location);
   useEffect(() => {
+    if (fromGrid && ordinal) return;
     let books = locations.get(api);
     if (!books) locations.set(api, books = new Map());
     saved.current = { ...location, top: scroll.current, selected: ordinal ?? saved.current.selected };
     books.set(bookId, saved.current);
-  }, [api, bookId, location, ordinal]);
+  }, [api, bookId, location, ordinal, fromGrid]);
 
   const change = useCallback((value: Location) => {
     initial.current = false;
-    const next = Math.floor(value.top / height / size) + 1;
+    atStart.current = false;
+    const next = Math.floor(Math.max(0, value.top) / height / size) + 1;
     saved.current = value;
     scroll.current = value.top;
     setLocation(value);
@@ -101,14 +107,24 @@ export function AdminChaptersList({ api, bookId, ordinal, tab, mobile, children 
     setPages(loaded.current);
   }, [size]);
   function reset(target?: number) { change(locate(size, target ?? ordinal ?? saved.current.selected)); }
+  function filter(value: Partial<Pick<Location, 'q' | 'status'>>) {
+    const node = host.current;
+    const main = mobile && node?.closest('.pbs-admin-main');
+    const top = main && node ? Math.min(0, main.getBoundingClientRect().top - node.getBoundingClientRect().top) : 0;
+    grid.target = undefined;
+    change({ ...saved.current, ...value, top });
+  }
   async function locateRecent() {
     if (!result || locatingRecent.current) return;
     locatingRecent.current = true;
     setLocating(true);
     setLocateFeedback(undefined);
     const locationAtClick = saved.current;
-    const topAtClick = scroll.current;
-    const stillHere = () => saved.current === locationAtClick && scroll.current === topAtClick && route.current === ordinal;
+    // A tap can precede the scroll event that brought the button into view.
+    const main = mobile && host.current?.closest('.pbs-admin-main');
+    const position = () => main ? main.scrollTop : scroll.current;
+    const topAtClick = position();
+    const stillHere = () => saved.current === locationAtClick && position() === topAtClick && route.current === ordinal;
     try {
       const { books } = await api.adminTaskBooks({ book_id: bookId });
       if (!stillHere()) return;
@@ -180,14 +196,12 @@ export function AdminChaptersList({ api, bookId, ordinal, tab, mobile, children 
   }, [api, bookId, location, q, status, page, size, needed.first, needed.last, attempt, ordinal, tab]);
 
   useEffect(() => {
+    if (mobile) return;
     const measure = () => {
       const el = host.current;
       if (!el?.clientWidth) return;
-      // On mobile the overview scrolls away before the directory fills the viewport.
-      const offset = el.getBoundingClientRect().top;
-      const top = mobile && !ordinal ? offset - el.closest('.pbs-ch-list')!.getBoundingClientRect().top
-        : offset + (el.closest('main')?.scrollTop ?? 0);
-      resize(Math.max(height * 2, Math.floor(window.innerHeight - top - (mobile ? 108 : 92))));
+      const top = el.getBoundingClientRect().top + (el.closest('main')?.scrollTop ?? 0);
+      resize(Math.max(height * 2, Math.floor(window.innerHeight - top - 92)));
     };
     measure();
     window.addEventListener('resize', measure);
@@ -218,17 +232,20 @@ export function AdminChaptersList({ api, bookId, ordinal, tab, mobile, children 
   const show = !error && ordinal !== undefined && result && (includesSelection ||
     (mobile && !q && !status && ordinal <= result.total_chapters));
   const navigate = (next: number) => change({ ...saved.current, top: (next - 1) * size * height });
-  const retryList = error && <div role='alert'>{error} <Button className='pbs-admin-button' onClick={() => {
+  const retryList = error && <div role='alert' className='pbs-ch-retry'>{error} <Button className='pbs-admin-button' onClick={() => {
     setError(''); refresh();
   }}>重试</Button></div>;
+  const rows = { pages, start, context, size, ready,
+    href: `#books/${encodeURIComponent(bookId)}/chapters`, tab, selected: ordinal ?? saved.current.selected };
   return <>
-    <section className='pbs-admin-panel pbs-ch-list' hidden={mobile && ordinal !== undefined}>
+    <section className='pbs-admin-panel pbs-ch-list' hidden={mobile && ordinal !== undefined}
+      onClickCapture={() => { grid.target = undefined; }}>
       <div className='pbs-ch-spread'><h2>章节列表</h2>
         <a href={`#books/${encodeURIComponent(bookId)}/cast`}><MicVocal size={18} />人物与配音</a>
       </div>
       <div className='pbs-ch-search'><Search size={18} />
         <Input type='search' maxLength={300} aria-label='查找章节' placeholder='输入章号或标题' value={q}
-          onChange={(event) => change({ ...saved.current, q: event.target.value, top: 0 })} />
+          onChange={(event) => filter({ q: event.target.value })} />
         {q && <Button aria-label='清空' onClick={() => reset()}><X size={18} /></Button>}
       </div>
       <div className='pbs-ch-spread pbs-ch-filters'>
@@ -237,7 +254,7 @@ export function AdminChaptersList({ api, bookId, ordinal, tab, mobile, children 
           <LocateFixed size={16} aria-hidden />{locating ? '正在定位…' : '定位最近收听'}
         </Button>}
         <Select aria-label='筛选状态' value={status}
-          onChange={(event) => change({ ...saved.current, status: event.target.value as Location['status'], top: 0 })}>
+          onChange={(event) => filter({ status: event.target.value as Location['status'] })}>
           <option value=''>全部</option>
           {Object.entries(labels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
         </Select>
@@ -245,20 +262,23 @@ export function AdminChaptersList({ api, bookId, ordinal, tab, mobile, children 
       {retryList}
       {locateFeedback && <p className='pbs-admin-caption' role={locateFeedback.error ? 'alert' : 'status'}>{locateFeedback.text}</p>}
       <div ref={host} role='list' aria-label='章节'>
-        {count > 0 && !(mobile && ordinal) && <FixedSizeList<Rows> width='100%' height={Math.min(count * height, capacity)}
+        {count > 0 && !(mobile && ordinal) && (mobile ? <MobileBookRows count={count} height={height}
+          initialTop={fromGrid ? undefined : atStart.current ? 'start' : scroll.current}
+          onPosition={(top, startIndex, endIndex) => {
+            atStart.current = false;
+            if (grid.target && top < 0) return;
+            if (top > 0 || host.current?.closest('.pbs-admin-main')?.scrollTop) initial.current = false;
+            saved.current.top = scroll.current = top;
+            const first = Math.floor(Math.max(0, startIndex - 6) / size) + 1;
+            const last = Math.floor(Math.min(count - 1, endIndex + 6) / size) + 1;
+            if (first !== visible.first || last !== visible.last) setVisible({ first, last });
+          }}>{(index, style) => <ChapterRow key={index} index={index} style={style} data={rows} />}</MobileBookRows>
+        : <FixedSizeList<Rows> width='100%' height={Math.min(count * height, capacity)}
           itemSize={height} itemCount={count} overscanCount={4} initialScrollOffset={Math.max(0, Math.min(scroll.current - start * height, count * height - capacity))}
-          itemData={{ pages, start, context, size, ready,
-            href: `#books/${encodeURIComponent(bookId)}/chapters`, tab, selected: ordinal ?? saved.current.selected }}
-          onScroll={({ scrollOffset }) => {
+          itemData={rows} onScroll={({ scrollOffset }) => {
             if (scrollOffset > 0) initial.current = false;
             saved.current.top = scroll.current = start * height + Math.max(0, scrollOffset);
-          }}
-          onItemsRendered={({ visibleStartIndex, visibleStopIndex }) => {
-            if (!mobile) return;
-            const first = Math.floor(Math.max(0, visibleStartIndex - 6) / size) + 1;
-            const last = Math.floor(Math.min(count - 1, visibleStopIndex + 6) / size) + 1;
-            if (first !== visible.first || last !== visible.last) setVisible({ first, last });
-          }}>{ChapterRow}</FixedSizeList>}
+          }}>{ChapterRow}</FixedSizeList>)}
       </div>
       {result && !count && (result.total_chapters ? <Button className='pbs-admin-button' onClick={() => reset()}>没有结果，清除筛选</Button> : <p>书中暂无章节。</p>)}
       {!mobile && total > size && <div className='pbs-ch-spread'>

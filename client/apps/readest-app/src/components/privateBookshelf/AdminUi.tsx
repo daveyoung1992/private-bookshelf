@@ -1,6 +1,9 @@
+import { adminMobileQuery, useAdminMobile } from './AdminMobile';
+import { AdminMobileRows } from './AdminMobileRows';
 import { Button } from '@headlessui/react';
 import { useId, useState, type CSSProperties, type ReactNode } from 'react';
 import { layoutStyles } from './AdminLayoutStyles';
+import { adminTouchStyles } from './AdminTouchStyles';
 
 export type AdminMutation = (work: () => Promise<unknown>, success: string) => Promise<boolean>;
 
@@ -27,20 +30,24 @@ export function AdminStatus({ active, children, warning }: { active: boolean; ch
 
 // Slice data before building row controls, cover loaders and dialogs.
 export function useAdminPage<T>(items: readonly T[], filterKey: string) {
+  const mobile = useAdminMobile();
   const size = 30;
   const [selection, select] = useState({ filterKey, index: 0 });
   if (selection.filterKey !== filterKey) select({ filterKey, index: 0 });
   const pages = Math.ceil(items.length / size);
   const index = selection.filterKey === filterKey ? Math.max(0, Math.min(selection.index, pages - 1)) : 0;
-  const pageRows = items.slice(index * size, (index + 1) * size);
-  const pagination = pages > 1 && <div className='pbs-admin-actions'>
+  const pageRows = mobile ? items : items.slice(index * size, (index + 1) * size);
+  const pagination = !mobile && pages > 1 && <div className='pbs-admin-actions'>
     <Button type='button' className='pbs-admin-button' disabled={!index}
       onClick={() => select({ filterKey, index: index - 1 })}>上一页</Button>
     <span role='status'>第 {index + 1} / {pages} 页 · 共 {items.length} 项</span>
     <Button type='button' className='pbs-admin-button' disabled={index + 1 >= pages}
       onClick={() => select({ filterKey, index: index + 1 })}>下一页</Button>
   </div>;
-  return { pageRows, pagination };
+  function renderRows(keyOf: (item: T) => string | number, render: (item: T) => ReactNode, estimate?: number) {
+    return mobile ? <AdminMobileRows key={filterKey} items={items} keyOf={keyOf} render={render} estimate={estimate} /> : pageRows.map(render);
+  }
+  return { pageRows, pagination, renderRows, mobile };
 }
 
 export function AdminTable({ headings, children }: { headings: string[]; children: ReactNode }) {
@@ -215,7 +222,7 @@ const theme = `
   @media (max-width: 1000px) {
     .pbs-admin-grid.detail, .pbs-admin-grid { grid-template-columns: minmax(0,1fr); }
   }
-  @media (max-width: 800px) {
+  @media ${adminMobileQuery} {
     .pbs-admin-title { margin-bottom: 16px; }
     .pbs-admin-panel { padding: 14px; }
     .pbs-admin-grid.metrics, .pbs-admin-grid:has(> .pbs-admin-metric) {
@@ -234,7 +241,7 @@ const columnLabels = Array.from({ length: 12 }, (_, index) =>
   `.pbs-admin-table td:nth-child(${index + 1})::before { content: var(--col-${index + 1}) / ''; }`).join('\n');
 
 const tables = `
-  .pbs-admin-table { min-width: 0; container: admin-table / inline-size; }
+  .pbs-admin-table { position: relative; min-width: 0; container: admin-table / inline-size; }
   .pbs-admin-table[data-wide=true] { container-name: admin-table admin-wide; }
   .pbs-admin-table table { width: 100%; border-collapse: collapse; text-align: start; font-size: 14px; }
   .pbs-admin-table :is(th,td) { padding: 11px 10px; border-bottom: 1px solid var(--admin-line); text-align: start; vertical-align: middle; }
@@ -332,5 +339,5 @@ const integrations = `
 `;
 
 export function AdminStyles() {
-  return <style>{theme + tables + integrations + layoutStyles}</style>;
+  return <style>{theme + tables + integrations + layoutStyles + adminTouchStyles}</style>;
 }

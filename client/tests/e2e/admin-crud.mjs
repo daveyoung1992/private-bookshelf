@@ -411,7 +411,7 @@ try {
   await admin.screenshot({ path: '/tmp/pbs-book-content.png', fullPage: true });
   await admin.setViewportSize({ width: 390, height: 844 });
   await go('任务');
-  // A full history page must reach the last record in a single scroll, even with wrapped errors.
+  // A final full batch must reach the last record in one scroll, even with wrapped errors.
   const historyPage = '**/api/admin/tasks?view=history*';
   let historyReads = 0;
   await admin.route(historyPage, route => {
@@ -421,7 +421,7 @@ try {
         id: 'ai:' + i, job_id: String(i), category: 'ai', operation: 'analysis', status: 'failed',
         book_id: 'sample', book_title: '测试长书名 · 章节与范围重新生成的内容测试任务列表滚动 ' + i,
         updated_at: '2026-01-01T00:00:00Z', reason: 'voice_unavailable', progress: { completed: 100, total: 100 },
-      })), next_offset: 30, reading_file_queue: null,
+      })), next_offset: null, reading_file_queue: null,
     } });
   });
   await admin.getByRole('tab', { name: '历史记录' }).click();

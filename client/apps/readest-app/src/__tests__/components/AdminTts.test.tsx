@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, expect, test, vi } from 'vitest';
 import { AdminTtsGroups, AdminTtsProviders } from '@/components/privateBookshelf/AdminTts';
 import type { PrivateBookshelfApi, TtsAccount, TtsVoiceGroup } from '@/services/privateBookshelf';
@@ -341,7 +341,16 @@ test('provider deep links keep authorization write-only and disabling requires s
 test('paginates 32 voices on desktop and keeps the full virtual list on narrow screens', async () => {
   const { api } = fixture(81);
   vi.stubGlobal('innerWidth', 1200);
-  render(<AdminTtsGroups api={api} groupId='' creating={false} />);
+  const media = Object.assign(new EventTarget(), { matches: false });
+  vi.stubGlobal('matchMedia', () => media);
+  vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockImplementation(function (this: HTMLElement) {
+    return this.matches('main') ? 640 : 88;
+  });
+  vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(640);
+  vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+    return new DOMRect(0, this.matches('main') ? 0 : -(this.closest('main')?.scrollTop ?? 0), 390, this.offsetHeight);
+  });
+  render(<main className='pbs-admin-main'><AdminTtsGroups api={api} groupId='' creating={false} /></main>);
   await screen.findByText('1 / 3');
   click('下一页');
   expect(button('试听 清音32')).toBeTruthy();
@@ -349,9 +358,11 @@ test('paginates 32 voices on desktop and keeps the full virtual list on narrow s
   fireEvent.click(screen.getByRole('tab', { name: '音色' }));
   expect(screen.getByText('2 / 3')).toBeTruthy();
   vi.stubGlobal('innerWidth', 390);
-  fireEvent(window, new Event('resize'));
+  media.matches = true;
+  act(() => { media.dispatchEvent(new Event('change')); });
+  fireEvent.scroll(screen.getByRole('main'));
   expect(screen.queryByRole('button', { name: '下一页' })).toBeNull();
-  expect(button('试听 清音32')).toBeTruthy();
+  await screen.findByRole('button', { name: '试听 清音32' });
   type(screen.getByRole('searchbox'), '清音80');
   expect(button('试听 清音80')).toBeTruthy();
   type(screen.getByRole('searchbox'), '不存在');
