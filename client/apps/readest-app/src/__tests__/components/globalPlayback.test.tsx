@@ -89,7 +89,7 @@ it('fills the divider from the actual chapter clock when supported', () => {
   fireEvent.click(within(player).getByRole('button', { name: '收起播放器' }));
   const ball = screen.getByTestId('pbs-floating-ball');
   const ring = ball.querySelector('circle + circle')!;
-  const angle = Math.acos(-4 / 25);
+  const angle = Math.acos((28 - 44) / 25);
   expect(parseFloat(ring.getAttribute('stroke-dasharray')!)).toBeCloseTo(angle / Math.PI / 4);
   expect(ring.getAttribute('transform')).toBe(`rotate(${-angle * 180 / Math.PI} 28 28)`);
   expect(ball.getAttribute('aria-description')).toContain('本章25%');
@@ -107,7 +107,7 @@ it('tracks audible sentence positions without a clock and clears progress on cha
   expect(ball.getAttribute('aria-description')).toContain('本章约40%');
   await position(0, 0.6);
   expect(parseFloat(ball.querySelector('circle + circle')!.getAttribute('stroke-dasharray')!))
-    .toBeCloseTo(0.6 * Math.acos(-4 / 25) / Math.PI);
+    .toBeCloseTo(0.6 * Math.acos((28 - 44) / 25) / Math.PI);
   await position(1);
   expect(ball.querySelector('circle + circle')).toBeNull();
 });
@@ -118,7 +118,9 @@ function startDrag(ball: HTMLElement, pointerType = 'mouse') {
   vi.spyOn(ball, 'getBoundingClientRect').mockImplementation(() =>
     new DOMRect(parseFloat(ball.style.left), parseFloat(ball.style.top), 56, 56));
   ball.setPointerCapture = vi.fn();
-  const pointer = { pointerType, pointerId: 1, isPrimary: true, button: 0, clientX: x + 28, clientY: y + 28 };
+  // Match the edge touch fixture even when more of the snapped ball is visible.
+  const pointer = { pointerType, pointerId: 1, isPrimary: true, button: 0,
+    clientX: pointerType === 'touch' && x < 0 ? finger.clientX : x + 28, clientY: y + 28 };
   fireEvent.pointerDown(ball, pointer);
   return {
     move: (clientX: number, clientY: number) => fireEvent.pointerMove(ball, { ...pointer, clientX, clientY }),
@@ -187,7 +189,8 @@ it('keeps pointer capture while leaving the left edge and restores normal touch 
   drag.move(120, 430);
   expect(ball.hasAttribute('data-edge')).toBe(false);
   drag.move(180, 510);
-  expect(ball.style.left).toBe('152px');
+  // A touch at x=4 grabs 16px inside the ball at x=-12. Preserve that offset.
+  expect(ball.style.left).toBe('164px');
   drag.release(180, 510);
   fireEvent.touchEnd(ball, { changedTouches: [finger] });
   fireEvent.click(ball, { detail: 1 });

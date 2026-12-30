@@ -34,6 +34,7 @@ function setup() {
   });
   const methods = {
     adminChapterMedia: { list },
+    adminStartAiJob: vi.fn(),
     getAnalysisInventory: vi.fn<PrivateBookshelfApi['getAnalysisInventory']>(async () => inventory),
     getChapterReprocess: vi.fn<PrivateBookshelfApi['getChapterReprocess']>(async () => null),
     previewChapterReprocess: vi.fn<PrivateBookshelfApi['previewChapterReprocess']>(async (_id, input) => preview(input)),
@@ -52,7 +53,7 @@ const next = () => screen.getByRole('button', { name: nextLabel });
 const confirmLabel = '我已核对范围和用量，确认可能产生的费用';
 async function open(name = '分析或录制章节') {
   click(name);
-  const dialog = await screen.findByRole('dialog', { name });
+  const dialog = await screen.findByRole('dialog', { name: name === '重新分析' ? '分析章节' : name });
   if (name !== '更新音频') await waitFor(() => expect(next()).toHaveProperty('disabled', false));
   return dialog;
 }
@@ -202,6 +203,86 @@ test('conflicting submit reads the latest task without automatically resending a
   expect(methods.startChapterReprocess).toHaveBeenCalledTimes(1);
 });
 
+test('first analysis offers the current book for separate confirmation and Back returns to this chapter', async () => {
+  const { methods, api } = setup();
+  const origin = '#books/book%2F1/chapters/1/analysis';
+  window.history.replaceState(null, '', origin);
+  methods.previewChapterReprocess.mockImplementationOnce(async (_id, scope) => preview(scope, { missing: [1] }));
+  render(<AdminChapterReprocess api={api} bookId={bookId} total={total} book={{ title: '海上书简' }} initialOrdinal={1} action='analysis' />);
+  await open('重新分析');
+  await reviewRange();
+  const link = await screen.findByRole('link', { name: '前往全书分析' });
+  expect(link.getAttribute('href')).toBe('#tasks/analysis/book%2F1');
+  expect(screen.getByText(/全书共 12 章/)).toBeTruthy();
+  expect(screen.getByText(/自动配音.*合成.*无法估算/)).toBeTruthy();
+  expect(screen.getByText(/返回本章分析/)).toBeTruthy();
+  expect(screen.queryByRole('link', { name: '查看待分析章节' })).toBeNull();
+  expect(screen.queryByRole('button', { name: submitLabel })).toBeNull();
+  expect(methods.previewChapterReprocess).toHaveBeenCalledExactlyOnceWith(bookId, { start: 1, end: 1, mode: 'analysis', force: false });
+  fireEvent.click(link);
+  await waitFor(() => expect(window.location.hash).toBe('#tasks/analysis/book%2F1'));
+  await act(async () => window.history.back());
+  await waitFor(() => expect(window.location.hash).toBe(origin));
+  expect(window.history.state?.pbsChapterDialog).toBeFalsy();
+  expect(screen.queryByRole('dialog')).toBeNull();
+  expect(methods.adminStartAiJob).not.toHaveBeenCalled();
+  expect(methods.startChapterReprocess).not.toHaveBeenCalled();
+});
+
+test('a mixed range identifies gaps and can be narrowed to one analyzed chapter without starting a whole book job', async () => {
+  const { methods, api } = setup();
+  methods.previewChapterReprocess.mockImplementationOnce(async (_id, scope) => preview(scope, { missing: [3, 5] }));
+  render(<AdminChapterReprocess api={api} bookId={bookId} total={total} initialOrdinal={2} action='analysis' />);
+  await open('重新分析');
+  click('连续章节');
+  click('5 章');
+  await reviewRange();
+  expect(await screen.findByText(/2 章尚未分析：灯塔来客、空房间/)).toBeTruthy();
+  expect(screen.queryByRole('button', { name: submitLabel })).toBeNull();
+  click('修改范围');
+  click('本章');
+  await reviewRange();
+  await expectReadyToSubmit();
+  expect(screen.queryByRole('link', { name: '前往全书分析' })).toBeNull();
+  fireEvent.click(submit());
+  await screen.findByText('已提交分析任务。');
+  expect(methods.startChapterReprocess).toHaveBeenCalledExactlyOnceWith(bookId, {
+    start: 2, end: 2, mode: 'analysis', force: false, confirm: true,
+  });
+  expect(methods.adminStartAiJob).not.toHaveBeenCalled();
+});
+
+test('a whole-book selection with missing chapters shows every missing ordinal and expires on content change', async () => {
+  const { methods, api } = setup();
+  const missing = Array.from({ length: total }, (_, i) => i + 1);
+  methods.previewChapterReprocess.mockImplementationOnce(async (_id, scope) => preview(scope, { missing }));
+  const props = { api, bookId, total, initialOrdinal: 1, action: 'analysis' as const };
+  const view = render(<AdminChapterReprocess {...props} book={{ title: '书简', content_version: 1 }} />);
+  await open('重新分析');
+  click('全书');
+  await reviewRange();
+  await screen.findByRole('link', { name: '前往全书分析' });
+  fireEvent.click(screen.getByText('查看全部未分析章节的目录序号'));
+  expect(screen.getByText(missing.join('、'))).toBeTruthy();
+  view.rerender(<AdminChapterReprocess {...props} book={{ title: '书简', content_version: 2 }} />);
+  expect(screen.queryByRole('dialog')).toBeNull();
+  expect(methods.startChapterReprocess).not.toHaveBeenCalled();
+  expect(methods.adminStartAiJob).not.toHaveBeenCalled();
+});
+
+test('a chapter that loses its analysis before confirmation never falls back to a book job', async () => {
+  const { methods, api } = setup();
+  methods.startChapterReprocess.mockRejectedValueOnce(new ApiError(409, 'pending', 'chapter_analysis_pending'));
+  render(<AdminChapterReprocess api={api} bookId={bookId} total={total} initialOrdinal={2} action='analysis' />);
+  await open('重新分析');
+  await reviewRange();
+  await expectReadyToSubmit();
+  fireEvent.click(submit());
+  expect(await screen.findByRole('link', { name: '前往全书分析' })).toHaveProperty('hash', '#tasks/analysis/book%2F1');
+  expect(methods.startChapterReprocess).toHaveBeenCalledTimes(1);
+  expect(methods.adminStartAiJob).not.toHaveBeenCalled();
+});
+
 test('shows missing and conflicting chapter titles and discards stale estimates after returning to edit the range', async () => {
   const { methods, api } = setup();
   const pending = Promise.withResolvers<ChapterReprocessPreview>();
@@ -217,15 +298,13 @@ test('shows missing and conflicting chapter titles and discards stale estimates 
   click('修改范围');
   click('全书');
   await reviewRange();
-  expect(await screen.findByText('预计 AI 字符数 1,200')).toBeTruthy();
   expect(await screen.findByText(/未完成的任务：序言/)).toBeTruthy();
   expect(await screen.findByText(/1 章尚未分析：第341章 远航日/)).toBeTruthy();
-  expect(screen.getByRole('link', { name: '查看待分析章节' }).getAttribute('href')).toBe('#books/book%2F1/chapters/2/analysis');
-  expect(screen.getByText(/部分用量暂无法估算/)).toBeTruthy();
+  expect(screen.getByRole('link', { name: '前往全书分析' })).toHaveProperty('hash', '#tasks/analysis/book%2F1');
   await act(async () => pending.resolve(preview({ start: 1, end: 1, mode: 'update', force: false })));
-  expect(screen.getByText('预计 AI 字符数 1,200')).toBeTruthy();
+  expect(screen.queryByText(/预计 AI 字符数/)).toBeNull();
   expect(screen.queryByLabelText(confirmLabel)).toBeNull();
-  expect(submit()).toHaveProperty('disabled', true);
+  expect(screen.queryByRole('button', { name: submitLabel })).toBeNull();
   expect(methods.startChapterReprocess).not.toHaveBeenCalled();
 });
 
@@ -332,7 +411,7 @@ test('system Back closes the picker, returns from review to the selected range, 
   await waitFor(() => expect(window.history.state?.pbsChapterDialog).not.toBe(outer));
   await act(async () => window.history.back());
   await waitFor(() => expect(screen.queryByRole('dialog', { name: '选择起始章节' })).toBeNull());
-  expect(screen.getByRole('dialog', { name: '重新分析' })).toBeTruthy();
+  expect(screen.getByRole('dialog', { name: '分析章节' })).toBeTruthy();
   expect(window.history.state?.pbsChapterDialog).toBe(outer);
   await reviewRange();
   await expectReadyToSubmit();

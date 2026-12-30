@@ -63,6 +63,11 @@ function ReaderStatus({ message, action, actionLabel }: { message: string; actio
   </main>;
 }
 
+function ReaderPeople({ hash, children }: { hash: string; children: React.ReactNode }) {
+  const open = useReaderStore(state => state.bottomBarTab === 'people' && state.hoveredBookKey?.startsWith(`${hash}-`));
+  return open ? <div className='pbs-people-page'>{children}</div> : null;
+}
+
 export default function ReaderHost({ bookId }: { bookId?: string } = {}) {
   const away = useContext(PlaybackAway);
   const [reader, setReader] = useState<{
@@ -86,19 +91,8 @@ export default function ReaderHost({ bookId }: { bookId?: string } = {}) {
         setPeopleChapter(data.chapterIndex);
       }
     };
-    const dismiss = (event: Event) => {
-      if (event instanceof KeyboardEvent && (event.key !== 'Escape' || event.defaultPrevented || document.querySelector('[role="dialog"],dialog[open]'))) return;
-      if (event.type === 'click' && !(event.target instanceof Element && event.target.closest('.pbs-reading-tools'))) return;
-      setPeopleChapter(undefined);
-    };
     window.addEventListener('pbs:characters', open);
-    window.addEventListener('keydown', dismiss);
-    window.addEventListener('click', dismiss, true);
-    return () => {
-      window.removeEventListener('pbs:characters', open);
-      window.removeEventListener('keydown', dismiss);
-      window.removeEventListener('click', dismiss, true);
-    };
+    return () => window.removeEventListener('pbs:characters', open);
   }, [reader]);
 
   useEffect(() => {
@@ -471,10 +465,10 @@ export default function ReaderHost({ bookId }: { bookId?: string } = {}) {
     {reader && (!bookId || reader.bookId === bookId) ? <EnvProvider>
       <Providers>
         <Reader ids={reader.hash} plugins={historyStatus ? undefined : reader.plugins} />
-        {peopleChapter !== undefined && !historyStatus && <div className='pbs-people-page'>
+        {peopleChapter !== undefined && !historyStatus && !away && <ReaderPeople hash={reader.hash}>
           <ReaderCharacters client={reader.api} bookId={reader.bookId} bookTitle={reader.title}
-            chapterIndex={peopleChapter} initialView='chapter' onBack={() => setPeopleChapter(undefined)} />
-        </div>}
+            chapterIndex={peopleChapter} initialView='chapter' onBack={() => useReaderStore.getState().setBottomBarTab('')} />
+        </ReaderPeople>}
         {!away && !historyStatus && (error || speechStatus || anchorStatus) && (
           <div className={`toast toast-center toast-middle pointer-events-none z-[130] ${styles['notice']}`}
             data-capture-invalidating-overlay='true'>

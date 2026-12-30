@@ -279,7 +279,8 @@ try {
   const arc = ball.locator('circle + circle');
   const length = async () => Number((await arc.getAttribute('stroke-dasharray')).split(' ')[0]);
   const rightArc = await length();
-  const visibleArc = Math.acos(-4 / 25) / Math.PI;
+  const exposed = 44;
+  const visibleArc = Math.acos((28 - exposed) / 25) / Math.PI;
   assert.ok(rightArc >= 0 && rightArc <= visibleArc);
   const checkArcStart = async edge => {
     const start = await arc.evaluate(ring => {
@@ -288,7 +289,14 @@ try {
         theme: getComputedStyle(ring.closest('button')).color };
     });
     assert.ok(Math.abs(start.x - (edge === 'left' ? 0 : phone.viewportSize().width)) < 0.5, 'arc starts flush with screen edge');
-    assert.ok(start.y < (await ball.boundingBox()).y + 5);
+    const box = await ball.boundingBox();
+    const left = Math.max(0, box.x);
+    const right = Math.min(phone.viewportSize().width, box.x + box.width);
+    assert.ok(right - left >= exposed && box.height >= 44, 'both snapped edges expose a mobile touch target');
+    assert.ok(await ball.evaluate((el, { x, y }) => el.contains(document.elementFromPoint(x, y)),
+      { x: edge === 'left' ? left + 43 : right - 43, y: box.y + box.height / 2 }));
+    const arcTop = box.y + 28 - Math.sqrt(25 ** 2 - (exposed - 28) ** 2);
+    assert.ok(Math.abs(start.y - arcTop) < 0.5, 'progress arc begins at the top intersection');
     assert.equal(start.ink, start.theme);
   };
   await checkArcStart('right');
@@ -349,7 +357,7 @@ try {
   assert.equal(await phone.evaluate(() => navigator.mediaSession.playbackState), 'paused');
   await ball.hover();
   const center = await ball.boundingBox();
-  assert.ok(Math.abs(center.x + 28 - 180) <= 2, 'rightward drag keeps following the finger after leaving the edge');
+  assert.ok(Math.abs((center.x - left.x) - (180 - edgePoint.x)) <= 2, 'rightward drag keeps following the finger after leaving the edge');
   await startTouch({ x: center.x + 28, y: center.y + 28 }, false);
   await touch.send('Input.dispatchTouchEvent', { type: 'touchMove',
     touchPoints: [{ x: 180, y: tabbarBox.y + 10 }] });
@@ -409,12 +417,14 @@ try {
   console.log('[mobile-listening] floating player keyboard, drag guide, cancellation, landscape and reduced motion passed');
   await mobile.button('设置').tap();
   const settings = phone.getByRole('region', { name: '设置' });
+  await settings.getByRole('button', { name: /^听书/ }).tap();
   const lockScreen = settings.getByRole('radiogroup', { name: '锁屏标题' });
   await lockScreen.getByRole('radio', { name: '逐句', exact: true }).tap();
   await phone.waitForFunction(heading => navigator.mediaSession.metadata?.title && navigator.mediaSession.metadata.title !== heading, firstHeading);
   assert.equal(await phone.evaluate(() => navigator.mediaSession.playbackState), 'paused');
   await lockScreen.getByRole('radio', { name: '章节', exact: true }).tap();
   await phone.waitForFunction(heading => navigator.mediaSession.metadata?.title === heading, firstHeading);
+  await settings.getByRole('button', { name: '返回设置' }).tap();
   await settings.getByRole('button', { name: '退出登录' }).evaluate(el => el.scrollIntoView({ block: 'end' }));
   const logout = await settings.getByRole('button', { name: '退出登录' }).boundingBox();
   const bar = await phone.getByTestId('global-player').boundingBox();
@@ -425,6 +435,35 @@ try {
   await phone.waitForURL(url => url.searchParams.get('tool') === 'tts');
   await phone.getByText('朗读已暂停', { exact: true }).first().waitFor();
   assert.equal(await phone.evaluate(() => navigator.mediaSession.playbackState), 'paused');
+  // Next may drop Reader-only stylesheets when the retained player moves to admin.
+  const manager = createUser(db, parseUserInput({ username: 'mobile-manager', password: passphrase, role: 'admin', access_scope: 'all' }, true));
+  const adminReader = await openReader(390, 844, 0, manager);
+  const admin = adminReader.page;
+  await speak(adminReader);
+  await admin.waitForFunction(() => navigator.mediaSession.playbackState === 'playing');
+  await admin.goBack();
+  const player = admin.getByTestId('global-player');
+  await player.waitFor();
+  const palette = () => player.evaluate(async el => {
+    const toggle = el.querySelector('.pbs-toggle');
+    // A tap transitions the button back from its pressed color.
+    await Promise.allSettled(toggle.getAnimations().map(animation => animation.finished));
+    const style = getComputedStyle(el);
+    return [style.backgroundColor, style.color, getComputedStyle(toggle).backgroundColor];
+  });
+  const shelfColors = await palette();
+  assert.match(shelfColors[0], /^rgb\(/, 'the transport needs a solid surface');
+  await admin.getByTestId('pbs-dockbar').getByRole('button', { name: '设置' }).tap();
+  await admin.getByRole('link', { name: /后台管理/ }).tap();
+  await admin.waitForURL(/admin\.html/);
+  await admin.getByRole('navigation', { name: '后台导航' }).getByText('服务', { exact: true }).tap();
+  await admin.getByRole('heading', { name: '服务', exact: true }).waitFor();
+  await admin.locator('main').evaluate(el => { el.scrollTop = 35; });
+  assert.deepEqual(await palette(), shelfColors, 'scrolling content must not show through the admin player');
+  await player.locator('.pbs-toggle').tap();
+  await admin.waitForFunction(() => navigator.mediaSession.playbackState === 'paused');
+  await admin.setViewportSize({ width: 932, height: 430 });
+  assert.deepEqual(await palette(), shelfColors, 'paused landscape player keeps the same theme');
   assert.deepEqual(pageErrors, []);
   assert.deepEqual(failedAssets, []);
   console.log('[mobile-listening] simulated headset pause/play resumed the same WAV at the paused offset and advanced');

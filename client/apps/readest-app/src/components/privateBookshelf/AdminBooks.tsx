@@ -11,7 +11,8 @@ import {
   type CSSProperties, type ReactNode,
 } from 'react';
 import { FixedSizeList, type ListChildComponentProps } from 'react-window';
-import type { AdminBook, BookCategory, BookDeletionInput, BookGroup } from '@/services/privateBookshelf';
+import { ApiError, type AdminBook, type BookCategory, type BookDeletionInput, type BookGroup } from '@/services/privateBookshelf';
+import { useAdminDraft } from './AdminDraft';
 import { bookExtensions } from '@/services/privateBookshelf/bookImports';
 import { ShelfBookCover, type ShelfCoverLoader } from './ShelfBookCover';
 import { AdminEmpty, AdminStatus, AdminTitle, ConfirmAction, matchesSearch, type AdminMutation } from './AdminUi';
@@ -481,6 +482,18 @@ type DetailProps = {
   access: ReactNode;
 };
 
+function metadataValues(book: BookFields | AdminBook) {
+  return { title: book.title, author: book.author, category: book.category_id ?? '', language: book.language,
+    age: book.age_min?.toString() ?? '', tags: book.tags?.join('，') ?? '', summary: book.summary.replace(/\r\n?/g, '\n') };
+}
+
+async function sameCover(a: Blob, b: File) {
+  if (a.size !== b.size) return false;
+  const [current, selected] = await Promise.all([a.arrayBuffer(), b.arrayBuffer()]);
+  const bytes = new Uint8Array(selected);
+  return new Uint8Array(current).every((byte, i) => byte === bytes[i]);
+}
+
 function BookMetadata({ book, categories, busy, mutate, update, covers }: DetailProps) {
   const [cover, setCover] = useState<File | 'remove'>();
   const [image, setImage] = useState('');
@@ -507,34 +520,85 @@ function BookMetadata({ book, categories, busy, mutate, update, covers }: Detail
     return () => { controller.abort(); if (url) URL.revokeObjectURL(url); };
   }, [book.id, book.has_cover, cover, load, reload]);
 
+  const [baseline, setBaseline] = useState(() => metadataValues(book));
   const [dirty, setDirty] = useState(false);
   const [reset, setReset] = useState(0);
-  return <form className='pbs-admin-stack' aria-label='编辑书籍资料' aria-busy={saving} onChange={() => setDirty(true)} onSubmit={async (event) => {
+  const [checkRequired, setCheckRequired] = useState(false);
+  const [status, setStatus] = useState('');
+  const draft = useAdminDraft(dirty || !!cover, '#books', dirty
+    ? `将放弃《${baseline.title}》未保存的资料${cover ? '和封面修改' : ''}。已保存的内容不会撤销。`
+    : `只放弃《${baseline.title}》的封面草稿。已保存的资料和已送达的封面操作不会撤销。`, saving);
+  const feedback = useRef<HTMLParagraphElement>(null);
+  useLayoutEffect(() => {
+    if (error && !saving) {
+      feedback.current?.focus({ preventScroll: true });
+      feedback.current?.scrollIntoView?.({ block: 'nearest' });
+    }
+  }, [error, saving]);
+  function stageCover(next?: File | 'remove') {
+    setCover(next); setCheckRequired(false); setStatus(''); setError('');
+  }
+  async function checkCover() {
+    if (!cover || pending.current || busy) return;
+    pending.current = true;
+    setSaving(true);
+    try {
+      let matches = false;
+      // The check is read-only. Refresh the admin book snapshot too, including has_cover.
+      const read = await mutate(async () => {
+        let current: Blob | undefined;
+        try { current = await load(book.id, new AbortController().signal); }
+        catch (failure) { if (!(failure instanceof ApiError && failure.status === 404)) throw failure; }
+        matches = cover === 'remove' ? !current : !!current && await sameCover(current, cover);
+      }, '');
+      if (!read) { setError('无法核对封面，未重复提交。请重新核对。'); return; }
+      setCheckRequired(false);
+      if (matches) {
+        stageCover(); setReload(n => n + 1);
+        setStatus(cover === 'remove' ? '核对时未读取到封面，请以刷新后的书库为准。' : '已核对，当前封面与所选图片一致。');
+      } else setError('当前封面与草稿不同。请确认后再保存，或放弃封面草稿。');
+    } finally { pending.current = false; setSaving(false); }
+  }
+  return <form className='pbs-admin-stack' aria-label='编辑书籍资料' aria-busy={saving} onChange={(event) => {
+    const values = new FormData(event.currentTarget);
+    setDirty(Object.entries(baseline).some(([name, value]) => values.get(name) !== value));
+    setStatus('');
+  }} onSubmit={async (event) => {
     event.preventDefault();
-    if (busy || pending.current) return;
+    if (busy || pending.current || checkRequired || (!dirty && !cover)) return;
     const fields = new FormData(event.currentTarget);
     const text = (name: string) => String(fields.get(name) ?? '').trim();
     if (!text('title')) { setError('请输入书名。'); return; }
     pending.current = true;
     setSaving(true);
     setError('');
-    let metadataSaved = false;
+    setStatus('');
     try {
-      const saved = await mutate(async () => {
-        await update(book.id, {
+      if (dirty) {
+        const input = {
           title: text('title'), author: text('author'), age_min: text('age') === '' ? null : Number(text('age')),
           category_id: text('category') || null, language: text('language'), summary: text('summary'),
           tags: [...new Set(text('tags').split(/[,，\n]/u).map((tag) => tag.trim()).filter(Boolean))],
-        });
-        metadataSaved = true;
-        if (cover === 'remove') await covers.remove(book.id);
-        else if (cover) await covers.upload(book.id, cover);
-      }, '书籍资料已保存。');
-      if (saved) {
-        setCover(undefined);
-        setDirty(false);
-        if (cover) setReload((n) => n + 1);
-      } else setError(metadataSaved ? '资料已保存，封面未确认保存，请核对后重试。' : '资料未保存，修改已保留，可重试。');
+        };
+        if (!await mutate(() => update(book.id, input), '书籍资料已保存。')) {
+          setError('资料未确认保存，修改已保留。请先核对书库再重试。'); return;
+        }
+        const saved = metadataValues(input);
+        for (const [name, value] of Object.entries(saved)) {
+          const field = event.target instanceof HTMLFormElement ? event.target.elements.namedItem(name) : null;
+          if (field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement || field instanceof HTMLSelectElement) field.value = value;
+        }
+        setBaseline(saved); setDirty(false);
+      }
+      if (cover) {
+        const saved = await mutate(() => cover === 'remove' ? covers.remove(book.id) : covers.upload(book.id, cover), '封面已保存。');
+        if (!saved) {
+          setCheckRequired(true);
+          setError(`${dirty ? '资料已保存，' : ''}封面未确认保存，请先核对。`); return;
+        }
+        stageCover(); setReload(n => n + 1);
+      }
+      setStatus(cover && dirty ? '资料和封面已保存。' : cover ? '封面修改已完成。' : '资料保存成功。');
     } finally {
       pending.current = false;
       setSaving(false);
@@ -542,9 +606,9 @@ function BookMetadata({ book, categories, busy, mutate, update, covers }: Detail
   }}>
     <fieldset disabled={busy || saving} className='pbs-admin-stack'>
       <div key={reset} className='pbs-admin-panel pbs-admin-stack'>
-        <label className='pbs-admin-field'>书名<Input name='title' required maxLength={300} defaultValue={book.title} /></label>
-        <label className='pbs-admin-field'>作者<Input name='author' maxLength={300} defaultValue={book.author} /></label>
-        <label className='pbs-admin-field'>分类<Select name='category' aria-label='分类' defaultValue={book.category_id ?? ''}>
+        <label className='pbs-admin-field'>书名<Input name='title' required maxLength={300} defaultValue={baseline.title} /></label>
+        <label className='pbs-admin-field'>作者<Input name='author' maxLength={300} defaultValue={baseline.author} /></label>
+        <label className='pbs-admin-field'>分类<Select name='category' aria-label='分类' defaultValue={baseline.category}>
           <option value=''>未分类</option>
           {categories.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
         </Select></label>
@@ -552,7 +616,7 @@ function BookMetadata({ book, categories, busy, mutate, update, covers }: Detail
           <div className='pbs-admin-actions'>
             {image && <figure className='pbs-admin-cover'><img src={image} alt={cover ? '待上传封面' : '当前封面'} /></figure>}
             <label className='pbs-admin-field'>选择封面图片
-              <Input type='file' accept='image/png,image/jpeg,image/webp' onChange={(event) => {
+              <Input type='file' disabled={checkRequired} accept='image/png,image/jpeg,image/webp' onChange={(event) => {
                 const next = event.target.files?.[0];
                 event.target.value = '';
                 if (!next) return;
@@ -560,28 +624,30 @@ function BookMetadata({ book, categories, busy, mutate, update, covers }: Detail
                   setError('请选择非空的 PNG、JPEG 或 WebP 图片，大小不超过 2 MiB。');
                   return;
                 }
-                setError('');
-                setCover(next);
+                stageCover(next);
               }} />
             </label>
-            {book.has_cover && !cover && <Button className='pbs-admin-button danger' onClick={() => setCover('remove')}>移除封面</Button>}
-            {cover && <Button className='pbs-admin-button' onClick={() => setCover(undefined)}>撤销封面修改</Button>}
+            {book.has_cover && !cover && <Button className='pbs-admin-button danger' onClick={() => stageCover('remove')}>移除封面</Button>}
+            {cover && <Button className='pbs-admin-button' onClick={() => stageCover()}>{checkRequired ? '放弃封面草稿' : '撤销封面修改'}</Button>}
           </div>
           <div className='pbs-admin-form-grid'>
-            <label className='pbs-admin-field'>语言<Input name='language' maxLength={40} defaultValue={book.language} placeholder='例如 zh-CN' /></label>
-            <label className='pbs-admin-field'>最低适龄<Input name='age' type='number' min={0} max={120} defaultValue={book.age_min ?? ''} placeholder='留空表示未标注' /></label>
+            <label className='pbs-admin-field'>语言<Input name='language' maxLength={40} defaultValue={baseline.language} placeholder='例如 zh-CN' /></label>
+            <label className='pbs-admin-field'>最低适龄<Input name='age' type='number' min={0} max={120} defaultValue={baseline.age} placeholder='留空表示未标注' /></label>
           </div>
-          <label className='pbs-admin-field'>标签<Input name='tags' defaultValue={book.tags?.join('，') ?? ''} placeholder='用逗号分隔' /></label>
-          <label className='pbs-admin-field'>简介<Textarea name='summary' maxLength={5000} defaultValue={book.summary} /></label>
+          <label className='pbs-admin-field'>标签<Input name='tags' defaultValue={baseline.tags} placeholder='用逗号分隔' /></label>
+          <label className='pbs-admin-field'>简介<Textarea name='summary' maxLength={5000} defaultValue={baseline.summary} /></label>
         </LibraryOptions>
       </div>
-      {cover && <p role='status'>{cover === 'remove' ? '保存资料时将移除当前封面。' : '保存资料时将一并上传所选封面。'}</p>}
-      {error && <p role='alert' className='pbs-admin-message error'>{error}</p>}
-      <Button className='pbs-admin-button primary' type='submit'>{saving ? '正在保存资料…' : '保存资料'}</Button>
+      {cover && !checkRequired && <p role='status'>{cover === 'remove' ? '保存资料时将移除当前封面。' : '保存资料时将一并上传所选封面。'}</p>}
+      {status && <p role='status'>{status}</p>}
+      {error && <p ref={feedback} tabIndex={-1} role='alert' className='pbs-admin-message error'>{error}</p>}
+      {checkRequired && <Button type='button' className='pbs-admin-button' onClick={checkCover}>{saving ? '正在核对…' : '核对当前封面'}</Button>}
+      <Button className='pbs-admin-button primary' type='submit' disabled={checkRequired || (!dirty && !cover)}>{saving && !checkRequired ? '正在保存资料…' : '保存资料'}</Button>
       {(dirty || cover) && <Button type='button' className='library-subtle' onClick={() => {
-        setCover(undefined); setError(''); setDirty(false); setReset((value) => value + 1);
+        stageCover(); setDirty(false); setReset((value) => value + 1);
       }}>放弃草稿</Button>}
     </fieldset>
+    {draft.dialog}
   </form>;
 }
 

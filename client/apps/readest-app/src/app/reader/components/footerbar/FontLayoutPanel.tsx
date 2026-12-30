@@ -146,7 +146,9 @@ export const FontLayoutPanel: React.FC<FontLayoutPanelProps> = ({
     <>
       <div className={clsx('flex w-full items-center justify-between gap-x-6', isPrivateReader && styles['spacing'])}>
         <Slider
-          label={_('Page Margin')}
+          label={isPrivateReader ? '页边距' : _('Page Margin')}
+          showLabel={isPrivateReader}
+          formatValue={isPrivateReader ? value => `${Math.round(value * MARGIN_CONSTANTS.MAX_MARGIN_PX / 100)} px` : undefined}
           initialValue={getMarginProgressValue(
             viewSettings?.marginTopPx ?? 44,
             viewSettings?.gapPercent ?? 5,
@@ -158,7 +160,9 @@ export const FontLayoutPanel: React.FC<FontLayoutPanelProps> = ({
           onChange={handleMarginChange}
         />
         <Slider
-          label={_('Line Spacing')}
+          label={isPrivateReader ? '行距' : _('Line Spacing')}
+          showLabel={isPrivateReader}
+          formatValue={isPrivateReader ? value => String(value / LINE_HEIGHT_LIMITS.MULTIPLIER) : undefined}
           initialValue={(viewSettings?.lineHeight ?? 1.6) * LINE_HEIGHT_LIMITS.MULTIPLIER}
           bubbleElement={<RxLineHeight size={marginIconSize} />}
           minLabel={_('Small')}

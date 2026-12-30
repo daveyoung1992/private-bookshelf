@@ -286,7 +286,7 @@ try {
   await stock.getByRole('button', { name: '暂停库存', exact: true }).waitFor();
 
   // Explicitly stock the second chapter for the later handover and cache-reuse checks.
-  await stock.getByRole('link', { name: '范围补齐', exact: true }).click();
+  await stock.getByRole('link', { name: '补齐章节音频', exact: true }).click();
   assert.equal(await admin.getByRole('combobox', { name: '选择书籍', exact: true }).inputValue(), importedBook.id);
   await button('连续章节').click();
   await admin.getByRole('button', { name: /^选择起始章节/ }).click();
@@ -310,7 +310,7 @@ try {
   const history = admin.getByRole('region', { name: '任务记录', exact: true });
   const fillTask = history.getByRole('link').and(history.locator(`a[href^="#tasks/detail/${encodeURIComponent(`audio:${fillJob.id}`)}?"]`));
   await fillTask.click();
-  await admin.getByRole('heading', { name: '范围补齐', level: 1, exact: true }).waitFor();
+  await admin.getByRole('heading', { name: '补齐章节音频', level: 1, exact: true }).waitFor();
   await admin.getByRole('region', { name: '任务详情' }).getByText('已完成', { exact: true }).waitFor();
   await openStock();
   assert.deepEqual(calls.filter(({ path }) => path === '/backup/api/synthesis').map(({ text }) => text),

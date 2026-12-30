@@ -116,6 +116,12 @@ test('real Reader clocks reach the admin reports and an isolated stall opens in 
   await go('今日播放体验', '体验总览');
   await admin.getByText('首声 P95', { exact: true }).first().waitFor();
   await admin.getByText(/首声样本 [1-9]\d* 个/u).waitFor();
+  await admin.setViewportSize({ width: 320, height: 568 });
+  await admin.getByRole('button', { name: '跳至趋势' }).click();
+  assert.equal(await admin.evaluate(() => document.activeElement.id), 'quality-daily');
+  await admin.getByRole('button', { name: '回到筛选' }).last().click();
+  assert.equal(await admin.evaluate(() => document.activeElement.id), 'quality-filters');
+  await admin.setViewportSize({ width: 1150, height: 740 });
   await backToLogs();
   await go('实时播放');
   const live = admin.getByRole('region', { name: '实时播放会话' });
@@ -123,6 +129,7 @@ test('real Reader clocks reach the admin reports and an isolated stall opens in 
   await playing.getByRole('heading', { name: `${f.readerName} · ${f.book.title}`, exact: true }).waitFor();
   await playing.getByText('正在播放', { exact: true }).waitFor();
   await backToLogs();
+  await admin.setViewportSize({ width: 320, height: 568 });
   await go('收听记录');
   const filters = admin.getByRole('region', { name: '筛选播放体验' });
   await filters.getByLabel('读者').selectOption({ label: f.readerName });
@@ -149,6 +156,10 @@ test('real Reader clocks reach the admin reports and an isolated stall opens in 
   await records.getByRole('link', { name: `${f.readerName} · ${f.book.title}`, exact: true }).and(sessionHref(id)).waitFor();
   assert.equal(await filters.getByLabel('书籍').inputValue(), f.book.id);
   assert.equal(await filters.getByLabel('读者').inputValue(), f.owner.id);
+  await admin.waitForFunction(id => document.activeElement.getAttribute('href')?.includes('/sessions/' + id), readerSessionId);
+  await admin.keyboard.press('Tab');
+  assert.ok(await admin.evaluate(() => document.querySelector('main').scrollTop > 0));
+  await admin.setViewportSize({ width: 1150, height: 740 });
   await backToLogs();
   await go('卡顿诊断');
   await filters.getByLabel('卡顿阶段').selectOption('stall');

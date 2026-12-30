@@ -1,4 +1,4 @@
-button.change.change { color: var(--accent); margin-left: auto; font-size: 14px; flex-shrink: 0; max-width: 44%; overflow-wrap: anywhere; padding-inline: 6px; }
+button.change.change { min-height: 44px; min-width: 44px; color: var(--accent); margin-left: auto; font-size: 14px; flex-shrink: 0; max-width: 44%; overflow-wrap: anywhere; padding-inline: 6px; }
 .overlay { position: fixed; inset: 0; z-index: 1100; background: #081a194d; display: grid; align-items: end; justify-items: center; }
 .panel { display: flex; flex-direction: column; width: min(100%, 36rem); height: min(86dvh, 48rem); max-height: 100%; overflow: auto; padding: 16px 16px max(14px,env(safe-area-inset-bottom)); border-radius: 24px 24px 0 0; background: var(--surface); color: var(--ink); }
 .panel :is(header,footer) { display: flex; align-items: center; justify-content: space-between; gap: 10px; }

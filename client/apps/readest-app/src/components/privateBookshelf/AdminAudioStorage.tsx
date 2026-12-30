@@ -1,11 +1,11 @@
 import { Button, Checkbox, Field, Input, Label } from '@headlessui/react';
-import { useCallback, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { LuCheck } from 'react-icons/lu';
-import type { AdminBook, AudioChapterVersion, PrivateBookshelfApi } from '@/services/privateBookshelf';
-import type { AudioStorageCandidate, AudioWatermarks } from '@/services/privateBookshelf/audioStorageAdmin';
-import { useAiMutation, useAiRead } from './AdminAiState';
+import { ApiError, type AdminBook, type AudioChapterVersion, type PrivateBookshelfApi } from '@/services/privateBookshelf';
+import type { AudioSelectionPreview, AudioStorageCandidate, AudioWatermarks } from '@/services/privateBookshelf/audioStorageAdmin';
+import { aiError, useAiMutation, useAiRead } from './AdminAiState';
 import { AudioFeedback, audioBytes, audioChapterKey, chapterHref, TaskRows, useTaskMobile } from './AdminAudioUi';
-import { AdminEmpty, AdminStatus, AdminTitle, useAdminPage } from './AdminUi';
+import { AdminEmpty, AdminStatus, AdminTitle, ConfirmAction, useAdminPage } from './AdminUi';
 import { RecordFacts, RecordLink, RecordPage } from './AdminRecordUi';
 
 type Storage = Awaited<ReturnType<PrivateBookshelfApi['adminAudioStorage']>>;
@@ -50,6 +50,15 @@ function subscribe(onChange: () => void) {
   return () => window.removeEventListener('hashchange', onChange);
 }
 
+function recordingLabel(chapter: StorageRow, book?: AdminBook) {
+  const historical = book?.content_version != null && book.content_version !== chapter.content_version;
+  const title = historical ? '原正文录音（章名不可用）' : chapter.chapter_title?.trim() || '章节标题不可用';
+  // For manually edited books the server may resolve the same position to a new title.
+  const current = !historical && book?.format === null && chapter.chapter_title?.trim();
+  return { title, name: `${book?.title ?? '书籍已不可用'} · ${current ? '当前目录「' + title + '」' : title}`,
+    link: !!book && !historical && !!chapter.chapter_title?.trim() };
+}
+
 function StorageChapterList({ api, rows, books, label, selection }: {
   api: PrivateBookshelfApi; rows: StorageRow[]; books: AdminBook[]; label: string; selection?: Selection;
 }) {
@@ -63,7 +72,7 @@ function StorageChapterList({ api, rows, books, label, selection }: {
   });
   const [count, setCount] = useState(position.count);
   const { pageRows, pagination } = useAdminPage(rows, label);
-  const bookNames = new Map(books.map(({ id, title }) => [id, title]));
+  const byId = new Map(books.map(book => [book.id, book]));
   const more = useCallback(() => setCount((current) => {
     const next = Math.min(rows.length, current + PAGE_BATCH);
     position.count = next;
@@ -71,9 +80,7 @@ function StorageChapterList({ api, rows, books, label, selection }: {
   }), [rows.length, position]);
 
   function render(chapter: StorageRow) {
-    const book = bookNames.get(chapter.book_id);
-    const title = chapter.chapter_title?.trim() || '章节标题不可用';
-    const name = `${book ?? '书籍已不可用'} · ${title}`;
+    const { title, name, link } = recordingLabel(chapter, byId.get(chapter.book_id));
     const summary = [chapter.reason && reasons[chapter.reason], chapter.bytes != null && audioBytes(chapter.bytes)].filter(Boolean).join(' · ');
     const id = chapter.recording_id;
     const checked = !!id && !!selection?.ids.has(id);
@@ -81,11 +88,11 @@ function StorageChapterList({ api, rows, books, label, selection }: {
       {selection && id && <Checkbox aria-label={`选择回收 ${name}`} checked={checked}
         disabled={selection.disabled || (!checked && selection.ids.size >= selection.limit)}
         onChange={(next) => selection.set(id, next)}
-        className='flex h-8 w-8 shrink-0 items-center justify-center rounded border border-[var(--admin-control)] data-[checked]:bg-[var(--admin-primary)] data-[checked]:text-white data-[disabled]:opacity-50'>
+        className='flex h-11 w-11 shrink-0 items-center justify-center rounded border border-[var(--admin-control)] data-[checked]:bg-[var(--admin-primary)] data-[checked]:text-white data-[disabled]:opacity-50'>
         {checked && <LuCheck aria-hidden='true' />}
       </Checkbox>}
       <div className='min-w-0 flex-1'>
-        {book ? <RecordLink href={chapterHref(chapter.book_id, chapter.chapter_ordinal)} title={name} label={title} summary={summary} />
+        {link ? <RecordLink href={chapterHref(chapter.book_id, chapter.chapter_ordinal)} title={name} label={title} summary={summary} />
           : <div style={{ padding: '12px 0', borderBottom: '1px solid var(--admin-line)' }}>
             <strong>{name}</strong><p className='pbs-admin-caption'>{summary}</p>
           </div>}
@@ -176,36 +183,171 @@ function StoragePolicy({ data, disabled, save }: { data: Storage; disabled: bool
   </section>;
 }
 
-function StorageContent({ api, books, section }: { api: PrivateBookshelfApi; books: AdminBook[]; section: StorageSection }) {
-  const load = useCallback(() => api.adminAudioStorage({ selection: section === 'reclaim' }), [api, section]);
-  const { data, error, loading, refresh } = useAiRead(load, '暂时无法读取共享音频存储。');
-  const mutation = useAiMutation();
-  const [result, setResult] = useState<CleanupResult>();
+type Cleanup = (intent: 'policy' | AudioSelectionPreview) => Promise<boolean>;
+type Outcome = { result: CleanupResult; estimate?: number } | { error: string };
+const consequence = '保留正文、分析和仍被引用的文件。回收后无法直接撤销，再次收听可能需要重新合成并消耗用量。';
+const previewId = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i;
+
+// The parent keys this control by the selection. Even A → B → A must obtain a fresh preview.
+function SelectionPreview({ api, ids, disabled, execute, busy }: {
+  api: PrivateBookshelfApi; ids: Set<string>; disabled: boolean; execute: Cleanup; busy: boolean;
+}) {
+  const [preview, setPreview] = useState<AudioSelectionPreview>();
+  const [error, setError] = useState('');
+  const [attempt, retry] = useState(0);
+  const expired = '预览已过期，请重新预览并核对。';
+  useEffect(() => {
+    if (!ids.size) return;
+    let stale = false;
+    let expiry: number | undefined;
+    const timer = window.setTimeout(async () => {
+      try {
+        const next = await api.adminPreviewAudioCleanup([...ids]);
+        if (stale) return;
+        if (!previewId.test(next?.preview_id) || !Number.isSafeInteger(next.expires_at) ||
+            !Number.isSafeInteger(next.reclaimable_bytes) || next.reclaimable_bytes < 0) {
+          setError('预览无效，请重新预览。');
+          return;
+        }
+        const remaining = next.expires_at - Date.now();
+        if (remaining <= 0) return setError(expired);
+        setPreview(next);
+        expiry = window.setTimeout(() => setError(expired), remaining);
+      } catch (reason) {
+        if (!stale) setError(`预览失败。${reason instanceof ApiError && reason.status === 409
+          ? '录音或保护状态已变化，请刷新库存后核对。' : aiError(reason, '请检查连接后重新预览。')}`);
+      }
+    }, 150);
+    return () => { stale = true; window.clearTimeout(timer); window.clearTimeout(expiry); };
+  }, [api, ids, attempt]);
+  return <>
+    {error ? <div className='pbs-admin-actions'>
+      <p className='pbs-admin-message error' role='alert'>{error}</p>
+      <Button className='pbs-admin-button' disabled={disabled} onClick={() => { setError(''); setPreview(undefined); retry(n => n + 1); }}>重新预览</Button>
+    </div> : <p className='pbs-admin-message' role='status'>已选择 {ids.size} 章录音 · {!ids.size ? '请勾选录音' : preview
+      ? `预计释放 ${audioBytes(preview.reclaimable_bytes)}，预览有效至 ${new Date(preview.expires_at).toLocaleTimeString('zh-CN')}`
+      : '正在更新预估…'}</p>}
+    <p>{consequence}</p>
+    <Button className='pbs-admin-button danger' disabled={disabled || !ids.size || !preview || !!error} onClick={() => {
+      if (!ids.size || !preview || error || disabled) return;
+      if (preview.expires_at <= Date.now()) return setError(expired);
+      void execute(preview);
+    }}>{busy ? '正在执行回收…' : `确认回收所选 ${ids.size} 章录音`}</Button>
+  </>;
+}
+
+function ReclaimControls({ api, data, books, disabled, execute, busy }: {
+  api: PrivateBookshelfApi; data: Storage; books: AdminBook[]; disabled: boolean; execute: Cleanup; busy: boolean;
+}) {
   const [selected, setSelected] = useState<Set<string>>(() => new Set());
-  const disabled = loading || mutation.busy || !!error;
-  const selectionLimit = data?.selection_limit ?? 100;
-  const selection: Selection | undefined = section === 'reclaim' && data ? {
-    ids: selected, limit: selectionLimit, disabled,
-    set: (id, checked) => setSelected((current) => {
+  const [policy, setPolicy] = useState(false);
+  const limit = data.selection_limit;
+  const candidates: Candidate[] = data.candidates;
+  const ids = new Set(candidates.map(row => row.recording_id));
+  const valid = Number.isSafeInteger(limit) && limit > 0 && ids.size === candidates.length && [...ids].every(Boolean);
+  const byId = new Map(books.map(book => [book.id, book]));
+  const chosen = candidates.filter(row => selected.has(row.recording_id));
+  const selection: Selection = {
+    ids: selected, limit, disabled: disabled || !valid,
+    set: (id, checked) => setSelected(current => {
+      if (!ids.has(id) || (checked && current.size >= limit)) return current;
       const next = new Set(current);
       if (checked) next.add(id); else next.delete(id);
       return next;
     }),
-  } : undefined;
+  };
+  return <>
+    <section className='pbs-admin-panel pbs-admin-stack' aria-label='指定回收'>
+      <h2>指定回收</h2>
+      <p>只回收勾选的录音。已排除 {data.protected.length} 条受保护的录音。列表中的文件大小不代表可释放空间。</p>
+      {candidates.length ? <>
+        <div className='pbs-admin-actions'>
+          <Button className='pbs-admin-button' disabled={selection.disabled || candidates.length > limit || selected.size === ids.size} onClick={() => setSelected(ids)}>全选</Button>
+          <Button className='pbs-admin-button' disabled={disabled || !selected.size} onClick={() => setSelected(new Set())}>清空选择</Button>
+          <span>已选 {selected.size} / {candidates.length}</span>
+        </div>
+        {candidates.length > limit && <small>候选过多，请手动选择，每次最多 {limit} 章录音。</small>}
+        <StorageChapterList api={api} label='回收候选章节' rows={candidates} books={books} selection={selection} />
+      </> : <AdminEmpty>当前没有回收候选。</AdminEmpty>}
+      {!!chosen.length && <details open={chosen.length <= 3}>
+        <summary>核对所选录音（{chosen.length}）</summary>
+        <ul>{chosen.map(row => <li key={row.recording_id}>{recordingLabel(row, byId.get(row.book_id)).name} · {audioBytes(row.bytes)}</li>)}</ul>
+        {chosen.some(row => byId.get(row.book_id)?.format === null) && <small>手动替换过正文时，当前目录的章名可能与录音时不同。</small>}
+      </details>}
+      {valid && selected.size <= limit && chosen.length === selected.size
+        ? <SelectionPreview key={JSON.stringify([...selected])} api={api} ids={selected} disabled={disabled} execute={execute} busy={busy && !policy} />
+        : <p role='alert'>无法核实选择范围或数量上限，请刷新库存。</p>}
+    </section>
+    <section className='pbs-admin-panel pbs-admin-stack' aria-label='策略回收'>
+      <h2>策略回收</h2>
+      <p>按空间水位和保护策略回收冷书及已离开收听窗口的录音，并清理无引用文件。不使用上方勾选。</p>
+      <small>当前空间目标 {audioBytes(data.target_bytes)} · 无引用文件 {audioBytes(data.usage.orphan_bytes)}</small>
+      <ConfirmAction key={selected.size} label='按策略回收' confirm={busy && policy ? '正在按策略回收…' : '确认按策略回收'}
+        disabled={disabled || (!candidates.length && !data.usage.orphan_bytes)} onConfirm={() => { setPolicy(true); return execute('policy'); }}>
+        按执行时的策略和库存重新计算，可能回收未勾选的录音，也可能无需回收。{consequence}
+      </ConfirmAction>
+    </section>
+  </>;
+}
+
+function CleanupOutcome({ outcome, api, books, disabled, close }: {
+  outcome: Outcome; api: PrivateBookshelfApi; books: AdminBook[]; disabled: boolean; close: () => void;
+}) {
+  const panel = useRef<HTMLElement>(null);
+  useEffect(() => {
+    panel.current?.focus({ preventScroll: true });
+    panel.current?.scrollIntoView?.({ block: 'start' });
+  }, []);
+  return <section ref={panel} tabIndex={-1} className='pbs-admin-panel pbs-admin-stack' aria-label='回收结果'>
+    <h2>回收结果</h2>
+    {'error' in outcome ? <p className='pbs-admin-message error' role='alert'>{outcome.error}</p> : <>
+      <p role='status'>实际释放 {audioBytes(outcome.result.reclaimed_bytes)} · 已回收 {outcome.result.reclaimed.length} 章录音 · 距当次目标还差 {audioBytes(outcome.result.remaining_target_bytes)}</p>
+      {outcome.estimate !== undefined && outcome.estimate !== outcome.result.reclaimed_bytes &&
+        <p>与预估的 {audioBytes(outcome.estimate)} 有差异，以上为实际释放量。</p>}
+      {!!outcome.result.reclaimed.length && <details open={outcome.result.reclaimed.length <= 6}><summary>查看已回收章节</summary>
+        <StorageChapterList api={api} label='已回收章节' rows={outcome.result.reclaimed} books={books} />
+      </details>}
+    </>}
+    <Button className='pbs-admin-button' disabled={disabled} onClick={close}>查看最新库存</Button>
+  </section>;
+}
+
+function StorageContent({ api, books, section }: { api: PrivateBookshelfApi; books: AdminBook[]; section: StorageSection }) {
+  const load = useCallback(async (signal: AbortSignal) => ({ api, report: await api.adminAudioStorage({ selection: section === 'reclaim', signal }) }), [api, section]);
+  const { data: loaded, error, loading, refresh } = useAiRead(load, '暂时无法读取共享音频存储。');
+  const data = loaded?.api === api ? loaded.report : undefined;
+  const mutation = useAiMutation();
+  const [receipt, setReceipt] = useState<{ api: PrivateBookshelfApi; outcome: Outcome }>();
+  const [revision, resetSelection] = useState(0);
+  const disabled = loading || mutation.busy || !!error;
+  const execute: Cleanup = intent => mutation.run(async () => {
+    try {
+      const result = intent === 'policy' ? await api.adminAudioCleanup() : await api.adminAudioCleanup(intent.preview_id);
+      if (!Array.isArray(result.reclaimed) || !Number.isSafeInteger(result.reclaimed_bytes) ||
+          !Number.isSafeInteger(result.remaining_target_bytes)) throw new Error('unexpected cleanup receipt');
+      setReceipt({ api, outcome: { result, estimate: intent === 'policy' ? undefined : intent.reclaimable_bytes } });
+    } catch (reason) {
+      const error = !(reason instanceof ApiError) || reason.status >= 500 || reason.status === 408
+        ? '回收结果未知，请核对最新库存，不要重复提交。'
+        : reason.status === 409 ? '预览已失效，录音或保护状态已变化。请重新选择并预览。' : aiError(reason, '回收失败，请核对最新库存。');
+      setReceipt({ api, outcome: { error } });
+    }
+    await refresh();
+  }, '');
   const savePolicy = (policy: AudioWatermarks) => void mutation.run(async () => {
     await api.adminSaveAudioWatermarks(policy);
     await refresh();
   }, '空间水位已保存。');
   const chapterSizes = new Map(data?.usage.chapters.map((chapter) => [audioChapterKey(chapter), chapter.bytes]));
-  const canReclaim = !!data && (data.candidates.length > 0 || data.usage.orphan_bytes > 0);
+  const outcome = receipt?.api === api ? receipt.outcome : undefined;
 
   return <RecordPage>
     <AdminTitle title={titles[section]} actions={<>
       {section !== 'overview' && <a className='pbs-admin-button' href='#storage'>返回存储空间</a>}
-      <button type='button' className='pbs-admin-button' disabled={loading || mutation.busy} onClick={() => void refresh()}>刷新</button>
+      <button type='button' className='pbs-admin-button' disabled={loading || mutation.busy} onClick={() => { resetSelection(n => n + 1); void refresh(); }}>刷新</button>
     </>} />
     {(loading || mutation.error || error) && <AudioFeedback loading={loading} error={mutation.error || error} />}
-    {mutation.busy && <p role='status'>正在执行回收…</p>}
+    {mutation.busy && !outcome && <p role='status' className={section === 'policy' ? undefined : 'sr-only'}>{section === 'policy' ? '正在保存水位…' : '正在执行回收…'}</p>}
     {data && section === 'overview' && <StorageOverview data={data} disabled={disabled} />}
     {data && section === 'protect' && <section className='pbs-admin-panel pbs-admin-stack'>
       {data.protected.length ? <StorageChapterList api={api} label='受保护的章节' books={books}
@@ -214,31 +356,9 @@ function StorageContent({ api, books, section }: { api: PrivateBookshelfApi; boo
       <small>当前播放、回退、补货、暂存和传输保护由服务端决定。</small>
     </section>}
     {data && section === 'policy' && <StoragePolicy data={data} disabled={disabled} save={savePolicy} />}
-    {section === 'reclaim' && <>
-      {result && <section className='pbs-admin-panel pbs-admin-stack' aria-label='回收结果'>
-        <h2>回收结果</h2>
-        <p role='status'>实际释放 {audioBytes(result.reclaimed_bytes)} · 已回收 {result.reclaimed.length} 章录音 · 距当次目标还差 {audioBytes(result.remaining_target_bytes)}</p>
-        {!!result.reclaimed.length && <details><summary>查看已回收章节</summary>
-          <StorageChapterList api={api} label='已回收章节' rows={result.reclaimed} books={books} />
-        </details>}
-      </section>}
-      {data && <section className='pbs-admin-panel pbs-admin-stack'>
-        <p>回收冷书及已离开的章节音频，回听时按需补齐。正文和分析保留。</p>
-        {data.candidates.length ? <StorageChapterList api={api} label='回收候选章节' rows={data.candidates} books={books} selection={selection} />
-          : !data.usage.orphan_bytes && <AdminEmpty>当前没有回收候选。</AdminEmpty>}
-        {data.usage.orphan_bytes > 0 && <p>无引用文件预计可释放 {audioBytes(data.usage.orphan_bytes)}。</p>}
-        <div className='pbs-admin-message'>候选 {data.candidates.length} 章录音 · 已选择 {selected.size} 章 · 预计释放 {audioBytes(data.reclaimable_bytes)}</div>
-        <small>已排除 {data.protected.length} 条受保护的章节音频。执行时服务端会重新核对活跃播放、引用、预览有效期和回收事实。</small>
-        <button type='button' className='pbs-admin-button danger' style={{ width: '100%',
-          background: 'var(--admin-red)', color: 'var(--admin-paper)', borderColor: 'var(--admin-red)' }} disabled={disabled || !canReclaim}
-          onClick={() => void mutation.run(async () => {
-            const preview = selected.size ? await api.adminPreviewAudioCleanup([...selected]) : undefined;
-            setResult(await api.adminAudioCleanup(preview?.preview_id));
-            setSelected(new Set());
-            await refresh();
-          }, '')}>确认回收{selected.size ? `已选择的 ${selected.size} 章` : '预览中的候选'}</button>
-      </section>}
-    </>}
+    {section === 'reclaim' && (outcome
+      ? <CleanupOutcome outcome={outcome} api={api} books={books} disabled={disabled} close={() => setReceipt(undefined)} />
+      : data && <ReclaimControls key={revision} api={api} data={data} books={books} disabled={disabled} busy={mutation.busy} execute={execute} />)}
   </RecordPage>;
 }
 

@@ -290,6 +290,43 @@ test('reports initial read errors separately from empty results and recovers a r
   expect(await screen.findByText('没有符合条件的书籍。')).toBeTruthy();
 });
 
+test.each([
+  ['书名', book.title, '新名'], ['作者', book.author, '新作者'], ['分类', 'fiction', ''],
+  ['最低适龄', '12', ''], ['标签', '冒险', '成长'], ['语言', book.language, 'en'], ['简介', book.summary, '长简介'.repeat(1500)],
+])('12 guards only outstanding edits to %s across navigation', async (name, original, draft) => {
+  window.history.replaceState(null, '', `${base}/info/edit`);
+  const initial = props();
+  render(<BookDetail {...initial} />);
+  fireEvent.click(button('封面与其他资料'));
+  fill(name, draft);
+  fireEvent.click(screen.getByRole('link', { name: '返回书库' }));
+  fireEvent.click(await screen.findByRole('button', { name: '继续编辑' }));
+  expect(screen.getByLabelText(name)).toHaveProperty('value', draft);
+  expect(location.hash).toBe(`${base}/info/edit`);
+  fill(name, original);
+  expect(screen.queryByRole('button', { name: '放弃草稿' })).toBeNull();
+  fill(name, draft);
+  fireEvent.click(screen.getByRole('link', { name: '返回书库' }));
+  fireEvent.click(button('放弃修改'));
+  await waitFor(() => expect(location.hash).toBe('#books'));
+  expect(initial.update).not.toHaveBeenCalled();
+});
+
+test('12 preserves the editor on system back, then discards without writing', async () => {
+  window.history.pushState(null, '', `${base}/info/edit`);
+  const initial = props();
+  render(<BookDetail {...initial} />);
+  fill('书名', '草稿');
+  history.back();
+  fireEvent.click(await screen.findByRole('button', { name: '继续编辑' }));
+  expect(location.hash).toBe(`${base}/info/edit`);
+  expect(screen.getByLabelText('书名')).toHaveProperty('value', '草稿');
+  history.back();
+  fireEvent.click(await screen.findByRole('button', { name: '放弃修改' }));
+  await waitFor(() => expect(location.hash).toBe('#books'));
+  expect(initial.update).not.toHaveBeenCalled();
+});
+
 test('info directly edits metadata, retains collapsed fields and keeps a failed save for retry', async () => {
   const update = vi.fn<BookDetailProps['update']>().mockRejectedValueOnce(new Error('save failed'));
   render(<BookDetail {...props({ update })} />);
@@ -301,20 +338,22 @@ test('info directly edits metadata, retains collapsed fields and keeps a failed 
   fill('标签', '冒险，海港,冒险');
   fireEvent.click(button('封面与其他资料'));
   fireEvent.click(button('保存资料'));
-  expect(await screen.findByRole('alert')).toHaveProperty('textContent', '资料未保存，修改已保留，可重试。');
+  expect(await screen.findByRole('alert')).toHaveProperty('textContent', '资料未确认保存，修改已保留。请先核对书库再重试。');
   expect(title.value).toBe(' 雾港新信 ');
   expect(update).toHaveBeenLastCalledWith(book.id, {
     title: '雾港新信', author: book.author, category_id: 'fiction', age_min: 12,
     language: 'zh-CN', summary: '港口的故事', tags: ['冒险', '海港'],
   });
   fireEvent.click(button('保存资料'));
-  await waitFor(() => expect(button('保存资料').disabled).toBe(false));
+  await screen.findByText('资料保存成功。');
+  expect(button('保存资料').disabled).toBe(true);
   expect(update).toHaveBeenCalledTimes(2);
   expect(screen.queryByRole('alert')).toBeNull();
 });
 
 test('checks the cover, stages it until save, explains partial failure and releases the preview', async () => {
   const initial = props();
+  window.history.replaceState(null, '', `${base}/info/edit`);
   initial.covers.upload = vi.fn().mockRejectedValueOnce(new Error('upload failed'));
   const release = vi.fn();
   vi.stubGlobal('URL', class extends URL { static override createObjectURL = () => 'blob:cover'; static override revokeObjectURL = release; });
@@ -327,10 +366,21 @@ test('checks the cover, stages it until save, explains partial failure and relea
   choose(file);
   expect(await screen.findByAltText('待上传封面')).toBeTruthy();
   expect(initial.covers.upload).not.toHaveBeenCalled();
+  fill('书名', '已保存的书名');
   fireEvent.click(button('保存资料'));
-  expect(await screen.findByRole('alert')).toHaveProperty('textContent', '资料已保存，封面未确认保存，请核对后重试。');
+  expect(await screen.findByRole('alert')).toHaveProperty('textContent', '资料已保存，封面未确认保存，请先核对。');
   expect(initial.covers.upload).toHaveBeenCalledWith(book.id, file);
-  fireEvent.click(button('撤销封面修改'));
+  expect(button('保存资料').disabled).toBe(true);
+  fireEvent.click(screen.getByRole('link', { name: '返回书库' }));
+  expect(screen.getByRole('dialog').textContent).toContain('只放弃《已保存的书名》的封面草稿');
+  fireEvent.click(button('继续编辑'));
+  fireEvent.click(button('核对当前封面'));
+  await screen.findByText(/当前封面与草稿不同/);
+  expect(initial.covers.upload).toHaveBeenCalledTimes(1);
+  fireEvent.click(button('保存资料'));
+  await screen.findByText('封面修改已完成。');
+  expect(initial.covers.upload).toHaveBeenCalledTimes(2);
+  expect(initial.update).toHaveBeenCalledTimes(1);
   expect(release).toHaveBeenCalledWith('blob:cover');
 });
 

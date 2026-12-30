@@ -61,13 +61,13 @@ test.each([false, true])('loads one book snapshot beside or before the unchanged
   expect(panel.getByRole('link', { name: '海风' })).toHaveProperty('hash', `${root}/3/audio`);
   expect(panel.getByText('连续可播').nextElementSibling?.textContent).toBe('1 章');
   expect(panel.getByText('库存待补')).toBeTruthy();
-  expect(panel.getByRole('link', { name: '范围补齐' })).toHaveProperty('hash', '#tasks/fill/' + encodeURIComponent(book.id));
+  expect(panel.getByRole('link', { name: '补齐章节音频' })).toHaveProperty('hash', '#tasks/fill/' + encodeURIComponent(book.id));
   expect(panel.getByText(/暂无补货任务/)).toBeTruthy();
   expect(panel.getByRole('link', { name: '第 4 章' })).toHaveProperty('hash', `${root}/4/audio`);
   expect(panel.getByRole('link', { name: '查看本书全部任务' })).toHaveProperty('hash', `#tasks?view=active&book=${encodeURIComponent(book.id)}`);
   const summary = within(panel.getByRole('region', { name: '本书活动任务' }));
   expect(summary.getAllByRole('article')).toHaveLength(2);
-  for (const label of ['范围补齐', '等待中', '序 · 共 2 章', '音频存储空间不足。', '章节音频更新', '待确认']) {
+  for (const label of ['补齐章节音频', '等待中', '序 · 共 2 章', '音频存储空间不足。', '章节重新处理', '待确认']) {
     expect(summary.getByText(label)).toBeTruthy();
   }
   expect(summary.getByRole('link', { name: '前往确认' })).toHaveProperty('hash', `${root}/3/audio`);

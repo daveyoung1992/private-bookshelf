@@ -123,7 +123,12 @@ export default function BookshelfShell({ Component, pageProps, router }: AppProp
         history.replaceState(history.state, '', privateShelfUrl + location.search + location.hash);
       }
     };
-    router.beforePopState(() => {
+    router.beforePopState(state => {
+      // The Pages Router would rewrite the hash, scroll and save the companion
+      // for an in-page Back. Let it handle real route transitions as usual.
+      const current = privateShelfUrl.slice(0, -1) + router.asPath.split('#')[0];
+      if (state?.options && 'pbsLayers' in state.options && current.replace(/\/$/, '') ===
+          (location.pathname + location.search).replace(/\/$/, '')) return false;
       saveCompanion(frame.current?.contentWindow);
       return true;
     });

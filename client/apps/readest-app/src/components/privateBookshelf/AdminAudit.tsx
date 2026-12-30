@@ -120,6 +120,8 @@ function AuditRow({ entry }: { entry: AuditEntry }) {
 
 export function AdminAudit({ api }: { api: PrivateBookshelfApi }) {
   const timezoneHintId = useId();
+  const dateErrorId = useId();
+  const [invalidField, setInvalidField] = useState('');
   const exportHintId = useId();
   const mobile = useTaskMobile();
   const position = useRef({ top: 0 });
@@ -161,14 +163,22 @@ export function AdminAudit({ api }: { api: PrivateBookshelfApi }) {
   function applyFilters(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const form = new FormData(event.currentTarget);
+    const invalid = (name: string, message: string) => {
+      const field = event.currentTarget.querySelector<HTMLInputElement>(`input[name="${name}"]`);
+      field?.closest('details')?.setAttribute('open', '');
+      setInvalidField(name);
+      setDateError(message);
+      field?.focus({ preventScroll: true });
+      requestAnimationFrame(() => field?.scrollIntoView?.({ block: 'center' }));
+    };
     const from = localDayBoundary(String(form.get('from') ?? ''));
     const to = localDayBoundary(String(form.get('to') ?? ''), true);
     if ((from && !Number.isFinite(from.getTime())) || (to && !Number.isFinite(to.getTime()))) {
-      setDateError('请输入有效的日期。');
+      invalid(from && !Number.isFinite(from.getTime()) ? 'from' : 'to', '请输入有效的日期。');
       return;
     }
     if (from && to && from >= to) {
-      setDateError('开始日期须早于或等于结束日期。');
+      invalid('from', '开始日期须早于或等于结束日期。');
       return;
     }
     setDateError('');
@@ -232,12 +242,17 @@ export function AdminAudit({ api }: { api: PrivateBookshelfApi }) {
                 </select>
               </label>
               <label className='pbs-admin-field'>开始日期
-                <input type='date' name='from' aria-describedby={timezoneHintId} />
+                <input type='date' name='from' onChange={() => setDateError('')}
+                  aria-invalid={!!dateError && invalidField === 'from'}
+                  aria-describedby={dateError ? dateErrorId : timezoneHintId} />
               </label>
               <label className='pbs-admin-field'>结束日期
-                <input type='date' name='to' aria-describedby={timezoneHintId} />
+                <input type='date' name='to' onChange={() => setDateError('')}
+                  aria-invalid={!!dateError && invalidField === 'to'}
+                  aria-describedby={dateError ? dateErrorId : timezoneHintId} />
               </label>
             </div>
+            {dateError && <p id={dateErrorId} role='alert' className='pbs-admin-message error'>{dateError}</p>}
             <p id={timezoneHintId} className='pbs-admin-caption'>日期筛选与记录时间均使用设备本地时区，起止日期均包含当天。</p>
             <div className='pbs-admin-actions'>
               <button type='submit' className='pbs-admin-button'>应用筛选</button>
@@ -251,7 +266,6 @@ export function AdminAudit({ api }: { api: PrivateBookshelfApi }) {
             </div>
           </div>
         </details>
-        {dateError && <p role='alert' className='pbs-admin-message error'>{dateError}</p>}
       </form>
       {loading && !entries.length && <p role='status'>正在读取操作记录…</p>}
       <div className='pbs-admin-stack' aria-busy={loading}>

@@ -244,7 +244,8 @@ export function FullBookAnalysis({ api, bookId, busy, onStarted, label }: {
     const start = first.chapters[0]?.title;
     const end = last.chapters.at(-1)?.title;
     if (first.content_version !== last.content_version || (count && (!start || !end))) throw new Error('Invalid chapter range');
-    return { count, title: count === 1 ? start : `${start} 至 ${end}`, active: activeJob(jobs) };
+    if (!first.analysis_base || first.analysis_base !== last.analysis_base || count !== last.total_chapters) throw new Error('Directory changed');
+    return { base: first.analysis_base, count, title: count === 1 ? start : `${start} 至 ${end}`, active: activeJob(jobs) };
   }, [api, bookId, open]);
   const { data, error, loading, refresh } = useAiRead(load, '无法核对全书范围，请刷新重试。');
   if (!open) return <>
@@ -257,11 +258,11 @@ export function FullBookAnalysis({ api, bookId, busy, onStarted, label }: {
     {!loading && data && (data.active ? <a href={aiJobHref(data.active.id)}>已有进行中或暂停的任务，查看任务</a>
       : !data.count ? <p>本书暂无章节。</p> : <>
         <strong>{data.title} · 共 {data.count} 章</strong>
-        <p>分析全书人物、对白和语气，保留现有录音，可能消耗分析额度。</p>
+        <p>分析全书人物、对白和语气，保留现有录音，可能消耗分析额度。如有自动配音待办，还可能发布或补充配音并产生合成用量。</p>
         <StartJob api={api} disabled={busy || !!error || mutation.busy} label='确认全书分析' start={() => {
           const source = window.location.hash;
           void mutation.run(async () => {
-            const job = await api.adminStartAiJob(bookId);
+            const job = await api.adminStartAiJob(bookId, data.base);
             await onStarted?.();
             if (window.location.hash === source) window.location.hash = aiJobHref(job.id);
             setOpen(false);

@@ -1,6 +1,24 @@
 import { expect, test, vi } from 'vitest';
 import { PrivateBookshelfApi } from '@/services/privateBookshelf/api';
 
+test.each([401, 503])('explicit whole-book analysis sends the confirmed book and snapshot once on %i', async (status) => {
+  const fetchImpl = vi.fn(async (url: RequestInfo | URL, _init?: RequestInit) => String(url).endsWith('/auth/refresh')
+    ? Response.json({ access_token: 'rotated', refresh_token: 'next' })
+    : Response.json({ error: 'unavailable' }, { status }));
+  const onSessionRefreshed = vi.fn();
+  const api = new PrivateBookshelfApi({
+    host: { baseUrl: 'https://books.example.org' }, fetchImpl, onSessionRefreshed,
+    session: () => ({ loginId: 'admin', accessToken: 'access', refreshToken: 'refresh' }),
+  });
+  await expect(api.adminStartAiJob('book/1', 'snapshot')).rejects.toMatchObject({ status });
+  expect(onSessionRefreshed).toHaveBeenCalledTimes(status === 401 ? 1 : 0);
+  expect(fetchImpl.mock.calls.map(([url]) => new URL(String(url)).pathname)).toEqual(status === 401
+    ? ['/api/admin/ai/jobs', '/api/auth/refresh'] : ['/api/admin/ai/jobs']);
+  const [, init] = fetchImpl.mock.calls[0]!;
+  expect(init?.method).toBe('POST');
+  expect(JSON.parse(String(init?.body))).toEqual({ book_id: 'book/1', analysis_base: 'snapshot' });
+});
+
 test('reads full AI settings and sends only ordered account/model IDs and enabled flags', async () => {
   const selection = { account_id: 'first', model_id: 'group/story' };
   const models = [

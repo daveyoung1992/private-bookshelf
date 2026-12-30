@@ -23,7 +23,7 @@ const chapters: BookAudioChapter[] = [1, 2, 3].map((ordinal) => ({
 }));
 const media: ChapterMedia = {
   ...chapters[1]!, book_id: book.id, content_version: 1, cast_revision_id: null, manifest_id: null,
-  media_revision: 'media', can_delete: false, clips: [], analysis: { ready: true,
+  status: 'empty', segments: 0, bytes: 0, media_revision: 'a'.repeat(64), can_delete: false, clips: [], analysis: { ready: true,
     lines: characters.slice(0, 40).map(({ id }, position) => ({ position, character_id: id, source: 'text',
       start: position, end: position + 1, text: '话', expression: null })),
   },

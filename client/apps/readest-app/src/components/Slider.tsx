@@ -2,6 +2,8 @@ import React, { useEffect, useRef, useState } from 'react';
 
 interface SliderProps {
   label: string;
+  showLabel?: boolean;
+  formatValue?: (value: number) => string;
   min?: number;
   max?: number;
   step?: number;
@@ -24,6 +26,8 @@ interface SliderProps {
 
 const Slider: React.FC<SliderProps> = ({
   label,
+  showLabel,
+  formatValue,
   min = 0,
   max = 100,
   step = 1,
@@ -93,6 +97,7 @@ const Slider: React.FC<SliderProps> = ({
       className={`slider bg-base-200 mx-auto w-full rounded-xl ${className}`}
       dir={isRtl ? 'rtl' : undefined}
     >
+      {showLabel && <div className='mb-1 flex justify-between text-sm'><span>{label}</span><span>{formatValue?.(value)}</span></div>}
       <div className='relative' style={{ height: `${heightPx}px` }}>
         {/* Background track */}
         <div className='bg-base-300/40 absolute h-full w-full rounded-full'></div>
@@ -140,7 +145,7 @@ const Slider: React.FC<SliderProps> = ({
           aria-valuemin={min}
           aria-valuemax={max}
           aria-valuenow={value}
-          aria-valuetext={`${value}`}
+          aria-valuetext={formatValue?.(value) ?? `${value}`}
           aria-orientation='horizontal'
         />
       </div>

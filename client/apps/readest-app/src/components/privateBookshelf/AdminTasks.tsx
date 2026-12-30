@@ -8,7 +8,8 @@ import type {
 import { AiTime, useAiRead } from './AdminAiState';
 import { AdminAudioForm, wholeBookRange } from './AdminAudioForm';
 import { AdminAudioJobs, audioJobName, useAudioRange } from './AdminAudioJobs';
-import { bookHref, chapterHref, TaskDestination, taskHref, TaskPage, taskReason, TaskRetryTime, TaskRows, tasksHref } from './AdminAudioUi';
+import { bookHref, chapterHref, TaskDestination, taskHref, taskKinds, TaskPage, taskReason, TaskRetryTime, TaskRows, tasksHref } from './AdminAudioUi';
+import { openTaskForm, restoreTaskTrigger, taskOrigin } from './AdminTaskCreation';
 import { AnalysisDetail, needsAttention, TaskActions, TaskDetail, TaskDetailNavigation, TaskFeedback, TaskProgress, taskStatuses } from './AdminTaskDetail';
 import { chapterRangeTitle, useAdminChapterTitles } from './AdminChapterRange';
 import { AdminEmpty, AdminStatus, AdminTitle } from './AdminUi';
@@ -22,13 +23,9 @@ const categories = {
 const categoryIcons = { audio: Headphones, ai: ScanText, import: Upload, cleanup: FileText, reclaim: Trash2 };
 const operations = {
   previewing: '生成预览', publishing: '保存正文', invalid_preview: '检查预览', awaiting_confirmation: '确认预览',
-  imported: '导入书籍', revision: '更新正文', restore: '恢复正文', analysis: '分析章节', reading_analysis: '分析章节',
-  audio: '生成音频', chapter_reprocess: '章节音频更新', reading_reclaim: '回收阅读文件', audio_reclaim: '回收录音',
+  imported: '导入书籍', revision: '更新正文', restore: '恢复正文', analysis: taskKinds.analysis, reading_analysis: taskKinds.reading_analysis,
+  audio: '生成音频', chapter_reprocess: taskKinds.chapter_reprocess, reading_reclaim: '回收阅读文件', audio_reclaim: '回收录音',
 } satisfies Record<AdminTask['operation'], string>;
-const taskKinds = {
-  replenishment: '自动补货', regeneration: '角色重录', targeted: '范围补齐', plan_diff: '章节音频更新',
-  chapter_reprocess: operations.chapter_reprocess, analysis: operations.analysis, reading_analysis: operations.reading_analysis,
-} satisfies Record<ActiveTaskSummary['kind'], string>;
 const historyStatuses = ['ready', 'failed', 'partial', 'canceled', 'superseded'] as const;
 const groups = ['running', 'queued', 'paused', 'awaiting_confirmation', 'failed'] as const;
 const quantities = new Intl.NumberFormat('zh-CN');
@@ -73,7 +70,7 @@ function parseFilters(search?: string) {
 }
 type Filters = ReturnType<typeof parseFilters>;
 
-function detailHref(id: string, filters: Filters, trail: string[] = []) {
+function detailHref(id: string, filters: Partial<Filters>, trail: string[] = []) {
   const query = tasksHref(filters).slice('#tasks?'.length);
   const back = trail.map(task => `&return_task=${encodeURIComponent(task)}`).join('');
   const entry = filters.returnPage && filters.returnPage !== filters.page ? `&return_page=${filters.returnPage}` : '';
@@ -123,6 +120,7 @@ function RecordRow({ task, book, name = operations[task.operation], scope, compl
   const blocked = blockerIds(task).length > 0;
   const status = partial ? '已按需准备' : retrying ? '系统自动处理' : task.status === 'waiting' ? '等待中' : taskStatuses[task.status];
   const title = taskTitle(task);
+  if (partial) name = '按需分析';
   const Icon = categoryIcons[task.category];
   return <a href={href} className='pbs-task-row pbs-task-record' aria-label={[name, title, status, '详情'].filter(Boolean).join(' · ')}>
     <span className='pbs-task-icon'><Icon aria-hidden size={19} /></span>
@@ -248,14 +246,18 @@ function ReprocessDetail({ api, task, book, refresh, disabled }: RecordProps & {
   const { titles, loading } = useAdminChapterTitles(api, bookId ?? '', current ? [job.start, job.end] : []);
   const range = current ? loading ? '正在读取章名…' : chapterRangeTitle(titles, job)
     : task.progress ? `共 ${task.progress.total} 章` : undefined;
-  const ordinal = latestMatches ? job.start + job.completed : null;
+  const ordinal = current ? task.status === 'ready' ? job.start : job.start + job.completed : null;
+  const analysis = mode === 'analysis';
+  const name = !latestMatches ? operations.chapter_reprocess : analysis ? job.start === job.end ? '单章重新分析' : '多章重新分析'
+    : mode === 'audio' ? '章节音频更新' : '分析并更新音频';
   const source = bookId && (ordinal && Number.isSafeInteger(ordinal) && job && ordinal >= 1 && ordinal <= job.end
-    ? <TaskDestination name={task.status === 'awaiting_confirmation' ? '前往确认' : '查看源章节'} href={chapterHref(bookId, ordinal)} icon={<ListChecks size={16} />} />
+    ? <TaskDestination name={task.status === 'awaiting_confirmation' ? '前往确认' : task.status === 'ready' ? analysis ? '查看章节分析' : '播放章节录音' : '查看源章节'}
+      href={chapterHref(bookId, ordinal, analysis ? 'analysis' : 'audio')} icon={<ListChecks size={16} />} />
     : <TaskDestination name='查看本书章节' href={bookHref(bookId)} icon={<ListChecks size={16} />} />);
   const reload = async () => { await Promise.all([refresh(), read.refresh()]); };
   return <>
     <TaskFeedback {...read} />
-    <TaskDetail name={operations[task.operation]} title={taskTitle(task) || categories[task.category]} kind={categories[task.category]}
+    <TaskDetail name={name} title={taskTitle(task) || categories[task.category]} kind={analysis ? '分析' : categories[task.category]}
       status={task.status} reason={reasonFor(task)} retryAt={task.retry_at} range={range} progress={task.progress}
       note={read.data !== undefined && !current ? '原任务已被替换或书籍已不可用，仅可查看记录。' : undefined}
       actions={actions} act={act} refresh={reload} disabled={disabled || read.loading || !!read.error} source={source}>
@@ -525,9 +527,23 @@ function DesktopHistory({ query, load, page, change, render, empty, queue }: {
 
 function TaskList(props: Props & { position: HistoryReturn }) {
   const filters = parseFilters(props.search);
-  const selected = props.books.find(book => book.id === filters.book) ?? props.books.find(book => book.enabled);
+  const selected = filters.book ? props.books.find(book => book.id === filters.book) : props.books.find(book => book.enabled);
+  const query = tasksHref(filters).slice('#tasks?'.length);
+  const actions = (['analysis', 'fill'] as const).map(mode => {
+    const name = mode === 'analysis' ? taskKinds.analysis : taskKinds.targeted;
+    const Icon = mode === 'analysis' ? ScanText : Headphones;
+    return selected ? <a key={mode} href={`${taskHref(mode, selected.id)}?${query}`} onClick={event => {
+      props.position.rememberList?.();
+      openTaskForm(event, props.api, mode);
+    }} ref={link => {
+      const origin = taskOrigin(props.api);
+      if (!link || origin?.trigger !== mode) return;
+      const frame = requestAnimationFrame(() => restoreTaskTrigger(link, origin.offset));
+      return () => cancelAnimationFrame(frame);
+    }}><Icon aria-hidden size={16} />{name}</a> : <Button key={mode} disabled>{name}</Button>;
+  });
   return <TaskPage>
-    <AdminTitle title='任务' actions={selected ? <a href={taskHref('analysis', selected.id)}><ScanText aria-hidden size={16} />全书分析</a> : <Button disabled>全书分析</Button>} />
+    <AdminTitle title='任务' actions={actions} />
     <TabGroup className='pbs-admin-stack' selectedIndex={filters.view === 'active' ? 0 : 1}
       onChange={index => { window.location.hash = tasksHref({ view: index ? 'history' : 'active', book: filters.book }); }}>
       <TabList className='pbs-task-tabs' aria-label='任务视图'><Tab>进行中</Tab><Tab>历史记录</Tab></TabList>
@@ -546,8 +562,13 @@ export function AdminTasks(props: Props) {
   try { id = decodeURIComponent(arg ?? ''); } catch { /* malformed link */ }
   const position = useMemo<HistoryReturn>(() => ({}), [api]);
   if (!page) return <TaskList {...props} position={position} />;
-  if (page === 'analysis' || page === 'fill') return <AdminAudioForm key={route} api={api} books={books} mode={page} initialBookId={id}
-    onSubmitted={book => { window.location.hash = tasksHref({ book }); }} />;
+  if (page === 'analysis' || page === 'fill') {
+    const source = props.search ? tasksHref(parseFilters(props.search)) : undefined;
+    return <AdminAudioForm key={`${route}?${props.search}`} api={api} books={books} mode={page} initialBookId={id} source={source}
+      onSubmitted={(book, taskId) => {
+        window.location.hash = taskId ? detailHref(taskId, { book }) : tasksHref({ book });
+      }} />;
+  }
   if (page === 'detail' && extra === undefined && validId(id)) {
     if (!props.search && id.startsWith('ai:') && validBlockerId(id)) return <AnalysisDetail key={id} api={api} books={books} jobId={id.slice(3)} />;
     if (!/^(audio|ai|reading|reprocess):/u.test(id) || validBlockerId(id)) return <TaskRouteDetail key={`${id}?${props.search}`} {...props} id={id} />;

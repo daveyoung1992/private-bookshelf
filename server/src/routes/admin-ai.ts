@@ -142,9 +142,16 @@ export async function routeAiAdmin(ctx: Ctx, method: string, path: string) {
     return;
   }
   if (section === 'jobs' && !id && method === 'POST') {
-    const { book_id } = objectBody(ctx);
+    const body = objectBody(ctx);
+    // Never discard a supplied range and silently promote an automatic job to a whole-book run.
+    const base = body.analysis_base;
+    if (base !== undefined && (typeof base !== 'string' || !base.trim() || base.length > 160)) {
+      throw new HttpError(400, 'invalid analysis base');
+    }
+    if (Object.keys(body).some(key => key !== 'book_id' && key !== 'analysis_base')) throw new HttpError(400, 'only whole-book analysis is supported');
+    const { book_id } = body;
     if (typeof book_id !== 'string' || !book_id || book_id.length > 100) throw new HttpError(400, 'invalid book_id');
-    const job = aiJobs.start(book_id, admin.id);
+    const job = aiJobs.start(book_id, admin.id, base);
     audit('job.start', job.id);
     json(res, 202, { job });
     return;

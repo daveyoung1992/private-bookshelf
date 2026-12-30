@@ -4,6 +4,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import TTSPlayerSheet from '@/app/reader/components/tts/TTSPlayerSheet';
 import type { ShelfCoverLoader } from '@/components/privateBookshelf/ShelfBookCover';
 import playbackStyles from '@/components/privateBookshelf/Playback.module.css';
+import { shelfSchemeVars } from '@/components/privateBookshelf/colorSchemes';
 import { PrivateBookshelfApi } from '@/services/privateBookshelf/api';
 import { bindNarration, cancelPreview } from '@/services/privateBookshelf/previewAudio';
 import { BOOK_CAST_VOICE } from '@/services/privateBookshelf/PrivateBookshelfTTSClient';
@@ -24,7 +25,7 @@ vi.mock('@/services/tts/mediaOverlay', () => ({ MEDIA_OVERLAY_VOICE_ID: 'overlay
 vi.mock('@/services/tts/TTSSessionManager', () => ({ getBookHashFromKey: () => 'book', TTS_STOP_AT_CHAPTER_END: -1 }));
 vi.mock('@/context/EnvContext', () => ({ useEnv: () => ({}) }));
 vi.mock('@/context/AuthContext', () => ({ useAuth: () => ({}) }));
-vi.mock('@/store/themeStore', () => ({ useThemeStore: () => ({}) }));
+vi.mock('@/store/themeStore', () => ({ useThemeStore: () => ({ themeColor: 'grass', themeMode: 'dark', isDarkMode: true }) }));
 vi.mock('@/store/deviceStore', () => ({ useDeviceControlStore: () => ({}) }));
 vi.mock('@/store/readerStore', () => ({ useReaderStore: () => ({ getViewSettings: () => ({ isEink: true }), setViewSettings: vi.fn() }) }));
 vi.mock('@/store/readerProgressStore', () => ({ useBookProgress: () => ({ sectionLabel: '灯塔', section: { current: 2, total: 4 } }) }));
@@ -161,8 +162,21 @@ it('keeps the portaled voice catalog, filters and actions inside the player pale
     screen.getByRole('combobox'), button('试听候选 · 云0')]) {
     expect(picker.contains(control)).toBe(true);
   }
-  fireEvent.click(button('筛选'));
-  expect(picker.contains(screen.getByRole('combobox', { name: '语言' }))).toBe(true);
+  const trigger = button('筛选');
+  fireEvent.click(trigger);
+  // The same Headless UI filter sheet is portaled above both reader pickers.
+  const filter = screen.getByRole('dialog', { name: '筛选音色' });
+  const language = screen.getByRole('combobox', { name: '语言' });
+  expect(filter.contains(language)).toBe(true);
+  const palette = shelfSchemeVars('grass', 'dark', true);
+  for (const [name, color] of Object.entries(palette)) {
+    if (name.startsWith('--')) expect(filter.style.getPropertyValue(name)).toBe(color);
+  }
+  fireEvent.change(language, { target: { value: '普通话' } });
+  fireEvent.click(button('取消筛选'));
+  await waitFor(() => expect(document.activeElement).toBe(trigger));
+  expect(screen.getByText('云0').closest('[role=option]')?.getAttribute('aria-selected')).toBe('true');
+  expect(screen.queryByRole('button', { name: '移除语言筛选' })).toBeNull();
   expect(PrivateBookshelfApi.prototype.speak).not.toHaveBeenCalled();
   fireEvent.click(button('Go Back'));
   expect(dialog.querySelector(`.${playbackStyles['voicePicker']}`)).toBeNull();

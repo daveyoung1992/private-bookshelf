@@ -5,6 +5,7 @@ export async function chooseLockScreenTitle(page, mode) {
   const dock = page.getByTestId('pbs-dockbar');
   await dock.getByRole('button', { name: '设置', exact: true }).click();
   const settings = page.getByRole('region', { name: '设置', exact: true });
+  await settings.getByRole('button', { name: /^听书/ }).click();
   const titles = settings.getByRole('radiogroup', { name: '锁屏标题', exact: true });
   await titles.getByRole('radio', { name: '章节', checked: true, exact: true }).waitFor();
   if (mode === '逐句') await titles.getByRole('radio', { name: mode, exact: true }).click();

@@ -121,7 +121,7 @@ export class ApiAuth {
     let session: Session | null = null;
     const url = apiUrl(this.host, path, query);
     const singleAttemptWrite = !isSafeToRetry(init.method, path) &&
-      /^\/api\/(?:auth|account|plugins|admin\/(?:auth|invitations|users))(?:\/|$)/.test(path);
+      /^\/api\/(?:auth|account|plugins|admin)(?:\/|$)/.test(path);
     if (singleAttemptWrite && authenticated) {
       const current = this.getSession();
       if (current?.accessExpiresAt && current.accessExpiresAt < Date.now() + 5000 && !await this.refresh(current)) {
@@ -163,7 +163,7 @@ export class ApiAuth {
 
     if (response.status === 401 && authenticated && !retried && session) {
       const refreshed = await this.refresh(session);
-      // Never replay a challenge, account change or billable plugin request on rotation.
+      // Refresh the session without replaying a single-attempt write.
       if (refreshed && !singleAttemptWrite) return this.request<T>(path, init, authenticated, true, query, decode);
     }
     if (!response.ok) {

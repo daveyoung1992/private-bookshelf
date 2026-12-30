@@ -3,7 +3,7 @@ import { QRCodeSVG } from 'qrcode.react';
 import { useState } from 'react';
 import type { PrivateBookshelfApi } from '@/services/privateBookshelf';
 import { authRequest } from '@/services/privateBookshelf/authFlows';
-import { AdminConfirm, localMethods, methodLabels, methodNames, useAdminAction, useAdminRead,
+import { AdminConfirm, localMethods, methodLabels, methodNames, useAdminAction, useAdminRead, useInvitationBack,
   type AuthSettings, type Method } from './AdminAuth';
 import { SettingsCheck, SettingsPage } from './AdminSettingsSection';
 
@@ -54,6 +54,7 @@ export function InviteForm({ api, settings, target, replace, quick, close }: Inv
   const [checked, setChecked] = useState(false);
   const [receipt, setReceipt] = useState<Receipt>();
   const { run, writing, feedback } = useAdminAction();
+  useInvitationBack(!!quick, () => { if (!writing) close(); });
   const max = purpose === 'new' ? 10080 : 60;
   const valid = selected.length > 0 && Number.isInteger(Number(ttl)) && Number(ttl) > 0 && Number(ttl) <= max;
   const content = receipt ? <InvitationReceipt receipt={receipt} close={close} /> : <>
@@ -77,7 +78,7 @@ export function InviteForm({ api, settings, target, replace, quick, close }: Inv
       {purpose === 'recover' && <p className='set-feedback error'>恢复成功后，将替换原账号的{methodNames(selected)}并撤销该成员的全部旧会话。</p>}
       {purpose !== 'new' && <SettingsCheck checked={checked} onChange={setChecked}>已核实成员本人身份，确认向原账号签发链接</SettingsCheck>}
     </section>
-    <AdminConfirm api={api} className='set-primary' disabled={!valid || writing || (purpose !== 'new' && !checked)} onConfirm={() => run(async () => {
+    <AdminConfirm api={api} quickInvite={quick} className='set-primary' disabled={!valid || writing || (purpose !== 'new' && !checked)} onConfirm={() => run(async () => {
       const input = replace ? { replace_id: replace.id } : displayName.trim() ? { display_name: displayName.trim() } : {};
       setReceipt(await authRequest<Receipt>(api, '/api/admin/invitations/create', {
         ...input, purpose, methods: selected, ttl_minutes: Number(ttl), ...(userId && { user_id: userId }),

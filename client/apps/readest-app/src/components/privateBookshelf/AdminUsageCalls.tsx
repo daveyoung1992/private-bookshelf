@@ -149,6 +149,7 @@ export function AdminUsageCalls({ api, base, scope, book, detail, period, change
   const selected = scope ? `${scope.kind}:${scope.id}` : filters.account;
   const aiOnly = selected?.startsWith('ai:') || isAiSource(filters.source);
   const [expanded, setExpanded] = useState(false);
+  const [showFilters, setShowFilters] = useState(false);
   const [legacyPeriod, setLegacyPeriod] = useState({ ...period, month: '' });
   const range = book ? legacyPeriod : period;
   const ai = useAiRead(useCallback(async () => scope?.kind === 'tts' ? [] : api.adminAiAccounts(), [api, scope?.kind]),
@@ -237,34 +238,47 @@ export function AdminUsageCalls({ api, base, scope, book, detail, period, change
     if (!selected?.startsWith('ai:')) sourceOptions.set('ai', 'AI 调用');
     for (const [id, label] of Object.entries(aiCallSources)) sourceOptions.set(id, label);
   }
+  const statusOptions = new Map<string, string>(Object.entries(aiOnly ? aiCallStatuses : statuses));
+  const summary = [selected && accountOptions.get(selected), status && statusOptions.get(status),
+    book_id === '' ? '未归属' : book_id && books.get(book_id), source && sourceOptions.get(source),
+    provider !== undefined && providerOptions.get(provider), group_id !== undefined && groups.get(group_id),
+    filters.plugin_id, filters.operation].filter(Boolean).join(' · ');
   return <ProviderPage title='调用明细' back={scope ? usageHref(scope.kind, scope.id) : '#tts-usage'}>
     <ProviderPanel>
       <div className='pv-filters'>
         <UsagePeriodFields period={range} change={setPeriod} />
-        <Filter label='账号' value={selected} options={accountOptions} disabled={!!scope} change={(value) => filter('account', value)} />
-        <Filter label='状态' value={status} options={new Map(Object.entries(aiOnly ? aiCallStatuses : statuses))} change={(value) => filter('status', value)} />
-        {!aiOnly && <Filter label='书籍' value={book_id} options={new Map([['', '未归属'], ...books])} change={(value) => filter('book_id', value)} />}
-        <Filter label='来源' value={source} options={sourceOptions} change={(value) => filter('source', value)} />
       </div>
-      {source === 'plugin' && <form className='pv-filters' onSubmit={(event) => {
-        event.preventDefault();
-        const data = new FormData(event.currentTarget);
-        setFilters({ ...filters, plugin_id: String(data.get('plugin_id')), operation: String(data.get('operation')) });
-      }}>
-        <label className='pbs-admin-field'>插件 ID
-          <Input name='plugin_id' defaultValue={filters.plugin_id} maxLength={512} pattern={usageFilterPattern} placeholder='精确匹配' />
-        </label>
-        <label className='pbs-admin-field'>操作
-          <Input name='operation' defaultValue={filters.operation} maxLength={512} pattern={usageFilterPattern} placeholder='精确匹配' />
-        </label>
-        <Button type='submit' className='pbs-admin-button'>筛选插件调用</Button>
-      </form>}
-      {!aiOnly && <details open={expanded} onToggle={event => setExpanded(event.currentTarget.open)}><summary>更多合成筛选</summary>
+      {mobile && <Button className='pbs-admin-button' aria-expanded={showFilters}
+        style={{ maxWidth: '100%' }} onClick={() => setShowFilters(value => !value)}>
+        <span className='truncate'>{showFilters ? '收起筛选' : '筛选调用'}{summary && ' · ' + summary}</span>
+      </Button>}
+      <div hidden={mobile && !showFilters}>
         <div className='pv-filters'>
-          <Filter label='供应商' value={provider} options={providerOptions} change={(value) => filter('provider', value)} />
-          <Filter label='音色组' value={group_id} options={new Map([['', '无音色组'], ...groups])} change={(value) => filter('group_id', value)} />
+          <Filter label='账号' value={selected} options={accountOptions} disabled={!!scope} change={(value) => filter('account', value)} />
+          <Filter label='状态' value={status} options={statusOptions} change={(value) => filter('status', value)} />
+          {!aiOnly && <Filter label='书籍' value={book_id} options={new Map([['', '未归属'], ...books])} change={(value) => filter('book_id', value)} />}
+          <Filter label='来源' value={source} options={sourceOptions} change={(value) => filter('source', value)} />
         </div>
-      </details>}
+        {source === 'plugin' && <form className='pv-filters' onSubmit={(event) => {
+          event.preventDefault();
+          const data = new FormData(event.currentTarget);
+          setFilters({ ...filters, plugin_id: String(data.get('plugin_id')), operation: String(data.get('operation')) });
+        }}>
+          <label className='pbs-admin-field'>插件 ID
+            <Input name='plugin_id' defaultValue={filters.plugin_id} maxLength={512} pattern={usageFilterPattern} placeholder='精确匹配' />
+          </label>
+          <label className='pbs-admin-field'>操作
+            <Input name='operation' defaultValue={filters.operation} maxLength={512} pattern={usageFilterPattern} placeholder='精确匹配' />
+          </label>
+          <Button type='submit' className='pbs-admin-button'>筛选插件调用</Button>
+        </form>}
+        {!aiOnly && <details open={expanded} onToggle={event => setExpanded(event.currentTarget.open)}><summary>更多合成筛选</summary>
+          <div className='pv-filters'>
+            <Filter label='供应商' value={provider} options={providerOptions} change={(value) => filter('provider', value)} />
+            <Filter label='音色组' value={group_id} options={new Map([['', '无音色组'], ...groups])} change={(value) => filter('group_id', value)} />
+          </div>
+        </details>}
+      </div>
       <AiFeedback error={ai.error} retry={() => void ai.refresh()} />
       <AiFeedback error={tts.error} retry={() => void tts.refresh()} />
       <AiFeedback error={!ttsQuery ? '请选择有效的起止日期。' : ''} />
@@ -273,10 +287,10 @@ export function AdminUsageCalls({ api, base, scope, book, detail, period, change
         <Button className='pbs-admin-button' onClick={() => { setFilters({}); setPeriod(currentPeriod()); feed.reset(); }}>重置筛选</Button>
       </div>
       {!loading && <small>{quantity(tokens)} Token · {quantity(chars)} 字符</small>}
-      {!selected?.startsWith('tts:') && <small>AI 明细只展示账本中的真实请求。供应商未返回的 Token 保留为空，历史合并记录会标注记录粒度。</small>}
       {mobile ? <AdminUsageMobile key={`${feed.ai.query}|${feed.tts.query}`} rows={feed.rows} position={position}
         render={renderRow} more={feed.canLoad ? () => feed.more() : undefined} />
         : feed.rows.filter(entry => entry.page === feed.page).map(renderRow)}
+      {!selected?.startsWith('tts:') && <small>AI 明细只展示账本中的真实请求。供应商未返回的 Token 保留为空，历史合并记录会标注记录粒度。</small>}
       {feed.ai.error && <AiFeedback error={`AI · ${feed.ai.error}`} retry={() => feed.retry('ai')} />}
       {feed.tts.error && <AiFeedback error={`语音合成 · ${feed.tts.error}`} retry={() => feed.retry('tts')} />}
       {feed.loading && !loading && <p role='status'>正在读取更多调用…</p>}

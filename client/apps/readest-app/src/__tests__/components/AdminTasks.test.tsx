@@ -25,12 +25,13 @@ test('history shows real progress and navigates to analysis, with no zero queue,
   const load = vi.fn(async () => page([analysis], 30));
   render(<AdminTasks {...props} load={load} search={history} />);
   expect(screen.getByRole('tab', { name: '历史记录', selected: true })).toBeTruthy();
-  const link = await screen.findByRole('link', { name: /分析章节 · 任务测试书 · 已暂停/ });
+  const link = await screen.findByRole('link', { name: /全书分析 · 任务测试书 · 已暂停/ });
   expect(link).toHaveProperty('hash', '#tasks/detail/ai%3Aanalysis%2F1?view=history');
   expect(within(link).getByRole('progressbar')).toHaveProperty('value', 2);
   expect(within(link).getByText('67%')).toBeTruthy();
   expect(screen.queryByRole('link', { name: /自动准备/ })).toBeNull();
-  expect(screen.getByRole('link', { name: '全书分析' })).toHaveProperty('hash', '#tasks/analysis/book%2F1');
+  expect(screen.getByRole('link', { name: '全书分析' })).toHaveProperty('hash', '#tasks/analysis/book%2F1?view=history');
+  expect(screen.getByRole('link', { name: '补齐章节音频' })).toHaveProperty('hash', '#tasks/fill/book%2F1?view=history');
   expect(screen.getAllByRole('combobox')).toHaveLength(3);
   expect(document.body.textContent).not.toMatch(/统一任务|AI 任务|临时预览|刷新任务|0 个|朗读补分析|租约/);
   expect(api.adminTaskBooks).not.toHaveBeenCalled();
@@ -92,7 +93,8 @@ test('import details resolve by stable ID and show only the matching original di
   expect(screen.getByText('DOCX')).toBeTruthy();
   expect(screen.getByText('100%')).toBeTruthy();
   expect(screen.getByRole('link', { name: /查看导入书籍/ })).toHaveProperty('hash', '#books/book%2F1/chapters');
-  expect(screen.getByRole('button', { name: '处理完成' })).toHaveProperty('disabled', true);
+  expect(screen.queryByRole('button', { name: '处理完成' })).toBeNull();
+  expect(screen.getByRole('region', { name: '任务详情' }).querySelector('a')?.textContent).toContain('查看导入书籍');
   rerender(<AdminTasks {...props} load={async () => page([{ ...imported, id: 'gone', book_id: null, book_title: null }])} route='tasks/detail/gone' />);
   expect(await screen.findByText('书籍已不可用')).toBeTruthy();
   expect(screen.queryByRole('link', { name: /查看导入书籍/ })).toBeNull();

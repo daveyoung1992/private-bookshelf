@@ -27,7 +27,7 @@ test('one card per book uses original titles and separate audio and analysis win
   expect(fields.getByRole('link', { name: '古庙' })).toHaveProperty('hash', '#books/book%2F1/chapters/350/audio');
   expect(fields.getByRole('link', { name: '选择' })).toHaveProperty('hash', '#books/book%2F1/chapters/351/audio');
   expect(fields.getByText(/音频存储空间不足/)).toBeTruthy();
-  expect(fields.getByRole('link', { name: '范围补齐' })).toHaveProperty('hash', '#tasks/fill/book%2F1');
+  expect(fields.getByRole('link', { name: '补齐章节音频' })).toHaveProperty('hash', '#tasks/fill/book%2F1');
   expect(fields.getByRole('link', { name: '全书分析' })).toHaveProperty('hash', '#tasks/analysis/book%2F1');
   expect(adminTaskBooks).not.toHaveBeenCalled();
   fireEvent.click(fields.getByText('收听与配音'));

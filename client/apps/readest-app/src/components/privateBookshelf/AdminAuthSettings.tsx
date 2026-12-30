@@ -1,5 +1,6 @@
 import { Button, Input } from '@headlessui/react';
-import { useState } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
+import { openAdminChild, returnToAdminParent, useAdminDraft } from './AdminDraft';
 import type { PrivateBookshelfApi } from '@/services/privateBookshelf';
 import { authRequest } from '@/services/privateBookshelf/authFlows';
 import { AdminConfirm, localMethods, methodLabels, methodNames, useAdminAction,
@@ -43,9 +44,28 @@ function Progress({ members, confirmed, onConfirm }: {
   </section>;
 }
 
-export function AdminAuthSettings({ api, settings, reload }: Props) {
+const oidcOrigins = new WeakSet<PrivateBookshelfApi>();
+
+export function AdminAuthSettings(props: Props) {
+  // AdminAuthData is keyed by the hash route and refreshes settings on every return.
+  const oidc = typeof window !== 'undefined' && location.hash === '#auth/oidc';
+  useLayoutEffect(() => {
+    if (oidc && history.state?.pbsAdminFrom === '#auth') oidcOrigins.add(props.api);
+  }, [oidc, props.api]);
+  if (oidc) {
+    return <AdminOidcSettings api={props.api} onClose={() => returnToAdminParent('#auth')} />;
+  }
+  return <AuthPolicy {...props} />;
+}
+
+function AuthPolicy({ api, settings, reload }: Props) {
   const { methods: current, target } = settings;
-  const [configuringOidc, setConfiguringOidc] = useState(false);
+  const configure = useRef<HTMLButtonElement>(null);
+  useLayoutEffect(() => {
+    if (!oidcOrigins.delete(api) || !history.state?.pbsOidcOrigin) return;
+    configure.current?.scrollIntoView?.({ block: 'nearest' });
+    configure.current?.focus({ preventScroll: true });
+  }, [api]);
   const [selected, setSelected] = useState(target ?? current);
   const [autoApprove, setAutoApprove] = useState(settings.auto_approve);
   const [autoRedirect, setAutoRedirect] = useState(settings.auto_redirect);
@@ -92,16 +112,19 @@ export function AdminAuthSettings({ api, settings, reload }: Props) {
       reload();
     } catch (failure) { setReview(undefined); throw failure; }
   }, '成员、凭据或设置已变化，请刷新进度并重新预检。');
-  if (configuringOidc) return <AdminOidcSettings api={api}
-    onClose={() => setConfiguringOidc(false)} reload={() => { setConfiguringOidc(false); reload(); }} />;
-  return <SettingsPage title='认证与安全' back={<Button className='set-text' disabled={writing} onClick={reload}>刷新进度</Button>}>
+  const dirty = methods.some(method => selected.includes(method) !== (target ?? current).includes(method))
+    || autoApprove !== settings.auto_approve || autoRedirect !== settings.auto_redirect || !!review;
+  const draft = useAdminDraft(dirty, '#users', '将放弃未保存的登录方式设置和预检结果。当前站点策略保持不变。', writing);
+  return <SettingsPage title='认证与安全' back={<Button className='set-text' disabled={writing} onClick={() => draft.request(reload)}>刷新进度</Button>}>
+    {draft.dialog}
     <section className='set-panel'>
       <h2>当前登录方式</h2><p>{methodNames(current)}</p>
       {target && <><strong>正在准备切换到{methodNames(target)}</strong>
         <small>请先在书架的「账号与安全」登记并验证目标方式。完成切换前，当前登录方式继续有效。</small></>}
-      <Button className='set-text' disabled={writing} onClick={() => {
-        setReview(undefined); setConfiguringOidc(true);
-      }}>配置 OIDC</Button>
+      <Button ref={configure} className='set-text' disabled={writing} onClick={() => draft.request(() => {
+        history.replaceState({ pbsAdminFrom: history.state?.pbsAdminFrom, pbsOidcOrigin: true }, '');
+        openAdminChild('#auth/oidc');
+      })}>配置 OIDC</Button>
     </section>
     {!review ? <>
       <section className='set-panel'>

@@ -115,6 +115,7 @@ test('TXT preview requires a fresh trial, compares real titles and confirms only
   expect(screen.getByText(/原有 4 章，更新后 1 章/)).toBeTruthy();
   click('替换正文');
   expect(writes).toHaveLength(3);
+  expect(screen.getByText(/原录音.*新正文.*重新合成/)).toBeTruthy();
   click('确认替换正文');
   await screen.findByText('正文已更新。');
   expect(writes[0]).toEqual([`${path}/txt-revision`, null]);
@@ -137,6 +138,7 @@ test('EPUB preview uses the original document, requires a trial, and never repla
   click('试跑并更新对照');
   await screen.findByText('试跑结果 2');
   click('替换正文');
+  expect(screen.getByText(/原录音.*新正文.*重新合成/)).toBeTruthy();
   click('确认替换正文');
   expect((await screen.findByRole('alert')).textContent).toContain('尚未确认替换结果');
   expect(screen.queryByText(/sensitive/)).toBeNull();
@@ -176,8 +178,11 @@ test('manual books preview pasted chapters and update only the confirmed text', 
   change('章节正文', '夜色渐浓');
   click('预览章节');
   expect(update).not.toHaveBeenCalled();
+  expect(screen.getByText(/原录音.*同一位置.*重新合成/)).toBeTruthy();
   click('确认替换正文');
-  await screen.findByText('正文已更新。');
+  const result = await screen.findByText('正文已更新。');
+  await waitFor(() => expect(document.activeElement).toBe(result));
+  expect(screen.getByRole('link', { name: '查看新目录' })).toHaveProperty('hash', '#books/book%2F1/chapters');
   expect(update).toHaveBeenCalledWith(path, 'PUT', { chapters: [{ title: '第 1 章', text: '夜色渐浓' }] });
 });
 

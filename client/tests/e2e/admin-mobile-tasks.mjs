@@ -1,5 +1,5 @@
 // Mobile task history (docs/mobile-ui-plan.md M2): continuous batches, filters,
-// tail retry and restored positions after page and system back.
+// tail retry and restored positions after page and system back. Also covers creation sources (13–15).
 // Start the private static export with `pnpm start` from client/ before this test.
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
@@ -37,6 +37,7 @@ for (let i = 1; i <= 41; i++) {
   createBookGroup(db, { name: `分组 ${i}` });
   createBook(db, { title: `分组选书 ${i}`, language: 'zh-CN', chapters: [{ title: '第一章', text: '测试文本。' }] });
 }
+const target = createBook(db, { title: '补齐测试书', chapters: ['引子', '末章'].map(title => ({ title, text: '测试文本。' })) });
 const browser = await launchBrowser();
 try {
   const page = await browser.newPage({ viewport: { width: 390, height: 844 }, locale: 'zh-CN', hasTouch: true, isMobile: true });
@@ -112,7 +113,110 @@ try {
     assert.equal(await status.inputValue(), 'failed');
   }
   await page.setViewportSize({ width: 320, height: 568 });
-  await page.getByRole('navigation', { name: '后台导航' }).getByText('书库', { exact: true }).tap();
+  const link = name => main.getByRole('link', { name, exact: true });
+  const bookFilter = main.getByLabel('按书筛选', { exact: true });
+  const [originId] = await bookFilter.selectOption({ label: '分组选书 1' });
+  await status.selectOption('ready');
+  const origin = page.url();
+  const sourceQuery = new URLSearchParams(origin.split('?')[1]);
+  assert.equal(sourceQuery.get('view'), 'history');
+  assert.equal(sourceQuery.get('book'), originId);
+  assert.equal(sourceQuery.get('status'), 'ready');
+  const selected = main.getByRole('combobox', { name: '选择书籍', exact: true });
+  const bounds = async locator => {
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    return locator.boundingBox();
+  };
+  const inView = async locator => {
+    await locator.waitFor();
+    return locator.evaluate(node => {
+      const rect = node.getBoundingClientRect();
+      const hit = document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
+      return rect.width > 0 && rect.height > 0 && node.contains(hit);
+    });
+  };
+  const writes = [];
+  await page.route('**/api/admin/ai/settings', route => route.fulfill({ json: { models: [{ enabled: true, active: true }] } }));
+  await page.route('**/api/admin/ai/jobs', route => {
+    if (route.request().method() !== 'POST') return route.continue();
+    writes.push(route.request().postDataJSON().book_id);
+    return route.fulfill({ status: 503, json: { code: 'unavailable' } });
+  });
+  const firstReady = main.locator('.pbs-task-history li a').first();
+  await firstReady.waitFor();
+  const analysis = link('全书分析');
+  await analysis.scrollIntoViewIfNeeded();
+  const before = await bounds(firstReady);
+  await analysis.click();
+  assert.equal(await selected.inputValue(), originId);
+  await selected.selectOption(target.id);
+  const submit = main.getByRole('button', { name: '确认全书分析' });
+  await submit.dblclick();
+  const check = link('查看本书进行中任务');
+  await check.waitFor();
+  assert.equal(await inView(check), true);
+  assert.equal(await check.getAttribute('href'), '#tasks?view=active&book=' + target.id);
+  assert.equal(await link('查看本书近期记录').getAttribute('href'), '#tasks?view=history&book=' + target.id);
+  assert.equal(await submit.count(), 0);
+  assert.deepEqual(writes, [target.id]);
+  await link('返回任务列表').click();
+  await page.waitForURL(origin);
+  await firstReady.waitFor();
+  assert.equal(await bookFilter.inputValue(), originId);
+  assert.equal(await status.inputValue(), 'ready');
+  assert.ok(Math.abs((await bounds(firstReady)).y - before.y) < 4);
+  await link('补齐章节音频').tap();
+  assert.equal(await selected.inputValue(), originId);
+  await page.goBack();
+  await page.waitForURL(origin);
+  await firstReady.waitFor();
+  assert.equal(await status.inputValue(), 'ready');
+  assert.equal(await bookFilter.inputValue(), originId);
+  assert.deepEqual(writes, [target.id]);
+
+  const library = page.getByRole('navigation', { name: '后台导航' }).getByText('书库', { exact: true });
+  await library.tap();
+  const librarySearch = main.getByRole('searchbox', { name: '搜索书库' });
+  await librarySearch.fill(target.title);
+  await main.getByRole('link', { name: target.title, exact: true }).click();
+  const toggle = main.getByRole('button', { name: '任务与库存总览' });
+  await toggle.tap();
+  const fill = main.getByRole('region', { name: '任务与库存总览' }).getByRole('link', { name: '补齐章节音频' });
+  await fill.evaluate(node => node.scrollIntoView({ block: 'center' }));
+  const offset = (await bounds(fill)).y;
+  const audio = `**/api/admin/tts/books/${target.id}`;
+  await page.route(audio + '/cast', async route => {
+    const response = await route.fetch();
+    return route.fulfill({ response, json: { ...await response.json(), reason: null, cast_revision_id: 'test-cast', ready: true } });
+  });
+  await page.route(audio + '/audio?*', async route => {
+    const response = await route.fetch();
+    const data = await response.json();
+    return route.fulfill({ response, json: { ...data, cast_revision_id: 'test-cast',
+      chapters: data.chapters.map(chapter => ({ ...chapter, status: 'complete' })) } });
+  });
+  const audioWrites = [];
+  page.on('request', request => {
+    if (request.method() === 'POST' && new URL(request.url()).pathname === '/api/admin/tts/audio-jobs') audioWrites.push(request.method());
+  });
+  await fill.tap();
+  assert.equal(await selected.inputValue(), target.id);
+  await main.getByText('引子', { exact: true }).first().waitFor();
+  await main.getByText('至 末章', { exact: true }).waitFor();
+  await main.getByText(/无需补齐/).waitFor();
+  assert.equal(await main.getByRole('button', { name: /确认补齐/ }).count(), 0);
+  assert.deepEqual(audioWrites, []);
+  await page.unroute(audio + '/audio?*');
+  await page.goBack();
+  await fill.waitFor();
+  await page.waitForFunction(offset => {
+    const entry = document.querySelector('main a[href^="#tasks/fill/"]');
+    return entry === document.activeElement && Math.abs(entry.getBoundingClientRect().top - offset) < 4;
+  }, offset);
+  assert.equal(await toggle.getAttribute('aria-expanded'), 'true');
+  assert.equal(await inView(fill), true);
+  await library.tap();
+  await librarySearch.clear();
   await page.getByRole('link', { name: '分类与分组', exact: true }).click();
   await page.getByRole('button', { name: '分类 1', exact: true }).waitFor();
   assert.equal(await main.getByText('下一页', { exact: true }).count(), 0);
@@ -135,7 +239,7 @@ try {
   await end();
   await main.getByRole('button', { name: '保存分组' }).scrollIntoViewIfNeeded();
   assert.deepEqual(errors, []);
-  console.log('[mobile-tasks] PASS: tail failure, retry, three batches, rotation and two return paths');
+  console.log('[mobile-tasks] PASS: history, retry, rotation, creation sources, one analysis POST on 503, full audio and overview return');
 } finally {
   await browser.close();
   server.close();

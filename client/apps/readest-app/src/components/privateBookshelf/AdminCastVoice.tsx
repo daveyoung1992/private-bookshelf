@@ -236,6 +236,10 @@ export function CastVoiceStyles() {
     .pbs-cast-dialog-header, .pbs-cast-dialog-actions { display: flex; gap: 8px; align-items: center; }
     .pbs-cast-dialog-header > h2 { flex: 1; min-width: 0; margin: 0; font-size: 18px; font-weight: 700; }
     .pbs-cast-dialog-actions { justify-content: end; flex-wrap: wrap; }
+    .pbs-cast-dialog-actions:has(.pbs-cast-dialog-error) { max-height: 60dvh; overflow-y: auto; overscroll-behavior: contain; }
+    .pbs-cast-dialog-actions > .pbs-cast-dialog-error { order: -2; flex-basis: 100%; min-width: 0; padding: 4px; }
+    .pbs-cast-dialog-actions > .pbs-cast-dialog-error small { display: block; color: var(--admin-ink,#192e29); }
+    .pbs-cast-dialog-actions > .pbs-cast-dialog-error a { display: inline-flex; align-items: center; min-height: 44px; text-decoration: underline; }
     .pbs-cast-dialog-actions > .primary { flex: 1 1 180px; }
     .pbs-cast-resource-tabs { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 3px; padding: 3px; border-radius: 12px; background: var(--admin-soft,#edf5f2); }
     .pbs-cast-resource-tabs > button { min-width: 0; min-height: 44px; border: 0; border-radius: 9px; color: var(--admin-muted,#53645d); background: transparent; font: inherit; font-weight: 650; cursor: pointer; }

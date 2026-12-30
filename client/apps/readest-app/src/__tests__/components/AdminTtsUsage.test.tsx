@@ -146,6 +146,8 @@ test('mobile ignores an old page after changing filters and clears earlier TTS d
   methods.adminAiUsageCalls.mockReturnValueOnce(pending.promise);
   tail();
   await link('青川 · 成功');
+  expect(screen.queryByRole('combobox', { name: '书籍' })).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: '筛选调用' }));
   select('书籍', 'value:book');
   await screen.findByText('共 2 次调用');
   await act(async () => pending.resolve({ calls: [analysis], summary, next_cursor: null }));

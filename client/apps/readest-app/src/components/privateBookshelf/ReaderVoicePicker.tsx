@@ -3,6 +3,8 @@ import { Check, ChevronLeft, Users } from 'lucide-react';
 import TTSPlayPauseButton from '@/app/reader/components/tts/TTSPlayPauseButton';
 import { VoiceCatalog } from '@/components/privateBookshelf/VoiceCatalog';
 import { useTranslation } from '@/hooks/useTranslation';
+import { useThemeStore } from '@/store/themeStore';
+import { shelfSchemeVars } from './colorSchemes';
 import { PrivateBookshelfApi } from '@/services/privateBookshelf/api';
 import { loadHostConfig } from '@/services/privateBookshelf/config';
 import { cancelPreview } from '@/services/privateBookshelf/previewAudio';
@@ -33,6 +35,7 @@ export function ReaderVoicePicker({
   groups, current, recent, autoFocus, isPlaying, isWaiting, onTogglePlay, onBack, onConfirm,
 }: ReaderVoicePickerProps) {
   const _ = useTranslation();
+  const { themeColor, themeMode, isDarkMode } = useThemeStore();
   const title = useRef<HTMLHeadingElement>(null);
   const [api] = useState(previewApi);
   const [error, setError] = useState('');
@@ -131,7 +134,7 @@ export function ReaderVoicePicker({
   return (
     <div className='flex h-full min-h-0 w-full flex-col gap-2 text-[color:var(--player-ink)] [&_.pbs-voice-catalog]:!max-h-none'
       onKeyDownCapture={(event) => {
-        if (event.key !== 'Escape') return;
+        if (event.key !== 'Escape' || (event.target as Element).closest('.vc-sheet-overlay')) return;
         event.stopPropagation();
         if (!event.nativeEvent.isComposing && !applying) onBack();
       }}>
@@ -152,6 +155,7 @@ export function ReaderVoicePicker({
         <p role='status'>暂无可用音色。</p>
       ) : (
         <VoiceCatalog voices={voices} current={current} value={choice} recent={recent}
+          filterSheetStyle={shelfSchemeVars(themeColor, themeMode, isDarkMode)}
           onSelect={choose} onPreview={audition} autoFocus={autoFocus}
           previewBusy={applying} playingId={preview.playingId} loadingId={preview.loadingId}
           searchLabel='搜索音色、语言或供应商'>

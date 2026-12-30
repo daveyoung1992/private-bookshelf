@@ -68,6 +68,17 @@ test('58 shows member summary, separate permission/account links, groups and tri
   expect(screen.queryByRole('table')).toBeNull();
 });
 
+test.each([1, 37, 100])('17 keeps site tools before the list of %i members', async count => {
+  const { api } = fixture();
+  const users = Array.from({ length: count }, (_, index) => ({ ...member, id: String(index) }));
+  render(<AdminMembers users={users} api={api} settings={settings} />);
+  const search = screen.getByRole('searchbox');
+  for (const name of [/认证与安全/, /权限试算/, /书籍分组/]) {
+    expect(screen.getByRole('link', { name }).compareDocumentPosition(search) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  }
+  await screen.findByText('1 个授权分组');
+});
+
 test('creating a regular member from a book starts with no grants or grant controls', async () => {
   const fixture = props();
   const emptyAccess = { access_scope: 'selected', age_limit: null, include_unknown: false, allowed_book_ids: [], allowed_group_ids: [] };
@@ -123,8 +134,9 @@ test('60 edits group, direct and age permissions, previews reasons and supports 
   fireEvent.click(button('保存成员'));
   await waitFor(() => expect(fixture.adminUpdateUser).toHaveBeenCalledWith(member.id, { ...accessSettings(member),
     username: member.username, display_name: member.display_name, age_limit: 13, include_unknown: true, allowed_book_ids: ['allowed'] }));
-  fireEvent.click(button('放弃草稿'));
-  expect(screen.getByRole('combobox', { name: '适龄上限' })).toHaveProperty('value', '12');
+  await screen.findByText('保存成员成功。');
+  expect(screen.queryByRole('button', { name: '放弃草稿' })).toBeNull();
+  expect(button('保存成员').compareDocumentPosition(preview) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 });
 
 test('61 separates account state and credential changes, confirms revocation and handles last-admin refusal', async () => {
@@ -204,7 +216,11 @@ test.each([{ user: member, title: '设为管理员', patch: { role: 'admin', acc
   render(<MemberDetail {...fixture} user={user} />);
   fireEvent.click(button(title));
   expect(screen.queryByLabelText('管理员密码')).toBeNull();
+  expect(screen.getByText(/目标账号/).textContent).toContain(user.username);
   fireEvent.click(button(`确认${title}`));
+  const dialog = await screen.findByRole('dialog');
+  expect(dialog.textContent).toContain(`目标账号「${user.username}」`);
+  expect(dialog.textContent).toContain('撤销');
   expect(fixture.adminUpdateUser).not.toHaveBeenCalled();
   await reauthenticate();
   await waitFor(() => expect(fixture.adminUpdateUser).toHaveBeenCalledWith(user.id, patch));

@@ -2,17 +2,19 @@ import { Button, Disclosure, DisclosureButton, DisclosurePanel } from '@headless
 import { ChevronDown, ChevronLeft, ChevronRight, Ellipsis, RefreshCw, ScanText, Trash2 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState, type ComponentProps } from 'react';
 import { ApiError, type AdminBook, type PrivateBookshelfApi } from '@/services/privateBookshelf';
+import type { ChapterMedia } from '@/services/privateBookshelf/adminChapterMedia';
 import type { Expression } from '@/services/privateBookshelf/readingPlanAdmin';
 import { aiError, useAiRead } from './AdminAiState';
-import { AudioProgress, audioJobsHref, taskReason } from './AdminAudioUi';
+import { AudioProgress, audioBytes, audioJobsHref, taskReason } from './AdminAudioUi';
 import { AdminBookCast } from './AdminBookCast';
+import { taskOrigin } from './AdminTaskCreation';
 import { AdminBookOverview } from './AdminBookOverview';
 import { BookActions, BookStatus, bookHref, useBookActionMenu } from './AdminBooks';
 import { ChapterPanel } from './AdminChapterRange';
 import { ChapterGridNavigation, type GridNavigation } from './AdminChapterGrid';
 import { useAdminMobile } from './AdminMobile';
 import { AdminChapterReprocess } from './AdminChapterReprocess';
-import { ChapterPlayer, RecordingDetails } from './AdminChaptersAudio';
+import { ChapterPlayer, RecordingDetails, RecordingScope } from './AdminChaptersAudio';
 import { AdminChaptersList } from './AdminChaptersList';
 import { AdminChaptersStyles } from './AdminChaptersStyles';
 import { ShelfBookCover } from './ShelfBookCover';
@@ -79,7 +81,7 @@ export function AdminChapters({ api, book, ordinal, tab }: Props) {
       </div> : <h1 tabIndex={-1}>{book.title}</h1>}
     </header>
     <div className='pbs-ch-columns'>
-      {landing && <Disclosure as='section' className='pbs-admin-panel pbs-ch-collapse' defaultOpen={!!grid.target}>
+      {landing && <Disclosure as='section' className='pbs-admin-panel pbs-ch-collapse' defaultOpen={!!grid.target || taskOrigin(api)?.trigger === 'overview'}>
         <h2><DisclosureButton className='pbs-ch-collapse-trigger' onClick={() => { grid.target = undefined; }}>
           任务与库存总览<ChevronDown size={18} aria-hidden /></DisclosureButton></h2>
         <DisclosurePanel unmount={false}>{({ open }) =>
@@ -112,12 +114,36 @@ function ChapterAction({ label, disabled, action, ...options }: ComponentProps<t
   </fieldset>;
 }
 
+// can_delete checks for references and active work. It does not attest to the original chapter title.
+const unavailable = {
+  changed: '书库与录音对应的正文信息不一致。请从书库重新打开这本书核对。',
+  missing: '此处仍有录音记录，但当前没有可播片段。可能只剩旧录音，也可能是文件已不可用。',
+  legacy: '这本手动录入的书缺少与正文绑定的录音清单。即使能试听，录音也可能属于同一位置的原章节。',
+  incomplete: '录音核对信息不完整，无法确认要移除的全部录音。',
+};
+function deletionReview(book: AdminBook, ordinal: number, media?: ChapterMedia): {
+  target?: string; reason?: keyof typeof unavailable;
+} {
+  if (!media || (!media.can_delete && !media.segments)) return {};
+  if (media.book_id !== book.id || media.chapter_ordinal !== ordinal ||
+      !Number.isSafeInteger(book.content_version) || media.content_version !== book.content_version) return { reason: 'changed' };
+  if (!media.segments) return { reason: 'missing' };
+  // A current confirmation token cannot attest to the original text of an unbound clip.
+  if (!book.format && !media.manifest_id) return { reason: 'legacy' };
+  if (!media.can_delete) return {};
+  const clips = media.clips.filter((clip) => clip.ready && clip.audio_path);
+  if (clips.length !== media.segments || !/^[a-f0-9]{64}$/.test(media.media_revision) ||
+      !media.title?.trim() || !book.title?.trim()) return { reason: 'incomplete' };
+  return { target: JSON.stringify([book.id, book.title, book.content_hash, media.content_version, ordinal, media.title,
+    media.media_revision, media.manifest_id, media.status, clips.map(({ id, duration_ms }) => [id, duration_ms])]) };
+}
+
 function Chapter({ api, book, ordinal, tab, total, root, reset, refreshList }: Required<Props> & {
   total: number; root: string; reset: (ordinal: number) => void; refreshList: () => void;
 }) {
   const href = `${root}/${ordinal}`;
   const load = useCallback((signal: AbortSignal) => api.adminChapterMedia.detail(book.id, ordinal, signal), [api, book.id, ordinal]);
-  const { data: media, error, refresh, loading } = useAiRead(load, '章节读取失败。');
+  const { data: media, error, refresh, replace, loading } = useAiRead(load, '章节读取失败。');
   const loadJob = useCallback(async () => {
     const latest = await api.getChapterReprocess(book.id);
     return latest && ordinal >= latest.start && ordinal <= latest.end ? latest : null;
@@ -129,11 +155,19 @@ function Chapter({ api, book, ordinal, tab, total, root, reset, refreshList }: R
   const status = job && (job.error === 'confirmation_required' ? '待确认' : states[job.status] ?? '状态未知');
   const [panel, setPanel] = useState<Panel>();
   const [playing, setPlaying] = useState(false);
-  const [pendingRevision, setPendingRevision] = useState('');
+  const [confirmedTarget, setConfirmedTarget] = useState<string>();
   const [deleting, setDeleting] = useState(false);
   const [notice, setNotice] = useState('');
   const [failure, setFailure] = useState('');
-  const removing = useRef(false);
+  const removing = useRef<AbortController | null>(null);
+  const feedback = useRef<HTMLParagraphElement>(null);
+  const { target, reason: blockedReason } = deletionReview(book, ordinal, media);
+  useEffect(() => () => removing.current?.abort(), [api, tab, target]);
+  useEffect(() => {
+    if (!notice && !failure) return;
+    feedback.current?.focus({ preventScroll: true });
+    feedback.current?.scrollIntoView?.({ block: 'center' });
+  }, [notice, failure]);
   const previous = useRef<Job>(null);
   const { refresh: refreshTask } = task;
   const previousTab = useRef(tab);
@@ -166,35 +200,57 @@ function Chapter({ api, book, ordinal, tab, total, root, reset, refreshList }: R
     previous.current = job;
   }, [job, refreshAll]);
 
-  const deleteBlocked = !media?.can_delete || playing || busy || deleting || loading || task.loading || !!task.error;
+  const deleteBlocked = !target || playing || busy || deleting || loading || task.loading || !!task.error;
   function open(value: Panel) {
-    if (value === 'delete' && media) setPendingRevision(media.media_revision);
+    if (value === 'delete') setConfirmedTarget(target);
     setPanel(value);
   }
   function close() { setPanel(undefined); }
 
   async function remove() {
-    if (deleteBlocked || pendingRevision !== media?.media_revision || removing.current) return;
-    removing.current = true;
+    if (!media || deleteBlocked || confirmedTarget !== target || removing.current) return;
+    const controller = new AbortController();
+    removing.current = controller;
     setDeleting(true);
     setNotice('');
     setFailure('');
+    let sent = false;
+    let changed = false;
     try {
-      await api.adminChapterMedia.remove(book.id, ordinal, pendingRevision);
-      setNotice('已删除本章音频。');
+      const latest = await load(controller.signal);
+      if (controller.signal.aborted) return;
+      if (deletionReview(book, ordinal, latest).target !== confirmedTarget) {
+        changed = true;
+        replace(latest);
+        setFailure('章节或录音已变化，未提交删除。请重新核对范围。');
+        return;
+      }
+      sent = true;
+      const result = await api.adminChapterMedia.remove(book.id, ordinal, media.media_revision);
+      if (result.chapter_ordinal !== ordinal || result.status !== 'reclaimed') throw new Error('unexpected chapter receipt');
+      setNotice(`已删除本章音频，移除 ${result.removed_segments} 条录音引用，实际释放 ${audioBytes(result.reclaimed_bytes)}。`);
     } catch (reason) {
-      setFailure(reason instanceof ApiError && reason.code === 'chapter_audio_conflict' ? '本章正在播放或处理中，未删除录音。' :
-        reason instanceof ApiError && reason.code === 'media_changed' ? '录音已变化，请核对最新详情后重新确认。' :
-          aiError(reason, '删除结果未知，请先核对最新录音状态。'));
+      if (!sent) setFailure(aiError(reason, '无法核对最新录音，未提交删除。请刷新后重试。'));
+      else if (!(reason instanceof ApiError) || reason.status >= 500 || reason.status === 408) {
+        setFailure('删除结果未知，请核对最新录音状态，不要重复提交。');
+      } else setFailure(reason.code === 'chapter_audio_conflict' ? '本章正在播放或处理中，未删除录音。' :
+        reason.status === 409 ? '录音已变化，请核对最新详情后重新确认。' : aiError(reason, '删除失败，请刷新后核对。'));
     } finally {
-      removing.current = false;
+      removing.current = null;
       setDeleting(false);
       close();
-      refreshAll();
+      if (!controller.signal.aborted) {
+        if (changed) refreshList();
+        else refreshAll();
+      }
     }
   }
 
+  const outcome = (notice || failure) && <p ref={feedback} tabIndex={-1} role={failure ? 'alert' : 'status'}
+    className={`pbs-admin-message${failure ? ' error' : ''}`}>{failure || notice}</p>;
+
   if (error || !media) return <section className='pbs-admin-panel'>
+    {outcome}
     {error ? <p role='alert'>{error}<Button className='pbs-admin-button' onClick={() => void refresh()}>重试</Button></p> :
       <p role='status'>正在读取章节…</p>}
   </section>;
@@ -226,11 +282,20 @@ function Chapter({ api, book, ordinal, tab, total, root, reset, refreshList }: R
         aria-current={tab === key ? 'page' : undefined}>{label}</a>)}
     </nav>}
     <div key={tab} className='pbs-admin-stack pbs-ch-content'>
-      {notice && <p role='status' className='pbs-admin-message'>{notice}</p>}
-      {failure && <p role='alert' className='pbs-admin-message error'>{failure}</p>}
+      {outcome}
       {tab === 'audio' && <>
-        {available ? <ChapterPlayer key={media.media_revision} api={api} media={media}
-          active={playing} setActive={setPlaying} suspended={!!panel} /> :
+        {failure && !loading && target && <RecordingScope media={media} manual={!book.format} />}
+        {blockedReason && <div className='pbs-admin-message error pbs-admin-actions' role='alert' style={{ alignItems: 'flex-start' }}>
+          <div style={{ flex: '1 1 230px' }}>
+            <p>无法核实当前章节的录音归属，已停用删除。{unavailable[blockedReason]}</p>
+            {media.deletion_references !== undefined && <p>该位置共有 {media.deletion_references} 条录音引用。</p>}
+            {blockedReason !== 'changed' && <small>可查看受保护录音和回收候选。若仍无法辨认，请保留录音。</small>}
+          </div>
+          {blockedReason === 'changed' ? <a className='pbs-admin-button' href='#books'>返回书库核对</a>
+            : <a className='pbs-admin-button' href='#storage'>查看存储空间</a>}
+        </div>}
+        {available ? <ChapterPlayer key={media.media_revision} api={api} media={media} showText={!blockedReason}
+          active={playing} setActive={setPlaying} suspended={!!panel} /> : !blockedReason &&
           <p>{!analyzed ? '请先分析本章，确定人物和对白。' : media.status === 'reclaimed' ? '本章录音已回收，分析仍保留。' :
             '本章还没有录音，已有分析可用于生成。'}</p>}
         {available && media.status !== 'complete' && <p className='pbs-admin-caption'>仅播放已保存的片段，跳过缺失部分。</p>}
@@ -243,7 +308,7 @@ function Chapter({ api, book, ordinal, tab, total, root, reset, refreshList }: R
         {available && <Button className='pbs-ch-link' onClick={() => open('detail')}>录音详情<ChevronRight size={18} /></Button>}
         {(available || media.can_delete) && <Button className='pbs-ch-link danger' disabled={deleteBlocked}
           onClick={() => open('delete')}><Trash2 size={17} />删除本章音频</Button>}
-        {playing ? <small>暂停后可删除本章音频</small> : available && !media.can_delete && <small>本章录音暂时受保护，无法删除。</small>}
+        {!blockedReason && (playing ? <small>暂停后可删除本章音频</small> : available && !media.can_delete && <small>本章录音暂时受保护，无法删除。</small>)}
       </>}
       {tab === 'analysis' && <>
         <ChapterAction {...options} action='analysis' label={analyzed ? '重新分析' : '分析章节'} disabled={busy} />
@@ -291,16 +356,15 @@ function Chapter({ api, book, ordinal, tab, total, root, reset, refreshList }: R
       </a>}
     </div>
     {panel && <ChapterPanel variant='operation' manageBack busy={deleting} title={panels[panel]} close={close}>
-        <small className='pbs-ch-context'>《{book.title}》 · {media.title}</small>
+        <small className='pbs-ch-context'>《{book.title}》 · {blockedReason ? `当前目录「${media.title}」，录音原章名无法核实` : media.title}</small>
         {panel === 'detail' && <>
           <RecordingDetails api={api} media={media} />
           <Button onClick={close}>完成</Button>
         </>}
         {panel === 'delete' && <>
-          <strong>仅删除这一章的录音</strong>
-          <p>保留正文、分析和其他章节。再次收听时可能产生合成用量。</p>
-          {pendingRevision !== media.media_revision && <p role='alert'>录音已变化，请核对最新详情后重新确认。</p>}
-          <Button className='pbs-admin-button pbs-ch-confirm' disabled={deleteBlocked || pendingRevision !== media.media_revision}
+          {target && <RecordingScope media={media} manual={!book.format} />}
+          {confirmedTarget !== target && <p role='alert'>录音已变化，请核对最新详情后重新确认。</p>}
+          <Button className='pbs-admin-button pbs-ch-confirm' disabled={deleteBlocked || confirmedTarget !== target}
             onClick={() => void remove()}>{deleting ? '正在删除…' : '确认删除音频'}</Button>
           <Button data-autofocus disabled={deleting} onClick={close}>取消</Button>
         </>}

@@ -7,7 +7,9 @@
 .heading { margin-bottom: 18px; }
 .settings .heading h1 { font-size: 27px; line-height: 1.35; }
 .settings .heading p { margin-top: 4px; color: var(--sub); font-size: 14px; }
-.account {
+.settings .account {
+  width: 100%;
+  text-align: left;
   display: flex;
   align-items: center;
   gap: 14px;
@@ -27,7 +29,9 @@
   color: var(--on-accent);
   font: 700 22px 'Songti SC', SimSun, serif;
 }
-.accountMeta { min-width: 0; }
+.accountMeta { min-width: 0; flex: 1; }
+.account > svg { flex: none; color: var(--sub); }
+.settings small { display: block; font-size: 13px; color: var(--sub); }
 .accountMeta strong { font-size: 18px; }
 .badge {
   display: inline-block;
@@ -51,7 +55,7 @@
   background: var(--surface);
   overflow: hidden;
 }
-.groupCard + .groupCard { margin-top: 18px; }
+.groupCard + .groupCard { margin-top: 14px; }
 .settings .service {
   display: flex;
   align-items: center;
@@ -69,7 +73,6 @@
 .service > span:nth-child(2) { flex: 1; min-width: 0; }
 .settings .service small { font-size: 13px; line-height: 1.5; margin-top: 2px; }
 .service > svg:last-child { margin-left: auto; color: var(--faint); }
-.service[aria-expanded=true] > svg:last-child { transform: rotate(90deg); }
 .rowIcon {
   display: grid;
   place-items: center;
@@ -93,7 +96,8 @@
 .schemeDot { width: 14px; height: 14px; border-radius: 50%; }
 .settings .logoutRow { color: var(--danger); }
 .logoutRow .rowIcon { color: var(--danger); }
-.panel { display: grid; gap: 10px; padding: 4px 16px 16px; min-width: 0; }
+.panel { display: grid; gap: 14px; padding-block: 4px; min-width: 0; }
+.groupCard > .panel { padding: 16px; }
 .settings .error { color: var(--danger); }
 .preferenceRow {
   display: grid;
@@ -124,7 +128,7 @@
   background: var(--surface2);
 }
 .settings .segments button {
-  min-height: 40px;
+  min-height: 44px;
   padding: 6px 14px;
   color: var(--sub);
   border-radius: 10px;

@@ -40,6 +40,7 @@ import { cancelPreview } from '@/services/privateBookshelf/previewAudio';
 import { loadSession } from '@/services/privateBookshelf/session';
 import { privateReaderBooks } from '@/services/privateBookshelf/readerHost';
 import { ReaderVoicePicker } from '@/components/privateBookshelf/ReaderVoicePicker';
+import { afterPlayerClose, useReaderLayer } from '@/components/privateBookshelf/readerLayers';
 import playbackStyles from '@/components/privateBookshelf/Playback.module.css';
 import { ShelfBookCover } from '@/components/privateBookshelf/ShelfBookCover';
 import { useEnv } from '@/context/EnvContext';
@@ -198,6 +199,26 @@ const TTSPlayerSheet = ({
   const touchOpen = useRef(false);
   const [focusSearch, setFocusSearch] = useState(false);
   const [recent, setRecent] = useState<string[]>([]);
+  const pickerDocument = useRef<Document | undefined>(undefined);
+  pickerDocument.current = pickerHost?.ownerDocument;
+  const currentView = useRef(view);
+  currentView.current = view;
+  useReaderLayer(view === 'voice' || view === 'speed' || view === 'timer' ? view : '', next => {
+    if (!next && currentView.current === 'voice') restoreVoiceFocus.current = true;
+    setView(next || 'main');
+  }, isPrivateMode && isOpen, 'player');
+  // Dialog installs a native Escape listener when it opens. Its callback must
+  // read the current subpage, including a filter portaled outside the dialog.
+  const dismiss = () => {
+    if (!isPrivateMode || currentView.current === 'main') return onClose();
+    if (pickerDocument.current?.querySelector('.vc-sheet-overlay')) return;
+    if (currentView.current === 'voice') restoreVoiceFocus.current = true;
+    setView('main');
+  };
+  const read = (toc = false) => {
+    onClose();
+    if (controllerReady) afterPlayerClose(() => returnToReading(toc));
+  };
   const timerLabel = useCountdownLabel(timeoutTimestamp);
   const iconSize18 = useResponsiveSize(18);
   const iconSize24 = useResponsiveSize(24);
@@ -274,6 +295,22 @@ const TTSPlayerSheet = ({
       (previous === 'speed' ? speedButton : timerButton).current?.focus({ preventScroll: true });
     }
   }, [isOpen, isPrivateMode, view]);
+
+  useEffect(() => {
+    if (!isOpen || !isPrivateMode || view !== 'main') return;
+    const button = voiceButton.current;
+    const scroller = button?.parentElement;
+    if (!button || !scroller) return;
+    const reveal = () => {
+      const bottom = button.getBoundingClientRect().bottom - scroller.getBoundingClientRect().bottom;
+      if (bottom > 0) scroller.scrollTop += Math.ceil(bottom);
+    };
+    reveal();
+    const observer = new ResizeObserver(reveal);
+    observer.observe(scroller);
+    observer.observe(button);
+    return () => observer.disconnect();
+  }, [isOpen, isPrivateMode, view, controllerReady, hasTimeline, chapterRemainingSec === null]);
 
   const handleSelectRate = (value: number) => {
     setRate(value);
@@ -438,7 +475,7 @@ const TTSPlayerSheet = ({
         (privateMain || privatePicker) && '!overflow-hidden',
         privatePicker && 'pt-[env(safe-area-inset-top)]',
       ) : '!px-4 sm:!px-4 mt-[-4px]'}
-      onClose={onClose}
+      onClose={dismiss}
     >
       {/* Keep the shelf cover mounted while visiting settings inside the open sheet. */}
       {(view === 'main' || isPrivateMode) && (
@@ -450,7 +487,7 @@ const TTSPlayerSheet = ({
         ) : undefined}>
           {isPrivateMode && isOpen && (
             <CoverButton aria-label='从封面回到原文' disabled={!controllerReady}
-              onClick={() => { onClose(); returnToReading(); }} className='pbs-sheet-cover mt-auto w-[clamp(7rem,min(52vw,27dvh),13rem)] shrink-0 [&>span]:!w-full [&>span]:shadow-lg'>
+              onClick={() => read()} className='pbs-sheet-cover mt-auto w-[clamp(7rem,min(52vw,27dvh),13rem)] shrink-0 [&>span]:!w-full [&>span]:shadow-lg'>
               <ShelfBookCover bookId={entry?.bookId ?? bookHash} title={book?.title} loadCover={entry?.loadCover} />
             </CoverButton>
           )}
@@ -462,7 +499,7 @@ const TTSPlayerSheet = ({
               </p>
               <button type='button'
                 className='btn mt-3 min-h-11 rounded-full border-0 bg-[var(--player-wash)] px-5 text-[color:var(--player-accent-text)] shadow-none'
-                onClick={() => { onClose(); if (controllerReady) returnToReading(); }}>
+                onClick={() => read()}>
                 <BookOpen size={18} aria-hidden='true' />回到原文
               </button>
             </div>
@@ -539,7 +576,7 @@ const TTSPlayerSheet = ({
             </div>
           )}
           {privateMain ? (
-            <button type='button' ref={voiceButton} aria-label={_('Voice')} disabled={!controllerReady}
+            <button type='button' ref={voiceButton} data-pbs-voice='' aria-label={_('Voice')} disabled={!controllerReady}
               onPointerDown={(event) => { touchOpen.current = event.pointerType === 'touch' || event.pointerType === 'pen'; }}
               onClick={(event) => {
                 const touch = (event.detail > 0 && touchOpen.current) || window.matchMedia?.('(pointer: coarse)').matches;
@@ -628,7 +665,7 @@ const TTSPlayerSheet = ({
       )}
       {privateMain && (
         <div className='grid w-full shrink-0 grid-cols-4 border-t border-[var(--player-line)] pt-1.5 text-[color:var(--player-muted)]'>
-          <button type='button' className={toolbarButton} disabled={!controllerReady} onClick={() => { onClose(); returnToReading(true); }}>
+          <button type='button' className={toolbarButton} disabled={!controllerReady} onClick={() => read(true)}>
             <List size={21} />原文目录
           </button>
           <button type='button' ref={speedButton} className={toolbarButton} aria-label={_('Speed')} onClick={() => setView('speed')}>

@@ -4,7 +4,7 @@ import { createContext, useCallback, useContext, useState, type ReactNode } from
 import { ApiError, type AdminBook, type AiJob, type AudioJobAction, type PrivateBookshelfApi } from '@/services/privateBookshelf';
 import type { AdminTaskStatus } from '@/services/privateBookshelf/adminTasks';
 import { isPartialAnalysisReady, useAiMutation, useAiRead } from './AdminAiState';
-import { aiJobHref, AudioFeedback, AudioProgress, castHref, chapterHref, TaskDestination, TaskPage, taskHref, taskReason, TaskRetryTime } from './AdminAudioUi';
+import { aiJobHref, AudioFeedback, AudioProgress, castHref, chapterHref, TaskDestination, TaskPage, taskHref, taskKinds, taskReason, TaskRetryTime } from './AdminAudioUi';
 import { ChapterPanel, chapterTitle, useAdminChapterTitles } from './AdminChapterRange';
 import { AdminEmpty, AdminStatus, AdminTitle } from './AdminUi';
 
@@ -89,8 +89,7 @@ export function TaskActions({ name, title, kind, status, range, actions = [], ac
     }, controls[action].notice);
   }
   return <>
-      {(!!available.length || (!compact && status === 'ready')) && <div className={compact ? 'pbs-admin-actions' : 'pbs-task-buttons detail'}>
-        {status === 'ready' && !available.length && <Button className='pbs-admin-button primary' disabled><ListChecks size={16} />处理完成</Button>}
+      {!!available.length && <div className={compact ? 'pbs-admin-actions' : 'pbs-task-buttons detail'}>
         {available.map((action) => {
           const { icon: Icon, label } = controls[action];
           const cancel = action === 'cancel';
@@ -128,6 +127,8 @@ export function TaskDetail(props: Props) {
         </div>
         {progress && <TaskProgress {...progress} />}
       </div>
+      {status === 'ready' && source}
+      {status !== 'ready' && <TaskActions {...props} />}
       <div className={`pbs-admin-message pbs-task-note${warning || blocked ? ' error' : ''}`}>
         {blocked && <strong>等待阻塞任务释放占用。</strong>}
         {(reason || status === 'failed') && <strong><TriangleAlert aria-hidden size={16} className='inline' /> {reason || '处理暂时中断。'}</strong>}
@@ -138,9 +139,8 @@ export function TaskDetail(props: Props) {
         </a>)}
       </div>
       <dl><dt>任务类型</dt><dd>{kind}</dd>{range && <><dt>处理范围</dt><dd>{range}</dd></>}{children}</dl>
-      <TaskActions {...props} />
     </section>
-    {source}
+    {status !== 'ready' && source}
   </TaskPage>;
 }
 
@@ -169,18 +169,18 @@ export function AnalysisDetail({ api, jobId, books }: { api: PrivateBookshelfApi
   const book = books.find(({ id }) => id === job?.bookId);
   const current = book && job?.current && (book.content_version == null || book.content_version === job.contentVersion);
   const labels = useAdminChapterTitles(api, job?.bookId ?? '', current && job.totalChapters ? [1] : []);
-  if (!job) return <TaskPage><AdminTitle title='分析章节' /><TaskFeedback {...read} /><a href='#tasks'>返回任务列表</a></TaskPage>;
+  if (!job) return <TaskPage><AdminTitle title={taskKinds.analysis} /><TaskFeedback {...read} /><a href='#tasks'>返回任务列表</a></TaskPage>;
   const partial = isPartialAnalysisReady(job);
   return <>
     <TaskFeedback {...read} />
-    <TaskDetail name='分析章节' kind='分析' title={book?.title ?? '书籍已不可用'} status={job.status === 'waiting_quota' ? 'waiting' : job.status}
+    <TaskDetail name={partial ? '按需分析' : taskKinds.analysis} kind='分析' title={book?.title ?? '书籍已不可用'} status={job.status === 'waiting_quota' ? 'waiting' : job.status}
       statusLabel={partial ? '已按需准备' : undefined} progress={{ completed: job.completedChapters, total: job.totalChapters }}
-      range={job.totalChapters > 0 ? `${partial ? '按需分析' : '全书'} · 共 ${job.totalChapters} 章` : undefined}
+      range={job.totalChapters > 0 ? partial ? `按需完成 ${job.completedChapters} 章 · 全书 ${job.totalChapters} 章` : `全书 · 共 ${job.totalChapters} 章` : undefined}
       reason={taskReason(job.error)} retryAt={job.retryAt} disabled={read.loading || !!read.error} refresh={read.refresh}
       note={!current ? '正文已变化或书籍已不可用，仅可查看原任务。' : partial ? '已完成当前收听范围的分析，可继续分析全书。' : undefined}
       actions={current ? analysisActions(job) : []} act={(action) => api.adminAiJobAction(job.id, action)}
       source={current ? <>
-        <TaskDestination name='查看源章节' icon={<ListChecks size={16} />} href={chapterHref(book.id, 1, 'analysis')}>
+        <TaskDestination name={job.status === 'ready' ? '查看章节分析' : '查看源章节'} icon={<ListChecks size={16} />} href={chapterHref(book.id, 1, 'analysis')}>
           {book.title}{labels.titles.size ? ` · ${chapterTitle(labels.titles, 1)}` : ''}
         </TaskDestination>
         <div className='pbs-admin-actions'>

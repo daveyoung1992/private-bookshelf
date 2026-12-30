@@ -165,7 +165,6 @@ export function GlobalPlayback({
   }, [entry, bookKey, showIndicator]);
   if (!entry) return null;
   return createPortal(<>
-    <span hidden className={styles['palette']} />
     {showIndicator && (mounted || mobileToolbarVisible !== undefined) && <PlaybackBar
       bookKey={bookKey} tts={tts} mounted={mounted} visible={visible} gridInsets={gridInsets}
       mobileToolbarVisible={mobileToolbarVisible} readerPanelOpen={readerPanelOpen}
@@ -367,10 +366,11 @@ function PlaybackBar({
 /**
  * Floating ball gestures. Tap toggles play/pause (never
  * expands). Dragging out makes a full ball anywhere; releasing near either
- * side edge snaps to a hemisphere; dragging to the bottom returns to Dock.
+ * side edge snaps partially offscreen; dragging to the bottom returns to Dock.
  */
 const BALL_SIZE = 56;
-const BALL_EXPOSED = 32;
+// Keep a full mobile touch target inside the viewport on both edges.
+const BALL_EXPOSED = 44;
 const RING_RADIUS = 25;
 const DOCK_APPROACH = 32;
 type Point = { x: number; y: number };

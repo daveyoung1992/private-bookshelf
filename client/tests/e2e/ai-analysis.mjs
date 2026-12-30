@@ -112,12 +112,18 @@ try {
   const [bookId] = await page.getByRole('combobox', { name: '按书筛选' }).selectOption({ label: title });
   await link('全书分析').click();
   assert.equal(await page.getByRole('combobox', { name: '选择书籍' }).inputValue(), bookId);
+  await page.getByText(/如有自动配音待办，可能发布或补充配音并产生合成用量/).waitFor();
+  const accepted = page.waitForResponse(response => new URL(response.url()).pathname === '/api/admin/ai/jobs' && response.request().method() === 'POST');
   await button('确认全书分析').click();
-  await page.getByRole('tab', { name: '进行中', selected: true }).waitFor();
-  const task = page.getByRole('link', { name: '分析章节 · ' + title + ' ·' });
-  await task.or(page.getByText('暂无进行中的任务。')).waitFor();
-  if (!await task.count()) await page.getByRole('tab', { name: '历史记录' }).click();
-  await task.click();
+  const receipt = await accepted;
+  assert.equal(receipt.status(), 202);
+  const current = db.prepare('SELECT content_version,content_hash FROM books WHERE id=?').get(bookId);
+  assert.deepEqual(receipt.request().postDataJSON(), {
+    book_id: bookId, analysis_base: `${current.content_version}:${current.content_hash}`,
+  });
+  const { job } = await receipt.json();
+  await page.waitForURL(url => url.hash === `#tasks/detail/${encodeURIComponent(`ai:${job.id}`)}?view=active&book=${encodeURIComponent(bookId)}`);
+  await page.getByRole('heading', { name: '全书分析', level: 1, exact: true }).waitFor();
   await link('查看人物分析结果').click();
   await page.getByText('小猫在院子里追蝴蝶', { exact: true }).waitFor();
   await page.getByText('全书分析完成', { exact: true }).first().waitFor();

@@ -57,10 +57,10 @@ test('global counts, projected groups, blocker links and permitted actions use t
   expect(running.getByRole('progressbar')).toHaveProperty('value', 2);
   expect(running.getByText(/序言 至 归途/)).toBeTruthy();
   expect(running.getAllByRole('button').map(node => node.textContent)).toEqual(['暂停任务', '取消任务']);
-  const waiting = within(screen.getByRole('article', { name: /范围补齐/ }));
+  const waiting = within(screen.getByRole('article', { name: /补齐章节音频/ }));
   expect(waiting.getAllByRole('button').map(node => node.textContent)).toEqual(['重试任务']);
   const paused = within(screen.getByRole('button', { name: '恢复任务' }).closest('article')!);
-  expect(paused.getByText('章节音频更新')).toBeTruthy();
+  expect(paused.getByText('章节重新处理')).toBeTruthy();
   expect(paused.getAllByRole('button')).toHaveLength(1);
   fireEvent.click(paused.getByRole('button'));
   expect(adminAudioJobAction).toHaveBeenCalledExactlyOnceWith('child', 'resume');
@@ -69,7 +69,7 @@ test('global counts, projected groups, blocker links and permitted actions use t
 test('supplier capacity shows its reason and retry time even without a blocker', async () => {
   const retryAt = new Date(Date.now() + 60_000).toISOString();
   mount([{ ...audio, id: 'audio:b', job_id: 'b', status: 'waiting', wait_reason: 'capacity', retry_at: retryAt, actions: [], blocked_by_ids: [] }]);
-  const row = within(await screen.findByRole('article', { name: /范围补齐/ }));
+  const row = within(await screen.findByRole('article', { name: /补齐章节音频/ }));
   expect(row.getByText('等待合成服务释放可用容量。')).toBeTruthy();
   expect(row.getByText('等待中')).toBeTruthy();
   expect(row.getByText(/预计重试/).querySelector('time')).toHaveProperty('dateTime', retryAt);

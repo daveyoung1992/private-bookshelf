@@ -66,7 +66,7 @@ test('continuing from the book uses manual analysis and refreshes the status of 
   const adminStartAiJob = vi.fn(async () => { current = running; return running; });
   const api = {
     adminAiJobs, adminAiJobStatus, adminStartAiJob, adminAiJobPage: vi.fn(async () => page),
-    adminChapterMedia: { list: vi.fn(async () => ({ total_chapters: 1000, per_page: 32, content_version: 1, chapters: [{ title: '章名' }] })) },
+    adminChapterMedia: { list: vi.fn(async () => ({ analysis_base: 'snapshot', total_chapters: 1000, per_page: 32, content_version: 1, chapters: [{ title: '章名' }] })) },
     adminAiSettings: vi.fn(async () => ({ models: [{ enabled: true, active: true, account_id: 'account', model_id: 'model' }] })),
   } as unknown as PrivateBookshelfApi;
   const book = { id: job.bookId, title: '测试书' } as AdminBook;
@@ -78,7 +78,7 @@ test('continuing from the book uses manual analysis and refreshes the status of 
   expect(adminStartAiJob).not.toHaveBeenCalled();
   fireEvent.click(button('确认全书分析'));
   expect(await screen.findByText('分析任务已提交。')).toBeTruthy();
-  expect(adminStartAiJob).toHaveBeenCalledExactlyOnceWith(job.bookId);
+  expect(adminStartAiJob).toHaveBeenCalledExactlyOnceWith(job.bookId, 'snapshot');
   await waitFor(() => expect(screen.getAllByText('分析中')).toHaveLength(2));
   expect(adminAiJobStatus).toHaveBeenCalledTimes(2);
   expect(screen.queryByRole('button', { name: '开始复核' })).toBeNull();
@@ -90,7 +90,7 @@ test('whole-book analysis requires a title and quota review and opens the return
   const api = {
     adminAiJobs: vi.fn(async () => []), adminStartAiJob,
     adminChapterMedia: { list: vi.fn(async (_id: string, { page }: { page: number }) => ({
-      total_chapters: 33, per_page: 32, content_version: 4, chapters: [{ title: page === 1 ? '序章' : '终曲' }],
+      analysis_base: 'snapshot', total_chapters: 33, per_page: 32, content_version: 4, chapters: [{ title: page === 1 ? '序章' : '终曲' }],
     })) },
     adminAiSettings: vi.fn(async () => ({ models: [{ enabled: true, active: true, account_id: 'a', model_id: 'm' }] })),
   } as unknown as PrivateBookshelfApi;
@@ -104,7 +104,7 @@ test('whole-book analysis requires a title and quota review and opens the return
   await waitFor(() => expect(button('确认全书分析').disabled).toBe(false));
   fireEvent.click(button('确认全书分析'));
   await waitFor(() => expect(window.location.hash).toBe('#jobs/new%2Fjob'));
-  expect(adminStartAiJob).toHaveBeenCalledExactlyOnceWith(book.id);
+  expect(adminStartAiJob).toHaveBeenCalledExactlyOnceWith(book.id, 'snapshot');
 });
 
 test('historical AI failures are read-only and never expose raw errors', async () => {

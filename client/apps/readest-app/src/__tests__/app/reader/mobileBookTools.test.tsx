@@ -174,8 +174,15 @@ it('saves font steps through reader settings and keeps spacing and margin contro
   fireEvent.click(screen.getByLabelText('减小字号'));
   expect(state.save).toHaveBeenCalledWith({}, 'hash-view', 'defaultFontSize', 18);
   fireEvent.click(screen.getByText('进阶排版'));
-  expect(screen.getByRole('slider', { name: 'Line Spacing' })).toBeTruthy();
-  expect(screen.getByRole('slider', { name: 'Page Margin' })).toBeTruthy();
+  const spacing = screen.getByRole('slider', { name: '行距' });
+  expect(spacing.getAttribute('aria-valuetext')).toBe('1.8');
+  expect(screen.getByText('页边距')).toBeTruthy();
+  expect(screen.getByRole('slider', { name: '页边距' }).getAttribute('aria-valuetext')).toMatch(/ px$/);
+  for (const [position, value] of [[0, 0.8], [50, 1.6], [100, 2.4]]) {
+    fireEvent.change(spacing, { target: { value: String(position) } });
+    expect(spacing.getAttribute('aria-valuetext')).toBe(String(value));
+    expect(state.save).toHaveBeenCalledWith({}, 'hash-view', 'lineHeight', value);
+  }
 });
 
 it.each([390, 1280])('opens the shared ten-scheme dialog from the %i px toolbar', width => {

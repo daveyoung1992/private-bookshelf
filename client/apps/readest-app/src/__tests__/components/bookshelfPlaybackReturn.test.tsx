@@ -140,6 +140,25 @@ it('lets Next handle browser history immediately while notifying the companion',
   expect(push).not.toHaveBeenCalled();
 });
 
+it('keeps tool traversal in the companion and lets Next handle a different book', () => {
+  publishPlayback({ bookId: 'narration', chapter: '', title: '原书', playing: false });
+  const { beforePopState, container, route } = mountShell();
+  route('/reader', '/reader.html?book=companion');
+  const companion = mockCompanionSave(container);
+  const handlePopState = beforePopState.mock.lastCall?.[0];
+  const original = location.href;
+  try {
+    history.replaceState({}, '', '/readest/reader.html?book=companion');
+    expect(handlePopState({ options: { pbsLayers: [] } })).toBe(false);
+    expect(companion.save).not.toHaveBeenCalled();
+    history.replaceState({}, '', '/readest/reader.html?book=narration');
+    expect(handlePopState({ options: { pbsLayers: [] } })).toBe(true);
+    expect(companion.save).toHaveBeenCalledOnce();
+  } finally {
+    history.replaceState(null, '', original);
+  }
+});
+
 it('keeps the visible reader when the other book stops without requesting narration', () => {
   publishPlayback({ bookId: 'narration', chapter: '', title: '原书', playing: true });
   const { container, route } = mountShell();

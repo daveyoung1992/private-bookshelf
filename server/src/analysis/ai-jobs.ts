@@ -315,8 +315,8 @@ export class AiJobs {
     return row ? publicJob(row) : null;
   }
 
-  start(bookId: string, userId: string): AiJob {
-    return this.enqueue(bookId, userId, false)!;
+  start(bookId: string, userId: string, analysisBase?: string): AiJob {
+    return this.enqueue(bookId, userId, false, undefined, analysisBase)!;
   }
 
   /** Import completion must succeed even if AI configuration or scheduling is unavailable. */
@@ -347,11 +347,15 @@ export class AiJobs {
     return Number(changes);
   }
 
-  private enqueue(bookId: string, userId: string, automatic: boolean, expected?: BookVersion): AiJob | null {
+  private enqueue(bookId: string, userId: string, automatic: boolean, expected?: BookVersion, analysisBase?: string): AiJob | null {
     const job = withImmediateTransaction(this.db, () => {
       const book = this.db.prepare('SELECT id AS book_id, content_hash, content_version FROM books WHERE id = ?')
         .get(bookId) as BookVersion | undefined;
       if (!book) throw new AiJobError('book_not_found', 404);
+      // Check before returning or promoting a pre-existing automatic inventory job.
+      if (analysisBase !== undefined && analysisBase !== `${book.content_version}:${book.content_hash}`) {
+        throw new AiJobError('book_changed');
+      }
       if (expected && (expected.content_version !== book.content_version || expected.content_hash !== book.content_hash)) return null;
       const existing = this.db.prepare(`${jobSelect} WHERE j.book_id = ? AND j.content_hash = ? AND j.content_version = ?
         AND (? OR j.status IN ('queued', 'running', 'paused', 'waiting_quota'))

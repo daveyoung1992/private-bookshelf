@@ -152,6 +152,12 @@ test('cached heading and live dialogue and narration share one scheduled output'
     if (!phone) await page.waitForFunction(text => navigator.mediaSession.metadata?.title === text, secondSentence);
     assert.equal(f.calls.filter(text => text === secondSentence).length, 1, 'recovery must only read the published audio');
     if (recovery) {
+      // Buffer recovery can outlast the desktop toolbar's five-second idle timer.
+      // Reveal the controls as a reader would, without issuing any playback command.
+      if (!phone) {
+        await page.mouse.move(450, 370);
+        await page.mouse.move(450, 732);
+      }
       await page.getByTestId('global-player').getByText(/即时合成/).waitFor({ state: 'visible', timeout: 4000 });
       await page.evaluate(() => window.dispatchEvent(new Event('pagehide')));
       // Diagnostics can arrive in an earlier batch than the final audible clip.

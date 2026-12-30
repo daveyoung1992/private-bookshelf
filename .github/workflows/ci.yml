@@ -115,6 +115,7 @@ jobs:
           node tests/e2e/shelf-details.mjs
           node tests/e2e/shelf-resume.mjs
           node tests/e2e/reader-state.mjs
+          node tests/e2e/reader-navigation.mjs
           node tests/e2e/admin-crud.mjs
           node tests/e2e/admin-mobile-tasks.mjs
           node tests/e2e/admin-audit.mjs
@@ -146,6 +147,7 @@ jobs:
           PBS_E2E_CHANNEL: webkit
         run: |
           corepack pnpm exec playwright install --with-deps webkit
+          PBS_E2E_ENGINE=webkit node tests/e2e/reader-navigation.mjs
           node tests/e2e/continuous-listening.mjs
           node --experimental-transform-types tests/e2e/continuous-cast.mjs
       - name: Stop local services

@@ -5,6 +5,7 @@ import { shelfSchemeVars } from '@/components/privateBookshelf/colorSchemes';
 import { isPrivateReader, privateShelfUrl } from '@/services/privateBookshelf/readerHost';
 import BookshelfShell from '@/components/privateBookshelf/BookshelfShell';
 import '../styles/globals.css';
+import playback from '@/components/privateBookshelf/Playback.module.css';
 
 // Next keeps a playing Reader mounted behind the shelf. Only the visible route
 // owns system chrome, including on direct entry and history navigation.
@@ -34,6 +35,8 @@ export default function App(props: AppProps) {
   const { Component, pageProps } = props;
   return isPrivateReader ? <>
     <PrivateChrome reading={props.router.pathname === '/reader'} />
+    {/* The portaled player outlives the Reader route, including on admin pages. */}
+    <span hidden className={playback['palette']} />
     <BookshelfShell {...props} />
   </> : <Component {...pageProps} />;
 }

@@ -1,4 +1,5 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { useSyncExternalStore } from 'react';
 import { afterEach, expect, test, vi } from 'vitest';
 import { AdminAuthSettings } from '@/components/privateBookshelf/AdminAuthSettings';
 import type { AuthSettings } from '@/components/privateBookshelf/AdminAuth';
@@ -35,7 +36,15 @@ function setup(config: Partial<typeof stored> = {}, overrides: Partial<AuthSetti
   });
   const api = new PrivateBookshelfApi({ host: { baseUrl: 'https://books.example' }, session: () => ({ accessToken: 'fixture-access', refreshToken: 'fixture-refresh' }), fetchImpl: fetcher });
   const reload = vi.fn();
-  render(<AdminAuthSettings api={api} settings={settings} reload={reload} />);
+  history.replaceState(null, '', '#auth');
+  function Route() {
+    const hash = useSyncExternalStore((sync) => {
+      window.addEventListener('hashchange', sync);
+      return () => window.removeEventListener('hashchange', sync);
+    }, () => location.hash);
+    return <AdminAuthSettings key={hash} api={api} settings={settings} reload={reload} />;
+  }
+  render(<Route />);
   return { reload, writes, fetcher };
 }
 
@@ -87,7 +96,12 @@ test('opens OIDC configuration before it is ready, copies the callback and tests
   expect(screen.queryByRole('dialog')).toBeNull();
   expect(reload).not.toHaveBeenCalled();
   click('返回认证与安全');
-  expect(button('配置 OIDC')).toHaveProperty('disabled', false);
+  click('继续编辑');
+  expect(screen.getByLabelText('Client ID')).toHaveProperty('value', stored.client_id);
+  click('返回认证与安全');
+  click('放弃修改');
+  expect(await screen.findByRole('button', { name: '配置 OIDC' })).toBe(document.activeElement);
+  expect(location.hash).toBe('#auth');
 });
 
 test('retains the stored secret by omission, invalidates the test on edit and saves only after confirmation and verification', async () => {
@@ -110,7 +124,8 @@ test('retains the stored secret by omission, invalidates the test on edit and sa
   expect(writes).toHaveLength(1);
   click(saveButton);
   await verifyAdmin();
-  await waitFor(() => expect(reload).toHaveBeenCalledOnce());
+  await screen.findByRole('button', { name: '配置 OIDC' });
+  expect(reload).not.toHaveBeenCalled();
   expect(writes).toEqual([{ path: `${path}/test`, body }, { path: '/api/account/reauth', body: { password: 'fixture-current' } },
     { path, body: { ...body, label: '机构账号', max_hours: 12 } }]);
   expect(screen.getByRole('checkbox', { name: /统一账号（OIDC）/ }).getAttribute('aria-checked')).toBe('false');
@@ -128,7 +143,8 @@ test.each(['Issuer（发行方）', 'Client ID'])('requires a new secret choice 
   await screen.findByText('OIDC Discovery 测试成功。');
   click(saveButton);
   await verifyAdmin();
-  await waitFor(() => expect(reload).toHaveBeenCalledOnce());
+  await screen.findByRole('button', { name: '配置 OIDC' });
+  expect(reload).not.toHaveBeenCalled();
   const body = { version: 7, issuer: field === 'Client ID' ? stored.issuer : value,
     client_id: field === 'Client ID' ? value : stored.client_id, client_secret: 'fixture-new-secret', label: stored.label, max_hours: 24 };
   expect(writes.filter(write => write.path.startsWith(path))).toEqual([{ path: `${path}/test`, body }, { path, body }]);
@@ -145,7 +161,8 @@ test.each([{ target: null }, { target: ['oidc'] as AuthSettings['target'] }])('l
   change('OIDC 会话有效期（小时）', '48');
   click(saveButton);
   await verifyAdmin();
-  await waitFor(() => expect(reload).toHaveBeenCalledOnce());
+  await screen.findByRole('button', { name: '配置 OIDC' });
+  expect(reload).not.toHaveBeenCalled();
   expect(writes.filter(write => write.path === path)).toEqual([{ path, body: { version: 7, issuer: stored.issuer,
     client_id: stored.client_id, label: '机构账号', max_hours: 48 } }]);
 });

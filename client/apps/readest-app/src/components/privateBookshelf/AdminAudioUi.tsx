@@ -1,4 +1,5 @@
 import { useAdminMobile } from './AdminMobile';
+import type { ActiveTaskSummary } from '@/services/privateBookshelf/adminTasks';
 import { AdminMobileRows } from './AdminMobileRows';
 import { ChevronRight } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
@@ -87,6 +88,11 @@ export function tasksHref({ view = 'active', book, blocked_by, category, status,
   }
   return `#tasks?${query.join('&')}`;
 }
+
+export const taskKinds = {
+  replenishment: '自动补货', targeted: '补齐章节音频', regeneration: '角色重录', plan_diff: '章节音频更新',
+  chapter_reprocess: '章节重新处理', analysis: '全书分析', reading_analysis: '朗读分析',
+} satisfies Record<ActiveTaskSummary['kind'], string>;
 
 export function taskHref(page: 'analysis' | 'fill' | 'detail', id: string) {
   return `#tasks/${page}/${encodeURIComponent(id)}`;

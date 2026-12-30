@@ -91,6 +91,33 @@ test.each(combinations.map((methods) => ({ methods })))('shows only allowed memb
   expect(screen.getByRole('link', { name: '小明（reader） 账号' }).getAttribute('href')).toBe(`#${account}`);
 });
 
+test.each([
+  ['权限', '顶部'], ['权限', '页内'], ['账号', '顶部'], ['账号', '页内'], ['权限试算', '顶部'], ['权限试算', '页内'],
+])('16 restores pending search and trigger after %s via %s', async (entry, back) => {
+  const { posted } = open('users?pending=1', { members: [admin, { ...member, status: 'pending' }] });
+  const search = await screen.findByRole('searchbox', { name: '搜索成员' });
+  fireEvent.change(search, { target: { value: 'reader' } });
+  const name = entry === '权限试算' ? entry : `小明（reader） ${entry}`;
+  fireEvent.click(screen.getByRole('link', { name }));
+  const links = await screen.findAllByRole('link', { name: '返回成员' });
+  await waitFor(() => expect(screen.getAllByRole('link', { name: '返回成员' })).toHaveLength(2));
+  if (entry === '权限') {
+    fireEvent.change(screen.getByLabelText('访问范围'), { target: { value: 'all' } });
+    fireEvent.click(screen.getByRole('checkbox', { name: '开启年龄限制' }));
+    history.back();
+    fireEvent.click(await screen.findByRole('button', { name: '继续编辑' }));
+    expect(screen.getByLabelText('访问范围')).toHaveProperty('value', 'all');
+    expect(screen.getByLabelText('适龄上限')).toHaveProperty('value', '12');
+  }
+  fireEvent.click(back === '顶部' ? links[0]! : screen.getAllByRole('link', { name: '返回成员' })[1]!);
+  if (entry === '权限') click('放弃修改');
+  expect(await screen.findByRole('searchbox', { name: '搜索成员' })).toHaveProperty('value', 'reader');
+  expect(location.hash).toBe('#users?pending=1');
+  expect(screen.getByRole('checkbox', { name: /仅显示待审批/ }).getAttribute('aria-checked')).toBe('true');
+  expect(document.activeElement).toBe(screen.getByRole('link', { name }));
+  expect(posted(`users/${encodeURIComponent(member.id)}`)).toEqual([]);
+});
+
 test('guards direct creation routes and disallows empty or unconfigured methods', async () => {
   open('new-user', { methods: ['passkey'] });
   await screen.findByText('当前登录方式不支持此开户操作。');
@@ -207,6 +234,31 @@ test('cancelling retains current methods and offers no historical password delet
   await waitFor(() => expect(posted('auth/transition')).toEqual([expect.objectContaining({ action: 'cancel', methods: ['passkey', 'oidc'] })]));
   await screen.findByRole('button', { name: '取消计划' });
   expect(screen.queryByText(/清除历史密码/)).toBeNull();
+});
+
+test.each(['password', 'passkey'] as const)('19 keeps failed %s invitation verification on the same control without fallback', async method => {
+  const { posted } = open('users', {}, {
+    [securityPath]: () => security(method),
+    '/api/account/reauth': () => Response.json({}, { status: 403 }),
+  });
+  fireEvent.click(await screen.findByRole('button', { name: '邀请成员' }));
+  click('生成邀请链接');
+  const dialog = within(await screen.findByRole('dialog', { name: '验证管理员身份' }));
+  const control = method === 'password' ? dialog.getByLabelText('管理员密码') : dialog.getByRole('button', { name: '验证通行密钥' });
+  if (method === 'password') {
+    fireEvent.change(control, { target: { value: 'invalid' } });
+    click('验证并执行');
+  } else {
+    vi.mocked(authenticatePasskey).mockRejectedValueOnce(new DOMException('Cancelled', 'NotAllowedError'));
+    fireEvent.click(control);
+    expect(dialog.queryByLabelText('管理员密码')).toBeNull();
+  }
+  const alert = await dialog.findByRole('alert');
+  await waitFor(() => expect(document.activeElement).toBe(control));
+  expect(control.getAttribute('aria-describedby')).toBe(alert.id);
+  if (method === 'password') expect(control).toHaveProperty('value', '');
+  click('取消');
+  expect(posted('invitations/create')).toEqual([]);
 });
 
 test('quick invitation verifies the administrator and shows the real receipt only until closed', async () => {

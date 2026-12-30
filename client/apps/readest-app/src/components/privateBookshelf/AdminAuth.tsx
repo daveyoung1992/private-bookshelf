@@ -1,5 +1,5 @@
 import { Button, Dialog, DialogBackdrop, DialogPanel, DialogTitle } from '@headlessui/react';
-import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
+import { createContext, useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { ApiError, type PrivateBookshelfApi } from '@/services/privateBookshelf';
 import { authRequest, getSecurity, type AccountInfo } from '@/services/privateBookshelf/authFlows';
 import AccountReauth from './AccountReauth';
@@ -69,22 +69,71 @@ export function AdminSecurity({ api, children }: { api: PrivateBookshelfApi; chi
   </SecurityRead.Provider>;
 }
 
+// A quick invitation and its nested confirmation each own one dismissible layer.
+// Store no action or proof in history. Returning forward cannot replay a challenge.
+export function useInvitationBack(open: boolean, close: () => void) {
+  const id = useId();
+  const dismiss = useRef(close);
+  dismiss.current = close;
+  useEffect(() => {
+    if (!open) return;
+    const url = location.href;
+    const parent = history.state?.pbsInvitation;
+    const back = (event: PopStateEvent) => {
+      if (location.href === url && event.state?.pbsInvitation === parent) dismiss.current();
+    };
+    const timer = window.setTimeout(() => {
+      if (location.href !== url) return;
+      history.pushState({ pbsInvitation: id }, '');
+      window.addEventListener('popstate', back);
+    }, 0);
+    return () => {
+      clearTimeout(timer);
+      window.removeEventListener('popstate', back);
+      if (location.href === url && history.state?.pbsInvitation === id) history.back();
+    };
+  }, [open, id]);
+}
+
 type ConfirmProps = {
   api: PrivateBookshelfApi;
   children: ReactNode;
   className?: string;
+  context?: string;
+  quickInvite?: boolean;
   disabled?: boolean;
   onConfirm: () => void | Promise<void>;
 };
 
 // Keep the pending action in this component only. Dismissal, navigation and a
 // failed challenge cannot authorize a later click or replay a previous write.
-export function AdminConfirm({ api, children, className, disabled, onConfirm }: ConfirmProps) {
+export function AdminConfirm({ api, children, className, disabled, onConfirm, context, quickInvite }: ConfirmProps) {
   const readSecurity = useContext(SecurityRead);
   const [state, setState] = useState<'checking' | 'failed' | { info: AccountInfo; confirmed: () => void }>();
   const pending = useRef<(() => void) | null>(null);
   const cancel = () => { pending.current = null; setState(undefined); };
-  useEffect(() => {
+  const trigger = useRef<HTMLButtonElement>(null);
+  const viewport = useRef<HTMLDivElement>(null);
+  const dismiss = () => {
+    cancel();
+    requestAnimationFrame(() => trigger.current?.focus({ preventScroll: true }));
+  };
+  const verifying = typeof state === 'object';
+  useInvitationBack(!!quickInvite && verifying, dismiss);
+  useLayoutEffect(() => {
+    const screen = window.visualViewport;
+    const node = viewport.current;
+    if (!verifying || !screen || !node) return;
+    const resize = () => {
+      node.style.height = `${screen.height}px`;
+      node.style.top = `${screen.offsetTop}px`;
+    };
+    resize();
+    screen.addEventListener('resize', resize);
+    screen.addEventListener('scroll', resize);
+    return () => { screen.removeEventListener('resize', resize); screen.removeEventListener('scroll', resize); };
+  }, [verifying]);
+  useLayoutEffect(() => {
     setState(undefined);
     return () => { pending.current = null; };
   }, [api, disabled]);
@@ -109,19 +158,21 @@ export function AdminConfirm({ api, children, className, disabled, onConfirm }: 
   const checking = state === 'checking';
   const { info, confirmed } = typeof state === 'object' ? state : {};
   return <>
-    <Button type='button' className={className ?? 'set-primary'} disabled={disabled || checking} aria-busy={checking}
+    <Button ref={trigger} type='button' className={className ?? 'set-primary'} disabled={disabled || checking || verifying} aria-busy={checking}
       onClick={begin}>{children}</Button>
     {state === 'failed' && <p className='set-feedback error' role='alert'>无法确认管理员验证方式，操作未执行。请重试。</p>}
-    {info && confirmed && <Dialog open onClose={cancel} className='relative z-[200]'>
+    {info && confirmed && <Dialog open onClose={dismiss} className='relative z-[200]'>
       <DialogBackdrop className='fixed inset-0 bg-black/40' />
-      <div className='fixed inset-0 flex items-center justify-center overflow-y-auto p-4'>
-        <DialogPanel className='pbs-admin pbs-settings-section max-h-full w-full max-w-sm overflow-y-auto rounded-2xl p-5 shadow-xl'
-          style={{ margin: 0, backgroundColor: 'var(--set-paper)' }}
+      <div ref={viewport} className='fixed inset-x-0 top-0 flex h-dvh items-center justify-center p-3'>
+        <DialogPanel className='pbs-admin pbs-settings-section max-h-full w-full max-w-sm rounded-2xl p-3 shadow-xl'
+          style={{ margin: 0, backgroundColor: 'var(--set-paper)', gridTemplateRows: 'minmax(0, 1fr) auto', gap: 4 }}
           onSubmit={(event) => event.stopPropagation()}>
-          <DialogTitle className='text-lg font-semibold'>验证管理员身份</DialogTitle>
-          <p className='my-2 text-sm'>请验证管理员身份以执行「{children}」。取消后不会执行此操作。</p>
-          <AccountReauth api={api} account={info} adminConfirm onSuccess={confirmed} />
-          <Button type='button' className='set-text neutral mt-2 w-full' onClick={cancel}>取消</Button>
+          <div className='min-h-0 overflow-y-auto overscroll-contain p-1'>
+            <DialogTitle className='text-lg font-semibold'>验证管理员身份</DialogTitle>
+            <div className='my-2 text-sm'>{context && <strong className='block'>{context}</strong>}验证后执行「{children}」。取消不会执行此操作。</div>
+            <AccountReauth api={api} account={info} adminConfirm onSuccess={confirmed} />
+          </div>
+          <Button type='button' className='set-text neutral w-full' onClick={dismiss}>取消</Button>
         </DialogPanel>
       </div>
     </Dialog>}

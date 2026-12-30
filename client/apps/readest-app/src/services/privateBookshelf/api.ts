@@ -8,6 +8,7 @@
  *  - with `bookId`, the server enforces its shared book-permission gate first.
  */
 
+import type { operations } from '@/contract-types/generatedApiTypes';
 import { createAdminChapterMedia } from './adminChapterMedia';
 import { createAdminRoleRecordings } from './adminRoleRecordings';
 import { createAdminLibraryApi, type AdminLibraryApi } from './apiAdminLibrary';
@@ -18,7 +19,7 @@ import { PlaybackApi, type PlaybackActivityInput, type PlaybackSessionCreateInpu
 import { createReaderApi, type ReaderApi } from './apiReader';
 import { createReaderPluginsApi } from './apiReaderPlugins';
 import type { Request } from './apiRequest';
-import type { AdminPreviewAudio } from './apiTransport';
+import { ApiError, type AdminPreviewAudio } from './apiTransport';
 import { TtsApi, type SpeakBookCastInput } from './apiTts';
 import type { QualityBatch, QualityQuery, QualitySection } from './qualityTypes';
 import type {
@@ -462,9 +463,11 @@ export class PrivateBookshelfApi {
     return (await this.request<{ jobs: AiJob[] }>('/api/admin/ai/jobs', { cache: 'no-store', signal }, true, false, { book_id: bookId })).jobs;
   }
 
-  async adminStartAiJob(bookId: string): Promise<AiJob> {
+  async adminStartAiJob(bookId: string, analysisBase: string): Promise<AiJob> {
+    if (!analysisBase?.trim()) throw new ApiError(409, '正文已更新，请刷新。', 'book_changed');
+    const body: operations['postAdminAiJobs']['requestBody']['content']['application/json'] = { book_id: bookId, analysis_base: analysisBase };
     return (await this.request<{ job: AiJob }>('/api/admin/ai/jobs', {
-      method: 'POST', body: JSON.stringify({ book_id: bookId }),
+      method: 'POST', body: JSON.stringify(body), redirect: 'error',
     })).job;
   }
 

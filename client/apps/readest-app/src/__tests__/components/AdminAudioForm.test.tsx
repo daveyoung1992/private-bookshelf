@@ -6,7 +6,7 @@ import type { AdminBook, PrivateBookshelfApi } from '@/services/privateBookshelf
 
 const book = { id: 'book/1', title: '雾港来信', enabled: true, content_version: 1 } as AdminBook;
 const directory = {
-  content_version: 1, cast_revision_id: 'cast', total_chapters: 5, per_page: 32,
+  content_version: 1, analysis_base: 'snapshot', cast_revision_id: 'cast', total_chapters: 5, per_page: 32,
   chapters: ['序幕', '来信', '旧港', '风暴', '归来'].map((title, index) => ({
     title, chapter_ordinal: index + 1, status: index % 2 ? 'complete' : 'partial',
   })),
@@ -93,11 +93,12 @@ test('whole-book analysis confirms the selected title range and budget without r
   expect(await screen.findByText('序幕 至 归来')).toBeTruthy();
   expect(screen.getByText('共 5 章')).toBeTruthy();
   expect(screen.getByText(/保留现有录音，可能消耗分析额度/)).toBeTruthy();
+  expect(screen.getByText(/如有自动配音待办，可能发布或补充配音并产生合成用量/)).toBeTruthy();
   expect(document.body.textContent).not.toMatch(/secret-account|secret-model/);
   expect(adminStartAiJob).not.toHaveBeenCalled();
   fireEvent.click(screen.getByRole('button', { name: '确认全书分析' }));
-  await waitFor(() => expect(onSubmitted).toHaveBeenCalledExactlyOnceWith('book2'));
-  expect(adminStartAiJob).toHaveBeenCalledExactlyOnceWith('book2');
+  await waitFor(() => expect(onSubmitted).toHaveBeenCalledExactlyOnceWith('book2', 'ai:analysis/1'));
+  expect(adminStartAiJob).toHaveBeenCalledExactlyOnceWith('book2', 'snapshot');
 });
 
 test('a paused analysis opens its actual task instead of creating another', async () => {
@@ -107,15 +108,24 @@ test('a paused analysis opens its actual task instead of creating another', asyn
   expect(adminStartAiJob).not.toHaveBeenCalled();
 });
 
-test('submission via the parent route returns to one task list filtered by the submitted book', async () => {
+test('an accepted whole-book job opens by ID even if it finished before the first active read', async () => {
   const { api, view } = setup('analysis');
   view.unmount();
-  const props = { api, books: [book], load: async () => ({ tasks: [], reading_file_queue: null, next_offset: null }) };
+  const adminAiJobStatus = vi.fn(async () => ({ job: { id: 'analysis/1', bookId: book.id, current: true, contentVersion: 1,
+    status: 'ready', completedChapters: 5, totalChapters: 5 } }));
+  const props = { api: { ...api, adminAiJobStatus } as unknown as PrivateBookshelfApi, books: [book],
+    load: async () => ({ tasks: [], reading_file_queue: null, next_offset: null }) };
   const route = 'tasks/analysis/book%2F1';
   window.history.replaceState(null, '', `#${route}`);
   const { rerender } = render(<AdminTasks {...props} route={route} />);
   fireEvent.click(await screen.findByRole('button', { name: '确认全书分析' }));
-  await waitFor(() => expect(window.location.hash).toBe('#tasks?view=active&book=book%2F1'));
+  await waitFor(() => expect(window.location.hash).toBe('#tasks/detail/ai%3Aanalysis%2F1?view=active&book=book%2F1'));
+  rerender(<AdminTasks {...props} route='tasks/detail/ai%3Aanalysis%2F1' search='view=active&book=book%2F1' />);
+  expect(await screen.findByRole('heading', { name: '全书分析' })).toBeTruthy();
+  expect(await screen.findByRole('link', { name: '查看人物分析结果' })).toHaveProperty('hash', '#jobs/analysis%2F1');
+  expect(adminAiJobStatus).toHaveBeenCalledWith('analysis/1', expect.any(AbortSignal));
+  expect(screen.getByRole('link', { name: /查看章节分析/ })).toHaveProperty('hash', '#books/book%2F1/chapters/1/analysis');
+  expect(screen.getByRole('link', { name: '返回任务列表' })).toHaveProperty('hash', '#tasks?view=active&book=book%2F1');
   rerender(<AdminTasks {...props} route='tasks' search='view=active&book=book%2F1' />);
   expect(await screen.findByText('筛选书籍 · 雾港来信')).toBeTruthy();
   expect(screen.getByRole('link', { name: '清除筛选' })).toHaveProperty('hash', '#tasks?view=active');

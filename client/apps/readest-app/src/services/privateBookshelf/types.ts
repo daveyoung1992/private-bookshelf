@@ -365,7 +365,7 @@ export type BookAudioChapter = {
 };
 export type BookAudioPage = {
   total_chapters: number; chapters: BookAudioChapter[]; page: number; per_page: number;
-  filtered_total: number; content_version: number; cast_revision_id: string | null;
+  filtered_total: number; content_version: number; analysis_base?: string; cast_revision_id: string | null;
 };
 export type AudioJobScope = { start: number; end: number };
 export type AudioInventoryItem = {

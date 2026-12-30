@@ -106,13 +106,22 @@ try {
   await admin.getByText(/5 小时/).first().waitFor();
   await link('返回').click();
   await link('调用明细').click();
-  await link('备用音色 · 成功').click();
+  await admin.setViewportSize({ width: 320, height: 568 });
+  const attempt = link('备用音色 · 成功');
+  await admin.getByRole('button', { name: '筛选调用' }).waitFor();
+  await attempt.waitFor();
+  assert.ok(await admin.locator('.pbs-admin-content a[href*="/detail/"]').first().evaluate(row =>
+    row.getBoundingClientRect().top < document.querySelector('.pbs-admin-bottom').getBoundingClientRect().top));
+  await attempt.click();
   const detail = (name, value) => admin.locator('dt').filter({ hasText: new RegExp(`^${name}$`) })
     .locator('xpath=following-sibling::dd').filter({ hasText: new RegExp(`^${value}$`) });
   await detail('实际账号', '备用供应商').waitFor();
   await detail('音色组', '暖声组合').waitFor();
   await admin.getByText('成功', { exact: true }).waitFor();
   await admin.screenshot({ path: '/tmp/pbs-managed-tts-usage.png', fullPage: true });
+  await link('返回').click();
+  await attempt.and(admin.locator(':focus')).waitFor();
+  await admin.setViewportSize({ width: 1180, height: 900 });
 
   const { page: reader, books: readerBooks } = await login('voice-reader', readerPassword, { width: 850, height: 680 }, 'en-US');
   // Verify reader visibility independently of the removed settings catalog.

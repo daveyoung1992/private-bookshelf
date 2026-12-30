@@ -145,7 +145,7 @@ function ReportFilters({ section, query, params, books, users }: Catalog & {
           href={qualityHref(section, next)} aria-current={selected ? 'true' : undefined}>{label}</a>;
       })}
     </div>;
-  return <section className='pbs-admin-panel pbs-admin-stack' aria-label='筛选播放体验'>
+  return <section id='quality-filters' tabIndex={-1} className='pbs-admin-panel pbs-admin-stack' aria-label='筛选播放体验'>
     {section === 'overview' && dateShortcuts}
     <form onSubmit={apply} className='pbs-admin-stack'>
       {section === 'sessions' && <div className='pbs-admin-toolbar' style={{ alignItems: 'end' }}>

@@ -2931,7 +2931,9 @@ export interface paths {
         put?: never;
         /**
          * 啟動指定書籍的人物分析任務
-         * @description 任務固定書籍的目前內容版本，按章持久化結果。若已有同版本活動任務可直接回傳該任務；未完成的自動庫存分析亦可轉為手動全書分析。
+         * @description 僅支援全書分析，請求接受 book_id 和可選的正文核對值 analysis_base。提供章節範圍或其他欄位會被拒絕，不會退回全書派發。
+         *     任務固定書籍的目前內容版本，按章持久化結果。若已有同版本活動任務可直接回傳該任務；未完成的自動庫存分析亦可轉為手動全書分析。
+         *     受管站點若有待處理的自動配音，分析結果可能觸發配音發布、角色綁定與音頻補貨，合成用量另計。
          *     建立或取得任務後喚醒排程並審計，202 僅表示接受請求。實際模型由排程在分段呼叫時選擇，可能產生供應商費用。
          *     目前正文版本的有效分析完成全書所有章節時，服務端自動生成重要人物簡介與關係。漸進式分析同樣適用，無須手動發布。僅部分章節完成時即使任務為 ready 也不生成。簡介用量記為 character_brief。
          */
@@ -7095,6 +7097,8 @@ export interface components {
             status: "empty" | "partial" | "complete" | "reclaimed" | "failed";
         };
         BookAudioPage: {
+            /** @description 全書分析確認用的正文核對值 */
+            analysis_base?: string;
             content_version: components["schemas"]["AudioPositiveSafeInteger"];
             /** @description 當前內容的已發布配音版本，無對應版本為 null */
             cast_revision_id: string | null;
@@ -7163,8 +7167,10 @@ export interface components {
             cast_revision_id: string | null;
             /** @description 當前錄音清單識別碼，舊式錄音或沒有清單時可為 null */
             manifest_id: string | null;
-            /** @description 當前內容版本的章節錄音及引用狀態摘要，供刪除時確認 */
+            /** @description 綁定正文、章節身分、標題及所有錄音引用的核對值，供刪除時確認 */
             media_revision: components["schemas"]["Sha256"];
+            /** @description 刪除涵蓋的全部錄音引用數，包含保留修訂，與當前可播片段數分開計算 */
+            deletion_references?: number;
             /** @description 存在錄音引用且當前無工作或收聽保護 */
             can_delete: boolean;
             clips: components["schemas"]["ChapterClip"][];
@@ -14506,14 +14512,14 @@ export interface operations {
             content: {
                 "application/json": {
                     book_id: string;
-                } & {
-                    [key: string]: unknown;
+                    /** @description 管理端確認頁必須帶上章節列表的原始核對值 */
+                    analysis_base?: string;
                 };
             };
         };
         responses: {
             202: components["responses"]["JobAccepted"];
-            /** @description JSON 或 book_id 不合法（bad_request） */
+            /** @description JSON 或 book_id 不合法，或提供了額外欄位（bad_request） */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -14533,7 +14539,7 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
-            /** @description 同版本已有互斥活動任務（active_job_exists）、無章節（no_chapters）、尚未選定模型（not_configured）或模型不可用（model_unavailable） */
+            /** @description 正文已變更（book_changed）、同版本已有互斥活動任務（active_job_exists）、無章節（no_chapters）、尚未選定模型（not_configured）或模型不可用（model_unavailable） */
             409: {
                 headers: {
                     [name: string]: unknown;

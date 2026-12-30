@@ -3,7 +3,7 @@ import { ArrowRight, Pause, Play } from 'lucide-react';
 import { useCallback, useMemo, useState } from 'react';
 import type { AdminBook, AudioInventoryItem, PrivateBookshelfApi } from '@/services/privateBookshelf';
 import { useAiMutation, useAiRead } from './AdminAiState';
-import { AudioFeedback, audioJobsHref, castHref, chapterHref, TaskPage, taskHref, taskReason, TaskRows, useTaskMobile } from './AdminAudioUi';
+import { AudioFeedback, audioJobsHref, castHref, chapterHref, TaskPage, taskHref, taskKinds, taskReason, TaskRows, useTaskMobile } from './AdminAudioUi';
 import { chapterTitle, useAdminChapterTitles } from './AdminChapterRange';
 import { TaskFeedback } from './AdminTaskDetail';
 import { AdminEmpty, AdminTitle } from './AdminUi';
@@ -89,7 +89,7 @@ function InventoryCard({ api, book, item, disabled, toggle }: Entry & {
       <Button className='pbs-admin-button' disabled={disabled || !book.enabled || !item} onClick={() => item && toggle(item)}>
         {item?.paused ? <Play size={14} /> : <Pause size={14} />}{item?.paused ? '恢复库存' : '暂停库存'}
       </Button>
-      <a className='pbs-admin-button primary' href={taskHref('fill', book.id)}>范围补齐</a>
+      <a className='pbs-admin-button primary' href={taskHref('fill', book.id)}>{taskKinds.targeted}</a>
       <a className='pbs-admin-button' href={taskHref('analysis', book.id)}>全书分析</a>
     </div>
     <dl>

@@ -5,7 +5,7 @@ import { ApiError, type AdminBook, type AudioJob, type PrivateBookshelfApi } fro
 import type { AdminTaskStatus } from '@/services/privateBookshelf/adminTasks';
 import { readingPlanAdmin, type ReadingPlanAnalysisJob } from '@/services/privateBookshelf/readingPlanAdmin';
 import { useAiRead } from './AdminAiState';
-import { bookHref, castHref, chapterHref, TaskDestination, TaskPage, taskReason } from './AdminAudioUi';
+import { bookHref, castHref, chapterHref, TaskDestination, TaskPage, taskKinds, taskReason } from './AdminAudioUi';
 import { AdminBookTaskBoard } from './AdminBookTaskBoard';
 import { chapterRangeTitle, chapterTitle, useAdminChapterTitles } from './AdminChapterRange';
 import { TaskDetail, TaskFeedback, taskStatuses } from './AdminTaskDetail';
@@ -20,7 +20,7 @@ export function audioJobName(job: AudioJob) {
   if (job.regeneration) return job.regeneration.character_id === undefined ? '重新生成音频'
     : job.regeneration.character_id === null ? '旁白重录' : '角色重录';
   if ('diff_id' in job && job.diff_id) return '更新音频';
-  return job.selection?.kind === 'range' ? '范围补齐' : '生成音频';
+  return job.selection?.kind === 'range' ? taskKinds.targeted : '生成音频';
 }
 
 export function useAudioRange(api: PrivateBookshelfApi, book: AdminBook | undefined, job?: AudioJob) {
@@ -63,13 +63,24 @@ function AudioDetail({ api, book, job, disabled, refresh }: {
   const roleId = job.regeneration ? job.regeneration.character_id : undefined;
   const roleName = job.regeneration?.character_name ?? job.current?.character_name ?? null;
   const live = job.current;
-  return <TaskDetail name={audioJobName(job)} title={book?.title ?? '书籍已不可用'} kind='语音' status={status}
+  const checkInventory = range && !job.regeneration && job.selection?.kind === 'range'
+    && (poll(job) || status === 'paused' || status === 'failed');
+  const loadKind = useCallback(async () => {
+    if (!checkInventory) return null;
+    const { books } = await api.adminTaskBooks({ book_id: job.book_id });
+    const snapshot = books.find(entry => entry.book_id === job.book_id && entry.content_version === job.content_version);
+    if (snapshot?.synthesis?.job_id === job.id) return snapshot.synthesis.kind;
+    return snapshot?.active_tasks?.find(task => task.id === `audio:${job.id}`)?.kind ?? null;
+  }, [api, job.id, job.book_id, job.content_version, checkInventory]);
+  const kind = useAiRead(loadKind, '暂时无法核对补货方式。').data;
+  const automatic = kind === 'replenishment';
+  return <TaskDetail name={automatic ? taskKinds.replenishment : audioJobName(job)} title={book?.title ?? '书籍已不可用'} kind='语音' status={status}
     progress={{ completed: chapters_completed, total: chapters_total }} range={rangeLabel} reason={taskReason(job.error, true)}
     retryAt={job.retry_at} disabled={disabled} refresh={refresh}
     note={!range ? '原章节已不可用，仅可查看任务记录。' : live ? `${live.live ? '正在合成' : '等待中'} ${roleName ?? ''} · ${live.chapter_title}` : undefined}
     actions={range && status !== 'superseded' ? job.actions : []} act={(action) => api.adminAudioJobAction(job.id, action)}
     source={range && <>
-      {source && <TaskDestination icon={<ListChecks size={16} />} name='查看源章节' href={chapterHref(job.book_id, source)}>
+      {source && <TaskDestination icon={<ListChecks size={16} />} name={status === 'ready' ? '播放章节录音' : '查看源章节'} href={chapterHref(job.book_id, source)}>
         {book?.title} · {chapterTitle(labels.titles, source)}
       </TaskDestination>}
       <div className='pbs-admin-actions'>
@@ -79,7 +90,9 @@ function AudioDetail({ api, book, job, disabled, refresh }: {
         {labels.error && <Button className='pbs-admin-button' onClick={() => void labels.refresh()}>重试读取章名</Button>}
       </div>
     </>}>
-    {!sparse && segments > 0 && total > 0 && status !== 'ready' && <><dt>{replacement ? '换声进度' : '已录片段'}</dt><dd>{segments} / {total} 段</dd></>}
+    {!sparse && total > 0 && <><dt>{replacement ? '换声进度' : '已录片段'}</dt><dd>{segments} / {total} 段</dd></>}
+    {automatic && <><dt>补货方式</dt><dd>重试时按当前收听位置续补。</dd></>}
+    {!kind && checkInventory && job.actions.includes('retry') && <><dt>重试范围</dt><dd>自动补货按当前收听位置续补，手动补齐沿用所选范围。</dd></>}
     {roleId !== undefined && <><dt>重录角色</dt><dd>{roleName ?? (roleId === null ? '旁白' : '该角色')}</dd></>}
     {live && range && <CurrentSegment current={live} roleId={roleId} />}
     <RetryInfo count={job.retry_count} limit={job.max_retries} />
@@ -107,7 +120,7 @@ function JobDetail({ api, books, initialBookId, jobId }: Props & { jobId: string
   return <>
     <TaskFeedback {...read} />
     {'progress' in job ? <AudioDetail api={api} job={job} book={book} disabled={disabled} refresh={read.refresh} />
-      : <TaskDetail name='分析章节' title={book?.title ?? '书籍已不可用'} kind='分析'
+      : <TaskDetail name={taskKinds.reading_analysis} title={book?.title ?? '书籍已不可用'} kind='分析'
         status={Object.hasOwn(taskStatuses, job.status) ? job.status as AdminTaskStatus : 'waiting'}
         progress={{ completed: job.completed, total: job.total }} range={job.total > 0 ? `共 ${job.total} 章` : undefined}
         reason={taskReason(job.error)} retryAt={job.retry_at} disabled={disabled} refresh={read.refresh}

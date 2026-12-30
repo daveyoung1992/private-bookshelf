@@ -9,7 +9,7 @@ export type ImportChoice = Parameters<PrivateBookshelfApi['adminConfirmEpub']>[1
   revision?: number; start_ordinal?: number; enabled?: boolean; tags?: string[]; cover?: File;
 };
 export type ImportReview = {
-  categories: BookCategory[]; multiple: boolean; discard: () => void;
+  categories: BookCategory[]; multiple: boolean; locked?: boolean; discard: () => void;
   submit: (input: ImportChoice, batch: boolean) => void;
 };
 
@@ -18,7 +18,7 @@ export function initialChoice(preview: Preview): ImportChoice {
   return {
     title: doc?.suggested_title || preview.filename.replace(/\.[^.]+$/, ''), author: preview.suggested_author ?? '',
     language: doc?.language ?? 'zh-CN', summary: doc?.summary ?? '',
-    ...(doc ? { use_cover: doc.has_cover, ...(doc.revision && doc.revision > 1 && { revision: doc.revision }) }
+    ...(doc ? { use_cover: doc.has_cover, revision: doc.revision ?? 1 }
       : { revision: preview.revision, start_ordinal: 1 }),
   };
 }
@@ -54,7 +54,7 @@ export function ImportFields({ api, preview, start, review, disabled, ready }: {
   const [error, setError] = useState('');
   const [category, setCategory] = useState('');
   const stale = !!category && !review.categories.some(({ id }) => id === category);
-  const blocked = disabled || !ready || !title.trim() || !!error || stale;
+  const blocked = disabled || review.locked || !ready || !title.trim() || !!error || stale;
   return <form className='pbs-admin-stack' onSubmit={(event) => {
     event.preventDefault();
     if (blocked) return;
@@ -98,8 +98,8 @@ export function ImportFields({ api, preview, start, review, disabled, ready }: {
         <label className='pbs-admin-check'><Input type='checkbox' name='enabled' />入库后上架</label>
       </section>
       <small>默认不上架。上架后已授权的成员可阅读。确认后可能消耗分析与合成额度。</small>
-      <Button type='submit' className='pbs-admin-button primary' disabled={blocked} aria-label='确认入库'>确认入库 · {preview.chapter_count - start + 1} 章</Button>
-      {review.multiple && <Button type='submit' name='batch' className='library-subtle' disabled={blocked}>加入批量确认</Button>}
+      {!review.locked && <Button type='submit' className='pbs-admin-button primary' disabled={blocked} aria-label='确认入库'>确认入库 · {preview.chapter_count - start + 1} 章</Button>}
+      {!review.locked && review.multiple && <Button type='submit' name='batch' className='library-subtle' disabled={blocked}>加入批量确认</Button>}
     </fieldset>
   </form>;
 }

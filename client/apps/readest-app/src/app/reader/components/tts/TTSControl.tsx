@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import { isPrivateReader } from '@/services/privateBookshelf/readerHost';
 import { PlaybackAway, playbackPortal } from '@/services/privateBookshelf/playbackNavigation';
 import { GlobalPlayback } from '@/components/privateBookshelf/GlobalPlayback';
+import { useReaderLayer } from '@/components/privateBookshelf/readerLayers';
 import React, { useEffect, useRef, useState } from 'react';
 import { useThemeStore } from '@/store/themeStore';
 import { useReaderStore } from '@/store/readerStore';
@@ -37,6 +38,7 @@ const TTSControl: React.FC<TTSControlProps> = ({
   const { getViewSettings } = useReaderStore();
 
   const [showPlayerSheet, setShowPlayerSheet] = useState(false);
+  useReaderLayer(showPlayerSheet ? 'player' : '', layer => setShowPlayerSheet(!!layer), isPrivateReader);
   useEffect(() => { setShowPlayerSheet(false); }, [away]);
   useEffect(() => {
     if (isPrivateReader && openRequest !== undefined) setShowPlayerSheet(openRequest > 0);

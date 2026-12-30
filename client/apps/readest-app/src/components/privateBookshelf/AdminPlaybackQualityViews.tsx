@@ -7,6 +7,7 @@ import {
 } from '@/services/privateBookshelf/qualityTypes';
 import { bookHref, TaskRows } from './AdminAudioUi';
 import { ttsAccountHref } from './AdminTtsUi';
+import { useAdminMobile } from './AdminMobile';
 import { AdminEmpty, AdminStatus, AdminTable } from './AdminUi';
 import { QualityTime, QualityTimings, QualityTrend, qualityNumber, qualityValue } from './AdminPlaybackQualityCharts';
 import { downloadRecordJson, RecordFacts, RecordLink } from './AdminRecordUi';
@@ -111,6 +112,13 @@ export function QualityOverview({ report, sessionsHref, incidentsHref, sourceHre
   incidentsHref: string;
   sourceHref: (source: QualitySource) => string;
 }) {
+  const mobile = useAdminMobile();
+  function jump(id: string) {
+    const section = document.getElementById(id);
+    section?.focus({ preventScroll: true });
+    section?.scrollIntoView({ block: 'start' });
+  }
+  const back = mobile && <Button className='pbs-admin-button' onClick={() => jump('quality-filters')}>回到筛选</Button>;
   const { totals, days = [], sources = [] } = report;
   const stats = totals && hasStats(totals) ? totals : undefined;
   const hours = stats ? stats.observed_ms / 3_600_000 : 0;
@@ -131,6 +139,10 @@ export function QualityOverview({ report, sessionsHref, incidentsHref, sourceHre
   const daily = { rows: days, timeLabel: '日期（UTC）', rowKey: (day: { day: string }) => day.day,
     rowLabel: (day: { day: string }) => day.day };
   return <div className='pbs-admin-stack'>
+    {mobile && <nav className='pbs-admin-actions' aria-label='报表定位'>
+      <Button className='pbs-admin-button' onClick={() => jump('quality-coverage')}>覆盖与样本</Button>
+      <Button className='pbs-admin-button' onClick={() => jump('quality-daily')}>跳至趋势</Button>
+    </nav>}
     <div className='pbs-admin-grid'>
       {metrics.map(({ label, value, hint, href }) => <section key={label} className='pbs-admin-panel pbs-admin-metric'>
         <h2><a href={href}>{label}</a></h2><strong style={{ fontSize: 'clamp(20px, 4vw, 32px)' }}>{value}</strong>
@@ -138,7 +150,8 @@ export function QualityOverview({ report, sessionsHref, incidentsHref, sourceHre
       </section>)}
     </div>
     <section className='pbs-admin-panel pbs-admin-stack'>
-      <h2>体验覆盖与首声样本</h2>
+      <h2 id='quality-coverage' tabIndex={-1}>体验覆盖与首声样本</h2>
+      {back}
       <p>可观测实播覆盖率 {sampleValue(stats ? ratio(stats.observed_ms, stats.played_ms) : null, '%')}
         {' · '}可观测实播 {stats ? seconds(stats.observed_ms) : '暂无数据'}
         {' · '}上报缺口 {qualityValue(totals?.dropped, ' 个')}</p>
@@ -160,7 +173,8 @@ export function QualityOverview({ report, sessionsHref, incidentsHref, sourceHre
       </AdminTable>
     </section>
     <section className='pbs-admin-panel pbs-admin-stack'>
-      <h2>每日趋势</h2>
+      <h2 id='quality-daily' tabIndex={-1}>每日趋势</h2>
+      {back}
       <div className='pbs-admin-grid'>
         <QualityTrend {...daily} title='收听时长' series={[
           { label: '实播秒数', value: (day) => hasStats(day) ? day.played_ms / 1000 : null, format: (value) => qualityValue(value, ' 秒') },

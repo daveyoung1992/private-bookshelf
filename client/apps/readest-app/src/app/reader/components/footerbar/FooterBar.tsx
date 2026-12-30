@@ -18,6 +18,8 @@ import { RSVPControl } from '../rsvp';
 import MobileFooterBar from './MobileFooterBar';
 import DesktopFooterBar from './DesktopFooterBar';
 import { getFooterBarPosition } from './position';
+import { useReaderToolHistory } from './useReaderToolHistory';
+import { useReaderLayer } from '@/components/privateBookshelf/readerLayers';
 import { PlaybackAway, playbackHost, useNowPlaying } from '@/services/privateBookshelf/playbackNavigation';
 import { cancelPreview } from '@/services/privateBookshelf/previewAudio';
 import { isPrivateReader, privateReaderBooks } from '@/services/privateBookshelf/readerHost';
@@ -49,7 +51,9 @@ const FooterBar: React.FC<FooterBarProps> = ({
   const viewSettings = getViewSettings(bookKey);
 
   const entry = isPrivateReader ? privateReaderBooks.get(getBookHashFromKey(bookKey)) : undefined;
-  const actionTab = hoveredBookKey === bookKey ? bottomBarTab : '';
+  const moreSettings = useSettingsStore(state => isPrivateReader && bottomBarTab === 'font' &&
+    state.isSettingsDialogOpen && state.settingsDialogBookKey === bookKey);
+  const actionTab = hoveredBookKey === bookKey || moreSettings === true ? bottomBarTab : '';
   const isVisible = hoveredBookKey === bookKey;
 
   const docs = view?.renderer.getContents() ?? [];
@@ -249,25 +253,17 @@ const FooterBar: React.FC<FooterBarProps> = ({
   }, [privateMobileTools, isSideBarPinned, isSideBarVisible, setSideBarVisible]);
   const searchParams = useSearchParams();
   const away = React.useContext(PlaybackAway);
-  useEffect(() => {
-    if (!isPrivateReader || !bottomBarTab) return;
-    // A native colour dialog must not survive the reader being hidden behind the shelf.
-    if (!hoveredBookKey || (away && isVisible)) {
-      setBottomBarTab('');
-      return;
-    }
-    if (!isVisible || !['toc', 'font'].includes(bottomBarTab)) return;
-    const dismiss = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape' || document.querySelector('dialog[open], [aria-modal="true"]')) return;
-      event.stopPropagation();
-      setBottomBarTab('');
-      const footer = footerBarRef.current;
-      (footer?.querySelector<HTMLButtonElement>(`.pbs-tool-${bottomBarTab}`) ??
-        footer?.querySelector<HTMLButtonElement>('.pbs-tool-more'))?.focus();
-    };
-    window.addEventListener('keydown', dismiss);
-    return () => window.removeEventListener('keydown', dismiss);
-  }, [away, bottomBarTab, hoveredBookKey, isVisible, setBottomBarTab]);
+  useReaderToolHistory(footerBarRef, isPrivateReader && !away && !!viewState?.isPrimary,
+    actionTab, setBottomBarTab, () => setHoveredBookKey(bookKey));
+  useReaderLayer(moreSettings === true ? 'settings' : '', layer => {
+    const settings = useSettingsStore.getState();
+    if (layer) settings.setRequestedPanel('Font');
+    settings.setSettingsDialogOpen(!!layer);
+  }, isPrivateReader && !away && actionTab === 'font');
+  React.useLayoutEffect(() => {
+    if (moreSettings === true && !away && !isVisible) setHoveredBookKey(bookKey);
+    else if (isPrivateReader && bottomBarTab && (!hoveredBookKey || (away && isVisible))) setBottomBarTab('');
+  }, [away, bottomBarTab, hoveredBookKey, isVisible, moreSettings, bookKey, setBottomBarTab, setHoveredBookKey]);
   // Companion readers have their own URL. The visible shelf route carries the tool request.
   const host = isPrivateReader ? playbackHost() : null;
   const route = host && host !== window ? new URLSearchParams(host.location.search) : searchParams;

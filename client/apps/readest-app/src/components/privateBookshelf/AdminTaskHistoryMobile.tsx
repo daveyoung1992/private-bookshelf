@@ -49,6 +49,14 @@ export function AdminTaskHistoryMobile({ entry, position, load, query, render, e
   }, [ref, rows, virtualizer, windowed]);
 
   useLayoutEffect(() => {
+    position.rememberList = () => {
+      const current = anchor();
+      if (current && !pending.current) position.current = { entry, batches, anchor: current };
+    };
+    return () => { position.rememberList = undefined; };
+  }, [position, entry, batches, anchor]);
+
+  useLayoutEffect(() => {
     position.current = undefined;
     const element = main();
     if (element) element.scrollTop = 0;

@@ -3,7 +3,7 @@ import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { ApiError, type AdminBook, type PrivateBookshelfApi } from '@/services/privateBookshelf';
 import type { ChapterReprocessPreview as Preview } from '@/services/privateBookshelf/readingPlanAdmin';
 import { aiError, AiTime, useAiMutation, useAiRead } from './AdminAiState';
-import { audioJobsHref, AudioProgress, chapterHref, taskReason } from './AdminAudioUi';
+import { audioJobsHref, AudioProgress, taskHref, taskReason } from './AdminAudioUi';
 import { bookHref } from './AdminBooks';
 import { ChapterPanel, ChapterRangeControls, chapterRangeTitle, chapterTitle, useAdminChapterTitles, type ChapterRange } from './AdminChapterRange';
 import { AdminStatus } from './AdminUi';
@@ -34,7 +34,7 @@ const terminal = ['completed', 'ready', 'partial', 'failed', 'canceled', 'cancel
 const reasons: Record<string, string> = {
   diff_stale: '范围、分析或配音已变化，请重新核对用量并确认。',
   confirmation_required: '用量需要重新核对，请确认可能产生的费用后继续。',
-  chapter_analysis_pending: '所选范围缺少有效分析，请先补齐分析。',
+  chapter_analysis_pending: '所选范围缺少有效分析，无法提交章节任务。',
   cast_not_published: '本书尚无可用配音，请先配置人物与配音。',
   regeneration_overlap: '本书已有相关任务，请等待任务结束后重新核对。',
   voice_unavailable: '配音使用的音色不可用，请核对人物与配音。',
@@ -160,6 +160,7 @@ function Usage({ preview, mode }: { preview: Preview; mode: Mode }) {
 type ReprocessProps = {
   api: PrivateBookshelfApi;
   bookId: string;
+  book?: Pick<AdminBook, 'title' | 'content_version'>;
   total: number;
   initialOrdinal?: number;
   action?: ChapterReprocessAction;
@@ -173,10 +174,31 @@ const rangeAction = '分析或录制章节';
 const primaryButton = 'pbs-admin-button primary !min-h-12 !w-full';
 const secondaryButton = 'pbs-admin-button !w-full !border-transparent !bg-transparent !text-[var(--admin-ink)]';
 
-type WorkspaceProps = ReprocessProps & { book?: Pick<AdminBook, 'title'> };
+function AnalysisExit({ bookId, total, close, fromAnalysis }: {
+  bookId: string; total: number; close: () => void; fromAnalysis: boolean;
+}) {
+  const notice = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    notice.current?.focus({ preventScroll: true });
+    notice.current?.scrollIntoView?.({ block: 'nearest' });
+  }, []);
+  return <div ref={notice} tabIndex={-1} className='pbs-admin-inset grid gap-2'>
+    <p>首次分析目前只能按全书发起。全书共 {total} 章，请在下一页核对后确认。</p>
+    <p className='pbs-admin-caption'>全书分析可能消耗 AI 额度。若有自动配音待办，还可能发布或补充配音、合成音频。用量暂时无法估算。</p>
+    <p className='pbs-admin-caption'>确认前，浏览器后退可{fromAnalysis ? '返回本章分析' : '返回原页'}。完成后，从书库进入本章查看分析。</p>
+    <a className={primaryButton} href={taskHref('analysis', bookId)} onClick={(event) => {
+      if (event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+      // Replace only the dialog's history entry so Back lands on the original chapter once.
+      if (!window.history.state?.pbsChapterDialog) return;
+      event.preventDefault();
+      window.location.replace(event.currentTarget.href);
+      close();
+    }}>前往全书分析</a>
+  </div>;
+}
 
 function ReprocessDialog({ api, bookId, book, total, initialOrdinal, action, job, mutation, close, onStarted }:
-  WorkspaceProps & { job: JobRead; mutation: Mutation; close: () => void; onStarted: (started: Job) => void }) {
+  ReprocessProps & { job: JobRead; mutation: Mutation; close: () => void; onStarted: (started: Job) => void }) {
   const initial = Math.min(Math.max(1, initialOrdinal ?? 1), total);
   const updateAudio = action === 'update';
   const [review, setReview] = useState(updateAudio);
@@ -203,7 +225,9 @@ function ReprocessDialog({ api, bookId, book, total, initialOrdinal, action, job
     estimate.chapters.some((chapter) => chapter.chars === undefined);
   const hasTitles = !titles.loading && !titles.error && !!titles.titles.get(start)?.trim() && !!titles.titles.get(end)?.trim();
   const canCheck = valid && hasTitles && !job.loading && !job.error && !hasPendingTask && !mutation.busy && !checking;
-  const blockedRange = !!missing.length || !!conflicts.length || unavailableCast;
+  const needsAnalysis = review && (missing.length > 0 || [estimateError?.code, submissionError?.code].some(
+    code => code === 'chapter_analysis_pending' || code === 'analysis_not_published'));
+  const blockedRange = needsAnalysis || !!conflicts.length || unavailableCast;
   const canConfirm = review && !!estimate && !blockedRange && !expired && canCheck;
   const expiresAt = estimate?.expires_at;
 
@@ -256,6 +280,7 @@ function ReprocessDialog({ api, bookId, book, total, initialOrdinal, action, job
 
   function editRange() {
     clearEstimate();
+    setSubmissionError(undefined);
     setReview(false);
   }
 
@@ -285,7 +310,8 @@ function ReprocessDialog({ api, bookId, book, total, initialOrdinal, action, job
   const confirmation = updateAudio ? '确认更新音频' : mode === 'audio' ? `确认录制 ${count} 章` : `确认分析 ${count} 章`;
   const success = mode === 'analysis' ? '已提交分析任务。' : mode === 'update' ? '已提交分析和音频更新任务。' : '已提交音频任务。';
 
-  return <ChapterPanel title={action ? actions[action] : rangeAction} manageBack variant='operation' busy={mutation.busy} close={close}
+  const title = action === 'analysis' ? '分析章节' : action ? actions[action] : rangeAction;
+  return <ChapterPanel title={title} manageBack variant='operation' busy={mutation.busy} close={close}
     onBack={review && !updateAudio ? () => { editRange(); return true; } : undefined}>
     <form className='pbs-admin-stack' onSubmit={async (event) => {
       event.preventDefault();
@@ -317,33 +343,34 @@ function ReprocessDialog({ api, bookId, book, total, initialOrdinal, action, job
         {updateAudio && titles.error && <div className='pbs-admin-actions'><p role='alert'>{titles.error}</p>
           <Button type='button' className='pbs-admin-button' disabled={titles.loading} onClick={() => void titles.refresh()}>重试读取章名</Button>
         </div>}
-        <p className='text-[var(--admin-muted)]'>{description}</p>
+        {!needsAnalysis && <p className='text-[var(--admin-muted)]'>{description}</p>}
       </div>
-      <div className='grid gap-2 rounded-xl bg-[var(--admin-warn-bg)] p-4 text-sm text-[var(--admin-warn)]' role='group' aria-label={review ? '用量与费用' : '额度提醒'}>
+      {!needsAnalysis && <div className='grid gap-2 rounded-xl bg-[var(--admin-warn-bg)] p-4 text-sm text-[var(--admin-warn)]' role='group' aria-label={review ? '用量与费用' : '额度提醒'}>
         <p>{quota}可能消耗额度。{start === 1 && end === total && count > 1 && '已选全书，请核对数量。'}</p>
         {checking && <p role='status'>正在核对用量…</p>}
         {estimate && <Usage preview={estimate} mode={mode} />}
-      </div>
-      {estimateError && <p role='alert' className='pbs-admin-message error'>{estimateError.message} <IssueHelp code={estimateError.code} bookId={bookId} mode={mode} /></p>}
+      </div>}
+      {estimateError && <p role='alert' className='pbs-admin-message error'>{estimateError.message} {!needsAnalysis && <IssueHelp code={estimateError.code} bookId={bookId} mode={mode} />}</p>}
       {!!conflicts.length && <p role='alert' className='pbs-admin-message error'>这些章节已有未完成的任务：{titleList(titles.titles, conflicts)}。 <a href='#tasks'>查看任务</a></p>}
-      {!!missing.length && <p role='alert' className='pbs-admin-message error'>
-        {missing.length} 章尚未分析：{titleList(titles.titles, missing)}。{updateAudio ? '请先分析本章。' : '请先分析或缩小范围。'}{' '}
-        <a href={chapterHref(bookId, missing[0]!, 'analysis')}>查看待分析章节</a>
-      </p>}
+      {!!missing.length && <div className='pbs-admin-message error'>
+        <p role='alert'>{missing.length} 章尚未分析：{titleList(titles.titles, missing)}。{missing.length < count && '可修改范围，只选已分析的章节。'}</p>
+        {missing.length > 4 && <details><summary>查看全部未分析章节的目录序号</summary>{missing.join('、')}</details>}
+      </div>}
       {unavailableCast && <p role='alert' className='pbs-admin-message error'>本书尚无可用配音。 <a href={bookHref(bookId, 'cast')}>人物与配音</a></p>}
       {expired && <p role='alert' className='pbs-admin-message error'>用量信息已过期，请重新核对并确认。</p>}
       {hasPendingTask && <p className='pbs-admin-caption'>当前书籍有未完成的任务，请等待任务结束后再提交。</p>}
       {job.data && (hasPendingTask || !!submissionError) && <TaskStatus api={api} bookId={bookId} job={job.data} />}
       {job.error && <p role='alert' className='pbs-admin-message error'>{job.error}</p>}
-      {submissionError && <p role='alert' className='pbs-admin-message error'>{submissionError.message} <IssueHelp code={submissionError.code} bookId={bookId} mode={mode} /></p>}
+      {submissionError && <p role='alert' className='pbs-admin-message error'>{submissionError.message} {!needsAnalysis && <IssueHelp code={submissionError.code} bookId={bookId} mode={mode} />}</p>}
       {(job.error || submissionError) && <Button type='button' className='pbs-admin-button' disabled={job.loading || mutation.busy}
         onClick={() => void job.refresh()}>重新读取任务</Button>}
       {review ? <>
+        {needsAnalysis && <AnalysisExit bookId={bookId} total={total} close={close} fromAnalysis={action === 'analysis'} />}
         {(expired || estimateError || submissionError || blockedRange) && <Button type='button' className='pbs-admin-button' disabled={!canCheck}
-          onClick={() => void checkUsage()}>重新核对用量</Button>}
-        <Button type='submit' className={primaryButton} disabled={!canConfirm}>
+          onClick={() => void checkUsage()}>{needsAnalysis ? '重新检查分析状态' : '重新核对用量'}</Button>}
+        {!needsAnalysis && <Button type='submit' className={primaryButton} disabled={!canConfirm}>
           {mutation.busy ? '正在提交…' : confirmation}
-        </Button>
+        </Button>}
         <Button type='button' className={secondaryButton} disabled={mutation.busy} onClick={updateAudio ? close : editRange}>
           {updateAudio ? '取消' : '修改范围'}
         </Button>
@@ -357,7 +384,7 @@ function ReprocessDialog({ api, bookId, book, total, initialOrdinal, action, job
   </ChapterPanel>;
 }
 
-function ChapterReprocess(props: WorkspaceProps) {
+function ChapterReprocess(props: ReprocessProps) {
   const { api, bookId, book, total, action, initialOrdinal, onComplete } = props;
   const headingId = useId();
   const loadInventory = useCallback(() => action ? Promise.resolve(undefined) : api.getAnalysisInventory(bookId), [api, bookId, action]);
@@ -408,6 +435,6 @@ function ChapterReprocess(props: WorkspaceProps) {
 }
 
 export function AdminChapterReprocess(props: ReprocessProps) {
-  // A chapter or tab switch discards the previous estimate and dialog-local selection.
-  return <ChapterReprocess key={JSON.stringify([props.bookId, props.initialOrdinal, props.action])} {...props} />;
+  // Discard the selection and estimate when the directory, chapter or tab changes.
+  return <ChapterReprocess key={JSON.stringify([props.bookId, props.book?.content_version, props.total, props.initialOrdinal, props.action])} {...props} />;
 }

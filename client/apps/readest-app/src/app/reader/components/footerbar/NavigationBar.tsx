@@ -68,7 +68,7 @@ function BookTools({ bookKey, bookId, actionTab, ttsFromHere, ttsPlaying, onSetA
   const canShowCharacters = !!bookId && chapterIndex !== undefined && Number.isInteger(chapterIndex) && chapterIndex >= 0;
   const showCharacters = () => {
     if (!canShowCharacters) return;
-    onSetActionTab('');
+    onSetActionTab('people');
     window.dispatchEvent(new CustomEvent('pbs:characters', {
       detail: { bookId, chapterIndex },
     }));

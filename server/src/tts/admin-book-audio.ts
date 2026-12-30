@@ -161,7 +161,7 @@ export function listAdminBookAudio(db: DatabaseSync, cast: Pick<BookCast, 'publi
         SELECT max(bytes) AS bytes FROM refs s WHERE s.chapter_ordinal = classified.chapter_ordinal GROUP BY s.hash
       )), 0) AS bytes FROM classified WHERE ${filter}
       ORDER BY chapter_ordinal LIMIT $limit OFFSET $offset`).all({ ...binding, $limit: limit, $offset: (page - 1) * limit }) as AudioRow[];
-    return { content_version: identity.content_version, cast_revision_id: revision,
+    return { content_version: identity.content_version, analysis_base: `${identity.content_version}:${identity.content_hash}`, cast_revision_id: revision,
       total_chapters: count.total, filtered_total: count.filtered, page, per_page: limit, chapters: rows };
   });
 }

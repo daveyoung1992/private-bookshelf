@@ -190,7 +190,7 @@ test('failed chapter_reprocess detail supports both retry and cancel', async () 
   window.history.replaceState(null, '', '#tasks/detail/reprocess%3Arep-1');
   render(<AdminPage />);
 
-  await screen.findByRole('heading', { name: '章节音频更新' });
+  await screen.findByRole('heading', { name: '分析并更新音频' });
   expect(await screen.findByRole('button', { name: '重试任务' })).toBeTruthy();
   expect(screen.getByRole('button', { name: '取消任务' })).toBeTruthy();
 

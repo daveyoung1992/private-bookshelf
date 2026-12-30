@@ -37,7 +37,7 @@ await page.addInitScript(() => {
 });
 const cdp = await page.context().newCDPSession(page);
 await cdp.send('WebAuthn.enable');
-await cdp.send('WebAuthn.addVirtualAuthenticator', { options: {
+const { authenticatorId } = await cdp.send('WebAuthn.addVirtualAuthenticator', { options: {
   protocol: 'ctap2', transport: 'internal', hasResidentKey: true, hasUserVerification: true,
   isUserVerified: true, automaticPresenceSimulation: true,
 } });
@@ -60,8 +60,39 @@ try {
   await page.getByLabel('密码', { exact: true }).fill(secret);
   await button('登录').click();
   await page.getByTestId('pbs-dockbar').waitFor();
+  await page.getByRole('link', { name: '后台管理（书籍 / 用户）' }).click();
+  await page.getByRole('navigation', { name: '后台导航' }).filter({ visible: true }).getByRole('link', { name: '成员' }).click();
+  await page.getByRole('link', { name: '认证与安全', exact: true }).click();
+  let oidcWrites = 0;
+  page.on('request', req => {
+    if (req.method() === 'POST' && ['/api/admin/auth/transition', '/api/admin/auth/oidc', '/api/auth/oidc/start'].includes(new URL(req.url()).pathname)) oidcWrites++;
+  });
+  const onPolicy = async () => {
+    await button('配置 OIDC').waitFor();
+    assert.equal(new URL(page.url()).hash, '#auth');
+    assert.ok(await button('配置 OIDC').evaluate(el => document.activeElement === el));
+  };
+  await button('配置 OIDC').click();
+  await page.getByLabel(/Client Secret/).waitFor();
+  assert.equal(new URL(page.url()).hash, '#auth/oidc');
+  await page.goBack();
+  await onPolicy();
+  await page.goForward();
+  const temporary = randomUUID();
+  await page.getByLabel(/Client Secret/).fill(temporary);
+  await page.goBack();
+  await button('继续编辑').click();
+  assert.equal(await page.getByLabel(/Client Secret/).inputValue(), temporary);
+  assert.ok(await page.evaluate(value => !JSON.stringify(history.state).includes(value) && !location.href.includes(value), temporary));
+  await button('返回认证与安全').click();
+  await button('放弃修改').click();
+  await onPolicy();
+  await button('配置 OIDC').click();
+  await page.getByLabel(/Client Secret/).waitFor();
+  await page.getByRole('link', { name: '返回认证与安全', exact: true }).click();
+  await onPolicy();
+  assert.equal(oidcWrites, 0);
   await page.setViewportSize({ width: 1200, height: 900 });
-  await page.goto(origin + '/readest/admin.html#auth');
   // Exercise the real admin UI and server with isolated discovery metadata only.
   const issuer = 'https://identity.example.invalid';
   const originalFetch = globalThis.fetch;
@@ -86,13 +117,15 @@ try {
     await button('确认保存 OIDC').click();
     await page.getByLabel('管理员密码').fill(secret);
     await page.getByLabel('管理员密码').press('Enter');
-    await button('配置 OIDC').waitFor();
+    await onPolicy();
+    assert.equal(oidcWrites, 1);
     assert.equal(await page.getByRole('checkbox', { name: /OIDC/ }).getAttribute('aria-checked'), 'false');
     assert.deepEqual((await api('auth/methods')).methods, ['password']);
     await button('配置 OIDC').click();
     assert.equal(await page.getByLabel(/Client Secret/).inputValue(), '');
     assert.equal(await page.getByLabel('Client ID', { exact: true }).inputValue(), 'books');
     await button('返回认证与安全').click();
+    await onPolicy();
   } finally {
     globalThis.fetch = originalFetch;
     config.auth.publicUrl = publicUrl;
@@ -146,9 +179,46 @@ try {
   assert.equal(db.prepare('SELECT count(*) AS n FROM user_passkeys WHERE user_id=?').get(user.id).n, 1);
   await page.getByTestId('pbs-dockbar').getByRole('button', { name: '设置' }).click();
   await button('退出登录').click();
-  // Promote only this isolated fixture before signing in again, so both the
-  // authenticated session and the browser's displayed role reflect the change.
-  db.prepare("UPDATE users SET role='admin',access_scope='all',policy='all' WHERE id=?").run(user.id);
+  // Keep the virtual reader's conditional passkey from selecting itself as we type the administrator's name.
+  await cdp.send('WebAuthn.setAutomaticPresenceSimulation', { authenticatorId, enabled: false });
+  await page.getByLabel('用户名', { exact: true }).fill('admin');
+  await page.getByLabel('密码', { exact: true }).fill(secret);
+  await button('登录').click();
+  await page.getByRole('link', { name: '后台管理（书籍 / 用户）' }).click();
+  await page.setViewportSize({ width: 320, height: 568 });
+  await page.getByRole('navigation', { name: '后台导航' }).filter({ visible: true }).getByRole('link', { name: '成员' }).click();
+  await page.getByRole('link', { name: /virtual-reader.*账号/ }).click();
+  const writes = [];
+  page.on('request', req => {
+    const path = new URL(req.url()).pathname;
+    if (req.method() === 'PUT' && path.startsWith('/api/admin/users/')) writes.push(path);
+  });
+  await button('设为管理员').click();
+  const target = page.getByText(/目标账号「virtual-reader」将改为管理员.*撤销/);
+  await target.waitFor();
+  await page.getByRole('main').evaluate(main => { main.scrollTop = main.scrollHeight; });
+  assert.ok(await target.evaluate(el => {
+    const r = el.getBoundingClientRect();
+    return r.top >= 0 && el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2));
+  }));
+  await button('确认设为管理员').click();
+  const challenge = page.getByRole('dialog', { name: '验证管理员身份' });
+  await challenge.getByText(/目标账号「virtual-reader」将改为管理员.*撤销/).waitFor();
+  await challenge.getByText('操作管理员 · admin').waitFor();
+  await challenge.getByRole('button', { name: '取消', exact: true }).click();
+  assert.deepEqual(writes, []);
+  await button('确认设为管理员').click();
+  await page.getByLabel('管理员密码').fill(secret);
+  const promoted = page.waitForResponse(r => r.request().method() === 'PUT' && r.url().endsWith(`/api/admin/users/${user.id}`));
+  await button('验证并执行').click();
+  assert.equal((await promoted).status(), 200);
+  assert.deepEqual(writes, [`/api/admin/users/${user.id}`]);
+  assert.equal(db.prepare('SELECT role FROM users WHERE id=?').get(user.id).role, 'admin');
+  await page.goto(origin + '/readest/');
+  await page.getByTestId('pbs-dockbar').getByRole('button', { name: '设置' }).click();
+  await button('退出登录').click();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await cdp.send('WebAuthn.setAutomaticPresenceSimulation', { authenticatorId, enabled: true });
   await button('使用通行密钥登录').click();
   await page.getByTestId('pbs-dockbar').waitFor();
   assert.ok(db.prepare('SELECT last_used_at FROM user_passkeys WHERE user_id=?').get(user.id).last_used_at);

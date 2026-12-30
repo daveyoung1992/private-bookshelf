@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, unlinkSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { withAudioStorageTitles } from '../src/tts/storage-titles.ts';
-import { createBook } from '../src/admin.ts';
+import { createBook, parseBookInput, updateBook } from '../src/admin.ts';
 import { AiJobs } from '../src/analysis/ai-jobs.ts';
 import { loadConfig } from '../src/config.ts';
 import { createDatabase, findUserByUsername, listChapters } from '../src/db.ts';
@@ -194,6 +194,114 @@ test('confirmation fences changes and active work; deleting a chapter preserves 
   assert.deepEqual(f.calls(), calls);
 });
 
+test('manual replacement can change the title and text without changing the chapter deletion scope', async t => {
+  const f = await fixture(t);
+  const shared = f.save(1, 0);
+  const other = f.save(2, 0);
+  const unique = wave(610);
+  f.save(1, 1, unique);
+  const refs = () => f.db.prepare(`SELECT c.content_version, c.chapter_ordinal, s.id, s.hash
+    FROM shared_audio_segments s JOIN shared_audio_chapters c ON s.chapter_id=c.id
+    WHERE c.book_id=? ORDER BY c.chapter_ordinal,s.id`).all(f.book);
+  const before = refs();
+  const old = f.detail();
+  const originalHash = f.services.store.base(f.book, 1).content_hash;
+  const replace = (chapters: { title: string; text: string }[]) => updateBook(f.db, f.book, parseBookInput({ chapters }, false));
+  const changed = replace([{ title: '改名', text }, { title: '第 2 章', text }]);
+  assert.notEqual(changed.contentHash, originalHash);
+  const renamed = f.detail();
+  assert.equal(renamed.title, '改名');
+  assert.equal(renamed.content_version, old.content_version);
+  assert.deepEqual(refs(), before);
+  replace([{ title: '新插入', text: '另一段。' }, { title: '改名', text }, { title: '第 2 章', text }]);
+  assert.equal(f.detail(2).title, '改名');
+  assert.deepEqual(refs(), before);
+  replace([{ title: '新插入', text: '另一段。' }, { title: '第 2 章', text }]);
+  const fresh = f.detail();
+  assert.equal(fresh.title, '新插入');
+  assert.equal(fresh.analysis.ready, false);
+  assert.equal(fresh.segments, 0);
+  assert.equal(fresh.can_delete, true);
+  assert.deepEqual(refs(), before);
+  assert.notEqual(renamed.media_revision, old.media_revision);
+  assert.notEqual(fresh.media_revision, old.media_revision);
+  assert.equal(fresh.deletion_references, 2);
+  for (const stale of [old, renamed]) assert.throws(() => f.remove(stale.media_revision), { code: 'media_changed', status: 409 });
+  assert.deepEqual(refs(), before);
+  const remaining = before.filter(r => r.chapter_ordinal === 2);
+  const uniqueHash = before.find(r => r.hash !== remaining[0]!.hash)!.hash;
+  const file = (hash: unknown) => existsSync(join(`${f.path}.audio`, String(hash)));
+  assert.ok(file(uniqueHash));
+  assert.deepEqual(f.remove(fresh.media_revision), { chapter_ordinal: 1, status: 'reclaimed', removed_segments: 2, reclaimed_bytes: unique.length });
+  assert.deepEqual(refs(), remaining);
+  assert.equal(file(uniqueHash), false);
+  assert.ok(file(remaining[0]!.hash));
+  f.restart();
+  assert.deepEqual(refs(), remaining);
+  assert.equal(f.detail().status, 'reclaimed');
+  assert.equal(f.services.audio.lookup(shared), null);
+  const read = f.services.audio.get(other)!;
+  try { assert.deepEqual(read.audio, wave()); } finally { read.release(); }
+});
+
+test('a playable legacy clip without a manifest can still belong to the former text at the same position', async t => {
+  const f = await fixture(t);
+  const key = { book_id: f.book, content_version: 1, cast_revision_id: f.token.cast_revision_id,
+    chapter_ordinal: 1, source: 'text' as const, start: 0, end: 2 };
+  assert.ok(f.services.audio.put(key, { audio: wave(), contentType: 'audio/wav' }));
+  const before = f.detail();
+  assert.equal(before.manifest_id, null);
+  assert.equal(before.segments, 1);
+  assert.equal(before.can_delete, true);
+  updateBook(f.db, f.book, parseBookInput({ chapters: [{ title: '改名', text: '另一个开头。' }] }, false));
+  const after = f.detail();
+  assert.equal(after.title, '改名');
+  assert.equal(after.manifest_id, null);
+  assert.equal(after.segments, 1);
+  assert.equal(after.can_delete, true);
+  assert.notEqual(after.media_revision, before.media_revision);
+  assert.throws(() => f.remove(before.media_revision), { code: 'media_changed', status: 409 });
+  assert.equal(after.clips[0]!.id, before.clips[0]!.id);
+  assert.notEqual(after.clips[0]!.text, before.clips[0]!.text);
+  const read = readAdminChapterClip(f.services.diffs, f.book, 1, after.clips[0]!.id);
+  try { assert.deepEqual(read.audio, wave()); } finally { read.release(); }
+  f.restart();
+  assert.equal(f.detail().manifest_id, null);
+  assert.equal(f.detail().media_revision, after.media_revision);
+});
+
+test('retained-only references are deletable on the server even when there are no playable clips', async t => {
+  const f = await fixture(t);
+  f.save(1, 0);
+  const before = f.detail();
+  f.db.prepare("UPDATE tts_audio_manifests SET state='retained' WHERE id=?").run(before.manifest_id);
+  const media = f.detail();
+  assert.equal(media.segments, 0);
+  assert.equal(media.bytes, 0);
+  assert.equal(media.deletion_references, 1);
+  assert.equal(media.can_delete, true);
+  assert.equal(media.manifest_id, null);
+  assert.deepEqual(f.remove(media.media_revision), { chapter_ordinal: 1, status: 'reclaimed', removed_segments: 1, reclaimed_bytes: wave().length });
+});
+
+test('a distinct content version fences confirmation and keeps the previous recording at the same ordinal', async t => {
+  const f = await fixture(t);
+  const old = f.save(1, 0);
+  const prior = f.detail();
+  // Model the version increment used by file publication independently of importer setup.
+  f.db.prepare('UPDATE books SET content_version=2 WHERE id=?').run(f.book);
+  const current = { book_id: f.book, content_version: 2, chapter_ordinal: 1, cast_revision_id: 'next', source: 'text' as const, start: 0, end: 1 };
+  const nextAudio = wave(520);
+  assert.ok(f.services.audio.put(current, { audio: nextAudio, contentType: 'audio/wav' }));
+  assert.throws(() => f.remove(prior.media_revision), { code: 'media_changed', status: 409 });
+  const next = f.detail();
+  assert.equal(next.content_version, 2);
+  assert.deepEqual(f.remove(next.media_revision), { chapter_ordinal: 1, status: 'reclaimed', removed_segments: 1, reclaimed_bytes: nextAudio.length });
+  f.restart();
+  assert.ok(f.services.audio.lookup(old));
+  assert.equal(f.services.audio.lookup(current), null);
+});
+
 test('latest analysis-only changes are visible while the previously published recording stays playable', async t => {
   const f = await fixture(t);
   const calls = f.calls();
@@ -208,6 +316,8 @@ test('latest analysis-only changes are visible while the previously published re
   f.services.store.saveRevision(base, f.token.analysis_revision_id, [...original, {
     chapterId: chapter.id, start: narrated.start, end: narrated.end, characterId: 'lead',
     quote: text.slice(narrated.start, narrated.end),
+    paragraphIndex: text.slice(0, narrated.start).split('\n').length - 1,
+    endParagraphIndex: text.slice(0, narrated.end - 1).split('\n').length - 1,
   }], []);
   const latest = f.detail();
   assert.equal(latest.manifest_id, old.manifest_id);
@@ -229,6 +339,8 @@ test('unavailable files remain missing in the chapter review without changing re
   unlinkSync(join(`${f.path}.audio`, hash));
   const detail = f.detail();
   assert.equal(detail.segments, 0);
+  assert.equal(detail.can_delete, true);
+  assert.ok(detail.manifest_id);
   assert.equal(detail.clips.find(p => p.position === clip.position)?.audio_path, null);
   assert.equal(f.db.prepare('SELECT count(*) n FROM shared_audio_segments').get()?.n, 1);
   assert.throws(() => readAdminChapterClip(f.services.diffs, f.book, 1, clip.id), { code: 'audio_not_found' });

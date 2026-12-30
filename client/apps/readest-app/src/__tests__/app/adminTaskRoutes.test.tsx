@@ -88,7 +88,7 @@ test.each([
 test('audio job detail still decodes both identifiers', async () => {
   const hash = `#audio-jobs/${encoded}/job%2F1`;
   open(hash);
-  await screen.findByRole('heading', { name: '范围补齐' });
+  await screen.findByRole('heading', { name: '补齐章节音频' });
   expect(screen.getByText(book.title)).toBeTruthy();
   expect(window.location.hash).toBe(hash);
   expect(queries).toHaveLength(0);

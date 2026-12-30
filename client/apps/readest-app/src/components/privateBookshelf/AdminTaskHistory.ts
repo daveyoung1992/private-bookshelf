@@ -6,7 +6,7 @@ export type HistoryQuery = AdminTaskQuery & { offset: number };
 export type Batch = AdminTaskPage & { offset: number };
 export type HistoryRow = { task: AdminTask; offset: number; index: number };
 export type Anchor = { id: string; offset: number; top: number; index: number };
-export type HistoryReturn = { current?: { entry: string; batches: Batch[]; anchor: Anchor } };
+export type HistoryReturn = { current?: { entry: string; batches: Batch[]; anchor: Anchor }; rememberList?: () => void };
 
 export function historyRows(batches: Batch[]) {
   const rows = new Map<string, HistoryRow>();

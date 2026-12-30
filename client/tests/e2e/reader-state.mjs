@@ -53,11 +53,12 @@ async function open(username = 'preferences-reader', shelfScheme) {
   await button(page, '登录').click();
   if (shelfScheme) {
     await page.getByTestId('pbs-dockbar').getByRole('button', { name: '设置' }).click();
+    await page.getByRole('button', { name: /^阅读与外观/ }).click();
     await page.getByRole('button', { name: /^配色/ }).click();
     await page.getByRole('radio', { name: shelfScheme }).click();
     await page.keyboard.press('Escape');
     await page.getByRole('dialog', { name: '配色' }).waitFor({ state: 'hidden' });
-    await page.keyboard.press('Escape');
+    await page.getByTestId('pbs-dockbar').getByRole('button', { name: '书架' }).click();
   }
   const [response] = await Promise.all([
     page.waitForResponse((result) => result.url() === openUrl && result.request().method() === 'GET'),
