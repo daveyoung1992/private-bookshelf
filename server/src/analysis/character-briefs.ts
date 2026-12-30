@@ -2,6 +2,8 @@ import type { DatabaseSync } from 'node:sqlite';
 import { AiProviderError, completeAiJson } from './ai-provider.ts';
 import { AiJobModelChanged, assertRequestModel, requestFailure, requestModel } from './ai-job-runtime.ts';
 import { trackAiUsage } from './ai-usage.ts';
+import { hasFullCoverage } from './chapter-heads.ts';
+import { briefChanges, briefInput, type BriefInput, type PreviousBrief } from './brief-input.ts';
 import type { AiCandidate, AiJobs, AiJobSettings } from './ai-jobs.ts';
 import type { Book } from '../types.ts';
 
@@ -41,11 +43,17 @@ export const BRIEF_SUPPORTING_MAX = 20;
 export const BRIEF_RELATIONS_MAX = 40;
 
 type BookIdentity = { id: string; contentHash: string; contentVersion: number };
+type BriefSource = NonNullable<ReturnType<AiJobs['getBriefSource']>>;
+type BriefBook = Pick<Book, 'title' | 'author' | 'summary'> & {
+  id: string; content_hash: string; content_version: number;
+};
 type BriefRow = {
   book_id: string; content_hash: string; content_version: number;
   revision_id: string; status: BriefStatus; brief_json: string | null;
   error: string | null; updated_at: string;
   generation: number; input_completed: number | null;
+  input_generation: number | null; input_digest: string | null; character_hashes: string | null;
+  previous_input: string | null;
   /** 'unsent' = definitely not sent yet (safe to resume after a restart);
    *  'maybe_sent' = persisted immediately before the provider request, so
    *  a crash after that point has an unknown outcome and must not resend.
@@ -199,6 +207,31 @@ export class CharacterBriefs {
     if (!columns.has('send_state')) {
       db.exec('ALTER TABLE book_character_briefs ADD COLUMN send_state TEXT');
     }
+    for (const column of ['input_generation INTEGER', 'input_digest TEXT', 'character_hashes TEXT', 'previous_input TEXT']) {
+      if (!columns.has(column.split(' ')[0]!)) db.exec(`ALTER TABLE book_character_briefs ADD COLUMN ${column}`);
+    }
+    this.#bindLegacyResults();
+  }
+
+  /** The old reader accepted a ready result by content, revision and completed count.
+   * Bind just those results to the migrated heads without queuing any model work. The
+   * NULL guard lets an interrupted upgrade resume without rebinding newer results. */
+  #bindLegacyResults(): void {
+    const books = this.#db.prepare(`SELECT b.id,b.title,b.author,b.summary,b.content_hash,b.content_version,
+        r.revision_id,r.input_completed,r.generation FROM book_character_briefs r JOIN books b
+          ON b.id=r.book_id AND b.content_hash=r.content_hash AND b.content_version=r.content_version
+        WHERE r.input_generation IS NULL AND r.status='ready' AND r.brief_json IS NOT NULL`).all() as Array<
+      BriefBook & Pick<BriefRow, 'revision_id' | 'input_completed' | 'generation'>>;
+    const bind = this.#db.prepare(`UPDATE book_character_briefs SET input_generation=?,input_digest=?,character_hashes=?
+      WHERE book_id=? AND content_hash=? AND content_version=? AND revision_id=? AND generation=?
+        AND status='ready' AND input_generation IS NULL`);
+    for (const book of books) {
+      const source = this.#source(book.id);
+      if (!source || source.id !== book.revision_id || source.completedChapters !== book.input_completed) continue;
+      const { input } = this.#input(book, source);
+      bind.run(source.generation, input.digest, JSON.stringify(input.hashes), book.id, book.content_hash,
+        book.content_version, book.revision_id, book.generation);
+    }
   }
 
   close(): void {
@@ -212,20 +245,40 @@ export class CharacterBriefs {
       .get(book.id, book.contentHash, book.contentVersion) as BriefRow | undefined;
   }
 
+  #source(bookId: string): BriefSource | null {
+    const source: BriefSource | null = this.#aiJobs.getBriefSource(bookId);
+    if (!source?.complete || source.completedChapters <= 0) return null;
+    if (source.generation !== undefined && !hasFullCoverage(this.#db, bookId)) return null;
+    return source;
+  }
+
+  #matches(row: BriefRow, source: BriefSource): boolean {
+    return row.revision_id === source.id && row.input_completed === source.completedChapters
+      && (row.input_generation ?? 0) === (source.generation ?? 0);
+  }
+
+  #input(book: BriefBook, source: BriefSource) {
+    const candidate = source.read();
+    const chapterOrdinals = new Map(
+      (this.#db.prepare('SELECT id, ordinal FROM chapters WHERE book_id = ?').all(book.id) as
+        Array<{ id: string; ordinal: number }>).map(chapter => [chapter.id, chapter.ordinal]));
+    const input = briefInput(book, candidate, chapterOrdinals, dialogueStats(candidate, chapterOrdinals));
+    return { candidate, chapterOrdinals, input };
+  }
+
   /** Pure read. Only serve results for the current complete analysis. */
   get(book: Book): {
     status: BriefApiStatus; brief: CharacterBrief | null;
     analysisIncomplete: boolean; updatedAt: string | null;
   } {
-    const published = this.#aiJobs.getBriefSource(book.id);
+    const published = this.#source(book.id);
     const analysisIncomplete = !published?.complete;
     if (!published || analysisIncomplete) {
       return { status: 'not_triggered', brief: null, analysisIncomplete, updatedAt: null };
     }
     const identity = { id: book.id, contentHash: book.contentHash, contentVersion: book.contentVersion ?? 1 };
     const row = this.#row(identity);
-    if (!row || row.revision_id !== published.id
-      || row.input_completed !== published.completedChapters) {
+    if (!row || !this.#matches(row, published)) {
       return { status: 'not_triggered', brief: null, analysisIncomplete, updatedAt: null };
     }
     if (row.brief_json) {
@@ -246,28 +299,39 @@ export class CharacterBriefs {
   }
 
   /** Called inside the analysis transaction. Never let optional work fail the chapter. */
-  schedule(bookId: string, jobId: string): void {
+  schedule(bookId: string, _jobId?: string): void {
     try {
-      this.ensureByBookId(bookId, false, jobId);
+      this.ensureByBookId(bookId);
     } catch {
       console.warn('Could not queue character brief');
     }
   }
 
-  ensureByBookId(bookId: string, force = false, expectedJobId?: string): boolean {
-    const book = this.#db.prepare('SELECT id, content_hash, content_version FROM books WHERE id = ?')
-      .get(bookId) as { id: string; content_hash: string; content_version: number } | undefined;
-    const published = book && this.#aiJobs.getBriefSource(bookId);
-    if (!book || !published?.complete || (expectedJobId && published.jobId !== expectedJobId)) return false;
+  ensureByBookId(bookId: string, force = false): boolean {
+    const book = this.#db.prepare(`SELECT id,title,author,summary,content_hash,content_version FROM books WHERE id=?`)
+      .get(bookId) as BriefBook | undefined;
+    const published = book && this.#source(bookId);
+    if (!book || !published) return false;
     const identity = { id: book.id, contentHash: book.content_hash, contentVersion: book.content_version };
     const row = this.#row(identity);
-    const current = row && row.revision_id === published.id
-      && row.input_completed === published.completedChapters;
-    if (!force && current && row.status === 'ready') return true;
-    // Repeated completion signals must not create another paid request.
-    if (current && row.status === 'pending') { this.#resume(bookId); return true; }
-    if (!force && current && row.status === 'failed') return true;
-    this.#enqueue(identity, published.id, published.completedChapters);
+    if (row && this.#matches(row, published)) {
+      if (row.status === 'pending') { this.#resume(bookId); return true; }
+      if (!force) return true;
+    }
+    // A stable root may gain a new head without changing either revision or chapter count.
+    // Rebind identical model inputs, including unknown outcomes, without another dispatch.
+    let input: BriefInput | undefined;
+    try { input = this.#input(book, published).input; }
+    catch { /* The persisted worker reports unreadable candidates as a terminal failure. */ }
+    if (!force && row && input && row.input_digest === input.digest) {
+      this.#db.prepare(`UPDATE book_character_briefs SET revision_id=?,input_completed=?,input_generation=?
+        WHERE book_id=? AND content_hash=? AND content_version=? AND generation=?`)
+        .run(published.id, published.completedChapters, published.generation ?? 0,
+          book.id, book.content_hash, book.content_version, row.generation);
+      if (row.status === 'pending') this.#resume(bookId);
+      return true;
+    }
+    this.#enqueue(identity, published, input, force);
     return true;
   }
 
@@ -301,21 +365,27 @@ export class CharacterBriefs {
     else void this.#drain();
   }
 
-  #enqueue(book: BookIdentity, revisionId: string, inputCompleted: number): void {
+  #enqueue(book: BookIdentity, source: BriefSource, input: BriefInput | undefined, force: boolean): void {
     const now = new Date().toISOString();
     this.#db.prepare(`INSERT INTO book_character_briefs
       (book_id, content_hash, content_version, revision_id, status, brief_json, error, updated_at,
-       generation, input_completed, send_state)
-      VALUES (?, ?, ?, ?, 'pending', NULL, NULL, ?, 1, ?, 'unsent')
+       generation, input_completed, send_state, input_generation, input_digest, character_hashes)
+      VALUES (?, ?, ?, ?, 'pending', NULL, NULL, ?, 1, ?, 'unsent', ?, ?, ?)
       ON CONFLICT (book_id, content_hash, content_version)
       DO UPDATE SET revision_id = excluded.revision_id, status = 'pending',
-        brief_json = CASE WHEN book_character_briefs.revision_id = excluded.revision_id
-            AND book_character_briefs.input_completed = excluded.input_completed
+        brief_json = CASE WHEN book_character_briefs.input_digest = excluded.input_digest
           THEN book_character_briefs.brief_json ELSE NULL END,
+        previous_input = CASE WHEN ? THEN NULL
+          WHEN book_character_briefs.brief_json IS NOT NULL AND book_character_briefs.character_hashes IS NOT NULL
+          THEN json_object('brief',json(book_character_briefs.brief_json),'hashes',json(book_character_briefs.character_hashes))
+          ELSE book_character_briefs.previous_input END,
+        input_digest = excluded.input_digest, input_generation = excluded.input_generation,
+        character_hashes = excluded.character_hashes,
         error = NULL, updated_at = excluded.updated_at,
         generation = book_character_briefs.generation + 1,
         input_completed = excluded.input_completed, send_state = 'unsent'`)
-      .run(book.id, book.contentHash, book.contentVersion, revisionId, now, inputCompleted);
+      .run(book.id, book.contentHash, book.contentVersion, source.id, now, source.completedChapters,
+        source.generation ?? 0, input?.digest ?? null, input ? JSON.stringify(input.hashes) : null, Number(force));
     this.#resume(book.id);
   }
 
@@ -342,10 +412,7 @@ export class CharacterBriefs {
 
   async #process(bookId: string): Promise<void> {
     const book = this.#db.prepare(`SELECT id, title, author, summary, content_hash, content_version
-      FROM books WHERE id = ?`).get(bookId) as {
-        id: string; title: string; author: string; summary: string;
-        content_hash: string; content_version: number;
-      } | undefined;
+      FROM books WHERE id = ?`).get(bookId) as BriefBook | undefined;
     if (!book) return;
     const identity = { id: book.id, contentHash: book.content_hash, contentVersion: book.content_version };
     const row = this.#row(identity);
@@ -353,31 +420,42 @@ export class CharacterBriefs {
     const generation = row.generation;
     try {
       if (row.send_state !== 'unsent') throw new Error('result_unknown');
-      const published = this.#aiJobs.getBriefSource(bookId);
-      if (!published?.complete || row.revision_id !== published.id
-        || row.input_completed !== published.completedChapters) throw new Error('book_changed');
-      const candidate = published.read();
+      const published = this.#source(bookId);
+      if (!published || !this.#matches(row, published)) throw new Error('book_changed');
+      const { candidate, chapterOrdinals, input } = this.#input(book, published);
       if (!candidate.characters.length) throw new Error('no_characters');
-      const chapterOrdinals = new Map(
-        (this.#db.prepare('SELECT id, ordinal FROM chapters WHERE book_id = ?').all(bookId) as
-          Array<{ id: string; ordinal: number }>).map((chapter) => [chapter.id, chapter.ordinal]));
+      if (row.input_digest && row.input_digest !== input.digest) throw new Error('book_changed');
+      const previous = row.previous_input ? JSON.parse(row.previous_input) as PreviousBrief : undefined;
+      const changes = briefChanges(input, previous);
+      const assertCurrent = () => {
+        const current = this.#source(bookId);
+        const pending = this.#row(identity);
+        if (!current || !pending || pending.generation !== generation || !this.#matches(pending, current)) {
+          throw new Error('book_changed');
+        }
+      };
       this.#controller = new AbortController();
       let output: unknown;
-      if (this.#generate) {
-        this.#markMaybeSent(identity, published.id, generation);
-        output = await this.#generate(
-          { book, candidate, chapterOrdinals, signal: this.#controller.signal });
-      } else {
-        output = await this.#generateWithModel(book, published, candidate, chapterOrdinals,
+      if (changes.changed.size && this.#generate) {
+        this.#markMaybeSent(identity, generation);
+        const changed = previous ? {
+          characters: candidate.characters.filter(item => changes.changed.has(item.id)),
+          dialogue: candidate.dialogue.filter(line => line.characterId && changes.changed.has(line.characterId)),
+        } : candidate;
+        output = await this.#generate({ book, candidate: changed, chapterOrdinals, signal: this.#controller.signal });
+      } else if (changes.changed.size) {
+        output = await this.#generateWithModel(book, changes.user, assertCurrent,
           this.#controller.signal, generation);
       }
-      const brief = validateBrief(output, candidate, chapterOrdinals);
-      this.#db.prepare(`UPDATE book_character_briefs SET status = 'ready', brief_json = ?,
+      if (this.#closed) return;
+      assertCurrent();
+      const brief = validateBrief(changes.merge(output), candidate, chapterOrdinals);
+      this.#db.prepare(`UPDATE book_character_briefs SET status = 'ready', brief_json = ?, previous_input = NULL,
         error = NULL, send_state = NULL, updated_at = ?
         WHERE book_id = ? AND content_hash = ? AND content_version = ?
-        AND revision_id = ? AND generation = ? AND status = 'pending'`)
+        AND generation = ? AND status = 'pending'`)
         .run(JSON.stringify(brief), new Date().toISOString(), book.id, book.content_hash,
-          book.content_version, published.id, generation);
+          book.content_version, generation);
     } catch (error) {
       if (this.#closed) return;
       const code = error instanceof AiJobModelChanged ? 'model_unavailable'
@@ -386,10 +464,9 @@ export class CharacterBriefs {
       // serving the previous same-revision brief.
       this.#db.prepare(`UPDATE book_character_briefs SET status = 'failed', error = ?,
         send_state = NULL, updated_at = ?
-        WHERE book_id = ? AND content_hash = ? AND content_version = ? AND revision_id = ?
+        WHERE book_id = ? AND content_hash = ? AND content_version = ?
         AND generation = ? AND status = 'pending'`)
-        .run(code, new Date().toISOString(), book.id, book.content_hash, book.content_version,
-          row.revision_id, generation);
+        .run(code, new Date().toISOString(), book.id, book.content_hash, book.content_version, generation);
     }
   }
 
@@ -400,21 +477,18 @@ export class CharacterBriefs {
    * while this attempt waited), so the stale attempt sends nothing and
    * its terminal update cannot overwrite the newer row.
    */
-  #markMaybeSent(book: BookIdentity, revisionId: string, generation: number): void {
+  #markMaybeSent(book: BookIdentity, generation: number): void {
     const result = this.#db.prepare(`UPDATE book_character_briefs
       SET send_state = 'maybe_sent'
       WHERE book_id = ? AND content_hash = ? AND content_version = ?
-      AND revision_id = ? AND generation = ? AND status = 'pending'
-      AND send_state = 'unsent'`)
-      .run(book.id, book.contentHash, book.contentVersion, revisionId, generation);
+      AND generation = ? AND status = 'pending' AND send_state = 'unsent'`)
+      .run(book.id, book.contentHash, book.contentVersion, generation);
     if (!result.changes) throw new Error('superseded');
   }
 
   async #generateWithModel(
-    book: { id: string; title: string; author: string; summary: string;
-      content_hash: string; content_version: number },
-    published: { id: string; complete: boolean; completedChapters: number },
-    candidate: AiCandidate, chapterOrdinals: Map<string, number>, signal: AbortSignal,
+    book: BriefBook, user: ReturnType<typeof briefChanges>['user'], assertCurrent: () => void,
+    signal: AbortSignal,
     generation: number): Promise<unknown> {
     // requestModel refuses a cooling-only pool instead of returning a
     // cooldown candidate to send to.
@@ -426,37 +500,20 @@ export class CharacterBriefs {
       }
       const current = this.#db.prepare('SELECT content_hash, content_version FROM books WHERE id = ?')
         .get(book.id) as { content_hash: string; content_version: number } | undefined;
-      const revision = this.#aiJobs.getBriefSource(book.id);
-      if (!current || current.content_hash !== book.content_hash
-        || current.content_version !== book.content_version
-        || !revision || revision.id !== published.id || !revision.complete
-        || revision.completedChapters !== published.completedChapters) {
+      assertCurrent();
+      if (!current || current.content_hash !== book.content_hash || current.content_version !== book.content_version) {
         throw new Error('book_changed');
       }
     };
     assertStillAuthorized();
-    const { counts, chapters, first } = dialogueStats(candidate, chapterOrdinals);
-    const characters = [...candidate.characters]
-      .sort((a, b) => (counts.get(b.id) ?? 0) - (counts.get(a.id) ?? 0))
-      .slice(0, 60)
-      .map((character) => ({
-        character_id: character.id,
-        name: character.name,
-        aliases: character.aliases,
-        gender: character.gender,
-        personality: character.personality,
-        dialogue_count: counts.get(character.id) ?? 0,
-        chapter_coverage: chapters.get(character.id)?.size ?? 0,
-        first_chapter: first.get(character.id) ?? null,
-        evidence: character.evidence.slice(0, 2).map((item) => item.quote),
-      }));
+    const instructions = user.related_characters
+      ? BRIEF_INSTRUCTIONS + '\n僅更新 characters 清單中有變化的人物。related_characters 僅供關係引用，請保留其原有簡介，僅回傳涉及更新人物的關係。'
+      : BRIEF_INSTRUCTIONS;
     try {
       const { output } = await trackAiUsage(this.#db, selection, 'character_brief',
         (onAbortedRequest) => completeAiJson(connection, [
-          { role: 'system', content: BRIEF_INSTRUCTIONS },
-          { role: 'user', content: JSON.stringify({
-            title: book.title, author: book.author, summary: book.summary, characters,
-          }) },
+          { role: 'system', content: instructions },
+          { role: 'user', content: JSON.stringify(user) },
         ], signal, {
           timeoutMs: 120_000, onAbortedRequest,
           // Re-check grant, destination and book version at send time: the
@@ -470,7 +527,7 @@ export class CharacterBriefs {
             // is result_unknown on recovery, never a resend.
             this.#markMaybeSent(
               { id: book.id, contentHash: book.content_hash, contentVersion: book.content_version },
-              published.id, generation);
+              generation);
           },
         }));
       return output;

@@ -20,6 +20,16 @@ export function openTaskForm(event: MouseEvent<HTMLAnchorElement>, api: PrivateB
   window.dispatchEvent(new HashChangeEvent('hashchange', { oldURL, newURL: location.href }));
 }
 
+export function showAcceptedTask(api: PrivateBookshelfApi, detail: string) {
+  const entry = entries.get(api);
+  if (entry && history.state?.taskForm === entry.key && entry.form === location.hash) {
+    const oldURL = location.href;
+    entry.form = detail;
+    history.replaceState({ taskForm: entry.key }, '', detail);
+    window.dispatchEvent(new HashChangeEvent('hashchange', { oldURL, newURL: location.href }));
+  } else location.replace(detail);
+}
+
 export function taskOrigin(api: PrivateBookshelfApi) {
   const entry = entries.get(api);
   return entry && history.state?.taskOrigin === entry.key && entry.source === location.hash ? entry : undefined;

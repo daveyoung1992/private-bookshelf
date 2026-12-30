@@ -62,7 +62,7 @@ type Sources = {
   db: DatabaseSync;
   imports: Pick<TxtImports, 'taskSnapshots'>;
   epubImports: Pick<EpubImports, 'taskSnapshots'>;
-  aiJobs: Pick<AiJobs, 'get' | 'readingJobs'>;
+  aiJobs: Pick<AiJobs, 'readingJobs'>;
   audioJobs: Pick<AudioJobs, 'get' | 'snapshot'>;
   readingFileGc: Pick<ReadingFileGc, 'queueStatus'>;
 };
@@ -133,7 +133,10 @@ function jobRows(active: boolean) {
   const audioFilter = active ? "WHERE j.status IN ('queued','running','waiting','paused') AND j.error IS NOT 'cast_superseded'" : '';
   return `SELECT 'ai:' || j.id, 'ai', 'analysis', NULL, CASE j.status WHEN 'waiting_quota' THEN 'waiting' ELSE j.status END,
     j.book_id, b.title, j.content_version, j.updated_at, j.id, NULL
-  FROM ai_analysis_jobs j JOIN books b ON b.id = j.book_id ${analysisFilter}
+  FROM ai_analysis_jobs j JOIN books b ON b.id = j.book_id
+  WHERE (NOT EXISTS (SELECT 1 FROM tts_reprocess_chapters parent WHERE parent.ai_job_id=j.id)
+    OR EXISTS (SELECT 1 FROM ai_chapter_reviews review WHERE review.job_id=j.id))
+    ${active ? "AND j.status IN ('queued','running','waiting','waiting_quota','paused')" : ''}
   UNION ALL
   SELECT 'reading:' || j.id, 'ai', 'reading_analysis', NULL, CASE j.status WHEN 'waiting_quota' THEN 'waiting' ELSE j.status END,
     j.book_id, b.title, j.content_version, j.updated_at, j.id, NULL
@@ -158,7 +161,7 @@ const taskRows = `SELECT * FROM (
 
 // The underlying job DTOs carry additional fields. Publish only counters, revision IDs and known reason codes here.
 const safeReasons = new Set([
-  'book_not_found', 'book_changed', 'book_not_authorized', 'model_not_authorized', 'model_unavailable',
+  'revision_conflict', 'request_unknown', 'review_discarded', 'book_not_found', 'book_changed', 'book_not_authorized', 'model_not_authorized', 'model_unavailable',
   'configuration_changed', 'config_changed', 'account_disabled', 'model_disabled', 'external_transfer_denied',
   'book_ai_disabled', 'not_configured', 'quota_exceeded', 'insufficient_quota', 'rate_limited', 'timeout',
   'provider_unavailable', 'provider_error', 'invalid_response', 'invalid_output', 'invalid_credentials', 'auth',
@@ -206,11 +209,6 @@ function publicTask(sources: Sources, { reclaim_detail, completed, total, error,
     return job ? { ...row, progress: { completed: job.completed, total: job.total },
       retry_at: jobRetryAt(job.retry_at), reason: jobReason(job.error) } : row;
   }
-  if (row.category === 'ai' && row.job_id) {
-    const job = sources.aiJobs.get(row.job_id);
-    if (job) return { ...row, progress: { completed: job.completedChapters, total: job.totalChapters },
-      retry_at: jobRetryAt(job.retryAt), reason: jobReason(job.error) };
-  }
   if (row.category === 'audio' && row.job_id) {
     const job = sources.audioJobs.get(row.job_id);
     if (job) return { ...row, progress: { completed: job.progress.chapters_completed, total: job.progress.chapters_total },
@@ -219,6 +217,27 @@ function publicTask(sources: Sources, { reclaim_detail, completed, total, error,
   }
   if (row.category === 'reclaim') return { ...row, reclaim: reclaimResult(row.operation, reclaim_detail) };
   return row;
+}
+
+// History keeps its original targets and successes even after another task replaces a chapter head.
+function publicTasks(sources: Sources, rows: ProjectedRow[], active = false): Task[] {
+  const tasks = rows.map(row => publicTask(sources, row, active));
+  const analysis = new Map(tasks.filter(task => task.operation === 'analysis').map(task => [task.job_id, task]));
+  if (analysis.size) {
+    const counters = sources.db.prepare(`SELECT j.id, j.error, j.retry_at, count(c.candidate_json) - CASE WHEN j.error='review_discarded' OR EXISTS (
+          SELECT 1 FROM ai_chapter_reviews WHERE job_id=j.id) THEN 1 ELSE 0 END AS completed,
+        CASE WHEN j.targeted OR j.automatic THEN count(c.chapter_id) ELSE j.chapter_count END AS total
+      FROM ai_analysis_jobs j LEFT JOIN ai_analysis_chapters c ON c.job_id = j.id AND c.wanted = 1
+      WHERE j.id IN (SELECT value FROM json_each(?)) GROUP BY j.id`)
+      .all(JSON.stringify([...analysis.keys()]));
+    for (const row of counters) {
+      const task = analysis.get(String(row.id))!;
+      task.progress = { completed: Number(row.completed), total: Number(row.total) };
+      task.reason = jobReason(row.error as string | null);
+      task.retry_at = jobRetryAt(row.retry_at as string | null);
+    }
+  }
+  return tasks;
 }
 
 function readFilter<T extends string>(params: URLSearchParams, key: string, allowed: readonly T[]): T | null {
@@ -264,16 +283,17 @@ export function routeAdminTasks(ctx: RouteContext, json: (res: ServerResponse, s
     const { filters } = query;
     const page = withReadTransaction(ctx.db, () => {
       const rows = ctx.db.prepare(activeRows).all({ drafts }) as ProjectedRow[];
-      return activeTaskPage(ctx.db, ctx.audioJobs, rows.map(row => publicTask(ctx, row, true)), filters);
+      return activeTaskPage(ctx.db, ctx.audioJobs, publicTasks(ctx, rows, true), filters);
     });
     json(ctx.res, 200, page);
     return;
   }
   const { limit, offset, category } = query.filters;
-  const rows = ctx.db.prepare(taskRows).all({ ...query.filters, drafts, limit: limit + 1 }) as ProjectedRow[];
-  json(ctx.res, 200, {
-    tasks: rows.slice(0, limit).map((row) => publicTask(ctx, row)),
-    next_offset: rows.length > limit ? offset + limit : null,
+  const page = withReadTransaction(ctx.db, () => {
+    const rows = ctx.db.prepare(taskRows).all({ ...query.filters, drafts, limit: limit + 1 }) as ProjectedRow[];
+    return { tasks: publicTasks(ctx, rows.slice(0, limit)), next_offset: rows.length > limit ? offset + limit : null };
+  });
+  json(ctx.res, 200, { ...page,
     reading_file_queue: !category || category === 'reclaim' ? ctx.readingFileGc.queueStatus() : null,
   });
 }

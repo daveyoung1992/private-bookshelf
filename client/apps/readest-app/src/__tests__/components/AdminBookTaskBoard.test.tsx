@@ -28,7 +28,7 @@ test('one card per book uses original titles and separate audio and analysis win
   expect(fields.getByRole('link', { name: '选择' })).toHaveProperty('hash', '#books/book%2F1/chapters/351/audio');
   expect(fields.getByText(/音频存储空间不足/)).toBeTruthy();
   expect(fields.getByRole('link', { name: '补齐章节音频' })).toHaveProperty('hash', '#tasks/fill/book%2F1');
-  expect(fields.getByRole('link', { name: '全书分析' })).toHaveProperty('hash', '#tasks/analysis/book%2F1');
+  expect(fields.getByRole('link', { name: '章节分析' })).toHaveProperty('hash', '#tasks/analysis/book%2F1?start=348&end=348');
   expect(adminTaskBooks).not.toHaveBeenCalled();
   fireEvent.click(fields.getByText('收听与配音'));
   expect(await fields.findByText(/正在播放/)).toBeTruthy();
@@ -79,7 +79,7 @@ test('satisfied targets, zero metrics and unavailable books do not add rows, whi
   expect(card.queryByText(/音频目标|分析目标|0 秒|0 章/)).toBeNull();
   const other = within(screen.getByRole('article', { name: '新书' }));
   expect(other.getByRole('button', { name: '暂停库存' })).toHaveProperty('disabled', true);
-  expect(other.getByRole('link', { name: '全书分析' })).toHaveProperty('hash', '#tasks/analysis/b');
+  expect(other.getByRole('link', { name: '章节分析' })).toHaveProperty('hash', '#tasks/analysis/b?start=1&end=1');
 });
 
 test('returning from a cast page restores the desktop inventory page without loading every book', async () => {

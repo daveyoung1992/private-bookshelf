@@ -56,6 +56,7 @@ export const audioFailureLabels: Readonly<Record<string, string>> = {
 
 export function taskReason(code?: string | null, audio = false) {
   if (!code) return '';
+  if (code === 'revision_conflict' && !audio) return '候选与人工修订冲突，请核对后决定是否采用。';
   if (code === 'capacity' && !audio) return '等待分析服务释放可用容量。';
   if (code === 'layout_mismatch') return '章节结构已变化，请重新核对。';
   if (code === 'unsplittable') return '无法拆分朗读片段，请检查章节内容。';
@@ -91,7 +92,7 @@ export function tasksHref({ view = 'active', book, blocked_by, category, status,
 
 export const taskKinds = {
   replenishment: '自动补货', targeted: '补齐章节音频', regeneration: '角色重录', plan_diff: '章节音频更新',
-  chapter_reprocess: '章节重新处理', analysis: '全书分析', reading_analysis: '朗读分析',
+  chapter_reprocess: '章节重新处理', analysis: '章节分析', reading_analysis: '朗读分析',
 } satisfies Record<ActiveTaskSummary['kind'], string>;
 
 export function taskHref(page: 'analysis' | 'fill' | 'detail', id: string) {

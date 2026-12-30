@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { test, type TestContext } from 'node:test';
 import { createBook, createUser, parseUserInput } from '../src/admin.ts';
 import { bookTaskBoard, type AdminBookTaskPage, type BookTaskSources } from '../src/admin-book-tasks.ts';
+import { commitChapterHead } from '../src/analysis/chapter-heads.ts';
 import { AudioInventory } from '../src/tts/audio-inventory.ts';
 import { SharedAudio } from '../src/tts/shared-audio.ts';
 import { listAdminBookAudio } from '../src/tts/admin-book-audio.ts';
@@ -37,7 +38,7 @@ function bookWithChapters(app: TestApp, title: string, count = 3) {
 
 function insertAnalysisJob(app: TestApp, book: { id: string; contentHash: string }, values: {
   status: string; owner?: string | null; lease_until?: number | null; error?: string | null;
-  updated_at?: string; completed?: number;
+  updated_at?: string; completed?: number; targets?: number[];
 }, id = randomUUID()) {
   const now = values.updated_at ?? '2026-06-01T11:00:00.000Z';
   app.db.prepare(`INSERT INTO ai_analysis_jobs
@@ -47,11 +48,14 @@ function insertAnalysisJob(app: TestApp, book: { id: string; contentHash: string
       ?, ?, ?, 3, ?, ?)`)
     .run(id, book.id, book.contentHash, values.status, values.error ?? null, adminId(app), now, now,
       values.owner ?? null, values.lease_until ?? null);
-  const chapters = app.db.prepare('SELECT id FROM chapters WHERE book_id = ? ORDER BY ordinal').all(book.id) as Array<{ id: string }>;
-  for (const [index, chapter] of (values.completed ? chapters.slice(0, values.completed) : []).entries()) {
-    app.db.prepare(`INSERT INTO ai_analysis_chapters (job_id, chapter_id, ordinal, content_hash, candidate_json)
-      VALUES (?, ?, ?, ?, ?)`).run(id, chapter.id, index + 1, book.contentHash, '{}');
+  if (values.targets) {
+    app.db.prepare('UPDATE ai_analysis_jobs SET targeted=1, chapter_count=? WHERE id=?').run(values.targets.length, id);
   }
+  const targets = values.targets ?? Array.from({ length: values.completed ?? 0 }, (_, i) => i + 1);
+  app.db.prepare(`INSERT INTO ai_analysis_chapters (job_id, chapter_id, ordinal, content_hash, candidate_json)
+    SELECT ?,id,ordinal,content_hash,CASE WHEN row_number() OVER (ORDER BY ordinal) <= ? THEN '{}' END
+    FROM chapters WHERE book_id=? AND ordinal IN (SELECT value FROM json_each(?))`)
+    .run(id, values.completed ?? 0, book.id, JSON.stringify(targets));
   return id;
 }
 
@@ -162,12 +166,16 @@ test('unified book task board reports real server states and never exposes inter
   insertAnalysisJob(app, staleAnalysis, { status: 'running', owner: 'worker-secret', lease_until: now - 1 });
 
   const waitingCast = bookWithChapters(app, '等待配音');
+  insertAnalysisJob(app, waitingCast, { status: 'ready', completed: 3 });
   const draftCast = bookWithChapters(app, '待发布配音');
+  insertAnalysisJob(app, draftCast, { status: 'ready', completed: 3 });
   insertCast(app, draftCast, 'published', { analysis_revision_id: 'previous-analysis' });
   const draftRevision = insertCast(app, draftCast, 'draft', { analysis_revision_id: 'analysis-draft' });
   const oldDraft = bookWithChapters(app, '旧分析的配音草稿');
   const oldDraftId = insertCast(app, oldDraft, 'draft', { analysis_revision_id: 'previous-analysis' });
+  insertAnalysisJob(app, oldDraft, { status: 'ready', completed: 3 });
   const readyCast = bookWithChapters(app, '配音已发布');
+  insertAnalysisJob(app, readyCast, { status: 'ready', completed: 3 });
   const readyRevision = insertCast(app, readyCast, 'published', { analysis_revision_id: 'analysis-ready' });
   const outdatedCast = bookWithChapters(app, '旧配音');
   insertCast(app, outdatedCast, 'published', { analysis_revision_id: 'analysis-ready', content_version: 0 });
@@ -437,6 +445,7 @@ test('chapter grid matches the directory, resolves overlapping work and hides ol
   db.prepare("UPDATE audio_job_chapters SET manifest_id='retired' WHERE job_id=?").run(unrelated);
   const fill = insertAudioJob(app, book, { status: 'queued', automatic: 0, chapters: 2 });
   const regen = insertAudioJob(app, book, { status: 'paused', regeneration_json: '{}', chapters: 2, completed: 1 });
+  insertAnalysisJob(app, book, { status: 'ready', completed: 7 });
   const ai = insertAnalysisJob(app, book, { status: 'waiting_quota', error: 'quota' });
   db.prepare(`INSERT INTO ai_analysis_chapters(job_id,chapter_id,ordinal,content_hash)
     SELECT ?,id,ordinal,content_hash FROM chapters WHERE book_id=? AND ordinal<=3`).run(ai, book.id);
@@ -468,6 +477,7 @@ test('chapter grid matches the directory, resolves overlapping work and hides ol
   assert.equal(tasks.get(`ai:${ai}`)!.status, 'waiting');
   assert.equal(tasks.get(`reading:${reading}`)!.kind, 'reading_analysis');
   assert.doesNotMatch(JSON.stringify(result), /hidden-provider-message|indexed-only|internal-account/);
+  db.prepare('DELETE FROM ai_chapter_heads WHERE book_id=?').run(book.id);
   const legacy = detail(app, book, null).chapters!;
   assert.equal(legacy[3]!.state, 'empty');
   assert.equal(legacy[4]!.state, 'empty');
@@ -478,6 +488,7 @@ test('reprocessing folds children, projects waits, and supersedes old confirmati
   const app = await appFixture(t);
   const { db } = app;
   const book = bookWithChapters(app, '章节更新');
+  insertAnalysisJob(app, book, { status: 'ready', completed: 3 });
   insertCast(app, book, 'published', { id: 'cast-ready' });
   const child = insertAudioJob(app, book, { status: 'paused', automatic: 0 });
   db.prepare(`INSERT INTO tts_reprocess_jobs (id,book_id,actor,base,start,end,mode,force,status)
@@ -553,6 +564,101 @@ test('failed analysis marks only its unfinished checkpoint until replaced', asyn
   insertAnalysisJob(app, book, { status: 'ready', completed: 3 });
   insertReadingJob(app, book, { status: 'ready', cursor: { completed: 3, total: 3 } });
   assert.ok(detail(app, book).chapters!.every(cell => cell.state === 'analysis_ready'));
+});
+
+test('a dispatched failure and retry stay on their actual target even after other tasks finish', async t => {
+  const app = await appFixture(t);
+  const { db } = app;
+  const book = bookWithChapters(app, '失败与重试', 6);
+  const failed = insertAnalysisJob(app, book, { status: 'failed', targets: [1, 4, 6], error: 'timeout' });
+  db.prepare(`INSERT INTO ai_analysis_work(book_id,content_version,content_hash,chapter_id,chapter_hash,job_id,dispatched,dispatch_no)
+    SELECT book_id,1,?,id,content_hash,?,1,1 FROM chapters WHERE book_id=? AND ordinal=4`)
+    .run(book.contentHash, failed, book.id);
+  insertAnalysisJob(app, book, { status: 'ready', completed: 2 });
+  const read = () => detail(app, book);
+  assert.deepEqual(read().chapters!.map(row => row.primary_task_id), [null, null, null, `ai:${failed}`, null, null]);
+  const retry = insertAnalysisJob(app, book, { status: 'queued', targets: [4, 6] });
+  db.prepare('UPDATE ai_analysis_chapters SET wanted=0 WHERE job_id=? AND ordinal=6').run(retry);
+  const retrying = read();
+  assert.deepEqual(retrying.chapters![3]!.task_ids, [`ai:${retry}`]);
+  assert.equal(retrying.chapters![5]!.state, 'empty');
+  assert.equal(retrying.active_tasks![0]!.range_label, '第 4 章 · 共 1 章');
+  db.prepare("UPDATE ai_analysis_jobs SET status='ready' WHERE id=?").run(retry);
+  db.prepare("UPDATE ai_analysis_chapters SET candidate_json='{}' WHERE job_id=? AND ordinal=4").run(retry);
+  const chapter = db.prepare('SELECT id FROM chapters WHERE book_id=? AND ordinal=4').get(book.id)!;
+  commitChapterHead(db, retry, String(chapter.id));
+  assert.equal(read().chapters![3]!.state, 'analysis_ready');
+  assert.deepEqual(read().chapters![3]!.task_ids, []);
+  insertAnalysisJob(app, book, { status: 'ready', completed: 6 });
+  const rebuild = insertAnalysisJob(app, book, { status: 'failed', targets: [4], error: 'timeout' });
+  const full = read();
+  assert.deepEqual(full.analysis.progress, { completed: 6, total: 6 });
+  assert.equal(full.analysis.state, 'ready');
+  assert.equal(full.chapters![3]!.state, 'analysis_ready');
+  assert.equal(full.chapters![3]!.reason, 'timeout');
+  assert.equal(full.chapters![3]!.primary_task_id, `ai:${rebuild}`);
+});
+
+test('sparse overlapping tasks keep independent checkpoints and measure only current chapter coverage', async t => {
+  const app = await appFixture(t);
+  const { db } = app;
+  const book = bookWithChapters(app, '稀疏目标', 1000);
+  const submit = (targets: number[], status = 'ready', completed = targets.length) => {
+    const id = insertAnalysisJob(app, book, { status, targets, completed });
+    db.prepare("UPDATE ai_analysis_jobs SET scope_mode='rebuild' WHERE id=?").run(id);
+    const results = db.prepare('SELECT chapter_id FROM ai_analysis_chapters WHERE job_id=? AND candidate_json IS NOT NULL').all(id);
+    for (const row of results) commitChapterHead(db, id, String(row.chapter_id));
+    return id;
+  };
+  const read = () => detail(app, book);
+  submit([500]);
+  assert.deepEqual(read().analysis.progress, { completed: 1, total: 1000 });
+  assert.equal(read().analysis.state, 'waiting');
+  submit(Array.from({ length: 51 }, (_, i) => i + 50));
+  submit([1, 2, 3, 4]);
+  submit([50, 51, 52]);
+  const old = submit([2], 'failed', 0);
+  const other = submit([300, 700], 'failed', 0);
+  const running = submit([1, 10, 500], 'running', 1);
+  db.prepare('UPDATE ai_analysis_jobs SET owner=?, lease_until=? WHERE id=?').run('worker', Date.now() + 60_000, running);
+  const queued = submit([10, 999], 'queued', 0);
+  const page = read();
+  assert.deepEqual(page.analysis.progress, { completed: 56, total: 1000 });
+  assert.equal(page.analysis.job_id, running);
+  assert.equal(page.analysis.state, 'running');
+  const tasks = new Map(page.active_tasks!.map(task => [task.id, task]));
+  assert.equal(tasks.size, 2);
+  assert.match(tasks.get(`ai:${running}`)!.range_label, /第 1 章.*第 500 章.*共 3 章.*非连续/);
+  assert.match(tasks.get(`ai:${queued}`)!.range_label, /第 10 章.*第 999 章.*共 2 章/);
+  const cells = page.chapters!;
+  assert.deepEqual(cells[0]!.task_ids, []);
+  assert.equal(cells[1]!.state, 'analysis_ready');
+  assert.equal(cells[1]!.primary_task_id, `ai:${old}`);
+  assert.deepEqual(new Set(cells[9]!.task_ids), new Set([`ai:${running}`, `ai:${queued}`]));
+  assert.equal(cells[9]!.primary_task_id, `ai:${running}`);
+  assert.equal(cells[9]!.queued, false);
+  assert.equal(cells[299]!.primary_task_id, `ai:${other}`);
+  assert.equal(cells[699]!.state, 'empty');
+  assert.equal(cells[100]!.state, 'empty');
+  assert.equal(cells[499]!.state, 'analyzing');
+  db.prepare("UPDATE ai_analysis_jobs SET status='canceled' WHERE id IN (?,?)").run(running, queued);
+  const retry = submit([300], 'queued', 0);
+  assert.deepEqual(read().chapters![299]!.task_ids, [`ai:${retry}`]);
+  db.prepare("UPDATE ai_analysis_jobs SET status='canceled' WHERE id=?").run(retry);
+  submit([300]);
+  assert.deepEqual(read().chapters![299]!.task_ids, []);
+  assert.equal(read().chapters![1]!.primary_task_id, `ai:${old}`);
+  submit([2]);
+  assert.deepEqual(read().chapters![1]!.task_ids, []);
+  assert.deepEqual(read().analysis.progress, { completed: 57, total: 1000 });
+  db.prepare("UPDATE chapters SET content_hash='edited' WHERE book_id=? AND ordinal=500").run(book.id);
+  assert.equal(read().chapters![499]!.state, 'empty');
+  assert.equal(read().analysis.progress!.completed, 56);
+  db.prepare("UPDATE books SET content_hash='different' WHERE id=?").run(book.id);
+  assert.equal(read().analysis.progress!.completed, 0);
+  db.prepare('UPDATE books SET content_hash=?,content_version=2 WHERE id=?').run(book.contentHash, book.id);
+  assert.equal(read().analysis.progress!.completed, 0);
+  assert.ok(read().chapters!.every(cell => cell.state === 'empty'));
 });
 
 test('a 2000-chapter board reads the whole book in a constant number of SQL statements', async t => {

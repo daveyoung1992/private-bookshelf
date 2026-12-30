@@ -51,36 +51,71 @@ test('a ready on-demand inventory is browsable without fetching or saving a whol
   expect(screen.getByText('已分析 4 / 1000 章')).toBeTruthy();
   expect(screen.getByRole('link', { name: '查看章节分析' })).toHaveProperty('hash', '#books/book/chapters/1/analysis');
   expect(screen.getByRole('link', { name: '查看角色配音' })).toHaveProperty('hash', '#books/book/cast');
-  expect(button('全书分析')).toBeTruthy();
+  expect(button('选择分析范围')).toBeTruthy();
   expect(screen.queryByRole('button', { name: '开始复核' })).toBeNull();
   expect(adminAiJobReview).not.toHaveBeenCalled();
   expect(adminSaveAiResult).not.toHaveBeenCalled();
 });
 
-test('continuing from the book uses manual analysis and refreshes the status of the same job', async () => {
+test('conflict candidates remain browsable at zero completed chapters with no normal retry', async () => {
+  const pending = { ...job, targeted: true, mode: 'rebuild', status: 'failed', error: 'revision_conflict', completedChapters: 0, totalChapters: 1,
+    review: { ordinal: 500, resultId: 12, revisionId: 'r' } };
+  const api = { adminAiJobStatus: async () => ({ ...status, job: pending }), adminAiJobPage: async () => page } as unknown as PrivateBookshelfApi;
+  render(<AdminAiJobs api={api} books={[]} jobId={job.id} />);
+  await screen.findByText('发言 1');
+  expect(screen.getByText('待核对')).toBeTruthy();
+  expect(screen.getByRole('link', { name: '返回任务核对候选' })).toHaveProperty('hash', '#tasks/detail/ai%3Ajob');
+  expect(screen.queryByRole('button', { name: /重试|取消任务|开始复核/ })).toBeNull();
+});
+
+test('a targeted result browses chapter 500 without offering whole-book publication', async () => {
+  const target = { ...job, targeted: true, mode: 'missing', ranges: [{ start: 500, end: 500 }], completedChapters: 1, totalChapters: 1, reusedChapters: 0 };
+  const api = { adminAiJobStatus: async () => ({ ...status, job: target }), adminAiJobPage: async () => page } as unknown as PrivateBookshelfApi;
+  render(<AdminAiJobs api={api} books={[{ id: job.bookId, chapter_count: 1000 } as AdminBook]} jobId={job.id} />);
+  await screen.findByText('发言 1');
+  expect(screen.getByText('仅补缺 · 第 500 章')).toBeTruthy();
+  expect(screen.getByRole('link', { name: '查看章节分析' })).toHaveProperty('hash', '#books/book/chapters/500/analysis');
+  expect(screen.queryByRole('button', { name: '开始复核' })).toBeNull();
+  expect(screen.queryByText('全书分析完成')).toBeNull();
+});
+
+async function previewChapterReprocess(_id: string, { start, end }: { start: number; end: number }) {
+  return { chapters: Array.from({ length: end - start + 1 }, (_, i) => ({ ordinal: start + i, ai_chars: 100 })), missing: [end] };
+}
+
+async function reviewAll() {
+  const next = '下一步，核对范围';
+  await waitFor(() => expect(button(next).disabled).toBe(false));
+  fireEvent.click(button('全书'));
+  await waitFor(() => expect(button(next).disabled).toBe(false));
+  fireEvent.click(button(next));
+}
+
+test('continuing from the book opens the returned independent target job', async () => {
   const partial = { ...job, completedChapters: 4 };
-  const running = { ...partial, status: 'running' as const };
+  const running = { ...partial, id: 'new', status: 'running' as const };
   let current = partial;
   const adminAiJobs = vi.fn(async () => [current]);
   const adminAiJobStatus = vi.fn(async () => ({ ...status, job: current }));
   const adminStartAiJob = vi.fn(async () => { current = running; return running; });
   const api = {
     adminAiJobs, adminAiJobStatus, adminStartAiJob, adminAiJobPage: vi.fn(async () => page),
-    adminChapterMedia: { list: vi.fn(async () => ({ analysis_base: 'snapshot', total_chapters: 1000, per_page: 32, content_version: 1, chapters: [{ title: '章名' }] })) },
+    previewChapterReprocess,
+    adminChapterMedia: { list: vi.fn(async () => ({ analysis_base: 'snapshot', total_chapters: 1000, per_page: 32, content_version: 1,
+      chapters: [{ title: '开篇', chapter_ordinal: 1 }, { title: '尾声', chapter_ordinal: 1000 }] })) },
     adminAiSettings: vi.fn(async () => ({ models: [{ enabled: true, active: true, account_id: 'account', model_id: 'model' }] })),
   } as unknown as PrivateBookshelfApi;
   const book = { id: job.bookId, title: '测试书' } as AdminBook;
   render(<AdminAiBook api={api} book={book} jobId={job.id} />);
 
   await screen.findByText('如需复核全书，可手动继续分析剩余章节。');
-  fireEvent.click(button('继续分析全书'));
-  await waitFor(() => expect(button('确认全书分析').disabled).toBe(false));
+  fireEvent.click(button('继续分析'));
+  await reviewAll();
   expect(adminStartAiJob).not.toHaveBeenCalled();
-  fireEvent.click(button('确认全书分析'));
-  expect(await screen.findByText('分析任务已提交。')).toBeTruthy();
-  expect(adminStartAiJob).toHaveBeenCalledExactlyOnceWith(job.bookId, 'snapshot');
-  await waitFor(() => expect(screen.getAllByText('分析中')).toHaveLength(2));
-  expect(adminAiJobStatus).toHaveBeenCalledTimes(2);
+  fireEvent.click(await screen.findByRole('button', { name: '确认分析 1000 章' }));
+  await waitFor(() => expect(window.location.hash).toBe('#tasks/detail/ai%3Anew'));
+  expect(adminStartAiJob).toHaveBeenCalledExactlyOnceWith({ target: { book_id: job.bookId, analysis_base: 'snapshot', ranges: [{ start: 1, end: 1000 }] },
+    mode: 'missing', request_id: expect.any(String) });
   expect(screen.queryByRole('button', { name: '开始复核' })).toBeNull();
 });
 
@@ -88,23 +123,24 @@ test('whole-book analysis requires a title and quota review and opens the return
   const book = { id: 'book/1', title: '雾港', enabled: true } as AdminBook;
   const adminStartAiJob = vi.fn(async () => ({ ...job, id: 'new/job' }));
   const api = {
-    adminAiJobs: vi.fn(async () => []), adminStartAiJob,
+    adminAiJobs: vi.fn(async () => []), adminStartAiJob, previewChapterReprocess,
     adminChapterMedia: { list: vi.fn(async (_id: string, { page }: { page: number }) => ({
-      analysis_base: 'snapshot', total_chapters: 33, per_page: 32, content_version: 4, chapters: [{ title: page === 1 ? '序章' : '终曲' }],
+      analysis_base: 'snapshot', total_chapters: 33, per_page: 32, content_version: 4, chapters: [{ title: page === 1 ? '序章' : '终曲', chapter_ordinal: page === 1 ? 1 : 33 }],
     })) },
     adminAiSettings: vi.fn(async () => ({ models: [{ enabled: true, active: true, account_id: 'a', model_id: 'm' }] })),
   } as unknown as PrivateBookshelfApi;
   render(<AdminAiJobs api={api} books={[book]} jobId='' />);
   fireEvent.change(screen.getByLabelText('选择分析书籍'), { target: { value: book.id } });
-  await waitFor(() => expect(button('全书分析').disabled).toBe(false));
-  fireEvent.click(button('全书分析'));
-  expect(await screen.findByText('序章 至 终曲 · 共 33 章')).toBeTruthy();
-  expect(screen.getByText(/可能消耗分析额度/)).toBeTruthy();
+  await waitFor(() => expect(button('选择分析范围').disabled).toBe(false));
+  fireEvent.click(button('选择分析范围'));
+  await reviewAll();
+  expect(await screen.findByText('序章 至 终曲')).toBeTruthy();
+  expect(await screen.findByText(/可能消耗分析额度/)).toBeTruthy();
   expect(adminStartAiJob).not.toHaveBeenCalled();
-  await waitFor(() => expect(button('确认全书分析').disabled).toBe(false));
-  fireEvent.click(button('确认全书分析'));
-  await waitFor(() => expect(window.location.hash).toBe('#jobs/new%2Fjob'));
-  expect(adminStartAiJob).toHaveBeenCalledExactlyOnceWith(book.id, 'snapshot');
+  fireEvent.click(button('确认分析 33 章'));
+  await waitFor(() => expect(window.location.hash).toBe('#tasks/detail/ai%3Anew%2Fjob'));
+  expect(adminStartAiJob).toHaveBeenCalledExactlyOnceWith({ target: { book_id: book.id, analysis_base: 'snapshot', ranges: [{ start: 1, end: 33 }] },
+    mode: 'missing', request_id: expect.any(String) });
 });
 
 test('historical AI failures are read-only and never expose raw errors', async () => {

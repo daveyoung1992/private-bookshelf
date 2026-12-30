@@ -139,18 +139,23 @@ try {
   await page.route('**/api/admin/ai/settings', route => route.fulfill({ json: { models: [{ enabled: true, active: true }] } }));
   await page.route('**/api/admin/ai/jobs', route => {
     if (route.request().method() !== 'POST') return route.continue();
-    writes.push(route.request().postDataJSON().book_id);
+    writes.push(route.request().postDataJSON());
     return route.fulfill({ status: 503, json: { code: 'unavailable' } });
   });
   const firstReady = main.locator('.pbs-task-history li a').first();
   await firstReady.waitFor();
-  const analysis = link('全书分析');
+  const analysis = link('章节分析');
   await analysis.scrollIntoViewIfNeeded();
   const before = await bounds(firstReady);
   await analysis.click();
   assert.equal(await selected.inputValue(), originId);
   await selected.selectOption(target.id);
-  const submit = main.getByRole('button', { name: '确认全书分析' });
+  await main.getByRole('button', { name: '连续章节', exact: true }).tap();
+  await main.getByRole('button', { name: /选择结束章节/ }).tap();
+  await page.getByRole('dialog', { name: '选择结束章节' }).getByRole('button', { name: '末章' }).tap();
+  await main.getByRole('button', { name: '下一步，核对范围' }).tap();
+  await main.getByText('引子 至 末章', { exact: true }).waitFor();
+  const submit = main.getByRole('button', { name: '确认分析 2 章' });
   await submit.dblclick();
   const check = link('查看本书进行中任务');
   await check.waitFor();
@@ -158,7 +163,12 @@ try {
   assert.equal(await check.getAttribute('href'), '#tasks?view=active&book=' + target.id);
   assert.equal(await link('查看本书近期记录').getAttribute('href'), '#tasks?view=history&book=' + target.id);
   assert.equal(await submit.count(), 0);
-  assert.deepEqual(writes, [target.id]);
+  assert.equal(writes.length, 1);
+  const { request_id, ...input } = writes[0];
+  assert.match(request_id, /^[\da-f-]{36}$/i);
+  assert.deepEqual(input, { mode: 'missing', target: { book_id: target.id, analysis_base: `${target.contentVersion}:${target.contentHash}`,
+    ranges: [{ start: 1, end: 2 }] } });
+  await main.getByRole('button', { name: '用原请求核实' }).waitFor();
   await link('返回任务列表').click();
   await page.waitForURL(origin);
   await firstReady.waitFor();
@@ -172,7 +182,7 @@ try {
   await firstReady.waitFor();
   assert.equal(await status.inputValue(), 'ready');
   assert.equal(await bookFilter.inputValue(), originId);
-  assert.deepEqual(writes, [target.id]);
+  assert.equal(writes.length, 1);
 
   const library = page.getByRole('navigation', { name: '后台导航' }).getByText('书库', { exact: true });
   await library.tap();

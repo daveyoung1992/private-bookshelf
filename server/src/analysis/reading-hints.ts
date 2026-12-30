@@ -346,6 +346,13 @@ export function readingHintRows(db: DatabaseSync, book: BookVersion, chapter: Re
 /** Revision IDs are valid only for a completed chapter of their originating job and book version. */
 export function hasReadingAnalysisChapter(db: DatabaseSync, book: BookVersion, chapter: ReadingChapter, analysisId: string | null): boolean {
   if (analysisId === null) return true;
+  if (db.prepare("SELECT 1 FROM sqlite_schema WHERE name='ai_current_chapter_heads'").get() &&
+      db.prepare(`SELECT 1 FROM ai_current_chapter_heads h JOIN ai_chapter_sources s USING(book_id,content_version,content_hash)
+        LEFT JOIN ai_analysis_publications p USING(book_id,content_version,content_hash)
+        LEFT JOIN ai_role_revisions r ON r.revision_id=p.revision_id
+        WHERE h.book_id=? AND h.content_version=? AND h.content_hash=? AND h.chapter_id=? AND h.ordinal=? AND h.chapter_hash=?
+          AND coalesce(r.analysis_id,p.revision_id,'progressive:'||s.root_job)=?`).get(book.book_id,book.content_version,
+            book.content_hash,chapter.id,chapter.ordinal,chapter.content_hash,analysisId)) return true;
   return Boolean(db.prepare(`SELECT 1 FROM ai_analysis_jobs j JOIN ai_analysis_chapters c ON c.job_id = j.id
     WHERE j.book_id = ? AND j.content_version = ? AND j.content_hash = ? AND c.chapter_id = ? AND c.ordinal = ?
     AND c.content_hash = ? AND c.candidate_json IS NOT NULL AND (

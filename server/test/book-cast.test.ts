@@ -281,6 +281,24 @@ test('TTS impact compares the whole account and logical candidates against curre
   assert.equal(cast.getAdmin(book.id).published?.assignments[0].voice_id, same.id);
 });
 
+test('TTS impact resolves character names only for bindings on the current content and analysis', async t => {
+  const f = fixture(t);
+  const { db, cast, settings, book, group, jobs } = f;
+  const analysis = f.publishAnalysis(await f.startJob());
+  const draft = { ...f.input(analysis.id), assignments: [{ character_id: 'a', voice_id: group.id }] };
+  cast.saveDraft(book.id, draft, { publish: true });
+  cast.saveDraft(book.id, draft);
+  const read = () => previewAdminTtsImpact({ db, ttsSettings: settings, aiJobs: jobs },
+    { kind: 'group', id: group.id, delete: true }).bindings.filter(row => row.character_id === 'a');
+  assert.deepEqual(read().map(row => row.character_name), ['甲', '甲']);
+  db.prepare("UPDATE book_cast_revisions SET analysis_revision_id='historical' WHERE book_id=? AND state='draft'").run(book.id);
+  assert.deepEqual(read().map(row => row.character_name), ['甲', null]);
+  db.prepare("UPDATE books SET content_hash='edited' WHERE id=?").run(book.id);
+  const lookup = t.mock.method(jobs, 'getCastAnalysis');
+  assert.deepEqual(read().map(row => row.character_name), [null, null]);
+  assert.equal(lookup.mock.callCount(), 0);
+});
+
 test('TTS impact caps preview details while retaining totals across published and draft bindings', async (t) => {
   const f = fixture(t);
   const { db, cast, settings, book, group, jobs } = f;

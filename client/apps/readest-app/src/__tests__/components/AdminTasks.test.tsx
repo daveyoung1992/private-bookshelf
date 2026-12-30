@@ -25,12 +25,12 @@ test('history shows real progress and navigates to analysis, with no zero queue,
   const load = vi.fn(async () => page([analysis], 30));
   render(<AdminTasks {...props} load={load} search={history} />);
   expect(screen.getByRole('tab', { name: '历史记录', selected: true })).toBeTruthy();
-  const link = await screen.findByRole('link', { name: /全书分析 · 任务测试书 · 已暂停/ });
+  const link = await screen.findByRole('link', { name: /章节分析 · 任务测试书 · 已暂停/ });
   expect(link).toHaveProperty('hash', '#tasks/detail/ai%3Aanalysis%2F1?view=history');
   expect(within(link).getByRole('progressbar')).toHaveProperty('value', 2);
   expect(within(link).getByText('67%')).toBeTruthy();
   expect(screen.queryByRole('link', { name: /自动准备/ })).toBeNull();
-  expect(screen.getByRole('link', { name: '全书分析' })).toHaveProperty('hash', '#tasks/analysis/book%2F1?view=history');
+  expect(screen.getByRole('link', { name: '章节分析' })).toHaveProperty('hash', '#tasks/analysis/book%2F1?view=history');
   expect(screen.getByRole('link', { name: '补齐章节音频' })).toHaveProperty('hash', '#tasks/fill/book%2F1?view=history');
   expect(screen.getAllByRole('combobox')).toHaveLength(3);
   expect(document.body.textContent).not.toMatch(/统一任务|AI 任务|临时预览|刷新任务|0 个|朗读补分析|租约/);
@@ -142,6 +142,41 @@ test('attention keeps partial recovery and nonzero queue information without lab
   expect(screen.getByText(/3 个阅读文件待回收/)).toBeTruthy();
   expect(screen.queryByText('已按需准备')).toBeNull();
   expect(document.body.textContent).not.toMatch(/已释放 0|已回收 0|0 个已到/);
+});
+
+test.each(['adopt', 'discard'])('review %s requires confirmation against the displayed candidate and disallows retry', async action => {
+  const job = { id: 'candidate', bookId: book.id, current: true, contentVersion: 2, status: 'failed', targeted: true,
+    error: 'revision_conflict', review: { ordinal: 3, resultId: 77, revisionId: 'reviewed' }, actions: ['retry', 'cancel'],
+    ranges: [{ start: 2, end: 3 }], mode: 'rebuild', completedChapters: 1, reusedChapters: 0, totalChapters: 2 };
+  const adminAiJobAction = vi.fn(async () => ({ ...job, status: action === 'adopt' ? 'ready' : 'canceled', review: undefined, error: null }));
+  const client = { ...api, adminAiJobStatus: async () => ({ job }), adminAiJobAction,
+    getAnalysisInventory: async () => ({ ready: [2, 3] }) } as unknown as PrivateBookshelfApi;
+  render(<AdminTasks {...props} api={client} route='tasks/detail/ai%3Acandidate' />);
+  await screen.findByText('待核对');
+  expect(screen.getByRole('link', { name: '查看候选' })).toHaveProperty('hash', '#jobs/candidate');
+  expect(screen.getByRole('link', { name: /查看源章节/ })).toHaveProperty('hash', '#books/book%2F1/chapters/3/analysis');
+  expect(screen.queryByRole('button', { name: /重试任务|取消任务/ })).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: action === 'adopt' ? '采用本章候选' : '放弃' }));
+  expect(adminAiJobAction).not.toHaveBeenCalled();
+  const confirm = screen.getByRole('button', { name: action === 'adopt' ? '确认采用本章候选' : '确认放弃本章候选' });
+  fireEvent.click(confirm);
+  fireEvent.click(confirm);
+  await waitFor(() => expect(screen.queryByText('待核对')).toBeNull());
+  expect(adminAiJobAction).toHaveBeenCalledExactlyOnceWith(job.id, { action, resultId: 77, revisionId: 'reviewed' });
+});
+
+test('targeted progress is independent of book coverage and opens the selected chapter', async () => {
+  const job = { id: 'target', bookId: book.id, current: true, contentVersion: 2, status: 'ready', targeted: true,
+    ranges: [{ start: 500, end: 500 }], mode: 'missing', completedChapters: 1, reusedChapters: 1, totalChapters: 1 };
+  const client = { ...api, adminAiJobStatus: async () => ({ job }), getAnalysisInventory: async () => ({ ready: [1, 2, 500] }),
+    adminChapterMedia: { list: async () => ({ ...directory, total_chapters: 1000, chapters: [{ chapter_ordinal: 500, title: '夏日' }] }) } } as unknown as PrivateBookshelfApi;
+  render(<AdminTasks {...props} api={client} route='tasks/detail/ai%3Atarget' />);
+  expect(await screen.findByText('3 / 1000 章')).toBeTruthy();
+  expect(screen.getByText('仅补缺 · 第 500 章 · 共 1 章')).toBeTruthy();
+  expect(screen.getByText('1 / 1 章')).toBeTruthy();
+  expect(screen.getByText('复用 1 章 · 新完成 0 章')).toBeTruthy();
+  expect(screen.getByRole('link', { name: /查看章节分析/ })).toHaveProperty('hash', '#books/book%2F1/chapters/500/analysis');
+  expect(screen.getByRole('link', { name: '查看人物分析结果' })).toHaveProperty('hash', '#jobs/target');
 });
 
 test('analysis uses the real job ID, service actions and source without exposing account details', async () => {

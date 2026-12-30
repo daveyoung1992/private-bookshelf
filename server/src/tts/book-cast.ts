@@ -142,6 +142,7 @@ type ReaderLease = BookContentIdentity & {
 type CastReview = {
   id: string;
   roleRevision?: string | null;
+  generation?: number;
   completed: Set<string>;
   characters: AiCharacter[];
   dialogueByChapter: Map<string, AiDialogue[]>;
@@ -1079,7 +1080,8 @@ export class BookCast {
       JOIN tts_plan_chapter_revisions p ON p.plan_id=h.plan_id JOIN tts_chapter_revisions r ON r.id=p.revision_id
       JOIN books b ON b.id=h.book_id AND b.content_version=h.content_version AND b.content_hash=h.content_hash
       JOIN chapters c ON c.book_id=b.id AND c.ordinal=h.chapter_ordinal AND c.content_hash=r.chapter_hash
-      WHERE h.book_id=? AND r.analysis_id=?`).all(bookId, analysis.id);
+      WHERE h.book_id=? AND r.analysis_id=? AND NOT EXISTS (
+        SELECT 1 FROM tts_superseded_chapter_revisions s WHERE s.revision_id=r.id)`).all(bookId, analysis.id);
     if (!rows.length) return base;
     const dialogueByChapter = new Map(base.dialogueByChapter);
     for (const row of rows) dialogueByChapter.set(String(row.id), JSON.parse(String(row.dialogue_json)));
@@ -1090,7 +1092,7 @@ export class BookCast {
     const completed = new Set(analysis.completedChapterIds);
     const cached = this.#review;
     const roleRevision = analysis.roleSource?.baseRevisionId;
-    if (cached?.id === analysis.id && cached.roleRevision === roleRevision && completed.size === cached.completed.size
+    if (cached?.id === analysis.id && cached.generation === analysis.generation && cached.roleRevision === roleRevision && completed.size === cached.completed.size
       && [...completed].every((id) => cached.completed.has(id))) return cached;
     const revision = analysis.read();
     const characters = revision.characters.map((character) => ({
@@ -1103,7 +1105,7 @@ export class BookCast {
       if (!lines) dialogueByChapter.set(line.chapterId, lines = []);
       lines.push(line);
     }
-    return this.#review = { id: analysis.id, roleRevision, completed, characters, dialogueByChapter };
+    return this.#review = { id: analysis.id, generation: analysis.generation, roleRevision, completed, characters, dialogueByChapter };
   }
 
   #snapshot<T>(work: () => T): T {

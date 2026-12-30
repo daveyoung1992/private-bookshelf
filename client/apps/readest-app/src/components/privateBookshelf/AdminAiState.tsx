@@ -1,16 +1,41 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ApiError, type AiJob } from '@/services/privateBookshelf';
 
-export function isPartialAnalysisReady(job: AiJob) {
-  return job.status === 'ready' && job.completedChapters < job.totalChapters;
+export function needsAnalysisReview(job: AiJob) {
+  return job.status === 'failed' && job.error === 'revision_conflict';
 }
 
-export function canReviewAiJob(job: AiJob) {
-  return job.current && job.status === 'ready' && job.completedChapters === job.totalChapters;
+export function isPartialAnalysisReady(job: AiJob) {
+  return !job.targeted && job.status === 'ready' && job.completedChapters < job.totalChapters;
+}
+
+export function canReviewAiJob(job: AiJob, bookChapters?: number) {
+  return job.current && job.status === 'ready' && job.completedChapters === job.totalChapters &&
+    (!job.targeted || (job.totalChapters === bookChapters && job.ranges?.length === 1 && job.ranges[0]?.start === 1));
+}
+
+export function analysisScope(job: AiJob) {
+  const ranges = job.ranges ?? [];
+  const names = ranges.slice(0, 4).map(({ start, end }) => start === end ? `第 ${start} 章` : `第 ${start}–${end} 章`);
+  if (ranges.length > names.length) names.push(`等 ${ranges.length} 个范围`);
+  const mode = job.mode === 'rebuild' ? '重新分析' : job.mode === 'missing' ? '仅补缺' : '';
+  return [mode, names.join('、')].filter(Boolean).join(' · ');
+}
+
+export function analysisCounts(job: AiJob) {
+  if (job.reusedChapters == null) return '';
+  const remaining = job.totalChapters - job.completedChapters;
+  const pending = job.status === 'failed' || job.status === 'canceled' ? '未完成' : '待完成';
+  return `复用 ${job.reusedChapters} 章 · 新完成 ${job.completedChapters - job.reusedChapters} 章` +
+    (remaining > 0 ? ` · ${pending} ${remaining} 章` : '');
 }
 
 const reasons: Readonly<Record<string, string>> = {
   book_changed: '正文已更新，请刷新。',
+  request_conflict: '请求标识与原任务不符，请查看本书任务后重新核对。',
+  request_unknown: '模型调用结果尚未确认，请先核对用量和任务记录。',
+  review_discarded: '已放弃本章候选，保留原分析和录音。',
+  invalid_range: '章节范围超出当前目录，请重新选择。',
   book_not_found: '书籍已移除或当前不可用。',
   no_chapters: '本书没有可分析的章节。',
   account_disabled: '绑定的 AI 账号已停用。',

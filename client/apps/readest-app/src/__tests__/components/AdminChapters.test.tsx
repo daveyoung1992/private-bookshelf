@@ -102,7 +102,7 @@ test('switching chapters crosses a desktop page boundary, keeps the tab and remo
   expect(link('断句与纠音')).toBe(`${root}/chapters/51/corrections`);
   fireEvent.click(button('上一页'));
   await screen.findByText('请选择章节');
-  expect(screen.queryByRole('button', { name: '重新分析' })).toBeNull();
+  expect(screen.queryByRole('button', { name: '重新分析本章' })).toBeNull();
 });
 
 test('duplicate search hits resolve their actual neighbours and retain the filter across a full-book visit', async () => {
@@ -282,7 +282,7 @@ test('a heading alone never becomes narration, and unanalysed chapters link to a
   await screen.findByText('请先分析本章，确定人物和对白。');
   expect(link('查看分析')).toBe(`${root}/chapters/3/analysis`);
   view.rerender(<AdminChapters api={api} book={book} ordinal={3} tab='analysis' />);
-  expect(await screen.findByRole('button', { name: '分析章节' })).toBeTruthy();
+  expect(await screen.findByRole('button', { name: '分析本章' })).toBeTruthy();
   expect(getClip).not.toHaveBeenCalled();
   expect(preview).not.toHaveBeenCalled();
 });

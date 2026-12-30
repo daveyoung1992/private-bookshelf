@@ -62,7 +62,7 @@ export function createApp(env: NodeJS.ProcessEnv = process.env): {
     analysisWindow: bookId => inventory.analysisWindow(bookId),
     beforeChapterVisible: (bookId, jobId, chapterId) => defaultCast.extend(bookId, jobId, chapterId),
     onChapterAnalyzed: bookId => defaultCast.reconcile(bookId),
-    onAnalysisComplete: (bookId, jobId) => characterBriefs.schedule(bookId, jobId),
+    onAnalysisComplete: bookId => characterBriefs.schedule(bookId),
   });
   const characterBriefs = new CharacterBriefs(db, aiJobs, aiSettings);
   const ttsSettings = new ManagedTtsSettings(db, env, providerConfigs);
@@ -240,6 +240,7 @@ function inventoryAdmin(db: DatabaseSync, publication: BookCastPublication, anal
     UNION ALL SELECT r.user_id,3 FROM ai_analysis_publications p JOIN ai_analysis_revisions r ON r.id=p.revision_id
       WHERE p.book_id=?1 AND p.content_version=?3 AND r.job_id=?4
     UNION ALL SELECT requested_by,4 FROM ai_analysis_jobs WHERE book_id=?1 AND content_version=?3 AND id=?4
+      AND targeted=0 AND automatic=1
   ) SELECT u.id FROM candidates c JOIN users u ON u.id=c.id WHERE u.role='admin' AND u.disabled=0 AND u.pending=0
     ORDER BY c.priority,u.id LIMIT 1`).get({ '?1': publication.book_id, '?2': publication.cast_revision_id,
       '?3': publication.content_version, '?4': analysisJob ?? null });

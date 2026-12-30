@@ -5,11 +5,11 @@ import { ApiError, type AdminBook, type AudioJobAction, type PrivateBookshelfApi
 import type {
   ActiveTaskPage, ActiveTaskSummary, AdminTask, AdminTaskCategory, AdminTaskPage, AdminTaskQuery, AdminTaskStatus, AdminTaskSummary,
 } from '@/services/privateBookshelf/adminTasks';
-import { AiTime, useAiRead } from './AdminAiState';
+import { analysisScope, AiTime, useAiRead } from './AdminAiState';
 import { AdminAudioForm, wholeBookRange } from './AdminAudioForm';
 import { AdminAudioJobs, audioJobName, useAudioRange } from './AdminAudioJobs';
 import { bookHref, chapterHref, TaskDestination, taskHref, taskKinds, TaskPage, taskReason, TaskRetryTime, TaskRows, tasksHref } from './AdminAudioUi';
-import { openTaskForm, restoreTaskTrigger, taskOrigin } from './AdminTaskCreation';
+import { openTaskForm, restoreTaskTrigger, returnFromForm, showAcceptedTask, taskOrigin } from './AdminTaskCreation';
 import { AnalysisDetail, needsAttention, TaskActions, TaskDetail, TaskDetailNavigation, TaskFeedback, TaskProgress, taskStatuses } from './AdminTaskDetail';
 import { chapterRangeTitle, useAdminChapterTitles } from './AdminChapterRange';
 import { AdminEmpty, AdminStatus, AdminTitle } from './AdminUi';
@@ -118,7 +118,8 @@ function RecordRow({ task, book, name = operations[task.operation], scope, compl
   const summary = retrying ? '系统会自动重试，无需手动处理' : scope || resultOf(task) || formatOf(task, book);
   const reason = reasonFor(task);
   const blocked = blockerIds(task).length > 0;
-  const status = partial ? '已按需准备' : retrying ? '系统自动处理' : task.status === 'waiting' ? '等待中' : taskStatuses[task.status];
+  const review = task.operation === 'analysis' && task.status === 'failed' && task.reason === 'revision_conflict';
+  const status = review ? '待核对' : partial ? '已按需准备' : retrying ? '系统自动处理' : task.status === 'waiting' ? '等待中' : taskStatuses[task.status];
   const title = taskTitle(task);
   if (partial) name = '按需分析';
   const Icon = categoryIcons[task.category];
@@ -142,6 +143,16 @@ function RecordRow({ task, book, name = operations[task.operation], scope, compl
   </a>;
 }
 
+function AnalysisRecord({ visible, ...props }: RowProps & { visible: boolean }) {
+  const { api, task } = props;
+  const load = useCallback(async (signal: AbortSignal) => {
+    if (!visible || !task.job_id) return null;
+    const { job } = await api.adminAiJobStatus(task.job_id, signal);
+    return job.id === task.job_id && job.bookId === task.book_id && job.targeted ? job : null;
+  }, [api, task.job_id, task.book_id, visible]);
+  const { data } = useAiRead(load, '无法读取分析范围。');
+  return <RecordRow {...props} name={data?.mode === 'rebuild' ? '重新分析章节' : taskKinds.analysis} scope={data ? analysisScope(data) : ''} />;
+}
 function AudioRecord({ visible = true, ...props }: RowProps & { visible?: boolean }) {
   const { api, task, book } = props;
   const load = useCallback(async () => {
@@ -178,17 +189,19 @@ function HistoryRecord({ layout, ...props }: RowProps & { layout?: HistoryMeasur
   }, [measure]);
   const audio = props.task.operation === 'audio' && !!props.task.job_id;
   const imported = ['import', 'cleanup'].includes(props.task.category) && props.task.status === 'ready';
+  const analysis = props.task.operation === 'analysis' && !!props.task.job_id;
   const [visible, setVisible] = useState(typeof IntersectionObserver === 'undefined');
   useEffect(() => {
-    if (visible || (!audio && !imported) || !row.current) return;
+    if (visible || (!audio && !imported && !analysis) || !row.current) return;
     const observer = new IntersectionObserver(([entry]) => {
       if (entry?.isIntersecting) setVisible(true);
     }, { rootMargin: '300px' });
     observer.observe(row.current);
     return () => observer.disconnect();
-  }, [audio, imported, visible]);
+  }, [audio, imported, analysis, visible]);
   return <li ref={attach} data-index={layout?.index} style={layout && { transform: `translateY(${layout.start}px)` }}>
     {audio ? <AudioRecord {...props} visible={visible} />
+      : analysis ? <AnalysisRecord {...props} visible={visible} />
       : imported ? <ImportRecord {...props} visible={visible} /> : <RecordRow {...props} />}
   </li>;
 }
@@ -216,7 +229,7 @@ function ReprocessDetail({ api, task, book, refresh, disabled }: RecordProps & {
   const mode = job?.mode;
   const current = book && latestMatches && (book.content_version == null || book.content_version === task.content_version);
   const retry = current && job.status === 'failed' && ['failed', 'awaiting_confirmation'].includes(task.status)
-    && (mode === 'update' || mode === 'analysis' || mode === 'audio');
+    && (mode === 'update' || mode === 'audio');
   const cancel = current && task.status !== 'awaiting_confirmation' && ['running', 'waiting', 'failed'].includes(job.status);
   const actions: AudioJobAction[] = current && task.job_id ? task.actions?.filter(action => action === 'pause' || action === 'resume') ?? [] : [];
   if (retry) actions.push('retry');
@@ -262,6 +275,9 @@ function ReprocessDetail({ api, task, book, refresh, disabled }: RecordProps & {
       note={read.data !== undefined && !current ? '原任务已被替换或书籍已不可用，仅可查看记录。' : undefined}
       actions={actions} act={act} refresh={reload} disabled={disabled || read.loading || !!read.error} source={source}>
       {task.job_id && <><dt>当前阶段</dt><dd>音频合成</dd></>}
+      {analysis && current && bookId && job.status === 'failed' && <><dt>重新分析</dt><dd>
+        <a href={`${taskHref('analysis', bookId)}?start=${job.start}&end=${job.end}`}>核对原范围</a>
+      </dd></>}
       <dt>更新时间</dt><dd><AiTime value={task.updated_at} /></dd>
     </TaskDetail>
   </>;
@@ -351,7 +367,7 @@ function TaskRouteDetail({ api, load, books, search, id }: Props & { id: string 
     </> : '任务不存在或已失效。'}</AdminEmpty>}</>;
   }
   return <TaskPage>
-    <nav aria-label='任务导航'><a className='pbs-admin-button pbs-task-back' href={back}>
+    <nav aria-label='任务导航'><a className='pbs-admin-button pbs-task-back' href={back} onClick={event => returnFromForm(event, api)}>
       <ChevronLeft aria-hidden size={16} />{previous ? '返回原任务' : '返回任务列表'}
     </a></nav>
     <TaskFeedback {...read} />
@@ -563,10 +579,23 @@ export function AdminTasks(props: Props) {
   const position = useMemo<HistoryReturn>(() => ({}), [api]);
   if (!page) return <TaskList {...props} position={position} />;
   if (page === 'analysis' || page === 'fill') {
-    const source = props.search ? tasksHref(parseFilters(props.search)) : undefined;
-    return <AdminAudioForm key={`${route}?${props.search}`} api={api} books={books} mode={page} initialBookId={id} source={source}
-      onSubmitted={(book, taskId) => {
-        window.location.hash = taskId ? detailHref(taskId, { book }) : tasksHref({ book });
+    const params = taskParams(props.search);
+    const filters = params.has('view') ? parseFilters(props.search) : undefined;
+    const ordinal = (name: string) => {
+      const values = params.getAll(name);
+      const value = values.length === 1 ? values[0]! : '';
+      return /^[1-9]\d*$/.test(value) && Number.isSafeInteger(Number(value)) ? Number(value) : undefined;
+    };
+    const start = ordinal('start');
+    const end = ordinal('end');
+    const initialRange = start && end && start <= end ? { start, end } : undefined;
+    if (page === 'analysis' && (params.has('start') || params.has('end')) && !initialRange) {
+      return <TaskPage><AdminEmpty>章节范围无效，请重新选择。</AdminEmpty><a href={taskHref('analysis', id)}>重新选择</a></TaskPage>;
+    }
+    return <AdminAudioForm key={`${route}?${props.search}`} api={api} books={books} mode={page} initialBookId={id}
+      source={filters && tasksHref(filters)} initialRange={initialRange} onSubmitted={(book, taskId) => {
+        if (taskId) showAcceptedTask(api, detailHref(taskId, filters ?? { book }));
+        else window.location.hash = tasksHref({ book });
       }} />;
   }
   if (page === 'detail' && extra === undefined && validId(id)) {

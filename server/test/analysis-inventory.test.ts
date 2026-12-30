@@ -42,12 +42,12 @@ function setup(t: TestContext, length = 2000) {
       jobs.refreshDemand(book.id);
     },
     idle(){now+=600_000;jobs.refreshDemand(book.id);},
-    async ready(){
+    async ready(id = job.id){
       for(let n=0;n<300;n++){
-        if(jobs.get(job.id)?.status==='ready')return;
+        if(jobs.get(id)?.status==='ready')return;
         await wait(5);
       }
-      assert.fail(JSON.stringify(jobs.get(job.id)));
+      assert.fail(JSON.stringify(jobs.get(id)));
     },
   };
 }
@@ -121,18 +121,23 @@ test('migration limits the first imported job only and preserves audited manual 
     UPDATE ai_analysis_jobs SET status='queued'`);
   db.prepare(`INSERT INTO audit_log(id,at,action,target,outcome) VALUES('start','test','admin.ai.job.start',?,'success')`).run(f.job.id);
   f.restart();
-  assert.equal(f.jobs.inventory.job(f.bookId)?.automatic,0);
+  assert.equal(f.jobs.inventory.job(f.bookId), undefined);
+  assert.equal(db.prepare('SELECT automatic FROM ai_analysis_jobs WHERE id=?').get(f.job.id)?.automatic, 0);
   await f.ready();
-  assert.equal(f.calls.length,12);
+  assert.equal(f.calls.length,4, 'migration cannot expand the four stored targets');
 });
 
-test('short books stop at the end and an explicit full run continues a partially warmed job',async t=>{
+test('short books stop at the end and an explicit full run reuses a separate inventory job',async t=>{
   const short=setup(t,2);
   await short.ready();
   assert.deepEqual(short.calls,[1,2]);
   const f=setup(t,7);
   await f.ready();
-  assert.equal(f.jobs.start(f.bookId,f.admin).id,f.job.id);
-  await f.ready();
+  const full = f.jobs.start(f.bookId,f.admin);
+  assert.notEqual(full.id, f.job.id);
+  assert.equal(full.reusedChapters, 4);
+  await f.ready(full.id);
+  assert.equal(f.jobs.inventory.job(f.bookId)?.id, f.job.id);
+  assert.equal(f.jobs.get(f.job.id)?.totalChapters, 4);
   assert.deepEqual(f.calls,[1,2,3,4,5,6,7]);
 });

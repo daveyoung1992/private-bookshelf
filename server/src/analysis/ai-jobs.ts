@@ -1,6 +1,11 @@
+import { coverage, currentSource } from './chapter-heads.ts';
 import { AnalysisInventory, type AnalysisWindow } from './analysis-inventory.ts';
-import { analyzeChapter as analyzeFresh, type AiChapterResult } from './ai-provider.ts';
-import { randomUUID } from 'node:crypto';
+import { activeChapter, commitChapterHead, hasFullCoverage, initChapterHeads } from './chapter-heads.ts';
+import {
+  addTargets, assertAdmin, chapterDemand, claimChapter, clearCheckpoints, dispatchChapter, finishIfSatisfied,
+  initChapterExecution, normalizeTarget, recoverExecutions, reuseChapter, reuseTargets, type AnalysisRange, type AnalysisTarget, type Execution,
+} from './chapter-execution.ts';
+import { createHash, randomUUID } from 'node:crypto';
 import { nextModel, type ModelEntry } from './model-pool.ts';
 import type { DatabaseSync } from 'node:sqlite';
 import { withImmediateTransaction } from '../db.ts';
@@ -15,7 +20,7 @@ import {
   type ReadingChunk, type ReadingInput,
 } from './reading-hints.ts';
 import {
-  activeJob, AiJobError, assertNoActiveJob, assertRequestModel, competingJob, requestModel, leaseDuration,
+  AiJobError, assertNoActiveJob, assertRequestModel, competingJob, requestModel, leaseDuration,
   maxRetries, modelPollInterval, requestFailure, sameModel, transitions, initRetryHistory, retryHistory, rememberFailure,
 } from './ai-job-runtime.ts';
 
@@ -106,6 +111,11 @@ export type AiJob = {
   finishedAt: string | null;
   totalChapters: number;
   completedChapters: number;
+  targeted?: boolean;
+  review?: { ordinal:number; resultId:number; revisionId:string };
+  mode?: AnalysisTarget['mode'];
+  reusedChapters?: number;
+  ranges?: AnalysisRange[];
   current: boolean;
 };
 
@@ -114,7 +124,10 @@ type JobRow = {
   account_id: string; model_id: string; config_id: string; status: AiJobStatus; error: string | null;
   retry_at: string | null; requested_by: string; created_at: string; updated_at: string; finished_at: string | null;
   automatic: number; chapter_count: number; completed: number; is_current: number; owner: string | null; retry_count: number; retry_history: string;
+  pending_review: string | null;
+  targeted: number; scope_mode: 'legacy' | AnalysisTarget['mode']; ranges_json: string | null; reused: number;
 };
+type ClaimedJob = JobRow & { work: Execution };
 type ChapterRow = { chapter_id: string; ordinal: number; candidate_json: string | null };
 export type AiEvidence = AiSpan & { chapterId: string; paragraphIndex: number; endParagraphIndex: number };
 export type AiCharacter = {
@@ -130,6 +143,7 @@ export type AiCharacter = {
 export type AiDialogue = AiEvidence & { characterId: string | null };
 export type AiCandidate = { characters: AiCharacter[]; dialogue: AiDialogue[] };
 export type AiCastAnalysis = {
+  generation?: number;
   id: string; completedChapterIds: string[]; read: () => AiCandidate;
   roleSource?: { jobId: string; baseRevisionId: string | null };
 };
@@ -148,6 +162,9 @@ type RevisionRow = {
 };
 
 const jobSelect = `SELECT j.*,
+  (SELECT json_object('ordinal',ordinal,'resultId',result_id,'revisionId',revision_id)
+    FROM ai_chapter_reviews WHERE job_id=j.id) AS pending_review,
+  (SELECT count(*) FROM ai_analysis_chapters c WHERE c.job_id=j.id AND c.reused_from_job_id IS NOT NULL) AS reused,
   (SELECT count(*) FROM ai_analysis_chapters c WHERE c.job_id = j.id AND c.candidate_json IS NOT NULL) AS completed,
   EXISTS(SELECT 1 FROM books b WHERE b.id = j.book_id
     AND b.content_hash = j.content_hash AND b.content_version = j.content_version) AS is_current
@@ -158,7 +175,11 @@ function publicJob(row: JobRow): AiJob {
     id: row.id, bookId: row.book_id, contentHash: row.content_hash, contentVersion: row.content_version,
     accountId: row.account_id, modelId: row.model_id, status: row.status, error: row.error, retryAt: row.retry_at,
     requestedBy: row.requested_by, createdAt: row.created_at, updatedAt: row.updated_at, finishedAt: row.finished_at,
-    totalChapters: row.chapter_count, completedChapters: row.completed, current: row.is_current === 1,
+    totalChapters: row.chapter_count, completedChapters: row.completed - Number(!!row.pending_review || row.error==='review_discarded'), current: row.is_current === 1,
+    ...(row.pending_review && { review: JSON.parse(row.pending_review) }),
+    targeted: Boolean(row.targeted), reusedChapters: row.reused,
+    ...(row.scope_mode !== 'legacy' && { mode: row.scope_mode }),
+    ...(row.ranges_json && { ranges: JSON.parse(row.ranges_json) }),
     retryCount: row.retry_count, maxRetry: maxRetries, chapterResponseTimeoutMs: getChapterResponseTimeoutMs(row.retry_count),
   };
 }
@@ -184,13 +205,11 @@ export class AiJobs {
   private readonly settings: AiJobSettings;
   private readonly options: AiJobOptions;
   readonly inventory: AnalysisInventory;
-  private readonly owner = randomUUID();
+  private active?: ClaimedJob;
   onRoleMerge?: (merge: RoleMerge) => void;
   private readonly adminResults = new Map<string, { version: string; result: AiCandidate; chapters: { chapterId: string; ordinal: number; title: string }[] }>();
   private timer?: ReturnType<typeof setTimeout>;
   private controller?: AbortController;
-  private activeId?: string;
-  private activeBookId?: string;
   private started = false;
   private closed = false;
 
@@ -208,9 +227,6 @@ export class AiJobs {
         chapter_count INTEGER NOT NULL, owner TEXT, lease_until INTEGER, retry_count INTEGER NOT NULL DEFAULT 0
       );
       CREATE INDEX IF NOT EXISTS ai_analysis_jobs_book_idx ON ai_analysis_jobs(book_id, created_at);
-      CREATE UNIQUE INDEX IF NOT EXISTS ai_analysis_jobs_active_book_idx
-        ON ai_analysis_jobs(book_id, content_hash, content_version)
-        WHERE status IN ('queued', 'running', 'paused', 'waiting_quota');
       CREATE TABLE IF NOT EXISTS ai_analysis_chapters (
         job_id TEXT NOT NULL REFERENCES ai_analysis_jobs(id) ON DELETE CASCADE,
         chapter_id TEXT NOT NULL, ordinal INTEGER NOT NULL, content_hash TEXT NOT NULL,
@@ -250,7 +266,8 @@ export class AiJobs {
         content_version INTEGER NOT NULL, content_hash TEXT NOT NULL, requested_by TEXT NOT NULL
       );
     `);
-    withImmediateTransaction(db, () => {
+    this.inventory = withImmediateTransaction(db, () => {
+      const migrateTargets = initChapterExecution(db);
       initRetryHistory(db, 'ai_analysis_jobs');
       if (!db.prepare(`SELECT 1 FROM pragma_table_info('ai_analysis_jobs') WHERE name = 'retry_count'`).get()) {
         db.exec('ALTER TABLE ai_analysis_jobs ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0');
@@ -280,13 +297,14 @@ export class AiJobs {
             WHERE job_id = NEW.job_id AND candidate_json IS NOT NULL
           ) WHERE job_id = NEW.job_id AND chapter_id = NEW.chapter_id;
         END;`);
+      return new AnalysisInventory(db, options.analysisWindow, migrateTargets);
     });
-    this.inventory = withImmediateTransaction(db, () => new AnalysisInventory(db, options.analysisWindow));
     this.readingJobs = new ReadingJobs(db, settings, options, (bookId) => this.getCastAnalysis(bookId)?.id ?? null,
       bookId => {
         this.inventory.refresh(bookId);
         this.wake();
       });
+    withImmediateTransaction(db, () => initChapterHeads(db));
     if (options.autoStart !== false) this.startScheduler();
   }
 
@@ -319,6 +337,11 @@ export class AiJobs {
     return this.enqueue(bookId, userId, false, undefined, analysisBase)!;
   }
 
+  startTarget(bookId: string, userId: string, input: AnalysisTarget): AiJob {
+    const target = normalizeTarget(input);
+    return this.enqueue(bookId, userId, false, undefined, target.analysis_base, target)!;
+  }
+
   /** Import completion must succeed even if AI configuration or scheduling is unavailable. */
   enqueueAutomatic(bookId: string, adminId: string): AiJob | null {
     if (this.closed) return null;
@@ -338,45 +361,47 @@ export class AiJobs {
       WHERE j.status = 'failed' AND j.error = 'timeout' AND j.retry_count < ? AND (j.owner IS NULL OR j.lease_until <= ?)
         AND EXISTS (SELECT 1 FROM books b WHERE b.id = j.book_id AND b.content_hash = j.content_hash
           AND b.content_version = j.content_version)
-        AND NOT EXISTS (SELECT 1 FROM ai_analysis_jobs other WHERE other.book_id = j.book_id
-          AND other.content_hash = j.content_hash AND other.content_version = j.content_version
-          AND (other.rowid > j.rowid OR (other.id <> j.id AND ${activeJob('other')})))
+        AND j.targeted=0 AND NOT EXISTS (SELECT 1 FROM ai_analysis_work w WHERE w.job_id=j.id AND w.in_flight=1)
+        AND NOT EXISTS (SELECT 1 FROM ai_analysis_jobs newer WHERE newer.book_id=j.book_id
+          AND newer.content_version=j.content_version AND newer.content_hash=j.content_hash
+          AND newer.targeted=0 AND newer.automatic=j.automatic AND newer.rowid>j.rowid)
         AND NOT ${competingJob('tts_reading_jobs', 'j')}`)
       .run(new Date(now).toISOString(), maxRetries, now));
     this.wake();
     return Number(changes);
   }
 
-  private enqueue(bookId: string, userId: string, automatic: boolean, expected?: BookVersion, analysisBase?: string): AiJob | null {
+  private enqueue(bookId: string, userId: string, automatic: boolean, expected?: BookVersion, analysisBase?: string,
+    target?: AnalysisTarget): AiJob | null {
     const job = withImmediateTransaction(this.db, () => {
       const book = this.db.prepare('SELECT id AS book_id, content_hash, content_version FROM books WHERE id = ?')
         .get(bookId) as BookVersion | undefined;
       if (!book) throw new AiJobError('book_not_found', 404);
-      // Check before returning or promoting a pre-existing automatic inventory job.
+      if (target) {
+        assertAdmin(this.db, userId);
+        const previous = this.db.prepare(`${jobSelect} WHERE j.requested_by=? AND j.book_id=? AND j.request_id=?`)
+          .get(userId, bookId, target.request_id) as JobRow | undefined;
+        if (previous) {
+          if (previous.scope_mode !== target.mode || previous.ranges_json !== JSON.stringify(target.ranges) ||
+              `${previous.content_version}:${previous.content_hash}` !== analysisBase) throw new AiJobError('request_conflict');
+          return publicJob(previous);
+        }
+      }
       if (analysisBase !== undefined && analysisBase !== `${book.content_version}:${book.content_hash}`) {
         throw new AiJobError('book_changed');
       }
       if (expected && (expected.content_version !== book.content_version || expected.content_hash !== book.content_hash)) return null;
-      const existing = this.db.prepare(`${jobSelect} WHERE j.book_id = ? AND j.content_hash = ? AND j.content_version = ?
-        AND (? OR j.status IN ('queued', 'running', 'paused', 'waiting_quota'))
-        ORDER BY j.status IN ('queued', 'running', 'paused', 'waiting_quota') DESC, j.rowid DESC LIMIT 1`)
-        .get(bookId, book.content_hash, book.content_version, Number(automatic)) as JobRow | undefined;
-      if (!automatic) {
-        const prior = this.inventory.job(bookId);
-        if (prior?.automatic && prior.status !== 'canceled' && prior.status !== 'failed' &&
-            this.db.prepare('SELECT 1 FROM ai_analysis_chapters WHERE job_id=? AND candidate_json IS NULL').get(prior.id)) {
-          assertNoActiveJob(this.db, 'tts_reading_jobs', book);
-          this.db.prepare("UPDATE ai_analysis_jobs SET automatic=0,demand_priority=0,status=CASE WHEN status='ready' THEN 'queued' ELSE status END,finished_at=NULL WHERE id=?").run(prior.id);
-          return publicJob(this.row(prior.id)!);
+      if (!target) {
+        const existing = this.db.prepare(`${jobSelect} WHERE j.book_id=? AND j.content_hash=? AND j.content_version=?
+          AND j.targeted=0 AND j.automatic=? AND (j.automatic=1 OR j.status IN ('queued','running','paused','waiting_quota'))
+          ORDER BY j.rowid DESC LIMIT 1`).get(bookId, book.content_hash, book.content_version, Number(automatic)) as JobRow | undefined;
+        if (existing) {
+          if (automatic) this.db.prepare('DELETE FROM ai_analysis_deferred WHERE book_id=?').run(bookId);
+          return publicJob(existing);
         }
-      }
-      if (existing && automatic) {
-        this.db.prepare('DELETE FROM ai_analysis_deferred WHERE book_id = ?').run(bookId);
-        return publicJob(existing);
       }
       try {
         assertNoActiveJob(this.db, 'tts_reading_jobs', book);
-        assertNoActiveJob(this.db, 'ai_analysis_jobs', book, existing?.id);
       } catch (error) {
         if (!automatic || !(error instanceof AiJobError)) throw error;
         this.db.prepare(`INSERT INTO ai_analysis_deferred (book_id, content_version, content_hash, requested_by)
@@ -385,48 +410,88 @@ export class AiJobs {
           .run(bookId, book.content_version, book.content_hash, userId);
         return null;
       }
-      if (existing) return publicJob(existing);
-      this.db.prepare('DELETE FROM ai_analysis_deferred WHERE book_id = ?').run(bookId);
-      const { n } = this.db.prepare('SELECT count(*) AS n FROM chapters WHERE book_id = ?').get(bookId) as { n: number };
-      if (!n) throw new AiJobError('no_chapters');
-      const configured = this.settings.getDefault();
+      if (automatic) this.db.prepare('DELETE FROM ai_analysis_deferred WHERE book_id=?').run(bookId);
+      if (!this.db.prepare('SELECT 1 FROM chapters WHERE book_id=?').get(bookId)) throw new AiJobError('no_chapters');
       const selected = nextModel(this.settings)?.selection;
-      if (!selected && !automatic) throw new AiJobError(configured ? 'model_unavailable' : 'not_configured');
+      // Internal full runs keep their original fresh-analysis semantics. An existing import
+      // continues to own its inventory independently, including after a full gap fill.
+      const mode = target?.mode ?? (automatic || this.inventory.job(bookId) ? 'missing' : 'legacy');
       const id = randomUUID();
       const now = new Date().toISOString();
       this.db.prepare(`INSERT INTO ai_analysis_jobs
         (id, book_id, content_hash, content_version, account_id, model_id, config_id, status, error, requested_by,
-         created_at, updated_at, chapter_count) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?)`)
+         created_at, updated_at, chapter_count, automatic, targeted, scope_mode, request_id, ranges_json, requires_admin)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, EXISTS(SELECT 1 FROM users WHERE id=?))`)
         .run(id, bookId, book.content_hash, book.content_version, selected?.accountId ?? '', selected?.modelId ?? '',
-          selected?.configId ?? '', selected ? null : 'not_configured', userId, now, now, n);
-      this.db.prepare(`INSERT INTO ai_analysis_chapters (job_id, chapter_id, ordinal, content_hash)
-        SELECT ?, id, ordinal, content_hash FROM chapters WHERE book_id = ?`).run(id, bookId);
-      if (automatic) this.db.prepare('UPDATE ai_analysis_jobs SET automatic=1,demand_priority=1 WHERE id=?').run(id);
+          selected?.configId ?? '', selected ? null : 'not_configured', userId, now, now, Number(automatic), Number(!!target),
+          mode, target?.request_id ?? null, target ? JSON.stringify(target.ranges) : null, userId);
+      if (automatic) this.inventory.seed(id, bookId);
+      else {
+        addTargets(this.db, book, id, target);
+        const ready = mode === 'missing' && reuseTargets(this.db, bookId, id);
+        if (!ready && !selected) throw new AiJobError(this.settings.getDefault() ? 'model_unavailable' : 'not_configured');
+      }
       return publicJob(this.row(id)!);
     });
     this.wake();
     return job;
   }
 
-  action(id: string, action: AiJobAction): AiJob | null {
+  resolveReview(id: string, adminId: string, action: 'adopt'|'discard', resultId: number, revisionId: string) {
+    const result = withImmediateTransaction(this.db, () => {
+      assertAdmin(this.db, adminId);
+      const job = this.row(id);
+      if (!job) throw new AiJobError('job_not_found',404);
+      const pending = this.db.prepare(`SELECT p.*,r.job_id AS producer FROM ai_chapter_reviews p
+        JOIN ai_chapter_results r ON r.id=p.result_id WHERE p.job_id=? AND p.result_id=? AND p.revision_id=?`)
+        .get(id,resultId,revisionId);
+      if (!pending || job.status !== 'failed' || job.error !== 'revision_conflict') throw new AiJobError('revision_conflict');
+      if (action === 'adopt') {
+        const current = currentSource(this.db,job.book_id);
+        const head = this.db.prepare(`SELECT result_id FROM ai_current_chapter_heads WHERE book_id=? AND chapter_id=?`)
+          .get(job.book_id,pending.chapter_id!);
+        if (!job.is_current || current?.revision_id !== revisionId || !head ||
+          (head.result_id !== pending.prior_id && head.result_id !== pending.result_id)) throw new AiJobError('revision_conflict');
+        if (head.result_id === pending.prior_id) commitChapterHead(this.db,String(pending.producer),String(pending.chapter_id),current.id,true);
+        this.setStatus(id,job.completed===job.chapter_count ? 'ready' : 'queued');
+        if (job.completed===job.chapter_count && hasFullCoverage(this.db,job.book_id)) this.options.onAnalysisComplete?.(job.book_id,id);
+      } else if (action==='discard') this.setStatus(id,'canceled','review_discarded');
+      else throw new AiJobError('invalid_action',400);
+      this.db.prepare('DELETE FROM ai_chapter_reviews WHERE job_id=?').run(id);
+      return publicJob(this.row(id)!);
+    });
+    this.wake();
+    return result;
+  }
+
+  action(id: string, action: AiJobAction, validateParent?: () => void): AiJob | null {
     if (!Object.hasOwn(transitions, action)) throw new AiJobError('invalid_action', 400);
     const transition = transitions[action];
     const job = withImmediateTransaction(this.db, () => {
       const row = this.row(id);
       if (!row) return null;
+      validateParent?.();
+      if (row.pending_review) throw new AiJobError('revision_conflict');
       if (transition.to === 'queued') {
         if (!row.is_current) throw new AiJobError('book_changed');
-        assertNoActiveJob(this.db, 'ai_analysis_jobs', row, id);
+        if (row.targeted) assertAdmin(this.db, row.requested_by);
+        if (row.error === 'revision_conflict') throw new AiJobError('revision_conflict');
         assertNoActiveJob(this.db, 'tts_reading_jobs', row);
       }
       if (row.status === transition.to) return publicJob(row);
       if (!transition.from.includes(row.status)) throw new AiJobError('invalid_transition');
-      if (action === 'cancel') this.db.prepare("DELETE FROM tts_reading_checkpoints WHERE task_kind = 'analysis' AND task_id = ?").run(id);
       this.setStatus(id, transition.to, transition.to === 'queued' && !row.account_id ? 'not_configured' : null);
-      if (action === 'retry') this.db.prepare('UPDATE ai_analysis_jobs SET retry_count = 0 WHERE id = ?').run(id);
+      if (action === 'retry') this.db.prepare("UPDATE ai_analysis_jobs SET retry_count=0,retry_history='[]' WHERE id=?").run(id);
+      if (transition.to === 'queued') {
+        if (row.automatic) this.inventory.refresh(row.book_id);
+        else if (row.scope_mode !== 'legacy') reuseTargets(this.db, row.book_id, id);
+      } else {
+        if (action === 'cancel') this.db.prepare('DELETE FROM ai_analysis_starts WHERE job_id=?').run(id);
+        this.fenceUnused(row);
+      }
       return publicJob(this.row(id)!);
     });
-    if (this.activeId === id && (action === 'pause' || action === 'cancel')) this.controller?.abort();
+    if (this.active && !this.owns(this.active)) this.controller?.abort();
     this.wake();
     return job;
   }
@@ -443,7 +508,7 @@ export class AiJobs {
     const published = row.is_current ? this.db.prepare(`SELECT p.revision_id FROM ai_analysis_publications p
       JOIN ai_analysis_revisions r ON p.revision_id = r.id WHERE r.job_id = ? AND p.book_id = ?
         AND p.content_hash = ? AND p.content_version = ?`).get(id, row.book_id, row.content_hash, row.content_version) : null;
-    const candidate = mergeChapters(id, chapters);
+    const candidate = mergeChapters(id, chapters, undefined, row.targeted ? new Map([['', row.book_id]]) : undefined);
     return {
       job: publicJob(row), chapters: options.includeChapters === false ? [] : chapters.sort((a, b) => a.ordinal - b.ordinal),
       candidate, revision: latest ? this.liveRevision(id, latest, row.completed) : null, revisions,
@@ -485,7 +550,7 @@ export class AiJobs {
     let cached = this.adminResults.get(id);
     if (!cached || cached.version !== status.resultVersion) {
       const result = revision ? this.liveRevision(id, this.revisionRow(id, revision.id)!, status.job.completedChapters)
-        : mergeChapters(id, this.chapterCandidates(id));
+        : mergeChapters(id, this.chapterCandidates(id), undefined, status.job.targeted ? new Map([['', status.job.bookId]]) : undefined);
       const chapters = this.db.prepare(`SELECT a.chapter_id AS chapterId, a.ordinal,
         coalesce(nullif(trim(c.title), ''), '第 ' || a.ordinal || ' 章') AS title
         FROM ai_analysis_chapters a LEFT JOIN chapters c ON c.id = a.chapter_id
@@ -532,72 +597,86 @@ export class AiJobs {
     return { ...saved, ...mergeChapters(id, chapters, { saved, state: JSON.parse(role.state_json) }) };
   }
 
-  /** Server-only. Check the current publication without loading its full result on every read. */
-  getPublishedRevision(bookId: string): {
-    id: string; read: () => AiRevision;
-    /** True only when every chapter of the published job has completed. */
-    complete: boolean; completedChapters: number; totalChapters: number;
-  } | null {
-    const published = this.db.prepare(`SELECT r.id,r.job_id FROM books b JOIN ai_analysis_publications p
-      ON p.book_id = b.id AND p.content_hash = b.content_hash AND p.content_version = b.content_version
-      JOIN ai_analysis_revisions r ON r.id = p.revision_id AND r.published = 1
-      WHERE b.id = ?`).get(bookId) as { id: string; job_id: string } | undefined;
-    if (!published) return null;
-    const job = this.row(published.job_id)!;
-    return {
-      id: published.id,
-      complete: job.chapter_count > 0 && job.completed >= job.chapter_count,
-      completedChapters: job.completed,
-      totalChapters: job.chapter_count,
-      read: () => this.liveRevision(published.job_id, this.revisionRow(published.job_id, published.id)!,
-        this.row(published.job_id)!.completed),
+  // Freeze identities assigned by the original progressive scan before changing any
+  // of its inputs. New identities then depend on the book and normalized name only.
+  private preserveCharacterKeys(bookId: string) {
+    const source = currentSource(this.db,bookId);
+    if (!source || this.db.prepare('SELECT 1 FROM ai_character_keys WHERE root_job=? LIMIT 1').get(source.root_job)) return;
+    const previous = this.effectiveAnalysis(bookId)?.read();
+    const insert = this.db.prepare('INSERT OR IGNORE INTO ai_character_keys VALUES(?,?,?)');
+    insert.run(source.root_job, '', bookId);
+    for (const role of previous?.characters ?? []) insert.run(source.root_job,nameKey(role.name),role.id);
+  }
+
+  /** The binding survives changes to chapter coverage. A snapshot captures immutable
+   * result IDs, so a late read never observes a different set of chapters. */
+  private effectiveAnalysis(bookId: string) {
+    const source = currentSource(this.db, bookId);
+    if (!source) return null;
+    const covered = this.db.prepare(`SELECT h.chapter_id,h.result_id,e.result_id AS published_id
+      FROM ai_current_chapter_heads h LEFT JOIN ai_publication_heads e
+      ON e.revision_id=? AND e.chapter_id=h.chapter_id WHERE h.book_id=? ORDER BY h.ordinal`)
+      .all(source.revision_id,bookId);
+    const publishedId = source.revision_id;
+    const jobId = source.root_job;
+    const extra = covered.filter(row => row.result_id !== row.published_id).map(row => row.result_id);
+    const read = () => {
+      const saved = publishedId ? revisionOf(this.revisionRow(jobId,publishedId)!) : undefined;
+      if (!extra.length && saved) return saved;
+      const role = publishedId && this.roleRow(publishedId);
+      if (saved) {
+        const replaced = new Set(covered.filter(c => c.published_id && c.result_id !== c.published_id).map(c => c.chapter_id));
+        saved.dialogue = saved.dialogue.filter(line => !replaced.has(line.chapterId));
+        for (const person of saved.characters) person.evidence = person.evidence.filter(span => !replaced.has(span.chapterId));
+      }
+      const parts = this.db.prepare(`SELECT a.candidate_json FROM ai_chapter_results r
+        JOIN ai_analysis_chapters a ON a.job_id=r.job_id AND a.chapter_id=r.chapter_id
+        WHERE r.id IN (SELECT value FROM json_each(?)) ORDER BY r.id`).all(JSON.stringify(extra));
+      const seed = saved ? { saved, state: role ? JSON.parse(role.state_json) as RoleState : roleState(jobId,saved,saved) } : undefined;
+      const keys = new Map(this.db.prepare('SELECT name_key,character_id FROM ai_character_keys WHERE root_job=?')
+        .all(jobId).map(row => [String(row.name_key), String(row.character_id)]));
+      if (source.targeted) keys.set('',bookId);
+      const result = mergeChapters(jobId, parts.map(row => JSON.parse(String(row.candidate_json)) as StoredChapter), seed, keys);
+      return saved ? { ...saved, ...result } : result;
     };
+    return { id: source.id, jobId, publishedId, completedChapterIds: covered.map(row => String(row.chapter_id)), read };
+  }
+
+  getPublishedRevision(bookId: string): {
+    id: string; read: () => AiRevision; complete: boolean; completedChapters: number; totalChapters: number;
+  } | null {
+    const source = currentSource(this.db,bookId);
+    if (!source?.revision_id) return null;
+    const counts = coverage(this.db,bookId);
+    const snapshot = this.effectiveAnalysis(bookId)!;
+    return { id: source.revision_id, complete: counts.complete, completedChapters: counts.completed,
+      totalChapters: counts.total, read: () => snapshot.read() as AiRevision };
   }
 
   private currentCastJob(bookId: string) {
-    const published = this.getPublishedRevision(bookId);
-    const job = this.db.prepare(`SELECT j.id FROM books b
-      JOIN ai_analysis_jobs j ON j.book_id = b.id AND j.content_hash = b.content_hash AND j.content_version = b.content_version
-      WHERE b.id = ? AND (
-        (? IS NOT NULL AND j.id = (SELECT job_id FROM ai_analysis_revisions WHERE id = ?)) OR
-        (? IS NULL AND EXISTS (SELECT 1 FROM ai_analysis_chapters c WHERE c.job_id = j.id AND c.candidate_json IS NOT NULL))
-      ) ORDER BY j.rowid DESC LIMIT 1`).get(bookId, published?.id ?? null, published?.id ?? null, published?.id ?? null);
-    if (!job) return null;
-    const jobId = job.id as string;
-    const role = published && this.roleRow(published.id);
-    return { jobId, published, id: role?.analysis_id ?? published?.id ?? `progressive:${jobId}` };
+    const source = currentSource(this.db,bookId);
+    return source && { jobId: source.root_job, id: source.id,
+      published: source.revision_id ? { id: source.revision_id } : null };
   }
 
-  /** Use the same characters and IDs as the reader, including unreviewed progressive jobs. */
   getBriefSource(bookId: string) {
-    const binding = this.currentCastJob(bookId);
+    const binding = this.effectiveAnalysis(bookId);
     if (!binding) return null;
-    const { jobId, published, id } = binding;
-    const job = this.row(jobId)!;
-    return {
-      id, jobId, completedChapters: job.completed,
-      complete: job.chapter_count > 0 && job.completed === job.chapter_count,
-      read: () => published ? published.read() : mergeChapters(jobId, this.chapterCandidates(jobId)),
-    };
+    const counts = coverage(this.db,bookId);
+    return { id: binding.id, jobId: binding.jobId, completedChapters: counts.completed,
+      generation: counts.generation, complete: counts.complete, read: binding.read };
   }
 
   getCastAnalysisId(bookId: string): string | null {
-    return this.currentCastJob(bookId)?.id ?? null;
+    return currentSource(this.db,bookId)?.id ?? null;
   }
 
   getCastAnalysis(bookId: string): AiCastAnalysis | null {
-    const binding = this.currentCastJob(bookId);
+    const binding = this.effectiveAnalysis(bookId);
     if (!binding) return null;
-    const { jobId, published, id } = binding;
-    const completedChapterIds = this.db.prepare(`SELECT chapter_id FROM ai_analysis_chapters
-      WHERE job_id = ? AND candidate_json IS NOT NULL ORDER BY ordinal`).all(jobId).map((row) => row.chapter_id as string);
-    return {
-      id,
-      completedChapterIds,
-      roleSource: { jobId, baseRevisionId: published?.id ?? null },
-      read: () => published ? this.liveRevision(jobId, this.revisionRow(jobId, published.id)!, completedChapterIds.length)
-        : mergeChapters(jobId, this.chapterCandidates(jobId, completedChapterIds.length)),
-    };
+    const { id, jobId, publishedId, completedChapterIds, read } = binding;
+    return { id, completedChapterIds, generation: coverage(this.db,bookId).generation,
+      roleSource: { jobId, baseRevisionId: publishedId }, read };
   }
 
   saveRevision(id: string, input: Record<string, unknown>): AiRevision | null {
@@ -621,14 +700,15 @@ export class AiJobs {
       if (edit && (!binding || binding.jobId !== job.id ||
           (binding.published?.id ?? baseAnalysisId) !== (latest?.id ?? baseAnalysisId) ||
           (input.expectedCastRevisionId === undefined || input.expectedCastRevisionId !== (this.db.prepare("SELECT id FROM book_cast_revisions WHERE book_id=? AND state='published'").get(job.book_id)?.id ?? null)) ||
-          (input.expectedCompletedChapters !== undefined && input.expectedCompletedChapters !== job.completed))) {
+          (input.expectedCompletedChapters !== undefined && input.expectedCompletedChapters !== coverage(this.db, job.book_id).completed))) {
         throw new AiJobError('revision_conflict');
       }
       let candidate: AiCandidate;
       let state: RoleState | undefined;
       if (input.patch !== undefined) {
         if (input.characters !== undefined || input.dialogue !== undefined) throw new AiJobError('invalid_revision', 400);
-        const base = latest ? this.liveRevision(id, latest, job.completed) : mergeChapters(id, this.chapterCandidates(id));
+        const base = edit ? this.effectiveAnalysis(job.book_id)!.read()
+          : latest ? this.liveRevision(id, latest, job.completed) : mergeChapters(id, this.chapterCandidates(id));
         candidate = this.patchCandidate(id, base, input.patch);
         if (edit) {
           const prior = latest && this.roleRow(latest.id);
@@ -644,6 +724,13 @@ export class AiJobs {
         .run(revision.id, id, revision.baseRevisionId, userId, revision.createdAt, Number(revision.published), note,
           JSON.stringify(candidate));
       if (revision.published) {
+        // Publishing a historical subset as a book would hide unrelated chapter results.
+        if (!edit && this.db.prepare(`SELECT 1 FROM ai_current_chapter_heads h WHERE h.book_id=? AND h.job_id<>? LIMIT 1`)
+          .get(job.book_id, job.id)) throw new AiJobError('revision_conflict');
+        this.db.prepare(`INSERT INTO ai_publication_heads(revision_id,chapter_id,result_id)
+          SELECT ?,chapter_id,result_id FROM ai_current_chapter_heads WHERE book_id=?`).run(revision.id,job.book_id);
+        this.db.prepare(`UPDATE ai_chapter_sources SET root_job=? WHERE book_id=? AND content_hash=? AND content_version=?`)
+          .run(id,job.book_id,job.content_hash,job.content_version);
         // Aliases do not alter any existing dialogue. A merge must fence old plans and recordings.
         const analysisId = binding && !edit?.mergeInto ? binding.id : revision.id;
         if (state) this.db.prepare('INSERT INTO ai_role_revisions VALUES(?,?,?,?)')
@@ -655,7 +742,7 @@ export class AiJobs {
         if (binding && edit?.mergeInto) this.onRoleMerge?.({ bookId: job.book_id, previous: binding.id, next: analysisId,
           source: edit.id, target: edit.mergeInto, expectedCastRevisionId: input.expectedCastRevisionId,
           expectedDraftRevisionId: input.expectedDraftRevisionId });
-        if (job.completed === job.chapter_count && (!edit || edit.mergeInto)) {
+        if (coverage(this.db, job.book_id).complete && (!edit || edit.mergeInto)) {
           this.options.onAnalysisComplete?.(job.book_id, job.id);
         }
       }
@@ -716,7 +803,7 @@ export class AiJobs {
 
   abortBook(bookId: string): void {
     this.readingJobs.abortBook(bookId);
-    if (this.activeBookId === bookId) this.controller?.abort();
+    if (this.active?.book_id === bookId) this.controller?.abort();
   }
 
   close(): void {
@@ -725,7 +812,7 @@ export class AiJobs {
     this.readingJobs.close();
     clearTimeout(this.timer);
     this.controller?.abort();
-    if (this.activeId) this.release(this.activeId);
+    if (this.active) this.release(this.active);
   }
 
   private row(id: string): JobRow | undefined {
@@ -733,7 +820,7 @@ export class AiJobs {
   }
 
   private wake(delay = 0): void {
-    if (this.closed || !this.started || this.activeId) return;
+    if (this.closed || !this.started || this.active) return;
     clearTimeout(this.timer);
     this.timer = setTimeout(() => void this.tick(), delay);
     if (delay > 0) this.timer.unref();
@@ -744,19 +831,23 @@ export class AiJobs {
   }
 
   prepare(bookId:string, ordinal:number, userId?:string) {
+    const chapter = this.db.prepare('SELECT id FROM chapters WHERE book_id=? AND ordinal=?').get(bookId, ordinal);
+    if (!chapter) return 'unavailable';
+    if (activeChapter(this.db, bookId, String(chapter.id))) return 'ready';
+    if (!nextModel(this.settings)) return 'unavailable';
     const job = this.inventory.job(bookId);
-    if (!job) return 'unavailable';
-    const chapter = this.db.prepare('SELECT candidate_json IS NOT NULL AS ready FROM ai_analysis_chapters WHERE job_id=? AND ordinal=?').get(job.id,ordinal);
-    if (chapter?.ready) return 'ready';
-    if (!chapter || !['queued','waiting_quota','running','ready'].includes(job.status) || !nextModel(this.settings)) return 'unavailable';
-    if (userId && job.automatic) {
-      this.inventory.start(job.id,userId,ordinal);
-      this.refreshDemand(bookId);
+    if (job && ['queued','waiting_quota','running','ready'].includes(job.status)) {
+      if (userId) {
+        this.inventory.start(job.id, userId, ordinal);
+        this.refreshDemand(bookId);
+      }
+      if (this.inventory.needs(job, ordinal)) return 'preparing';
     }
-    if (!userId && job.automatic && !this.db.prepare(
-      'SELECT 1 FROM ai_analysis_starts WHERE job_id=? AND ordinal=? AND expires>?').get(job.id,ordinal,Date.now()) &&
-      !this.inventory.targets(bookId).analysis.includes(ordinal)) return 'unavailable';
-    return 'preparing';
+    const pending = this.db.prepare(`SELECT 1 FROM ai_analysis_chapters c JOIN ai_analysis_jobs j ON j.id=c.job_id
+      JOIN books b ON b.id=j.book_id AND b.content_version=j.content_version AND b.content_hash=j.content_hash
+      WHERE b.id=? AND c.chapter_id=? AND j.automatic=0 AND j.status IN ('queued','running','waiting_quota')`)
+      .get(bookId, chapter.id);
+    return pending ? 'preparing' : 'unavailable';
   }
 
   // The site's enabled model pool authorizes book analysis (docs/deployment.md).
@@ -769,48 +860,18 @@ export class AiJobs {
     if (denied) throw new AiJobError('book_not_authorized',403);
   }
 
-  async analyzeReplacement(bookId:string, ordinal:number, signal:AbortSignal): Promise<AiChapterResult> {
-    const job = this.inventory.job(bookId);
-    if (!job) throw new AiJobError('book_not_found',404);
-    const chapter = this.db.prepare('SELECT id,ordinal,title,text,content_hash FROM chapters WHERE book_id=? AND ordinal=?')
-      .get(bookId,ordinal) as ReadingChapter | undefined;
-    if (!chapter) throw new AiJobError('chapter_not_found',404);
-    const task = this.row(job.id)!;
-    withReadingHeading(this.db,task,chapter);
-    const planned = requestModel(this.settings);
-    const guard = () => {
-      signal.throwIfAborted();
-      this.assertReplacementAuthorized(bookId);
-      if (!this.row(job.id)?.is_current || this.inventory.job(bookId)?.id !== job.id) throw new AiJobError('book_changed');
-    };
-    const result = await analyzeFresh({chapter,signal,model:planned.model,minStartIntervalMs:this.options.minStartIntervalMs,
-      beforeRequest: connection => {
-        guard();
-        const current = requestModel(this.settings);
-        assertRequestModel(planned,current,connection);
-        this.options.checkQuota?.(planned.selection);
-      },
-      onUsage: usage => recordAnalysisUsage(this.db,job.id,chapter.id,planned.selection,usage),
-    });
-    guard();
-    validateChapter(chapter,result);
-    return result;
-  }
-
-  private claim(): JobRow | undefined {
+  private claim(): ClaimedJob | undefined {
     return withImmediateTransaction(this.db, () => {
       const time = Date.now();
       const now = new Date(time).toISOString();
-      this.db.prepare(`UPDATE ai_analysis_jobs SET status = CASE WHEN status = 'running' THEN 'queued' ELSE status END,
-        owner = NULL, lease_until = NULL, updated_at = ? WHERE lease_until <= ?`).run(now, time);
+      recoverExecutions(this.db, time);
       const selection = nextModel(this.settings)?.selection;
       // A delay may belong to a different model than the last request. A NULL retry model scopes it to the account.
-      const pending = this.db.prepare(`SELECT j.id, j.retry_at,
+      const pending = this.db.prepare(`SELECT j.id, j.retry_at, j.requires_admin,
           CASE WHEN j.retry_account_id IS NOT NULL AND j.retry_model_id IS NULL THEN j.retry_account_id
             WHEN j.retry_account_id IS NULL AND (j.status = 'waiting_quota' OR j.error IS NULL) THEN j.account_id END AS deferred_account
-        FROM ai_analysis_jobs j WHERE j.owner IS NULL AND NOT ${competingJob('tts_reading_jobs', 'j')}
-        AND NOT EXISTS (SELECT 1 FROM ai_analysis_jobs other WHERE other.id <> j.id AND other.book_id = j.book_id
-          AND other.content_version = j.content_version AND other.content_hash = j.content_hash AND ${activeJob('other')})
+        FROM ai_analysis_jobs j LEFT JOIN ai_analysis_turns turn ON turn.book_id=j.book_id
+        WHERE j.owner IS NULL AND NOT ${competingJob('tts_reading_jobs', 'j')}
         AND (? OR j.error IS NULL OR j.error NOT IN ('not_configured', 'model_unavailable') OR NOT EXISTS (
           SELECT 1 FROM books b WHERE b.id = j.book_id AND b.content_version = j.content_version AND b.content_hash = j.content_hash))
         AND j.status IN ('queued', 'waiting_quota')
@@ -818,31 +879,51 @@ export class AiJobs {
           OR coalesce(j.retry_account_id, j.account_id) <> ?
           OR (CASE WHEN j.retry_account_id IS NOT NULL THEN j.retry_model_id
             WHEN j.status = 'queued' AND j.error IS NOT NULL THEN j.model_id END) <> ?)
-        ORDER BY j.demand_priority DESC, j.updated_at, j.rowid LIMIT 1`)
-        .get(Number(Boolean(selection)), now, selection?.accountId ?? null, selection?.modelId ?? null) as
-        { id: string; retry_at: string | null; deferred_account: string | null } | undefined;
-      if (!pending) return;
-      if (pending.deferred_account && pending.retry_at && pending.retry_at > now) {
-        deferAiAccount(pending.deferred_account, Date.parse(pending.retry_at));
+        ORDER BY j.demand_priority DESC, turn.rowid, j.updated_at, j.rowid`)
+        .all(Number(Boolean(selection)), now, selection?.accountId ?? null, selection?.modelId ?? null) as
+        { id: string; requires_admin: number; retry_at: string | null; deferred_account: string | null }[];
+      for (const entry of pending) {
+        const job = this.row(entry.id)!;
+        if (!job.is_current) { this.setStatus(job.id, 'failed', 'book_changed'); continue; }
+        if (entry.requires_admin) {
+          try { assertAdmin(this.db, job.requested_by); }
+          catch (error) {
+            if (!(error instanceof AiJobError)) throw error;
+            this.setStatus(job.id, 'failed', error.code);
+            continue;
+          }
+        }
+        if (job.automatic && !this.inventory.refresh(job.book_id)) continue;
+        let chapter = this.inventory.next(job);
+        while (chapter && job.scope_mode !== 'legacy' && reuseChapter(this.db, job.book_id, job.id, chapter)) {
+          chapter = this.inventory.next(job);
+        }
+        if (!chapter) { finishIfSatisfied(this.db, job.id); continue; }
+        const work = claimChapter(this.db, job, chapter, randomUUID(), time, selection);
+        if (!work) continue;
+        if (entry.deferred_account && entry.retry_at && entry.retry_at > now) {
+          deferAiAccount(entry.deferred_account, Date.parse(entry.retry_at));
+        }
+        this.db.prepare(`UPDATE ai_analysis_jobs SET status='running',owner=?,lease_until=?,error=NULL,
+          retry_at=NULL,retry_account_id=NULL,retry_model_id=NULL,updated_at=? WHERE id=?`)
+          .run(work.owner, time + leaseDuration, now, job.id);
+        // Reinsert at the back of the same-priority rotation, regardless of the book's job count.
+        this.db.prepare('INSERT OR REPLACE INTO ai_analysis_turns(book_id) VALUES(?)').run(job.book_id);
+        return { ...this.row(job.id)!, work };
       }
-      this.db.prepare(`UPDATE ai_analysis_jobs SET status = 'running', owner = ?, lease_until = ?, error = NULL,
-        retry_at = NULL, retry_account_id = NULL, retry_model_id = NULL, updated_at = ? WHERE id = ?`)
-        .run(this.owner, time + leaseDuration, now, pending.id);
-      return this.row(pending.id);
     });
   }
 
   private async tick(): Promise<void> {
-    if (this.closed || this.activeId) return;
+    if (this.closed || this.active) return;
     const job = this.claimOrPoll();
     if (!job) return;
-    this.activeId = job.id;
-    this.activeBookId = job.book_id;
+    this.active = job;
     this.controller = new AbortController();
     const signal = this.controller.signal;
     const heartbeat = setInterval(() => {
       try {
-        if (!this.renew(job.id)) this.controller?.abort();
+        if (!this.renew(job)) this.controller?.abort();
       } catch {
         this.controller?.abort();
       }
@@ -853,7 +934,7 @@ export class AiJobs {
     } catch (error) {
       if (!this.closed && !signal.aborted) {
         try {
-          this.handleFailure(job.id, error);
+          this.handleFailure(job, error);
         } catch {
           // A busy database leaves the pending chapter recoverable under its lease.
         }
@@ -861,21 +942,20 @@ export class AiJobs {
     } finally {
       clearInterval(heartbeat);
       if (!this.closed) {
-        try { this.release(job.id); } catch { /* Recovery follows lease expiry. */ }
+        try { this.release(job); } catch { /* Recovery follows lease expiry. */ }
       }
-      this.activeId = undefined;
-      this.activeBookId = undefined;
+      this.active = undefined;
       this.controller = undefined;
       this.readingJobs.wake();
       this.wake();
     }
   }
 
-  private claimOrPoll(): JobRow | undefined {
+  private claimOrPoll(): ClaimedJob | undefined {
     try {
       const deferred = this.db.prepare(`SELECT d.* FROM ai_analysis_deferred d JOIN books b ON b.id = d.book_id
         AND b.content_version = d.content_version AND b.content_hash = d.content_hash
-        WHERE NOT ${competingJob('tts_reading_jobs', 'd')} AND NOT ${competingJob('ai_analysis_jobs', 'd')}
+        WHERE NOT ${competingJob('tts_reading_jobs', 'd')}
         ORDER BY d.rowid LIMIT 1`).get() as (BookVersion & { requested_by: string }) | undefined;
       if (deferred) this.enqueue(deferred.book_id, deferred.requested_by, true, deferred);
       const job = this.claim();
@@ -883,76 +963,131 @@ export class AiJobs {
       const next = this.db.prepare(`SELECT min(due) AS at FROM (
         SELECT lease_until AS due FROM ai_analysis_jobs WHERE owner IS NOT NULL
         UNION ALL SELECT unixepoch(retry_at, 'subsec') * 1000 AS due FROM ai_analysis_jobs
-        WHERE status IN ('queued', 'waiting_quota') AND owner IS NULL AND retry_at IS NOT NULL
-        UNION ALL SELECT ? AS due FROM ai_analysis_jobs WHERE status = 'queued'
-          AND error IN ('not_configured', 'model_unavailable')
+        WHERE status IN ('queued','waiting_quota') AND owner IS NULL AND unixepoch(retry_at,'subsec') * 1000 > ?
         UNION ALL SELECT ? AS due FROM ai_analysis_deferred d JOIN books b ON b.id = d.book_id
           AND b.content_version = d.content_version AND b.content_hash = d.content_hash
-        UNION ALL SELECT ? AS due FROM ai_analysis_jobs j WHERE j.status IN ('queued', 'waiting_quota')
-          AND (${competingJob('tts_reading_jobs', 'j')} OR EXISTS (SELECT 1 FROM ai_analysis_jobs other
-            WHERE other.id <> j.id AND other.book_id = j.book_id AND other.content_version = j.content_version
-              AND other.content_hash = j.content_hash AND ${activeJob('other')}))
-      )`).get(Date.now() + modelPollInterval, Date.now() + modelPollInterval, Date.now() + modelPollInterval) as { at: number | null };
+        UNION ALL SELECT ? AS due FROM ai_analysis_jobs WHERE status IN ('queued','waiting_quota')
+      )`).get(Date.now(), Date.now() + modelPollInterval, Date.now() + modelPollInterval) as { at: number | null };
       if (next.at !== null) this.wake(Math.max(0, Math.min(next.at - Date.now(), leaseDuration)));
     } catch {
       this.wake(1_000);
     }
   }
 
-  private handleFailure(id: string, error: unknown, attempt?: AiSelection): void {
+  private demand(job: BookVersion, work: Execution) {
+    return chapterDemand(this.db, job, work).filter(row => this.inventory.needs(row, work.chapter.ordinal));
+  }
+
+  private fenceUnused(job: JobRow) {
+    const slots = this.db.prepare(`SELECT w.owner,w.generation,w.dispatch_no,w.dispatched,w.chapter_id,c.ordinal,c.content_hash
+      FROM ai_analysis_work w JOIN ai_analysis_chapters c ON c.job_id=? AND c.chapter_id=w.chapter_id
+      WHERE w.book_id=? AND w.content_version=? AND w.content_hash=? AND c.content_hash=w.chapter_hash
+        AND w.owner IS NOT NULL`).all(job.id, job.book_id, job.content_version, job.content_hash);
+    for (const slot of slots) {
+      const work = { owner: String(slot.owner), generation: Number(slot.generation),
+        sequence: Number(slot.dispatch_no) + (slot.dispatched ? 0 : 1),
+        chapter: { chapter_id: String(slot.chapter_id), ordinal: Number(slot.ordinal), content_hash: String(slot.content_hash), after_dispatch: null } };
+      if (!this.demand(job, work).length) {
+        // Keep the lock until the worker exits or expires, even across immediate resume.
+        // Revoking ownership does not acknowledge a request already sent to the provider.
+        this.db.prepare('UPDATE ai_analysis_work SET generation=generation+1 WHERE owner=?').run(work.owner);
+      }
+    }
+  }
+
+  private handleFailure(job: ClaimedJob, error: unknown, attempt?: AiSelection): void {
     withImmediateTransaction(this.db, () => {
-      const row = this.row(id);
-      if (row?.owner !== this.owner || row.status !== 'running') return;
+      if (!this.owns(job)) return;
+      this.db.prepare('UPDATE ai_analysis_work SET in_flight=0 WHERE owner=?').run(job.work.owner);
+      const demands = this.demand(job, job.work);
+      const id = demands.find(d => d.id === job.id)?.id ?? demands[0]?.id;
+      if (!id) {
+        if (job.automatic && !this.inventory.needs(job, job.work.chapter.ordinal)) this.inventory.refresh(job.book_id);
+        else if (this.row(job.id)?.status === 'running') this.setStatus(job.id, 'failed', 'book_not_authorized');
+        return;
+      }
+      const row = this.row(id)!;
       const history = retryHistory(row);
       const failure = requestFailure(error, attempt ?? selectionOf(row), this.settings,
         row.retry_count, this.options.retryBaseDelayMs ?? 1_000, !!attempt, history);
       if (attempt && failure.retryCount) rememberFailure(this.db, 'ai_analysis_jobs', id, history, attempt);
-      this.setStatus(id, failure.status, failure.reason, failure.retryAt, this.owner, failure.retryCount, failure.retryTarget);
+      this.setStatus(id, failure.status, failure.reason, failure.retryAt, failure.retryCount, failure.retryTarget);
+      if (failure.status === 'queued' || failure.status === 'waiting_quota') {
+        this.db.prepare(`UPDATE ai_analysis_work SET (retry_at,retry_count,retry_history,retry_account,retry_model)=(
+          SELECT retry_at,retry_count,retry_history,coalesce(retry_account_id,account_id),
+            CASE WHEN retry_account_id IS NULL THEN model_id ELSE retry_model_id END
+          FROM ai_analysis_jobs WHERE id=?) WHERE owner=?`).run(id,job.work.owner);
+      }
+      if (failure.status === 'failed' && (attempt || failure.reason === 'revision_conflict')) {
+        for (const other of demands) {
+          if (other.id !== id && !this.row(other.id)?.owner) this.setStatus(other.id, 'failed', failure.reason);
+        }
+      }
     });
   }
 
-  private renew(id: string): boolean {
-    return !!this.db.prepare(`UPDATE ai_analysis_jobs SET lease_until = ? WHERE id = ? AND owner = ?
-      AND status = 'running' AND lease_until > ?`).run(Date.now() + leaseDuration, id, this.owner, Date.now()).changes;
+  private owns(job: ClaimedJob) {
+    return this.db.prepare(`SELECT w.baseline,w.publication FROM ai_analysis_work w JOIN ai_analysis_jobs j ON j.id=w.job_id
+      WHERE w.owner=? AND w.generation=? AND j.owner=w.owner AND j.id=? AND min(w.lease_until,j.lease_until)>?`)
+      .get(job.work.owner, job.work.generation, job.id, Date.now());
   }
 
-  private release(id: string): void {
-    this.db.prepare(`UPDATE ai_analysis_jobs SET status = CASE WHEN status = 'running' THEN 'queued' ELSE status END,
-      owner = NULL, lease_until = NULL WHERE id = ? AND owner = ?`).run(id, this.owner);
+  private renew(job: ClaimedJob): boolean {
+    return withImmediateTransaction(this.db, () => {
+      if (!this.owns(job)) return false;
+      const until = Date.now() + leaseDuration;
+      this.db.prepare('UPDATE ai_analysis_work SET lease_until=? WHERE owner=?').run(until, job.work.owner);
+      this.db.prepare('UPDATE ai_analysis_jobs SET lease_until=? WHERE id=?').run(until, job.id);
+      return true;
+    });
+  }
+
+  private release(job: ClaimedJob): void {
+    withImmediateTransaction(this.db, () => {
+      if (this.closed || !this.owns(job)) {
+        this.db.prepare('UPDATE ai_analysis_work SET lease_until=0 WHERE owner=?').run(job.work.owner);
+        recoverExecutions(this.db, Date.now());
+        return;
+      }
+      this.db.prepare(`UPDATE ai_analysis_work SET owner=NULL,lease_until=NULL,in_flight=0 WHERE owner=?`).run(job.work.owner);
+      this.db.prepare(`UPDATE ai_analysis_jobs SET status=CASE WHEN status='running' THEN 'queued' ELSE status END,
+        owner=NULL,lease_until=NULL WHERE id=? AND owner=?`).run(job.id, job.work.owner);
+    });
   }
 
   private setStatus(id: string, status: AiJobStatus, error: string | null = null, retryAt: string | null = null,
-    owner?: string, retryCount?: number, retryTarget?: { accountId: string; modelId?: string }): void {
+    retryCount?: number, retryTarget?: { accountId: string; modelId?: string }): void {
     const now = new Date().toISOString();
     const finishedAt = status === 'ready' || status === 'failed' || status === 'canceled' ? now : null;
     this.db.prepare(`UPDATE ai_analysis_jobs SET status = ?, error = ?, retry_at = ?, updated_at = ?, finished_at = ?,
       retry_count = coalesce(?, retry_count), retry_account_id = ?, retry_model_id = ?
-      WHERE id = ? AND (? IS NULL OR (owner = ? AND status = 'running' AND lease_until > ?))`)
+      WHERE id = ?`)
       .run(status, error, retryAt, now, finishedAt, retryCount ?? null, retryTarget?.accountId ?? null,
-        retryTarget?.modelId ?? null, id, owner ?? null, owner ?? null, Date.now());
+        retryTarget?.modelId ?? null, id);
   }
 
-  private assertCurrent(job: JobRow, signal: AbortSignal): void {
+  private assertCurrent(job: ClaimedJob, signal: AbortSignal) {
     signal.throwIfAborted();
-    const row = this.db.prepare(`SELECT b.content_hash, b.content_version FROM ai_analysis_jobs j
-      JOIN books b ON b.id = j.book_id WHERE j.id = ? AND j.status = 'running' AND j.owner = ? AND j.lease_until > ?`)
-      .get(job.id, this.owner, Date.now());
-    if (!row || row.content_hash !== job.content_hash || row.content_version !== job.content_version) {
-      throw new AiJobError('book_changed');
-    }
+    const lease = this.owns(job);
+    if (!lease || !this.db.prepare('SELECT 1 FROM books WHERE id=? AND content_hash=? AND content_version=?')
+      .get(job.book_id, job.content_hash, job.content_version)) throw new AiJobError('book_changed');
+    if (!this.demand(job, job.work).length) throw new AiJobError('book_not_authorized');
+    return lease;
   }
 
-  private bindRequest(job: JobRow, selection: AiSelection): boolean {
+  private bindRequest(job: ClaimedJob, selection: AiSelection): boolean {
     return Boolean(this.db.prepare(`UPDATE ai_analysis_jobs SET account_id = ?, model_id = ?, config_id = ?, updated_at = ?
-      WHERE id = ? AND status = 'running' AND owner = ? AND lease_until > ?`)
-      .run(selection.accountId, selection.modelId, selection.configId, new Date().toISOString(), job.id, this.owner, Date.now()).changes);
+      WHERE id = ? AND owner = ? AND lease_until > ?`)
+      .run(selection.accountId, selection.modelId, selection.configId, new Date().toISOString(), job.id, job.work.owner, Date.now()).changes);
   }
 
-  private async run(job: JobRow, signal: AbortSignal): Promise<void> {
+  private async run(job: ClaimedJob, signal: AbortSignal): Promise<void> {
     let bound = selectionOf(job);
     const currentModel = () => {
       this.assertCurrent(job, signal);
-      const current = requestModel(this.settings, retryHistory(this.row(job.id)!));
+      const retry = this.db.prepare('SELECT retry_count,retry_history FROM ai_analysis_jobs WHERE id=?')
+        .get(job.id) as Pick<JobRow, 'retry_count' | 'retry_history'>;
+      const current = requestModel(this.settings, retryHistory(retry));
       if (sameModel(bound, current.selection) && bound.configId !== current.selection.configId) {
         throw new AiJobError('config_changed');
       }
@@ -961,26 +1096,20 @@ export class AiJobs {
     const readRetryCount = this.db.prepare('SELECT retry_count FROM ai_analysis_jobs WHERE id = ?');
     // A checkpoint commits the result and resets the count for the next segment in one transaction.
     const getRetryCount = () => (readRetryCount.get(job.id) as { retry_count: number }).retry_count;
-    for (;;) {
-      this.assertCurrent(job, signal);
-      const pending = this.inventory.next(job) as { chapter_id: string; ordinal: number; content_hash: string } | undefined;
-      if (!pending) {
-        withImmediateTransaction(this.db, () => {
-          this.assertCurrent(job, signal);
-          this.setStatus(job.id, 'ready', null, null, this.owner);
-        });
-        return;
-      }
+    const pending = job.work.chapter;
+    if (!this.closed) {
       const chapter = this.db.prepare(`SELECT id, ordinal, title, text, content_hash FROM chapters
         WHERE id = ? AND book_id = ? AND ordinal = ? AND content_hash = ?`)
         .get(pending.chapter_id, job.book_id, pending.ordinal, pending.content_hash) as ReadingChapter | undefined;
       if (!chapter) throw new AiJobError('book_changed');
       withReadingHeading(this.db, job, chapter);
-      const publication = this.getPublishedRevision(job.book_id)?.id ?? null;
       const guardChapter = () => {
-        this.assertCurrent(job, signal);
-        const current = this.getPublishedRevision(job.book_id)?.id ?? null;
-        if (current !== publication && !(current && this.roleRow(current) && this.revisionRow(job.id, current))) {
+        const { publication, baseline } = this.assertCurrent(job, signal);
+        const current = this.currentCastJob(job.book_id)?.published?.id ?? null;
+        const head = this.db.prepare('SELECT job_id FROM ai_current_chapter_heads WHERE book_id=? AND chapter_id=?')
+          .get(job.book_id, chapter.id);
+        if ((head?.job_id ?? null) !== baseline ||
+            (current !== publication && !(current && this.roleRow(current) && this.revisionRow(job.id, current)))) {
           throw new AiJobError('revision_conflict');
         }
         if (!this.db.prepare(`SELECT 1 FROM chapters WHERE id = ? AND book_id = ? AND ordinal = ?
@@ -1006,19 +1135,25 @@ export class AiJobs {
           planned = current;
           this.options.checkQuota?.(current.selection);
           if (!this.bindRequest(job, current.selection)) throw new AiJobError('book_changed');
+          dispatchChapter(this.db, job.work, true);
           requested = bound = current.selection;
         });
         rejectedPreflight = false;
       };
       let reported = false;
       const onUsage = (usage: AiUsage, alreadyRecorded = false) => {
-        if (this.closed || rejectedPreflight) return;
+        if (!this.db.isOpen || rejectedPreflight) return;
         reported = true;
-        if (alreadyRecorded) return;
-        const selection = requested ?? planned.selection;
-        // An injected analyzer may report chapter-level usage without the request hook.
-        if (!requested && this.bindRequest(job, selection)) bound = selection;
-        recordAnalysisUsage(this.db, job.id, chapter.id, selection, usage);
+        const record = () => {
+          if (this.owns(job)) {
+            this.db.prepare('UPDATE ai_analysis_work SET in_flight=0 WHERE owner=?').run(job.work.owner);
+            if (!requested && this.bindRequest(job, planned.selection)) bound = planned.selection;
+          }
+          // A stale response still consumed quota. It cannot acknowledge another lease.
+          if (!alreadyRecorded) recordAnalysisUsage(this.db, job.id, chapter.id, requested ?? planned.selection, usage);
+        };
+        if (this.db.isTransaction) record();
+        else withImmediateTransaction(this.db, record);
       };
       const task = { ...job, base_analysis_id: `progressive:${job.id}` };
       const chunks = readingInputs(chapter);
@@ -1032,17 +1167,31 @@ export class AiJobs {
       } catch (error) {
         const usage = (error as { usage?: AiUsage } | null)?.usage;
         if (!reported && usage && usage.calls !== 0) onUsage(usage);
-        if (!this.closed && !signal.aborted) this.handleFailure(job.id, error, rejectedPreflight ? undefined : requested ?? planned.selection);
+        if (!this.closed && !signal.aborted) this.handleFailure(job, error, rejectedPreflight ? undefined : requested ?? planned.selection);
         return;
       }
       if (!reported && output?.usage && output.usage.calls !== 0) onUsage(output.usage);
+      // The caller may have paused while the provider was returning a completed response.
+      // Acknowledge only this invocation; its generation still cannot publish after a fence.
+      if (this.db.isOpen && !this.closed && signal.aborted) {
+        this.db.prepare('UPDATE ai_analysis_work SET in_flight=0 WHERE owner=?').run(job.work.owner);
+      }
       guardChapter();
       const { reading, ...candidate } = validateChapter(chapter, output);
       const outputs = new Map(reading.map((chunk) => [chunk.digest, chunk]));
-      withImmediateTransaction(this.db, () => {
+      const notify = withImmediateTransaction(this.db, () => {
         guardChapter();
+        dispatchChapter(this.db, job.work, false);
+        const demands = this.demand(job, job.work);
+        const producer = demands.find(d => d.id === job.id) ?? demands[0];
+        if (!producer) throw new AiJobError('book_not_authorized');
+        // Pausing or canceling the initiator leaves the live consumers in charge of the result.
+        task.id = producer.id;
+        task.base_analysis_id = `progressive:${producer.id}`;
         const binding = this.currentCastJob(job.book_id);
-        if (binding?.jobId === job.id) task.base_analysis_id = binding.id;
+        if (binding && (!binding.published || binding.jobId === producer.id || producer.targeted || producer.automatic)) {
+          task.base_analysis_id = binding.id;
+        }
         for (const input of chunks) {
           const stored = readReadingCheckpoint(this.db, 'analysis', job.id, chapter.id, input);
           const output = outputs.get(input.digest);
@@ -1051,28 +1200,45 @@ export class AiJobs {
           saveReadingHint(this.db, 'analysis', task, chapter, result,
             { account_id: stored?.accountId ?? null, model_id: stored?.modelId ?? null });
         }
-        this.db.prepare(`UPDATE ai_analysis_chapters SET candidate_json = ?
-          WHERE job_id = ? AND chapter_id = ? AND candidate_json IS NULL`)
-          .run(JSON.stringify(candidate), job.id, chapter.id);
-        this.db.prepare('DELETE FROM ai_analysis_chunks WHERE job_id = ? AND chapter_id = ?').run(job.id, chapter.id);
-        this.db.prepare("DELETE FROM tts_reading_checkpoints WHERE task_kind = 'analysis' AND task_id = ? AND chapter_id = ?")
-          .run(job.id, chapter.id);
-        this.db.prepare("UPDATE ai_analysis_jobs SET updated_at = ?, retry_count = 0, retry_history = '[]' WHERE id = ?").run(new Date().toISOString(), job.id);
-        if (candidate.dialogue.length) this.options.beforeChapterVisible?.(job.book_id, job.id, chapter.id);
-        // An automatic job can be ready after just its current listening window.
-        if (this.options.onAnalysisComplete && !this.db.prepare(
-          'SELECT 1 FROM ai_analysis_chapters WHERE job_id = ? AND candidate_json IS NULL LIMIT 1',
-        ).get(job.id)) this.options.onAnalysisComplete(job.book_id, job.id);
-      });
-      this.options.onChapterAnalyzed?.(job.book_id);
-      if (job.automatic) {
-        this.db.prepare('DELETE FROM ai_analysis_starts WHERE job_id=? AND (ordinal=? OR expires<=?)').run(job.id,chapter.ordinal,Date.now());
-        // Release the lease between chapters so a new foreground request can go first.
-        if (!this.inventory.refresh(job.book_id) && this.row(job.id)?.automatic) {
-          this.setStatus(job.id, 'ready', null, null, this.owner);
+        if (!this.db.prepare(`UPDATE ai_analysis_chapters SET candidate_json=?,dispatch_no=?
+          WHERE job_id=? AND chapter_id=? AND candidate_json IS NULL`)
+          .run(JSON.stringify(candidate), job.work.sequence, producer.id, chapter.id).changes) throw new AiJobError('revision_conflict');
+        if (producer.targeted || (binding && binding.jobId !== producer.id)) this.preserveCharacterKeys(job.book_id);
+        const accepted = commitChapterHead(this.db, producer.id, chapter.id, task.base_analysis_id);
+        this.db.prepare('UPDATE ai_analysis_work SET dispatched=0 WHERE owner=?').run(job.work.owner);
+        clearCheckpoints(this.db, job.id, chapter.id);
+        this.db.prepare("UPDATE ai_analysis_jobs SET updated_at=?,retry_count=0,retry_history='[]' WHERE id=?")
+          .run(new Date().toISOString(), job.id);
+        if (!accepted) {
+          for (const demand of demands) {
+            if (demand.id !== producer.id) {
+              this.db.prepare(`INSERT INTO ai_chapter_reviews SELECT ?,result_id,prior_id,revision_id,chapter_id,ordinal
+                FROM ai_chapter_reviews WHERE job_id=?`).run(demand.id, producer.id);
+              this.db.prepare(`UPDATE ai_analysis_chapters SET candidate_json='null',reused_from_job_id=?,dispatch_no=?
+                WHERE job_id=? AND chapter_id=?`).run(producer.id,job.work.sequence,demand.id,chapter.id);
+            }
+            this.setStatus(demand.id, 'failed', 'revision_conflict');
+          }
+          return false;
         }
-        return;
-      }
+        let notify = false;
+        for (const demand of demands) {
+          if (demand.id !== producer.id && !reuseChapter(this.db, job.book_id, demand.id, pending)) continue;
+          if (demand.automatic) {
+            notify = true;
+            if (candidate.dialogue.length) this.options.beforeChapterVisible?.(job.book_id, demand.id, chapter.id);
+            this.db.prepare('DELETE FROM ai_analysis_starts WHERE job_id=? AND (ordinal=? OR expires<=?)')
+              .run(demand.id, chapter.ordinal, Date.now());
+            this.inventory.refresh(job.book_id);
+          }
+          finishIfSatisfied(this.db, demand.id);
+        }
+        if (this.options.onAnalysisComplete && this.row(producer.id)?.status === 'ready' && hasFullCoverage(this.db, job.book_id)) {
+          this.options.onAnalysisComplete(job.book_id, producer.id);
+        }
+        return notify;
+      });
+      if (notify) this.options.onChapterAnalyzed?.(job.book_id);
     }
   }
 
@@ -1121,8 +1287,11 @@ export class AiJobs {
   }
 
   private chapterCandidates(id: string, limit = -1, offset = 0) {
-    const rows = this.db.prepare(`SELECT chapter_id, ordinal, candidate_json FROM ai_analysis_chapters
-      WHERE job_id = ? AND candidate_json IS NOT NULL ORDER BY completed_sequence, ordinal LIMIT ? OFFSET ?`).iterate(id, limit, offset);
+    const rows = this.db.prepare(`SELECT chapter_id, ordinal, candidate_json FROM (
+      SELECT c.chapter_id,c.ordinal,c.completed_sequence,coalesce(s.candidate_json,c.candidate_json) AS candidate_json
+      FROM ai_analysis_chapters c LEFT JOIN ai_analysis_chapters s ON s.job_id=c.reused_from_job_id AND s.chapter_id=c.chapter_id
+      WHERE c.job_id=? AND c.candidate_json IS NOT NULL
+    ) ORDER BY completed_sequence, ordinal LIMIT ? OFFSET ?`).iterate(id, limit, offset);
     return Array.from(rows as Iterable<ChapterRow>, (chapter) => ({ chapterId: chapter.chapter_id, ordinal: chapter.ordinal,
       ...JSON.parse(chapter.candidate_json!) as StoredChapter }));
   }
@@ -1318,13 +1487,18 @@ function uniqueValue<T>(values: Set<T>): T | null {
   return values.size === 1 ? values.values().next().value! : null;
 }
 
-function mergeChapters(jobId: string, chapters: StoredChapter[], seed?: { saved: AiCandidate; state: RoleState }): AiCandidate {
+function mergeChapters(jobId: string, chapters: StoredChapter[], seed?: { saved: AiCandidate; state: RoleState },
+  stable = new Map<string, string>()): AiCandidate {
   const names = new Map<string, string>();
   const aliasOwners = new Map<string, Set<string>>();
   const groups = new Map<string, StoredChapter['characters']>();
   const preferredNames = new Map<string, string>();
   const lines = new Map<string, AiDialogue>();
   let distinctNames = seed?.state.reserved ?? 0;
+  for (const id of stable.values()) {
+    const number = Number(id.slice(jobId.length + 1));
+    if (id.startsWith(jobId + ':') && Number.isSafeInteger(number)) distinctNames = Math.max(distinctNames, number);
+  }
   const removed = new Set(seed?.state.removed);
   const reviewed = new Map<string, Set<string>>();
   const addAlias = (index: Map<string, Set<string>>, alias: string, id: string) => {
@@ -1344,17 +1518,34 @@ function mergeChapters(jobId: string, chapters: StoredChapter[], seed?: { saved:
 
   // Attribute a chapter with the evidence known at that point. A later chapter
   // may add aliases or evidence, but cannot change already generated dialogue.
+  const ambiguous = new Set<string>();
   for (const chapter of chapters) {
     const chapterNames = new Map<string, string>();
+    const uncertain = new Set<string>();
     for (const character of chapter.characters) {
       const key = nameKey(character.name);
       if (chapterNames.has(key)) continue;
       const existing = names.get(key) ?? uniqueValue(reviewed.get(key) ?? new Set<string>());
       if (existing) {
+        // Do not transfer a known voice to a new, contradictory observation solely
+        // because the model returned the same name. Keep it available for review.
+        const scope = stable.get('');
+        if (scope && character.gender && character.gender !== 'unknown' && groups.get(existing)?.some(previous =>
+          previous.gender && previous.gender !== 'unknown' && previous.gender !== character.gender)) {
+          ambiguous.add(key);
+          uncertain.add(key);
+          const separate = 'role-' + createHash('sha256').update(JSON.stringify([scope,key,character.gender])).digest('base64url');
+          chapterNames.set(key,separate);
+          preferredNames.set(separate,character.name);
+          continue;
+        }
         chapterNames.set(key, existing);
         continue;
       }
-      const newId = `${jobId}:${++distinctNames}`;
+      const namespace = stable.get('');
+      const newId = stable.get(key) ?? (namespace
+        ? 'role-' + createHash('sha256').update(JSON.stringify([namespace,key])).digest('base64url')
+        : `${jobId}:${++distinctNames}`);
       const earlierOwners = aliasOwners.get(key);
       const directlyNamed = new Set(character.aliases.flatMap((alias) => {
         const normalized = nameKey(alias);
@@ -1375,7 +1566,7 @@ function mergeChapters(jobId: string, chapters: StoredChapter[], seed?: { saved:
     for (const character of chapter.characters) {
       const key = nameKey(character.name);
       const id = chapterNames.get(key)!;
-      names.set(key, id);
+      if (!uncertain.has(key)) names.set(key, id);
       const items = groups.get(id) ?? [];
       const aliases = seed ? character.aliases.filter((alias) => {
         const normalized = nameKey(alias);
@@ -1393,7 +1584,7 @@ function mergeChapters(jobId: string, chapters: StoredChapter[], seed?: { saved:
     for (const { speaker, ...span } of chapter.dialogue) {
       const name = speaker ? nameKey(speaker) : '';
       const local = chapterAliases.get(name);
-      const characterId = reviewed.has(name) ? uniqueValue(reviewed.get(name)!) : chapterNames.get(name) ?? (local ? uniqueValue(local)
+      const characterId = ambiguous.has(name) ? null : reviewed.has(name) ? uniqueValue(reviewed.get(name)!) : chapterNames.get(name) ?? (local ? uniqueValue(local)
         : names.get(name) ?? uniqueValue(aliasOwners.get(name) ?? new Set<string>()));
       const key = spanKey(span);
       const previous = lines.get(key);

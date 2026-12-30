@@ -12,15 +12,17 @@ const upstream = 'http://127.0.0.1:55149/v1';
 const quote = '「下午好。」';
 const original = globalThis.fetch;
 let analyses = 0, briefs = 0, syntheses = 0;
+const analyzedTitles = [];
 globalThis.fetch = async (url, init) => {
   if (String(url) === `${upstream}/chat/completions`) {
-    const { passages, characters } = JSON.parse(JSON.parse(init.body).messages.at(-1).content);
+    const { passages, characters, title } = JSON.parse(JSON.parse(init.body).messages.at(-1).content);
     if (characters?.[0]?.character_id) {
       briefs++;
       const result = { characters: [{ character_id: characters[0].character_id, tier: 'main', identity: '访客' }] };
       return Response.json({ choices: [{ message: { content: JSON.stringify(result) }, finish_reason: 'stop' }] });
     }
     analyses++;
+    analyzedTitles.push(title);
     const passage = passages[0].id;
     const result = { characters: [{ name: '阿青', aliases: [], evidence: [{ passage, quote }] }],
       dialogue: [{ passage, quote, character_name: '阿青' }] };
@@ -60,7 +62,8 @@ try {
   const book=createBook(app.db,{title:'访客录', language:'zh-CN',chapters:[{title:'第 147 章 午后',text:`阿青笑道。\n${quote}`}]});
   await call('/api/admin/ai/settings',{account_id:'ai',model_id:'model'},'PUT');
   const jobs='/api/admin/ai/jobs';
-  const {job}=await call(jobs,{book_id:book.id});await ready(`${jobs}/${job.id}`);
+  const {job}=await call(jobs,{target:{book_id:book.id, analysis_base:`${book.contentVersion}:${book.contentHash}`,
+    ranges:[{start:1,end:1}]}, mode:'missing',request_id:randomUUID()});await ready(`${jobs}/${job.id}`);
   const {revision}=await call(`${jobs}/${job.id}/result`,{publish:true,patch:{}},'PUT');
   const character_id=app.bookCast.getAdmin(book.id).characters[0].id;
   app.bookCast.saveDraft(book.id,{analysis_revision_id:revision.id,content_version:1,narration_voice_id:'voice0',fallback:'sentence',assignments:[{character_id,voice_id:'voice1'}]},{publish:true});
@@ -71,6 +74,9 @@ try {
   for (let i = 0; i < 150 && (await call(people)).brief_status === 'pending'; i++) await delay(30);
   assert.equal((await call(people)).characters[0].identity, '访客');
   assert.equal(analyses, 1);
+  const samples = [320, 390].map(width => ({ width, fresh: createBook(app.db, {
+    title: `章节范围测试 ${width}`, chapters: ['雨前', '午后访客', '夜航'].map(title => ({ title, text: `阿青笑道。\n${quote}` })),
+  }) }));
   const initialBriefs = briefs;
   const baseline=[analyses,syntheses];
   await page.addInitScript(base=>localStorage.setItem('private-bookshelf:base-url',base),app.base);
@@ -115,6 +121,85 @@ try {
   await click('link','分析');await page.getByText(quote,{exact:true}).waitFor();
   assert.deepEqual([analyses,syntheses],[baseline[0],baseline[1]+1]);
   assert.equal(briefs, initialBriefs, 'voice changes must not regenerate character briefs');
-  assert.deepEqual(errors,[]);console.log('Chapter playback, analysis, role replacement, reload and responsive layout OK');
+  const writes = [];
+  const ids = new Set();
+  page.on('request', request => {
+    if (request.method() !== 'POST') return;
+    const path = new URL(request.url()).pathname;
+    if (path === jobs || (path.endsWith('/reprocess') && request.postDataJSON().confirm)) writes.push(path);
+  });
+  for (const { width, fresh } of samples) {
+    await page.setViewportSize({ width, height: width === 320 ? 568 : 844 });
+    await page.getByRole('navigation', { name: '后台导航', exact: true }).filter({ visible: true }).getByRole('link', { name: '书库', exact: true }).click();
+    await page.getByRole('searchbox', { name: '搜索书库', exact: true }).fill(fresh.title);
+    await click('link', fresh.title);
+    await page.getByRole('link', { name: /午后访客/ }).click();
+    await click('link', '分析');
+    const origin = page.url();
+    assert.deepEqual((await call(`/api/admin/books/${fresh.id}/analysis-inventory`)).ready, []);
+    for (const mode of ['missing', 'rebuild']) {
+      const before = writes.length;
+      await click('button', mode === 'missing' ? '分析本章' : '重新分析本章');
+      await click('button', '下一步，核对范围');
+      await page.getByText('单章 · 共 1 章', { exact: true }).waitFor();
+      assert.equal(writes.length, before);
+      const receipt = page.waitForResponse(r => new URL(r.url()).pathname === jobs && r.request().method() === 'POST');
+      await click('button', mode === 'missing' ? '确认分析 1 章' : '确认重新分析 1 章');
+      const response = await receipt;
+      assert.equal(response.status(), 202);
+      const { request_id, ...input } = response.request().postDataJSON();
+      assert.match(request_id, /^[\da-f-]{36}$/i);
+      ids.add(request_id);
+      assert.deepEqual(input, { mode, target: { book_id: fresh.id, analysis_base: `${fresh.contentVersion}:${fresh.contentHash}`,
+        ranges: [{ start: 2, end: 2 }] } });
+      const { job: created } = await response.json();
+      await page.waitForURL(url => url.hash === `#tasks/detail/${encodeURIComponent(`ai:${created.id}`)}`);
+      await page.getByText('1 / 1 章', { exact: true }).waitFor();
+      await page.getByText('1 / 3 章', { exact: true }).waitFor();
+      const chapter = page.getByRole('link', { name: /查看章节分析.*午后访客/ });
+      assert.equal(await chapter.getAttribute('href'), `#books/${fresh.id}/chapters/2/analysis`);
+      if (mode === 'missing') await page.goBack(); else await chapter.click();
+      await page.waitForURL(origin);
+      await page.getByText(quote, { exact: true }).waitFor();
+      assert.deepEqual(writes.slice(before), [jobs]);
+      assert.equal(analyzedTitles.at(-1), '午后访客');
+      assert.deepEqual((await call(`/api/admin/books/${fresh.id}/analysis-inventory`)).ready, [2]);
+      assert.deepEqual([analyses, syntheses, briefs], [baseline[0] + ids.size, baseline[1] + 1, initialBriefs]);
+      const main = page.getByRole('main');
+      await main.evaluate(m => Promise.allSettled(m.getAnimations({ subtree: true })
+        .filter(animation => animation.effect?.getComputedTiming().endTime < Infinity).map(animation => animation.finished)));
+      assert.ok(await main.evaluate(m => m.scrollWidth <= m.clientWidth + 1), `chapter overflow at ${width}px`);
+    }
+  }
+  assert.equal(ids.size, 4);
+
+  // The first book has a human publication. Its replacement must remain a candidate until a decision.
+  const decisions = [];
+  page.on('request', request => {
+    if (request.method() === 'POST' && request.url().endsWith('/action')) decisions.push(request.postDataJSON());
+  });
+  for (const action of ['discard', 'adopt']) {
+    const { job: pending } = await call(jobs, { mode: 'rebuild', request_id: randomUUID(),
+      target: { book_id: book.id, analysis_base: `${book.contentVersion}:${book.contentHash}`, ranges: [{ start: 1, end: 1 }] } });
+    await page.evaluate(id => { location.hash = `#tasks/detail/${encodeURIComponent(`ai:${id}`)}`; }, pending.id);
+    await page.getByText('待核对', { exact: true }).waitFor();
+    assert.equal(await page.getByRole('button', { name: /重试任务|取消任务/ }).count(), 0);
+    const { job: { review } } = await call(`${jobs}/${pending.id}?view=status`);
+    const before = decisions.length;
+    const calls = [analyses, syntheses];
+    await click('link', '查看候选');
+    await page.getByText(quote, { exact: true }).first().waitFor();
+    assert.equal(await page.getByRole('button', { name: /重试|开始复核/ }).count(), 0);
+    await click('link', '返回任务核对候选');
+    await click('button', action === 'adopt' ? '采用本章候选' : '放弃');
+    assert.equal(decisions.length, before);
+    const response = page.waitForResponse(r => r.url().endsWith(`${jobs}/${pending.id}/action`));
+    await click('button', action === 'adopt' ? '确认采用本章候选' : '确认放弃本章候选');
+    assert.equal((await response).status(), 200);
+    await page.getByText(action === 'adopt' ? '已完成' : '已取消', { exact: true }).waitFor();
+    assert.deepEqual(decisions.slice(before), [{ action, resultId: review.resultId, revisionId: review.revisionId }]);
+    assert.deepEqual([analyses, syntheses], calls);
+  }
+  assert.deepEqual(errors,[]);console.log('Chapter playback, 320/390 scoped analysis and return, review decisions, role replacement and reload OK');
 } catch(error){console.error(errors,(await page.locator('body').innerText()).slice(-500));throw error;}
 finally{await browser.close();await app.close();globalThis.fetch=original;}

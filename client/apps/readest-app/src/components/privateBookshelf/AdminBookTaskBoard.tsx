@@ -90,7 +90,7 @@ function InventoryCard({ api, book, item, disabled, toggle }: Entry & {
         {item?.paused ? <Play size={14} /> : <Pause size={14} />}{item?.paused ? '恢复库存' : '暂停库存'}
       </Button>
       <a className='pbs-admin-button primary' href={taskHref('fill', book.id)}>{taskKinds.targeted}</a>
-      <a className='pbs-admin-button' href={taskHref('analysis', book.id)}>全书分析</a>
+      <a className='pbs-admin-button' href={`${taskHref('analysis', book.id)}?start=${focus}&end=${focus}`}>{taskKinds.analysis}</a>
     </div>
     <dl>
       <dt>最近收听</dt><dd>{item?.focus_ordinal ? link(focus) : '尚未收听'}</dd>

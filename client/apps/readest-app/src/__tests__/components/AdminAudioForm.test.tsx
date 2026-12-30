@@ -20,6 +20,10 @@ function setup(mode: 'fill' | 'analysis', extra = {}) {
     adminBookCast: async () => ({ content_version: 1, cast_revision_id: 'cast', ready: true }),
     adminAudioInventory: async () => [], adminAudioJobs: async () => [],
     adminAiSettings: async () => ({ models: [{ enabled: true, active: true, account_id: 'secret-account', model_id: 'secret-model' }] }),
+    previewChapterReprocess: async (_book: string, { start, end }: { start: number; end: number }) => ({
+      chapters: directory.chapters.slice(start - 1, end).map(({ chapter_ordinal }) => ({ ordinal: chapter_ordinal, ai_chars: 50 })),
+      missing: [start], unknown_usage: true,
+    }),
     adminAiJobs: async () => [], adminStartAiJob, ...extra,
   } as unknown as PrivateBookshelfApi;
   const props = { api, mode, books: [book, { ...book, id: 'book2', title: '雪山' }], initialBookId: book.id, onSubmitted };
@@ -87,25 +91,53 @@ test('missing cast directs the administrator back to the task context', async ()
   expect(screen.queryByText(/确认补齐/)).toBeNull();
 });
 
+async function confirmScope(all = true) {
+  const next = await screen.findByRole('button', { name: '下一步，核对范围' });
+  await waitFor(() => expect(next).toHaveProperty('disabled', false));
+  if (all) fireEvent.click(screen.getByRole('button', { name: '全书' }));
+  await waitFor(() => expect(next).toHaveProperty('disabled', false));
+  fireEvent.click(next);
+  return screen.findByRole('button', { name: `确认分析 ${all ? 5 : 1} 章` });
+}
+
 test('whole-book analysis confirms the selected title range and budget without revealing service identifiers', async () => {
   const { adminStartAiJob, onSubmitted } = setup('analysis');
   fireEvent.change(screen.getByLabelText('选择书籍'), { target: { value: 'book2' } });
-  expect(await screen.findByText('序幕 至 归来')).toBeTruthy();
-  expect(screen.getByText('共 5 章')).toBeTruthy();
-  expect(screen.getByText(/保留现有录音，可能消耗分析额度/)).toBeTruthy();
-  expect(screen.getByText(/如有自动配音待办，可能发布或补充配音并产生合成用量/)).toBeTruthy();
+  const submit = await confirmScope();
+  expect(screen.getByText('序幕 至 归来')).toBeTruthy();
+  expect(screen.getByText('全书 · 共 5 章')).toBeTruthy();
+  expect(screen.getByText(/保留现有录音，不更新音频/)).toBeTruthy();
+  expect(screen.getByText(/预计 AI 字符数 50。可能消耗分析额度/)).toBeTruthy();
   expect(document.body.textContent).not.toMatch(/secret-account|secret-model/);
   expect(adminStartAiJob).not.toHaveBeenCalled();
-  fireEvent.click(screen.getByRole('button', { name: '确认全书分析' }));
+  fireEvent.click(submit);
   await waitFor(() => expect(onSubmitted).toHaveBeenCalledExactlyOnceWith('book2', 'ai:analysis/1'));
-  expect(adminStartAiJob).toHaveBeenCalledExactlyOnceWith('book2', 'snapshot');
+  expect(adminStartAiJob).toHaveBeenCalledExactlyOnceWith({ target: { book_id: 'book2', analysis_base: 'snapshot', ranges: [{ start: 1, end: 5 }] },
+    mode: 'missing', request_id: expect.any(String) });
 });
 
-test('a paused analysis opens its actual task instead of creating another', async () => {
+test('a paused task can be inspected without blocking overlap', async () => {
   const { adminStartAiJob } = setup('analysis', { adminAiJobs: async () => [{ current: true, bookId: book.id, id: 'ai/1', status: 'paused' }] });
-  expect(await screen.findByRole('link', { name: /已有未完成的分析/ })).toHaveProperty('hash', '#tasks/detail/ai%3Aai%2F1');
-  expect(screen.queryByRole('button', { name: '确认全书分析' })).toBeNull();
-  expect(adminStartAiJob).not.toHaveBeenCalled();
+  const submit = await confirmScope(false);
+  expect(screen.getByRole('link', { name: '查看已有任务' })).toHaveProperty('hash', '#tasks/detail/ai%3Aai%2F1');
+  fireEvent.click(submit);
+  expect(adminStartAiJob).toHaveBeenCalledOnce();
+});
+
+test('unknown receipt reads jobs and only explicit reconciliation resends the same request ID', async () => {
+  const adminAiJobs = vi.fn(async () => []);
+  const { adminStartAiJob, onSubmitted } = setup('analysis', { adminAiJobs });
+  adminStartAiJob.mockRejectedValueOnce(new Error('offline'));
+  const submit = await confirmScope(false);
+  fireEvent.click(submit);
+  fireEvent.click(submit);
+  const retry = await screen.findByRole('button', { name: '用原请求核实' });
+  expect(adminAiJobs).toHaveBeenCalledTimes(2);
+  expect(adminStartAiJob).toHaveBeenCalledTimes(1);
+  expect(onSubmitted).not.toHaveBeenCalled();
+  fireEvent.click(retry);
+  await waitFor(() => expect(onSubmitted).toHaveBeenCalledOnce());
+  expect(adminStartAiJob.mock.calls[0]).toEqual(adminStartAiJob.mock.calls[1]);
 });
 
 test('an accepted whole-book job opens by ID even if it finished before the first active read', async () => {
@@ -118,10 +150,10 @@ test('an accepted whole-book job opens by ID even if it finished before the firs
   const route = 'tasks/analysis/book%2F1';
   window.history.replaceState(null, '', `#${route}`);
   const { rerender } = render(<AdminTasks {...props} route={route} />);
-  fireEvent.click(await screen.findByRole('button', { name: '确认全书分析' }));
+  fireEvent.click(await confirmScope());
   await waitFor(() => expect(window.location.hash).toBe('#tasks/detail/ai%3Aanalysis%2F1?view=active&book=book%2F1'));
   rerender(<AdminTasks {...props} route='tasks/detail/ai%3Aanalysis%2F1' search='view=active&book=book%2F1' />);
-  expect(await screen.findByRole('heading', { name: '全书分析' })).toBeTruthy();
+  expect(await screen.findByRole('heading', { name: '章节分析' })).toBeTruthy();
   expect(await screen.findByRole('link', { name: '查看人物分析结果' })).toHaveProperty('hash', '#jobs/analysis%2F1');
   expect(adminAiJobStatus).toHaveBeenCalledWith('analysis/1', expect.any(AbortSignal));
   expect(screen.getByRole('link', { name: /查看章节分析/ })).toHaveProperty('hash', '#books/book%2F1/chapters/1/analysis');

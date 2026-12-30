@@ -96,6 +96,33 @@ test('active returns all jobs, ignores pagination, and keeps legacy pagination a
   assert.equal(schemas.TaskPage.properties.tasks.maxItems, 100);
 });
 
+test('analysis history and active tasks count only their own targets, including reused successes', async t => {
+  const { app, db, read } = await fixture(t);
+  const b = book(app, '历史任务');
+  const job = db.prepare(`INSERT INTO ai_analysis_jobs (id,book_id,content_hash,content_version,account_id,model_id,config_id,
+    status,requested_by,created_at,updated_at,chapter_count,targeted,scope_mode)
+    VALUES (?,?,?,1,'account','model','config',?,'admin',?,?,3,1,'missing')`);
+  const target = db.prepare(`INSERT INTO ai_analysis_chapters(job_id,chapter_id,ordinal,content_hash,candidate_json,reused_from_job_id)
+    SELECT ?,id,ordinal,content_hash,?,? FROM chapters WHERE book_id=? AND ordinal=?`);
+  job.run('first', b.id, b.contentHash, 'failed', at, at);
+  target.run('first', '{}', null, b.id, 1);
+  target.run('first', null, null, b.id, 3);
+  job.run('retry', b.id, b.contentHash, 'queued', at, at);
+  target.run('retry', 'null', 'first', b.id, 1);
+  target.run('retry', null, null, b.id, 3);
+  job.run('single', b.id, b.contentHash, 'queued', at, at);
+  target.run('single', null, null, b.id, 2);
+  const progress = async (view: string) => (await read(`category=ai&book_id=${b.id}&view=${view}`)).tasks
+    .map((task: { job_id: string; progress: { completed: number; total: number } }) =>
+      [task.job_id, task.progress.completed, task.progress.total]).sort();
+  assert.deepEqual(await progress('active'), [['retry', 1, 2], ['single', 0, 1]]);
+  db.exec(`UPDATE ai_analysis_chapters SET candidate_json='{}' WHERE job_id='retry' AND ordinal=3;
+    UPDATE ai_analysis_jobs SET status='ready' WHERE id='retry';
+    UPDATE ai_analysis_jobs SET status='canceled' WHERE id='single';`);
+  db.prepare('UPDATE books SET content_version=2 WHERE id=?').run(b.id);
+  assert.deepEqual(await progress('history'), [['first', 1, 2], ['retry', 2, 2], ['single', 0, 1]]);
+});
+
 test('history paginates terminal rows only, including replaced confirmations but no live drafts', async t => {
   const { app, admin, read } = await fixture(t);
   const b = book(app, '历史');

@@ -546,6 +546,8 @@ export type AiJob = {
   retryCount?: number; maxRetry?: number; chapterResponseTimeoutMs?: number;
   requestedBy: string; createdAt: string; updatedAt: string; finishedAt: string | null;
   totalChapters: number; completedChapters: number; current: boolean;
+  targeted?: boolean; mode?: 'missing' | 'rebuild'; reusedChapters?: number; ranges?: { start: number; end: number }[];
+  review?: { ordinal: number; resultId: number; revisionId: string };
 };
 export type AiEvidence = {
   chapterId: string; start: number; end: number; quote: string; paragraphIndex: number; endParagraphIndex: number;

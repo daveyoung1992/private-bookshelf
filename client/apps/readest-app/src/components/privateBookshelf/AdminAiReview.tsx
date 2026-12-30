@@ -51,14 +51,14 @@ function onePerLine(text: string) {
 }
 
 type ReviewProps = {
-  api: PrivateBookshelfApi; status: JobStatus; disabled: boolean; refresh: () => Promise<void>;
+  api: PrivateBookshelfApi; status: JobStatus; disabled: boolean; refresh: () => Promise<void>; bookChapters?: number;
 };
 
-function ReviewLabel({ job, revision, publishedRevision }: Pick<JobReview, 'revision' | 'publishedRevision'> & { job: JobStatus['job'] }) {
+function ReviewLabel({ job, revision, publishedRevision, bookChapters }: Pick<JobReview, 'revision' | 'publishedRevision'> & { job: JobStatus['job']; bookChapters?: number }) {
   if (isPartialAnalysisReady(job)) return <AdminStatus active={false}>部分结果</AdminStatus>;
   const confirmed = !!revision && revision.id === publishedRevision?.id;
   return <AdminStatus active={confirmed}>{confirmed ? '已确认' : revision ? '复核草稿'
-    : canReviewAiJob(job) ? '待复核' : '部分结果'}</AdminStatus>;
+    : canReviewAiJob(job, bookChapters) ? '待复核' : job.targeted ? '任务结果' : '部分结果'}</AdminStatus>;
 }
 
 function Chapters({ chapters }: Pick<JobReview, 'chapters'>) {
@@ -99,7 +99,7 @@ function DialoguePages({ page, pageSize, count, setPage, disabled }: {
   </div>;
 }
 
-function ReviewForm({ api, status, detail, disabled, onSaved, close, mutation }: Pick<ReviewProps, 'api' | 'status' | 'disabled'> & {
+function ReviewForm({ api, status, detail, disabled, onSaved, close, mutation, bookChapters }: Pick<ReviewProps, 'api' | 'status' | 'disabled' | 'bookChapters'> & {
   detail: JobReview; onSaved: (value: AiRevision) => Promise<void>; close: () => void; mutation: ReturnType<typeof useAiMutation>;
 }) {
   const { result: source, publishedRevision: confirmed } = detail;
@@ -112,7 +112,7 @@ function ReviewForm({ api, status, detail, disabled, onSaved, close, mutation }:
   const chapters = new Map(detail.chapters.map((chapter) => [chapter.chapterId, chapterLabel(chapter)]));
   const selected = source.characters.find(({ id }) => id === selectedId) ?? source.characters[0];
   const names = new Map(source.characters.map(({ id, name }) => [id, edits[id]?.name.trim() || name]));
-  const editsAllowed = canReviewAiJob(status.job);
+  const editsAllowed = canReviewAiJob(status.job, bookChapters);
   const busy = mutation.busy || disabled;
   const dirty = Object.keys(edits).length > 0 || Object.keys(speakers).length > 0 || !!merge;
   const currentConfirmed = !!confirmed && confirmed.id === detail.revision?.id;
@@ -178,7 +178,7 @@ function ReviewForm({ api, status, detail, disabled, onSaved, close, mutation }:
     {selected ? <div className='pbs-admin-grid detail'>
       <section className='pbs-admin-panel pbs-admin-stack'>
         <div className='pbs-admin-actions'><h2>人物与原文证据</h2>
-          <ReviewLabel job={status.job} revision={detail.revision} publishedRevision={confirmed} />
+          <ReviewLabel job={status.job} bookChapters={bookChapters} revision={detail.revision} publishedRevision={confirmed} />
         </div>
         <label className='pbs-admin-field'>选择人物（{source.characters.length}）
           <select aria-label='选择人物' value={selected.id} onChange={(event) => setSelectedId(event.target.value)}>
@@ -257,12 +257,12 @@ function ReviewForm({ api, status, detail, disabled, onSaved, close, mutation }:
   </form>;
 }
 
-function ReviewEditor({ api, status, disabled, refresh, close }: ReviewProps & { close: () => void }) {
+function ReviewEditor({ api, status, disabled, refresh, close, bookChapters }: ReviewProps & { close: () => void }) {
   const jobId = status.job.id;
   const load = useCallback((signal: AbortSignal) => api.adminAiJobReview(jobId, signal), [api, jobId]);
   const { data, loading, error, refresh: read, replace } = useAiRead(load, '暂时无法读取完整复核内容。');
   const mutation = useAiMutation();
-  return data ? <ReviewForm api={api} status={status} detail={data} disabled={disabled} close={close}
+  return data ? <ReviewForm api={api} status={status} bookChapters={bookChapters} detail={data} disabled={disabled} close={close}
     key={data.revision?.id ?? ''} mutation={mutation} onSaved={async ({ characters, dialogue, ...revision }) => {
       replace({ ...data, result: { characters, dialogue }, revision,
         publishedRevision: revision.published ? revision : data.publishedRevision });
@@ -273,7 +273,7 @@ function ReviewEditor({ api, status, disabled, refresh, close }: ReviewProps & {
   </section>;
 }
 
-function ReviewBrowse({ api, status, disabled, edit }: Omit<ReviewProps, 'refresh'> & { edit: () => void }) {
+function ReviewBrowse({ api, status, disabled, edit, bookChapters }: Omit<ReviewProps, 'refresh'> & { edit: () => void }) {
   const [page, setPage] = useState(0);
   const [selectedId, setSelectedId] = useState<string>();
   const { job, resultVersion } = status;
@@ -302,8 +302,8 @@ function ReviewBrowse({ api, status, disabled, edit }: Omit<ReviewProps, 'refres
       <section className='pbs-admin-panel pbs-admin-stack'>
         <Chapters chapters={data.chapters} />
         <div className='pbs-admin-actions'><h2>人物与原文证据</h2>
-          <ReviewLabel job={job} revision={data.revision} publishedRevision={data.publishedRevision} />
-          {canReviewAiJob(job) && (data.characters.length > 0 || data.dialogueCount > 0) &&
+          <ReviewLabel job={job} bookChapters={bookChapters} revision={data.revision} publishedRevision={data.publishedRevision} />
+          {canReviewAiJob(job, bookChapters) && (data.characters.length > 0 || data.dialogueCount > 0) &&
             <button type='button' className='pbs-admin-button primary' disabled={disabled || loading || !!error}
               onClick={edit}>开始复核</button>}
         </div>

@@ -311,7 +311,7 @@ function Chapter({ api, book, ordinal, tab, total, root, reset, refreshList }: R
         {!blockedReason && (playing ? <small>暂停后可删除本章音频</small> : available && !media.can_delete && <small>本章录音暂时受保护，无法删除。</small>)}
       </>}
       {tab === 'analysis' && <>
-        <ChapterAction {...options} action='analysis' label={analyzed ? '重新分析' : '分析章节'} disabled={busy} />
+        <ChapterAction {...options} action='analysis' analyzed={analyzed} label={analyzed ? '重新分析本章' : '分析本章'} disabled={false} />
         {!analyzed ? <p>本章尚未分析。</p> : <>
           {analysisDone && <div className='pbs-ch-summary' role='status'>
             <strong>分析已完成</strong>

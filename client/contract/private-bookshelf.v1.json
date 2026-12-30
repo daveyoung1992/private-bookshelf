@@ -225,16 +225,16 @@
     "inventory": {
       "read": "GET /api/admin/books/{bookId}/analysis-inventory. Admin only. Reading this endpoint does not start work.",
       "response": { "active": "boolean", "current": "number[]", "audio": "number[]", "analysis": "number[]", "ready": "number[]" },
-      "ordinals": "One-based table-of-contents ordinals. current contains current chapter positions, audio and analysis contain target chapters, and ready contains all chapters with completed analysis for the current version. Targets can have gaps. Load only while the book's chapter audio administration page is open."
+      "ordinals": "One-based table-of-contents ordinals. current contains current chapter positions, audio and analysis contain target chapters, and ready contains all chapters with completed analysis for the current version. Targets can have gaps. Task details and the chapter workspace use ready for current whole-book coverage."
     },
     "reprocess": {
       "read": "GET /api/admin/books/{bookId}/reprocess. Admin only. Returns the latest task or null without starting work.",
-      "preview": "POST /api/admin/books/{bookId}/reprocess with confirm=false. Admin only. Returns an estimate without starting analysis or synthesis. The client requires a fresh preview after any scope change and blocks confirmation when chapters have conflicts or lack analysis.",
+      "preview": "POST /api/admin/books/{bookId}/reprocess with confirm=false. Admin only. Returns an estimate without starting analysis or synthesis. Preview again after scope changes. Existing analysis jobs can overlap. Audio-only confirmation requires valid analysis.",
       "previewResponse": { "chapters": [{ "ordinal": "number", "ai_chars": "number", "conflict": "boolean" }], "missing": "number[] (chapters without completed analysis)", "unknown_usage": "boolean" },
-      "start": "POST /api/admin/books/{bookId}/reprocess with confirm=true. Admin only. Returns a task. After an ambiguous failure, read task status without replaying the POST.",
+      "start": "POST /api/admin/books/{bookId}/reprocess with confirm=true for update or audio. Admin only. Returns a task. After an ambiguous failure, read task status without replaying the POST.",
       "body": { "start": "number (one-based, inclusive)", "end": "number (one-based, inclusive)", "mode": "update | analysis | audio", "force": "boolean", "confirm": "boolean" },
       "task": { "id": "string", "status": "string", "start": "number", "end": "number", "mode": "string", "completed": "number", "error": "string | null" },
-      "modes": "update reanalyzes and updates affected audio, analysis creates a candidate without synthesizing audio, and audio reuses existing analysis. Force requests full rerecording within the selected range when generating audio."
+      "modes": "update analyzes and updates affected audio, analysis is preview-only, and audio reuses existing analysis. Force requests full rerecording within the selected range when generating audio."
     },
     "prepare": {
       "read": "GET /api/books/{bookId}/cast/prepare?chapter_ordinal= checks readiness without registering demand.",
@@ -325,7 +325,9 @@
     "bookPolicy": "GET|PUT /api/admin/ai/books/{id}/policy",
     "jobs": "GET|POST /api/admin/ai/jobs, GET /api/admin/ai/jobs/{id}, POST /api/admin/ai/jobs/{id}/action, PUT /api/admin/ai/jobs/{id}/result",
     "jobViews": "GET /api/admin/ai/jobs/{id}?view=status returns lightweight state, view=page returns a page of dialogue, view=review provides the full editing context.",
-    "reviewReadiness": "A ready job with completedChapters < totalChapters has met its on-demand analysis target and is browsable. POST /api/admin/ai/jobs with book_id continues the current automatic job as a manual full-book job. Saving or publishing a whole-book revision requires job.current, job.status=ready and job.completedChapters=job.totalChapters. Partial results return job_not_ready on write.",
+    "reviewConflict": "A failed revision_conflict job may return review {ordinal, resultId, revisionId}. Inspect the candidate via the result views. After explicit confirmation POST {action: adopt or discard, resultId, revisionId} to the job action endpoint. Never retry the job or automatically replay the decision.",
+    "createJob": "POST /api/admin/ai/jobs with target {book_id, analysis_base, ranges: [{start, end}]}, mode missing or rebuild, and a UUID request_id. Use the confirmed directory and one-based inclusive ranges, including for a whole book. Preserve the request ID for explicit reconciliation. The legacy whole-book body accepts only book_id and an optional analysis_base.",
+    "reviewReadiness": "A targeted job reports mode, ranges, totalChapters and completedChapters including reusedChapters. Task completion alone does not establish whole-book coverage. Browse completed chapters by job ID. Whole-book review requires a current, ready job covering the entire directory.",
     "privacy": "Admin access only. The server keeps provider credentials private. A configured and enabled AI model can analyze a book without a second grant.",
     "jobsAndResults": "Jobs are pinned to the content publication. accountId and modelId report the last model used. Each call contributes to usage.recorded for the actual account_id and model_id. Only grounded chapter evidence is retained. Reviewed revisions are independent of the existing reader assignment workflow."
   },
@@ -403,7 +405,7 @@
     "chapterMedia": "GET /api/admin/tts/books/{id}/audio/{ordinal} returns title, media_revision, last_generated_at (nullable), can_delete, ordered clips, analysis.lines, analysis_changed, analysis_pending_audio and unique roles. GET /api/admin/tts/books/{id}/audio/{ordinal}/clips/{clipId} reads existing authenticated bytes only (200/206, 416 outside range). DELETE /api/admin/tts/books/{id}/audio/{ordinal} requires {confirm:true,media_revision} and rejects active or changed recordings (409). Keeps text, analysis and other chapters; suppresses automatic cold regeneration.",
     "aiUsageCalls": "GET /api/admin/ai/usage/calls with cursor and account/model/book/chapter/source/status filters returns real per-request AI ledger rows and summaries. GET /api/admin/ai/usage/calls/{id} returns one row. Missing provider token fields remain null.",
     "roleRecordings": "POST /api/admin/tts/books/{id}/cast/regeneration/preview with expected_cast_revision_id, character_id (null for narrator), optional voice_id and scope=chapter|all. chapter_ordinal is only valid for chapter and defaults to the signed-in admin's listening position. Counts only existing verified clips. Confirm via POST /api/admin/tts/books/{id}/cast/regeneration with diff_id, confirm=true and confirm_same_voice=true if required. Returns job_id, cast_revision_id, binding_saved. selection.kind=recordings carries count and no contiguous bounds. Changed preview requires confirmation again. Future-only uses PUT cast/binding.",
-    "chapterAnalysisAudio": "An analysis-only reprocess saves the latest review without replacing the playing manifest. mode=audio and force=false reuses it for changed clips only; force=true regenerates the selected chapters in full. Neither audio action calls the analyzer.",
+    "chapterAnalysisAudio": "An analysis-only job keeps the playing manifest. mode=audio and force=false reuses it for changed clips only; force=true regenerates the selected chapters in full. Neither audio action calls the analyzer.",
     "catalog": "public standalone voices and listed groups share /api/voices; kind and max_text_codepoints are optional extensions",
     "routing": "book ACL, publication token, voice and account eligibility, and quota checked before each attempt; upstream usage attributed to the actual candidate",
     "singleVoice": "When capabilities.anchor_speech is true, the private Reader uses chapter_ordinal, source (text or heading), UTF-16 start and end, book_id and current content_version. The server resolves the text. Managed book playback does not accept client-provided text.",

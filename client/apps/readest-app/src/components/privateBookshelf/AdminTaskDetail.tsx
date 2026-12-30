@@ -3,10 +3,10 @@ import { ListChecks, Pause, Play, RefreshCw, TriangleAlert, X } from 'lucide-rea
 import { createContext, useCallback, useContext, useState, type ReactNode } from 'react';
 import { ApiError, type AdminBook, type AiJob, type AudioJobAction, type PrivateBookshelfApi } from '@/services/privateBookshelf';
 import type { AdminTaskStatus } from '@/services/privateBookshelf/adminTasks';
-import { isPartialAnalysisReady, useAiMutation, useAiRead } from './AdminAiState';
+import { analysisCounts, analysisScope, isPartialAnalysisReady, needsAnalysisReview, useAiMutation, useAiRead } from './AdminAiState';
 import { aiJobHref, AudioFeedback, AudioProgress, castHref, chapterHref, TaskDestination, TaskPage, taskHref, taskKinds, taskReason, TaskRetryTime } from './AdminAudioUi';
 import { ChapterPanel, chapterTitle, useAdminChapterTitles } from './AdminChapterRange';
-import { AdminEmpty, AdminStatus, AdminTitle } from './AdminUi';
+import { AdminEmpty, AdminStatus, AdminTitle, ConfirmAction } from './AdminUi';
 
 export const TaskDetailNavigation = createContext<{ blockers: { id: string; href: string }[] } | null>(null);
 
@@ -146,7 +146,7 @@ export function TaskDetail(props: Props) {
 
 // The book analysis status endpoint predates explicit action lists. Match its transition table only when absent.
 function analysisActions(job: AiJob): Action[] {
-  if (!job.current) return [];
+  if (!job.current || needsAnalysisReview(job)) return [];
   if ('actions' in job && Array.isArray(job.actions)) return job.actions;
   switch (job.status) {
     case 'running': case 'queued': return ['pause', 'cancel'];
@@ -158,6 +158,37 @@ function analysisActions(job: AiJob): Action[] {
 }
 const poll = (job: AiJob) => job.current && ['queued', 'running', 'waiting_quota'].includes(job.status);
 
+function ResolveCandidate({ api, job, disabled, refresh, replace }: {
+  api: PrivateBookshelfApi; job: AiJob; disabled: boolean; refresh: () => Promise<void>; replace: (job: AiJob) => void;
+}) {
+  const mutation = useAiMutation();
+  const review = job.review;
+  if (!review) return <Button className='pbs-admin-button' disabled={disabled} onClick={() => void refresh()}>重新读取候选信息</Button>;
+  const { ordinal, resultId, revisionId } = review;
+  const decide = (action: 'adopt' | 'discard') => mutation.run(async () => {
+    try {
+      const updated = await api.adminAiJobAction(job.id, { action, resultId, revisionId });
+      if (updated.id !== job.id || updated.bookId !== job.bookId) throw new Error('Unexpected review receipt');
+      replace(updated);
+    } catch (error) {
+      await refresh();
+      throw error;
+    }
+  }, '');
+  return <div className='pbs-admin-stack' key={JSON.stringify([resultId, revisionId])}>
+    <div className='pbs-admin-actions'>
+      <ConfirmAction label='采用本章候选' confirm='确认采用本章候选' disabled={disabled || mutation.busy} onConfirm={() => decide('adopt')}>
+        确认采用第 {ordinal} 章候选？本章当前分析将被替换，请先核对人工修订。已有录音保留。
+      </ConfirmAction>
+      <ConfirmAction label='放弃' confirm='确认放弃本章候选' disabled={disabled || mutation.busy} onConfirm={() => decide('discard')}>
+        确认放弃第 {ordinal} 章候选？本章继续使用原分析和录音。
+      </ConfirmAction>
+    </div>
+    {mutation.busy && <p role='status'>正在提交核对结果…</p>}
+    {mutation.error && <p role='alert'>核对结果未确认，请检查最新任务状态后再操作。</p>}
+  </div>;
+}
+
 export function AnalysisDetail({ api, jobId, books }: { api: PrivateBookshelfApi; jobId: string; books: AdminBook[] }) {
   const load = useCallback(async (signal: AbortSignal) => {
     const { job } = await api.adminAiJobStatus(jobId, signal);
@@ -168,27 +199,46 @@ export function AnalysisDetail({ api, jobId, books }: { api: PrivateBookshelfApi
   const job = read.data;
   const book = books.find(({ id }) => id === job?.bookId);
   const current = book && job?.current && (book.content_version == null || book.content_version === job.contentVersion);
-  const labels = useAdminChapterTitles(api, job?.bookId ?? '', current && job.totalChapters ? [1] : []);
+  const ordinal = job?.review?.ordinal ?? job?.ranges?.[0]?.start ?? (job?.targeted ? undefined : 1);
+  const labels = useAdminChapterTitles(api, job?.bookId ?? '', current && ordinal && job.totalChapters ? [ordinal] : []);
+  const coverage = useAiRead(useCallback(async () => {
+    if (!current || !job?.targeted) return null;
+    const inventory = await api.getAnalysisInventory(job.bookId);
+    return new Set(inventory.ready).size;
+  }, [api, current, job?.bookId, job?.targeted, job?.completedChapters, job?.status]), '无法读取全书分析进度。');
+  const total = labels.directory?.total_chapters ?? book?.chapter_count;
   if (!job) return <TaskPage><AdminTitle title={taskKinds.analysis} /><TaskFeedback {...read} /><a href='#tasks'>返回任务列表</a></TaskPage>;
   const partial = isPartialAnalysisReady(job);
+  const review = needsAnalysisReview(job);
   return <>
     <TaskFeedback {...read} />
-    <TaskDetail name={partial ? '按需分析' : taskKinds.analysis} kind='分析' title={book?.title ?? '书籍已不可用'} status={job.status === 'waiting_quota' ? 'waiting' : job.status}
-      statusLabel={partial ? '已按需准备' : undefined} progress={{ completed: job.completedChapters, total: job.totalChapters }}
-      range={job.totalChapters > 0 ? partial ? `按需完成 ${job.completedChapters} 章 · 全书 ${job.totalChapters} 章` : `全书 · 共 ${job.totalChapters} 章` : undefined}
+    <TaskDetail name={partial ? '按需分析' : job.mode === 'rebuild' ? '重新分析章节' : taskKinds.analysis} kind='分析' title={book?.title ?? '书籍已不可用'} status={review ? 'awaiting_confirmation' : job.status === 'waiting_quota' ? 'waiting' : job.status}
+      statusLabel={review ? '待核对' : partial ? '已按需准备' : undefined} progress={{ completed: job.completedChapters, total: job.totalChapters }}
+      range={job.targeted ? `${analysisScope(job)} · 共 ${job.totalChapters} 章` : partial ? `按需完成 ${job.completedChapters} 章` : `共 ${job.totalChapters} 章`}
       reason={taskReason(job.error)} retryAt={job.retryAt} disabled={read.loading || !!read.error} refresh={read.refresh}
-      note={!current ? '正文已变化或书籍已不可用，仅可查看原任务。' : partial ? '已完成当前收听范围的分析，可继续分析全书。' : undefined}
+      note={!current ? '正文已变化或书籍已不可用，仅可查看原任务。' : review ? '核对期间原分析与录音仍可使用。'
+        : partial ? '已完成当前收听范围的分析，可继续分析其余章节。' : undefined}
       actions={current ? analysisActions(job) : []} act={(action) => api.adminAiJobAction(job.id, action)}
       source={current ? <>
-        <TaskDestination name={job.status === 'ready' ? '查看章节分析' : '查看源章节'} icon={<ListChecks size={16} />} href={chapterHref(book.id, 1, 'analysis')}>
-          {book.title}{labels.titles.size ? ` · ${chapterTitle(labels.titles, 1)}` : ''}
-        </TaskDestination>
+        {review && <section className='pbs-admin-panel pbs-admin-stack'>
+          <a className='pbs-admin-button primary' href={aiJobHref(job.id)}>查看候选</a>
+          <ResolveCandidate api={api} job={job} disabled={read.loading || !!read.error} refresh={read.refresh} replace={read.replace} />
+        </section>}
+        {ordinal && <TaskDestination name={job.status === 'ready' ? '查看章节分析' : '查看源章节'} icon={<ListChecks size={16} />} href={chapterHref(book.id, ordinal, 'analysis')}>
+          {book.title}{labels.titles.size ? ` · ${chapterTitle(labels.titles, ordinal)}` : ''}
+        </TaskDestination>}
         <div className='pbs-admin-actions'>
           {partial && <a href={taskHref('analysis', book.id)}>继续分析全书</a>}
-          {job.completedChapters > 0 && <a href={aiJobHref(job.id)}>查看人物分析结果</a>}
+          {!review && job.completedChapters > 0 && <a href={aiJobHref(job.id)}>查看人物分析结果</a>}
           <a href={castHref(book.id, 'tasks')}>人物与配音</a>
-          {job.error && <a href='#analysis-settings'>分析服务设置</a>}
+          {!review && job.error && job.error !== 'review_discarded' && <a href='#analysis-settings'>分析服务设置</a>}
         </div>
-      </> : <AdminEmpty>原章节已不可用。</AdminEmpty>} />
+      </> : <AdminEmpty>原章节已不可用。</AdminEmpty>}>
+      {job.targeted && analysisCounts(job) && <><dt>本次任务</dt><dd>{analysisCounts(job)}</dd></>}
+      {current && job.targeted && <>
+        <dt>全书有效分析</dt><dd>{coverage.error ? <TaskFeedback {...coverage} /> : coverage.data == null ? '正在读取…'
+          : `${coverage.data}${total ? ` / ${total}` : ''} 章`}</dd>
+      </>}
+    </TaskDetail>
   </>;
 }

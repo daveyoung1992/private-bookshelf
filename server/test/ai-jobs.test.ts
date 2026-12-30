@@ -58,14 +58,15 @@ function grounded(input: AiChapterInput, name = '林青', aliases: string[] = []
 
 const usage = { input_tokens: 8, output_tokens: 2, total_tokens: 10, calls: 1 };
 
-test('automatic briefs follow complete progressive runs, never partial chapters or reads', async t => {
+test('automatic briefs follow full coverage and reuse unchanged inputs across runs and reads', async t => {
   let briefs: CharacterBriefs;
   let calls = 0;
+  const observations: unknown[] = [];
   const f = fixture({
     async analyzeChapter(input) {
       if (input.chapter.ordinal === 2) {
-        assert.equal(briefs.get(f.book).analysisIncomplete, true);
-        assert.equal(f.db.prepare('SELECT count(*) n FROM book_character_briefs').get()!.n, calls);
+        observations.push([briefs.get(f.book).analysisIncomplete,
+          f.db.prepare('SELECT count(*) n FROM book_character_briefs').get()!.n]);
       }
       return grounded(input);
     },
@@ -77,19 +78,24 @@ test('automatic briefs follow complete progressive runs, never partial chapters 
     return { characters: [{ character_id: candidate.characters[0]!.id, tier: 'main', identity: String(calls) }] };
   });
   t.after(() => { briefs.close(); f.close(); });
+  const admin = String(f.db.prepare("SELECT id FROM users WHERE role='admin'").get()!.id);
   for (const round of [1, 2]) {
-    const job = f.jobs.start(f.book.id, 'admin');
+    const job = round === 1 ? f.jobs.start(f.book.id, admin) : f.jobs.startTarget(f.book.id, admin, {
+      analysis_base: `${f.book.contentVersion}:${f.book.contentHash}`, ranges: [{ start: 2, end: 2 }],
+      mode: 'rebuild', request_id: 'same-brief-input',
+    });
     await waitFor(f.jobs, job.id, 'ready');
     await briefs.idle();
     assert.equal(f.jobs.getPublishedRevision(f.book.id), null);
     const result = briefs.get(f.book);
+    assert.deepEqual(observations.at(-1), round === 1 ? [true, 0] : [false, 1]);
     assert.equal(result.status, 'ready');
-    assert.equal(result.brief?.characters[0]?.identity, String(round));
+    assert.equal(result.brief?.characters[0]?.identity, '1');
     assert.equal(result.brief?.characters[0]?.character_id, f.jobs.getCastAnalysis(f.book.id)?.read().characters[0]?.id);
     briefs.schedule(f.book.id, job.id);
     assert.equal(briefs.recover(), 0);
     await briefs.idle();
-    assert.equal(calls, round);
+    assert.equal(calls, 1, `unchanged character input in round ${round}`);
   }
 });
 
@@ -284,10 +290,14 @@ test('startup recovery upgrades a legacy timeout and resumes the same job at cha
   t.after(second.close);
   assert.equal(second.jobs.recoverFailedTimeouts(), 1);
   assert.equal(second.jobs.recoverFailedTimeouts(), 0);
-  assert.equal(second.jobs.enqueueAutomatic(second.book.id, 'admin')?.id, job.id);
+  assert.equal(second.jobs.get(job.id)?.status, 'queued');
+  const automatic = second.jobs.enqueueAutomatic(second.book.id, 'admin')!;
+  assert.notEqual(automatic.id, job.id);
+  assert.equal(automatic.reusedChapters, 2);
   assert.equal(second.jobs.getCastAnalysis(second.book.id)?.completedChapterIds.length, 2);
   second.jobs.startScheduler();
   assert.equal((await waitFor(second.jobs, job.id, 'ready')).completedChapters, 3);
+  assert.equal((await waitFor(second.jobs, automatic.id, 'ready')).completedChapters, 3);
   assert.deepEqual(calls, [3]);
   const castAfter = second.jobs.getCastAnalysis(second.book.id)!;
   assert.equal(castAfter.id, castBefore.id);

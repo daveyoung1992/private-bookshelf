@@ -20,7 +20,7 @@ type BindingRow = {
   state: 'published' | 'draft';
   voice_id: string;
   character_id: string | null;
-  analysis_revision_id: string;
+  analysis_revision_id: string | null;
 };
 type BindingImpact = Omit<BindingRow, 'analysis_revision_id'> & {
   target_label: string;
@@ -90,32 +90,36 @@ function readBindings({ db, aiJobs }: Context, targets: ReadonlyMap<string, Targ
   }
 
   const rows = db.prepare(`WITH targets AS (SELECT value AS id FROM json_each(?)), affected AS (
-    SELECT r.book_id, r.state, r.analysis_revision_id, r.narration_voice_id AS voice_id, NULL AS character_id
+    SELECT r.book_id, r.state, r.content_version, r.content_hash, r.analysis_revision_id, r.narration_voice_id AS voice_id, NULL AS character_id
     FROM book_cast_revisions r JOIN targets t ON t.id = r.narration_voice_id
     UNION ALL
-    SELECT r.book_id, r.state, r.analysis_revision_id, a.value ->> 'voice_id', a.value ->> 'character_id'
+    SELECT r.book_id, r.state, r.content_version, r.content_hash, r.analysis_revision_id, a.value ->> 'voice_id', a.value ->> 'character_id'
     FROM book_cast_revisions r JOIN json_each(r.assignments_json) a
     JOIN targets t ON t.id = (a.value ->> 'voice_id')
   )
-  SELECT a.*, b.title AS book_title FROM affected a JOIN books b ON b.id = a.book_id
+  SELECT a.book_id, a.state, a.voice_id, a.character_id, b.title AS book_title,
+    CASE WHEN a.content_version = b.content_version AND a.content_hash = b.content_hash THEN a.analysis_revision_id END AS analysis_revision_id
+  FROM affected a JOIN books b ON b.id = a.book_id
   ORDER BY CASE a.state WHEN 'published' THEN 0 ELSE 1 END, b.title, b.id, a.character_id, a.voice_id`)
     .iterate(JSON.stringify([...targets.keys()])) as Iterable<BindingRow>;
 
-  const analyses = new Map<string, { id: string; names: Map<string, string> } | null>();
+  const analyses = new Map<string, { id: string; names: () => Map<string, string> } | null>();
   for (const { analysis_revision_id, ...row } of rows) {
     bookIds.add(row.book_id);
     binding_counts[row.state]++;
     if (bindings.length >= DETAIL_LIMIT) continue;
     let character_name: string | null = null;
-    if (row.character_id !== null) {
+    if (row.character_id !== null && analysis_revision_id !== null) {
       if (!analyses.has(row.book_id)) {
         const analysis = aiJobs.getCastAnalysis(row.book_id);
+        let names: Map<string, string> | undefined;
         analyses.set(row.book_id, analysis ? {
-          id: analysis.id, names: new Map(analysis.read().characters.map(({ id, name }) => [id, name])),
+          id: analysis.id,
+          names: () => names ??= new Map(analysis.read().characters.map(({ id, name }) => [id, name])),
         } : null);
       }
       const analysis = analyses.get(row.book_id);
-      if (analysis?.id === analysis_revision_id) character_name = analysis.names.get(row.character_id) ?? null;
+      if (analysis?.id === analysis_revision_id) character_name = analysis.names().get(row.character_id) ?? null;
     }
     const { label, effect } = targets.get(row.voice_id)!;
     bindings.push({ ...row, target_label: label, effect, character_name });

@@ -136,20 +136,23 @@ for (const scenario of ['automatic', 'manual draft', 'audit failure']) test('TXT
   const request = {start:1,end:1,mode:'analysis',force:false};
   assert.equal((await app.request(reprocess)).status,401);
   assert.equal(await (await app.request(reprocess,auth(token))).json(),null);
-  assert.equal((await send(reprocess,{...request,confirm:true})).status,409);
+  assert.equal((await send(reprocess,{...request,confirm:true})).status,400);
   const inspect = await send(reprocess,{...request,confirm:false});
   assert.equal(inspect.status,200);
   const estimate = await inspect.json();
   assert.equal(estimate.chapters.length,1);
   assert.ok(estimate.chapters[0].ai_chars>0);
   assert.equal(analysisCalls,5);
-  const replacement = await send(reprocess,{...request,confirm:true});
+  const identity = app.db.prepare('SELECT content_version,content_hash FROM books WHERE id=?').get(book.id)!;
+  const replacement = await send('/api/admin/ai/jobs', { mode: 'rebuild', request_id: randomUUID(),
+    target: { book_id: book.id, analysis_base: `${identity.content_version}:${identity.content_hash}`, ranges: [{ start: 1, end: 1 }] } });
   assert.equal(replacement.status,202);
-  const status = await waitUntil(()=>app.db.prepare("SELECT status,error FROM tts_reprocess_jobs WHERE book_id=? AND status IN ('failed','ready')").get(book.id));
+  const { job } = await replacement.json();
+  const status = await waitUntil(()=>app.db.prepare("SELECT status,error FROM ai_analysis_jobs WHERE id=? AND status IN ('failed','ready')").get(job.id));
   assert.equal(status.status,'ready',String(status.error));
   assert.equal(analysisCalls,6);
   assert.equal(calls.length,2);
-  assert.equal((await (await app.request(reprocess,auth(token))).json()).completed,1);
+  assert.equal(await (await app.request(reprocess,auth(token))).json(),null);
   const updated = await send(`/api/admin/tts/books/${book.id}/cast/fallback`, {
     content_version: cast.content_version, analysis_revision_id: cast.analysis_revision_id,
     expected_revision_id: cast.id, fallback: 'hold',
@@ -159,22 +162,24 @@ for (const scenario of ['automatic', 'manual draft', 'audit failure']) test('TXT
   assert.equal(app.db.prepare("SELECT count(*) AS n FROM audit_log WHERE target=? AND action='tts.cast.auto_publish'").get(book.id)?.n, 1);
 });
 
-test('the one-time migration picks only current in-flight analysis without a manual cast', async t => {
+test('one-time recovery accepts only current in-flight automatic analysis without a manual cast', async t => {
   const app = await startTestServer();
   t.after(() => app.close());
   const { db } = app;
   // Simulate the schema before this feature. No provider job is runnable in this fixture.
   db.exec('DROP TABLE default_book_cast_pending');
   const admin = db.prepare("SELECT id FROM users WHERE role='admin'").get()!.id!;
-  const seed = (status: string, version = 1) => {
+  const seed = (status: string, version = 1, automatic = 1, targeted = 0) => {
     const book = createBook(db, { title: randomUUID(), language: 'zh-CN', chapters: [{ title: '开头', text: '正文。' }] });
     db.prepare(`INSERT INTO ai_analysis_jobs (id,book_id,content_hash,content_version,account_id,model_id,config_id,
-      status,error,retry_at,requested_by,created_at,updated_at,chapter_count)
-      VALUES (?,?,?,?, '', '', '', ?, 'not_configured', ?, ?, '', '', 1)`)
-      .run(randomUUID(), book.id, book.contentHash, version, status, '9999-12-31T00:00:00Z', admin);
+      status,error,retry_at,requested_by,created_at,updated_at,chapter_count,automatic,targeted)
+      VALUES (?,?,?,?, '', '', '', ?, 'not_configured', ?, ?, '', '', 1,?,?)`)
+      .run(randomUUID(), book.id, book.contentHash, version, status, '9999-12-31T00:00:00Z', admin, automatic, targeted);
     return book;
   };
   const active = seed('running');
+  seed('running', 1, 0, 0); // Legacy explicit whole-book operation.
+  seed('running', 1, 0, 1); // Analysis-only range.
   seed('ready');
   seed('waiting_quota', 2);
   const manual = seed('paused');

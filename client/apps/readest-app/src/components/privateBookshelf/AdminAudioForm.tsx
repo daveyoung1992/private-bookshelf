@@ -1,16 +1,18 @@
 import { Button, Select } from '@headlessui/react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ApiError, type AdminBook, type BookAudioPage, type PrivateBookshelfApi } from '@/services/privateBookshelf';
-import { AiTime, useAiMutation, useAiRead } from './AdminAiState';
+import { useAiMutation, useAiRead } from './AdminAiState';
+import { AdminAnalysisForm } from './AdminAnalysisForm';
 import { AdminChapterRange, type ChapterRange, useAdminChapterTitles } from './AdminChapterRange';
-import { AudioFeedback, audioJobsHref, bookHref, castHref, chapterHref, TaskPage, taskHref, taskKinds, taskReason, tasksHref } from './AdminAudioUi';
+import { AudioFeedback, audioJobsHref, bookHref, castHref, chapterHref, TaskPage, taskKinds, taskReason, tasksHref } from './AdminAudioUi';
 import { TaskFeedback } from './AdminTaskDetail';
 import { returnFromForm } from './AdminTaskCreation';
-import { AdminEmpty, AdminTitle } from './AdminUi';
+import { AdminTitle } from './AdminUi';
 
 type Props = {
   api: PrivateBookshelfApi; books: AdminBook[]; initialBookId: string; mode: 'fill' | 'analysis';
   source?: string;
+  initialRange?: ChapterRange;
   onSubmitted: (bookId: string, taskId?: string) => void;
 };
 type Fields = Pick<Props, 'api' | 'onSubmitted'> & { book: AdminBook; busy: boolean; submit: (work: () => Promise<void>) => void };
@@ -54,49 +56,6 @@ function CheckSubmission({ book }: { book: AdminBook }) {
       <a href={tasksHref({ view: 'history', book: book.id })}>查看本书近期记录</a>
     </div>
   </div>;
-}
-
-function WholeBook({ api, book, busy, submit, onSubmitted }: Fields) {
-  const current = useCurrentPage();
-  const load = useCallback(async (signal: AbortSignal) => {
-    const [scope, jobs, settings] = await Promise.all([
-      wholeBookRange(api, book.id, signal, book.content_version), api.adminAiJobs(book.id, signal), api.adminAiSettings(),
-    ]);
-    if (scope && !scope.base) throw new Error('Missing analysis base');
-    const conflict = jobs.find((job) => job.current && job.bookId === book.id && ['queued', 'running', 'paused', 'waiting_quota'].includes(job.status));
-    const enabled = settings.models.filter((model) => model.enabled);
-    const active = enabled.some((model) => model.active);
-    const recovery = active ? undefined : enabled.flatMap((model) => model.cooldown_until ? [model.cooldown_until] : []).sort()[0];
-    return { scope, conflict, recovery, available: active || !!recovery };
-  }, [api, book.id, book.content_version]);
-  const read = useAiRead(load, '无法核对全书范围和分析服务。');
-  const data = read.data;
-  const [unknown, setUnknown] = useState(false);
-  return <>
-    <TaskFeedback {...read} />
-    {unknown && <CheckSubmission book={book} />}
-    {data && (data.conflict ? <a href={taskHref('detail', `ai:${data.conflict.id}`)}>已有未完成的分析任务，查看任务</a>
-      : !data.scope ? <AdminEmpty>没有可分析的章节，请核对当前书籍。</AdminEmpty> : <>
-        <div className='pbs-admin-inset'><strong>共 {data.scope.count} 章</strong><p>{data.scope.title}</p></div>
-        <p>分析全书人物、对白和语气，保留现有录音，可能消耗分析额度。如有自动配音待办，可能发布或补充配音并产生合成用量。</p>
-        {!data.available && <p role='alert'>暂无可用的分析服务。 <a href='#analysis-settings'>检查分析设置</a></p>}
-        {data.recovery && <p>可提交任务排队。预计最早恢复时间 <AiTime value={data.recovery} /></p>}
-        {!unknown && <Button className='pbs-admin-button primary pbs-task-submit'
-          disabled={busy || read.loading || !!read.error || !data.available} onClick={() => submit(async () => {
-            const source = window.location.hash;
-            let accepted;
-            try { accepted = await api.adminStartAiJob(book.id, data.scope!.base!); }
-            catch (error) {
-              const rejected = error instanceof ApiError && error.status >= 400 && error.status < 500;
-              if (!rejected) setUnknown(true);
-              await read.refresh();
-              if (rejected) throw error;
-              return;
-            }
-            if (current() && window.location.hash === source) onSubmitted(book.id, `ai:${accepted.id}`);
-          })}>{busy ? '正在提交…' : '确认全书分析'}</Button>}
-      </>)}
-  </>;
 }
 
 // Each write accepts one continuous range. Never bridge a gap of complete recordings.
@@ -206,13 +165,12 @@ function FillFields(props: Fields) {
   </>;
 }
 
-export function AdminAudioForm({ api, books, initialBookId, mode, onSubmitted, source }: Props) {
+export function AdminAudioForm({ api, books, initialBookId, mode, onSubmitted, source, initialRange }: Props) {
   const [bookId, setBookId] = useState(initialBookId);
   const book = books.find((entry) => entry.id === bookId);
   const mutation = useAiMutation();
   const [submittedBook, setSubmittedBook] = useState('');
-  const Fields = mode === 'analysis' ? WholeBook : FillFields;
-  const fromBook = mode === 'fill' && !source && !!initialBookId;
+  const fromBook = !source && !!initialBookId;
   const back = source ?? (fromBook ? bookHref(initialBookId) : tasksHref());
   return <TaskPage>
     <AdminTitle title={mode === 'analysis' ? taskKinds.analysis : taskKinds.targeted} actions={
@@ -225,8 +183,11 @@ export function AdminAudioForm({ api, books, initialBookId, mode, onSubmitted, s
         </Select>
       </label>
       {mode === 'fill' && <p>自动补货跟随收听位置。手动补齐仅补缺失片段，整章重录和角色重录请从章节操作发起。</p>}
-      {book && (book.enabled ? <Fields key={book.id} api={api} book={book} busy={mutation.busy} onSubmitted={onSubmitted}
-        submit={(work) => { setSubmittedBook(book.id); void mutation.run(work, ''); }} /> : <p role='alert'>请先上架本书。 <a href='#books'>返回书库</a></p>)}
+      {book && (!book.enabled ? <p role='alert'>请先上架本书。 <a href='#books'>返回书库</a></p>
+        : mode === 'analysis' ? <AdminAnalysisForm key={`${book.id}/${book.content_version}`} api={api} bookId={book.id} book={book}
+          initial={bookId === initialBookId ? initialRange : undefined} mutation={mutation} onAccepted={id => onSubmitted(book.id, `ai:${id}`)} />
+        : <FillFields key={book.id} api={api} book={book} busy={mutation.busy} onSubmitted={onSubmitted}
+          submit={(work) => { setSubmittedBook(book.id); void mutation.run(work, ''); }} />)}
       {submittedBook === bookId && <AudioFeedback error={mutation.error} />}
     </section>
   </TaskPage>;
