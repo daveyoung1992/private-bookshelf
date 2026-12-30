@@ -19,7 +19,7 @@ export function expressionReasons(provider: string, model: string, wanted?: Expr
   const request = normalizeExpression(wanted);
   if (!request || JSON.stringify(request) === JSON.stringify(normalizeExpression(applied))) return [];
   if (provider === 'speechify' && model === 'simba-3.5') return ['basic_only'];
-  if (provider !== 'azure' && !(provider === 'fish' && ['s3-pro', 's3-pro-free'].includes(model))) return ['unsupported'];
+  if (provider !== 'azure' && provider !== 'qwen' && !(provider === 'fish' && ['s3-pro', 's3-pro-free'].includes(model))) return ['unsupported'];
   const reasons = new Set<string>();
   for (const key of Object.keys(request) as Array<keyof Expression>) {
     if (request[key] === applied?.[key]) continue;

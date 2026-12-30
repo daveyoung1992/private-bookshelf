@@ -53,7 +53,7 @@
 | [Fish S3 Pro 与免费版](https://docs.fish.audio/developer-guide/models-pricing/models/s3-pro.md) | 同一模型，支持[方括号指令](https://docs.fish.audio/developer-guide/core-features/emotions.md)和 `<soft>`、`<whisper>`、`<slow>`、`<fast>` 等局部控制 | 首先适配 `s3-pro-free`，遵守公平使用及现有额度。具体音色遵循程度待抽测 |
 | [Azure Neural](https://learn.microsoft.com/zh-cn/azure/ai-services/speech-service/speech-synthesis-markup-voice) | `mstts:express-as` 指定风格，`prosody` 控制音量、语速等 | 按[音色样式表](https://learn.microsoft.com/zh-cn/azure/ai-services/speech-service/language-support?tabs=tts#voice-styles-and-roles)或[语音列表](https://learn.microsoft.com/zh-cn/azure/ai-services/speech-service/rest-text-to-speech#get-a-list-of-voices)判定。先验证有、无耳语样式的中文音色各一例。`gentle` 不等同于耳语 |
 | [Speechify Simba 3.5](https://docs.speechify.ai/build/guides/text-to-speech/ssml) | `prosody` 的音量、语速、音高及停顿 | [官方情感说明](https://docs.speechify.ai/build/guides/text-to-speech/emotion-control)明确 `speechify:style` 可返回 200 但无效果。只使用确定有效的基础参数 |
-| [Qwen3-TTS](https://github.com/QwenLM/Qwen3-TTS) | 1.7B CustomVoice 官方支持 `instruct` | 现有 `/api/synthesis` 后端的实际模型变体、规模和参数透传未确认。0.6B CustomVoice 没有同等声明。核实前保持原调用，不更换模型或声音 |
+| [Qwen3-TTS](https://github.com/QwenLM/Qwen3-TTS) | 1.7B CustomVoice 官方支持 `instruct` | 已确认自建 `/api/synthesis` 部署 1.7B CustomVoice 并透传 `instruct`，按受控枚举生成固定中文指令，无表达时传稳定基准指令 |
 
 结论是两家有明确原生表达能力，一家可做基础控制，一家待确认。音色目录数量不能推断播放覆盖率。实际覆盖要按最终合成成员和对白时长统计，同时记录未应用的原因。站点目录、账号、凭据、运行记录和音频留在仓库外。
 

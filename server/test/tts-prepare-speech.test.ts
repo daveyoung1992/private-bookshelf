@@ -68,7 +68,10 @@ test('Qwen uses the voice language subtag, falling back to automatic language de
 test('Qwen applies only the verified occurrence replacement and keeps original accounting', () => {
   const target = { provider: 'qwen', voice, maxOriginalChars: 240, maxRenderedChars: 240 };
   const prepared = prepareSpeech(target, input)!;
-  assert.deepEqual(JSON.parse(payload(prepared)), { text: '🌱增牛曾经<&', speaker: voice.providerVoiceId, language: 'Chinese' });
+  assert.deepEqual(JSON.parse(payload(prepared)), {
+    text: '🌱增牛曾经<&', speaker: voice.providerVoiceId, language: 'Chinese',
+    instruct: '用平静自然、稳定清晰的语气朗读，语速偏快，不要过度夸张',
+  });
   assert.deepEqual(prepared.unresolved, [104]);
   assert.equal(prepared.originalChars, 7);
   assert.equal(prepared.requestBytes, Buffer.byteLength(payload(prepared)));
@@ -294,13 +297,26 @@ test('Speechify uses basic SSML and reuses requests for unsupported, neutral or 
   assertReusable(prepareSpeech(unsupported, expressive({ speed: 'slow', volume: 'soft' }))!, prepareSpeech(unsupported, expressive())!);
 });
 
-test('Qwen and mock drop expression with identical request and digests, retaining existing pronunciation behavior', () => {
-  for (const provider of ['qwen', 'mock']) {
-    const target = { provider, voice };
-    const expression: Expression = { delivery: 'whisper', speed: 'slow', emotion: 'sad' };
-    assert.equal(appliedExpression(target, expression), undefined);
-    assertReusable(prepareSpeech(target, expressive(expression))!, prepareSpeech(target, expressive())!);
-  }
+test('Qwen maps bounded expression to instruct and mock drops expression', () => {
+  const qwenTarget: SpeechTarget = { provider: 'qwen', voice };
+  const natural = prepareSpeech(qwenTarget, expressive())!;
+  assert.equal(JSON.parse(payload(natural)).instruct, '用平静自然、稳定清晰的语气朗读，情绪平稳，不要过度夸张');
+  assert.equal(natural.appliedExpression, undefined);
+
+  const whisper = prepareSpeech(qwenTarget, expressive({ delivery: 'whisper', volume: 'soft', speed: 'slow', emotion: 'sad' }))!;
+  assert.deepEqual(whisper.appliedExpression, { delivery: 'whisper', speed: 'slow', emotion: 'sad' });
+  assert.equal(JSON.parse(payload(whisper)).instruct, '用耳语轻声、低落悲伤的语气朗读，语速偏慢，情绪保持连贯稳定');
+  assert.notEqual(whisper.appliedDigest, natural.appliedDigest);
+  assert.notEqual(whisper.renderDigest, natural.renderDigest);
+
+  const quietExcited = prepareSpeech(qwenTarget, expressive({ delivery: 'restrained', emotion: 'excited' }))!;
+  assert.deepEqual(quietExcited.appliedExpression, { delivery: 'restrained' });
+  assert.equal(JSON.parse(payload(quietExcited)).instruct, '用克制压抑的语气朗读，情绪保持连贯稳定');
+
+  const mockTarget: SpeechTarget = { provider: 'mock', voice };
+  const expression: Expression = { delivery: 'whisper', speed: 'slow', emotion: 'sad' };
+  assert.equal(appliedExpression(mockTarget, expression), undefined);
+  assertReusable(prepareSpeech(mockTarget, expressive(expression))!, prepareSpeech(mockTarget, expressive())!);
 });
 
 test('Azure buffered and raw PCM send the prepared expression XML verbatim', async (t) => {

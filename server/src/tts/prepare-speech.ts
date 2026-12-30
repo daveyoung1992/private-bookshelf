@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { buildSsml, rateToSsml, renderProsody, renderSsmlParts, type SpeechPart } from './ssml.ts';
 import { normalizeExpression, type Expression } from './expression.ts';
-import { azureExpressionStyle, expressionSsmlRate, fishExpressionText, mapExpression } from './expression-mapping.ts';
+import { azureExpressionStyle, expressionSsmlRate, fishExpressionText, mapExpression, qwenExpressionInstruct } from './expression-mapping.ts';
 import type { ProviderVoice } from '../types.ts';
 import { validateReading } from '../analysis/reading-hints.ts';
 
@@ -145,7 +145,8 @@ function encodeSpeech(provider: string, model: string, voice: SpeechTarget['voic
     }
     case 'qwen':
       return { kind: 'json', body: JSON.stringify({ text, speaker: voice.providerVoiceId,
-        language: QWEN_LANGUAGES.get(voice.language.split('-')[0]!.toLowerCase()) ?? 'Auto' }) };
+        language: QWEN_LANGUAGES.get(voice.language.split('-')[0]!.toLowerCase()) ?? 'Auto',
+        instruct: qwenExpressionInstruct(expression, input.rate) }) };
     default:
       return { kind: 'mock' };
   }
@@ -182,7 +183,7 @@ export function prepareSpeech(target: SpeechTarget, input: SpeechInput): Prepare
   const mode = nativeMode(target, model);
   let expression = appliedExpression(target, input.reading?.expression);
   // SSML rounds and bounds the effective speed. At a saturated rate there may be no change.
-  if (provider !== 'fish' && expression?.speed && expressionSsmlRate(input.rate, expression) === rateToSsml(input.rate)) {
+  if (provider !== 'fish' && provider !== 'qwen' && expression?.speed && expressionSsmlRate(input.rate, expression) === rateToSsml(input.rate)) {
     delete expression.speed;
     expression = normalizeExpression(expression);
   }

@@ -54,6 +54,8 @@ async function fixture(t: TestContext, { actor = 'actor', maxRequestBytes }: { a
         speech_meters: [{ unit: 'credits', basis: 'request_bytes', multiplier: 1 }] },
       { id: 'local', label: 'Local', provider: 'qwen', local: true, base_url: 'http://localhost:1234',
         voices: [voice('reader')] },
+      { id: 'plain', label: 'Plain', provider: 'mock', local: true,
+        voices: [voice('plain-reader')] },
     ]),
   });
   const audio = new SharedAudio(db, ':memory:', { capacityBytes: 16_777_216, minimumFreeBytes: 0 });
@@ -249,7 +251,7 @@ test('one effective expression rebuilds only its line and pinned sessions keep t
 });
 
 test('a dropped expression changes the plan but reuses identical audio without a job', async (t) => {
-  const f = await fixture(t, { actor: 'reader' });
+  const f = await fixture(t, { actor: 'plain-reader' });
   const expected = { emotion: 'sad' } as const;
   f.edit(expected);
   const diff = f.preview();
@@ -367,14 +369,14 @@ test('cross-plan migration verifies the inherited actual voice and freezes its r
 });
 
 test('voice replacement must remap the expression for the actual fallback before publication', async (t) => {
-  const f = await fixture(t, { actor: 'reader' });
+  const f = await fixture(t, { actor: 'plain-reader' });
   f.edit(quiet);
   assert.equal(f.apply(f.preview().diff_id), null);
   const before = f.active();
   const plan = f.store.load(before.plan_id);
   const chapter = { ...f.token, chapter_ordinal: 1, plan_revision_id: plan.id, manifest_id: before.id, format: DEFAULT_FORMAT };
   const anchors = plan.parts.map(({ source, start, end, character_id }) => ({ ...chapter, source, start, end, character_id }));
-  const input = { chapter, anchors, role: null, id: randomUUID(), jobId: randomUUID(), previousVoiceId: 'reader' };
+  const input = { chapter, anchors, role: null, id: randomUUID(), jobId: randomUUID(), previousVoiceId: 'plain-reader' };
   const target = withImmediateTransaction(f.db, () => f.diffs.startReplacement(input));
   for (const anchor of anchors) {
     const source = anchor.source === 'text' ? text : '桥边';
