@@ -369,8 +369,8 @@ function PlaybackBar({
  * side edge snaps partially offscreen; dragging to the bottom returns to Dock.
  */
 const BALL_SIZE = 56;
-// Keep a full mobile touch target inside the viewport on both edges.
-const BALL_EXPOSED = 44;
+// Playback.module.css extends the touch target inward without moving the ring.
+const BALL_EXPOSED = 32;
 const RING_RADIUS = 25;
 const DOCK_APPROACH = 32;
 type Point = { x: number; y: number };

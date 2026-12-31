@@ -131,6 +131,17 @@
   cursor: grab;
   transition: left 220ms ease-out, top 220ms ease-out, scale 140ms, filter 140ms;
 }
+/* Keep a 44px square touch target over the 32px visible part of the ball. */
+.ball[data-edge]:not([data-dragging])::before {
+  content: '';
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 44px;
+  height: 44px;
+}
+.ball[data-edge='left']::before { right: -12px; }
+.ball[data-edge='right']::before { left: -12px; }
 .ball:global(.pbs-ball):active {
   scale: .97;
   filter: none;

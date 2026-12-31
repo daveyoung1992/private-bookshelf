@@ -279,7 +279,7 @@ try {
   const arc = ball.locator('circle + circle');
   const length = async () => Number((await arc.getAttribute('stroke-dasharray')).split(' ')[0]);
   const rightArc = await length();
-  const exposed = 44;
+  const exposed = 32;
   const visibleArc = Math.acos((28 - exposed) / 25) / Math.PI;
   assert.ok(rightArc >= 0 && rightArc <= visibleArc);
   const checkArcStart = async edge => {
@@ -292,9 +292,13 @@ try {
     const box = await ball.boundingBox();
     const left = Math.max(0, box.x);
     const right = Math.min(phone.viewportSize().width, box.x + box.width);
-    assert.ok(right - left >= exposed && box.height >= 44, 'both snapped edges expose a mobile touch target');
-    assert.ok(await ball.evaluate((el, { x, y }) => el.contains(document.elementFromPoint(x, y)),
-      { x: edge === 'left' ? left + 43 : right - 43, y: box.y + box.height / 2 }));
+    assert.equal(right - left, exposed, 'snapped ball exposes only 32px');
+    const x = edge === 'left' ? left + 43 : right - 43;
+    const y = box.y + box.height / 2;
+    for (const dy of [-21, 0, 21]) {
+      assert.ok(await ball.evaluate((el, point) => el.contains(document.elementFromPoint(point.x, point.y)),
+        { x, y: y + dy }), 'transparent extension keeps a 44px touch target');
+    }
     const arcTop = box.y + 28 - Math.sqrt(25 ** 2 - (exposed - 28) ** 2);
     assert.ok(Math.abs(start.y - arcTop) < 0.5, 'progress arc begins at the top intersection');
     assert.equal(start.ink, start.theme);
@@ -327,6 +331,11 @@ try {
   assert.equal(await length(), rightArc, 'both edges show the same paused fraction');
   await ball.evaluate(el => Promise.all(el.getAnimations().map(animation => animation.finished)));
   await checkArcStart('left');
+  const touchY = (await ball.boundingBox()).y + 28;
+  await phone.touchscreen.tap(43, touchY);
+  await playback('playing');
+  await phone.touchscreen.tap(43, touchY);
+  await playback('paused');
   await ball.hover();
   const left = await ball.boundingBox();
   const edgePoint = { x: 4, y: left.y + 28 };
