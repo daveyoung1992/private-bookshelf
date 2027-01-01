@@ -1,8 +1,8 @@
-import { Button, Disclosure, DisclosureButton, DisclosurePanel, Input, Select } from '@headlessui/react';
+import { Button, Description, Disclosure, DisclosureButton, DisclosurePanel, Field, Input, Label, Select } from '@headlessui/react';
 import { ArrowDown, ArrowUp, ChevronDown } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { AdminVoiceTags } from './AdminVoiceTags';
-import type { PrivateBookshelfApi, TtsRouting, TtsVisibility, TtsVoiceGroupDraft, Voice } from '@/services/privateBookshelf';
+import type { PrivateBookshelfApi, TtsRouting, TtsVisibility, TtsVoiceGroup, TtsVoiceGroupDraft, Voice } from '@/services/privateBookshelf';
 import { AdminTtsPreviewButton, TtsPreviewVoice, TtsProgress, TtsRows, TtsSearch, useTtsSearch, type PreviewStatus } from './AdminTtsUi';
 import { AdminEmpty } from './AdminUi';
 import { languageName } from './VoiceCatalog';
@@ -76,11 +76,12 @@ function useCommonTags(api: PrivateBookshelfApi | undefined, ids: string[]) {
 
 const newGroup: TtsVoiceGroupDraft = {
   label: '', language: '', gender: 'unknown', enabled: true, listed: true, routing: 'order', manual_voice_id: null, members: [],
+  same_voice: false,
 };
 
 export function AdminTtsGroupEditor({ api, group, otherNames, candidates, disabled, preview, onPreviewVoice, onPreviewGroup, onSave, onDelete, onStop }: {
   api?: PrivateBookshelfApi;
-  group?: TtsVoiceGroupDraft & { id?: string };
+  group?: TtsVoiceGroup;
   otherNames?: string[];
   candidates: TtsCandidate[];
   disabled: boolean;
@@ -93,7 +94,7 @@ export function AdminTtsGroupEditor({ api, group, otherNames, candidates, disabl
 }) {
   const initial = group ?? newGroup;
   const groupPreview = preview?.id === onPreviewGroup?.id ? preview : undefined;
-  const [draft, setDraft] = useState(initial);
+  const [draft, setDraft] = useState<TtsVoiceGroupDraft>(() => ({ ...initial, same_voice: initial.same_voice ?? false }));
   const [members, setMembers] = useState(() => initial.members.map((member) => ({ ...member, weight: String(member.weight) })));
   const [manual, setManual] = useState(initial.manual_voice_id ?? '');
   const [query, setQuery] = useState('');
@@ -139,7 +140,7 @@ export function AdminTtsGroupEditor({ api, group, otherNames, candidates, disabl
     if (!canSave || disabled) return;
     onSave({
       label: draft.label.trim(), language: draft.language.trim(), gender: draft.gender,
-      enabled: draft.enabled, listed: draft.listed, routing: draft.routing,
+      enabled: draft.enabled, listed: draft.listed, routing: draft.routing, same_voice: draft.same_voice,
       members: members.map(({ voice_id, weight }) => ({
         voice_id,
         weight: validWeight(weight) ? Number(weight) : initial.members.find((member) => member.voice_id === voice_id)?.weight ?? 1,
@@ -180,6 +181,11 @@ export function AdminTtsGroupEditor({ api, group, otherNames, candidates, disabl
             {members.map(({ voice_id }) => <option key={voice_id} value={voice_id}>{memberLabel(voice_id)}</option>)}
           </Select>
         </label>}
+        <Field>
+          <Label className='pbs-admin-check'><Input type='checkbox' checked={draft.same_voice}
+            onChange={(event) => setDraft({ ...draft, same_voice: event.target.checked })} />组内音色一致</Label>
+          <Description as='small'>仅当组内成员是同一声音的不同实例时开启，允许在这些实例间章内切换。手动路由仍只使用指定成员。</Description>
+        </Field>
         <div className='pbs-admin-actions'>
           <label className='pbs-admin-check'><Input type='checkbox' checked={draft.enabled}
             onChange={(event) => setDraft({ ...draft, enabled: event.target.checked })} />启用音色组</label>

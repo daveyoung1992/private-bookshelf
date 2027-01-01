@@ -105,6 +105,7 @@ export function createApp(env: NodeJS.ProcessEnv = process.env): {
   const inventory = new AudioInventory(db, sharedAudio);
   const audioJobs = new AudioJobs(db, bookCast, {
     inventory,
+    isSameVoiceGroup: id => ttsRouter.isSameVoiceGroup(id),
     workerLimit: () => ttsSettings.listRoutingAccounts().filter(a => a.enabled)
       .reduce((n, a) => n + a.maxConcurrency, 0),
     storageEnabled: () => ttsSettings.managed && ttsSettings.listRoutingAccounts().some((account) => account.enabled),

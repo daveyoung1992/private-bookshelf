@@ -84,6 +84,98 @@ test('live and background carry the actual member forward and pin only the commi
   assert.deepEqual(f.sent, ['b', 'b', 'a', 'a', 'a']);
 });
 
+test('same-voice rotation ignores prior chapter and existing member pins but preserves exact clips and hard choices', async t => {
+  const f = fixture(t);
+  f.put(anchor(1), 'c');
+  f.put(anchor(2), 'c');
+  f.group.sameVoice = true;
+  f.group.routing = 'rotate';
+  const first = anchor(2, 3);
+  const second = anchor(2, 6);
+  assert.equal((await f.live(first, 'lead', 'c')).audio.actualVoiceId, 'a');
+  assert.equal((await f.job(second)).actualVoiceId, 'b');
+  assert.equal((await f.job(first)).actualVoiceId, 'a');
+  assert.equal((await f.live(second)).audio.actualVoiceId, 'b');
+  assert.equal((await f.live(anchor(2))).audio.actualVoiceId, 'c');
+  await assert.rejects(f.live(first, 'lead', 'b', { keepVoice: true }), { code: 'voice_pin_mismatch' });
+  await assert.rejects(f.job(second, { preferredVoiceId: 'a', keepVoice: true }), { code: 'voice_pin_mismatch' });
+  assert.equal((await f.live(anchor(2, 9), 'lead', 'b', { keepVoice: true })).audio.actualVoiceId, 'b');
+  f.group.routing = 'manual';
+  f.group.manualVoiceId = 'a';
+  assert.equal((await f.job(anchor(2, 12))).actualVoiceId, 'a');
+  f.denied.add('a');
+  await assert.rejects(f.job(anchor(2, 15)), { code: 'no_candidate' });
+  f.group.routing = 'order';
+  assert.equal((await f.job(anchor(2, 15))).actualVoiceId, 'b');
+  assert.deepEqual(f.sent, ['a', 'b', 'b', 'a', 'b']);
+  assert.equal(f.store.lookup(first)?.account_id, 'a');
+  assert.equal(f.store.lookup(second)?.account_id, 'b');
+  assert.equal(f.store.chapterVoice(first, roleKey)?.actual_voice_id, 'c');
+});
+
+test('a busy same-voice account yields to an idle instance while live and background share one dispatch per clip',
+  { timeout: 3000 }, async t => {
+    const f = fixture(t);
+    f.group.sameVoice = true;
+    f.accounts[0]!.maxConcurrency = 1;
+    const gate = Promise.withResolvers<void>();
+    f.holds.set('abc', gate.promise);
+    const first = f.job(anchor(1));
+    const join = f.live(anchor(1));
+    try {
+      const second = await f.live(anchor(1, 3), 'lead', undefined, { text: 'def' });
+      assert.equal(second.audio.actualVoiceId, 'b');
+      assert.deepEqual(f.sent, ['a', 'b']);
+      gate.resolve();
+      assert.equal((await first).actualVoiceId, 'a');
+      assert.equal((await join).audio.actualVoiceId, 'a');
+      assert.deepEqual(f.sent, ['a', 'b']);
+      assert.equal(f.store.chapterVoice(anchor(1), roleKey), null);
+      assert.equal(f.store.lookup(anchor(1))?.actual_voice_id, 'a');
+      assert.equal(f.store.lookup(anchor(1, 3))?.actual_voice_id, 'b');
+    } finally {
+      gate.resolve();
+      await Promise.allSettled([first, join]);
+    }
+  });
+
+test('a capacity waiter cannot send under a withdrawn same-voice declaration', { timeout: 2000 }, async t => {
+  const f = fixture(t);
+  f.group.sameVoice = true;
+  f.accounts[0]!.maxConcurrency = 1;
+  f.denied.add('b');
+  f.denied.add('c');
+  const gate = Promise.withResolvers<void>();
+  f.holds.set('abc', gate.promise);
+  const active = f.job(anchor(1));
+  const waiting = f.live(anchor(1, 3));
+  try {
+    await nextTurn();
+    assert.deepEqual(f.sent, ['a']);
+    f.group.sameVoice = false;
+    gate.resolve();
+    await active;
+    await assert.rejects(waiting, { code: 'no_candidate' });
+    assert.deepEqual(f.sent, ['a']);
+    assert.equal(f.store.lookup(anchor(1, 3)), null);
+  } finally {
+    gate.resolve();
+    await Promise.allSettled([active, waiting]);
+  }
+});
+
+test('same-voice delivery falls back on a known rejection but never sends again after an unknown charge', async t => {
+  const f = fixture(t, new DatabaseSync(':memory:'), true);
+  f.group.sameVoice = true;
+  f.failures.set('a', new TtsProviderError('quota'));
+  assert.equal((await f.job(anchor(1))).actualVoiceId, 'b');
+  f.failures.set('b', new TtsProviderError('timeout', { delivery: 'unknown', scope: 'network' }));
+  await assert.rejects(f.live(anchor(1, 3)), { code: 'timeout', uncertain: true });
+  assert.deepEqual(f.sent, ['a', 'b', 'b']);
+  assert.equal(f.store.lookup(anchor(1, 3)), null);
+  assert.equal(f.store.lookup(anchor(1))?.actual_voice_id, 'b');
+});
+
 test('only the adjacent chapter in the same book, content version, cast and role supplies a preference', t => {
   const { store, put } = fixture(t);
   put(anchor(2), 'b');

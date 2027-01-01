@@ -254,24 +254,64 @@ test('checks exact member order and weights, retaining edits on cancel and apply
   await screen.findByText('测试书');
   click('确认更新音色组路由');
   await screen.findByText('音色组已保存。');
-  expect(calls.adminUpdateVoiceGroup).toHaveBeenCalledExactlyOnceWith(group.id, expect.objectContaining({ members }));
+  expect(calls.adminUpdateVoiceGroup).toHaveBeenCalledExactlyOnceWith(group.id, expect.objectContaining({ members, same_voice: false }));
   expect(calls.adminTtsPreview).not.toHaveBeenCalled();
 });
 
-test('adds members in selection order, requires two for a new group and retains the explicit manual route', async () => {
+test.each([false, true])('creates an ordered group with a designated manual member and same_voice=%s', async (sameVoice) => {
   const { api, calls } = fixture();
   render(<AdminTtsGroups api={api} groupId='' creating />);
   type(await screen.findByRole('textbox', { name: '组名' }), '新组');
+  const sameVoiceCheckbox = screen.getByRole('checkbox', {
+    name: '组内音色一致', description: /同一声音的不同实例.*章内切换.*手动路由仍只使用指定成员/,
+  });
+  expect(sameVoiceCheckbox).toHaveProperty('checked', false);
   click('加入 清音1 · 合成一号');
   expect(button('保存音色组')).toHaveProperty('disabled', true);
   click('加入 清音0 · 合成一号');
   type(screen.getByRole('combobox', { name: '分组路由' }), 'manual');
   type(screen.getByRole('combobox', { name: '指定候选音色' }), 'v0');
+  if (sameVoice) fireEvent.click(sameVoiceCheckbox);
   click('保存音色组');
   await waitFor(() => expect(calls.adminCreateVoiceGroup).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
-    label: '新组', language: 'zh-CN', routing: 'manual', manual_voice_id: 'v0',
+    label: '新组', language: 'zh-CN', routing: 'manual', manual_voice_id: 'v0', same_voice: sameVoice,
     members: [{ voice_id: 'v1', weight: 1 }, { voice_id: 'v0', weight: 1 }],
   })));
+});
+
+test.each([undefined, true])('previews and confirms a same-voice change from %s, retaining the manual member', async (initialSameVoice) => {
+  const { api, calls, group } = fixture();
+  Object.assign(group, { same_voice: initialSameVoice, routing: 'manual', manual_voice_id: 'v1' });
+  const sameVoice = !initialSameVoice;
+  vi.mocked(api.adminUpdateVoiceGroup).mockImplementation(async (id, draft) => {
+    const saved = { id, ...draft };
+    calls.adminVoiceGroups.mockResolvedValue([saved]);
+    return saved;
+  });
+  const editor = <AdminTtsGroups api={api} groupId={group.id} creating={false} />;
+  const view = render(editor);
+  const sameVoiceCheckbox = await screen.findByRole('checkbox', { name: '组内音色一致' });
+  expect(sameVoiceCheckbox).toHaveProperty('checked', initialSameVoice ?? false);
+  fireEvent.click(sameVoiceCheckbox);
+  click('保存音色组');
+  await screen.findByText('测试书');
+  const routing = { same_voice: sameVoice, routing: 'manual', manual_voice_id: 'v1' };
+  const impactInput = expect.objectContaining({ kind: 'group', id: group.id, ...routing });
+  expect(calls.adminTtsImpact).toHaveBeenCalledExactlyOnceWith(impactInput);
+  expect(calls.adminUpdateVoiceGroup).not.toHaveBeenCalled();
+  click('取消');
+  expect(await screen.findByRole('checkbox', { name: '组内音色一致' })).toHaveProperty('checked', sameVoice);
+  expect(calls.adminUpdateVoiceGroup).not.toHaveBeenCalled();
+  click('保存音色组');
+  await screen.findByText('测试书');
+  expect(calls.adminTtsImpact).toHaveBeenLastCalledWith(impactInput);
+  click('确认更新音色组路由');
+  await screen.findByText('音色组已保存。');
+  expect(calls.adminUpdateVoiceGroup).toHaveBeenCalledExactlyOnceWith(group.id, expect.objectContaining(routing));
+  view.unmount();
+  render(editor);
+  expect(await screen.findByRole('checkbox', { name: '组内音色一致' })).toHaveProperty('checked', sameVoice);
+  expect(screen.getByRole('combobox', { name: '指定候选音色' })).toHaveProperty('value', 'v1');
 });
 
 test('creates a voice in the selected account and never sends a provider voice identifier on an unrelated edit', async () => {

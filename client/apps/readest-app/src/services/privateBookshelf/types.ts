@@ -278,8 +278,9 @@ export type TtsVoiceCreate = TtsVoiceConfigInput & { id: string; provider_voice_
 export type TtsVoiceGroupDraft = {
   label: string; language: string; gender: Voice['gender']; enabled: boolean; listed: boolean;
   routing: TtsRouting; members: { voice_id: string; weight: number }[]; manual_voice_id: string | null;
+  same_voice: boolean;
 };
-export type TtsVoiceGroup = TtsVoiceGroupDraft & { id: string };
+export type TtsVoiceGroup = Omit<TtsVoiceGroupDraft, 'same_voice'> & { id: string; same_voice?: boolean };
 
 export type TtsTag = {
   id: string;

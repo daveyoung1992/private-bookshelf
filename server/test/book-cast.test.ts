@@ -281,6 +281,34 @@ test('TTS impact compares the whole account and logical candidates against curre
   assert.equal(cast.getAdmin(book.id).published?.assignments[0].voice_id, same.id);
 });
 
+test('TTS impact previews same-voice changes on published and draft bindings without saving settings', async (t) => {
+  const f = fixture(t);
+  const { db, cast, settings, book, group, jobs } = f;
+  const analysis = f.publishAnalysis(await f.startJob());
+  const draft = f.input(analysis.id);
+  cast.saveDraft(book.id, draft, { publish: true });
+  cast.saveDraft(book.id, draft);
+  const preview = (same_voice: unknown) => previewAdminTtsImpact({ db, ttsSettings: settings, aiJobs: jobs },
+    { kind: 'group', id: group.id, same_voice });
+
+  for (const sameVoice of [true, false]) {
+    const impact = preview(sameVoice);
+    assert.equal(impact.reader_targets_hidden, 0);
+    assert.equal(impact.group_count, 1);
+    assert.deepEqual(impact.groups, [{ id: group.id, label: group.label, effect: 'routing_changed',
+      candidates_before: 2, candidates_after: 2, reader_visible_before: false, reader_visible_after: false }]);
+    assert.equal(impact.book_count, 1);
+    assert.deepEqual(impact.binding_counts, { published: 1, draft: 1 });
+    assert.deepEqual(impact.bindings.map(({ state, voice_id, effect }) => [state, voice_id, effect]), [
+      ['published', group.id, 'routing_changed'], ['draft', group.id, 'routing_changed'],
+    ]);
+    assert.equal(settings.listGroups().find(({ id }) => id === group.id)?.same_voice, !sameVoice);
+    settings.updateGroup(group.id, { same_voice: sameVoice });
+    assert.equal(preview(sameVoice).group_count, 0);
+  }
+  assert.throws(() => preview('true'), { status: 400 });
+});
+
 test('TTS impact resolves character names only for bindings on the current content and analysis', async t => {
   const f = fixture(t);
   const { db, cast, settings, book, group, jobs } = f;

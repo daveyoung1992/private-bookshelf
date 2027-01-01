@@ -1688,7 +1688,7 @@ export interface paths {
         put?: never;
         /**
          * 預覽音色設定變更的影響
-         * @description 需 admin 角色。以同一 SQLite 讀取快照試算停用帳戶、音色可見性或群組變更與刪除對候選、讀者目錄及已發布和草稿配音綁定的影響，不寫入設定、不派發合成。
+         * @description 需 admin 角色。以同一 SQLite 讀取快照試算停用帳戶、音色可見性或群組變更（含 same_voice）與刪除對候選、讀者目錄及已發布和草稿配音綁定的影響，不寫入設定、不派發合成。
          */
         post: operations["postAdminTtsImpact"];
         delete?: never;
@@ -4840,6 +4840,8 @@ export interface components {
             enabled?: boolean;
             /** @description 列入讀者目錄 */
             listed?: boolean;
+            /** @description 群組成員是同一聲音的不同實例。啟用時可在這些實例間章內切換，manual 路由仍只使用指定成員。 */
+            same_voice?: boolean;
             routing?: components["schemas"]["Routing"];
             /** @description 成員順序有意義，voice_id 不可重複，須參照已配置音色（更新可保留原有失去配置的成員） */
             members?: components["schemas"]["GroupMemberInput"][];
@@ -5091,13 +5093,15 @@ export interface components {
             routing: components["schemas"]["Routing"];
             members: (components["schemas"]["GroupMemberInput"] & unknown)[];
             manual_voice_id: string | null;
+            /** @description 群組成員是同一聲音的不同實例。啟用時可在這些實例間章內切換，manual 路由仍只使用指定成員。 */
+            same_voice: boolean;
         };
         GroupPatch: components["schemas"]["GroupRoutingFields"] & {
             label?: components["schemas"]["NonemptyText"];
             language?: components["schemas"]["NonemptyText"];
             gender?: components["schemas"]["Gender"];
         };
-        /** @description enabled/listed 預設 true，routing 預設 smart，members 預設空陣列，manual_voice_id 預設 null */
+        /** @description enabled/listed 預設 true，routing 預設 smart，members 預設空陣列，manual_voice_id 預設 null，same_voice 預設 false */
         CreateGroupInput: components["schemas"]["GroupPatch"] & unknown;
         /** @enum {string} */
         AttemptStatus: "pending" | "succeeded" | "rejected" | "uncertain";

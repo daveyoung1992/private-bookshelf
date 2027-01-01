@@ -145,7 +145,7 @@
     operationId: postAdminTtsImpact
     tags: [admin]
     summary: 預覽音色設定變更的影響
-    description: 需 admin 角色。以同一 SQLite 讀取快照試算停用帳戶、音色可見性或群組變更與刪除對候選、讀者目錄及已發布和草稿配音綁定的影響，不寫入設定、不派發合成。
+    description: 需 admin 角色。以同一 SQLite 讀取快照試算停用帳戶、音色可見性或群組變更（含 same_voice）與刪除對候選、讀者目錄及已發布和草稿配音綁定的影響，不寫入設定、不派發合成。
     requestBody:
       required: true
       content:
@@ -872,6 +872,9 @@ components:
       properties:
         enabled: { type: boolean }
         listed: { type: boolean, description: 列入讀者目錄 }
+        same_voice: &sameVoice
+          type: boolean
+          description: 群組成員是同一聲音的不同實例。啟用時可在這些實例間章內切換，manual 路由仍只使用指定成員。
         routing: { $ref: '#/components/schemas/Routing' }
         members:
           type: array
@@ -1235,10 +1238,10 @@ components:
             properties:
               manual_voice_id: { type: string }
               members: { minItems: 1 }
-      description: enabled/listed 預設 true，routing 預設 smart，members 預設空陣列，manual_voice_id 預設 null
+      description: enabled/listed 預設 true，routing 預設 smart，members 預設空陣列，manual_voice_id 預設 null，same_voice 預設 false
     Group:
       type: object
-      required: [id, label, language, gender, enabled, listed, routing, members, manual_voice_id]
+      required: [id, label, language, gender, enabled, listed, routing, members, manual_voice_id, same_voice]
       properties:
         id: { type: string, description: group:<uuid> }
         label: { type: string }
@@ -1254,6 +1257,7 @@ components:
               - $ref: '#/components/schemas/GroupMemberInput'
               - required: [weight]
         manual_voice_id: { type: [string, 'null'] }
+        same_voice: *sameVoice
     AttemptStatus:
       type: string
       enum: [pending, succeeded, rejected, uncertain]

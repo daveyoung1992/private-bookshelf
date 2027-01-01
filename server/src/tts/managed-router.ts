@@ -56,6 +56,8 @@ export type ManagedRoutingGroup = {
   enabled: boolean;
   listed: boolean;
   routing: ManagedRoutingStrategy;
+  /** Administrator-confirmed interchangeable instances of one voice. */
+  sameVoice?: boolean;
   members: readonly { voiceId: string; weight?: number }[];
   manualVoiceId?: string | null;
 };
@@ -90,6 +92,8 @@ export type ManagedSpeakRequest = Omit<SynthesisRequest, 'voice' | 'prepared'> &
   /** Synchronous store checks, including after a capacity wait. */
   checkSharedClip?: () => void;
   currentVoicePin?: () => string | undefined;
+  /** Do not dispatch under a different pin policy after waiting for capacity. */
+  expectedSameVoice?: boolean;
   /** Preview describes the source. Its monthly budget depends on the calling endpoint. */
   preview?: boolean;
   /** Set for personal usage only. Zero records usage without enforcing a cap. */
@@ -140,6 +144,7 @@ type Selection<Account extends ManagedRoutingAccount> = Candidate<Account> & {
   attemptId: string;
   groupId: string | null;
   fallback: boolean;
+  sameVoice: boolean;
   source: TtsAttemptSource;
   budget: TtsAttemptBudget;
   budgetKey: string | null;
@@ -383,6 +388,11 @@ export class ManagedTtsRouter<Account extends ManagedRoutingAccount = ManagedRou
     else withImmediateTransaction(db, bindLegacyHolds);
   }
 
+  isSameVoiceGroup(voiceId: string): boolean {
+    const group = this.#settings.getRoutingGroup(voiceId);
+    return !!group?.enabled && group.sameVoice === true;
+  }
+
   /** Commit-time recheck for cast-audio: the actual account must still be enabled, storage-allowed and granted this book. */
   canStore(bookId: string, accountId: string): boolean {
     const account = this.#settings.listRoutingAccounts().find((candidate) => candidate.id === accountId);
@@ -442,7 +452,7 @@ export class ManagedTtsRouter<Account extends ManagedRoutingAccount = ManagedRou
         // Only a proven not-sent failure is safe to send again: an uncertain or unknown-delivery
         // attempt may already have been charged, so resending it would double-bill. Uncertain
         // failures may still check inventory once in case another reader stocked the clip.
-        const uncertainResend = this.#options.retryUncertain === true && transient && candidate.fallback &&
+        const uncertainResend = !candidate.sameVoice && this.#options.retryUncertain === true && transient && candidate.fallback &&
           (failure.uncertain || failure.delivery === 'unknown') && !signal.aborted && sends < MAX_ATTEMPTS;
         const willResend = transient && failure.delivery === 'not_sent' && !failure.uncertain && !signal.aborted &&
           !candidate.fallback && sends < MAX_ATTEMPTS;
@@ -627,7 +637,7 @@ export class ManagedTtsRouter<Account extends ManagedRoutingAccount = ManagedRou
     if (!knownRejection && !routingRejection) return false;
     return withImmediateTransaction(this.#db, () => {
       const group = this.#settings.getRoutingGroup(request.voiceId);
-      if (!group?.enabled || group.routing === 'manual') return false;
+      if (!group?.enabled || group.sameVoice || group.routing === 'manual') return false;
       const now = this.#now();
       if (request.workKey) recoverTtsPlanWork(this.#db, now);
       else this.#quota.recoverExpired(now);
@@ -706,7 +716,7 @@ export class ManagedTtsRouter<Account extends ManagedRoutingAccount = ManagedRou
       request.checkSharedClip?.();
       request.beforeAttempt?.();
       request.signal?.throwIfAborted();
-      const pin = request.currentVoicePin?.();
+      const pin = !candidate.sameVoice && request.currentVoicePin?.();
       if (pin && pin !== candidate.voice.id) throw routingError('capacity');
       const current = this.#settings.listRoutingAccounts().find((account) => account.id === candidate.account.id);
       if (!current?.enabled) throw routingError('no_candidate');
@@ -718,7 +728,8 @@ export class ManagedTtsRouter<Account extends ManagedRoutingAccount = ManagedRou
       }
       if (candidate.groupId) {
         const group = this.#settings.getRoutingGroup(candidate.groupId);
-        if (!group?.enabled || !group.members.some(({ voiceId }) => voiceId === voice.id) ||
+        if (!group?.enabled || candidate.sameVoice !== (group.sameVoice === true) ||
+            !group.members.some(({ voiceId }) => voiceId === voice.id) ||
             (group.routing === 'manual' && group.manualVoiceId !== voice.id)) throw routingError('no_candidate');
       }
       if (request.bookId !== null && !this.#settings.canSendBook(request.bookId, current.id)) {
@@ -879,7 +890,10 @@ export class ManagedTtsRouter<Account extends ManagedRoutingAccount = ManagedRou
       if (request.keepVoice && request.preferredVoiceId) {
         members = members.filter(({ voiceId }) => voiceId === request.preferredVoiceId);
       }
-      const pin = request.currentVoicePin?.();
+      // A same-voice group still honors manual and explicit hard selections above.
+      const sameVoice = group?.sameVoice === true;
+      if (request.expectedSameVoice !== undefined && request.expectedSameVoice !== sameVoice) throw routingError('no_candidate');
+      const pin = !sameVoice && request.currentVoicePin?.();
       if (pin) members = members.filter(({ voiceId }) => voiceId === pin);
       if (request.excludedVoiceId) members = members.filter(({ voiceId }) => voiceId !== request.excludedVoiceId);
       const accounts = new Map(this.#settings.listRoutingAccounts().map((account) => [account.id, account]));
@@ -960,7 +974,7 @@ export class ManagedTtsRouter<Account extends ManagedRoutingAccount = ManagedRou
         if (!attempted.size && request.background && busy) throw routingError('capacity');
         return null;
       }
-      const preferred = candidates.find(({ voice }) => voice.id === request.preferredVoiceId);
+      const preferred = (!sameVoice || request.keepVoice) && candidates.find(({ voice }) => voice.id === request.preferredVoiceId);
       const { candidate, turn } = preferred ? { candidate: preferred, turn: undefined } : this.#choose(candidates, group, now);
       const attemptId = randomUUID();
       this.#quota.reserve({
@@ -972,7 +986,7 @@ export class ManagedTtsRouter<Account extends ManagedRoutingAccount = ManagedRou
       }, now);
       if (work) reserveTtsPlanWork(this.#db, work, attemptId, now);
       return {
-        ...candidate, attemptId, groupId: group?.id ?? null,
+        ...candidate, attemptId, groupId: group?.id ?? null, sameVoice,
         fallback: !!group && group.routing !== 'manual' && !pin && !request.keepVoice,
         source, budget, budgetKey, turn,
       };

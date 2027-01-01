@@ -84,7 +84,7 @@ export type SharedAudioRecord = Omit<SharedAudioKey, 'rate'> & {
   account_id: string | null;
   role_key?: string | null;
   inherited: boolean;
-  /** A regenerated character can share the narration role without changing its chapter voice pin. */
+  /** Same-voice instances and separately regenerated dialogue do not own a chapter member pin. */
   voice_independent?: true;
 };
 export type SharedAudioProvider = (typeof MANAGED_TTS_PROVIDERS)[number];
@@ -390,8 +390,10 @@ export class SharedAudio {
       const segmentColumns = new Set(db.prepare('PRAGMA table_info(shared_audio_segments)').all().map((column) => column.name));
       // Only actual synthesis writes a timestamp. Never date older clips by their migration time.
       if (!segmentColumns.has('generated_at')) db.exec('ALTER TABLE shared_audio_segments ADD COLUMN generated_at INTEGER');
-      if (!db.prepare('PRAGMA table_info(shared_audio_replacement_segments)').all().some(c => c.name === 'generated_at')) {
-        db.exec('ALTER TABLE shared_audio_replacement_segments ADD COLUMN generated_at INTEGER');
+      const stagedColumns = new Set(db.prepare('PRAGMA table_info(shared_audio_replacement_segments)').all().map(c => c.name));
+      if (!stagedColumns.has('generated_at')) db.exec('ALTER TABLE shared_audio_replacement_segments ADD COLUMN generated_at INTEGER');
+      if (!stagedColumns.has('voice_independent')) {
+        db.exec('ALTER TABLE shared_audio_replacement_segments ADD COLUMN voice_independent INTEGER NOT NULL DEFAULT 0');
       }
       if (!segmentColumns.has('role_key')) db.exec('ALTER TABLE shared_audio_segments ADD COLUMN role_key TEXT');
       if (!segmentColumns.has('inherited')) db.exec('ALTER TABLE shared_audio_segments ADD COLUMN inherited INTEGER NOT NULL DEFAULT 0');
@@ -1364,7 +1366,7 @@ export class SharedAudio {
 
   regenerationVoice(id: string, role: string): string | undefined {
     return this.#db.prepare(`SELECT actual_voice_id FROM shared_audio_replacement_segments
-      WHERE replacement_id = ? AND role_key = ? LIMIT 1`).get(id, role)?.actual_voice_id as string | undefined;
+      WHERE replacement_id = ? AND role_key = ? AND voice_independent = 0 LIMIT 1`).get(id, role)?.actual_voice_id as string | undefined;
   }
 
   #chapterKeySet(chapter: string, keys: readonly SharedAudioKey[]): Set<string> {
@@ -1441,21 +1443,23 @@ export class SharedAudio {
         if (!replacement || !this.#writable(key, chapterId(key)) || writer?.id !== reservation.id || writer.expires <= now) return null;
         const role = roleKey ?? replacement.role_key;
         if (replacement.role_key === REGENERATION_ROLE ? roleKey === undefined : role !== replacement.role_key) return null;
-        // Multiple accounts can serve the same provider voice.
-        const candidate = this.#db.prepare(`SELECT actual_voice_id, provider FROM shared_audio_replacement_segments
-          WHERE replacement_id = ? AND role_key = ? LIMIT 1`).get(id, role);
+        // Automatic role replacements still require a single verified substitute.
+        const independent = replacement.role_key === REGENERATION_ROLE && input.voiceIndependent === true;
+        const candidate = !independent && this.#db.prepare(`SELECT actual_voice_id, provider FROM shared_audio_replacement_segments
+          WHERE replacement_id = ? AND role_key = ? AND voice_independent = 0 LIMIT 1`).get(id, role);
         if (candidate && (candidate.actual_voice_id !== actualVoiceId || candidate.provider !== provider)) return null;
         const existing = this.#stagedSegment(id, segment);
         if (existing && this.#present(existing)) return record(key, existing);
         this.#commitAttempt(segmentId(key, `replacement:${id}`), input.attemptId, hash, now);
         if (!this.#writeObject(hash, audio.length, metadata, now, file)) throw STALE_WORK;
         this.#db.prepare(`INSERT INTO shared_audio_replacement_segments
-          (replacement_id, id, chapter_id, source, start, end, rate, hash, bytes, content_type, actual_voice_id, provider, account_id, role_key, generated_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          (replacement_id, id, chapter_id, source, start, end, rate, hash, bytes, content_type, actual_voice_id, provider, account_id, role_key, generated_at, voice_independent)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(replacement_id, id) DO UPDATE SET generated_at = excluded.generated_at, hash = excluded.hash, bytes = excluded.bytes,
-            content_type = excluded.content_type, account_id = excluded.account_id`)
+            content_type = excluded.content_type, account_id = excluded.account_id, actual_voice_id = excluded.actual_voice_id,
+            provider = excluded.provider, voice_independent = excluded.voice_independent`)
           .run(id, segment, replacement.chapter_id, key.source, key.start, key.end, SHARED_AUDIO_RATE,
-            hash, audio.length, input.contentType, actualVoiceId, provider, accountId ?? null, role, this.#now());
+            hash, audio.length, input.contentType, actualVoiceId, provider, accountId ?? null, role, this.#now(), Number(independent));
         this.#consumeReservation(reservation);
         this.#renewReplacement(id, this.#now());
         return record(key, this.#stagedSegment(id, segment)!);
@@ -1561,7 +1565,7 @@ export class SharedAudio {
       const pinned = new Set<string | null>();
       const manifest = this.#manifest(chapter, chapterKey);
       for (const row of staged) {
-        const ownPin = !preserveNarrationPin || row.role_key !== 'null';
+        const ownPin = !row.voice_independent && (!preserveNarrationPin || row.role_key !== 'null');
         insert.run(row.id, chapterKey, row.source, row.start, row.end, row.rate, row.hash, row.bytes, row.content_type,
           row.actual_voice_id, row.provider, row.account_id, row.role_key, Number(!ownPin), row.generated_at ?? null);
         this.#readyEntry(this.#entry({ ...chapter, ...row }, manifest), row, {});

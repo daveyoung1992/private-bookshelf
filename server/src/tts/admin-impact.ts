@@ -38,7 +38,7 @@ export type AdminTtsImpact = {
 };
 
 type Context = { db: DatabaseSync; ttsSettings: ManagedTtsSettings; aiJobs: Pick<AiJobs, 'getCastAnalysis'> };
-const GROUP_FIELDS = ['enabled', 'listed', 'routing', 'members', 'manual_voice_id'];
+const GROUP_FIELDS = ['enabled', 'listed', 'routing', 'members', 'manual_voice_id', 'same_voice'];
 
 function readOperation(body: unknown) {
   if (body && typeof body === 'object' && !Array.isArray(body)) {
@@ -71,7 +71,8 @@ function compareGroup(before: TtsGroupDto, after: TtsGroupDto | null, enabled: (
   const visibleAfter = readerVisible(after);
   const candidatesChanged = previous.length !== next.length || previous.some((member, index) =>
     member.voice_id !== next[index].voice_id || (after?.routing === 'weight' && member.weight !== next[index].weight));
-  const routingChanged = candidatesChanged || (previous.length > 0 && before.routing !== after?.routing);
+  const routingChanged = candidatesChanged || (previous.length > 0 &&
+    (before.routing !== after?.routing || before.same_voice !== after?.same_voice));
   const disabling = before.enabled && !after?.enabled;
   if (after && !disabling && !routingChanged && visibleBefore === visibleAfter) return null;
   const effect = next.length === 0 && (!after || disabling || routingChanged)

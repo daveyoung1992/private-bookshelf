@@ -263,7 +263,9 @@ export async function routeBookCast(ctx: Ctx, bookId: string, user: User, mode: 
   const affinity = JSON.stringify([user.id, bookId, result.cast_revision_id, playback_id, range.chapter_ordinal]);
   const role = part.voice_id === result.narration_voice_id ? null : part.character_id;
   const roleKey = JSON.stringify(role);
-  const previous = castPlayback.get(affinity, roleKey);
+  // Same-voice instances share the role even under hold or within one sentence.
+  const sameVoice = ttsRouter?.isSameVoiceGroup(part.voice_id) === true;
+  const previous = sameVoice ? undefined : castPlayback.get(affinity, roleKey);
   const origin=selected?.sentence_start??sentence_start;
   const sentence = range.source === 'heading' ? -origin - 1 : origin;
   const retainVoice = !!previous && (result.fallback === 'hold' ||
@@ -271,7 +273,7 @@ export async function routeBookCast(ctx: Ctx, bookId: string, user: User, mode: 
   const canUseVoice = (voice: string | null) => !retainVoice || previous?.voiceId === voice;
   const send = (audio: SynthesisResult, actualVoiceId: string | null, cacheHit: boolean) => {
     beforeAttempt();
-    if (actualVoiceId) castPlayback.put(affinity, roleKey, { voiceId: actualVoiceId, sentenceStart: sentence });
+    if (!sameVoice && actualVoiceId) castPlayback.put(affinity, roleKey, { voiceId: actualVoiceId, sentenceStart: sentence });
     res.setHeader('X-PBS-Audio-Rate', 'client');
     if (cacheHit) (availableOnly ? observeDelivery() : delivery)?.shared();
     res.setHeader('X-PBS-Audio-Source', cacheHit ? 'shared' : 'live');
@@ -308,7 +310,7 @@ export async function routeBookCast(ctx: Ctx, bookId: string, user: User, mode: 
   }
 
   if (!ttsRouter) throw new HttpError(503, 'managed TTS is not configured');
-  const pinned = result.cacheable === false ? undefined : sharedAudio.chapterVoice(storageKey, roleKey)?.actual_voice_id;
+  const pinned = sameVoice || result.cacheable === false ? undefined : sharedAudio.chapterVoice(storageKey, roleKey)?.actual_voice_id;
   const request = {
     ...liveRequest(), castAssigned: true,
     ...(part.character_id && { castTarget: { publicationId: result.requirementId ?? token.cast_revision_id, characterId: part.character_id } }),

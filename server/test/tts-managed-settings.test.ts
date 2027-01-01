@@ -303,7 +303,9 @@ test("SQLite persists account toggles, voice overrides and ordered group CRUD ac
       assert.equal(group.routing, "smart");
       assert.equal(group.enabled, true);
       assert.equal(group.listed, true);
+      assert.equal(group.same_voice, false);
       assert.deepEqual(group.members, [{ voice_id: azureVoice.id, weight: 2.5 }, { voice_id: qwenVoice.id, weight: 1 }]);
+      assert.equal(settings.updateGroup(groupId, { same_voice: true }).same_voice, true);
       settings.updateAccount(azure.id, { enabled: false });
       settings.setVoiceVisibility(mockVoice.id, { visibility: "group" });
     }
@@ -312,11 +314,15 @@ test("SQLite persists account toggles, voice overrides and ordered group CRUD ac
       const settings = new ManagedTtsSettings(db, env());
       assert.equal(settings.accounts().find(({ id }) => id === azure.id)?.enabled, false);
       assert.equal(settings.accounts().find(({ id }) => id === mock.id)?.voices[0].visibility, "group");
-      assert.deepEqual(settings.listGroups().map(({ id }) => id), [groupId]);
+      assert.deepEqual(settings.listGroups().map(({ id, same_voice }) => [id, same_voice]), [[groupId, true]]);
+      assert.equal(settings.getRoutingGroup(groupId)?.sameVoice, true);
       const updated = settings.updateGroup(groupId, { routing: "order", members: [...groupInput.members].reverse(), listed: false });
       assert.equal(updated.label, groupInput.label);
       assert.deepEqual(updated.members.map(({ voice_id }) => voice_id), [qwenVoice.id, azureVoice.id]);
       assert.equal(updated.listed, false);
+      assert.equal(updated.same_voice, true);
+      assert.equal(settings.updateGroup(groupId, { same_voice: false }).same_voice, false);
+      assert.equal(settings.getRoutingGroup(groupId)?.sameVoice, false);
       assert.equal(settings.resolveTarget(groupId), null);
       assert.ok(settings.resolveTarget(groupId, { admin: true }));
       assert.ok(settings.publicVoices().every(({ id }) => id !== groupId));
@@ -330,6 +336,39 @@ test("SQLite persists account toggles, voice overrides and ordered group CRUD ac
   } finally {
     rmSync(temp, { force: true, recursive: true });
   }
+});
+
+test("startup adds same_voice to legacy groups with only database-configured accounts", () => {
+  using db = new DatabaseSync(":memory:");
+  const store = new ProviderConfigStore(db, ":memory:");
+  const settings = new ManagedTtsSettings(db, {}, store);
+  settings.createAccount({ id: mock.id, label: mock.label, provider: mock.provider, local: mock.local });
+  settings.createVoice(mock.id, mockVoice);
+  const group = settings.createGroup({ ...groupInput, members: [{ voice_id: mockVoice.id, weight: 2 }] });
+  db.exec("ALTER TABLE managed_tts_groups DROP COLUMN same_voice");
+
+  const upgraded = new ManagedTtsSettings(db, {}, store);
+  assert.deepEqual(upgraded.listGroups(), [group]);
+  assert.equal(upgraded.getRoutingGroup(group.id)?.sameVoice, false);
+  assert.equal(upgraded.updateGroup(group.id, { same_voice: true }).same_voice, true);
+  assert.equal(new ManagedTtsSettings(db, {}, store).getRoutingGroup(group.id)?.sameVoice, true);
+});
+
+test("group members can share a provider voice ID across accounts with distinct internal voice IDs", () => {
+  using db = new DatabaseSync(":memory:");
+  const backupId = "cloud-backup";
+  const backupVoice = { ...azureVoice, id: "azure-backup-voice" };
+  const settings = new ManagedTtsSettings(db, env([azure, { ...azure, id: backupId, region: "westus", voices: [] }]));
+  settings.createVoice(backupId, backupVoice);
+  const group = settings.createGroup({ ...groupInput, same_voice: true,
+    members: [{ voice_id: azureVoice.id }, { voice_id: backupVoice.id }] });
+  assert.equal(group.same_voice, true);
+  assert.equal(settings.getRoutingGroup(group.id)?.sameVoice, true);
+  assert.deepEqual(settings.resolveTarget(group.id)?.candidates.map(({ account, voice }) =>
+    [account.id, voice.id, voice.providerVoiceId]), [
+    [azure.id, azureVoice.id, azureVoice.provider_voice_id],
+    [backupId, backupVoice.id, azureVoice.provider_voice_id],
+  ]);
 });
 
 test("durable TTS accounts activate an already-created router and preserve cast voice IDs", async () => {
@@ -452,6 +491,10 @@ test("group routing exposes eligible members and advertises their common formats
   setupBooks(db);
   const settings = new ManagedTtsSettings(db, env());
   const group = settings.createGroup(groupInput);
+  for (const same_voice of ["true", 0, 1, null, undefined, [], {}]) {
+    assert.throws(() => settings.createGroup({ ...groupInput, same_voice }), { status: 400, message: "same_voice must be a boolean" });
+    assert.throws(() => settings.updateGroup(group.id, { same_voice }), { status: 400, message: "same_voice must be a boolean" });
+  }
   for (const patch of [{ routing: "different" }, { routing: "manual" }, { listed: "false" },
     { members: [{ voice_id: azureVoice.id }, { voice_id: azureVoice.id }] },
     { members: [{ voice_id: azureVoice.id, weight: Infinity }] }, { members: [{ voice_id: azureVoice.id, weight: 0 }] },
@@ -501,7 +544,7 @@ test("router projections use live visibility and stable, destination-scoped conn
   assert.equal(settings.getRoutingVoice(azureVoice.id)?.visibility, "standalone");
   const group = settings.createGroup({ ...groupInput, routing: "manual", manual_voice_id: qwenVoice.id });
   assert.deepEqual(settings.getRoutingGroup(group.id), {
-    id: group.id, enabled: true, listed: true, routing: "manual", manualVoiceId: qwenVoice.id,
+    id: group.id, enabled: true, listed: true, routing: "manual", manualVoiceId: qwenVoice.id, sameVoice: false,
     members: [{ voiceId: azureVoice.id, weight: 2.5 }, { voiceId: qwenVoice.id, weight: 1 }],
   });
   settings.setVoiceVisibility(qwenVoice.id, { visibility: "off" });

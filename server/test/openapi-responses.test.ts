@@ -25,6 +25,24 @@ test('reader and administrator JSON responses match the published schemas', asyn
       checkJson('POST', path, await response.json(), status);
     });
   }
+  await t.test('POST /api/admin/tts/impact accepts a same-voice-only group patch', async () => {
+    const created = await app.request('/api/admin/tts/groups', auth(token, jsonBody({
+      label: '示例音色組', language: 'zh-CN', gender: 'neutral', routing: 'manual', manual_voice_id: 'test-voice',
+      members: [{ voice_id: 'test-voice' }, { voice_id: 'zh-neutral-1' }],
+    })));
+    assert.equal(created.status, 201);
+    const { group } = await created.json();
+    const path = '/api/admin/tts/impact';
+    const input = { kind: 'group', id: group.id, same_voice: true };
+    checkJson('POST', path, input);
+    const response = await app.request(path, auth(token, jsonBody(input)));
+    assert.equal(response.status, 200);
+    const result = await response.json();
+    checkJson('POST', path, result, 200);
+    assert.equal(result.group_count, 1);
+    assert.deepEqual(result.groups.map(({ effect, candidates_before, candidates_after }) =>
+      [effect, candidates_before, candidates_after]), [['routing_changed', 1, 1]]);
+  });
   // Keep this list explicit: provider probes and refreshes must not run in CI.
   const paths = [
     '/api/capabilities', '/api/books', '/api/books/{bookId}', '/api/books/{bookId}/chapters',

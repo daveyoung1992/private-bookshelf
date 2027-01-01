@@ -130,10 +130,10 @@ stream 回 `200`，`Content-Type: application/octet-stream`、`X-PBS-Audio-Forma
 | --- | --- | --- |
 | `account` | `enabled` boolean | 帳戶啟停 |
 | `voice` | `visibility`（`public` / `group` / `off`） | 音色可見性 |
-| `group` | 至少一項 `enabled`、`listed`、`routing`、`members`、`manual_voice_id` | 群組路由變更，欄位與群組更新相同 |
+| `group` | 至少一項 `enabled`、`listed`、`routing`、`members`、`manual_voice_id`、`same_voice` | 群組路由變更，欄位與群組更新相同 |
 | `group` | `delete: true` | 刪除群組 |
 
-`delete` 不能與其他變更欄位並用。群組試算依目前群組合併設定後校驗，不能在此改標籤、語言、性別。請求如 `{"kind":"account","id":"demo-account","enabled":false}`。
+`delete` 不能與其他變更欄位並用。群組試算依目前群組合併設定後校驗，不能在此改標籤、語言、性別。已有可用候選的群組只變更 `same_voice` 時，群組及其配音綁定會標記為 `routing_changed`，候選數維持原值。請求如 `{"kind":"group","id":"group:demo","same_voice":true}`。
 
 `200` 回應包含以下欄位。
 

@@ -382,7 +382,7 @@
     "activation": "Managed TTS is enabled by adding an account in the admin console or by supplying the deployment catalog. An unconfigured managed catalog preserves the single-provider API.",
     "accounts": "GET /api/admin/tts/accounts, PUT /api/admin/tts/accounts/{id}, PUT /api/admin/tts/voices/{id}",
     "configuration": "POST /api/admin/tts/accounts, GET|PUT /api/admin/tts/accounts/{id}/config, POST /api/admin/tts/accounts/{id}/voices and PUT /api/admin/tts/accounts/{id}/voices/{voice}/config. API credentials, Qwen URLs and original provider voice IDs are write-only.",
-    "groups": "GET|POST /api/admin/tts/groups, PUT|DELETE /api/admin/tts/groups/{id}",
+    "groups": "GET|POST /api/admin/tts/groups, PUT|DELETE /api/admin/tts/groups/{id}. The admin group object includes the boolean same_voice. Creation defaults to false and updates preserve the current value when omitted. Enable it only for groups whose members are instances of the same voice, allowing switching between those instances within a chapter. Manual routing still uses only the designated member.",
     "tags": {
       "adminOnly": true,
       "read": "GET /api/admin/tts/tags?kind=&id=&book_id=&analysis_revision_id=",

@@ -10,6 +10,7 @@ import { AudioFlights } from '../src/tts/audio-flights.ts';
 import { CastAudio } from '../src/tts/cast-audio.ts';
 import { ManagedTtsRouter, type ManagedSpeakRequest } from '../src/tts/managed-router.ts';
 import { auth, jsonBody, startTestServer } from './helpers.ts';
+import { firstSentence, heading, playbackFixture, secondSentence } from './playback-fixture.ts';
 
 const passField = ['pass', 'word'].join('');
 const adminKey = ['PBS_ADMIN', passField.toUpperCase()].join('_');
@@ -52,6 +53,38 @@ test('leaving one shared playback does not cancel synthesis for the other reader
   await stops;
   assert.equal((await listening).audio.toString(), 'sample');
   assert.equal(calls, 1);
+});
+
+test('reader hold follows the same-voice group across instances and serves every recorded clip from inventory', async t => {
+  const { app, admin, reader, book, bookPath, send, calls, speakers } = await playbackFixture(t, { coldStart: true, browser: true });
+  const { group } = await object(await send('/api/admin/tts/groups', admin, {
+    label: 'Replicas', language: 'zh-CN', gender: 'neutral', routing: 'rotate', listed: false, same_voice: true,
+    members: [{ voice_id: 'narrator' }, { voice_id: 'character' }],
+  }), 201);
+  const data = app.bookCast.getAdmin(book.id);
+  const cast = app.bookCast.saveDraft(book.id, {
+    content_version: 1, analysis_revision_id: data.analysis_revision_id!, narration_voice_id: group.id, fallback: 'hold',
+    assignments: data.characters.map(({ id }) => ({ character_id: id, voice_id: group.id })),
+  }, { publish: true });
+  const playback_id = randomUUID();
+  const play = async (text: string, source: string) => {
+    const start = text === secondSentence ? firstSentence.length : 0;
+    const response = await send(`${bookPath}/book-cast/speak`, reader, {
+      chapter_ordinal: 1, source: text === heading ? 'heading' : 'text', start, end: start + text.length,
+      content_version: 1, cast_revision_id: cast.cast_revision_id, playback_id, sentence_start: start, rate: 1,
+    });
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('x-pbs-audio-source'), source);
+    return Buffer.from(await response.arrayBuffer());
+  };
+  const first = await play(heading, 'live');
+  const second = await play(secondSentence, 'live');
+  assert.deepEqual([speakers.get(heading), speakers.get(secondSentence)], ['fixture', 'fixture-character']);
+  assert.deepEqual(await play(heading, 'shared'), first);
+  assert.deepEqual(await play(secondSentence, 'shared'), second);
+  assert.deepEqual(calls, [heading, secondSentence]);
+  assert.deepEqual(app.db.prepare('SELECT actual_voice_id FROM tts_manifest_entries WHERE state = ? ORDER BY position')
+    .all('ready').map(row => row.actual_voice_id), ['narrator', 'character']);
 });
 
 test('two readers share a missing segment, cached audio survives disabled suppliers, and book ACL is rechecked', { timeout: 10_000 }, async (t) => {

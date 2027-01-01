@@ -4,7 +4,8 @@ export type AdminTtsImpactInput =
   | { kind: 'account'; id: string; enabled: boolean }
   | { kind: 'voice'; id: string; visibility: TtsVisibility }
   | { kind: 'group'; id: string; delete: true }
-  | ({ kind: 'group'; id: string } & Partial<Pick<TtsVoiceGroupDraft, 'enabled' | 'listed' | 'routing' | 'members' | 'manual_voice_id'>>);
+  | ({ kind: 'group'; id: string } & Partial<Pick<TtsVoiceGroupDraft,
+    'enabled' | 'listed' | 'routing' | 'members' | 'manual_voice_id' | 'same_voice'>>);
 
 export type AdminTtsImpactEffect = 'unavailable' | 'already_unavailable' | 'routing_changed' | 'routing_unchanged';
 
