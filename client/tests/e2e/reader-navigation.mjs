@@ -159,14 +159,19 @@ async function check(width, path) {
       await role('link', book.title).tap();
       await page.waitForFunction(() => document.querySelector('foliate-view')?.lastLocation?.cfi);
       await tools.waitFor({ state: 'attached' });
+      const toolsVisible = (timeout = 1500) => page.waitForFunction(() => {
+        const bar = document.querySelector('.pbs-reading-tools');
+        return bar && !bar.closest('[inert]') && bar.getBoundingClientRect().bottom <= innerHeight + 1;
+      }, undefined, { timeout }).then(() => true, () => false);
       for (let attempt = 0; attempt < 3; attempt++) {
-        if (await page.waitForFunction(() => {
-          const bar = document.querySelector('.pbs-reading-tools');
-          return bar && !bar.closest('[inert]') && bar.getBoundingClientRect().bottom <= innerHeight + 1;
-        }, undefined, { timeout: 800 }).catch(() => false)) break;
+        if (await toolsVisible(attempt === 0 ? 800 : 1500)) break;
         if (process.env.PBS_E2E_ENGINE === 'webkit') await page.mouse.click(width / 2, height / 2);
         else await page.touchscreen.tap(width / 2, height / 2);
       }
+      await page.waitForFunction(() => {
+        const bar = document.querySelector('.pbs-reading-tools');
+        return bar && !bar.closest('[inert]') && bar.getBoundingClientRect().bottom <= innerHeight + 1;
+      });
       await checkHit(tool('toc'), false);
       const position = await current();
       for (const [id, panel, close, following] of [
