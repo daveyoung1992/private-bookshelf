@@ -245,8 +245,17 @@
 }
 :global(body):has(.palette) :global(.pbs-tts-surface .pbs-sheet-cover) {
   width: clamp(96px, min(46vw, 23dvh), 168px);
+  aspect-ratio: 5 / 7;
+  min-height: 64px;
+  flex-shrink: 1;
+  container-type: size;
+  display: grid;
+  place-items: center;
 }
 :global(body):has(.palette) :global(.pbs-tts-surface .pbs-sheet-cover > span) {
+  /* Fit the artwork and its shadow to the available space without cropping. */
+  width: min(100cqw, calc(100cqh * var(--cover-ratio, 5 / 7)));
+  aspect-ratio: var(--cover-ratio, 5 / 7);
   border-radius: 14px;
 }
 :global(body):has(.palette) :global(.pbs-tts-surface .pbs-player-main h2) {
@@ -282,10 +291,19 @@
 }
 @media (max-width: 639px) {
   :global(body):has(.palette) :global(.modal-box.pbs-tts-surface:has(.pbs-player-main)) {
+    /* The sheet already starts below the notch, including in standalone mode. */
+    padding-top: 0 !important;
     height: calc(100% - max(24px, env(safe-area-inset-top))) !important;
     top: auto;
     bottom: 0;
     border-radius: 28px 28px 0 0;
+  }
+  :global(body):has(.palette) :global(.pbs-tts-surface:has(.pbs-player-main) .dialog-header) {
+    padding-top: 0;
+  }
+  :global(body):has(.palette) :global(.pbs-tts-surface .pbs-player-main) {
+    gap: 8px;
+    padding-block: 6px;
   }
 }
 @media (max-height: 800px) {

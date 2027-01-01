@@ -281,9 +281,29 @@ test('Reader plays a partial native WAV, seeks, and advances without synthesis',
     await dock.waitFor();
     const probeStatus = await page.evaluate(async url => (await fetch(url, { headers: { Range: 'bytes=0-1' } })).status, mediaUrl);
     assert.equal(probeStatus, 206, 'the original document retains its media grant on the shelf');
+    const desktop = page.viewportSize();
+    const device = await context.newCDPSession(page);
+    await page.setViewportSize({ width: 402, height: 874 });
+    await device.send('Emulation.setSafeAreaInsetsOverride', { insets: { top: 62, bottom: 34 } });
     await dock.getByRole('button', { name: /展开播放器/ }).click();
     const sheet = page.getByRole('dialog', { name: 'Read Aloud' });
     await sheet.getByText('整章播放', { exact: true }).waitFor();
+    stage = 'checking the mobile player with a notch and a 2:3 cover';
+    await sheet.locator('.pbs-sheet-cover img').evaluate(img => img.decode());
+    await page.waitForFunction(() => {
+      const main = document.querySelector('.pbs-player-main');
+      const picture = main.querySelector('.pbs-sheet-cover img');
+      const frame = picture.parentElement.getBoundingClientRect();
+      const bounds = main.getBoundingClientRect();
+      const panel = main.closest('.pbs-tts-surface').getBoundingClientRect();
+      const voice = main.querySelector('[data-pbs-voice]').getBoundingClientRect();
+      return Math.abs(panel.top - 62) < 1 && bounds.top - panel.top < 85 && main.scrollTop === 0
+        && frame.top >= bounds.top && frame.height > 100 && voice.bottom <= bounds.bottom + 1
+        && Math.abs(frame.width - frame.height * picture.naturalWidth / picture.naturalHeight) < 1;
+    }, null, { timeout: 3000 });
+    await device.send('Emulation.setSafeAreaInsetsOverride', { insets: {} });
+    await device.detach();
+    await page.setViewportSize(desktop);
     const slider = sheet.getByRole('slider', { name: 'Chapter progress' });
     await page.waitForFunction((duration) => {
       const input = document.querySelector('input.tts-scrubber');

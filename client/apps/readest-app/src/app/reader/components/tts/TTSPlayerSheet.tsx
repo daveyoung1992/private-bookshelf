@@ -291,26 +291,11 @@ const TTSPlayerSheet = ({
     } else if (view === 'main' && restoreVoiceFocus.current) {
       restoreVoiceFocus.current = false;
       voiceButton.current?.focus({ preventScroll: true });
+      voiceButton.current?.scrollIntoView?.({ block: 'nearest' });
     } else if (view === 'main' && (previous === 'speed' || previous === 'timer')) {
       (previous === 'speed' ? speedButton : timerButton).current?.focus({ preventScroll: true });
     }
   }, [isOpen, isPrivateMode, view]);
-
-  useEffect(() => {
-    if (!isOpen || !isPrivateMode || view !== 'main') return;
-    const button = voiceButton.current;
-    const scroller = button?.parentElement;
-    if (!button || !scroller) return;
-    const reveal = () => {
-      const bottom = button.getBoundingClientRect().bottom - scroller.getBoundingClientRect().bottom;
-      if (bottom > 0) scroller.scrollTop += Math.ceil(bottom);
-    };
-    reveal();
-    const observer = new ResizeObserver(reveal);
-    observer.observe(scroller);
-    observer.observe(button);
-    return () => observer.disconnect();
-  }, [isOpen, isPrivateMode, view, controllerReady, hasTimeline, chapterRemainingSec === null]);
 
   const handleSelectRate = (value: number) => {
     setRate(value);
@@ -487,8 +472,8 @@ const TTSPlayerSheet = ({
         ) : undefined}>
           {isPrivateMode && isOpen && (
             <CoverButton aria-label='从封面回到原文' disabled={!controllerReady}
-              onClick={() => read()} className='pbs-sheet-cover mt-auto w-[clamp(7rem,min(52vw,27dvh),13rem)] shrink-0 [&>span]:!w-full [&>span]:shadow-lg'>
-              <ShelfBookCover bookId={entry?.bookId ?? bookHash} title={book?.title} loadCover={entry?.loadCover} />
+              onClick={() => read()} className='pbs-sheet-cover mt-auto w-[clamp(7rem,min(52vw,27dvh),13rem)] [&>span]:shadow-lg'>
+              <ShelfBookCover naturalRatio bookId={entry?.bookId ?? bookHash} title={book?.title} loadCover={entry?.loadCover} />
             </CoverButton>
           )}
           {privateMain && (
