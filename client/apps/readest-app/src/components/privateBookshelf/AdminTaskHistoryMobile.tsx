@@ -129,7 +129,7 @@ export function AdminTaskHistoryMobile({ entry, position, load, query, render, e
       const aligned = Math.abs(element.scrollTop - top) < 1;
       if (!aligned) element.scrollTo({ top, behavior: 'instant' });
       stable = aligned && node ? stable + 1 : 0;
-      if (++attempts < 8 && stable < 2) {
+      if (++attempts < 30 && stable < 2) {
         frame = requestAnimationFrame(align);
         return;
       }

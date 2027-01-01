@@ -119,6 +119,7 @@ try {
   await button('更多播放操作').click();
   await reader.getByRole('menuitem', { name: '停止朗读' }).click();
   await awaitCancellation(attempts[1]);
+  await reader.getByTestId('global-player').waitFor({ state: 'hidden' });
   await start();
   await reader.getByTitle('Go to Library', { exact: true }).press('Enter');
   await reader.getByRole('link', { name: secondTitle, exact: true }).click();
