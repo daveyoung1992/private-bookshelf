@@ -123,7 +123,19 @@ try {
     await page.waitForFunction(({ index, top }) => {
       const link = document.querySelector('main li[data-index="' + index + '"] a');
       return link && Math.abs(link.getBoundingClientRect().top - top) < 4;
-    }, { index, top }, { timeout: 15000 });
+    }, { index, top }, { timeout: 15000 }).catch(async error => {
+      const state = await page.evaluate(idx => {
+        const m = document.querySelector('main');
+        const link = document.querySelector('main li[data-index="' + idx + '"] a');
+        const items = [...document.querySelectorAll('main li[data-index]')].map(e => Number(e.dataset.index));
+        return {
+          url: location.href, scrollTop: m?.scrollTop, scrollHeight: m?.scrollHeight, clientHeight: m?.clientHeight,
+          mainTop: m?.getBoundingClientRect().top ?? null, linkTop: link?.getBoundingClientRect().top ?? null,
+          items: [items[0], items.at(-1), items.length],
+        };
+      }, index);
+      throw new Error(`restore position timed out (batch=${batch}, index=${index}, expectedTop=${top}, reads=${JSON.stringify(reads)}): ${JSON.stringify(state)}`, { cause: error });
+    });
     assert.equal(await status.inputValue(), 'failed');
   }
   await page.setViewportSize({ width: 320, height: 568 });
