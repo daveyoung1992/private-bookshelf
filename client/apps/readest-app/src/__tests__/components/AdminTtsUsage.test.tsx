@@ -59,18 +59,20 @@ afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals(); window
 
 function mobileTail() {
   vi.stubGlobal('matchMedia', () => ({ matches: true }));
-  let intersect: (() => void) | undefined;
+  const listeners = new Set<() => void>();
   vi.stubGlobal('IntersectionObserver', class {
+    #notify: () => void;
     constructor(callback: (entries: { isIntersecting: boolean }[]) => void) {
-      intersect = () => callback([{ isIntersecting: true }]);
+      this.#notify = () => callback([{ isIntersecting: true }]);
     }
-    observe() {}
-    disconnect() { intersect = undefined; }
+    observe() { listeners.add(this.#notify); }
+    disconnect() { listeners.delete(this.#notify); }
   });
   return () => act(() => {
-    const notify = intersect;
-    notify?.();
-    notify?.();
+    for (const notify of Array.from(listeners)) {
+      notify();
+      notify();
+    }
   });
 }
 
@@ -83,6 +85,7 @@ test('mobile appends three TTS pages after AI ends, deduplicates by source and r
   const calls = vi.fn(async (_query: URLSearchParams) => ({ calls: [analysis], summary, next_cursor: null }));
   const methods = setup('#tts-usage/calls', analysis, { ...attempt, id: analysis.id }, { adminAiUsageCalls: calls });
   await screen.findByText('共 8 次调用');
+  await link('青川 · 结果未知');
   expect(screen.queryByText('下一页')).toBeNull();
   methods.adminTtsUsage.mockResolvedValueOnce({ accounts: [], attempts: [
     { ...attempt, id: analysis.id }, { ...attempt, id: 'middle', voice_id: '第二批' },

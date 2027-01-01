@@ -96,8 +96,22 @@ try {
     await row(index).waitFor();
     assert.equal(await main.getByText('下一页', { exact: true }).count(), 0);
     await page.setViewportSize({ width: 390, height: 844 });
+    await row(index).waitFor();
     await row(index).evaluate(el => el.scrollIntoView({ block: 'center' }));
-    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    await page.evaluate(n => new Promise(resolve => {
+      let stable = 0;
+      let last = Number.NaN;
+      let frames = 0;
+      const tick = () => {
+        const el = document.querySelector('main li[data-index="' + n + '"] a');
+        const y = el ? el.getBoundingClientRect().top : Number.NaN;
+        stable = Number.isFinite(y) && Math.abs(y - last) < 0.5 ? stable + 1 : 0;
+        last = y;
+        if (stable >= 3 || ++frames >= 30) resolve();
+        else requestAnimationFrame(tick);
+      };
+      requestAnimationFrame(tick);
+    }), index);
     const top = (await row(index).boundingBox()).y;
     if (batch === 2) assert.equal(await page.evaluate(() => history.length), entries);
     await row(index).click();
@@ -109,7 +123,7 @@ try {
     await page.waitForFunction(({ index, top }) => {
       const link = document.querySelector('main li[data-index="' + index + '"] a');
       return link && Math.abs(link.getBoundingClientRect().top - top) < 4;
-    }, { index, top });
+    }, { index, top }, { timeout: 15000 });
     assert.equal(await status.inputValue(), 'failed');
   }
   await page.setViewportSize({ width: 320, height: 568 });
