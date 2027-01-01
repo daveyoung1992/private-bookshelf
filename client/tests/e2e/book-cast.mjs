@@ -219,9 +219,10 @@ try {
   await save('小秋', '清亮女声');
 
   await admin.setViewportSize({ width: 390, height: 844 });
-  const swapHandle = await castRow.getByRole('button', { name: '为林舟换声', exact: true }).elementHandle();
-  assert.ok(swapHandle);
-  await admin.waitForFunction((button) => button.offsetWidth >= 44, swapHandle);
+  await admin.waitForFunction(() => {
+    const button = document.querySelector('button[aria-label="为林舟换声"]');
+    return button instanceof HTMLElement && button.offsetWidth >= 44;
+  });
   const castSnapshot = () => db.prepare('SELECT * FROM book_cast_revisions ORDER BY id').all();
   const beforeCancel = castSnapshot();
   await selectVoice('小秋', '温和旁白');

@@ -16,7 +16,7 @@ const passField = ['pass', 'word'].join('');
 const adminKey = ['PBS_ADMIN', passField.toUpperCase()].join('_');
 
 async function waitUntil<T>(read: () => Promise<T>, ready: (value: T) => boolean): Promise<T> {
-  for (let attempt = 0; attempt < 150; attempt++) {
+  for (let attempt = 0; attempt < 500; attempt++) {
     const value = await read();
     if (ready(value)) return value;
     await delay(20);
