@@ -165,8 +165,12 @@ async function check(width, path) {
       }, undefined, { timeout }).then(() => true, () => false);
       for (let attempt = 0; attempt < 3; attempt++) {
         if (await toolsVisible(attempt === 0 ? 800 : 1500)) break;
-        if (process.env.PBS_E2E_ENGINE === 'webkit') await page.mouse.click(width / 2, height / 2);
-        else await page.touchscreen.tap(width / 2, height / 2);
+        if (process.env.PBS_E2E_ENGINE === 'webkit') {
+          if (attempt === 0) await page.mouse.click(width / 2, height / 2);
+          else await page.locator('.sectioninfo').first().click({ force: true });
+        } else {
+          await page.touchscreen.tap(width / 2, height / 2);
+        }
       }
       await page.waitForFunction(() => {
         const bar = document.querySelector('.pbs-reading-tools');

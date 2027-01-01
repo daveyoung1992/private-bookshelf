@@ -18,12 +18,20 @@ const attempts = Array.from({ length: 3 }, () => ({
   canceled: Promise.withResolvers(), disconnect: Promise.withResolvers(), finished: false,
 }));
 const allowEof = Promise.withResolvers();
-const pcm = buildSineWav({ sampleRate: 24_000, durationMs: 650, frequencyHz: 440 }).subarray(44);
+const wav = buildSineWav({ sampleRate: 24_000, durationMs: 650, frequencyHz: 440 });
+const pcm = wav.subarray(44);
 const upstreamCalls = [];
+const streamCalls = [];
 const upstream = createServer(async (request, response) => {
   for await (const _ of request) { /* consume test request */ }
-  const attempt = attempts[upstreamCalls.length];
-  upstreamCalls.push(request.headers['x-microsoft-outputformat']);
+  const format = request.headers['x-microsoft-outputformat'];
+  upstreamCalls.push(format);
+  if (format === 'riff-24khz-16bit-mono-pcm') {
+    response.writeHead(200, { 'content-type': 'audio/wav' });
+    return response.end(wav);
+  }
+  const attempt = attempts[streamCalls.length];
+  streamCalls.push(format);
   if (!attempt) return response.writeHead(500).end();
   response.on('close', () => { if (!response.writableEnded) attempt.canceled.resolve(); });
   response.once('finish', () => { attempt.finished = true; });
@@ -132,7 +140,8 @@ try {
   await reader.getByRole('menuitem', { name: '停止朗读' }).click();
   await awaitCancellation(attempts[2]);
   allowEof.resolve();
-  assert.deepEqual(upstreamCalls, Array(3).fill('raw-24khz-16bit-mono-pcm'));
+  assert.deepEqual(streamCalls, Array(3).fill('raw-24khz-16bit-mono-pcm'));
+  assert.ok(upstreamCalls.every((format) => format === 'raw-24khz-16bit-mono-pcm' || format === 'riff-24khz-16bit-mono-pcm'));
   console.log('[native-tts] PASS: early output, same-sentence restart after disconnect, keep stream across book browsing, cancel on explicit stop');
 } finally {
   allowEof.resolve();
