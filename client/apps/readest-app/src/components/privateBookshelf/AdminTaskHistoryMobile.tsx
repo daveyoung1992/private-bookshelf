@@ -112,8 +112,11 @@ export function AdminTaskHistoryMobile({ entry, position, load, query, render, e
     let frame = 0;
     let attempts = 0;
     let stable = 0;
+    let lastHeight = -1;
+    let observer: ResizeObserver | undefined;
     const finish = () => {
       cancelAnimationFrame(frame);
+      observer?.disconnect();
       pending.current = undefined;
       setRestoring(false);
     };
@@ -128,18 +131,29 @@ export function AdminTaskHistoryMobile({ entry, position, load, query, render, e
       const top = Math.max(0, start - target.top);
       const aligned = Math.abs(element.scrollTop - top) < 1;
       if (!aligned) element.scrollTo({ top, behavior: 'instant' });
-      stable = aligned && node ? stable + 1 : 0;
-      if (++attempts < 30 && stable < 2) {
+      const height = element.scrollHeight;
+      stable = aligned && node && height === lastHeight ? stable + 1 : 0;
+      lastHeight = height;
+      if (++attempts < 45 && stable < 4) {
         frame = requestAnimationFrame(align);
         return;
       }
       finish();
     };
+    if (typeof ResizeObserver !== 'undefined' && ref.current) {
+      observer = new ResizeObserver(() => {
+        stable = 0;
+        cancelAnimationFrame(frame);
+        frame = requestAnimationFrame(align);
+      });
+      observer.observe(ref.current);
+    }
     const events = ['touchstart', 'wheel', 'keydown', 'pointerdown'];
     events.forEach(event => element.addEventListener(event, finish));
     align();
     return () => {
       cancelAnimationFrame(frame);
+      observer?.disconnect();
       events.forEach(event => element.removeEventListener(event, finish));
     };
   }, [ready, rows, ref, restoring, virtualizer]);
