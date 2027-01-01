@@ -288,8 +288,11 @@ test('admin HTTP binding and sparse regeneration use one billed request and no n
   const quote = '「下午好。」';
   t.mock.method(globalThis, 'fetch', async (url: string | URL, options: RequestInit) => {
     if (String(url) === `${aiHost}/chat/completions`) {
-      analyses++;
       const prompt = JSON.parse(JSON.parse(String(options.body)).messages.at(-1).content);
+      if (!Array.isArray(prompt.passages)) {
+        return Response.json({ choices: [{ message: { content: '{}' }, finish_reason: 'stop' }] });
+      }
+      analyses++;
       const passage = prompt.passages[0].id;
       const output = { characters: [{ name: '阿青', aliases: [], evidence: [{ passage, quote }] }],
         dialogue: [{ passage, quote, character_name: '阿青' }] };
