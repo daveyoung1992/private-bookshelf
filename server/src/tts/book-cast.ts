@@ -741,7 +741,8 @@ export class BookCast {
       }
       this.applyManifestCast(manifest.id, result);
       part.reading = { start: target.start, marks: target.pronunciations,
-        ...(target.expression && { expression: target.expression, softenExclamations: target.softenExclamations }) };
+        ...(target.expression && { expression: target.expression }),
+        ...(target.softenExclamations && { softenExclamations: target.softenExclamations }) };
       return result;
     });
   }

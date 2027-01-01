@@ -284,7 +284,8 @@ export async function auditionReadingPlan(
     format: DEFAULT_FORMAT,
     castAssigned: true,
     reading: { start: part.start, marks: part.pronunciations,
-      ...(!body.natural && part.expression && { expression: part.expression, softenExclamations: part.softenExclamations }) },
+      ...(!body.natural && part.expression && { expression: part.expression }),
+      ...(!body.natural && part.softenExclamations && { softenExclamations: part.softenExclamations }) },
     signal,
     beforeAttempt,
   });

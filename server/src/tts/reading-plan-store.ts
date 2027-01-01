@@ -54,7 +54,7 @@ const RETAIN_MS = 7 * 24 * 3600_000;
 // Keep historical input digests for plans without expression data. Evidence changes
 // affect review state, while audio compatibility uses the actual rendered request.
 function expressionMetadata(p: ReadingPart) {
-  if (!p.expression && !p.expressionOrigin && !p.expressionEvidence) return null;
+  if (!p.expression && !p.expressionOrigin && !p.expressionEvidence && !p.softenExclamations) return null;
   return { expression: p.expression, expressionOrigin: p.expressionOrigin, expressionEvidence: p.expressionEvidence,
     ...(p.softenExclamations && { softenExclamations: true }) };
 }

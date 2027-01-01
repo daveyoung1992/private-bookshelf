@@ -238,7 +238,8 @@ export async function routeBookCast(ctx: Ctx, bookId: string, user: User, mode: 
   const liveRequest = () => ({
     voiceId: temporary?.voiceId ?? part.voice_id, bookId, userId: user.id, text, rate: 1, format: DEFAULT_FORMAT,
     ...(selected && { reading: { start: selected.start, marks: selected.pronunciations,
-      ...(selected.expression && { expression: selected.expression, softenExclamations: selected.softenExclamations }) } }),
+      ...(selected.expression && { expression: selected.expression }),
+      ...(selected.softenExclamations && { softenExclamations: selected.softenExclamations }) } }),
     signal: responseSignal(res), beforeAttempt, personalLimit: ctx.config.ttsMonthlyCharLimit, observeDispatch: delivery?.dispatch,
   } satisfies ManagedSpeakRequest);
   const onSynthesis = () => {

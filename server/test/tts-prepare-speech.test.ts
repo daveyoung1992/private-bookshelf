@@ -37,7 +37,12 @@ test('expressive dialogue softens exclamation runs only in synthesis and preserv
     })!;
     const natural = prepare();
     assert.ok(payload(natural).includes('好！！增牛! Go!? 真的吗？！……！'));
-    assertReusable(prepare(undefined, true), natural);
+    const softenedNarration = prepare(undefined, true);
+    assert.ok(payload(softenedNarration).includes('好。增牛. Go? 真的吗？……'));
+    assert.doesNotMatch(payload(softenedNarration), /[!！]/u);
+    assert.equal(softenedNarration.appliedExpression, undefined);
+    assert.equal(softenedNarration.appliedDigest, natural.appliedDigest);
+    assert.notEqual(softenedNarration.renderDigest, natural.renderDigest);
     for (const expression of expressions) {
       const softened = prepare(expression, true);
       const unsoftened = prepare(expression);
@@ -70,7 +75,7 @@ test('Qwen applies only the verified occurrence replacement and keeps original a
   const prepared = prepareSpeech(target, input)!;
   assert.deepEqual(JSON.parse(payload(prepared)), {
     text: '🌱增牛曾经<&', speaker: voice.providerVoiceId, language: 'Chinese',
-    instruct: '用平静自然、稳定清晰的语气朗读，语速偏快，不要过度夸张',
+    instruct: 'Speak in a flat, monotone, calm, and emotionally detached voice at a slightly faster pace.',
   });
   assert.deepEqual(prepared.unresolved, [104]);
   assert.equal(prepared.originalChars, 7);
@@ -300,7 +305,7 @@ test('Speechify uses basic SSML and reuses requests for unsupported, neutral or 
 test('Qwen maps bounded expression to instruct and mock drops expression', () => {
   const qwenTarget: SpeechTarget = { provider: 'qwen', voice };
   const natural = prepareSpeech(qwenTarget, expressive())!;
-  assert.equal(JSON.parse(payload(natural)).instruct, '用平静自然、稳定清晰的语气朗读，情绪平稳，不要过度夸张');
+  assert.equal(JSON.parse(payload(natural)).instruct, 'Speak in a flat, monotone, calm, and emotionally detached voice.');
   assert.equal(natural.appliedExpression, undefined);
 
   const whisper = prepareSpeech(qwenTarget, expressive({ delivery: 'whisper', volume: 'soft', speed: 'slow', emotion: 'sad' }))!;

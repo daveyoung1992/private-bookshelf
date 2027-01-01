@@ -543,11 +543,13 @@ function compileSource(
     const span = expressions[nextExpression];
     const hasExclamations = /[!！]/u.test(text.slice(offsets[from], offsets[until]));
     if (!span || span.from > from) {
-      // Only attributed dialogue gets a default. An explicit natural override has its own span.
+      // Only attributed dialogue gets a default expression; narration still softens exclamations.
       return source === 'text' && runs[run]!.characterId
         ? { expression: { emotion: 'calm' as const }, expressionOrigin: 'default' as const,
             ...(hasExclamations && { softenExclamations: true as const }) }
-        : {};
+        : source === 'text' && hasExclamations
+          ? { softenExclamations: true as const }
+          : {};
     }
     const evidence = new Map<string, { start: number; end: number }>();
     for (let i = nextExpression; expressions[i] && expressions[i]!.from < until; i++) {

@@ -198,7 +198,7 @@ export function prepareSpeech(target: SpeechTarget, input: SpeechInput): Prepare
     const unresolved: number[] = [];
     let cursor = 0;
     const literal = (text: string) => {
-      if (input.reading?.softenExclamations && input.reading.expression) text = softenPunctuation(text);
+      if (input.reading?.softenExclamations) text = softenPunctuation(text);
       return provider === 'fish' ? isolateFishText(text) : text;
     };
     for (const mark of marks) {

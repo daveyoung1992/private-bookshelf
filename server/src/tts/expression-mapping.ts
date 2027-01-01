@@ -25,7 +25,7 @@ const QWEN_DELIVERIES: Partial<Record<NonNullable<Expression['delivery']>, strin
 const QWEN_VOLUMES: Partial<Record<NonNullable<Expression['volume']>, string>> = {
   soft: '轻柔小声', loud: '声音响亮',
 };
-const QWEN_DEFAULT_INSTRUCT = '用平静自然、稳定清晰的语气朗读，情绪平稳，不要过度夸张';
+const QWEN_DEFAULT_INSTRUCT = 'Speak in a flat, monotone, calm, and emotionally detached voice.';
 
 /** Canonical expression for the selected model and voice, including basic-control fallbacks. */
 export function mapExpression(target: SpeechTarget, model: string, expression?: Expression): Expression | undefined {
@@ -106,11 +106,17 @@ export function qwenExpressionInstruct(expression?: Expression, rate = 1): strin
     const cue = QWEN_VOLUMES[expression.volume];
     if (cue) cues.push(cue);
   }
+  if (!cues.length) {
+    if (expression?.speed === 'slow' || rate <= 0.85) {
+      return 'Speak in a flat, monotone, calm, and emotionally detached voice at a slightly slower pace.';
+    }
+    if (expression?.speed === 'fast' || rate >= 1.15) {
+      return 'Speak in a flat, monotone, calm, and emotionally detached voice at a slightly faster pace.';
+    }
+    return QWEN_DEFAULT_INSTRUCT;
+  }
   const speedCue = expression?.speed === 'slow' || rate <= 0.85 ? '语速偏慢'
     : expression?.speed === 'fast' || rate >= 1.15 ? '语速偏快' : '';
-  if (!cues.length) {
-    return speedCue ? `用平静自然、稳定清晰的语气朗读，${speedCue}，不要过度夸张` : QWEN_DEFAULT_INSTRUCT;
-  }
   const style = cues.join('、');
   return speedCue ? `用${style}的语气朗读，${speedCue}，情绪保持连贯稳定` : `用${style}的语气朗读，情绪保持连贯稳定`;
 }
