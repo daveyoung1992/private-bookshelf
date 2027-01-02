@@ -1055,7 +1055,7 @@ export class AudioJobs {
       const interrupted = error === 'canceled' && row.inventory_abort_attempt_id === attempt_id &&
         row.work_key === row.dispatch_work_key;
       const retryCode = interrupted ? 'attempt_interrupted' : isRetryableUncertainty(error) ? error : null;
-      if (!row.dispatch_same_voice && this.#options.retryUncertain === true && retryCode) {
+      if (this.#options.retryUncertain === true && retryCode) {
         if (uncertain_retry_attempt_id === attempt_id) continue;
         // A crash can leave a dispatched attempt pending. Its lease may expire during a capacity wait,
         // after the original worker has gone away and before any retry has been authorized.
@@ -2065,7 +2065,7 @@ export class AudioJobs {
       }
       // An in-flight pause must not turn a possibly charged send into a resumable task.
       if (error instanceof TtsProviderError && (error.uncertain || error.delivery === 'unknown')) {
-        if (job.dispatch_same_voice || job.status === 'paused' || this.#options.retryUncertain !== true || !isRetryableUncertainty(error.code)) {
+        if (job.status === 'paused' || this.#options.retryUncertain !== true || !isRetryableUncertainty(error.code)) {
           this.#finish(id, 'failed', error.code);
           return;
         }
