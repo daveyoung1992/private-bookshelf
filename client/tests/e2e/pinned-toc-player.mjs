@@ -86,12 +86,32 @@ try {
     return view.lastLocation?.cfi && view.resolveCFI(view.lastLocation.cfi).index === 19;
   });
 
+  // Keep the sidebar's tab controls reachable when leaving the TOC.
+  await page.mouse.move(475, 672);
+  await player.waitFor();
+  await pinnedSidebar.getByRole('button', { name: 'Annotate', exact: true }).click();
+  await pinnedSidebar.locator('.toc-list').waitFor({ state: 'detached' });
+  await page.mouse.move(475, 672);
+  await player.waitFor();
+  const tocButton = pinnedSidebar.getByRole('button', { name: 'TOC', exact: true });
+  const tocButtonHit = await tocButton.evaluate(el => {
+    const r = el.getBoundingClientRect();
+    const player = document.querySelector('[data-testid="global-player"]');
+    const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+    return { hit: el.contains(hit), top: r.top, bottom: r.bottom, playerTop: player.getBoundingClientRect().top,
+      playerBottom: player.getBoundingClientRect().bottom, inert: player.hasAttribute('inert') };
+  });
+  assert.ok(tocButtonHit.hit && !tocButtonHit.inert, JSON.stringify(tocButtonHit));
+  await tocButton.click();
+  await toc.waitFor();
+  await page.mouse.move(475, 672);
   await player.getByRole('button', { name: '继续朗读', exact: true }).click();
   await playback('playing');
   await player.getByRole('button', { name: '收起播放器', exact: true }).click();
   const ball = page.getByTestId('pbs-floating-ball');
   await ball.waitFor();
   await player.waitFor({ state: 'detached' });
+  await page.waitForFunction(() => !document.documentElement.style.getPropertyValue('--pbs-reader-player-inset'));
   await ball.press('Space');
   await playback('paused');
   await ball.press('Escape');
@@ -99,6 +119,7 @@ try {
   await player.getByRole('button', { name: '更多播放操作', exact: true }).click();
   await page.getByRole('menuitem', { name: '停止朗读', exact: true }).click();
   await player.waitFor({ state: 'detached' });
+  await page.waitForFunction(() => !document.documentElement.style.getPropertyValue('--pbs-reader-player-inset'));
   await playback('none');
   console.log('Pinned TOC: Chromium hits both final rows, clicking chapter 20 jumps, and playback controls work.');
 } finally {
