@@ -510,7 +510,7 @@ export default function AdminPage() {
   }
 
   return <>
-    <Head><title>后台管理 · 私有书架</title></Head>
+    <Head><title>后台管理 · 听说</title></Head>
     <AdminLayout failureCount={failureCount} key={sessionVersion} current={current} route={pageRoute} scrollKey={route} ready={ready} sourceUrl={sourceUrl}>
       {!ready && <AdminTitle title='后台管理' />}
       <div className='pbs-admin-feedback'>

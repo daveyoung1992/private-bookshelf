@@ -23,7 +23,10 @@ function PrivateChrome({ reading }: { reading: boolean }) {
     <meta name='mobile-web-app-capable' content='yes' />
     <meta name='apple-mobile-web-app-capable' content='yes' />
     <meta name='apple-mobile-web-app-status-bar-style' content='black-translucent' />
-    <meta name='apple-mobile-web-app-title' content='私有书架' />
+    <meta name='apple-mobile-web-app-title' content='听说' />
+    <link rel='icon' type='image/png' sizes='32x32' href={`${privateShelfUrl}talechord-icon-32.png`} />
+    <link rel='icon' type='image/png' sizes='16x16' href={`${privateShelfUrl}talechord-icon-16.png`} />
+    <link rel='apple-touch-icon' sizes='180x180' href={`${privateShelfUrl}talechord-icon-180.png`} />
     <link rel='manifest' href={`${privateShelfUrl}private-bookshelf.webmanifest`} />
     <style>{`html:root { ${tokens} --pbs-chrome-scheme:${shelf.colorScheme}; }
       dialog.modal:not([open]) > .dialog-overlay { display: none; }
