@@ -206,6 +206,42 @@ test("catalog validates CLI fields and secrets without reporting configured valu
   assert.equal(db.prepare("SELECT COUNT(*) AS count FROM sqlite_schema").get()?.count, 0);
 });
 
+test("pre-upgrade allow_storage is ignored in the deployment catalog and stored overlays", () => {
+  using db = new DatabaseSync(":memory:");
+  const store = new ProviderConfigStore(db, ":memory:");
+  // Catalog JSON written before the switch was removed still loads, whatever its old value.
+  const catalog = [{ ...mock, allow_storage: false }, { ...azure, allow_storage: true }];
+  const settings = new ManagedTtsSettings(db, env(catalog), store);
+  assert.deepEqual(settings.accounts().map(({ id }) => id), [mock.id, azure.id]);
+  assert.equal(Object.hasOwn(settings.accountConfig(azure.id), "allow_storage"), false);
+  assert.throws(() => new ManagedTtsSettings(db, env([{ ...mock, allow_storage: false, unknown_field: true }])),
+    /unexpected fields/);
+
+  // A stored overlay patch carrying the removed field loads and applies its other fields.
+  store.set("tts", azure.id, { created: false, provider: "azure", patch: { allow_storage: false, label: "Overlay label" } });
+  const upgraded = new ManagedTtsSettings(db, env(catalog), store);
+  assert.equal(upgraded.accountConfig(azure.id).label, "Overlay label");
+  assert.equal(Object.hasOwn(upgraded.accountConfig(azure.id), "allow_storage"), false);
+  // Saving afterwards does not write the legacy field back into the stored overlay.
+  upgraded.saveAccountConfig(azure.id, { label: "Saved label" });
+  assert.doesNotMatch(JSON.stringify(store.get("tts", azure.id)?.config), /allow_storage/);
+  assert.equal(new ManagedTtsSettings(db, env(catalog), store).accountConfig(azure.id).label, "Saved label");
+  // Accounts created in the admin UI before the removal carry it in their created overlay too.
+  store.set("tts", "created-mock", { created: true, provider: "mock",
+    patch: { label: "Created", local: true, allow_storage: false } });
+  assert.equal(new ManagedTtsSettings(db, env(catalog), store).accountConfig("created-mock").label, "Created");
+
+  // Other unknown overlay fields still fail, and the admin API keeps rejecting the removed field.
+  store.set("tts", azure.id, { created: false, provider: "azure", patch: { allow_storage: false, unknown_field: true } });
+  assert.throws(() => new ManagedTtsSettings(db, env(catalog), store),
+    /Stored TTS configuration: account overlay\.patch contains unexpected fields/);
+  store.set("tts", azure.id, { created: false, provider: "azure", patch: {} });
+  const current = new ManagedTtsSettings(db, env(catalog), store);
+  assert.throws(() => current.saveAccountConfig(azure.id, { allow_storage: false }), status(400));
+  assert.throws(() => current.createAccount({ id: "extra", provider: "mock", label: "Extra", local: true, allow_storage: true }),
+    status(400));
+});
+
 test("catalog and management DTOs expose safe fields and immutable deployment state", () => {
   using db = new DatabaseSync(":memory:");
   const settings = new ManagedTtsSettings(db, env());
