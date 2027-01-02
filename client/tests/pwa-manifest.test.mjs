@@ -19,14 +19,39 @@ test('starts at the canonical private shelf in standalone mode', () => {
   assert.equal(manifest.start_url, '/readest/');
   assert.equal(manifest.scope, '/readest/');
   assert.equal(manifest.display, 'standalone');
+  assert.equal(manifest.name, '听说');
+  assert.equal(manifest.short_name, '听说');
 });
 
-test('links the private manifest and existing Apple touch icon from the shelf', () => {
+test('links the manifest and Talechord icons from the shared head only', () => {
   const shelf = readFileSync(new URL('../apps/readest-app/src/pages/index.moke.tsx', import.meta.url), 'utf8');
+  const reader = readFileSync(new URL('../apps/readest-app/src/pages/reader.moke.tsx', import.meta.url), 'utf8');
   const app = readFileSync(new URL('../apps/readest-app/src/pages/_app.moke.tsx', import.meta.url), 'utf8');
   assert.ok(app.includes('rel=\'manifest\' href={`${privateShelfUrl}private-bookshelf.webmanifest`}'));
-  assert.ok(shelf.includes('rel=\'apple-touch-icon\' sizes=\'256x256\' href={`${privateShelfUrl}apple-touch-icon.png`}'));
-  assert.equal(pngSize(new URL('apple-touch-icon.png', publicFiles)), '256x256');
+  assert.ok(app.includes('rel=\'icon\' type=\'image/png\' sizes=\'32x32\' href={`${privateShelfUrl}talechord-icon-32.png`}'));
+  assert.ok(app.includes('rel=\'icon\' type=\'image/png\' sizes=\'16x16\' href={`${privateShelfUrl}talechord-icon-16.png`}'));
+  assert.ok(app.includes('rel=\'apple-touch-icon\' sizes=\'180x180\' href={`${privateShelfUrl}talechord-icon-180.png`}'));
+  assert.equal(pngSize(new URL('talechord-icon-32.png', publicFiles)), '32x32');
+  assert.equal(pngSize(new URL('talechord-icon-16.png', publicFiles)), '16x16');
+  assert.equal(pngSize(new URL('talechord-icon-180.png', publicFiles)), '180x180');
+  // No competing legacy icon links outside the shared head.
+  for (const page of [shelf, reader]) {
+    assert.ok(!page.includes('favicon.ico'));
+    assert.ok(!page.includes('apple-touch-icon.png'));
+    assert.ok(!page.includes('rel=\'apple-touch-icon\''));
+  }
+  // The small login display uses the wordless icon, not the wordmark.
+  assert.ok(shelf.includes('talechord-icon-192.png'));
+  assert.ok(!shelf.includes('talechord-logo'));
+});
+
+test('keeps legacy icon paths serving the new icons for cached manifests', () => {
+  for (const size of [192, 512]) {
+    const legacy = readFileSync(new URL(`private-bookshelf-${size}.png`, publicFiles));
+    const current = readFileSync(new URL(`talechord-icon-${size}.png`, publicFiles));
+    assert.equal(pngSize(new URL(`private-bookshelf-${size}.png`, publicFiles)), `${size}x${size}`);
+    assert.ok(legacy.equals(current));
+  }
 });
 
 test('uses real 192px and 512px PNG icons within the manifest scope', () => {
