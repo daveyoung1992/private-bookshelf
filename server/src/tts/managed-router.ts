@@ -450,9 +450,11 @@ export class ManagedTtsRouter<Account extends ManagedRoutingAccount = ManagedRou
         const transient = failure instanceof TtsProviderError && (failure.code === 'unavailable' || failure.code === 'timeout') &&
           (failure.scope === 'network' || failure.scope === 'provider');
         // Only a proven not-sent failure is safe to send again: an uncertain or unknown-delivery
-        // attempt may already have been charged, so resending it would double-bill. Uncertain
+        // attempt may already have been charged, so resending it would double-bill. When the
+        // deployment opts into retryUncertain, stable listening wins over that risk and the
+        // resend stays bounded by MAX_ATTEMPTS for every group, same-voice included. Uncertain
         // failures may still check inventory once in case another reader stocked the clip.
-        const uncertainResend = !candidate.sameVoice && this.#options.retryUncertain === true && transient && candidate.fallback &&
+        const uncertainResend = this.#options.retryUncertain === true && transient && candidate.fallback &&
           (failure.uncertain || failure.delivery === 'unknown') && !signal.aborted && sends < MAX_ATTEMPTS;
         const willResend = transient && failure.delivery === 'not_sent' && !failure.uncertain && !signal.aborted &&
           !candidate.fallback && sends < MAX_ATTEMPTS;

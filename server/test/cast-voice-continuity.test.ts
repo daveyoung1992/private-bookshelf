@@ -164,15 +164,17 @@ test('a capacity waiter cannot send under a withdrawn same-voice declaration', {
   }
 });
 
-test('same-voice delivery falls back on a known rejection but never sends again after an unknown charge', async t => {
+test('same-voice delivery falls back on a known rejection and recovers after an unknown charge', async t => {
   const f = fixture(t, new DatabaseSync(':memory:'), true);
   f.group.sameVoice = true;
   f.failures.set('a', new TtsProviderError('quota'));
   assert.equal((await f.job(anchor(1))).actualVoiceId, 'b');
   f.failures.set('b', new TtsProviderError('timeout', { delivery: 'unknown', scope: 'network' }));
-  await assert.rejects(f.live(anchor(1, 3)), { code: 'timeout', uncertain: true });
-  assert.deepEqual(f.sent, ['a', 'b', 'b']);
-  assert.equal(f.store.lookup(anchor(1, 3)), null);
+  // Stable listening first: an unknown receipt does not strand the clip when bounded
+  // uncertain retry is enabled; the next same-voice member takes over.
+  assert.equal((await f.live(anchor(1, 3))).audio.actualVoiceId, 'c');
+  assert.deepEqual(f.sent, ['a', 'b', 'b', 'c']);
+  assert.equal(f.store.lookup(anchor(1, 3))?.actual_voice_id, 'c');
   assert.equal(f.store.lookup(anchor(1))?.actual_voice_id, 'b');
 });
 

@@ -1331,13 +1331,14 @@ test('same-voice jobs retain actual members through manifest reuse and legacy re
   });
 });
 
-test('same-voice queue stops on an uncertain charge even when other groups allow retries', async t => {
+test('same-voice queue recovers from an uncertain charge with the same bounded retry as other groups', async t => {
   const f = await fixture(t);
   const { db, settings, book, admin } = f;
   const group = settings.updateGroup(settings.listGroups()[0]!.id, { same_voice: true });
   const store = replacementStore(f);
+  let providerDown = true;
   const router = new ManagedTtsRouter(db, settings, { retryUncertain: true, synthesize: async (_, { voice }) => {
-    if (voice.id !== 'narrator') throw new TtsProviderError('timeout', { uncertain: true, scope: 'network' });
+    if (providerDown && voice.id !== 'narrator') throw new TtsProviderError('timeout', { uncertain: true, scope: 'network' });
     return { audio: wav, contentType: 'audio/wav', provider: 'mock' };
   } });
   const audio = new CastAudio(store, router);
@@ -1345,18 +1346,25 @@ test('same-voice queue stops on an uncertain charge even when other groups allow
     render: request => audio.renderJob(request) });
   const job = jobs.create(admin, { book_id: book.id, selection: firstChapter });
   jobs.startScheduler();
-  const failed = await status(jobs, job.id, 'failed');
-  assert.equal(failed.error, 'timeout');
-  assert.equal(failed.retry_at, null);
+  // An uncertain receipt alone must not strand the job: it waits for a bounded retry.
+  const waiting = await status(jobs, job.id, 'waiting');
+  assert.equal(waiting.error, 'timeout');
+  assert.notEqual(waiting.retry_at, null);
+  // Restart recovery must keep the authorized retry instead of failing the job.
   jobs.close();
-  // Simulate recovery between settling the attempt and recording the queue failure.
-  db.prepare(`UPDATE audio_jobs SET status = 'waiting', retry_at = 0, finished_at = NULL WHERE id = ?`).run(job.id);
-  settings.updateGroup(group.id, { same_voice: false });
+  providerDown = false;
+  // Simulate the retry delay and provider cooldown elapsing before the restart.
+  db.prepare(`UPDATE audio_jobs SET retry_at = 0 WHERE id = ?`).run(job.id);
+  db.prepare(`UPDATE managed_tts_holds SET retry_at = 0`).run();
+  db.prepare(`UPDATE managed_tts_scoped_holds SET retry_at = 0`).run();
   const recovered = queue(t, f, { retryUncertain: true, isSameVoiceGroup: id => router.isSameVoiceGroup(id),
     render: request => audio.renderJob(request) });
-  assert.equal(recovered.get(job.id)?.status, 'failed');
-  assert.deepEqual(db.prepare('SELECT status FROM managed_tts_attempts WHERE group_id = ?').all(group.id)
-    .map(row => row.status), ['uncertain']);
+  recovered.startScheduler();
+  await status(recovered, job.id, 'ready');
+  const attempts = db.prepare('SELECT status FROM managed_tts_attempts WHERE group_id = ? ORDER BY rowid').all(group.id)
+    .map(row => row.status);
+  assert.ok(attempts.includes('uncertain'));
+  assert.equal(attempts.at(-1), 'succeeded');
 });
 
 test('role replacement stages canonical bounds, survives pause and restart, then atomically updates the old voice', async (t) => {
