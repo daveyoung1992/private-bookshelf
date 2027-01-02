@@ -9,7 +9,6 @@ import { PiSun as ColorIcon } from 'react-icons/pi';
 import { MdOutlineHeadphones as TTSIcon } from 'react-icons/md';
 import { useEnv } from '@/context/EnvContext';
 import { useReaderStore } from '@/store/readerStore';
-import { useBookProgress } from '@/store/readerProgressStore';
 import { useTranslation } from '@/hooks/useTranslation';
 import { useSidebarStore } from '@/store/sidebarStore';
 import { useResponsiveSize } from '@/hooks/useResponsiveSize';
@@ -19,6 +18,7 @@ import { isPrivateReader } from '@/services/privateBookshelf/readerHost';
 import { Insets } from '@/types/misc';
 import playback from '@/components/privateBookshelf/Playback.module.css';
 import styles from './ReaderTools.module.css';
+import { useChapterCharacters } from './useChapterCharacters';
 
 interface NavigationBarProps {
   bookKey: string;
@@ -63,16 +63,8 @@ function BookTools({ bookKey, bookId, actionTab, ttsFromHere, ttsPlaying, onSetA
   const single = plugins.length === 1 ? plugins[0] : undefined;
   const shortLabel = single?.toolbarLabel || single?.label || '';
   const { dock, measure, slots, fitsLabel } = useDockCapacity(shortLabel);
-  const chapterIndex = useBookProgress(bookKey)?.index;
+  const { canShowCharacters, showCharacters } = useChapterCharacters(bookKey, bookId, onSetActionTab);
   const playing = ttsPlaying && !ttsFromHere;
-  const canShowCharacters = !!bookId && chapterIndex !== undefined && Number.isInteger(chapterIndex) && chapterIndex >= 0;
-  const showCharacters = () => {
-    if (!canShowCharacters) return;
-    onSetActionTab('people');
-    window.dispatchEvent(new CustomEvent('pbs:characters', {
-      detail: { bookId, chapterIndex },
-    }));
-  };
   const tools = [
     { id: 'toc', label: '目录', name: _('Table of Contents'), icon: List },
     { id: 'people', label: '人物', name: '人物', icon: Users },

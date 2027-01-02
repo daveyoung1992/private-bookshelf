@@ -373,7 +373,7 @@ const FooterBar: React.FC<FooterBarProps> = ({
         dir={viewSettings?.rtl ? 'rtl' : 'ltr'}
         onFocus={() => !appService?.isMobile && setHoveredBookKey(bookKey)}
         onMouseLeave={() => {
-          if (isPrivateReader && actionTab === 'color') return;
+          if (isPrivateReader && (actionTab === 'color' || actionTab === 'people')) return;
           if (!forceMobileLayout && window.innerWidth >= 640) setHoveredBookKey('');
         }}
       >
