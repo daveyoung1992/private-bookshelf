@@ -130,19 +130,22 @@ try {
           events[kind] = {
             index: Number(anchor?.closest('li[data-index]')?.dataset.index),
             top: anchor?.getBoundingClientRect().top,
+            href: anchor?.getAttribute('href'),
             trusted: event.isTrusted,
           };
         }, { capture: true, once: true });
       }
-      return { x, y, top: rect.top, hit: document.elementFromPoint(x, y)?.closest('a') === link };
+      return { x, y, top: rect.top, href: link.getAttribute('href'), hit: document.elementFromPoint(x, y)?.closest('a') === link };
     });
     assert.ok(hit.hit, 'history link center must be directly clickable');
+    assert.equal(hit.href?.split('?')[0], `#tasks/detail/${encodeURIComponent(records[index].id)}`, 'history task identity before click');
     if (batch === 2) await page.mouse.click(hit.x, hit.y);
     else await page.touchscreen.tap(hit.x, hit.y);
     const events = await page.evaluate(() => window.__pbsHistoryPointer);
     for (const kind of ['pointerdown', 'click']) {
       assert.equal(events[kind]?.trusted, true, `expected actual ${kind}`);
       assert.equal(events[kind]?.index, index, `history ${kind} target`);
+      assert.equal(events[kind]?.href, hit.href, `history ${kind} task identity`);
       assert.ok(Math.abs(events[kind].top - hit.top) < 4, `history moved before ${kind}: ${JSON.stringify({ hit, events })}`);
     }
     const top = events.click.top;
@@ -151,21 +154,21 @@ try {
     assert.ok(page.url().includes('page=' + batch));
     await page.getByText(title(index), { exact: true }).first().waitFor();
     if (batch === 2) await back.click(); else await page.goBack();
-    await page.waitForFunction(({ index, top }) => {
+    await page.waitForFunction(({ index, top, href }) => {
       const link = document.querySelector('main li[data-index="' + index + '"] a');
-      return link && Math.abs(link.getBoundingClientRect().top - top) < 4;
-    }, { index, top }, { timeout: 15000 }).catch(async error => {
+      return link && link.getAttribute('href') === href && Math.abs(link.getBoundingClientRect().top - top) < 4;
+    }, { index, top, href: hit.href }, { timeout: 15000 }).catch(async error => {
       const state = await page.evaluate(idx => {
         const m = document.querySelector('main');
         const link = document.querySelector('main li[data-index="' + idx + '"] a');
         const items = [...document.querySelectorAll('main li[data-index]')].map(e => Number(e.dataset.index));
         return {
           url: location.href, scrollTop: m?.scrollTop, scrollHeight: m?.scrollHeight, clientHeight: m?.clientHeight,
-          mainTop: m?.getBoundingClientRect().top ?? null, linkTop: link?.getBoundingClientRect().top ?? null,
+          mainTop: m?.getBoundingClientRect().top ?? null, linkTop: link?.getBoundingClientRect().top ?? null, linkHref: link?.getAttribute('href') ?? null,
           items: [items[0], items.at(-1), items.length],
         };
       }, index);
-      throw new Error(`restore position timed out (batch=${batch}, index=${index}, expectedTop=${top}, reads=${JSON.stringify(reads)}): ${JSON.stringify(state)}`, { cause: error });
+      throw new Error(`restore position timed out (batch=${batch}, index=${index}, expectedTop=${top}, expectedHref=${hit.href}, reads=${JSON.stringify(reads)}): ${JSON.stringify(state)}`, { cause: error });
     });
     assert.equal(await status.inputValue(), 'failed');
   }
