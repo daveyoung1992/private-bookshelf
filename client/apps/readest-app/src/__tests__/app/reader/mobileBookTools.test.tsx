@@ -1,6 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import FooterBar from '@/app/reader/components/footerbar/FooterBar';
+import { clearBookProgress, setBookProgress } from '@/store/readerProgressStore';
 
 const state = vi.hoisted(() => {
   const progress = { index: 1, fraction: 0.5, sectionLabel: '山路', sectionHref: 'two', timeinfo: { section: 3.2 } };
@@ -16,13 +17,13 @@ const state = vi.hoisted(() => {
     getViewState: () => ({ ttsEnabled: state.tts, inited: true, isPrimary: true }),
   };
   const book = { book: { title: '远行' }, bookDoc: { toc: [{ label: '小城', href: 'one' }, { label: '山路', href: 'two' }] } };
-  return { reader, progress, view, book, tts: false, playing: '', dispatch: vi.fn(), on: vi.fn(), off: vi.fn(), save: vi.fn(), sidebar: vi.fn() };
+  const entry = { bookId: 'real-id', active: true };
+  return { reader, progress, view, book, entry, tts: false, playing: '', dispatch: vi.fn(), on: vi.fn(), off: vi.fn(), save: vi.fn(), sidebar: vi.fn() };
 });
 
 vi.mock('next/navigation', () => ({ useSearchParams: () => new URLSearchParams() }));
 vi.mock('@/context/EnvContext', () => ({ useEnv: () => ({ envConfig: {} }) }));
 vi.mock('@/store/readerStore', () => ({ useReaderStore: () => state.reader }));
-vi.mock('@/store/readerProgressStore', () => ({ useBookProgress: () => state.progress }));
 vi.mock('@/store/sidebarStore', () => ({ useSidebarStore: () => ({ setSideBarVisible: state.sidebar }) }));
 vi.mock('@/store/notebookStore', () => ({ useNotebookStore: () => ({}) }));
 vi.mock('@/store/bookDataStore', () => ({ useBookDataStore: (select?: (store: unknown) => unknown) => {
@@ -39,7 +40,7 @@ vi.mock('@/app/reader/components/rsvp', () => ({ RSVPControl: () => null }));
 vi.mock('@/app/reader/components/tts/TTSControl', () => ({ default: () => null }));
 vi.mock('@/components/privateBookshelf/ReaderPlugins', () => ({ ReaderPluginButtons: () => null, useToolbarPlugins: () => ({ plugins: [] }) }));
 vi.mock('@/services/privateBookshelf/readerHost', () => ({
-  isPrivateReader: true, privateReaderBooks: new Map([['hash', { bookId: 'real-id', active: true }]]),
+  isPrivateReader: true, privateReaderBooks: new Map([['hash', state.entry]]),
 }));
 vi.mock('@/services/privateBookshelf/playbackNavigation', async () => ({
   PlaybackAway: (await import('react')).createContext(false), playbackHost: () => window,
@@ -59,32 +60,66 @@ function footer(tab = '') {
     gridInsets={{ top: 0, right: 0, bottom: 0, left: 0 }} />;
 }
 
+function setChapter(index: number | undefined) {
+  setBookProgress('hash-view', index === undefined ? null : {
+    ...state.progress, index, location: 'location', page: 0, range: document.createRange(),
+    section: { current: index, total: 2 }, pageinfo: { current: 0, total: 3 },
+    timeinfo: { section: 3.2, total: 6.4 },
+  });
+}
+
 beforeEach(() => {
   vi.clearAllMocks();
   vi.stubGlobal('innerWidth', 390);
   vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} });
-  state.progress.index = 1;
+  setChapter(1);
+  state.entry.active = true;
   state.playing = '';
   state.tts = false;
 });
-afterEach(() => { cleanup(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
+afterEach(() => { cleanup(); clearBookProgress('hash-view'); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
-it('keeps five book tools and dispatches the authorized id and zero-based reading chapter', () => {
+it.each([390, 768, 1280])('opens only the current valid chapter from the %i px reader toolbar', width => {
+  vi.stubGlobal('innerWidth', width);
   const page = render(footer());
-  const nav = within(screen.getByRole('navigation', { name: '书内工具' }));
-  expect(nav.getAllByRole('button').map(button => button.textContent)).toEqual(['目录', '人物', '配色', '排版', '听书']);
-  const events = vi.spyOn(window, 'dispatchEvent');
-  for (const chapterIndex of [1, 0]) {
-    state.progress.index = chapterIndex;
-    page.rerender(footer());
-    fireEvent.click(nav.getByText('人物'));
-    expect(events).toHaveBeenCalledWith(expect.objectContaining({
-      type: 'pbs:characters', detail: { bookId: 'real-id', chapterIndex },
-    }));
+  const dock = screen.queryByRole('navigation', { name: '书内工具' });
+  if (width === 390) {
+    expect(within(dock!).getAllByRole('button').map(button => button.textContent)).toEqual(['目录', '人物', '配色', '排版', '听书']);
+  } else {
+    expect(dock).toBeNull();
   }
-  state.progress.index = -1;
+  const button = () => (dock ? within(dock) : screen).getByRole('button', { name: '人物' });
+  const events = vi.spyOn(window, 'dispatchEvent');
+  const characterEvents = () => events.mock.calls.flatMap(([event]) =>
+    event.type === 'pbs:characters' ? [(event as CustomEvent).detail] : []);
+  for (const [chapterIndex, playing] of [[1, ''], [0, 'real-id']] as const) {
+    state.playing = playing;
+    page.rerender(footer());
+    act(() => setChapter(chapterIndex));
+    fireEvent.click(button());
+    expect(state.reader.setBottomBarTab).toHaveBeenLastCalledWith('people');
+  }
+  expect(characterEvents()).toEqual([{ bookId: 'real-id', chapterIndex: 1 }, { bookId: 'real-id', chapterIndex: 0 }]);
+  expect(state.dispatch).not.toHaveBeenCalled();
+
+  if (width >= 640) {
+    page.rerender(footer('people'));
+    fireEvent.mouseLeave(screen.getByRole('contentinfo'));
+    expect(state.reader.setHoveredBookKey).not.toHaveBeenCalledWith('');
+  }
+  state.reader.setBottomBarTab.mockClear();
+  for (const chapterIndex of [undefined, -1, 0.5]) {
+    act(() => setChapter(chapterIndex));
+    expect(button().hasAttribute('disabled')).toBe(true);
+    fireEvent.click(button());
+  }
+  act(() => setChapter(0));
+  state.entry.active = false;
   page.rerender(footer());
-  expect(nav.getByRole('button', { name: '人物' }).hasAttribute('disabled')).toBe(true);
+  expect(button().hasAttribute('disabled')).toBe(true);
+  fireEvent.click(button());
+  expect(characterEvents()).toHaveLength(2);
+  expect(state.reader.setBottomBarTab).not.toHaveBeenCalled();
 });
 
 it('folds native tools without plugins, and restores them when the dock grows', () => {

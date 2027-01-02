@@ -1,6 +1,6 @@
 import clsx from 'clsx';
 import React, { useCallback, useEffect, useRef } from 'react';
-import { Palette, Pause } from 'lucide-react';
+import { Palette, Pause, Users } from 'lucide-react';
 import { isPrivateReader } from '@/services/privateBookshelf/readerHost';
 import { FaHeadphones } from 'react-icons/fa6';
 import { RiArrowLeftSLine, RiArrowRightSLine } from 'react-icons/ri';
@@ -13,9 +13,24 @@ import { getNavigationIcon } from './utils';
 import Button from '@/components/Button';
 import { ReaderPluginButtons } from '@/components/privateBookshelf/ReaderPlugins';
 import PageJumpInput from './PageJumpInput';
+import { useChapterCharacters } from './useChapterCharacters';
+
+function CharactersButton({
+  bookKey, bookId, onSetActionTab,
+}: Pick<FooterBarChildProps, 'bookKey' | 'bookId' | 'onSetActionTab'>) {
+  const { canShowCharacters, showCharacters } = useChapterCharacters(bookKey, bookId, onSetActionTab);
+  return (
+    <button type='button' title='人物' aria-label='人物'
+      className='pbs-tool-people touch-target btn btn-ghost h-8 min-h-8 w-8 shrink-0 p-0'
+      disabled={!canShowCharacters} onClick={showCharacters}>
+      <Users size={19} aria-hidden />
+    </button>
+  );
+}
 
 const DesktopFooterBar: React.FC<FooterBarChildProps> = ({
   bookKey,
+  bookId,
   gridInsets,
   progressValid,
   progressFraction,
@@ -117,8 +132,11 @@ const DesktopFooterBar: React.FC<FooterBarChildProps> = ({
         onChange={(e) => handleProgressChange(parseInt(e.target.value, 10))}
       />
       {isPrivateReader && (
-        <Button icon={<Palette size={19} />} label='配色' className='pbs-tool-color'
-          onClick={() => onSetActionTab('color')} />
+        <div className='flex shrink-0 items-center gap-2'>
+          <CharactersButton bookKey={bookKey} bookId={bookId} onSetActionTab={onSetActionTab} />
+          <Button icon={<Palette size={19} />} label='配色' className='pbs-tool-color'
+            onClick={() => onSetActionTab('color')} />
+        </div>
       )}
       <ReaderPluginButtons bookKey={bookKey} />
       {isPrivateReader && ttsFromHere ? (
