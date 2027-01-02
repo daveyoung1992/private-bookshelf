@@ -12,6 +12,7 @@ import { useMetadataEdit } from './useMetadataEdit';
 import { DeleteAction } from '@/types/system';
 import { eventDispatcher } from '@/utils/event';
 import { isWebAppPlatform } from '@/services/environment';
+import { isPrivateReader } from '@/services/privateBookshelf/readerHost';
 import DeleteConfirmAlert from '@/components/DeleteConfirmAlert';
 import Dialog from '@/components/Dialog';
 import BookDetailView from './BookDetailView';
@@ -282,7 +283,8 @@ const BookDetailModal: React.FC<BookDetailModalProps> = ({
                 onDeleteLocalCopy={handleBookDeleteLocalCopy ? handleDeleteLocalCopy : undefined}
                 onDownload={handleBookDownload ? handleRedownload : undefined}
                 onUpload={handleBookUpload ? handleReupload : undefined}
-                onShare={handleShare}
+                // Sharing mints a link through the upstream cloud backend, absent in the private host.
+                onShare={isPrivateReader ? undefined : handleShare}
                 onExport={handleBookExport}
                 onMetadataValueClick={onMetadataValueClick}
               />
