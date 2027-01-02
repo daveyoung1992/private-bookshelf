@@ -59,8 +59,8 @@ CI、README 零引用；还需单独评估 GPL-3.0 与 AGPL 的组合边界。
 - 章节分析、提示词和模型调用保留在服务端。正文变更时使旧分析和派生计划失效。
 - 中文回复与中文文档；代码标识符、路径、日志保持原样。
 - 提交前：`cd server && npm run typecheck && node --test test/*.test.ts`；改动文件前按
-  `solve-workflow`（核查 → 方案 → 确认 → 执行）与维护者确认。
-- **git commit 需要维护者明确要求**，agent 不要自行提交。
+  `solve-workflow`（核查 → 方案 → 确认 → 执行）；已获维护者明确持续授权的普通任务可按[AI 协作维护工作流](docs/maintenance-workflow.md)从 GitHub Issues 认领执行，未覆盖或重大风险事项仍需确认。
+- **git commit 需要维护者明确要求或适用的持续授权**。独立审查、最新基线/预览 CI 和正常合并门禁不得省略，发布另行授权。
 
 ## 5. 前后端协作
 
