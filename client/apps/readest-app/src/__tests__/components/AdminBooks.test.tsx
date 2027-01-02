@@ -354,7 +354,9 @@ test('info directly edits metadata, retains collapsed fields and keeps a failed 
 test('checks the cover, stages it until save, explains partial failure and releases the preview', async () => {
   const initial = props();
   window.history.replaceState(null, '', `${base}/info/edit`);
-  initial.covers.upload = vi.fn().mockRejectedValueOnce(new Error('upload failed'));
+  let finish!: () => void;
+  initial.covers.upload = vi.fn().mockRejectedValueOnce(new Error('upload failed'))
+    .mockImplementationOnce(() => new Promise<void>((resolve) => { finish = resolve; }));
   const release = vi.fn();
   vi.stubGlobal('URL', class extends URL { static override createObjectURL = () => 'blob:cover'; static override revokeObjectURL = release; });
   render(<BookDetail {...initial} />);
@@ -364,24 +366,36 @@ test('checks the cover, stages it until save, explains partial failure and relea
   expect(screen.getByRole('alert').textContent).toContain('2 MiB');
   const file = new File(['image'], 'cover.png', { type: 'image/png' });
   choose(file);
-  expect(await screen.findByAltText('待上传封面')).toBeTruthy();
+  expect(await screen.findByAltText('待上传封面')).toHaveProperty('src', 'blob:cover');
+  expect(release).not.toHaveBeenCalled();
   expect(initial.covers.upload).not.toHaveBeenCalled();
   fill('书名', '已保存的书名');
   fireEvent.click(button('保存资料'));
   expect(await screen.findByRole('alert')).toHaveProperty('textContent', '资料已保存，封面未确认保存，请先核对。');
   expect(initial.covers.upload).toHaveBeenCalledWith(book.id, file);
   expect(button('保存资料').disabled).toBe(true);
+  expect(release).not.toHaveBeenCalled();
   fireEvent.click(screen.getByRole('link', { name: '返回书库' }));
   expect(screen.getByRole('dialog').textContent).toContain('只放弃《已保存的书名》的封面草稿');
   fireEvent.click(button('继续编辑'));
   fireEvent.click(button('核对当前封面'));
   await screen.findByText(/当前封面与草稿不同/);
   expect(initial.covers.upload).toHaveBeenCalledTimes(1);
+  expect(release).not.toHaveBeenCalled();
   fireEvent.click(button('保存资料'));
+  expect(initial.covers.upload).toHaveBeenCalledTimes(2);
+  expect(screen.getByAltText('待上传封面')).toHaveProperty('src', 'blob:cover');
+  expect(release).not.toHaveBeenCalled();
+  finish();
   await screen.findByText('封面修改已完成。');
   expect(initial.covers.upload).toHaveBeenCalledTimes(2);
   expect(initial.update).toHaveBeenCalledTimes(1);
-  expect(release).toHaveBeenCalledWith('blob:cover');
+  // The success message commits before React runs the preview effect cleanup.
+  await waitFor(() => {
+    expect(release.mock.calls).toEqual([['blob:cover']]);
+    expect(screen.queryByAltText('待上传封面')).toBeNull();
+    expect(screen.queryByAltText('当前封面')).toBeNull();
+  });
 });
 
 test('keeps an in-flight save scoped to the book and guards duplicate submission', async () => {
