@@ -42,26 +42,45 @@ test('history shows real progress and navigates to analysis, with no zero queue,
 test('history keeps a whole page mounted and only resolves nearby audio rows once', async () => {
   const callbacks = new Map<Element, (visible: boolean) => void>();
   vi.stubGlobal('IntersectionObserver', class {
+    private target?: Element;
+    private readonly show = (visible: boolean) => this.notify([{ isIntersecting: visible }]);
     constructor(private readonly notify: (items: { isIntersecting: boolean }[]) => void) {}
-    observe(el: Element) { callbacks.set(el, visible => this.notify([{ isIntersecting: visible }])); }
-    disconnect() {}
+    observe(el: Element) { this.target = el; callbacks.set(el, this.show); }
+    disconnect() {
+      if (this.target && callbacks.get(this.target) === this.show) callbacks.delete(this.target);
+    }
   });
   const tasks = Array.from({ length: 30 }, (_, i): AdminTask => ({ ...analysis, category: 'audio', operation: 'audio',
     id: 'audio:' + i, job_id: String(i), status: 'ready' }));
-  const load = vi.fn(async () => page(tasks, 30));
+  let finish!: (result: AdminTaskPage) => void;
+  const load = vi.fn(() => new Promise<AdminTaskPage>(resolve => { finish = resolve; }));
   const adminAudioJob = vi.fn(async (id: string) => ({ id, book_id: book.id, progress: { chapters_total: 3 } }));
-  render(<AdminTasks {...props} api={{ ...api, adminAudioJob } as unknown as PrivateBookshelfApi} load={load} search={history} />);
+  const view = render(<AdminTasks {...props} api={{ ...api, adminAudioJob } as unknown as PrivateBookshelfApi} load={load} search={history} />);
+  await waitFor(() => expect(load).toHaveBeenCalledTimes(1));
+  expect(callbacks.size).toBe(0);
+  expect(adminAudioJob).not.toHaveBeenCalled();
+  finish(page(tasks, 30));
   const rows = await screen.findAllByRole('listitem');
   expect(rows).toHaveLength(30);
   expect(adminAudioJob).not.toHaveBeenCalled();
   const last = rows[29]!;
+  // The rows can commit before their passive effects register the observers.
+  await waitFor(() => expect(rows.every(row => callbacks.has(row))).toBe(true));
+  expect(callbacks.size).toBe(30);
   const show = callbacks.get(last)!;
+  await act(async () => show(false));
+  expect(adminAudioJob).not.toHaveBeenCalled();
   await act(async () => show(true));
   expect(adminAudioJob).toHaveBeenCalledExactlyOnceWith('29');
+  await waitFor(() => expect(callbacks.has(last)).toBe(false));
+  expect(callbacks.size).toBe(29);
+  // Notifications already queued before disconnect must not resolve the row again.
   await act(async () => { show(false); show(true); });
   expect(adminAudioJob).toHaveBeenCalledTimes(1);
   expect(load).toHaveBeenCalledTimes(1);
   expect(screen.getAllByRole('listitem')[29]).toBe(last);
+  view.unmount();
+  expect(callbacks.size).toBe(0);
 });
 
 test('history details read only the opening page and return with its filters and page', async () => {

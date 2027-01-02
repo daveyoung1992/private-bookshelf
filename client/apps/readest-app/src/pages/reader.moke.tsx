@@ -1,7 +1,7 @@
 import '@/utils/polyfill';
 import Head from 'next/head';
 import dynamic from 'next/dynamic';
-import { isPrivateReader, privateShelfUrl } from '@/services/privateBookshelf/readerHost';
+import { isPrivateReader } from '@/services/privateBookshelf/readerHost';
 
 const ReaderHost = dynamic(() => import('@/components/privateBookshelf/ReaderHost'), { ssr: false });
 
@@ -19,10 +19,8 @@ export default function MokeReaderPage({ bookId }: { bookId?: string }) {
   return (
     <>
       <Head>
-        <title>Readest</title>
-        {isPrivateReader
-          ? <link rel='icon' href={`${privateShelfUrl}favicon.ico`} />
-          : <style>{'@view-transition { navigation: auto; }'}</style>}
+        <title>{isPrivateReader ? '听说 · Talechord' : 'Readest'}</title>
+        {!isPrivateReader && <style>{'@view-transition { navigation: auto; }'}</style>}
         {!isPrivateReader && <meta name='viewport' content='initial-scale=1, width=device-width, viewport-fit=cover' />}
       </Head>
       {isPrivateReader ? <ReaderHost bookId={bookId} /> : (

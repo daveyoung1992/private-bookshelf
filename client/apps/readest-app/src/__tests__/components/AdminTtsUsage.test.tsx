@@ -68,12 +68,22 @@ function mobileTail() {
     observe() { listeners.add(this.#notify); }
     disconnect() { listeners.delete(this.#notify); }
   });
-  return () => act(() => {
+  const emit = () => act(() => {
     for (const notify of Array.from(listeners)) {
       notify();
       notify();
     }
   });
+  return {
+    emit,
+    observed: () => listeners.size,
+    // A row can commit before the passive effect registers the observer.
+    // Dispatch only after observe(), not merely after a row appears.
+    more: () => waitFor(() => {
+      expect(listeners.size).toBeGreaterThan(0);
+      emit();
+    }),
+  };
 }
 
 const aiSummary = { input_tokens: 9, output_tokens: 3, total_tokens: 12, calls: 3 };
@@ -90,9 +100,9 @@ test('mobile appends three TTS pages after AI ends, deduplicates by source and r
   methods.adminTtsUsage.mockResolvedValueOnce({ accounts: [], attempts: [
     { ...attempt, id: analysis.id }, { ...attempt, id: 'middle', voice_id: '第二批' },
   ], next_cursor: 'third', summary: { requests: 2, chars: 990 } });
-  tail();
+  await tail.more();
   await link('第二批 · 结果未知');
-  tail();
+  await tail.more();
   await link('青川 · 成功');
   expect(screen.getAllByText('青川 · 结果未知')).toHaveLength(1);
   expect(screen.getByText('model/one · 章节分析 · 成功')).toBeTruthy();
@@ -110,7 +120,7 @@ test('mobile appends three TTS pages after AI ends, deduplicates by source and r
     await link(name);
     expect(main.scrollTop).toBe(380);
   }
-  tail();
+  tail.emit();
   expect(cursors(methods.adminTtsUsage.mock.calls)).toEqual([null, 'second', 'third']);
   expect(calls).toHaveBeenCalledTimes(1);
 });
@@ -122,19 +132,21 @@ test('mobile keeps loading AI while TTS fails, retries only the failed cursor an
   methods.adminTtsUsage.mockRejectedValueOnce(new ApiError(503, 'unavailable'));
   methods.adminAiUsageCalls.mockResolvedValueOnce({ calls: [{ ...analysis, id: 'two', model_id: 'model/two' }],
     summary, next_cursor: 'third' });
-  tail();
+  await tail.more();
   await screen.findByText(/语音合成 · 暂时无法读取/);
-  await link('model/two · 章节分析 · 成功');
-  tail();
-  await link('model/two · 章节分析 · 成功');
-  await waitFor(() => expect(methods.adminAiUsageCalls).toHaveBeenCalledTimes(3));
+  expect((await link('model/two · 章节分析 · 成功')).getAttribute('href')).toBe('#tts-usage/calls/detail/ai/two');
+  await tail.more();
+  // These two different requests intentionally share the same display label.
+  await waitFor(() => expect(screen.getAllByRole('link', { name: 'model/two · 章节分析 · 成功' })
+    .map(row => row.getAttribute('href'))).toEqual(['#tts-usage/calls/detail/ai/two', '#tts-usage/calls/detail/ai/request%3A99']));
+  expect(methods.adminAiUsageCalls).toHaveBeenCalledTimes(3);
   expect(methods.adminTtsUsage).toHaveBeenCalledTimes(2);
   expect(screen.getByText('青川 · 结果未知')).toBeTruthy();
   methods.adminTtsUsage.mockResolvedValueOnce({ accounts: [], attempts: [{ ...attempt, id: 'more', voice_id: '重试成功' }],
     next_cursor: 'second', summary: { requests: 2, chars: 990 } });
   fireEvent.click(screen.getByText('重新读取'));
   await link('重试成功 · 结果未知');
-  tail();
+  tail.emit();
   expect(cursors(methods.adminAiUsageCalls.mock.calls)).toEqual([null, 'ai-next', 'third']);
   expect(cursors(methods.adminTtsUsage.mock.calls)).toEqual([null, 'second', 'second']);
   expect(screen.getByText('14,300 Token · 990 字符')).toBeTruthy();
@@ -147,7 +159,7 @@ test('mobile ignores an old page after changing filters and clears earlier TTS d
   await screen.findByText('共 6 次调用');
   const pending = Promise.withResolvers<Awaited<ReturnType<typeof methods.adminAiUsageCalls>>>();
   methods.adminAiUsageCalls.mockReturnValueOnce(pending.promise);
-  tail();
+  await tail.more();
   await link('青川 · 成功');
   expect(screen.queryByRole('combobox', { name: '书籍' })).toBeNull();
   fireEvent.click(screen.getByRole('button', { name: '筛选调用' }));
@@ -172,9 +184,19 @@ test('mobile ends TTS on its first response and retries an initial AI failure wi
     .mockRejectedValueOnce(new ApiError(503, 'unavailable'));
   setup('#tts-usage/calls', analysis, attempt, { adminTtsUsage: ttsRead, adminAiUsageCalls: aiRead });
   await link('青川 · 结果未知');
+  const pending = Promise.withResolvers<Awaited<ReturnType<typeof aiRead>>>();
+  aiRead.mockReturnValueOnce(pending.promise);
   fireEvent.click(await screen.findByText('重新读取'));
+  await waitFor(() => expect(aiRead).toHaveBeenCalledTimes(2));
+  // The AI retry is still loading; TTS has ended. There is no active
+  // observer to receive a synthetic tail event yet.
+  expect(tail.observed()).toBe(0);
+  tail.emit();
+  expect(cursors(aiRead.mock.calls)).toEqual([null, null]);
+  expect(ttsRead).toHaveBeenCalledTimes(1);
+  pending.resolve({ calls: [analysis], summary, next_cursor: 'more' });
   await link('model/one · 章节分析 · 成功');
-  tail();
+  await tail.more();
   await link('second · 章节分析 · 成功');
   expect(cursors(aiRead.mock.calls)).toEqual([null, null, 'more']);
   expect(ttsRead).toHaveBeenCalledTimes(1);
@@ -184,7 +206,7 @@ test('direct TTS detail without list context checks only the first page', async 
   const tail = mobileTail();
   const methods = setup('#tts-usage/calls/detail/tts/next');
   await screen.findByText('调用记录不可用');
-  tail();
+  tail.emit();
   expect((await link('查看调用明细')).getAttribute('href')).toBe('#tts-usage/calls');
   expect(methods.adminTtsUsage).toHaveBeenCalledTimes(1);
   expect(methods.adminAiUsageCalls).not.toHaveBeenCalled();
@@ -196,7 +218,7 @@ test('resumes the pending cursor after navigating to a loaded detail and discard
   await screen.findByText('共 6 次调用');
   const pending = Promise.withResolvers<Awaited<ReturnType<typeof methods.adminTtsUsage>>>();
   methods.adminTtsUsage.mockReturnValueOnce(pending.promise);
-  tail();
+  await tail.more();
   await link('model/two · 章节分析 · 成功');
   fireEvent.click(await link('青川 · 结果未知'));
   await screen.findByText('t/103');
@@ -213,7 +235,7 @@ test('permission loss clears both ledgers, totals and the TTS detail lookup', as
   const methods = setup('#tts-usage/calls');
   await screen.findByText('共 6 次调用');
   methods.adminTtsUsage.mockRejectedValueOnce(new ApiError(403, 'forbidden'));
-  tail();
+  await tail.more();
   await screen.findByText('0 Token · 0 字符');
   expect(screen.queryByText(/model\/one|青川/)).toBeNull();
   window.location.hash = '#tts-usage/calls/detail/tts/t%2F103';

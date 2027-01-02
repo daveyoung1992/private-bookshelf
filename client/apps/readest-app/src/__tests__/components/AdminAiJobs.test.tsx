@@ -236,13 +236,29 @@ function phone() {
   const media = window.matchMedia('');
   vi.spyOn(window, 'matchMedia').mockReturnValue({ ...media, matches: true });
   vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(4000);
-  let tail: (() => void) | undefined;
+  const listeners = new Set<() => void>();
   vi.stubGlobal('IntersectionObserver', class {
-    constructor(private notify: (entries: { isIntersecting: boolean }[]) => void) {}
-    observe() { tail = () => this.notify([{ isIntersecting: true }]); }
-    disconnect() { tail = undefined; }
+    #notify: () => void;
+    constructor(notify: (entries: { isIntersecting: boolean }[]) => void) {
+      this.#notify = () => notify([{ isIntersecting: true }]);
+    }
+    observe() { listeners.add(this.#notify); }
+    disconnect() { listeners.delete(this.#notify); }
   });
-  return () => tail;
+  const emit = (pulses: number) => act(() => {
+    for (const notify of Array.from(listeners)) {
+      for (let i = 0; i < pulses; i++) notify();
+    }
+  });
+  return {
+    observed: () => listeners.size,
+    emit,
+    // A dialogue row can commit before the passive effect calls observe().
+    more: (pulses = 1) => waitFor(() => {
+      expect(listeners.size).toBeGreaterThan(0);
+      emit(pulses);
+    }),
+  };
 }
 
 test.each([0, 1, 20, 21])('mobile browsing stops at the exact end of %i lines', async count => {
@@ -253,39 +269,56 @@ test.each([0, 1, 20, 21])('mobile browsing stops at the exact end of %i lines', 
   render(<main className='pbs-admin-main'><AdminAiJobs api={api} books={[]} jobId={job.id} /></main>);
   await screen.findByRole('button', { name: '开始复核' });
   if (count > 20) {
-    const more = tail()!;
-    act(() => { more(); more(); });
+    await tail.more(2);
     await screen.findByText('发言 21');
   }
   expect(screen.queryByRole('button', { name: '下一页' })).toBeNull();
-  expect(tail()).toBeUndefined();
+  expect(tail.observed()).toBe(0);
   expect(adminAiJobPage.mock.calls.map(call => call[1])).toEqual(count > 20 ? [0, 1] : [0]);
 });
 
 test('mobile discards the old continuation after a character change and retries only the failed batch', async () => {
   const tail = phone();
+  const first = Promise.withResolvers<typeof page>();
+  const changed = Promise.withResolvers<typeof page>();
   const pending = Promise.withResolvers<typeof page>();
   const adminAiJobPage = vi.fn(async (_id: string, index: number, selected?: string, _signal?: AbortSignal) => {
-    if (!index) return { ...page, character: characters[selected ? 1 : 0]! };
+    if (!index) return selected ? changed.promise : first.promise;
     if (!selected) return pending.promise;
     throw new ApiError(503, 'unavailable');
   });
   const api = { adminAiJobStatus: async () => status, adminAiJobPage } as unknown as PrivateBookshelfApi;
   render(<main className='pbs-admin-main'><AdminAiJobs api={api} books={[]} jobId={job.id} /></main>);
+  await waitFor(() => expect(adminAiJobPage).toHaveBeenCalledTimes(1));
+  expect(tail.observed()).toBe(0);
+  tail.emit(1);
+  expect(adminAiJobPage.mock.calls.map(call => call[1])).toEqual([0]);
+  first.resolve(page);
   await screen.findByText('发言 1');
-  act(() => tail()!());
+  await tail.more();
+  expect(adminAiJobPage.mock.calls.map(call => call[1])).toEqual([0, 1]);
   fireEvent.change(screen.getByLabelText('选择人物'), { target: { value: 'second' } });
   await waitFor(() => expect(adminAiJobPage).toHaveBeenCalledTimes(3));
   expect(adminAiJobPage.mock.calls[1]?.[3]?.aborted).toBe(true);
   await act(async () => pending.resolve({ ...page, page: 1, dialogue: [{ ...dialogue[20]!, quote: '过期结果' }] }));
   expect(screen.queryByText('过期结果')).toBeNull();
-  act(() => tail()!());
+  // Changing the character retires the observer while its new first page loads.
+  expect(tail.observed()).toBe(0);
+  tail.emit(1);
+  expect(adminAiJobPage.mock.calls.map(call => call[1])).toEqual([0, 1, 0]);
+  changed.resolve({ ...page, character: characters[1]! });
+  await waitFor(() => expect(screen.getByLabelText('选择人物')).toHaveProperty('value', 'second'));
+  await tail.more();
   await screen.findByText(/发言读取失败/);
   expect(screen.getByText('发言 1')).toBeTruthy();
   adminAiJobPage.mockResolvedValueOnce({ ...page, page: 1, dialogue: dialogue.slice(20) });
   fireEvent.click(button('重新读取'));
   await screen.findByText('发言 21');
-  expect(adminAiJobPage.mock.calls.map(call => call[1])).toEqual([0, 1, 0, 1, 1]);
+  expect(adminAiJobPage.mock.calls.map(call => [call[1], call[2]])).toEqual([
+    [0, undefined], [1, undefined], [0, 'second'], [1, 'second'], [1, 'second'],
+  ]);
+  expect(screen.queryByText('过期结果')).toBeNull();
+  expect(tail.observed()).toBe(0);
 });
 
 test('mobile review changes survive virtual row unmount and submit only on explicit save', async () => {

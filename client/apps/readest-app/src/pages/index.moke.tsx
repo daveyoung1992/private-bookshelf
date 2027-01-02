@@ -2,7 +2,7 @@ import '@/utils/polyfill';
 import Head from 'next/head';
 import { useRouter } from 'next/router';
 import { Button, Input, Select } from '@headlessui/react';
-import { BookOpen, ChevronLeft, CircleUserRound, Headphones, Library, List, ListFilter, Palette, Play, Search, Settings, Type, Users, X } from 'lucide-react';
+import { ChevronLeft, CircleUserRound, Headphones, Library, List, ListFilter, Palette, Play, Search, Settings, Type, Users, X } from 'lucide-react';
 import { DockBar } from '@/components/privateBookshelf/DockBar';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { ShelfBookCover, scopeShelfCover, type ShelfCoverLoader } from '@/components/privateBookshelf/ShelfBookCover';
@@ -564,11 +564,9 @@ export default function PrivateBookshelfHome() {
   return (
     <>
       <Head>
-        <title>私有书架 · Private Bookshelf</title>
+        <title>听说 · Talechord</title>
         <meta name='description' content='在自己的服务器上阅读和听书。' />
         <meta name='referrer' content='no-referrer' />
-        <link rel='icon' href={`${privateShelfUrl}favicon.ico`} />
-        <link rel='apple-touch-icon' sizes='256x256' href={`${privateShelfUrl}apple-touch-icon.png`} />
       </Head>
       <main className={s['page']} style={stage === 'loading' ? undefined : shelfTheme} onClick={navigateBook}>
         {!settingsOpen && <div className={s['shell']} id='books'>
@@ -576,7 +574,7 @@ export default function PrivateBookshelfHome() {
             <header className={s['header']}>
               {ready && detailId
                 ? <a className={s['backLink']} href='#books' aria-label='返回书架'><ChevronLeft size={20} />书架</a>
-                : <h1>{ready ? '书架' : '私有书架'}</h1>}
+                : <h1>{ready ? '书架' : '听说'}</h1>}
               {baseUrl && !ready && (!entry || entry.kind === 'blocked') && <Button className={s['icon']} aria-label='设置'
                 title='设置' onClick={openSettings}><CircleUserRound size={25} /></Button>}
             </header>
@@ -597,7 +595,7 @@ export default function PrivateBookshelfHome() {
           {stage === 'loading' && <p role='status'>正在打开书架…</p>}
           {(stage === 'login' || stage === 'setup') && (
             <section className={s['auth']}>
-              <BookOpen size={36} aria-hidden='true' />
+              <img src={`${privateShelfUrl}talechord-icon-192.png`} alt='听说 Talechord' width={96} height={96} style={{ borderRadius: 20 }} />
               {stage === 'setup' ? <>
                 <h2>连接书架</h2>
                 {entry && <p className={s['error']} role='alert'>请将后台地址设为本站地址，再重新打开邀请或登录。</p>}

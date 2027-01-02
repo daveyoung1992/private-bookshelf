@@ -6,6 +6,7 @@ import { saveHostConfig, saveSession } from '@/services/privateBookshelf';
 const book = { id: '书/%2F ?#+&', title: '雾港', enabled: true };
 const encoded = encodeURIComponent(book.id);
 const queries: Record<string, string>[] = [];
+let historyPage2Gate: Promise<void> | undefined;
 vi.mock('@/components/privateBookshelf/AdminChapters', () => ({ AdminChapters: () => <h1>章节总览</h1> }));
 
 beforeEach(() => {
@@ -22,6 +23,7 @@ beforeEach(() => {
       case '/api/admin/tasks': {
         queries.push(Object.fromEntries(url.searchParams));
         const active = url.searchParams.get('view') === 'active';
+        if (historyPage2Gate && !active && url.searchParams.get('offset') === '30') await historyPage2Gate;
         return Response.json({ tasks: [], next_offset: active ? null : 60, reading_file_queue: null,
           ...(active && { summary: { workers_used: 1, workers_limit: 2, running_count: 1, queued_count: 0, immediate_active_count: 0 } }) });
       }
@@ -39,6 +41,7 @@ afterEach(() => {
   window.localStorage.clear();
   window.history.replaceState(null, '', '/');
   queries.length = 0;
+  historyPage2Gate = undefined;
 });
 function open(hash: string) {
   window.history.replaceState(null, '', hash);
@@ -62,13 +65,29 @@ test('direct blocker route selects the task section, tab changes and browser his
 });
 
 test('history restores filters and page, then resets the page when filtering', async () => {
-  open('#tasks?view=history&category=audio&page=2');
-  await screen.findByText('第 2 页');
-  expect(screen.getByLabelText('按类型筛选')).toHaveProperty('value', 'audio');
-  expect(queries).toEqual([{ view: 'history', category: 'audio', limit: '30', offset: '30' }]);
+  let releasePage2!: () => void;
+  historyPage2Gate = new Promise<void>(resolve => { releasePage2 = resolve; });
+  try {
+    open('#tasks?view=history&category=audio&page=2');
+    await screen.findByText('第 2 页');
+    expect(screen.getByLabelText('按类型筛选')).toHaveProperty('value', 'audio');
+    await waitFor(() => expect(queries).toEqual([{ view: 'history', category: 'audio', limit: '30', offset: '30' }]));
+    // The page label follows the route, not API readiness. Hold the response
+    // to prove a click before the pagination control is enabled does nothing.
+    const next = screen.getByRole('button', { name: '下一页' });
+    expect(next).toHaveProperty('disabled', true);
+    fireEvent.click(next);
+    expect(window.location.hash).toBe('#tasks?view=history&category=audio&page=2');
+    expect(queries).toEqual([{ view: 'history', category: 'audio', limit: '30', offset: '30' }]);
+  } finally {
+    releasePage2();
+    historyPage2Gate = undefined;
+  }
+  await waitFor(() => expect(screen.getByRole('button', { name: '下一页' })).toHaveProperty('disabled', false));
   fireEvent.click(screen.getByRole('button', { name: '下一页' }));
   await screen.findByText('第 3 页');
   expect(window.location.hash).toBe('#tasks?view=history&category=audio&page=3');
+  await waitFor(() => expect(queries.at(-1)).toEqual({ view: 'history', category: 'audio', limit: '30', offset: '60' }));
   fireEvent.change(screen.getByLabelText('按书筛选'), { target: { value: book.id } });
   await waitFor(() => expect(queries.at(-1)).toEqual({ view: 'history', category: 'audio', limit: '30', offset: '0', book_id: book.id }));
   expect(window.location.hash).toBe(`#tasks?view=history&book=${encoded}&category=audio`);
