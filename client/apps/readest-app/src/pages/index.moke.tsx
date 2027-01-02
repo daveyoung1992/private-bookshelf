@@ -595,7 +595,7 @@ export default function PrivateBookshelfHome() {
           {stage === 'loading' && <p role='status'>正在打开书架…</p>}
           {(stage === 'login' || stage === 'setup') && (
             <section className={s['auth']}>
-              <img src={`${privateShelfUrl}talechord-logo-512.png`} alt='听说 Talechord' width={96} height={96} style={{ borderRadius: 20 }} />
+              <img src={`${privateShelfUrl}talechord-icon-192.png`} alt='听说 Talechord' width={96} height={96} style={{ borderRadius: 20 }} />
               {stage === 'setup' ? <>
                 <h2>连接书架</h2>
                 {entry && <p className={s['error']} role='alert'>请将后台地址设为本站地址，再重新打开邀请或登录。</p>}
