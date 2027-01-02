@@ -36,7 +36,12 @@ const voices = ['narrator', 'speaker', 'backup'].map((id) => ({
 function open(dbPath: string, autoStartAnalysis = true) {
   const db = createDatabase(loadConfig({ PBS_DB_PATH: dbPath, PBS_DEMO_MODE: '1' }));
   const settings = new ManagedTtsSettings(db, {
-    PBS_TTS_ACCOUNTS: JSON.stringify([{ id: 'mock', label: 'Mock', provider: 'mock', local: true, voices }]),
+    PBS_TTS_ACCOUNTS: JSON.stringify([
+      { id: 'mock', label: 'Mock', provider: 'mock', local: true, voices: voices.slice(0, 2) },
+      // backup lives on its own account so same-voice member switches are
+      // genuinely cross-account in combination tests.
+      { id: 'mock2', label: 'Mock2', provider: 'mock', local: true, voices: voices.slice(2) },
+    ]),
   });
   const analyses = new AiJobs(db, {
     getDefault: () => ({ account_id: 'fixture', model_id: 'model' }),
@@ -1484,11 +1489,12 @@ test('same-voice uncertain retries stay within the durable dispatch budget acros
     jobs.action(job.id, 'resume');
   };
   jobs.startScheduler();
-  // Both members share this fixture's single account, so its failure hold
-  // blocks an instant member switch here (proven separately with distinct
-  // accounts in cast-voice-continuity); the queue retry takes over.
   await status(jobs, job.id, 'waiting');
-  assert.equal(groupSends(), 1);
+  // Combination proof: one round really switched members across accounts, so
+  // dispatches outran queue retries (a single-account 11 could be explained
+  // by MAX_RETRIES alone; this cannot).
+  assert.deepEqual(sent.filter(id => id !== 'narrator'), ['speaker', 'backup']);
+  let outranRetries = false;
   for (let cycle = 0; cycle < 12 && jobs.get(job.id)?.status !== 'failed'; cycle++) {
     if (cycle === 2) {
       // Restart mid-recovery: neither the queue retry count nor the durable
@@ -1501,9 +1507,13 @@ test('same-voice uncertain retries stay within the durable dispatch budget acros
     await until(() => ['waiting', 'failed'].includes(jobs.get(job.id)!.status)
       && (jobs.get(job.id)!.retry_at === null || Date.parse(jobs.get(job.id)!.retry_at!) > Date.now()));
     await delay(20);
+    const current = jobs.get(job.id)!;
+    if (current.dispatch_count > current.retry_count + 1) outranRetries = true;
   }
+  assert.ok(outranRetries,
+    'cross-member instant switches must make dispatch_count exceed retry_count+1 during recovery');
   const failed = await status(jobs, job.id, 'failed');
-  assert.equal(failed.error, 'timeout');
+  assert.equal(failed.error, 'dispatch_limit');
   assert.equal(failed.retry_at, null);
   // MAX_ATTEMPTS per call and MAX_RETRIES=10 in the queue would naively allow
   // far more; the durable budget caps this segment at 11 actual dispatches.
@@ -1514,6 +1524,14 @@ test('same-voice uncertain retries stay within the durable dispatch budget acros
     ORDER BY rowid`).all(group.id).map(row => row.status);
   assert.equal(attempts.length, 11);
   assert.ok(attempts.every(status => status === 'uncertain'));
+  // Budget exhausted: a fresh worker plus wake/resume sends nothing more.
+  jobs.close();
+  jobs = makeJobs();
+  jobs.startScheduler();
+  db.prepare('UPDATE audio_jobs SET retry_at = 0 WHERE id = ?').run(job.id);
+  await delay(100);
+  assert.equal(groupSends(), 11, 'exhausted durable budget must not send again after restart');
+  assert.equal(jobs.get(job.id)?.dispatch_count, 11);
 });
 
 test('role replacement stages canonical bounds, survives pause and restart, then atomically updates the old voice', async (t) => {
