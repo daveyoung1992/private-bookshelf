@@ -1,4 +1,4 @@
-// Mobile reader history, including touch (where tapping a button need not focus it).
+// Reader tool history, including mobile touch (where tapping a button need not focus it).
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
@@ -23,10 +23,11 @@ const api = `http://127.0.0.1:${server.address().port}`;
 const browser = process.env.PBS_E2E_ENGINE === 'webkit' ? await webkit.launch() : await launchBrowser();
 
 async function check(width, path) {
-  const height = width === 320 ? 568 : 844;
+  const mobile = path !== 'desktop-tools';
+  const height = mobile ? (width === 320 ? 568 : 844) : 800;
   const username = `reader-${path}-${width}`;
   createUser(db, parseUserInput({ username, password: secret, access_scope: 'all' }, true));
-  const page = await browser.newPage({ viewport: { width, height }, locale: 'zh-CN', isMobile: true, hasTouch: true, serviceWorkers: 'block' });
+  const page = await browser.newPage({ viewport: { width, height }, locale: 'zh-CN', isMobile: mobile, hasTouch: mobile, serviceWorkers: 'block' });
   page.setDefaultTimeout(10000);
   const errors = [];
   let speaks = 0;
@@ -41,7 +42,7 @@ async function check(width, path) {
   const role = (type, name) => page.getByRole(type, { name, exact: typeof name === 'string' });
   const button = name => role('button', name);
   const hidden = target => target.waitFor({ state: 'hidden' });
-  const tap = name => button(name).tap();
+  const tap = name => mobile ? button(name).tap() : button(name).click();
   const back = () => page.goBack();
   const escape = () => page.keyboard.press('Escape');
   // macOS WebKit uses Option-Tab for links and buttons with full keyboard access off.
@@ -234,6 +235,45 @@ async function check(width, path) {
       await back();
       await cover.waitFor();
       assert.equal(speaks, 0);
+    } else if (path === 'desktop-tools') {
+      const reader = page.locator('foliate-view');
+      const nextChapter = page.getByRole('contentinfo', { name: '底部栏' }).getByTitle('下一章', { exact: true });
+      const prevChapter = page.getByRole('contentinfo', { name: '底部栏' }).getByTitle('上一章', { exact: true });
+      const waitForChapter = ordinal => page.waitForFunction(expected => {
+        const view = document.querySelector('foliate-view');
+        return view?.lastLocation?.cfi && view.resolveCFI(view.lastLocation.cfi).index + 1 === expected;
+      }, ordinal);
+      const expectPeople = async (ordinal, name) => {
+        await people.getByText(`第 ${ordinal} 章`, { exact: true }).waitFor();
+        await people.getByRole('button', { name: `为${name}换音色`, exact: true }).waitFor();
+      };
+      await role('link', book.title).click();
+      await waitForChapter(1);
+      await page.mouse.move(width / 2, height - 10);
+      await button('人物').click();
+      await expectPeople(1, '林小满');
+      await page.mouse.move(width / 2, height / 2);
+      await checkHit(nextChapter, false);
+      await nextChapter.click();
+      await waitForChapter(2);
+      await expectPeople(2, '阿婆');
+      assert.equal(await people.getByText('第 1 章', { exact: true }).count(), 0);
+
+      const chapterTwo = await reader.evaluate(view => view.lastLocation.cfi);
+      await back();
+      await hidden(people);
+      await page.goForward();
+      await expectPeople(2, '阿婆');
+      assert.equal(await reader.evaluate(view => view.lastLocation.cfi), chapterTwo);
+
+      await checkHit(prevChapter, false);
+      await prevChapter.click();
+      await waitForChapter(1);
+      await expectPeople(1, '林小满');
+      await button('返回阅读').click();
+      await hidden(people);
+      await checkHit(button('人物'));
+      assert.equal(speaks, 0);
     } else {
       await role('link', `听《${long.title}》`).tap();
       await tap('播放');
@@ -265,8 +305,10 @@ async function check(width, path) {
   } finally { await page.close(); }
 }
 try {
-  for (const path of process.argv.slice(2).length ? process.argv.slice(2) : ['detail', 'tools', 'player']) {
-    for (const width of [320, 390]) await check(width, path);
+  const paths = process.argv.length > 2 ? process.argv.slice(2) : ['detail', 'tools', 'player'];
+  if (process.argv.length <= 2 && process.env.PBS_E2E_ENGINE !== 'webkit') paths.push('desktop-tools');
+  for (const path of paths) {
+    for (const width of path === 'desktop-tools' ? [1280] : [320, 390]) await check(width, path);
   }
 } finally {
   await browser.close();

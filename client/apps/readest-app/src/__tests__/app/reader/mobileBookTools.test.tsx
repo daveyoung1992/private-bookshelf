@@ -89,9 +89,6 @@ it.each([390, 768, 1280])('opens only the current valid chapter from the %i px r
     expect(dock).toBeNull();
   }
   const button = () => (dock ? within(dock) : screen).getByRole('button', { name: '人物' });
-  const events = vi.spyOn(window, 'dispatchEvent');
-  const characterEvents = () => events.mock.calls.flatMap(([event]) =>
-    event.type === 'pbs:characters' ? [(event as CustomEvent).detail] : []);
   for (const [chapterIndex, playing] of [[1, ''], [0, 'real-id']] as const) {
     state.playing = playing;
     page.rerender(footer());
@@ -99,7 +96,7 @@ it.each([390, 768, 1280])('opens only the current valid chapter from the %i px r
     fireEvent.click(button());
     expect(state.reader.setBottomBarTab).toHaveBeenLastCalledWith('people');
   }
-  expect(characterEvents()).toEqual([{ bookId: 'real-id', chapterIndex: 1 }, { bookId: 'real-id', chapterIndex: 0 }]);
+  expect(state.reader.setBottomBarTab).toHaveBeenCalledTimes(2);
   expect(state.dispatch).not.toHaveBeenCalled();
 
   if (width >= 640) {
@@ -118,7 +115,6 @@ it.each([390, 768, 1280])('opens only the current valid chapter from the %i px r
   page.rerender(footer());
   expect(button().hasAttribute('disabled')).toBe(true);
   fireEvent.click(button());
-  expect(characterEvents()).toHaveLength(2);
   expect(state.reader.setBottomBarTab).not.toHaveBeenCalled();
 });
 

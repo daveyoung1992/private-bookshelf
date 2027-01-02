@@ -9,8 +9,9 @@ import Providers from '@/components/Providers';
 import { EnvProvider } from '@/context/EnvContext';
 import { useBookDataStore } from '@/store/bookDataStore';
 import { useLibraryStore } from '@/store/libraryStore';
+import { useReaderProgressStore } from '@/store/readerProgressStore';
 import { useReaderStore } from '@/store/readerStore';
-import { ReaderCharacters } from './ReaderCharacters';
+import { ReaderCharacters, type ReaderCharactersProps } from './ReaderCharacters';
 import { ApiError, PrivateBookshelfApi } from '@/services/privateBookshelf/api';
 import { BOOK_CAST_VOICE, PrivateBookshelfTTSClient } from '@/services/privateBookshelf/PrivateBookshelfTTSClient';
 import {
@@ -63,9 +64,14 @@ function ReaderStatus({ message, action, actionLabel }: { message: string; actio
   </main>;
 }
 
-function ReaderPeople({ hash, children }: { hash: string; children: React.ReactNode }) {
-  const open = useReaderStore(state => state.bottomBarTab === 'people' && state.hoveredBookKey?.startsWith(`${hash}-`));
-  return open ? <div className='pbs-people-page'>{children}</div> : null;
+function ReaderPeople({ hash, ...props }: Pick<ReaderCharactersProps, 'client' | 'bookId' | 'bookTitle'> & { hash: string }) {
+  const bookKey = useReaderStore(state =>
+    state.bottomBarTab === 'people' && state.hoveredBookKey?.startsWith(`${hash}-`) ? state.hoveredBookKey : null);
+  const chapterIndex = useReaderProgressStore(state => bookKey ? state.progresses[bookKey]?.index : null);
+  return bookKey ? <div className='pbs-people-page'>
+    <ReaderCharacters {...props} chapterIndex={chapterIndex ?? null} initialView='chapter'
+      onBack={() => useReaderStore.getState().setBottomBarTab('')} />
+  </div> : null;
 }
 
 export default function ReaderHost({ bookId }: { bookId?: string } = {}) {
@@ -81,19 +87,6 @@ export default function ReaderHost({ bookId }: { bookId?: string } = {}) {
   const [attempt, setAttempt] = useState(0);
   const [historyStatus, setHistoryStatus] = useState<{ message: string; retry?: () => void } | null>(null);
   const reopen = () => setAttempt(value => value + 1);
-  const [peopleChapter, setPeopleChapter] = useState<number>();
-  useEffect(() => {
-    setPeopleChapter(undefined);
-    if (!reader) return;
-    const open = (event: Event) => {
-      const data = (event as CustomEvent).detail;
-      if (data?.bookId === reader.bookId && Number.isInteger(data.chapterIndex) && data.chapterIndex >= 0) {
-        setPeopleChapter(data.chapterIndex);
-      }
-    };
-    window.addEventListener('pbs:characters', open);
-    return () => window.removeEventListener('pbs:characters', open);
-  }, [reader]);
 
   useEffect(() => {
     setReader(undefined);
@@ -465,10 +458,8 @@ export default function ReaderHost({ bookId }: { bookId?: string } = {}) {
     {reader && (!bookId || reader.bookId === bookId) ? <EnvProvider>
       <Providers>
         <Reader ids={reader.hash} plugins={historyStatus ? undefined : reader.plugins} />
-        {peopleChapter !== undefined && !historyStatus && !away && <ReaderPeople hash={reader.hash}>
-          <ReaderCharacters client={reader.api} bookId={reader.bookId} bookTitle={reader.title}
-            chapterIndex={peopleChapter} initialView='chapter' onBack={() => useReaderStore.getState().setBottomBarTab('')} />
-        </ReaderPeople>}
+        {!historyStatus && !away && <ReaderPeople hash={reader.hash}
+          client={reader.api} bookId={reader.bookId} bookTitle={reader.title} />}
         {!away && !historyStatus && (error || speechStatus || anchorStatus) && (
           <div className={`toast toast-center toast-middle pointer-events-none z-[130] ${styles['notice']}`}
             data-capture-invalidating-overlay='true'>

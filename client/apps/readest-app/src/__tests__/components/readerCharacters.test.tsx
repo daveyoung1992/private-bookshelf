@@ -113,6 +113,31 @@ it('discards late responses on book change and removes visible data when the log
   expect(screen.getByRole('alert').textContent).toContain('登录');
 });
 
+it('replaces chapter data in the open panel and ignores a response after returning to the previous chapter', async () => {
+  const input = { ...props(), initialView: 'chapter' as const };
+  const pending = Promise.withResolvers<Response>();
+  fetchMock.mockResolvedValueOnce(Response.json(data(1)))
+    .mockReturnValueOnce(pending.promise).mockResolvedValueOnce(Response.json(data(1)));
+
+  const { rerender } = render(<ReaderCharacters {...input} />);
+  await screen.findByText('小青', { selector: 'strong' });
+  rerender(<ReaderCharacters {...input} chapterIndex={1} />);
+  expect(screen.getByText('第 2 章')).toBeTruthy();
+  expect(screen.queryByText('小青', { selector: 'strong' })).toBeNull();
+  rerender(<ReaderCharacters {...input} chapterIndex={1} />);
+  expect(fetchMock).toHaveBeenCalledTimes(2);
+
+  rerender(<ReaderCharacters {...input} />);
+  expect(fetchMock.mock.calls[1]?.[1]?.signal?.aborted).toBe(true);
+  await screen.findByText('小青', { selector: 'strong' });
+  const late = data(2);
+  late.characters[0]!.name = '第二章人物';
+  await act(async () => pending.resolve(Response.json(late)));
+  expect(screen.getByText('第 1 章')).toBeTruthy();
+  expect(screen.queryByText('第二章人物')).toBeNull();
+  expect(fetchMock.mock.calls.map(([url]) => new URL(String(url)).search)).toEqual(['?chapter=1', '?chapter=2', '?chapter=1']);
+});
+
 it('does not fall back to the whole book on a missing chapter or a rejected request', async () => {
   const input = props();
   fetchMock.mockResolvedValueOnce(Response.json({ error: 'private-error' }, { status: 404 }))
