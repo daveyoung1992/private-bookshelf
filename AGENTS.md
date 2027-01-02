@@ -4,7 +4,7 @@
 
 ## 新想法与新任务
 
-除非用户明确要求跳过相应步骤，每个新想法或新任务都先读取并执行 [bookshelf-collaboration](.agents/skills/bookshelf-collaboration/SKILL.md)。先查 Notion 最新讨论和远端分支、PR，明确关联、冲突和处理建议，再继续；已授权的常规协作同步到任务台账，仅在重要进展、异常或需用户决策时汇报。仅讨论时只读。用户已授权同步的确定事项及时在项目 Notion 原讨论串更新，由主会话统一发送。获授权的共同维护按[AI 协作维护工作流](docs/maintenance-workflow.md)运行。
+除非用户明确要求跳过相应步骤，每个新想法或新任务都先读取并执行 [bookshelf-collaboration](.agents/skills/bookshelf-collaboration/SKILL.md)。先查 Notion 最新讨论和远端分支、PR，明确关联、冲突和处理建议，再继续；可执行任务以 GitHub Issues 为准（Notion 仅作讨论与决策），仅在重要进展、异常或需用户决策时汇报。仅讨论时只读。用户已授权同步的确定事项及时在项目 Notion 原讨论串更新，由主会话统一发送。获授权的共同维护按[AI 协作维护工作流](docs/maintenance-workflow.md)运行。
 
 ## 代码与运行边界
 

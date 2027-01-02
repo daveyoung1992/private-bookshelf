@@ -14,6 +14,7 @@ description: 私有书架每个新想法、新问题或新任务开始时默认�
 
 ```sh
 git ls-remote --heads REMOTE
+gh issue list --repo HOST/OWNER/REPO --state open --limit 100
 gh pr list --repo HOST/OWNER/REPO --state open --limit 100 --json number,title,url,baseRefName,headRefName,updatedAt,isDraft
 gh pr list --repo HOST/OWNER/REPO --state all --search 'sort:updated-desc' --limit 20 --json number,title,state,url,updatedAt
 ```
@@ -22,7 +23,7 @@ gh pr list --repo HOST/OWNER/REPO --state all --search 'sort:updated-desc' --lim
 
 ## 先说明影响，再继续
 
-确认相关决定和 PR、对本次范围的影响及下一步；获持续授权的协作把普通进度放在共享台账，仅在重要进展、异常和需要产品负责人决定时简述给用户，其他请求按用户当前要求回应。检查是否已实现、有人在做、存在前置依赖，或在文件、接口语义、权限、交互和发布顺序上冲突。文件相同要核对实际差异。实现状态看对应分支和提交，意图看最新明确决定。证据矛盾时说明分歧。
+确认相关决定和 PR、对本次范围的影响及下一步；获持续授权的协作把可执行任务和普通进度记在对应 GitHub Issue 或既有 PR，Notion 仅作讨论与决策；已核实缺陷记录确切版本、复现、实际／预期、用户影响与验收，未核实的保留为候选。仅在重要进展、异常和需要产品负责人决定时简述给用户，其他请求按用户当前要求回应。检查是否已实现、有人在做、存在前置依赖，或在文件、接口语义、权限、交互和发布顺序上冲突。文件相同要核对实际差异。实现状态看对应分支和提交，意图看最新明确决定。证据矛盾时说明分歧。
 
 没有冲突就直接继续原请求。能复用的工作优先复用，能隔离的改动划清范围。只有确实需要用户取舍时才暂停受影响部分。来源不可用时尝试恢复，说明未核实范围，继续可独立完成的工作，不声称已排除冲突。
 
