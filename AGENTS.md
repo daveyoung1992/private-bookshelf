@@ -4,7 +4,7 @@
 
 ## 新想法与新任务
 
-除非用户明确要求跳过相应步骤，每个新想法或新任务都先读取并执行 [bookshelf-collaboration](.agents/skills/bookshelf-collaboration/SKILL.md)。先查 Notion 最新讨论和远端分支、PR，向用户简述关联、冲突与处理建议，再继续。仅讨论时只读。用户已授权同步的确定事项及时在项目 Notion 原讨论串更新，由主会话统一发送。
+除非用户明确要求跳过相应步骤，每个新想法或新任务都先读取并执行 [bookshelf-collaboration](.agents/skills/bookshelf-collaboration/SKILL.md)。先查 Notion 最新讨论和远端分支、PR，明确关联、冲突和处理建议，再继续；已授权的常规协作同步到任务台账，仅在重要进展、异常或需用户决策时汇报。仅讨论时只读。用户已授权同步的确定事项及时在项目 Notion 原讨论串更新，由主会话统一发送。获授权的共同维护按[AI 协作维护工作流](docs/maintenance-workflow.md)运行。
 
 ## 代码与运行边界
 
@@ -21,7 +21,7 @@
 ## 变更与验证
 
 - 前端优先复用项目已采用的组件库、组合和主题。仅当现有库无法满足明确的功能或视觉要求时编写自有组件。
-- 开发及发布前查阅开放 PR 和远端分支。评审时核对隐私、许可证、回归和 CI 结果。提交前运行 `node scripts/scan-hygiene.mjs`。只有用户明确要求时才提交 Git。
+- 开发及发布前查阅开放 PR 和远端分支。评审时核对隐私、许可证、回归和 CI 结果。提交前运行 `node scripts/scan-hygiene.mjs`。仅在用户明确要求或有适用的维护者持续授权时提交 Git；自主提交、审查与合并必须遵守[工作流](docs/maintenance-workflow.md)，发布另行授权。
 - Web 构建用 pnpm 11.1.1，CI 只构建 `build:reader`，并在隔离环境做测试和卫生检查。CI 不部署，也不访问运行中的站点、真实书源或供应商。 [验收命令](docs/RELEASE_CHECKLIST.md)
 - 受管站点为所有有书籍权限的账号启用新的听书能力。替代实现上线后清理被取代的路径，代码回退使用 Git，运行数据单独备份。使用现有受管发布脚本，容器仅通过回环地址和 TLS 反代提供服务。实际站点配置、凭据和备份放在仓库外。 [部署与恢复](docs/deployment.md)
 
