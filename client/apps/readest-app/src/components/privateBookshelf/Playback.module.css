@@ -118,6 +118,23 @@
   border-radius: 3px;
   overflow: hidden;
 }
+/* Keep the pinned TOC's scrollport above the full-width desktop transport. */
+:global(body):has(.player[data-reading]:not([data-reading-mobile], [inert]))
+  :global([data-pbs-pinned-sidebar]:has(.toc-list)) {
+  padding-bottom: var(--pbs-reader-player-inset, 0px);
+}
+/* The virtual list normally has a 400px preferred minimum. Allow it to fit
+   the space left by the player in short windows. */
+:global(body):has(.player[data-reading]:not([data-reading-mobile], [inert]))
+  :global([data-pbs-pinned-sidebar] .toc-list) {
+  height: 100%;
+}
+:global(body):has(.player[data-reading]:not([data-reading-mobile], [inert]))
+  :global([data-pbs-pinned-sidebar] .toc-list > div),
+:global(body):has(.player[data-reading]:not([data-reading-mobile], [inert]))
+  :global([data-pbs-pinned-sidebar] .toc-list [data-virtuoso-scroller]) {
+  max-height: 100%;
+}
 /* Switch the two geometries together while the mobile transport is on screen. */
 :global(body):has(.player[data-reading-mobile]) :global([data-pbs-mobile-toolbar]) {
   animation: none;

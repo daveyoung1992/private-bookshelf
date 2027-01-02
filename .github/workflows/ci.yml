@@ -167,6 +167,7 @@ jobs:
               PBS_TEST_CAST_RECOVERY=late node --experimental-transform-types tests/e2e/continuous-cast.mjs
               PBS_TEST_CAST_RECOVERY=429 node --experimental-transform-types tests/e2e/continuous-cast.mjs
               node tests/e2e/mobile-listening.mjs
+              node --experimental-transform-types tests/e2e/pinned-toc-player.mjs
               node --experimental-transform-types tests/e2e/playback-quality.mjs
               node --experimental-transform-types tests/e2e/virtual-chapter.mjs
               PBS_TEST_LONG_CHAPTER=1 node --experimental-transform-types tests/e2e/virtual-chapter.mjs
