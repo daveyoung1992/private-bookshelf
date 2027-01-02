@@ -1,6 +1,6 @@
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import type { ComponentProps } from 'react';
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { GlobalPlayback } from '@/components/privateBookshelf/GlobalPlayback';
 import { nowPlaying, PlaybackAway } from '@/services/privateBookshelf/playbackNavigation';
 import * as navigation from '@/services/privateBookshelf/playbackNavigation';
@@ -37,6 +37,9 @@ function player(tts: Props['tts'], mounted = true, away = false, layout: Partial
 function mount(tts: Props['tts'], mounted = true, away = false) {
   return render(player(tts, mounted, away));
 }
+beforeEach(() => {
+  vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} });
+});
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
@@ -266,7 +269,6 @@ function shelfDock(doc: Document, top: number, width: number, height: number) {
 function mockDockLayout(width = 390, height = 844) {
   vi.stubGlobal('innerWidth', width);
   vi.stubGlobal('innerHeight', height);
-  vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} });
 }
 
 it('shows a passive dock guide only while dragging, accepts a drop inside the dashed target and docks without toggling playback', () => {

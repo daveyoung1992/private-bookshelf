@@ -221,25 +221,27 @@ function PlaybackBar({
     ], { duration: 360, easing: 'cubic-bezier(.22,.9,.3,1)' });
     return () => animation.cancel();
   }, [collapsed, dockOrigin]);
+  const { bottomOffset, safeAreaMargin } = useMiniPlayerPosition(bookKey, gridInsets, mobile);
+  const readerBottom = away ? 0 : bottomOffset + safeAreaMargin;
   useLayoutEffect(() => {
     const dock = bar.current;
-    if (!away || !dock) return;
+    if (!dock || mobile) return;
     const style = dock.ownerDocument.documentElement.style;
+    const properties = away
+      ? ['--pbs-companion-dock-height', '--pbs-player-height']
+      : ['--pbs-reader-player-inset'];
     const measure = () => {
-      const height = `${dock.offsetHeight}px`;
-      style.setProperty('--pbs-companion-dock-height', height);
-      style.setProperty('--pbs-player-height', height);
+      const inset = `${dock.offsetHeight + readerBottom}px`;
+      for (const property of properties) style.setProperty(property, inset);
     };
     measure();
     const observer = new ResizeObserver(measure);
     observer.observe(dock, { box: 'border-box' });
     return () => {
       observer.disconnect();
-      style.removeProperty('--pbs-companion-dock-height');
-      style.removeProperty('--pbs-player-height');
+      for (const property of properties) style.removeProperty(property);
     };
-  }, [away, collapsed]);
-  const { bottomOffset, safeAreaMargin } = useMiniPlayerPosition(bookKey, gridInsets, mobile);
+  }, [away, collapsed, mobile, readerBottom]);
   const loadCover = useMemo(() => {
     const isCurrent = readingSessionGuard();
     return scopeShelfCover(async (id, signal) => {
@@ -291,7 +293,7 @@ function PlaybackBar({
     };
     return <div hidden={blocked} inert={blocked}>
       <FloatingBall fraction={hasTime ? fraction : spokenFraction} exact={hasTime && sessionId !== undefined}
-        host={playbackPortal(away).ownerDocument.defaultView ?? window} readerBottom={away ? undefined : bottomOffset + safeAreaMargin}
+        host={playbackPortal(away).ownerDocument.defaultView ?? window} readerBottom={away ? undefined : readerBottom}
         mobileToolbarVisible={mobile && mobileToolbarVisible} hidden={blocked}
         isPlaying={isPlaying} isWaiting={isWaiting} label={toggle} onToggle={() => command(tts.handleTogglePlay)} onDock={restore} />
       <Button type='button' className='sr-only focus:not-sr-only pbs-restore-player'
@@ -305,7 +307,7 @@ function PlaybackBar({
   if (!showBar) return null;
   const bottom = mobile
     ? mobileToolbarVisible ? undefined : `calc(${bottomOffset}px + env(safe-area-inset-bottom))`
-    : bottomOffset + safeAreaMargin;
+    : readerBottom;
   return <Menu as='div'>
     {({ open }) => (
       <section ref={bar} aria-label='正在收听' data-testid='global-player' className={`pbs-player ${styles['player']}`}
