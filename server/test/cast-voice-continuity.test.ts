@@ -176,6 +176,40 @@ test('same-voice delivery falls back on a known rejection and recovers after an 
   assert.deepEqual(f.sent, ['a', 'b', 'b', 'c']);
   assert.equal(f.store.lookup(anchor(1, 3))?.actual_voice_id, 'c');
   assert.equal(f.store.lookup(anchor(1))?.actual_voice_id, 'b');
+  // The recovered clip is cached: asking for the same anchor again sends nothing.
+  assert.equal((await f.live(anchor(1, 3))).audio.actualVoiceId, 'c');
+  assert.deepEqual(f.sent, ['a', 'b', 'b', 'c']);
+});
+
+test('same-voice uncertain resend respects the switch, book grants and the per-call attempt cap', async t => {
+  await t.test('switch off', async t => {
+    const f = fixture(t, new DatabaseSync(':memory:'), false);
+    f.group.sameVoice = true;
+    f.failures.set('a', new TtsProviderError('timeout', { delivery: 'unknown', scope: 'network' }));
+    await assert.rejects(f.job(anchor(1)), { code: 'timeout', uncertain: true });
+    assert.deepEqual(f.sent, ['a'], 'no member switch after an unknown receipt when retry is off');
+    assert.equal(f.store.lookup(anchor(1)), null);
+  });
+  await t.test('fallback members without a book grant are not used', async t => {
+    const f = fixture(t, new DatabaseSync(':memory:'), true);
+    f.group.sameVoice = true;
+    f.denied.add('b');
+    f.denied.add('c');
+    f.failures.set('a', new TtsProviderError('timeout', { delivery: 'unknown', scope: 'network' }));
+    await assert.rejects(f.job(anchor(1)), { code: 'timeout', uncertain: true });
+    assert.deepEqual(f.sent, ['a'], 'uncertain recovery must not bypass the book grant');
+    assert.equal(f.store.lookup(anchor(1)), null);
+  });
+  await t.test('every member uncertain stops at MAX_ATTEMPTS sends', async t => {
+    const f = fixture(t, new DatabaseSync(':memory:'), true);
+    f.group.sameVoice = true;
+    for (const id of ['a', 'b', 'c']) {
+      f.failures.set(id, new TtsProviderError('timeout', { delivery: 'unknown', scope: 'network' }));
+    }
+    await assert.rejects(f.job(anchor(1)), { code: 'timeout', uncertain: true });
+    assert.deepEqual(f.sent, ['a', 'b', 'c'], 'one call sends at most MAX_ATTEMPTS=3 times');
+    assert.equal(f.store.lookup(anchor(1)), null);
+  });
 });
 
 test('only the adjacent chapter in the same book, content version, cast and role supplies a preference', t => {

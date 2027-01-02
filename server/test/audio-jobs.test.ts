@@ -1367,6 +1367,155 @@ test('same-voice queue recovers from an uncertain charge with the same bounded r
   assert.equal(attempts.at(-1), 'succeeded');
 });
 
+test('cold start reconciles a same-voice uncertain receipt recorded before the retry marker', async (t) => {
+  // The provider receipt is already in managed_tts_attempts, but the worker died
+  // before #retryFailure could write uncertain_retry_attempt_id. A fresh
+  // AudioJobs must reconcile that row itself (#stopUncertainJobs), not rely on
+  // a marker an earlier waiting state happened to leave behind.
+  for (const mode of ['recover', 'switch-off', 'canceled-unmarked', 'canceled-internal', 'paused', 'budget-exhausted', 'explicit-cancel'] as const) {
+    await t.test(mode, async (t) => {
+      const f = await fixture(t);
+      const { db, settings, book, admin } = f;
+      const group = settings.updateGroup(settings.listGroups()[0]!.id, { same_voice: true });
+      new TtsQuota(db);
+      const sent: string[] = [];
+      const render = async (request: AudioJobRenderRequest) => {
+        request.beforeAttempt();
+        sent.push(request.text);
+        request.beforeCommit('narrator');
+        return { actualVoiceId: 'narrator' };
+      };
+      const before = queue(t, f, { render });
+      const { id } = before.create(admin, { book_id: book.id, selection: { kind: 'range', start: 2, end: 2 } });
+      const workKey = `cold-${mode}`;
+      const now = Date.now();
+      const canceled = mode.startsWith('canceled');
+      db.prepare(`INSERT INTO managed_tts_attempts
+        (id, account_id, voice_id, book_id, provider, user_id, requested_chars, started_at, lease_until,
+         dispatched_at, work_key, source, job_id, status, error, finished_at, group_id)
+        VALUES (?, 'mock', 'speaker', ?, 'mock', ?, 16, ?, ?, ?, ?, 'background', ?, 'uncertain', ?, ?, ?)`)
+        .run(`attempt-${mode}`, book.id, admin.id, now - 60_000, now - 30_000, now - 60_000, workKey, id,
+          canceled ? 'canceled' : 'timeout', now - 30_000, group.id);
+      db.prepare(`UPDATE audio_jobs SET status = ?, error = ?, retry_at = ?, retry_count = ?,
+        attempt_started = 1, attempt_work_key = ?, dispatch_work_key = ?, dispatch_same_voice = 1,
+        uncertain_retry_attempt_id = NULL, inventory_abort_attempt_id = ? WHERE id = ?`)
+        .run(mode === 'paused' ? 'paused' : 'waiting', canceled ? 'attempt_interrupted' : 'timeout',
+          mode === 'paused' ? now + 60_000 : 0, mode === 'budget-exhausted' ? 10 : 0,
+          workKey, workKey, mode === 'canceled-internal' ? `attempt-${mode}` : null, id);
+      // The declaration changed after dispatch: recovery follows the recorded
+      // dispatch, and withdrawing same_voice must not strand the job either.
+      settings.updateGroup(group.id, { same_voice: false });
+      before.close();
+
+      const jobs = queue(t, f, { render, retryUncertain: mode !== 'switch-off' });
+      if (mode === 'recover' || mode === 'explicit-cancel') {
+        const waiting = jobs.get(id)!;
+        assert.equal(waiting.status, 'waiting');
+        assert.equal(waiting.error, 'timeout');
+        assert.equal(waiting.retry_count, 1, 'cold start authorizes exactly one bounded retry');
+        assert.ok(Date.parse(waiting.retry_at!) > Date.now());
+        assert.equal(db.prepare('SELECT uncertain_retry_attempt_id FROM audio_jobs WHERE id = ?').get(id)
+          ?.uncertain_retry_attempt_id, `attempt-${mode}`);
+        assert.deepEqual(sent, [], 'reconciliation itself sends nothing');
+        if (mode === 'explicit-cancel') {
+          assert.equal(jobs.action(id, 'cancel').status, 'canceled');
+          db.prepare('UPDATE audio_jobs SET retry_at = 0 WHERE id = ?').run(id);
+          jobs.startScheduler();
+          await delay(50);
+          assert.equal(jobs.get(id)?.status, 'canceled');
+          assert.deepEqual(sent, [], 'an explicit cancel is never resurrected by recovery');
+          return;
+        }
+        db.prepare('UPDATE audio_jobs SET retry_at = 0 WHERE id = ?').run(id);
+        jobs.startScheduler();
+        await status(jobs, id, 'ready');
+        assert.deepEqual(sent, ['Chapter two', 'Another chapter.']);
+        return;
+      }
+      if (mode === 'canceled-internal') {
+        // A proven internal abort (inventory marker) is not a true unknown
+        // receipt: it backs off as attempt_interrupted, then resumes.
+        jobs.startScheduler();
+        await until(() => jobs.get(id)?.retry_count === 1);
+        const waiting = jobs.get(id)!;
+        assert.equal(waiting.status, 'waiting');
+        assert.equal(waiting.error, 'attempt_interrupted');
+        assert.equal(waiting.retry_count, 1);
+        assert.deepEqual(sent, []);
+        db.prepare('UPDATE audio_jobs SET retry_at = 0 WHERE id = ?').run(id);
+        await status(jobs, id, 'ready');
+        assert.deepEqual(sent, ['Chapter two', 'Another chapter.']);
+        return;
+      }
+      jobs.startScheduler();
+      const failed = await status(jobs, id, 'failed');
+      assert.equal(failed.error, canceled ? 'attempt_interrupted' : 'timeout');
+      assert.equal(failed.retry_at, null);
+      await delay(50);
+      assert.deepEqual(sent, [], `${mode} must not authorize another send`);
+    });
+  }
+});
+
+test('same-voice uncertain retries stay within the durable dispatch budget across restarts', async (t) => {
+  const f = await fixture(t);
+  const { db, settings, book, admin } = f;
+  const group = settings.updateGroup(settings.listGroups()[0]!.id, { same_voice: true });
+  const store = replacementStore(f);
+  const sent: string[] = [];
+  const router = new ManagedTtsRouter(db, settings, { retryUncertain: true, synthesize: async (_, { voice }) => {
+    sent.push(voice.id);
+    if (voice.id !== 'narrator') {
+      throw new TtsProviderError('timeout', { uncertain: true, delivery: 'unknown', scope: 'network' });
+    }
+    return { audio: wav, contentType: 'audio/wav', provider: 'mock' };
+  } });
+  const audio = new CastAudio(store, router);
+  const makeJobs = () => queue(t, f, { retryUncertain: true, isSameVoiceGroup: id => router.isSameVoiceGroup(id),
+    lookupSharedAudio: key => store.lookup(key), render: request => audio.renderJob(request) });
+  let jobs = makeJobs();
+  const job = jobs.create(admin, { book_id: book.id, selection: firstChapter });
+  const groupSends = () => sent.filter(id => id !== 'narrator').length;
+  const wake = () => {
+    db.prepare('UPDATE managed_tts_holds SET retry_at = 0').run();
+    db.prepare('UPDATE managed_tts_scoped_holds SET retry_at = 0').run();
+    db.prepare('UPDATE audio_jobs SET retry_at = 0 WHERE id = ?').run(job.id);
+    jobs.action(job.id, 'pause');
+    jobs.action(job.id, 'resume');
+  };
+  jobs.startScheduler();
+  // Both members share this fixture's single account, so its failure hold
+  // blocks an instant member switch here (proven separately with distinct
+  // accounts in cast-voice-continuity); the queue retry takes over.
+  await status(jobs, job.id, 'waiting');
+  assert.equal(groupSends(), 1);
+  for (let cycle = 0; cycle < 12 && jobs.get(job.id)?.status !== 'failed'; cycle++) {
+    if (cycle === 2) {
+      // Restart mid-recovery: neither the queue retry count nor the durable
+      // per-segment dispatch budget may reset.
+      jobs.close();
+      jobs = makeJobs();
+      jobs.startScheduler();
+    }
+    wake();
+    await until(() => ['waiting', 'failed'].includes(jobs.get(job.id)!.status)
+      && (jobs.get(job.id)!.retry_at === null || Date.parse(jobs.get(job.id)!.retry_at!) > Date.now()));
+    await delay(20);
+  }
+  const failed = await status(jobs, job.id, 'failed');
+  assert.equal(failed.error, 'timeout');
+  assert.equal(failed.retry_at, null);
+  // MAX_ATTEMPTS per call and MAX_RETRIES=10 in the queue would naively allow
+  // far more; the durable budget caps this segment at 11 actual dispatches.
+  assert.equal(groupSends(), 11);
+  assert.equal(failed.dispatch_count, 11);
+  assert.equal(failed.max_dispatches_per_segment, 11);
+  const attempts = db.prepare(`SELECT status FROM managed_tts_attempts WHERE group_id = ? AND dispatched_at IS NOT NULL
+    ORDER BY rowid`).all(group.id).map(row => row.status);
+  assert.equal(attempts.length, 11);
+  assert.ok(attempts.every(status => status === 'uncertain'));
+});
+
 test('role replacement stages canonical bounds, survives pause and restart, then atomically updates the old voice', async (t) => {
   const directory = mkdtempSync(join(tmpdir(), 'pbs-audio-replacement-'));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
