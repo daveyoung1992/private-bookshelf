@@ -15,6 +15,7 @@ import { usePanelResize } from '@/hooks/usePanelResize';
 import { useThemeStore } from '@/store/themeStore';
 import { Overlay } from '@/components/Overlay';
 import useShortcuts from '@/hooks/useShortcuts';
+import { isPrivateReader } from '@/services/privateBookshelf/readerHost';
 import SidebarHeader from './Header';
 import SidebarContent from './Content';
 import BookCard from './BookCard';
@@ -187,6 +188,7 @@ const SideBar = ({}) => {
       )}
       <div
         ref={sidebarRef}
+        data-pbs-pinned-sidebar={(isPrivateReader && !isMobile && isSideBarPinned) || undefined}
         className={clsx(
           'sidebar-container flex min-w-60 select-none flex-col',
           'full-height transition-[padding-top] duration-300',
