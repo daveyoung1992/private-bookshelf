@@ -19,7 +19,9 @@ function chapterContext(diffs: ReadingPlanDiffs, bookId: string, ordinal: number
   const revision = adminAudioCastRevision(db, cast, bookId, base.content_version);
   const manifest = revision ? store.active(base, revision) : undefined;
   const target = manifest ? physical(manifest) : revision ? store.audio.currentChapter({ ...scope, cast_revision_id: revision }) : null;
-  return { base, scope, chapter, revision, manifest, target };
+  // Manual edits can reuse both the chapter ordinal and the content version.
+  const mediaRevision = (references: string) => digest([references, base.content_hash, chapter.id, chapter.contentHash, chapter.title]);
+  return { base, scope, chapter, revision, manifest, target, mediaRevision };
 }
 
 function clipId(key: SharedAudioKey, hash: string | null) {
@@ -77,7 +79,7 @@ function recordedClips(diffs: ReadingPlanDiffs, chapter: Chapter, target: Shared
 export function getAdminChapterMedia(diffs: ReadingPlanDiffs, bookId: string, ordinal: number) {
   return atomic(diffs.db, () => {
     const { db, store, cast } = diffs;
-    const { scope, chapter, revision, manifest, target } = chapterContext(diffs, bookId, ordinal);
+    const { scope, chapter, revision, manifest, target, mediaRevision } = chapterContext(diffs, bookId, ordinal);
     const recorded = manifest ? store.load(manifest.plan_id) : undefined;
     const media = target ? recordedClips(diffs, chapter, target, recorded?.parts ?? [], !target.manifest_id) :
       { clips: [], expected_segments: null, bytes: 0, last_generated_at: null };
@@ -118,7 +120,8 @@ export function getAdminChapterMedia(diffs: ReadingPlanDiffs, bookId: string, or
     }));
     return {
       ...scope, title: adminChapterTitle(chapter.title, ordinal), cast_revision_id: revision,
-      manifest_id: manifest?.id ?? null, media_revision: reclaim.revision, status, segments,
+      manifest_id: manifest?.id ?? null, media_revision: mediaRevision(reclaim.revision), status, segments,
+      deletion_references: reclaim.segments,
       expected_segments: media.expected_segments, bytes: media.bytes, can_delete: reclaim.segments > 0 && !reclaim.blocked,
       clips: media.clips, last_generated_at: media.last_generated_at, analysis: { ready, lines }, roles,
       analysis_pending_audio: Boolean(latestRevision && latestRevision !== store.revisionId(manifest?.plan_id)),
@@ -153,11 +156,11 @@ export function deleteAdminChapterMedia(diffs: ReadingPlanDiffs, inventory: Audi
       Object.keys(body).some(key => key !== 'confirm' && key !== 'media_revision')) throw new PlanConflict('invalid_request', 400);
   const expected = body.media_revision;
   const removed = atomic(diffs.db, () => {
-    const { scope } = chapterContext(diffs, bookId, ordinal);
+    const { scope, mediaRevision } = chapterContext(diffs, bookId, ordinal);
     const state = diffs.store.audio.chapterReclaimState(scope);
-    if (state.revision !== expected) throw new PlanConflict('media_changed');
+    if (mediaRevision(state.revision) !== expected) throw new PlanConflict('media_changed');
     if (!state.segments && !state.reclaimed) throw new PlanConflict('audio_not_found', 404);
-    const result = diffs.store.audio.removeChapterReferences(scope, expected);
+    const result = diffs.store.audio.removeChapterReferences(scope, state.revision);
     if (result.status === 'changed') throw new PlanConflict('media_changed');
     if (result.status === 'blocked') throw new PlanConflict('chapter_audio_conflict');
     inventory.chapterReclaimed(scope);

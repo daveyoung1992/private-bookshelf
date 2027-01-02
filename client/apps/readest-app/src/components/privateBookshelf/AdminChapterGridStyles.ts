@@ -1,3 +1,5 @@
+import { adminMobileQuery } from './AdminMobile';
+
 export const chapterGridStyles = `
   .pbs-ch-overview .pbs-ch-spread { flex-wrap: wrap; gap: 4px 12px; }
   .pbs-ch-overview .pbs-ch-spread a { gap: 5px; font-size: 14px; }
@@ -22,21 +24,20 @@ export const chapterGridStyles = `
   .pbs-ch-hollow { width: 12px; height: 12px; border: 1px solid var(--ch-color); border-radius: 3px; }
   .pbs-ch-grid-row { display: grid; justify-content: space-evenly; }
   .pbs-ch-cell { margin: 3px; padding: 5px 7px; border-radius: 10px; display: grid; justify-items: center;
-    grid-template-columns: minmax(0, 1fr); align-content: center; gap: 4px; font-size: 14px; color: var(--admin-ink);
+    grid-template-columns: minmax(0, 1fr); align-content: center; gap: 2px; font-size: 14px; line-height: 1.2; color: var(--admin-ink);
     border: 1px solid color-mix(in srgb, var(--ch-color) 28%, var(--admin-paper));
     background: color-mix(in srgb, var(--ch-color) 7%, var(--admin-paper)); }
   .pbs-ch-cell[data-state=empty] { background: transparent; color: var(--admin-muted); border-color: var(--admin-line); }
   .pbs-ch-cell:hover { border-color: var(--ch-color); }
   .pbs-ch-cell:focus-visible { outline-offset: -2px; }
-  .pbs-ch-symbol { position: relative; display: inline-flex; align-items: center; gap: 4px; min-height: 20px;
-    color: var(--ch-color); font-size: 11px; white-space: nowrap; }
-  .pbs-ch-flags { position: absolute; display: flex; gap: 1px; left: calc(100% + 1px); bottom: -3px; color: var(--admin-ink); }
+  .pbs-ch-symbol { display: inline-flex; align-items: center; gap: 3px; min-height: 19px; color: var(--ch-color); }
+  .pbs-ch-flags { display: flex; gap: 1px; color: var(--admin-ink); }
   .pbs-ch-cell-title { width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  @media (max-width: 879px) {
+  .pbs-ch-cell-status { font-size: 11px; color: var(--admin-muted); }
+  @media ${adminMobileQuery} {
     .pbs-ch-cell { font-size: 13px; padding-inline: 4px; }
-    .pbs-ch-symbol:has(.pbs-ch-flags > svg + svg) { margin-right: 12px; }
   }
-  @media (max-width: 520px), (min-width: 880px) and (max-width: 1140px) {
+  @media (max-width: 520px), (min-width: 801px) and (max-width: 1140px) {
     .pbs-ch-stock { grid-template-columns: minmax(0, 1fr); gap: 6px; }
     .pbs-ch-stock > div { display: grid; grid-template-columns: 6em minmax(0, 1fr); align-items: baseline; }
   }

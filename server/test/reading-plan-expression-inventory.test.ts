@@ -54,6 +54,8 @@ async function fixture(t: TestContext, { actor = 'actor', maxRequestBytes }: { a
         speech_meters: [{ unit: 'credits', basis: 'request_bytes', multiplier: 1 }] },
       { id: 'local', label: 'Local', provider: 'qwen', local: true, base_url: 'http://localhost:1234',
         voices: [voice('reader')] },
+      { id: 'plain', label: 'Plain', provider: 'mock', local: true,
+        voices: [voice('plain-reader')] },
     ]),
   });
   const audio = new SharedAudio(db, ':memory:', { capacityBytes: 16_777_216, minimumFreeBytes: 0 });
@@ -133,6 +135,50 @@ async function fixture(t: TestContext, { actor = 'actor', maxRequestBytes }: { a
     admin, review, edit, preview, apply, finish, jobs };
 }
 
+async function transitionAnalysis(t: TestContext, actor: string, beforeUpgrade = false) {
+  const f = await fixture(t);
+  if (beforeUpgrade) f.store.reusePreviousAnalysis = undefined;
+  // The partial analysis has the same text ranges as the final publication.
+  f.db.prepare(`UPDATE tts_reading_plans SET analysis_revision_id='progressive:prior',input_digest='prior' WHERE id=?`)
+    .run(f.original.plan_id);
+  f.db.prepare(`UPDATE book_cast_revisions SET analysis_revision_id='progressive:prior' WHERE id=?`)
+    .run(f.token.cast_revision_id);
+  const next = f.publishCast(actor).published!;
+  const current = f.store.ensureCurrent(f.book.id, 1, next.id, f.token.analysis_revision_id);
+  return { ...f, current, target: current.manifest! };
+}
+
+test('analysis publication reuses matching recordings and leaves changed voices missing', async t => {
+  const f = await transitionAnalysis(t, 'reader');
+  for (const part of f.current.plan.parts) {
+    const clip = f.audio.lookup(f.store.key(f.target, part));
+    if (part.source === 'heading' || part.character_id) assert.equal(clip, null);
+    else assert.equal(clip?.actual_voice_id, 'reader');
+  }
+  assert.equal(f.calls.length, 0);
+});
+
+test('startup fills only compatible analysis gaps once, preserving existing audio and mismatched renders', async t => {
+  const f = await transitionAnalysis(t, 'actor', true);
+  const parts = f.current.plan.parts.filter(p => p.source === 'text');
+  const [first, other, last] = parts;
+  assert.ok(first && other && last);
+  assert.equal(f.audio.lookup(f.key(f.target)), null);
+  assert.ok(f.audio.putImmediate(f.store.key(f.target, first), {
+    actualVoiceId: 'actor', accountId: 'fish', provider: 'fish', roleKey: JSON.stringify('lead'),
+    audio: wav(900), contentType: 'audio/wav',
+  }));
+  const saved = f.audio.lookup(f.store.key(f.target, first));
+  f.db.prepare(`UPDATE tts_manifest_entries SET render_digest='changed' WHERE manifest_id=? AND position=?`)
+    .run(f.original.id, last.position);
+  f.diffs.recoverAnalysisInventory();
+  assert.deepEqual(f.audio.lookup(f.store.key(f.target, first)), saved);
+  assert.ok(f.audio.lookup(f.store.key(f.target, other)));
+  assert.equal(f.audio.lookup(f.store.key(f.target, last)), null);
+  f.diffs.recoverAnalysisInventory();
+  assert.equal(f.calls.length, 0);
+});
+
 test('chapter recast rerenders every part, keeps the book binding and follows the active manifest only', async t => {
   const f = await fixture(t);
   const chapterCast = { narration_voice_id: 'actor', assignments: [{ character_id: 'lead', voice_id: 'reader' }] };
@@ -205,7 +251,7 @@ test('one effective expression rebuilds only its line and pinned sessions keep t
 });
 
 test('a dropped expression changes the plan but reuses identical audio without a job', async (t) => {
-  const f = await fixture(t, { actor: 'reader' });
+  const f = await fixture(t, { actor: 'plain-reader' });
   const expected = { emotion: 'sad' } as const;
   f.edit(expected);
   const diff = f.preview();
@@ -323,14 +369,14 @@ test('cross-plan migration verifies the inherited actual voice and freezes its r
 });
 
 test('voice replacement must remap the expression for the actual fallback before publication', async (t) => {
-  const f = await fixture(t, { actor: 'reader' });
+  const f = await fixture(t, { actor: 'plain-reader' });
   f.edit(quiet);
   assert.equal(f.apply(f.preview().diff_id), null);
   const before = f.active();
   const plan = f.store.load(before.plan_id);
   const chapter = { ...f.token, chapter_ordinal: 1, plan_revision_id: plan.id, manifest_id: before.id, format: DEFAULT_FORMAT };
   const anchors = plan.parts.map(({ source, start, end, character_id }) => ({ ...chapter, source, start, end, character_id }));
-  const input = { chapter, anchors, role: null, id: randomUUID(), jobId: randomUUID(), previousVoiceId: 'reader' };
+  const input = { chapter, anchors, role: null, id: randomUUID(), jobId: randomUUID(), previousVoiceId: 'plain-reader' };
   const target = withImmediateTransaction(f.db, () => f.diffs.startReplacement(input));
   for (const anchor of anchors) {
     const source = anchor.source === 'text' ? text : '桥边';

@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import PrivateBookshelfHome from '@/pages/index.moke';
 import { PrivateBookshelfApi } from '@/services/privateBookshelf/api';
+import { ApiAuth } from '@/services/privateBookshelf/apiAuth';
 import { saveHostConfig } from '@/services/privateBookshelf/config';
 import { clearSession, loadCurrentUser, loadSession, saveSession } from '@/services/privateBookshelf/session';
 
@@ -26,6 +27,22 @@ afterEach(() => {
   vi.unstubAllGlobals();
   localStorage.clear();
   sessionStorage.clear();
+});
+
+it.each([
+  ['POST', '/api/admin/tts/audio-storage/cleanup'],
+  ['POST', '/api/admin/imports/example/confirm'],
+  ['POST', '/api/admin/tts/books/example/cast/regeneration'],
+  ['DELETE', '/api/admin/books/example/cover'],
+  ['PUT', '/api/admin/books/example'],
+] as const)('rotates the session without replaying %s %s', async (method, path) => {
+  let session = login;
+  const fetchImpl = vi.fn(async (url: RequestInfo | URL) => String(url).endsWith('/auth/refresh') ? rotation() : expired());
+  const client = new ApiAuth({ host, fetchImpl, session: () => session,
+    onSessionRefreshed: value => { session = { ...session, ...value }; } });
+  await expect(client.request(path, { method })).rejects.toMatchObject({ status: 401 });
+  expect(fetchImpl.mock.calls.map(([url]) => new URL(String(url)).pathname)).toEqual([path, '/api/auth/refresh']);
+  expect(session.accessToken).toBe(next.accessToken);
 });
 
 describe('single-entry session storage', () => {
@@ -296,11 +313,11 @@ it('rolls back the login and stale user cache if the public user cannot be saved
   expect(screen.getByRole('button', { name: '登录' })).toBeTruthy();
 });
 
-it.each([[429, '登录尝试过于频繁，请稍后再试。'], [401, '登录失败，请检查账号与后台地址。']] as const)(
+it.each([[0, '暂时无法连接书架，请检查网络和后台地址。'], [429, '登录尝试过于频繁，请稍后再试。'], [401, '用户名或密码不正确，请重新输入。'], [503, '暂时无法登录，请稍后重试。']] as const)(
   'shows the shelf login message for HTTP %s', async (status, message) => {
     saveHostConfig(host.baseUrl);
     vi.stubGlobal('fetch', vi.fn(async (url: string) => url.endsWith('/auth/login')
-      ? new Response(null, { status }) : Response.json(url.endsWith('/auth/methods') ? { methods: ['password'] } : { name: 'test' })));
+      ? status ? new Response(null, { status }) : Promise.reject(new TypeError('offline')) : Response.json(url.endsWith('/auth/methods') ? { methods: ['password'] } : { name: 'test' })));
     render(createElement(PrivateBookshelfHome));
     const button = await screen.findByRole('button', { name: '登录' });
     fireEvent.submit(button.closest('form')!);

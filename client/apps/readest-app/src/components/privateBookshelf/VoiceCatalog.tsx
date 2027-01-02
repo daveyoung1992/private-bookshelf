@@ -16,6 +16,7 @@ import {
 } from 'react';
 import { createPortal } from 'react-dom';
 import { VoiceFilterPanel } from './VoiceFilterPanel';
+import { focusVisibleControl, useReaderLayer } from './readerLayers';
 import { VoiceFilterFields, type VoiceFilterOptions } from './VoiceFilterControls';
 import {
   LuCheck,
@@ -204,6 +205,22 @@ export function VoiceCatalog({
   const [selected, setSelected] = useState(emptyFilters);
   const [draft, setDraft] = useState(emptyFilters);
   const input = useRef<HTMLInputElement>(null);
+  const sheetOpen = !!filterSheetStyle && expanded;
+  const previousSheet = useRef(false);
+  useReaderLayer(sheetOpen ? 'filter' : '', next => {
+    setDraft(selected);
+    setExpanded(!!next);
+  }, !!filterSheetStyle, 'voice');
+  useEffect(() => {
+    const restore = previousSheet.current && !sheetOpen;
+    previousSheet.current = sheetOpen;
+    if (!restore) return;
+    const frame = requestAnimationFrame(() => {
+      const trigger = input.current?.parentElement?.querySelector<HTMLButtonElement>('.vc-filter-button');
+      focusVisibleControl(trigger ?? null);
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [sheetOpen]);
   const results = useRef<HTMLDivElement>(null);
   const [previewLayer, setPreviewLayer] = useState<HTMLDivElement | null>(null);
   const mousePreview = useRef<string | undefined>(undefined);
@@ -364,7 +381,8 @@ export function VoiceCatalog({
           placeholder={rolePicker ? '搜索音色名称' : '搜索音色、语言或供应商'}
           ariaLabel={searchLabel}
           count={available}
-          expanded={!filterSheetStyle && expanded}
+          expanded={expanded}
+          sheet={!!filterSheetStyle}
           onToggle={() => { setDraft(selected); setExpanded(!expanded); }}
           values={selected}
           options={options}
@@ -467,7 +485,10 @@ export function VoiceCatalog({
       {filterSheetStyle && <Dialog open={expanded} onClose={() => setExpanded(false)} style={filterSheetStyle}
         className='vc-sheet-overlay fixed inset-0 z-[1200] grid items-end justify-items-center'>
         <DialogPanel className='vc-sheet w-full max-w-xl rounded-t-3xl p-5'>
-          <DialogTitle className='mb-4 text-lg font-bold'>筛选音色</DialogTitle>
+          <div className='mb-3 flex items-center justify-between'>
+            <DialogTitle className='text-lg font-bold'>筛选音色</DialogTitle>
+            <Button className='btn btn-ghost vc-sheet-reset min-h-11' aria-label='取消筛选' onClick={() => setExpanded(false)}>取消</Button>
+          </div>
           <VoiceFilterFields values={draft} options={options} onChange={(key, value) => setDraft({ ...draft, [key]: value })} />
           <div className='mt-4 flex justify-between pb-[env(safe-area-inset-bottom)]'>
             <Button className='btn btn-ghost vc-sheet-reset' onClick={() => setDraft(emptyFilters)}>重置</Button>
@@ -519,7 +540,7 @@ export function VoiceCatalog({
         .pbs-voice-catalog :is(.vc-option, .vc-audio > div) { display: flex; align-items: center; height: var(--vc-row); }
         .pbs-voice-catalog .vc-option { width: 100%; padding: 0 12px; gap: 8px; border-bottom: 1px solid var(--vc-line); cursor: pointer; }
         .vc-sheet-overlay { background: color-mix(in srgb, var(--vc-ink) 30%, transparent); }
-        .vc-sheet { background: var(--vc-bg); color: var(--vc-ink); }
+        .vc-sheet { background: var(--vc-bg); color: var(--vc-ink); max-height: 100dvh; overflow-y: auto; overscroll-behavior: contain; }
         .vc-sheet .vc-fields { gap: 10px; }
         .vc-sheet .vc-fields select { min-height: 44px; border-radius: 12px; padding: 0 10px; background: var(--vc-field); color: var(--vc-ink); border: 1px solid var(--vc-line); }
         .vc-sheet .vc-sheet-reset { color: var(--vc-accent); }

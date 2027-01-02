@@ -34,6 +34,7 @@ export type ChapterMedia = BookAudioChapter & {
   cast_revision_id: string | null;
   manifest_id: string | null;
   media_revision: string;
+  deletion_references?: number;
   last_generated_at?: string | null;
   can_delete: boolean;
   clips: ChapterClip[];

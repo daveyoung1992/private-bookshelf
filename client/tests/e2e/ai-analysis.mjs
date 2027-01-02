@@ -110,17 +110,31 @@ try {
   await openAdminSection(page, '任务');
   await page.getByRole('tab', { name: '历史记录' }).click();
   const [bookId] = await page.getByRole('combobox', { name: '按书筛选' }).selectOption({ label: title });
-  await link('全书分析').click();
+  const origin = new URL(page.url()).hash;
+  await link('章节分析').click();
   assert.equal(await page.getByRole('combobox', { name: '选择书籍' }).inputValue(), bookId);
-  await button('确认全书分析').click();
-  await page.getByRole('tab', { name: '进行中', selected: true }).waitFor();
-  const task = page.getByRole('link', { name: '分析章节 · ' + title + ' ·' });
-  await task.or(page.getByText('暂无进行中的任务。')).waitFor();
-  if (!await task.count()) await page.getByRole('tab', { name: '历史记录' }).click();
-  await task.click();
+  await button('全书').click();
+  await button('下一步，核对范围').click();
+  await page.getByText(/仅补缺，保留现有录音，不更新音频/).waitFor();
+  await page.getByText('首次分析 1 章', { exact: true }).waitFor();
+  const accepted = page.waitForResponse(response => new URL(response.url()).pathname === '/api/admin/ai/jobs' && response.request().method() === 'POST');
+  await button('确认分析 1 章').click();
+  const receipt = await accepted;
+  assert.equal(receipt.status(), 202);
+  const current = db.prepare('SELECT content_version,content_hash FROM books WHERE id=?').get(bookId);
+  const { request_id, ...input } = receipt.request().postDataJSON();
+  assert.match(request_id, /^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/i);
+  assert.deepEqual(input, { mode: 'missing', target: {
+    book_id: bookId, analysis_base: `${current.content_version}:${current.content_hash}`, ranges: [{ start: 1, end: 1 }],
+  } });
+  const { job } = await receipt.json();
+  assert.equal(job.targeted, true);
+  await page.waitForURL(url => url.hash === `#tasks/detail/${encodeURIComponent(`ai:${job.id}`)}?${origin.split('?')[1]}`);
+  await page.getByRole('heading', { name: '章节分析', level: 1, exact: true }).waitFor();
+  assert.equal(await link('返回任务列表').getAttribute('href'), origin);
   await link('查看人物分析结果').click();
   await page.getByText('小猫在院子里追蝴蝶', { exact: true }).waitFor();
-  await page.getByText('全书分析完成', { exact: true }).first().waitFor();
+  await page.getByText('分析任务完成', { exact: true }).first().waitFor();
   async function waitForBrief(count) {
     for (let i = 0; i < 200; i++) {
       const row = db.prepare('SELECT status, brief_json FROM book_character_briefs WHERE book_id=?').get(bookId);

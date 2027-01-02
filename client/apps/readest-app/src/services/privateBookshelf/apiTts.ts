@@ -222,7 +222,8 @@ export class TtsApi {
           signal.throwIfAborted();
           if (result?.audio.byteLength) {
             diagnostic?.('inventory_recovery');
-            return result;
+            // The GET found a recording, but the original playback request had to wait for it.
+            return { ...result, cacheHit: false };
           }
         } catch (readError) {
           signal.throwIfAborted();

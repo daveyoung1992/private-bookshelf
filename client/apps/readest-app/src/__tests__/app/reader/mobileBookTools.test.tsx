@@ -166,13 +166,23 @@ it('keeps the dock visible, seeks within the current chapter, and returns to tex
 it('saves font steps through reader settings and keeps spacing and margin controls available', () => {
   render(footer('font'));
   expect(screen.getByText('19 px')).toBeTruthy();
+  const size = screen.getByRole('slider', { name: 'Font Size' });
+  fireEvent.change(size, { target: { value: '24' } });
+  expect(state.save).toHaveBeenCalledWith({}, 'hash-view', 'defaultFontSize', 24);
   fireEvent.click(screen.getByLabelText('增大字号'));
   expect(state.save).toHaveBeenCalledWith({}, 'hash-view', 'defaultFontSize', 20);
   fireEvent.click(screen.getByLabelText('减小字号'));
   expect(state.save).toHaveBeenCalledWith({}, 'hash-view', 'defaultFontSize', 18);
   fireEvent.click(screen.getByText('进阶排版'));
-  expect(screen.getByRole('slider', { name: 'Line Spacing' })).toBeTruthy();
-  expect(screen.getByRole('slider', { name: 'Page Margin' })).toBeTruthy();
+  const spacing = screen.getByRole('slider', { name: '行距' });
+  expect(spacing.getAttribute('aria-valuetext')).toBe('1.8');
+  expect(screen.getByText('页边距')).toBeTruthy();
+  expect(screen.getByRole('slider', { name: '页边距' }).getAttribute('aria-valuetext')).toMatch(/ px$/);
+  for (const [position, value] of [[0, 0.8], [50, 1.6], [100, 2.4]]) {
+    fireEvent.change(spacing, { target: { value: String(position) } });
+    expect(spacing.getAttribute('aria-valuetext')).toBe(String(value));
+    expect(state.save).toHaveBeenCalledWith({}, 'hash-view', 'lineHeight', value);
+  }
 });
 
 it.each([390, 1280])('opens the shared ten-scheme dialog from the %i px toolbar', width => {
@@ -197,4 +207,16 @@ it.each([390, 1280])('opens the shared ten-scheme dialog from the %i px toolbar'
   expect(sheet.getByRole('radio', { name: '米黄' }).getAttribute('aria-checked')).toBe('true');
   fireEvent.click(sheet.getByRole('button', { name: '关闭' }));
   expect(state.reader.setBottomBarTab).toHaveBeenCalledWith('');
+});
+
+it('removes the offscreen mobile tools from focus order and restores them with the toolbar', () => {
+  const page = render(footer());
+  const footerBar = screen.getByRole('contentinfo');
+  expect(footerBar.hasAttribute('inert')).toBe(false);
+  state.reader.hoveredBookKey = '';
+  page.rerender(footer());
+  expect(footerBar.hasAttribute('inert')).toBe(true);
+  state.reader.hoveredBookKey = 'hash-view';
+  page.rerender(footer());
+  expect(footerBar.hasAttribute('inert')).toBe(false);
 });

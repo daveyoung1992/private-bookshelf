@@ -1,3 +1,4 @@
+import { adminMobileQuery } from './AdminMobile';
 import { Button } from '@headlessui/react';
 import {
   AlertCircle, AudioLines, CheckCircle2, ChevronRight, Cloud, LibraryBig,
@@ -9,6 +10,7 @@ import type {
 } from '@/services/privateBookshelf';
 import type { ActiveTaskPage, AdminTaskPage } from '@/services/privateBookshelf/adminTasks';
 import { authRequest } from '@/services/privateBookshelf/authFlows';
+import { usageDateRange } from './AdminUsagePeriod';
 import { AiTime } from './AdminAiState';
 import { auditActionLabel } from './AdminAudit';
 import type { AuthSettings } from './AdminAuth';
@@ -18,6 +20,7 @@ type Props = {
   api: PrivateBookshelfApi;
   books: AdminBook[];
   users: AdminUser[];
+  onFailures: (count?: string) => void;
 };
 
 type OverviewState = {
@@ -46,7 +49,7 @@ function utcToday() {
   return new Date().toISOString().slice(0, 10);
 }
 
-export function AdminOverview({ api, books, users }: Props) {
+export function AdminOverview({ api, books, users, onFailures }: Props) {
   const [state, setState] = useState<OverviewState>({ partialError: false });
   const [loading, setLoading] = useState(true);
   const [version, setVersion] = useState(0);
@@ -60,14 +63,16 @@ export function AdminOverview({ api, books, users }: Props) {
       authRequest<AuthSettings>(api, '/api/admin/auth/settings'),
       api.adminTtsAccounts(),
       api.adminAiAccounts(),
-      api.adminTtsUsage(new URLSearchParams({ from: today, to: today, limit: '1' })),
+      api.adminTtsUsage(new URLSearchParams({ ...usageDateRange(today, today), limit: '1' })),
       api.adminAudit({ limit: 5 }, signal),
     ]);
     if (signal.aborted) return;
     const [activeTasks, failedTasks, auth, tts, ai, usage, audit] = results;
+    const failed = failedTasks.status === 'fulfilled' ? failedTasks.value : undefined;
+    onFailures(failed?.tasks.length ? String(failed.tasks.length) + (failed.next_offset ? '+' : '') : undefined);
     setState({
       activeTasks: activeTasks.status === 'fulfilled' ? activeTasks.value : undefined,
-      failedTasks: failedTasks.status === 'fulfilled' ? failedTasks.value : undefined,
+      failedTasks: failed,
       auth: auth.status === 'fulfilled' ? auth.value : undefined,
       tts: tts.status === 'fulfilled' ? tts.value : undefined,
       ai: ai.status === 'fulfilled' ? ai.value : undefined,
@@ -76,7 +81,7 @@ export function AdminOverview({ api, books, users }: Props) {
       partialError: results.some((item) => item.status === 'rejected'),
     });
     setLoading(false);
-  }, [api]);
+  }, [api, onFailures]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -85,7 +90,7 @@ export function AdminOverview({ api, books, users }: Props) {
   }, [load, version]);
 
   const activeCount = state.activeTasks
-    ? state.activeTasks.summary.running_count + state.activeTasks.summary.queued_count
+    ? state.activeTasks.tasks.length
     : undefined;
   const awaitingCount = state.activeTasks
     ? state.activeTasks.tasks.filter((task) => task.status === 'awaiting_confirmation').length
@@ -120,7 +125,7 @@ export function AdminOverview({ api, books, users }: Props) {
       id: 'awaiting-tasks',
       href: '#tasks?view=active',
       title: `${awaitingCount} 个任务待确认`,
-      description: '需要确认费用或处理范围后才会继续执行',
+      description: '前往任务中心核对处理范围并继续',
       severity: 'warn',
       icon: ListChecks,
     });
@@ -165,6 +170,7 @@ export function AdminOverview({ api, books, users }: Props) {
     });
   }
 
+  const incomplete = !state.activeTasks || !state.failedTasks || !state.auth || !state.tts || !state.ai;
   const todayRequests = state.usage?.summary?.requests;
   const todayChars = state.usage?.summary?.chars;
   const enabledBooks = books.filter((book) => book.enabled).length;
@@ -174,9 +180,8 @@ export function AdminOverview({ api, books, users }: Props) {
       title='概览'
       description={loading && !state.activeTasks
         ? '正在同步后台状态…'
-        : todos.length > 0
-          ? `服务运行中 · ${todos.length} 项待处理`
-          : '服务运行中 · 全部正常'}
+        : state.partialError ? '部分数据不可用'
+        : todos.length > 0 ? `服务运行中 · ${todos.length} 项待处理` : '服务运行中 · 全部正常'}
       actions={<Button className='pbs-admin-button' type='button' disabled={loading} onClick={() => setVersion((v) => v + 1)}>
         <RefreshCw size={15} aria-hidden />{loading ? '刷新中…' : '刷新'}
       </Button>}
@@ -214,7 +219,7 @@ export function AdminOverview({ api, books, users }: Props) {
           </span>
           <ChevronRight size={17} aria-hidden />
         </a>)}
-      </div> : <p className='pbs-overview-ok'>
+      </div> : !loading && incomplete ? <p className='pbs-admin-caption'>待处理事项未能全部核实。</p> : <p className='pbs-overview-ok'>
         <CheckCircle2 size={18} aria-hidden />
         <span>{loading ? '正在检查待处理事项…' : '当前没有待处理事项。'}</span>
       </p>}
@@ -236,7 +241,7 @@ export function AdminOverview({ api, books, users }: Props) {
         </li>)}
       </ul> : <p className='pbs-admin-caption'>
         <ScrollText size={16} aria-hidden style={{ verticalAlign: 'text-bottom', marginRight: 6 }} />
-        {loading ? '正在读取最近活动…' : '暂无最近审计记录。'}
+        {loading ? '正在读取最近活动…' : state.audit ? '暂无最近审计记录。' : '暂时无法读取最近活动。'}
       </p>}
     </section>
 
@@ -246,9 +251,11 @@ export function AdminOverview({ api, books, users }: Props) {
 
 const styles = `
   .pbs-overview { max-width: 960px; margin: 0 auto; display: grid; gap: 18px; }
+  .pbs-overview > .pbs-admin-title {margin:0}
+  .pbs-overview > .pbs-admin-panel.pbs-overview-section {margin:0;padding:16px;border-radius:18px}
   .pbs-overview-stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
-  .pbs-overview-tile {
-    display: grid; gap: 8px; padding: 16px; border-radius: 16px; text-decoration: none;
+  .pbs-admin .pbs-overview-tile {
+    display: grid; gap: 5px; padding: 14px 16px; border-radius: 18px;min-height:82px;align-content:start; text-decoration: none;
     background: var(--admin-paper); border: 1px solid var(--admin-line); color: var(--admin-ink);
   }
   .pbs-overview-tile:hover { border-color: var(--admin-green); }
@@ -264,14 +271,14 @@ const styles = `
     color: var(--admin-green); text-decoration: none; min-height: 36px;
   }
   .pbs-overview-list { display: grid; }
-  .pbs-overview-row {
+  .pbs-admin .pbs-overview-row {
     display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 12px;
     padding: 12px 2px; text-decoration: none; color: var(--admin-ink); min-height: 60px;
   }
   .pbs-overview-row + .pbs-overview-row { border-top: 1px solid var(--admin-line); }
   .pbs-overview-row > svg:last-child { color: var(--admin-muted); }
   .pbs-overview-ic {
-    width: 36px; height: 36px; border-radius: 10px; display: grid; place-items: center;
+    width: 38px; height: 38px; border-radius: 12px; display: grid; place-items: center;
     background: var(--admin-soft); color: var(--admin-green);
   }
   .pbs-overview-ic.danger { background: var(--admin-error-bg, #fff0ec); color: var(--admin-danger, #af3025); }
@@ -290,7 +297,11 @@ const styles = `
   .pbs-overview-audit li + li { border-top: 1px solid var(--admin-line); }
   .pbs-overview-audit-main { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
   .pbs-overview-audit small { color: var(--admin-muted); font-size: 12px; white-space: nowrap; }
-  @media (max-width: 800px) {
+  @media ${adminMobileQuery} {
+    .pbs-admin .pbs-overview-tile {padding-inline:clamp(10px, 3.8vw, 16px)}
+    .pbs-overview-tile strong {font-size:25px;font-weight:800}
+    .pbs-overview-tile span {align-items:baseline;line-height:1.4;text-wrap:balance}
+    .pbs-overview-tile svg {align-self:flex-start;margin-top:1px}
     .pbs-overview-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .pbs-overview-audit li { flex-direction: column; gap: 4px; }
   }

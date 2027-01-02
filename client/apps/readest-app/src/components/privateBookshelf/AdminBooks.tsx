@@ -3,16 +3,21 @@ import {
   Input, Select, Textarea,
 } from '@headlessui/react';
 import {
-  Download, Ellipsis, FilePen, Folder, Library, Pencil, Plus, Search, SlidersHorizontal,
+  ChevronRight, Download, Ellipsis, FilePen, Folder, Library, Pencil, Plus, Search, SlidersHorizontal,
   Trash2, Users, X,
 } from 'lucide-react';
-import { useDeferredValue, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import {
+  useCallback, useDeferredValue, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState,
+  type CSSProperties, type ReactNode,
+} from 'react';
 import { FixedSizeList, type ListChildComponentProps } from 'react-window';
-import type { AdminBook, BookCategory, BookDeletionInput, BookGroup } from '@/services/privateBookshelf';
+import { ApiError, type AdminBook, type BookCategory, type BookDeletionInput, type BookGroup } from '@/services/privateBookshelf';
+import { useAdminDraft } from './AdminDraft';
 import { bookExtensions } from '@/services/privateBookshelf/bookImports';
 import { ShelfBookCover, type ShelfCoverLoader } from './ShelfBookCover';
 import { AdminEmpty, AdminStatus, AdminTitle, ConfirmAction, matchesSearch, type AdminMutation } from './AdminUi';
 import { LibraryAction, LibraryOptions, LibraryPage, LibraryStyles } from './AdminLibraryUi';
+import { adminMobileQuery, useAdminMobile, useAdminWindow } from './AdminMobile';
 
 export type BookFilters = { query: string; status: string; category: string; age: string; format: string };
 type LibraryResult = { books: AdminBook[]; total: number; page: number; per_page: number };
@@ -37,8 +42,8 @@ export function bookHref(id: string, section: 'chapters' | 'info' | 'versions' |
 const emptyFilters = { query: '', status: '', category: '', age: '', format: '' };
 const batch = 32;
 // The parent retains the current filters across routes and replaces them on logout.
-const positions = new WeakMap<BookFilters, { page: number; top: number; count: number; mobile: boolean; perPage: number }>();
-const mobileRowHeight = 116;
+const positions = new WeakMap<BookFilters, { page: number; top: number; count: number; mobile: boolean; perPage: number; id?: string }>();
+const mobileRowHeight = 96;
 const libraryFormats = bookExtensions.map((ext) => ext.toUpperCase()).sort();
 const noBooks: AdminBook[] = [];
 type RowOptions = {
@@ -57,12 +62,15 @@ function BookRow({ data, index, style }: ListChildComponentProps<RowData>) {
         <span className='library-copy'>
           <strong>{book.title}</strong>
           <small>{book.author || '作者未填写'} · {categories.get(book.category_id ?? '') ?? book.category_name ?? '未分类'}</small>
-          <small>{[book.chapter_count != null ? `${book.chapter_count.toLocaleString('zh-CN')} 章` : book.format, book.age_min != null && `${book.age_min} 岁以上`].filter(Boolean).join(' · ')}
-            <BookStatus enabled={book.enabled} /></small>
+          <span className='library-row-state'>
+            <BookStatus enabled={book.enabled} />
+            <small>{[book.chapter_count != null ? `${book.chapter_count.toLocaleString('zh-CN')} 章` : book.format, book.age_min != null && `${book.age_min} 岁以上`].filter(Boolean).join(' · ')}</small>
+          </span>
         </span>
+        <ChevronRight className='library-row-chevron' aria-hidden size={16} />
       </a>
-      <Button aria-label={`《${book.title}》更多操作`} aria-haspopup='dialog' onClick={() => more(book)}>
-        <Ellipsis aria-hidden size={21} />
+      <Button className='library-row-more' aria-label={`《${book.title}》更多操作`} aria-haspopup='dialog' onClick={() => more(book)}>
+        <Ellipsis aria-hidden size={21} /><span>更多</span>
       </Button>
     </div>
   </div>;
@@ -70,17 +78,66 @@ function BookRow({ data, index, style }: ListChildComponentProps<RowData>) {
 
 type PageCache = { total: number; perPage: number; pages: Map<number, AdminBook[]> };
 
+const indexKey = (index: number) => index;
+// All three book views have fixed-height rows. Keep their positions relative to the
+// first row, since the filters and book header can change height between visits.
+export function MobileBookRows({ count, height, initialTop, onPosition, children }: {
+  count: number; height: number; initialTop?: number | 'start' | (() => number | 'start');
+  onPosition?: (top: number, first: number, last: number) => void;
+  children: (index: number, style: CSSProperties) => ReactNode;
+}) {
+  const windowed = count > 16;
+  const before = useRef(0);
+  const { ref, virtualizer } = useAdminWindow({ count, estimate: height, keyOf: indexKey, enabled: windowed });
+  const attach = useCallback((node: HTMLDivElement | null) => {
+    ref.current = node;
+    if (node) before.current = node.closest('.pbs-admin-main')?.scrollTop ?? 0;
+  }, [ref]);
+  const report = useEffectEvent((main: HTMLElement, node: HTMLElement) => {
+    const top = main.getBoundingClientRect().top - node.getBoundingClientRect().top;
+    const first = Math.max(0, Math.min(count - 1, Math.floor(top / height)));
+    const last = Math.min(count - 1, Math.ceil((top + main.clientHeight) / height) - 1);
+    onPosition?.(top, first, Math.max(first, last));
+  });
+  const [target] = useState(initialTop);
+  const track = !!onPosition;
+  useLayoutEffect(() => {
+    const node = ref.current;
+    const main = node?.closest<HTMLElement>('.pbs-admin-main');
+    if (!node || !main) return;
+    // A late grid can attach a second virtualizer to the already scrolled main.
+    const margin = node.getBoundingClientRect().top - main.getBoundingClientRect().top + main.scrollTop;
+    main.scrollTop = target === 'start' ? 0 : target == null ? before.current : Math.max(0, margin + target);
+  }, [ref, target]);
+  useLayoutEffect(() => {
+    const node = ref.current;
+    const main = node?.closest<HTMLElement>('.pbs-admin-main');
+    if (!node || !main || !count || !track) return;
+    const update = () => report(main, node);
+    update();
+    main.addEventListener('scroll', update);
+    const observer = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(update);
+    observer?.observe(main);
+    return () => { main.removeEventListener('scroll', update); observer?.disconnect(); };
+  }, [ref, count, track]);
+  const items = virtualizer.getVirtualItems();
+  return <div ref={attach} style={windowed ? { position: 'relative', height: count * height } : undefined}>
+    {items.length ? items.map(({ index }) => children(index, { position: 'absolute', top: index * height, width: '100%', height }))
+      : Array.from({ length: Math.min(count, 16) }, (_, index) => children(index, { height }))}
+  </div>;
+}
+
 function BookRows({ data, filters, books, loadPage }: {
   data: RowOptions; filters: BookFilters; books: AdminBook[]; loadPage: BooksProps['loadPage'];
 }) {
   const host = useRef<HTMLDivElement>(null);
-  const [mobile, setMobile] = useState(() => typeof window !== 'undefined' && !!window.matchMedia?.('(max-width: 879px)').matches);
+  const mobile = useAdminMobile();
   const [height, setHeight] = useState(460);
   const [saved] = useState(() => positions.get(filters));
   const [page, setPage] = useState(saved?.page ?? 1);
   const [count, setCount] = useState(saved?.count ?? (loadPage ? 0 : batch));
   const [range, setRange] = useState(() => {
-    const first = saved?.mobile ? Math.floor(saved.top / mobileRowHeight) : 0;
+    const first = saved?.mobile ? Math.max(0, Math.floor(saved.top / mobileRowHeight)) : 0;
     return { first, last: first };
   });
   const [cache, setCache] = useState<PageCache>();
@@ -91,7 +148,7 @@ function BookRows({ data, filters, books, loadPage }: {
   const current = mobile ? 1 : pages ? Math.min(page, pages) : page;
   const start = (current - 1) * perPage;
   const loaded = Math.max(0, Math.min(size - start, mobile ? count : perPage));
-  const rowHeight = mobile ? mobileRowHeight : 154;
+  const rowHeight = 154;
   const viewport = Math.min(height, loaded * rowHeight);
   const offset = saved && saved.mobile === mobile && saved.page === current ? saved.top : 0;
 
@@ -129,7 +186,7 @@ function BookRows({ data, filters, books, loadPage }: {
         setFailed(needed);
         return;
       }
-      const visibleRows = Math.ceil((host.current?.clientHeight ?? 0) / mobileRowHeight);
+      const visibleRows = Math.ceil((host.current?.closest('.pbs-admin-main')?.clientHeight ?? 0) / mobileRowHeight);
       const radius = 2 + Math.ceil((visibleRows + 12) / limit);
       setCache((before) => {
         const next = new Map(before?.perPage === limit && before.total === total ? before.pages : undefined);
@@ -150,39 +207,47 @@ function BookRows({ data, filters, books, loadPage }: {
   }
 
   useEffect(() => {
-    const media = window.matchMedia?.('(max-width: 879px)');
+    if (mobile) return;
     const resize = () => {
-      const narrow = !!media?.matches;
-      setMobile(narrow);
       const top = (host.current?.getBoundingClientRect().top ?? 0) + window.scrollY;
-      setHeight(Math.max(230, Math.floor(window.innerHeight - top - (narrow ? 108 : 84))));
+      setHeight(Math.max(230, Math.floor(window.innerHeight - top - 84)));
     };
     resize();
     window.addEventListener('resize', resize);
-    media?.addEventListener?.('change', resize);
-    return () => {
-      window.removeEventListener('resize', resize);
-      media?.removeEventListener?.('change', resize);
-    };
-  }, []);
+    return () => window.removeEventListener('resize', resize);
+  }, [mobile]);
+
+  const rows = { ...data, bookAt, start, total: size };
+  function mobileTop(): number | 'start' {
+    if (!saved?.mobile) return 'start';
+    if (saved.top < 0 || !saved.id) return saved.top;
+    // Only look inside the restored batch. A missing anchor falls back to its old index.
+    const index = Math.floor(saved.top / mobileRowHeight);
+    const page = pageAt(index);
+    const offset = loadPage ? (page - 1) * perPage : 0;
+    const found = (loadPage ? cache?.pages.get(page) : books)?.findIndex(book => book.id === saved.id) ?? -1;
+    return found < 0 ? saved.top : (offset + found) * mobileRowHeight + saved.top % mobileRowHeight;
+  }
 
   return <>
     <div className='library-line'>
       <strong role='status'>{loadPage && !cache ? '书籍列表' : `${size} 本书`}</strong>
       <a href='#collections'><Folder size={19} aria-hidden />分类与分组</a>
     </div>
-    <div ref={host} className='library-list'>
+    <div ref={host} className='library-list' data-managed-scroll={mobile || undefined}>
       {size > 0 && <div role='list' aria-label='书籍列表' aria-busy={loading}>
-        <FixedSizeList<RowData> key={`${mobile}-${current}`} width='100%' height={viewport} itemSize={rowHeight}
-          itemCount={loaded} overscanCount={4} itemData={{ ...data, bookAt, start, total: size }}
+        {mobile ? <MobileBookRows count={loaded} height={mobileRowHeight} initialTop={mobileTop}
+          onPosition={(top, first, last) => {
+            positions.set(filters, { page: current, top, count, mobile, perPage, id: bookAt(first)?.id });
+            if (loadPage) setRange(old => old.first === first && old.last === last ? old : { first, last });
+            else if (loaded < size && last >= loaded - 7) setCount(loaded + batch);
+          }}>{(index, style) => <BookRow key={bookAt(index)?.id ?? index} index={index} style={style} data={rows} />}</MobileBookRows>
+        : <FixedSizeList<RowData> key={current} width='100%' height={viewport} itemSize={rowHeight}
+          itemCount={loaded} overscanCount={4} itemData={rows}
           itemKey={(index, rows) => rows.bookAt(index)?.id ?? `loading-${index}`}
           initialScrollOffset={Math.min(offset, loaded * rowHeight - viewport)}
-          onScroll={({ scrollOffset }) => positions.set(filters, { page: current, top: scrollOffset, count, mobile, perPage })}
-          onItemsRendered={({ visibleStartIndex, visibleStopIndex }) => {
-            if (!mobile) return;
-            if (loadPage) setRange({ first: visibleStartIndex, last: visibleStopIndex });
-            else if (loaded < size && visibleStopIndex >= loaded - 6) setCount(loaded + batch);
-          }}>{BookRow}</FixedSizeList>
+          onScroll={({ scrollOffset }) => positions.set(filters, { page: current, top: scrollOffset, count, mobile, perPage })}>
+          {BookRow}</FixedSizeList>}
       </div>}
       {loading && <p className='pbs-admin-caption' role='status'>正在加载书籍…</p>}
       {unavailable && <div className='pbs-admin-actions'>
@@ -199,7 +264,25 @@ function BookRows({ data, filters, books, loadPage }: {
   </>;
 }
 
-function BookActions({ book, category, close, loadCover, onDelete }: {
+export function useBookActionMenu() {
+  const [selected, setMenu] = useState<AdminBook>();
+  function open(book: AdminBook) {
+    window.history.pushState({ ...window.history.state, bookMenu: true }, '');
+    setMenu(book);
+  }
+  function close() {
+    setMenu(undefined);
+    if (window.history.state?.bookMenu) window.history.back();
+  }
+  useEffect(() => {
+    const dismiss = () => setMenu(undefined);
+    window.addEventListener('popstate', dismiss);
+    return () => window.removeEventListener('popstate', dismiss);
+  }, []);
+  return { selected, open, close };
+}
+
+export function BookActions({ book, category, close, loadCover, onDelete }: {
   book: AdminBook; category: string; close: () => void; loadCover?: ShelfCoverLoader; onDelete?: BooksProps['onDelete'];
 }) {
   const [deleting, setDeleting] = useState(false);
@@ -241,32 +324,42 @@ function BookActions({ book, category, close, loadCover, onDelete }: {
         </>}
       </DialogPanel>
     </div>
+    <LibraryStyles />
+    <style jsx global>{`
+      .library-menu { position: fixed; inset: 0; z-index: 100; }
+      .library-shade, .library-overlay { position: fixed; inset: 0; }
+      .library-shade { background: #0b29255c; backdrop-filter: blur(2px); }
+      .library-overlay { display: grid; place-items: center; }
+      .library-actions { width: min(540px, 100%); max-height: 95dvh; overflow: auto; padding: 16px 20px max(20px, env(safe-area-inset-bottom));
+        border-radius: 24px; background: var(--admin-paper); overscroll-behavior: contain; }
+      .library-actions header, .library-summary, .library-actions header button { display: flex; gap: 10px; align-items: center; min-width: 0; }
+      .library-actions header { margin-bottom: 16px; justify-content: space-between; }
+      .library-actions h2 { font-size: 21px; }
+      .library-actions header button { justify-content: center; border: 0; border-radius: 50%; background: var(--admin-subtle); color: var(--admin-green); flex: none; }
+      .library-summary { margin-bottom: 10px; }
+      .library-summary > span:first-child { width: 62px; height: 88px; flex: none; border-radius: 4px; }
+      .library-summary small { display: block; margin-top: 4px; }
+      .library-grip { display: none; }
+      @media ${adminMobileQuery} {
+        .library-overlay { align-items: end; }
+        .library-actions { border-radius: 24px 24px 0 0; padding-top: 0; }
+        .library-grip { display:grid; place-items:center; height:24px; touch-action:none; }
+        .library-grip:after { content:''; width:38px; height:4px; background:var(--admin-control); border-radius:5px; }
+      }
+    `}</style>
   </Dialog>;
 }
 
 export function AdminBooks({ books = noBooks, loadPage, categories, loadCover, initialFilters, onFiltersChange, onDelete }: BooksProps) {
   const [revision, reload] = useState(0);
   const [filters, setFilters] = useState(() => initialFilters ?? { ...emptyFilters });
-  const [selected, setMenu] = useState<AdminBook>();
+  const { selected, open: more, close } = useBookActionMenu();
   const { query, status, category, age, format } = filters;
   function filter(change: Partial<BookFilters>) {
     const next = { ...filters, ...change };
     setFilters(next);
     onFiltersChange?.(next);
   }
-  function more(book: AdminBook) {
-    window.history.pushState({ ...window.history.state, bookMenu: true }, '');
-    setMenu(book);
-  }
-  function close() {
-    setMenu(undefined);
-    if (window.history.state?.bookMenu) window.history.back();
-  }
-  useEffect(() => {
-    const dismiss = () => setMenu(undefined);
-    window.addEventListener('popstate', dismiss);
-    return () => window.removeEventListener('popstate', dismiss);
-  }, []);
   const filterCount = [status, category, age, format].filter(Boolean).length;
   const formats = useMemo(() => loadPage ? libraryFormats : Array.from(new Set(books.flatMap((book) => book.format ? [book.format] : []))).sort(), [books, loadPage]);
   const categoryNames = useMemo(() => new Map(categories.map(({ id, name }) => [id, name])), [categories]);
@@ -319,23 +412,21 @@ export function AdminBooks({ books = noBooks, loadPage, categories, loadCover, i
         if (removed) { close(); reload((value) => value + 1); }
         return removed;
       })} />}
-    <LibraryStyles />
     <style jsx global>{`
       .library-view .pbs-admin-title .pbs-admin-button { border-radius: 24px; padding-inline:17px; }
       .library-view .pbs-admin-title h1 { font-size:clamp(28px,6vw,34px); }
       .library-view .pbs-admin-title { margin-bottom:16px; }
       .library-view .library-line input[type=search] { border-color:var(--admin-line); }
       .library-view .library-line a { gap:6px; padding-inline:8px; }
-      .library-row a > span:first-child, .library-summary > span:first-child { flex:none; border-radius:4px; box-shadow:0 3px 6px #132d2920; }
-      .library-row a > span:first-child > span, .library-summary > span:first-child > span {
+      .library-row a > span:first-child { flex:none; border-radius:4px; box-shadow:0 3px 6px #132d2920; }
+      .library-row a > span:first-child > span {
         display:block; position:static; width:auto; max-height:84%; writing-mode:vertical-rl; font-size:14px; line-height:1.3;
         letter-spacing:.08em; white-space:nowrap; text-overflow:ellipsis; text-shadow:0 1px 2px #0006;
       }
-      .library-row a > span:first-child, .library-summary > span:first-child {
+      .library-row a > span:first-child {
         background-image:linear-gradient(90deg,#0002 4%,transparent 6%),linear-gradient(145deg,transparent 45%,#ffffff42);
       }
-      .library-line, .library-row, .library-row a, .library-line label, .library-line a, .library-line button,
-      .library-row button, .library-actions header, .library-summary, .library-actions header button {
+      .library-line, .library-row, .library-row a, .library-line label, .library-line a, .library-line button, .library-row button {
         display: flex; gap: 10px; align-items: center; min-width: 0;
       }
       .library-line { justify-content: space-between; margin: 12px 0; }
@@ -343,7 +434,7 @@ export function AdminBooks({ books = noBooks, loadPage, categories, loadCover, i
       .library-view .library-line label { flex: 1; position: relative; }
       .library-line label svg { position: absolute; left: 14px; color: var(--admin-muted); }
       .library-view .library-line input[type=search] { padding-left: 44px; border-radius: 14px; min-height: 48px; }
-      .library-view button:not(.pbs-admin-button), .library-actions header button {
+      .library-view button:not(.pbs-admin-button) {
         background: transparent; color: var(--admin-green, #165947); font: inherit; border: 0;
         cursor: pointer; min-width: 44px; min-height: 44px; justify-content: center; border-radius: 12px;
       }
@@ -358,30 +449,21 @@ export function AdminBooks({ books = noBooks, loadPage, categories, loadCover, i
       .library-copy { display: grid; gap: 4px; min-width: 0; font-size: 17px; }
       .library-copy :is(strong,small) { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
       .library-copy small { font-size: 13px; font-weight: 400; }
-      .library-copy .pbs-admin-status { padding: 0 6px; margin-left: 6px; font-weight: 500; }
-      .library-menu { position: fixed; inset: 0; z-index: 100; color: #17342c; font: 16px/1.5 system-ui, sans-serif; }
-      .library-shade, .library-overlay { position: fixed; inset: 0; }
-      .library-shade { background: #0b29255c; backdrop-filter: blur(2px); }
-      .library-overlay { display: grid; place-items: center; }
-      .library-actions { width:min(540px,100%); max-height:95dvh; overflow:auto; padding:16px 20px max(20px,env(safe-area-inset-bottom));
-        border-radius:24px; background:#fcfcf9; overscroll-behavior:contain; }
-      .library-actions header { margin-bottom:16px; justify-content:space-between; }
-      .library-actions h2 { font-size:21px; }
-      .library-actions header button { border-radius:50%; background:#edf2eb; flex:none; }
-      .library-summary { margin-bottom:10px; }
-      .library-summary > span:first-child { width:62px; height:88px; }
-      .library-summary small { display:block; margin-top:4px; }
-      .library-grip { display:none; }
-      .library-row:hover { background:#246c5110; }
-      @media(max-width: 879px) {
-        .library-row { margin-inline: 11px; gap: 4px; }
-        .library-row a > span:first-child > span { font-size:12px; letter-spacing:.04em; }
-        .library-view .library-row a { gap: 12px; }
-        .library-row a > span:first-child { width: 59px; height: 80px; }
-        .library-overlay { align-items: end; }
-        .library-actions { border-radius:24px 24px 0 0; padding-top:0; }
-        .library-grip { display:grid; place-items:center; height:24px; touch-action:none; }
-        .library-grip:after { content:''; width:38px; height:4px; background:#c6d1c9; border-radius:5px; }
+      .library-row-state { display: flex; align-items: center; gap: 6px; min-width: 0; }
+      .library-copy .pbs-admin-status { flex: none; padding: 0 6px; font-size: 12px; font-weight: 500; }
+      .library-row:hover { background: var(--admin-subtle); }
+      .library-row-chevron, .library-row-more span { display: none; }
+      @media ${adminMobileQuery} {
+        .library-list { overflow: clip; }
+        .library-list > .pbs-admin-actions { position: sticky; bottom: var(--admin-bottom); background: var(--admin-paper); }
+        .library-row { margin-inline: 11px; gap: 6px; }
+        .library-row a > span:first-child > span { font-size: 12px; letter-spacing: .04em; }
+        .library-view .library-row a { gap: 10px; }
+        .library-row a > span:first-child { width: 44px; height: 62px; }
+        .library-row-chevron { display: block; margin-left: auto; flex: none; color: var(--admin-muted); }
+        .library-view .library-row-more { flex: none; padding-inline: 8px; }
+        .library-row-more svg { display: none; }
+        .library-row-more span { display: block; font-size: 13px; font-weight: 600; }
       }
     `}</style>
   </div>;
@@ -399,6 +481,18 @@ type DetailProps = {
   };
   access: ReactNode;
 };
+
+function metadataValues(book: BookFields | AdminBook) {
+  return { title: book.title, author: book.author, category: book.category_id ?? '', language: book.language,
+    age: book.age_min?.toString() ?? '', tags: book.tags?.join('，') ?? '', summary: book.summary.replace(/\r\n?/g, '\n') };
+}
+
+async function sameCover(a: Blob, b: File) {
+  if (a.size !== b.size) return false;
+  const [current, selected] = await Promise.all([a.arrayBuffer(), b.arrayBuffer()]);
+  const bytes = new Uint8Array(selected);
+  return new Uint8Array(current).every((byte, i) => byte === bytes[i]);
+}
 
 function BookMetadata({ book, categories, busy, mutate, update, covers }: DetailProps) {
   const [cover, setCover] = useState<File | 'remove'>();
@@ -426,34 +520,85 @@ function BookMetadata({ book, categories, busy, mutate, update, covers }: Detail
     return () => { controller.abort(); if (url) URL.revokeObjectURL(url); };
   }, [book.id, book.has_cover, cover, load, reload]);
 
+  const [baseline, setBaseline] = useState(() => metadataValues(book));
   const [dirty, setDirty] = useState(false);
   const [reset, setReset] = useState(0);
-  return <form className='pbs-admin-stack' aria-label='编辑书籍资料' aria-busy={saving} onChange={() => setDirty(true)} onSubmit={async (event) => {
+  const [checkRequired, setCheckRequired] = useState(false);
+  const [status, setStatus] = useState('');
+  const draft = useAdminDraft(dirty || !!cover, '#books', dirty
+    ? `将放弃《${baseline.title}》未保存的资料${cover ? '和封面修改' : ''}。已保存的内容不会撤销。`
+    : `只放弃《${baseline.title}》的封面草稿。已保存的资料和已送达的封面操作不会撤销。`, saving);
+  const feedback = useRef<HTMLParagraphElement>(null);
+  useLayoutEffect(() => {
+    if (error && !saving) {
+      feedback.current?.focus({ preventScroll: true });
+      feedback.current?.scrollIntoView?.({ block: 'nearest' });
+    }
+  }, [error, saving]);
+  function stageCover(next?: File | 'remove') {
+    setCover(next); setCheckRequired(false); setStatus(''); setError('');
+  }
+  async function checkCover() {
+    if (!cover || pending.current || busy) return;
+    pending.current = true;
+    setSaving(true);
+    try {
+      let matches = false;
+      // The check is read-only. Refresh the admin book snapshot too, including has_cover.
+      const read = await mutate(async () => {
+        let current: Blob | undefined;
+        try { current = await load(book.id, new AbortController().signal); }
+        catch (failure) { if (!(failure instanceof ApiError && failure.status === 404)) throw failure; }
+        matches = cover === 'remove' ? !current : !!current && await sameCover(current, cover);
+      }, '');
+      if (!read) { setError('无法核对封面，未重复提交。请重新核对。'); return; }
+      setCheckRequired(false);
+      if (matches) {
+        stageCover(); setReload(n => n + 1);
+        setStatus(cover === 'remove' ? '核对时未读取到封面，请以刷新后的书库为准。' : '已核对，当前封面与所选图片一致。');
+      } else setError('当前封面与草稿不同。请确认后再保存，或放弃封面草稿。');
+    } finally { pending.current = false; setSaving(false); }
+  }
+  return <form className='pbs-admin-stack' aria-label='编辑书籍资料' aria-busy={saving} onChange={(event) => {
+    const values = new FormData(event.currentTarget);
+    setDirty(Object.entries(baseline).some(([name, value]) => values.get(name) !== value));
+    setStatus('');
+  }} onSubmit={async (event) => {
     event.preventDefault();
-    if (busy || pending.current) return;
+    if (busy || pending.current || checkRequired || (!dirty && !cover)) return;
     const fields = new FormData(event.currentTarget);
     const text = (name: string) => String(fields.get(name) ?? '').trim();
     if (!text('title')) { setError('请输入书名。'); return; }
     pending.current = true;
     setSaving(true);
     setError('');
-    let metadataSaved = false;
+    setStatus('');
     try {
-      const saved = await mutate(async () => {
-        await update(book.id, {
+      if (dirty) {
+        const input = {
           title: text('title'), author: text('author'), age_min: text('age') === '' ? null : Number(text('age')),
           category_id: text('category') || null, language: text('language'), summary: text('summary'),
           tags: [...new Set(text('tags').split(/[,，\n]/u).map((tag) => tag.trim()).filter(Boolean))],
-        });
-        metadataSaved = true;
-        if (cover === 'remove') await covers.remove(book.id);
-        else if (cover) await covers.upload(book.id, cover);
-      }, '书籍资料已保存。');
-      if (saved) {
-        setCover(undefined);
-        setDirty(false);
-        if (cover) setReload((n) => n + 1);
-      } else setError(metadataSaved ? '资料已保存，封面未确认保存，请核对后重试。' : '资料未保存，修改已保留，可重试。');
+        };
+        if (!await mutate(() => update(book.id, input), '书籍资料已保存。')) {
+          setError('资料未确认保存，修改已保留。请先核对书库再重试。'); return;
+        }
+        const saved = metadataValues(input);
+        for (const [name, value] of Object.entries(saved)) {
+          const field = event.target instanceof HTMLFormElement ? event.target.elements.namedItem(name) : null;
+          if (field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement || field instanceof HTMLSelectElement) field.value = value;
+        }
+        setBaseline(saved); setDirty(false);
+      }
+      if (cover) {
+        const saved = await mutate(() => cover === 'remove' ? covers.remove(book.id) : covers.upload(book.id, cover), '封面已保存。');
+        if (!saved) {
+          setCheckRequired(true);
+          setError(`${dirty ? '资料已保存，' : ''}封面未确认保存，请先核对。`); return;
+        }
+        stageCover(); setReload(n => n + 1);
+      }
+      setStatus(cover && dirty ? '资料和封面已保存。' : cover ? '封面修改已完成。' : '资料保存成功。');
     } finally {
       pending.current = false;
       setSaving(false);
@@ -461,9 +606,9 @@ function BookMetadata({ book, categories, busy, mutate, update, covers }: Detail
   }}>
     <fieldset disabled={busy || saving} className='pbs-admin-stack'>
       <div key={reset} className='pbs-admin-panel pbs-admin-stack'>
-        <label className='pbs-admin-field'>书名<Input name='title' required maxLength={300} defaultValue={book.title} /></label>
-        <label className='pbs-admin-field'>作者<Input name='author' maxLength={300} defaultValue={book.author} /></label>
-        <label className='pbs-admin-field'>分类<Select name='category' aria-label='分类' defaultValue={book.category_id ?? ''}>
+        <label className='pbs-admin-field'>书名<Input name='title' required maxLength={300} defaultValue={baseline.title} /></label>
+        <label className='pbs-admin-field'>作者<Input name='author' maxLength={300} defaultValue={baseline.author} /></label>
+        <label className='pbs-admin-field'>分类<Select name='category' aria-label='分类' defaultValue={baseline.category}>
           <option value=''>未分类</option>
           {categories.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
         </Select></label>
@@ -471,7 +616,7 @@ function BookMetadata({ book, categories, busy, mutate, update, covers }: Detail
           <div className='pbs-admin-actions'>
             {image && <figure className='pbs-admin-cover'><img src={image} alt={cover ? '待上传封面' : '当前封面'} /></figure>}
             <label className='pbs-admin-field'>选择封面图片
-              <Input type='file' accept='image/png,image/jpeg,image/webp' onChange={(event) => {
+              <Input type='file' disabled={checkRequired} accept='image/png,image/jpeg,image/webp' onChange={(event) => {
                 const next = event.target.files?.[0];
                 event.target.value = '';
                 if (!next) return;
@@ -479,28 +624,30 @@ function BookMetadata({ book, categories, busy, mutate, update, covers }: Detail
                   setError('请选择非空的 PNG、JPEG 或 WebP 图片，大小不超过 2 MiB。');
                   return;
                 }
-                setError('');
-                setCover(next);
+                stageCover(next);
               }} />
             </label>
-            {book.has_cover && !cover && <Button className='pbs-admin-button danger' onClick={() => setCover('remove')}>移除封面</Button>}
-            {cover && <Button className='pbs-admin-button' onClick={() => setCover(undefined)}>撤销封面修改</Button>}
+            {book.has_cover && !cover && <Button className='pbs-admin-button danger' onClick={() => stageCover('remove')}>移除封面</Button>}
+            {cover && <Button className='pbs-admin-button' onClick={() => stageCover()}>{checkRequired ? '放弃封面草稿' : '撤销封面修改'}</Button>}
           </div>
           <div className='pbs-admin-form-grid'>
-            <label className='pbs-admin-field'>语言<Input name='language' maxLength={40} defaultValue={book.language} placeholder='例如 zh-CN' /></label>
-            <label className='pbs-admin-field'>最低适龄<Input name='age' type='number' min={0} max={120} defaultValue={book.age_min ?? ''} placeholder='留空表示未标注' /></label>
+            <label className='pbs-admin-field'>语言<Input name='language' maxLength={40} defaultValue={baseline.language} placeholder='例如 zh-CN' /></label>
+            <label className='pbs-admin-field'>最低适龄<Input name='age' type='number' min={0} max={120} defaultValue={baseline.age} placeholder='留空表示未标注' /></label>
           </div>
-          <label className='pbs-admin-field'>标签<Input name='tags' defaultValue={book.tags?.join('，') ?? ''} placeholder='用逗号分隔' /></label>
-          <label className='pbs-admin-field'>简介<Textarea name='summary' maxLength={5000} defaultValue={book.summary} /></label>
+          <label className='pbs-admin-field'>标签<Input name='tags' defaultValue={baseline.tags} placeholder='用逗号分隔' /></label>
+          <label className='pbs-admin-field'>简介<Textarea name='summary' maxLength={5000} defaultValue={baseline.summary} /></label>
         </LibraryOptions>
       </div>
-      {cover && <p role='status'>{cover === 'remove' ? '保存资料时将移除当前封面。' : '保存资料时将一并上传所选封面。'}</p>}
-      {error && <p role='alert' className='pbs-admin-message error'>{error}</p>}
-      <Button className='pbs-admin-button primary' type='submit'>{saving ? '正在保存资料…' : '保存资料'}</Button>
+      {cover && !checkRequired && <p role='status'>{cover === 'remove' ? '保存资料时将移除当前封面。' : '保存资料时将一并上传所选封面。'}</p>}
+      {status && <p role='status'>{status}</p>}
+      {error && <p ref={feedback} tabIndex={-1} role='alert' className='pbs-admin-message error'>{error}</p>}
+      {checkRequired && <Button type='button' className='pbs-admin-button' onClick={checkCover}>{saving ? '正在核对…' : '核对当前封面'}</Button>}
+      <Button className='pbs-admin-button primary' type='submit' disabled={checkRequired || (!dirty && !cover)}>{saving && !checkRequired ? '正在保存资料…' : '保存资料'}</Button>
       {(dirty || cover) && <Button type='button' className='library-subtle' onClick={() => {
-        setCover(undefined); setError(''); setDirty(false); setReset((value) => value + 1);
+        stageCover(); setDirty(false); setReset((value) => value + 1);
       }}>放弃草稿</Button>}
     </fieldset>
+    {draft.dialog}
   </form>;
 }
 

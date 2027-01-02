@@ -6,6 +6,7 @@ import {
   type TxtImportPreview, type TxtPreviewSettings,
 } from '@/services/privateBookshelf';
 import { ManualChapters } from './AdminBooks';
+import { bookHref } from './AdminAudioUi';
 import { ConfirmAction } from './AdminUi';
 import { LibraryOptions, LibraryPage } from './AdminLibraryUi';
 import { ImportFields, type ImportReview } from './AdminBookImportFields';
@@ -314,7 +315,7 @@ export function ContentPreview({ api, initial, busy, current, onClose, onUpdated
     {review ? <ImportFields api={api} preview={preview} start={start} review={review} disabled={locked} ready={ready} /> : !!chapters.length && <>
       {!ready && <p className='pbs-admin-caption'>请先试跑并核对结果，再替换正文。</p>}
       <ConfirmAction key={`${revision}-${start}-${ready}`} label='替换正文' confirm='确认替换正文' disabled={locked || !ready} onConfirm={confirm}>
-        将替换全书正文和目录，保留书籍资料和原件。续读位置可能调整，分角色朗读可能需要重新分析。
+        将替换全书正文和目录，保留书籍资料和原件。续读位置可能调整。原录音不会随这次替换删除，也不会按章序转到新正文。再次收听可能需要重新分析和重新合成。
       </ConfirmAction>
     </>}
     <style jsx>{`
@@ -335,6 +336,12 @@ function UpdateContent({ api, book, busy, refreshAdmin }: Props) {
   const [error, setError] = useState('');
   const [pending, setPending] = useState('');
   const [updated, setUpdated] = useState(false);
+  const result = useRef<HTMLParagraphElement>(null);
+  useEffect(() => {
+    if (!updated) return;
+    result.current?.focus({ preventScroll: true });
+    result.current?.scrollIntoView?.({ block: 'center' });
+  }, [updated]);
   const [uncertain, setUncertain] = useState(false);
   const request = useRef<AbortController | null>(null);
   const disabled = busy || !!pending;
@@ -392,7 +399,10 @@ function UpdateContent({ api, book, busy, refreshAdmin }: Props) {
       })}><Download aria-hidden size={17} />下载当前 EPUB</Button>}
     </div>
     {pending && <p role='status'>{pending}中…</p>}
-    {updated && <p role='status' className='pbs-admin-message'>正文已更新。</p>}
+    {updated && !downloadOnly && <div className='pbs-admin-actions'>
+      <p ref={result} tabIndex={-1} role='status' className='pbs-admin-message'>正文已更新。</p>
+      <a className='pbs-admin-button' href={bookHref(book.id)}>查看新目录</a>
+    </div>}
     {uncertain && <p role='alert' className='pbs-admin-message error'>尚未确认替换结果，请返回书库核对。不要重复提交。</p>}
     {error && <div className='pbs-admin-actions'>
       <p role='alert' className='pbs-admin-message error'>{error}</p>
@@ -413,12 +423,15 @@ function UpdateContent({ api, book, busy, refreshAdmin }: Props) {
           setUpdated(false);
           setPreview(next);
         })}><FilePen size={18} aria-hidden />预览章节</Button>
-      </section> : book.format === null && !content.can_download ? <ManualChapters busy={disabled || uncertain} replace={(chapters) => {
-        setUpdated(false);
-        void run('替换正文', async (signal) => {
-          await api.adminUpdateBook(book.id, { chapters });
-          if (!signal.aborted) await onUpdated();
-        });
-      }} /> : <p className='pbs-admin-caption'>当前没有可用于更新正文的原件。</p>)}
+      </section> : book.format === null && !content.can_download ? <div className='pbs-admin-stack'>
+        <p className='pbs-admin-message sticky top-0 z-10 text-sm'>手动替换会保留原录音。同一位置可能仍关联旧章录音，收听新正文可能需要重新合成。</p>
+        <ManualChapters busy={disabled || uncertain} replace={(chapters) => {
+          setUpdated(false);
+          void run('替换正文', async (signal) => {
+            await api.adminUpdateBook(book.id, { chapters });
+            if (!signal.aborted) await onUpdated();
+          });
+        }} />
+      </div> : <p className='pbs-admin-caption'>当前没有可用于更新正文的原件。</p>)}
   </LibraryPage>;
 }

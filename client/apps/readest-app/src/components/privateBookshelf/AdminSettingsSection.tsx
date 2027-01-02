@@ -1,7 +1,8 @@
+import { useAdminMobile } from './AdminMobile';
+import { AdminMobileRows } from './AdminMobileRows';
 import { Button, Checkbox, Disclosure, DisclosureButton, DisclosurePanel } from '@headlessui/react';
 import { Check, ChevronDown, ChevronRight } from 'lucide-react';
 import { useLayoutEffect, useRef, useState, type ReactNode } from 'react';
-import { useMediaQuery } from 'react-responsive';
 import { FixedSizeList, type ListChildComponentProps } from 'react-window';
 
 export function SettingsPage({ title, back, children }: { title: string; back?: ReactNode; children: ReactNode }) {
@@ -55,21 +56,21 @@ function WindowRow<T>({ data, index, style }: ListChildComponentProps<WindowData
 export function SettingsWindow<T>({ items, label, rowHeight, height, render }: {
   items: readonly T[]; label: string; rowHeight: number; height: number; render: (item: T) => ReactNode;
 }) {
-  const mobile = useMediaQuery({ maxWidth: 879 });
+  const mobile = useAdminMobile();
   const [page, setPage] = useState(0);
-  const [loaded, setLoaded] = useState(batch);
   const pages = Math.ceil(items.length / batch);
   const current = Math.max(0, Math.min(page, pages - 1));
-  const start = mobile ? 0 : current * batch;
-  const count = Math.min(items.length - start, mobile ? loaded : batch);
+  if (mobile) return <div role='list' aria-label={label} className='set-window'>
+    <AdminMobileRows items={items} keyOf={(_, index) => index} estimate={rowHeight} render={(_, index) =>
+      <WindowRow index={index} style={{ minHeight: rowHeight }} data={{ items, start: 0, render }} />} />
+  </div>;
+  const start = current * batch;
+  const count = Math.min(items.length - start, batch);
   if (!count) return null;
   return <div role='list' aria-label={label} className='set-window'>
     <FixedSizeList<WindowData<T>> key={`${mobile}-${current}`} width='100%' height={Math.min(count * rowHeight, height)}
-      itemCount={count} itemSize={rowHeight} itemData={{ items, start, render }} overscanCount={4}
-      onItemsRendered={({ visibleStopIndex }) => {
-        if (mobile && count < items.length && visibleStopIndex >= count - 6) setLoaded((value) => Math.max(value, count + batch));
-      }}>{WindowRow}</FixedSizeList>
-    {!mobile && pages > 1 && <div className='set-spread'>
+      itemCount={count} itemSize={rowHeight} itemData={{ items, start, render }} overscanCount={4}>{WindowRow}</FixedSizeList>
+    {pages > 1 && <div className='set-spread'>
       <Button className='set-text neutral' disabled={!current} onClick={() => setPage(current - 1)}>上一页</Button>
       <small>{current + 1} / {pages}</small>
       <Button className='set-text neutral' disabled={current + 1 === pages} onClick={() => setPage(current + 1)}>下一页</Button>
@@ -79,17 +80,13 @@ export function SettingsWindow<T>({ items, label, rowHeight, height, render }: {
 
 const styles = `
   .pbs-settings-section {
-    --set-paper: #fcfbf7; --set-ink: #173e34; --set-line: #e4e4da; --set-green: #205b49;
-    --set-muted: #526b64; --set-control: #cdd5ca; --set-input: #fffefa; --set-soft: #e9f1eb;
-    --set-red: #af3025; display: grid; width: min(100%, 680px); gap: 16px; min-width: 0;
-    grid-template-columns: minmax(0,1fr); color: var(--set-ink); overflow-wrap: anywhere;
-    margin-inline-start: max(0px, calc((100% - 960px) / 2));
-  }
-  @media (prefers-color-scheme:dark) { .pbs-settings-section {
     --set-paper: var(--admin-paper); --set-ink: var(--admin-ink); --set-line: var(--admin-line);
     --set-green: var(--admin-green); --set-muted: var(--admin-muted); --set-control: var(--admin-control);
     --set-input: var(--admin-paper); --set-soft: var(--admin-soft); --set-red: var(--admin-red);
-  } }
+    display: grid; width: min(100%, 680px); gap: 16px; min-width: 0;
+    grid-template-columns: minmax(0,1fr); color: var(--set-ink); overflow-wrap: anywhere;
+    margin-inline-start: max(0px, calc((100% - 960px) / 2));
+  }
   .pbs-settings-section > header { flex-wrap:wrap; }
   .pbs-settings-section > header h1 { font-size: clamp(28px, 6vw, 34px); letter-spacing: -.035em; color: var(--set-ink); }
   .pbs-settings-section > header .set-text { font-size:14px; }
@@ -130,13 +127,13 @@ const styles = `
   .pbs-settings-section input[type=file]::file-selector-button { min-height:44px; margin-right:8px; padding:0 10px; border:0; border-radius:6px; background:var(--set-soft); color:var(--set-ink); font:inherit; cursor:pointer; }
   .pbs-settings-section .set-check { width:fit-content; padding:0; text-align:left; flex-shrink:0; }
   .pbs-settings-section .set-square { flex:none; display:grid; place-items:center; width:22px; height:22px; border:1px solid #819e93; border-radius:6px; }
-  .pbs-settings-section .set-check[data-checked] .set-square { background:#205b49; color:white; }
+  .pbs-settings-section .set-check[data-checked] .set-square { background:var(--admin-primary); color:white; }
   .pbs-settings-section .set-options { border-top:1px solid var(--set-line); min-width:0; }
   .pbs-settings-section .set-options.standalone { background:var(--set-paper); border:1px solid var(--set-line); border-radius:14px; padding:0 14px; }
   .pbs-settings-section .set-disclosure { justify-content:space-between; width:100%; min-height:44px; text-align:left; padding:0 2px; }
   .pbs-settings-section .set-disclosure[data-open] svg { transform:rotate(180deg); }
   .pbs-settings-section .set-option-body { gap:10px; padding:4px 0 12px; }
-  .pbs-settings-section .set-primary { min-height:44px; width:100%; padding:10px 14px; border:0; border-radius:13px; background:#205b49; color:white; font:inherit; font-weight:600; box-shadow:0 2px 4px #173e341a; cursor:pointer; }
+  .pbs-settings-section .set-primary { min-height:44px; width:100%; padding:10px 14px; border:0; border-radius:13px; background:var(--admin-primary); color:white; font:inherit; font-weight:600; box-shadow:0 2px 4px #173e341a; cursor:pointer; }
   .pbs-settings-section .set-primary.red { background:#a82e27; }
   .pbs-settings-section .set-primary:disabled, .pbs-settings-section [data-disabled], .pbs-settings-section button:disabled { opacity:.46; cursor:default; }
   .pbs-settings-section .set-feedback, .pbs-settings-section .set-preview { display:grid; gap:8px; padding:12px; border-radius:10px; background:var(--set-soft); color:var(--set-green); }

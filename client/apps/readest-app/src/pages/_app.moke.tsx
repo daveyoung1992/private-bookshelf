@@ -5,6 +5,7 @@ import { shelfSchemeVars } from '@/components/privateBookshelf/colorSchemes';
 import { isPrivateReader, privateShelfUrl } from '@/services/privateBookshelf/readerHost';
 import BookshelfShell from '@/components/privateBookshelf/BookshelfShell';
 import '../styles/globals.css';
+import playback from '@/components/privateBookshelf/Playback.module.css';
 
 // Next keeps a playing Reader mounted behind the shelf. Only the visible route
 // owns system chrome, including on direct entry and history navigation.
@@ -24,7 +25,7 @@ function PrivateChrome({ reading }: { reading: boolean }) {
     <meta name='apple-mobile-web-app-status-bar-style' content='black-translucent' />
     <meta name='apple-mobile-web-app-title' content='私有书架' />
     <link rel='manifest' href={`${privateShelfUrl}private-bookshelf.webmanifest`} />
-    <style>{`html:root { ${tokens} }
+    <style>{`html:root { ${tokens} --pbs-chrome-scheme:${shelf.colorScheme}; }
       dialog.modal:not([open]) > .dialog-overlay { display: none; }
       html:root, html:root body, html:root #__next { border-radius: 0; background-color: ${background}; }`}</style>
   </Head>;
@@ -34,6 +35,8 @@ export default function App(props: AppProps) {
   const { Component, pageProps } = props;
   return isPrivateReader ? <>
     <PrivateChrome reading={props.router.pathname === '/reader'} />
+    {/* The portaled player outlives the Reader route, including on admin pages. */}
+    <span hidden className={playback['palette']} />
     <BookshelfShell {...props} />
   </> : <Component {...pageProps} />;
 }

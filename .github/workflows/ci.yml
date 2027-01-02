@@ -74,8 +74,8 @@ jobs:
         working-directory: client
         run: corepack pnpm build
 
-  e2e:
-    name: Browser e2e (Playwright chromium)
+  plugin-portability:
+    name: Plugin portability (Playwright chromium)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -96,6 +96,31 @@ jobs:
         working-directory: server
       - name: Verify plugin discovery and replacement
         run: node scripts/verify-plugin-portability.mjs --browser
+
+  e2e:
+    name: Browser e2e (chromium · ${{ matrix.shard }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [reader, admin, playback]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+      - name: Prepare pnpm 11.1.1
+        run: |
+          corepack enable pnpm
+          corepack prepare pnpm@11.1.1 --activate
+      - name: Install (frozen lockfile)
+        working-directory: client
+        run: corepack pnpm install --frozen-lockfile
+      - name: Install Playwright chromium
+        working-directory: client
+        run: corepack pnpm exec playwright install chromium
+      - run: npm ci --ignore-scripts
+        working-directory: server
       - name: Build the private Reader profile
         working-directory: client
         run: corepack pnpm build
@@ -104,47 +129,90 @@ jobs:
         run: |
           READEST_READER_DIST=out nohup node scripts/serve-reader.mjs > /tmp/pbs-web.log 2>&1 & echo $! > /tmp/pbs-web.pid
           curl --retry 15 --retry-connrefused --retry-delay 1 -fsS http://127.0.0.1:3001/readest/ > /dev/null
-      - name: Verify private Reader and editorial publishing
+      - name: Verify private Reader and editorial publishing (${{ matrix.shard }})
         working-directory: client
         env:
           PBS_E2E_CHANNEL: chromium
         run: |
-          node tests/e2e/authentication.mjs
-          node tests/e2e/reader-host.mjs
-          node tests/e2e/plugins.mjs
-          node tests/e2e/shelf-details.mjs
-          node tests/e2e/shelf-resume.mjs
-          node tests/e2e/reader-state.mjs
-          node tests/e2e/admin-crud.mjs
-          node tests/e2e/admin-audit.mjs
-          node tests/e2e/reading-plan.mjs
-          node tests/e2e/admin-chapter-workspace.mjs
-          node tests/e2e/epub-import.mjs
-          node tests/e2e/ai-analysis.mjs
-          node tests/e2e/tts-managed.mjs
-          node tests/e2e/reader-audio-recovery.mjs
-          node tests/e2e/tts-from-here.mjs
-          node tests/e2e/book-cast.mjs
-          node tests/e2e/playback-prefetch.mjs
-          node tests/e2e/continuous-listening.mjs
-          PBS_TEST_IPHONE=1 node tests/e2e/continuous-listening.mjs
-          node --experimental-transform-types tests/e2e/continuous-cast.mjs
-          PBS_TEST_CAST_RECOVERY=1 node --experimental-transform-types tests/e2e/continuous-cast.mjs
-          PBS_TEST_CAST_RECOVERY=late node --experimental-transform-types tests/e2e/continuous-cast.mjs
-          PBS_TEST_CAST_RECOVERY=429 node --experimental-transform-types tests/e2e/continuous-cast.mjs
-          node tests/e2e/mobile-listening.mjs
-          node --experimental-transform-types tests/e2e/playback-quality.mjs
-          node --experimental-transform-types tests/e2e/virtual-chapter.mjs
-          PBS_TEST_LONG_CHAPTER=1 node --experimental-transform-types tests/e2e/virtual-chapter.mjs
-          node --experimental-transform-types tests/e2e/progressive-chapter.mjs
-          node tests/e2e/tts-native-stream.mjs
-          node tests/e2e/provider-config.mjs
+          case "${{ matrix.shard }}" in
+            reader)
+              node tests/e2e/authentication.mjs
+              node tests/e2e/reader-host.mjs
+              node tests/e2e/plugins.mjs
+              node tests/e2e/shelf-details.mjs
+              node tests/e2e/shelf-resume.mjs
+              node tests/e2e/reader-state.mjs
+              node tests/e2e/reader-navigation.mjs
+              node tests/e2e/epub-import.mjs
+              node tests/e2e/ai-analysis.mjs
+              node tests/e2e/provider-config.mjs
+              ;;
+            admin)
+              node tests/e2e/admin-crud.mjs
+              node tests/e2e/admin-mobile-tasks.mjs
+              node tests/e2e/admin-audit.mjs
+              node tests/e2e/reading-plan.mjs
+              node tests/e2e/admin-chapter-workspace.mjs
+              node tests/e2e/tts-managed.mjs
+              node tests/e2e/reader-audio-recovery.mjs
+              node tests/e2e/tts-from-here.mjs
+              node tests/e2e/book-cast.mjs
+              node tests/e2e/playback-prefetch.mjs
+              ;;
+            playback)
+              node tests/e2e/continuous-listening.mjs
+              PBS_TEST_IPHONE=1 node tests/e2e/continuous-listening.mjs
+              node --experimental-transform-types tests/e2e/continuous-cast.mjs
+              PBS_TEST_CAST_RECOVERY=1 node --experimental-transform-types tests/e2e/continuous-cast.mjs
+              PBS_TEST_CAST_RECOVERY=late node --experimental-transform-types tests/e2e/continuous-cast.mjs
+              PBS_TEST_CAST_RECOVERY=429 node --experimental-transform-types tests/e2e/continuous-cast.mjs
+              node tests/e2e/mobile-listening.mjs
+              node --experimental-transform-types tests/e2e/playback-quality.mjs
+              node --experimental-transform-types tests/e2e/virtual-chapter.mjs
+              PBS_TEST_LONG_CHAPTER=1 node --experimental-transform-types tests/e2e/virtual-chapter.mjs
+              node --experimental-transform-types tests/e2e/progressive-chapter.mjs
+              node tests/e2e/tts-native-stream.mjs
+              ;;
+          esac
+      - name: Stop local services
+        if: always()
+        run: |
+          kill "$(cat /tmp/pbs-web.pid)" 2>/dev/null || true
+
+  e2e-webkit:
+    name: Browser e2e (WebKit)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+      - name: Prepare pnpm 11.1.1
+        run: |
+          corepack enable pnpm
+          corepack prepare pnpm@11.1.1 --activate
+      - name: Install (frozen lockfile)
+        working-directory: client
+        run: corepack pnpm install --frozen-lockfile
+      - name: Install Playwright webkit
+        working-directory: client
+        run: corepack pnpm exec playwright install --with-deps webkit
+      - run: npm ci --ignore-scripts
+        working-directory: server
+      - name: Build the private Reader profile
+        working-directory: client
+        run: corepack pnpm build
+      - name: Serve static Reader for isolated browser tests
+        working-directory: client
+        run: |
+          READEST_READER_DIST=out nohup node scripts/serve-reader.mjs > /tmp/pbs-web.log 2>&1 & echo $! > /tmp/pbs-web.pid
+          curl --retry 15 --retry-connrefused --retry-delay 1 -fsS http://127.0.0.1:3001/readest/ > /dev/null
       - name: Verify continuous playback with WebKit
         working-directory: client
         env:
           PBS_E2E_CHANNEL: webkit
         run: |
-          corepack pnpm exec playwright install --with-deps webkit
+          PBS_E2E_ENGINE=webkit node tests/e2e/reader-navigation.mjs
           node tests/e2e/continuous-listening.mjs
           node --experimental-transform-types tests/e2e/continuous-cast.mjs
       - name: Stop local services

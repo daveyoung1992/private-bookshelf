@@ -28,6 +28,7 @@ export function DockBar({ items, label }: { items: DockItem[]; label: string }) 
         </>;
         const props = {
           className: 'pbs-dockbar-item',
+          'data-pbs-dock': id,
           'aria-current': active ? ('page' as const) : undefined,
           'data-active': active || undefined,
         };

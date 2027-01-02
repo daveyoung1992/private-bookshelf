@@ -47,10 +47,22 @@ try {
   assert.equal(await adminLink.count(), 1, 'admin entry must survive a reload');
   const listReads = [];
   let bookWrites = 0;
+  let memberWrites = 0;
+  let inviteWrites = 0;
+  const assertReachable = async (control, focus = false) => {
+    await control.waitFor();
+    await admin.waitForFunction(({ el, focus }) => {
+      const rect = el.getBoundingClientRect();
+      return (!focus || document.activeElement === el) && rect.top >= 0 && rect.bottom <= innerHeight &&
+        el.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
+    }, { el: await control.elementHandle(), focus });
+  };
   admin.on('request', (request) => {
     const { pathname, search } = new URL(request.url());
     if (request.method() === 'GET' && /^\/api\/admin\/(books|users|categories|book-groups)$/.test(pathname)) listReads.push(pathname + search);
     if (request.method() === 'PUT' && /^\/api\/admin\/books\/[^/]+$/.test(pathname)) bookWrites++;
+    if (request.method() === 'PUT' && pathname.startsWith('/api/admin/users/')) memberWrites++;
+    if (request.method() === 'POST' && pathname === '/api/admin/invitations/create') inviteWrites++;
   });
   await adminLink.click();
   await assertAdminNavigation(admin);
@@ -225,15 +237,22 @@ try {
   await link(bookTitle).waitFor();
   const bookNameField = admin.getByRole('textbox', { name: '书名', exact: true });
   assert.equal(await bookNameField.count(), 0, 'the shelf must not open an edit form automatically');
+  await admin.setViewportSize({ width: 320, height: 568 });
   await openBook('编辑资料');
   const writesBeforeCancel = bookWrites;
   await bookNameField.fill('未保存书名');
+  await admin.goBack();
+  await button('继续编辑').click();
+  assert.equal(await bookNameField.inputValue(), '未保存书名');
+  assert.equal(bookWrites, writesBeforeCancel);
   await link('返回书库').click();
+  await button('放弃修改').click();
   await bookNameField.waitFor({ state: 'hidden' });
   await admin.getByRole('list', { name: '书籍列表', exact: true }).getByRole('link', { name: bookTitle, exact: true }).waitFor();
   await openBook('编辑资料');
   assert.equal(await bookNameField.inputValue(), bookTitle);
-  assert.equal(bookWrites, writesBeforeCancel, 'leaving the editor must discard unsaved metadata');
+  assert.equal(bookWrites, writesBeforeCancel, 'explicit discard must leave the original book untouched');
+  await admin.setViewportSize({ width: 1120, height: 900 });
   await visibleField('分类').selectOption({ label: '测试分类' });
   await button('封面与其他资料').click();
   await visibleField('最低适龄').fill('12');
@@ -267,10 +286,55 @@ try {
   await admin.getByText('书籍已上架。', { exact: true }).waitFor();
 
   await setting('成员与权限');
+  await admin.setViewportSize({ width: 320, height: 568 });
+  await admin.getByRole('navigation', { name: '站点管理' }).getByRole('link', { name: '认证与安全' }).waitFor();
+  await button('邀请成员').click();
+  const invite = admin.getByRole('dialog', { name: '邀请成员', exact: true });
+  await invite.waitFor();
+  await invite.getByRole('radio', { name: '3 天' }).click();
+  const invitationCount = () => db.prepare('SELECT count(*) AS n FROM auth_invitations').get().n;
+  const before = invitationCount();
+  await button('生成邀请链接').click();
+  const verify = admin.getByRole('dialog', { name: '验证管理员身份' });
+  const password = verify.getByLabel('管理员密码');
+  await password.fill(randomUUID());
+  await button('验证并执行').click();
+  const error = verify.getByRole('alert');
+  await error.waitFor();
+  await assertReachable(password, true);
+  await assertReachable(error);
+  await assertReachable(button('验证并执行'));
+  await assertReachable(verify.getByRole('button', { name: '取消', exact: true }));
+  assert.ok(await error.getAttribute('id'));
+  assert.equal(await password.getAttribute('aria-describedby'), await error.getAttribute('id'));
+  assert.equal(await password.inputValue(), '');
+  await admin.keyboard.press('Escape');
+  await assertReachable(button('生成邀请链接'), true);
+  await admin.keyboard.press('Escape');
+  await assertReachable(button('邀请成员'), true);
+  assert.equal(inviteWrites, 0);
+  assert.equal(invitationCount(), before);
+  assert.equal(await invite.getByLabel('邀请链接', { exact: true }).count(), 0);
+  await button('邀请成员').click();
+  await invite.getByRole('radio', { name: '3 天' }).click();
+  await button('生成邀请链接').click();
+  await admin.getByLabel('管理员密码', { exact: true }).fill('dev-admin-change-me');
+  await button('验证并执行').click();
+  await invite.getByLabel('邀请链接', { exact: true }).waitFor();
+  assert.equal(invitationCount(), before + 1);
+  assert.equal(inviteWrites, 1);
+  await button('关闭链接和二维码').click();
+  await invite.waitFor({ state: 'hidden' });
+  await admin.setViewportSize({ width: 1120, height: 900 });
   await admin.getByRole('region', { name: '成员列表', exact: true }).getByRole('link', { name: '添加', exact: true }).click();
   await admin.getByLabel('账号名称', { exact: true }).fill(readerName);
   await admin.getByLabel('初始口令（至少 8 字符）', { exact: true }).fill(readerPassphrase);
-  await admin.getByLabel('访问范围').selectOption('selected');
+  assert.equal(await admin.getByLabel('访问范围').count(), 0);
+  await button('保存成员').click();
+  await admin.getByText('用户已创建。', { exact: true }).waitFor();
+  await admin.getByRole('heading', { name: '编辑成员', exact: true }).waitFor();
+  assert.equal(await admin.getByLabel('访问范围').inputValue(), 'selected');
+  assert.equal(await admin.getByRole('checkbox', { name: '家庭小说', exact: true }).isChecked(), false);
   await admin.getByRole('checkbox', { name: '家庭小说', exact: true }).check();
   await admin.getByRole('checkbox', { name: '开启年龄限制' }).check();
   await admin.getByLabel('适龄上限').selectOption('custom');
@@ -281,17 +345,56 @@ try {
   await bookPreview.getByText('适龄 12+，超过上限', { exact: true }).waitFor();
   await bookPreview.getByText('排除', { exact: true }).waitFor();
   await button('保存成员').click();
-  await admin.getByText('用户已创建。', { exact: true }).waitFor();
-  await admin.getByRole('heading', { name: '编辑成员', exact: true }).waitFor();
+  await admin.getByText('保存成员成功。', { exact: true }).waitFor();
 
   const reader = await openShelf(readerName, readerPassphrase, { width: 390, height: 844 }, 'en-US');
   await reader.getByText('暂无可读书籍。', { exact: true }).waitFor();
   assert.equal(await reader.getByRole('link', { name: bookTitle, exact: true }).count(), 0);
   await setting('成员与权限');
-  await link(`${readerName} 权限`).click();
-  await admin.getByLabel('适龄上限').selectOption('12');
+  await admin.setViewportSize({ width: 320, height: 568 });
+  const memberSearch = admin.getByRole('searchbox', { name: '搜索成员' });
+  await memberSearch.fill(readerName);
+  const permissions = link(`${readerName} 权限`);
+  const previousWrites = memberWrites;
+  await permissions.press('Enter');
+  await admin.getByLabel('访问范围').selectOption('all');
+  await admin.getByRole('checkbox', { name: '开启年龄限制' }).click();
+  await admin.getByRole('button', { name: /^实际可读书目 · / }).click();
+  const results = admin.getByRole('list', { name: '实际可读书目' });
+  await results.waitFor();
+  assert.ok(await button('保存成员').evaluate((el, list) => !!(el.compareDocumentPosition(list) & Node.DOCUMENT_POSITION_FOLLOWING), await results.elementHandle()));
+  await admin.goBack();
+  await button('继续编辑').click();
+  assert.equal(await admin.getByLabel('访问范围').inputValue(), 'all');
+  await admin.getByRole('navigation', { name: '后台导航' }).filter({ visible: true }).getByRole('link', { name: '服务' }).click();
+  await button('继续编辑').click();
+  assert.equal(await admin.getByLabel('访问范围').inputValue(), 'all');
+  await admin.getByRole('link', { name: '返回成员' }).first().click();
+  await button('放弃修改').click();
+  await assertReachable(permissions, true);
+  assert.equal(await memberSearch.inputValue(), readerName);
+  await admin.keyboard.press('Tab');
+  const account = link(`${readerName} 账号`);
+  await assertReachable(account, true);
+  await account.press('Enter');
+  const backLinks = admin.getByRole('link', { name: '返回成员', exact: true });
+  await backLinks.nth(1).waitFor();
+  await backLinks.first().click();
+  await assertReachable(account, true);
+  assert.equal(await memberSearch.inputValue(), readerName);
+  await link('权限试算').click();
+  await backLinks.nth(1).click();
+  await assertReachable(link('权限试算'), true);
+  assert.equal(await memberSearch.inputValue(), readerName);
+  assert.equal(memberWrites, previousWrites);
+  await permissions.click();
+  assert.equal(await admin.getByLabel('访问范围').inputValue(), 'selected');
+  assert.equal(await admin.getByLabel('自定义年龄上限').inputValue(), '10');
+  await admin.getByRole('combobox', { name: '适龄上限', exact: true }).selectOption('12');
   await button('保存成员').click();
   await admin.getByText('保存成员成功。', { exact: true }).waitFor();
+  assert.equal(memberWrites, previousWrites + 1);
+  await admin.setViewportSize({ width: 1120, height: 900 });
   const readerBook = reader.getByRole('link', { name: bookTitle, exact: true });
   await reader.reload();
   // The reader shelf contract is the authorized book link. Cover metadata is
@@ -386,21 +489,53 @@ try {
   }
   assert.deepEqual(errors.filter((message) => !message.startsWith('Transition was aborted')), []);
   await admin.screenshot({ path: '/tmp/pbs-book-content.png', fullPage: true });
+  await admin.setViewportSize({ width: 390, height: 844 });
   await go('任务');
+  // A final full batch must reach the last record in one scroll, even with wrapped errors.
+  const historyPage = '**/api/admin/tasks?view=history*';
+  let historyReads = 0;
+  await admin.route(historyPage, route => {
+    historyReads++;
+    return route.fulfill({ json: {
+      tasks: Array.from({ length: 30 }, (_, i) => ({
+        id: 'ai:' + i, job_id: String(i), category: 'ai', operation: 'analysis', status: 'failed',
+        book_id: 'sample', book_title: '测试长书名 · 章节与范围重新生成的内容测试任务列表滚动 ' + i,
+        updated_at: '2026-01-01T00:00:00Z', reason: 'voice_unavailable', progress: { completed: 100, total: 100 },
+      })), next_offset: null, reading_file_queue: null,
+    } });
+  });
   await admin.getByRole('tab', { name: '历史记录' }).click();
+  const history = admin.getByRole('region', { name: '任务记录', exact: true });
+  const rows = history.getByRole('link');
+  await rows.first().waitFor();
+  await rows.first().evaluate(row => {
+    let viewport = row.parentElement;
+    while (viewport && getComputedStyle(viewport).overflowY !== 'auto') viewport = viewport.parentElement;
+    viewport.scrollTop = viewport.scrollHeight;
+  });
+  await admin.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(resolve)))));
+  const last = history.locator('a[href*="ai%3A29?"]');
+  assert.ok(await last.evaluateAll(links => links.length === 1 && links[0].getBoundingClientRect().bottom <=
+    document.querySelector('.pbs-admin-bottom').getBoundingClientRect().top + 1), 'history moved away from the last task');
+  assert.equal(historyReads, 1);
+  await admin.unroute(historyPage);
+  await admin.setViewportSize({ width: 1120, height: 900 });
   await admin.getByLabel('按类型筛选', { exact: true }).selectOption('cleanup');
   await admin.getByLabel('任务状态').selectOption('ready');
   const updateTask = admin.getByRole('region', { name: '任务记录', exact: true })
-    .getByRole('link', { name: `更新正文 · ${bookTitle} · 已完成`, exact: true });
+    .getByRole('link', { name: `更新正文 · ${bookTitle} · 已完成 · 详情`, exact: true });
   await updateTask.waitFor();
   await admin.screenshot({ path: '/tmp/pbs-task-center.png', fullPage: true });
   await updateTask.click();
   const taskDetail = admin.getByRole('region', { name: '任务详情', exact: true });
-  await taskDetail.getByText(bookTitle, { exact: true }).waitFor();
-  await taskDetail.getByText('已完成', { exact: true }).waitFor();
-  await admin.getByRole('link', { name: /^查看书籍/ }).click();
-  await admin.getByRole('heading', { level: 1, name: bookTitle, exact: true }).waitFor();
+  const summary = taskDetail.locator('.pbs-task-summary');
+  await summary.getByText(bookTitle, { exact: true }).waitFor();
+  await summary.getByText('已完成', { exact: true }).waitFor();
   const bookId = db.prepare('SELECT id FROM books WHERE title = ?').get(bookTitle).id;
+  const destination = taskDetail.getByRole('link', { name: /^查看书籍/ });
+  assert.equal(await destination.getAttribute('href'), `#books/${encodeURIComponent(bookId)}/chapters`);
+  await destination.click();
+  await admin.getByRole('heading', { level: 1, name: bookTitle, exact: true }).waitFor();
   listReads.length = 0;
   await admin.reload();
   await admin.getByRole('heading', { level: 1, name: bookTitle, exact: true }).waitFor();

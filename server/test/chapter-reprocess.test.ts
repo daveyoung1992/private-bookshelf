@@ -5,7 +5,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { createBook } from '../src/admin.ts';
 import { auth, jsonBody, startTestServer } from './helpers.ts';
 import { AiJobs } from '../src/analysis/ai-jobs.ts';
-import { AiProviderError, readingInputs, type AiChapterResult } from '../src/analysis/ai-provider.ts';
+import { analyzeChapter, AiProviderError, readingInputs, type AiChapterResult } from '../src/analysis/ai-provider.ts';
 import { parseReading } from '../src/analysis/reading-hints.ts';
 import { loadConfig } from '../src/config.ts';
 import { createDatabase, findUserByUsername, listChapters, withImmediateTransaction } from '../src/db.ts';
@@ -37,27 +37,43 @@ async function until<T>(read: () => T, done: (data: T) => boolean) {
   }
   assert.fail(JSON.stringify(read()));
 }
-async function fixture(t: TestContext) {
+async function fixture(t: TestContext, initial = 3, publish = false) {
   const db = createDatabase(loadConfig({ PBS_DB_PATH: ':memory:', PBS_DEMO_MODE: '1' }));
   const admin = findUserByUsername(db, 'admin')!;
   const book = createBook(db, { title: '地图', language: 'zh-CN', chapters: [1,2,3].map(i => ({ title: `清晨${i}`, text })) }).id;
   const chapters = listChapters(db, book);
+  let seed = true;
   const ai = new AiJobs(db, {
     getDefault: () => ({ account_id: 'fixture', model_id: 'model' }),
     resolveModel: () => ({ baseUrl: 'https://example.invalid', structured: true, modelId: 'model', connectionKey: 'fixture' }),
-  }, { analyzeChapter: async () => ({ characters: [], dialogue: [] }) });
+  }, { analyzeChapter: async input => {
+    if (seed) return { characters: [{ name: '林明', aliases: ['小林','邻居'] }, { name: '小方', aliases: ['邻居'] }],
+      dialogue: [{ start: text.lastIndexOf('“'), end: text.length, character_name: '林明' }] };
+    if (controls.provider) return analyzeChapter(input);
+    return analyzer.analyzeReplacement(book, input.chapter.ordinal, input.signal);
+  } });
   const services: ChapterReprocess[] = [];
   let queue: AudioJobs | undefined;
   t.after(() => {
     for (const service of services) service.close();
     queue?.close(); ai.close(); db.close();
   });
-  const task = ai.start(book, admin.id);
-  await until(() => ai.get(task.id), j => j?.status === 'ready');
-  const revision = ai.saveRevision(task.id, { userId: admin.id, publish: true, baseRevisionId: null,
-    characters: [{ id: 'lead', name: '林明', aliases: ['小林','邻居'] }, { id: 'other', name: '小方', aliases: ['邻居'] }],
-    dialogue: chapters.map(ch => ({ chapterId: ch.id, start: text.lastIndexOf('“'), end: text.length, characterId: 'lead' })),
-  })!;
+  const analysis_base = `1:${db.prepare('SELECT content_hash FROM books WHERE id=?').get(book)!.content_hash}`;
+  const analyze = async (ordinal: number, last = ordinal) => {
+    const job = ai.startTarget(book, admin.id, { analysis_base, ranges: [{ start: ordinal, end: last }],
+      mode: seed ? 'missing' : 'rebuild', request_id: randomUUID() });
+    const done = await until(() => ai.get(job.id)!, j => ['failed', 'ready'].includes(j.status));
+    assert.equal(done.status, 'ready', JSON.stringify(done));
+    return done;
+  };
+  if (initial) {
+    const first = await analyze(1, initial);
+    if (publish) ai.saveRevision(first.id, { userId: admin.id, publish: true, ...ai.result(first.id)!.candidate });
+  }
+  seed = false;
+  const revision = ai.getCastAnalysis(book);
+  const lead = revision?.read().characters.find(c => c.name === '林明')?.id;
+  const other = revision?.read().characters.find(c => c.name === '小方')?.id;
   const settings = new ManagedTtsSettings(db, { PBS_TTS_ACCOUNTS: JSON.stringify([
     { id: 'local', label: 'Local', provider: 'qwen', local: true, base_url: 'http://localhost:1234',
       voices: [voice('reader'), voice('actor'), voice('local-actor')] },
@@ -66,12 +82,12 @@ async function fixture(t: TestContext) {
   const store = new ReadingPlanStore(db, audio, ai);
   const cast = new BookCast(db, ai, settings);
   cast.attachReadingPlans(store);
-  cast.saveDraft(book, { content_version: 1, analysis_revision_id: revision.id, narration_voice_id: 'reader',
-    assignments: [{ character_id: 'lead', voice_id: 'actor' }, { character_id: 'other', voice_id: 'actor' }],
+  if (revision) cast.saveDraft(book, { content_version: 1, analysis_revision_id: revision.id, narration_voice_id: 'reader',
+    assignments: [{ character_id: lead, voice_id: 'actor' }, { character_id: other, voice_id: 'actor' }],
     fallback: 'sentence' }, { publish: true });
   const token = cast.publishedToken(book)!;
   const diffs = new ReadingPlanDiffs(store, cast, settings);
-  const controls = { speaker: '阿明', failAt: 0, denied: false, failAudio: false };
+  const controls = { speaker: '阿明', failAt: 0, denied: false, failAudio: false, provider: false };
   const calls: number[] = [], renders: string[] = [];
   const router = new ManagedTtsRouter(db, settings, { async synthesize(_a, request) {
     renders.push(request.text);
@@ -88,14 +104,15 @@ async function fixture(t: TestContext) {
   });
   const analyzer = {
     assertReplacementAuthorized() { if (controls.denied) throw new PlanConflict('book_not_authorized'); },
+    startTarget: ai.startTarget.bind(ai), action: ai.action.bind(ai), get: ai.get.bind(ai),
     async analyzeReplacement(id: string, ordinal: number, signal: AbortSignal): Promise<AiChapterResult> {
       signal.throwIfAborted();
       assert.equal(db.isTransaction, false);
       assert.equal(id, book);
       calls.push(ordinal);
-      if (controls.failAt === ordinal) throw new AiProviderError('quota');
+      if (controls.failAt === ordinal) throw new AiProviderError('invalid_request');
       const chapter = chapters[ordinal - 1]!;
-      return { characters: [{ name: '阿明', aliases: ['小林'], gender: 'unknown', age: null, personality: [], confidence: null, evidence: [] }],
+      return { characters: [{ name: '阿明', aliases: ['林明','小林'], gender: 'unknown', age: null, personality: [], confidence: null, evidence: [] }],
         dialogue: [{ start, end, quote, character_name: controls.speaker },
           { start: text.lastIndexOf('“'), end: text.length, quote: '“好。”', character_name: '林明' }],
         reading: readingInputs(chapter).map(input => parseReading({ breaks: [], pronunciations: [], expressions: [] }, chapter, input)),
@@ -110,6 +127,7 @@ async function fixture(t: TestContext) {
   };
   const service = restart();
   const run = (input = single, target = service) => {
+    target.preview(admin, book, input);
     target.start(admin, book, input);
     jobs.startScheduler();
     return until(() => target.get(book)!, j => ['ready','failed'].includes(j.status));
@@ -120,12 +138,13 @@ async function fixture(t: TestContext) {
       analysis_pending_audio: boolean; plan_revision_id: string | null; manifest_id: string | null;
       status: string; review_digest: string; parts: Array<{ start: number; end: number; character_id: string | null; source: string }>;
     };
-  return { admin, ai, db, book, store, cast, token, diffs, audio, jobs, controls, service, analyzer, calls, renders, run, active, restart, review };
+  return { admin, ai, db, book, store, cast, token, diffs, audio, jobs, controls, service, analyzer, calls, renders,
+    run, active, restart, review, lead, other, analyze, chapters, analysis_base };
 }
 
 test('missed long dialogue uses one known alias, keeps chapter voices and old sessions, rollback restores attribution', async t => {
   const f = await fixture(t);
-  const local = { narration_voice_id: 'reader', assignments: [{ character_id: 'lead', voice_id: 'local-actor' }] };
+  const local = { narration_voice_id: 'reader', assignments: [{ character_id: f.lead, voice_id: 'local-actor' }] };
   const seed = f.diffs.preview(f.admin, f.book, { start: 1, end: 1, purpose: 'regenerate', chapterCast: local });
   const id = f.diffs.apply(f.admin, f.book, seed.diff_id, f.jobs).job_id!;
   f.jobs.startScheduler();
@@ -159,11 +178,11 @@ test('missed long dialogue uses one known alias, keeps chapter voices and old se
   assert.equal(changes.reassigned, 0);
   assert.equal(changes.reuse + changes.replace + changes.missing, next.plan.parts.length);
   for (const p of parts) {
-    assert.equal(p.character_id, 'lead');
+    assert.equal(p.character_id, f.lead);
     assert.equal(f.audio.lookup(f.store.key(f.active(), p))?.actual_voice_id, 'local-actor');
     const r = { ...f.token, chapter_ordinal: 1, source: p.source, start: p.start, end: p.end };
     assert.equal(f.cast.resolveReaderSegment(f.admin, f.book, r, playbackId).parts[0]!.character_id, null);
-    assert.equal(f.cast.resolveSharedSegment(f.admin, f.book, r).parts[0]!.character_id, 'lead');
+    assert.equal(f.cast.resolveSharedSegment(f.admin, f.book, r).parts[0]!.character_id, f.lead);
   }
   assert.equal(f.store.compile(f.store.base(f.book, 1)).id, next.plan.id);
   withImmediateTransaction(f.db, () => f.diffs.rollback(f.book, 1, f.store.head(next.plan)!.generation, old.plan_id, old.id));
@@ -177,30 +196,29 @@ test('missed long dialogue uses one known alias, keeps chapter voices and old se
 test('analysis-only results are immediately reviewable without audio or a diff and ambiguous aliases remain unassigned', async t => {
   const f = await fixture(t);
   f.controls.speaker = '邻居';
-  const job = await f.run({ ...single, mode: 'analysis' });
-  assert.equal(job.status, 'ready', JSON.stringify(job));
+  assert.throws(() => f.service.start(f.admin, f.book, { ...single, mode: 'analysis' }), { code: 'invalid_selection' });
+  await f.analyze(1);
   assert.equal(f.active(), undefined);
   assert.equal(f.store.head(f.store.base(f.book, 1)), undefined);
   assert.equal(f.renders.length, 0);
-  assert.equal(f.service.details(f.book)!.chapters[0]!.diff_id, null);
+  assert.equal(f.service.details(f.book), null);
   assert.equal(f.db.prepare('SELECT count(*) n FROM tts_plan_diffs').get()!.n, 0);
   const review = f.review();
   assert.equal(review.status, 'ready');
-  assert.equal(review.analysis_pending_audio, true);
   assert.equal(review.plan_revision_id, null);
-  assert.ok(review.parts.some(p => p.start === text.lastIndexOf('“') && p.character_id === 'lead'));
+  assert.ok(review.parts.some(p => p.start === text.lastIndexOf('“') && p.character_id === f.lead));
   assert.deepEqual(f.calls, [1]);
   const audio = { ...single, mode: 'audio' };
   assert.equal(f.service.preview(f.admin, f.book, audio).chapters[0]!.ai_chars, 0);
   assert.equal((await f.run(audio)).status, 'ready');
-  assert.equal(f.store.revisionDialogue(f.active().plan_id, f.token.analysis_revision_id)![0]!.characterId, null);
+  assert.equal(f.ai.getCastAnalysis(f.book)!.read().dialogue.find(p => p.chapterId === f.chapters[0]!.id && p.start === start)!.characterId, null);
   assert.equal(f.review().analysis_pending_audio, false);
   assert.deepEqual(f.calls, [1]);
 });
 
 test('analysis then audio delta only records changed parts, persists across restart and keeps the old session playable', async t => {
   const f = await fixture(t);
-  const local = { narration_voice_id: 'reader', assignments: [{ character_id: 'lead', voice_id: 'local-actor' }] };
+  const local = { narration_voice_id: 'reader', assignments: [{ character_id: f.lead, voice_id: 'local-actor' }] };
   const seed = f.diffs.preview(f.admin, f.book, { start: 1, end: 1, purpose: 'regenerate', chapterCast: local });
   const seedId = f.diffs.apply(f.admin, f.book, seed.diff_id, f.jobs).job_id!;
   f.jobs.startScheduler();
@@ -223,9 +241,7 @@ test('analysis then audio delta only records changed parts, persists across rest
   f.renders.length = 0;
   // A preview of the old analysis must expire logically even when the playback head is unchanged.
   f.service.preview(f.admin, f.book, audioOnly);
-  const analyzed = await f.run({ ...single, mode: 'analysis' });
-  assert.equal(analyzed.status, 'ready');
-  assert.equal(f.service.details(f.book)!.chapters[0]!.changes.added, 1);
+  await f.analyze(1);
   assert.deepEqual(f.calls, [1]);
   assert.equal(f.renders.length, 0);
   assert.equal(f.active().id, old.id);
@@ -233,10 +249,10 @@ test('analysis then audio delta only records changed parts, persists across rest
   const view = f.review();
   assert.equal(view.manifest_id, old.id);
   assert.equal(view.plan_revision_id, old.plan_id);
-  assert.equal(view.analysis_pending_audio, true);
+  assert.notEqual(view.review_digest, f.store.load(old.plan_id).input_digest);
   const lines = view.parts.filter(p => p.source === 'text' && p.start >= start && p.end <= end);
   assert.equal(lines.length, 4);
-  assert.ok(lines.every(p => p.character_id === 'lead'));
+  assert.ok(lines.every(p => p.character_id === f.lead));
   assert.throws(() => f.service.start(f.admin, f.book, audioOnly, true), { code: 'diff_stale' });
 
   f.service.close();
@@ -264,7 +280,7 @@ test('analysis then audio delta only records changed parts, persists across rest
     assert.equal(f.store.objectHash(next, part), previous.hash);
   }
   assert.equal(f.review().analysis_pending_audio, false);
-  assert.equal(f.review().review_digest, view.review_digest);
+  assert.deepEqual(f.review().parts, view.parts);
   assert.equal(f.active(2).id, adjacent.id);
   assert.deepEqual(f.store.readySnapshot(adjacent), adjacentObjects);
   assert.equal(f.store.manifest(old.id).state, 'retained');
@@ -276,22 +292,22 @@ test('analysis then audio delta only records changed parts, persists across rest
 test('full audio regeneration consumes the latest analysis, rejects expired estimates and leaves analysis readable on failure or cancellation', async t => {
   const f = await fixture(t);
   const audioOnly = { ...single, mode: 'audio' };
-  const local = { narration_voice_id: 'reader', assignments: [{ character_id: 'lead', voice_id: 'local-actor' }] };
+  const local = { narration_voice_id: 'reader', assignments: [{ character_id: f.lead, voice_id: 'local-actor' }] };
   const seed = f.diffs.preview(f.admin, f.book, { start: 1, end: 1, purpose: 'regenerate', chapterCast: local });
   const seedId = f.diffs.apply(f.admin, f.book, seed.diff_id, f.jobs).job_id!;
   f.jobs.startScheduler();
   await until(() => f.jobs.get(seedId), job => job?.status === 'ready');
   const old = f.active();
   const prior = f.store.readySnapshot(old);
-  assert.equal((await f.run({ ...single, mode: 'analysis' })).status, 'ready');
+  await f.analyze(1);
   const first = f.review().review_digest;
   f.controls.speaker = '小方';
-  assert.equal((await f.run({ ...single, mode: 'analysis' })).status, 'ready');
+  await f.analyze(1);
   const latest = f.review();
   assert.notEqual(latest.review_digest, first);
   const corrected = latest.parts.filter(p => p.source === 'text' && p.start >= start && p.end <= end);
   assert.equal(corrected.length, 4);
-  assert.ok(corrected.every(p => p.character_id === 'other'));
+  assert.ok(corrected.every(p => p.character_id === f.other));
   const full = { ...audioOnly, force: true };
   const estimate = f.service.preview(f.admin, f.book, full).chapters[0]!;
   assert.equal(estimate.ai_chars, 0);
@@ -305,13 +321,14 @@ test('full audio regeneration consumes the latest analysis, rejects expired esti
   assert.equal(failed.status, 'failed');
   assert.equal(f.active().id, old.id);
   assert.deepEqual(f.store.readySnapshot(old), prior);
-  assert.equal(f.review().review_digest, latest.review_digest);
-  assert.equal(f.review().analysis_pending_audio, true);
+  const staged = f.review();
+  assert.deepEqual(staged.parts, latest.parts);
+  assert.equal(staged.analysis_pending_audio, true);
   const failedAudioId = String(f.service.details(f.book)!.chapters[0]!.audio_job_id);
   assert.equal(f.jobs.action(failedAudioId, 'cancel').status, 'canceled');
   assert.equal(f.active().id, old.id);
   assert.deepEqual(f.store.readySnapshot(old), prior);
-  assert.equal(f.review().review_digest, latest.review_digest);
+  assert.equal(f.review().review_digest, staged.review_digest);
   f.controls.failAudio = false;
   f.renders.length = 0;
   f.service.preview(f.admin, f.book, full);
@@ -322,11 +339,205 @@ test('full audio regeneration consumes the latest analysis, rejects expired esti
   assert.deepEqual(f.calls, [1,1]);
   assert.equal(f.review().analysis_pending_audio, false);
   assert.deepEqual(f.cast.manifestCast(f.active().id), {
-    ...local, assignments: [...local.assignments, { character_id: 'other', voice_id: 'actor' }],
+    ...local, assignments: [...local.assignments, { character_id: f.other, voice_id: 'actor' }],
   });
   for (const line of corrected) {
     assert.equal(f.audio.lookup(f.store.key(f.active(), { ...line, source: 'text' }))?.actual_voice_id, 'actor');
   }
+});
+
+test('a missing chapter needs an actual audio estimate after analysis, even across lost receipts and recovery', async t => {
+  const f = await fixture(t, 1);
+  const third = { ...single, start: 3, end: 3 };
+  const audioOnly = { ...third, mode: 'audio' };
+  assert.deepEqual(f.service.preview(f.admin, f.book, audioOnly).missing, [3]);
+  assert.throws(() => f.service.start(f.admin, f.book, audioOnly), { code: 'chapter_analysis_pending' });
+  assert.throws(() => f.service.start(f.admin, f.book, third), { code: 'confirmation_required' });
+  const before = f.service.preview(f.admin, f.book, third);
+  assert.deepEqual(before.missing, [3]);
+  assert.equal(before.chapters[0]!.chars, undefined);
+  assert.equal(before.unknown_usage, true);
+  assert.deepEqual(f.calls, []);
+  const submit = f.analyzer.startTarget;
+  f.analyzer.startTarget = (...args) => {
+    const child = submit(...args);
+    assert.equal(f.db.prepare('SELECT ai_job_id FROM tts_reprocess_chapters WHERE ordinal=3').get()!.ai_job_id, child.id);
+    assert.deepEqual(args[2].ranges, [{ start: 3, end: 3 }]);
+    assert.equal(args[2].mode, 'missing');
+    assert.equal(args[2].analysis_base, f.analysis_base);
+    f.service.close();
+    throw new Error('simulated lost receipt');
+  };
+  const parent = f.service.start(f.admin, f.book, third);
+  await until(() => f.ai.getCastAnalysis(f.book), a => a?.completedChapterIds.length === 2);
+  const service = f.restart();
+  service.recover();
+  const blocked = await until(() => service.get(f.book)!, j => j.status === 'failed');
+  assert.equal(blocked.error, 'confirmation_required');
+  assert.equal(blocked.id, parent.id);
+  assert.deepEqual(f.jobs.list(), []);
+  assert.equal(f.active(3), undefined);
+  assert.equal(f.db.prepare('SELECT count(*) n FROM tts_plan_diffs').get()!.n, 0);
+  assert.equal(service.details(f.book)!.chapters[0]!.usage.calls, 1);
+  assert.throws(() => service.start(f.admin, f.book, third), { code: 'confirmation_required' });
+  const revised = service.preview(f.admin, f.book, third);
+  assert.deepEqual(revised.missing, []);
+  assert.equal(revised.chapters[0]!.ai_chars, 0);
+  assert.ok(revised.chapters[0]!.chars! > 0);
+  const done = await f.run(third, service);
+  assert.equal(done.id, parent.id);
+  assert.equal(done.status, 'ready', JSON.stringify(done));
+  assert.deepEqual(f.calls, [3]);
+  assert.deepEqual(f.jobs.list().map(job => job.chapter_start), [3]);
+  assert.equal(f.active(1), undefined);
+  assert.equal(f.active(2), undefined);
+  assert.ok(f.active(3));
+  assert.equal(f.ai.list(f.book).length, 2);
+});
+
+test('consecutive gaps respect independent cost confirmations and never revisit a finished chapter', async t => {
+  const f = await fixture(t, 1);
+  const range = { ...single, start: 2, end: 3 };
+  const first = await f.run(range);
+  assert.equal(first.error, 'confirmation_required');
+  assert.deepEqual(f.calls, [2]);
+  assert.deepEqual(f.jobs.list(), []);
+  const second = await f.run(range);
+  assert.equal(second.id, first.id);
+  assert.equal(second.error, 'confirmation_required');
+  assert.equal(second.completed, 1);
+  const prior = f.active(2);
+  assert.ok(prior);
+  assert.equal(f.active(3), undefined);
+  assert.deepEqual(f.calls, [2,3]);
+  const preview = f.service.preview(f.admin, f.book, range);
+  assert.deepEqual(preview.chapters.map(ch => ch.ai_chars), [0,0]);
+  assert.equal(preview.chapters[0]!.chars, 0);
+  const done = await f.run(range);
+  assert.equal(done.id, first.id);
+  assert.equal(done.completed, 2);
+  assert.equal(done.status, 'ready');
+  assert.deepEqual(f.calls, [2,3]);
+  assert.equal(f.active(2).id, prior.id);
+  assert.equal(f.active(1), undefined);
+  assert.deepEqual(f.jobs.list().map(j => j.chapter_start).sort(), [2,3]);
+});
+
+test('a queued range never dispatches another paid rebuild after a later chapter changed', async t => {
+  const f = await fixture(t);
+  const range = { ...single, end: 2 };
+  f.service.preview(f.admin, f.book, range);
+  f.service.start(f.admin, f.book, range);
+  await until(() => f.jobs.list(), list => list.length === 1);
+  await f.analyze(2);
+  f.jobs.startScheduler();
+  const stopped = await until(() => f.service.get(f.book)!, job => ['failed','ready'].includes(job.status));
+  assert.equal(stopped.error, 'diff_stale');
+  assert.equal(stopped.completed, 1);
+  assert.deepEqual(f.calls, [1,2]);
+  assert.equal(f.ai.list(f.book).length, 3);
+  assert.equal(f.active(2), undefined);
+});
+
+test('a new chapter head after staging fences dispatch and leaves the former manifest playable', async t => {
+  const f = await fixture(t);
+  const old = f.store.ensureCurrent(f.book, 1, f.token.cast_revision_id, f.token.analysis_revision_id).manifest!;
+  f.service.preview(f.admin, f.book, single);
+  f.service.start(f.admin, f.book, single);
+  await until(() => f.jobs.list(), list => list.length === 1);
+  await f.analyze(1);
+  f.jobs.startScheduler();
+  const failed = await until(() => f.service.get(f.book)!, j => ['failed','ready'].includes(j.status));
+  assert.equal(failed.status, 'failed');
+  assert.deepEqual(f.renders, []);
+  assert.equal(f.active().id, old.id);
+});
+
+test('a book without a cast keeps its first result until a manual publication and fresh confirmation', async t => {
+  const f = await fixture(t, 0);
+  const second = { ...single, start: 2, end: 2 };
+  const pending = await f.run(second);
+  assert.equal(pending.error, 'cast_not_published', JSON.stringify(pending));
+  assert.deepEqual(f.calls, [2]);
+  assert.equal(f.cast.publishedToken(f.book), null);
+  assert.deepEqual(f.jobs.list(), []);
+  const analysis = f.ai.getCastAnalysis(f.book)!;
+  assert.deepEqual(analysis.completedChapterIds, [f.chapters[1]!.id]);
+  f.cast.saveDraft(f.book, { content_version: 1, analysis_revision_id: analysis.id, narration_voice_id: 'reader',
+    assignments: analysis.read().characters.map(c => ({ character_id: c.id, voice_id: 'actor' })),
+    fallback: 'sentence' }, { publish: true });
+  const next = f.service.preview(f.admin, f.book, second);
+  assert.equal(next.chapters[0]!.ai_chars, 0);
+  assert.ok(next.chapters[0]!.chars! > 0);
+  const done = await f.run(second);
+  assert.equal(done.id, pending.id);
+  assert.equal(done.status, 'ready', JSON.stringify(done));
+  assert.deepEqual(f.calls, [2]);
+  assert.deepEqual(f.jobs.list().map(job => job.chapter_start), [2]);
+});
+
+test('cancel withdraws only the child and prevents a late result or restart from scheduling audio', async t => {
+  const f = await fixture(t, 1);
+  const third = { ...single, start: 3, end: 3 };
+  const gate = Promise.withResolvers<void>();
+  const original = f.analyzer.analyzeReplacement;
+  f.analyzer.analyzeReplacement = async (...args) => {
+    const result = await original(...args);
+    await gate.promise;
+    return result;
+  };
+  f.service.preview(f.admin, f.book, third);
+  const job = f.service.start(f.admin, f.book, third);
+  await until(() => f.calls.length, n => n === 1);
+  const child = f.ai.list(f.book).find(a => a.status === 'running')!;
+  const other = f.ai.startTarget(f.book, f.admin.id, { mode: 'missing', analysis_base: f.analysis_base,
+    ranges: [{ start: 3, end: 3 }], request_id: randomUUID() });
+  assert.equal(f.service.cancel(f.admin, f.book, job.id).status, 'canceled');
+  gate.resolve();
+  assert.equal(f.ai.get(child.id)?.status, 'canceled');
+  f.service.close();
+  const recovered = f.restart();
+  recovered.recover();
+  await until(() => f.ai.get(other.id), a => a?.status === 'ready');
+  assert.equal(recovered.get(f.book)?.status, 'canceled');
+  assert.deepEqual(f.jobs.list(), []);
+  assert.deepEqual(f.calls, [3]);
+});
+
+test('manual review blocks ordinary retry and adoption continues without another analysis call', async t => {
+  const f = await fixture(t, 3, true);
+  const old = f.store.ensureCurrent(f.book, 1, f.token.cast_revision_id, f.token.analysis_revision_id).manifest!;
+  const pending = await f.run();
+  assert.equal(pending.error, 'revision_conflict', JSON.stringify(pending));
+  const child = f.ai.list(f.book).find(j => j.review)!;
+  assert.ok(child.review);
+  assert.equal(f.active().id, old.id);
+  assert.deepEqual(f.jobs.list(), []);
+  const preview = f.service.preview(f.admin, f.book, single);
+  assert.equal(preview.chapters[0]!.ai_chars, 0);
+  assert.throws(() => f.service.start(f.admin, f.book, single), { code: 'revision_conflict' });
+  f.ai.resolveReview(child.id, f.admin.id, 'adopt', child.review.resultId, child.review.revisionId);
+  assert.throws(() => f.service.start(f.admin, f.book, single), { code: 'diff_stale' });
+  const done = await f.run();
+  assert.equal(done.id, pending.id);
+  assert.equal(done.status, 'ready', JSON.stringify(done));
+  assert.deepEqual(f.calls, [1]);
+});
+
+test('a different effective result cannot satisfy the audio stage of a confirmed update', async t => {
+  const f = await fixture(t, 1);
+  const third = { ...single, start: 3, end: 3 };
+  const parent = await f.run(third);
+  assert.equal(parent.error, 'confirmation_required');
+  f.service.preview(f.admin, f.book, third);
+  await f.analyze(3);
+  assert.throws(() => f.service.start(f.admin, f.book, third), { code: 'diff_stale' });
+  // The old audio-stage revision has been retired. A fresh preview cannot silently reuse it either.
+  assert.throws(() => f.service.preview(f.admin, f.book, third), { code: 'diff_stale' });
+  assert.throws(() => f.service.start(f.admin, f.book, third), { code: 'diff_stale' });
+  assert.deepEqual(f.calls, [3,3]);
+  assert.equal(f.jobs.list().length, 0);
+  assert.equal(f.renders.length, 0);
 });
 
 test('opening a chapter while a real range analysis is running does not parse the task digest as JSON', async t => {
@@ -359,7 +570,7 @@ test('inclusive range retries only unfinished chapters, audio-only fills missing
   assert.throws(() => f.service.start(f.admin, f.book, { ...single, confirm: false }), { code: 'invalid_selection' });
   assert.throws(() => f.service.start(f.admin, f.book, { ...single, end: 4 }), { code: 'invalid_selection' });
   const first = await f.run(range);
-  assert.equal(first.error, 'quota', JSON.stringify(first));
+  assert.equal(first.error, 'invalid_request', JSON.stringify(first));
   assert.equal(first.completed, 1);
   const old = f.active().id;
   f.controls.failAt = 0;
@@ -381,6 +592,7 @@ test('inclusive range retries only unfinished chapters, audio-only fills missing
 test('restart follows the durable audio job, rejects overlapping work and fences revoked authorization', async t => {
   const f = await fixture(t);
   const old = f.store.ensureCurrent(f.book, 1, f.token.cast_revision_id, f.token.analysis_revision_id).manifest!;
+  f.service.preview(f.admin, f.book, single);
   f.service.start(f.admin, f.book, single);
   assert.throws(() => f.service.start(f.admin, f.book, single), { code: 'regeneration_overlap' });
   await until(() => f.jobs.list(), list => list.length === 1);
@@ -405,7 +617,7 @@ test('AiJobs replacement uses the numbered dialogue parser and bills the mocked 
     return Response.json({ choices: [{ message: { content: JSON.stringify(output) }, finish_reason: 'stop' }],
       usage: { prompt_tokens: 200, completion_tokens: 30, total_tokens: 230 } });
   });
-  f.analyzer.analyzeReplacement = f.ai.analyzeReplacement.bind(f.ai);
+  f.controls.provider = true;
   const preview = f.service.preview(f.admin, f.book, { ...single, confirm: false });
   assert.equal(preview.chapters.length, 1);
   assert.equal(request.mock.callCount(), 0);
@@ -416,7 +628,7 @@ test('AiJobs replacement uses the numbered dialogue parser and bills the mocked 
   assert.equal(f.db.prepare('SELECT sum(total_tokens) n FROM ai_analysis_usage').get()!.n, 230);
   const parts = f.store.load(f.active().plan_id).parts.filter(p => p.source === 'text' && p.start >= start && p.end <= end);
   assert.equal(parts.length, 4);
-  assert.ok(parts.every(p => p.character_id === 'lead' && p.expression?.volume === 'soft'));
+  assert.ok(parts.every(p => p.character_id === f.lead && p.expression?.volume === 'soft'));
 });
 
 test('a changed chapter head invalidates a confirmed preview without sending book text', async t => {
@@ -465,6 +677,7 @@ test('revoked administrator and obsolete response cannot publish or enqueue audi
 
 test('recovering staged work after a restart does not request AI again or advance the next chapter early', async t => {
   const f = await fixture(t);
+  f.service.preview(f.admin, f.book, { ...single, end: 2 });
   f.service.start(f.admin, f.book, { ...single, end: 2 });
   await until(() => f.jobs.list(), list => list.length === 1);
   assert.deepEqual(f.calls, [1]);
@@ -550,7 +763,7 @@ test('admin HTTP preview, confirm and polling use the same staged operation and 
   const { job } = await call('/api/admin/ai/jobs', { book_id: book.id });
   const path = `/api/admin/ai/jobs/${job.id}`;
   for (let i = 0; i < 200 && (await call(path)).job.status !== 'ready'; i++) await delay(15);
-  const { revision } = await call(`${path}/result`, { publish: true, patch: {} }, 'PUT');
+  const revision = { id: app.bookCast.getAdmin(book.id).analysis_revision_id! };
   const charactersPath = '/api/books/' + book.id + '/characters';
   for (let i = 0; i < 250 && (await call(charactersPath)).brief_status === 'pending'; i++) await delay(20);
   const people = await call(charactersPath);
@@ -595,15 +808,14 @@ test('admin HTTP preview, confirm and polling use the same staged operation and 
   assert.equal(review.analysis_revision_id, revision.id);
   assert.equal(review.analysis_pending_audio, false);
   const beforeRecordings = recordings;
-  const analysisOnly = { ...single, mode: 'analysis' };
-  await call(api, { ...analysisOnly, confirm: false });
-  assert.equal((await submit(analysisOnly)).status, 'ready');
+  const { job: pure } = await call('/api/admin/ai/jobs', { mode: 'rebuild', request_id: randomUUID(),
+    target: { book_id: book.id, analysis_base: `${book.contentVersion}:${book.contentHash}`, ranges: [{ start: 1, end: 1 }] } });
+  for (let i = 0; i < 200 && (await call(`/api/admin/ai/jobs/${pure.id}`)).job.status !== 'ready'; i++) await delay(15);
   assert.equal(analyses, 3);
   assert.equal(recordings, beforeRecordings);
   const latest = await call(reviewPath);
-  assert.equal(latest.analysis_pending_audio, true);
   assert.equal(latest.manifest_id, review.manifest_id);
-  assert.notEqual(latest.review_digest, review.review_digest);
+  assert.equal((await call(api)).id, result.id);
   const audioOnly = { ...single, mode: 'audio' };
   const estimate = await call(api, { ...audioOnly, confirm: false });
   assert.equal(estimate.chapters[0].ai_chars, 0);

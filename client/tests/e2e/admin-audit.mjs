@@ -53,6 +53,22 @@ try {
   assert.equal(new URL(page.url()).hash, '#logs');
   await page.getByRole('main').getByRole('link', { name: '操作审计', exact: true }).click();
   await page.getByRole('heading', { level: 1, name: '操作审计', exact: true }).waitFor();
+  await page.setViewportSize({ width: 320, height: 568 });
+  await page.getByText('高级筛选', { exact: true }).click();
+  await page.getByLabel('开始日期').fill('2026-04-10');
+  await page.getByLabel('结束日期').fill('2026-04-09');
+  await page.getByRole('button', { name: '应用筛选' }).click();
+  const dateError = page.getByText('开始日期须早于或等于结束日期。');
+  await dateError.waitFor();
+  await page.waitForFunction(() => {
+    const field = document.activeElement;
+    const error = document.getElementById(field.getAttribute('aria-describedby'));
+    return field.name === 'from' && error?.getBoundingClientRect().top >= 0 &&
+      error.getBoundingClientRect().bottom <= document.querySelector('.pbs-admin-bottom').getBoundingClientRect().top;
+  });
+  await page.getByRole('button', { name: '重置筛选' }).click();
+  await dateError.waitFor({ state: 'hidden' });
+  await page.getByText('高级筛选', { exact: true }).click();
   // Desktop pagination and mobile automatic continuation use the same filtered cursor.
   await page.setViewportSize({ width: 1120, height: 900 });
   await page.getByText('高级筛选', { exact: true }).click();
@@ -120,6 +136,7 @@ try {
   await page.getByRole('link', { name: '返回运行记录', exact: true }).click();
   await page.getByRole('heading', { level: 1, name: '运行记录', exact: true }).waitFor();
   assert.equal(new URL(page.url()).hash, '#logs');
+  await page.waitForFunction(() => document.activeElement.getAttribute('href') === '#audit');
   assert.ok(db.prepare("SELECT 1 FROM audit_log WHERE action='audit.read' AND actor_username='audit-admin'").get());
 
   const ordinary = await signIn('member');

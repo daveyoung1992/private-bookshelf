@@ -1,3 +1,4 @@
+import { mockListHeight } from './mobileListHeight';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, expect, test, vi } from 'vitest';
 import { AdminAudit } from '@/components/privateBookshelf/AdminAudit';
@@ -74,17 +75,13 @@ test('searches by displayed action, retains advanced filters and exports the cur
 });
 
 test('mobile audit appends cursor pages into a virtual list and drops them on a new filter', async () => {
+  mockListHeight(130);
   vi.stubGlobal('matchMedia', () => ({ matches: true, addEventListener() {}, removeEventListener() {} }));
   const { api, adminAudit } = auditApi(entries(60));
-  render(<AdminAudit api={api} />);
+  render(<main className='pbs-admin-main'><AdminAudit api={api} /></main>);
   const list = await screen.findByRole('list', { name: '操作记录列表' });
   expect(screen.queryByRole('button', { name: '下一页' })).toBeNull();
-  const viewport = list.firstElementChild as HTMLElement;
-  const inner = viewport.firstElementChild as HTMLElement;
-  Object.defineProperties(viewport, {
-    clientHeight: { value: Number.parseFloat(viewport.style.height) },
-    scrollHeight: { get: () => Number.parseFloat(inner.style.height) },
-  });
+  const viewport = list.closest('main')!;
 
   fireEvent.scroll(viewport, { target: { scrollTop: 20 * 130 } });
   expect(await screen.findByText(/目标 ID：sample-book-35$/)).toBeTruthy();

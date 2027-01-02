@@ -3,15 +3,17 @@ import { useCallback, useMemo, useState, type ReactNode } from 'react';
 import { readingPlanAdmin, type ReadingPlanAnalysisJob } from '@/services/privateBookshelf/readingPlanAdmin';
 import type { AdminBook, AiJob as Job, AiJobAction as JobAction, AiSettings, PrivateBookshelfApi } from '@/services/privateBookshelf';
 import { AdminEmpty, AdminStatus, AdminTitle, ConfirmAction, matchesSearch } from './AdminUi';
-import { AiFeedback, AiTime, isPartialAnalysisReady, useAiMutation, useAiRead } from './AdminAiState';
+import { analysisCounts, analysisScope, AiFeedback, AiTime, isPartialAnalysisReady, needsAnalysisReview, useAiMutation, useAiRead } from './AdminAiState';
 import { AdminAiReview } from './AdminAiReview';
-import { aiJobHref, AudioProgress, castHref, chapterHref, TaskLink, taskReason, TaskRows } from './AdminAudioUi';
+import { aiJobHref, AudioProgress, castHref, chapterHref, taskHref, TaskLink, taskReason, TaskRows } from './AdminAudioUi';
+import { AdminAnalysisForm } from './AdminAnalysisForm';
 
-const statuses: Record<Job['status'] | 'inventory_ready', string> = {
+const statuses: Record<Job['status'] | 'inventory_ready' | 'review', string> = {
+  review: '待核对',
   queued: '排队中', running: '分析中', paused: '已暂停', waiting_quota: '等待额度',
-  inventory_ready: '按需库存已达标', ready: '全书分析完成', failed: '失败', canceled: '已取消',
+  inventory_ready: '按需库存已达标', ready: '分析任务完成', failed: '失败', canceled: '已取消',
 };
-const displayStatus = (job: Job) => isPartialAnalysisReady(job) ? 'inventory_ready' : job.status;
+const displayStatus = (job: Job) => needsAnalysisReview(job) ? 'review' : isPartialAnalysisReady(job) ? 'inventory_ready' : job.status;
 const actions: Record<JobAction, { label: string; notice: string }> = {
   pause: { label: '暂停', notice: '任务已暂停。' },
   resume: { label: '恢复', notice: '任务已恢复排队。' },
@@ -46,7 +48,8 @@ function JobModel({ job }: { job: Job }) {
 }
 
 function JobProgress({ job }: { job: Job }) {
-  return <div><span>已分析 {job.completedChapters} / {job.totalChapters} 章</span>
+  return <div>{job.targeted && <p>{analysisScope(job)}</p>}<span>已分析 {job.completedChapters} / {job.totalChapters} 章</span>
+    {job.targeted && <p>{analysisCounts(job)}</p>}
     {job.totalChapters > 0 && <progress className='block' aria-label='分析进度' value={job.completedChapters} max={job.totalChapters} />}
   </div>;
 }
@@ -54,7 +57,8 @@ function JobProgress({ job }: { job: Job }) {
 export function AdminImportedAiStatus({ api, bookId }: { api: PrivateBookshelfApi; bookId: string }) {
   const load = useCallback((signal: AbortSignal) => api.adminAiJobs(bookId, signal), [api, bookId]);
   const { data, error, loading, refresh } = useAiRead(load, '暂时无法读取本书的分析任务。', pollJobs);
-  const job = activeJob(data) ?? data?.find((entry) => entry.current);
+  const imported = data?.filter(entry => !entry.targeted);
+  const job = activeJob(imported) ?? imported?.find((entry) => entry.current);
   return <div className='pbs-admin-inset pbs-admin-stack'>
     <h3>导入后的人物分析</h3>
     <AiFeedback error={error} loading={loading} retry={error ? () => void refresh() : undefined} />
@@ -70,7 +74,7 @@ export function AdminImportedAiStatus({ api, bookId }: { api: PrivateBookshelfAp
 function JobControls({ job, disabled, act }: {
   job: Job; disabled: boolean; act: (action: JobAction) => Promise<boolean>;
 }) {
-  if (!job.current) return null;
+  if (!job.current || needsAnalysisReview(job)) return null;
   const available: JobAction[] = [];
   if (['queued', 'running', 'waiting_quota'].includes(job.status)) available.push('pause');
   if (job.status === 'paused') available.push('resume');
@@ -119,6 +123,8 @@ function JobResult({ api, jobId, bookId, refreshCount, books }: {
   }, [api, bookId, jobId, refreshCount]);
   const { data, error, loading, refresh } = useAiRead(load, '暂时无法读取人物分析结果。', pollResult);
   const mutation = useAiMutation();
+  const book = books?.find(entry => entry.id === data?.job.bookId);
+  const ordinal = data?.job.review?.ordinal ?? data?.job.ranges?.[0]?.start ?? (data?.job.targeted ? undefined : 1);
   const act = (action: JobAction) => mutation.run(async () => {
     try { await api.adminAiJobAction(jobId, action); }
     finally { await refresh(); }
@@ -126,7 +132,7 @@ function JobResult({ api, jobId, bookId, refreshCount, books }: {
   return <>
     <section className='pbs-admin-panel pbs-admin-stack'>
       <div className='pbs-admin-actions'>
-        <h2>{books?.find((book) => book.id === data?.job.bookId)?.title ?? '人物分析结果'}</h2>
+        <h2>{book?.title ?? '人物分析结果'}</h2>
         <button type='button' className='pbs-admin-button' disabled={loading || mutation.busy}
           onClick={() => void refresh()}>刷新结果</button>
       </div>
@@ -140,18 +146,21 @@ function JobResult({ api, jobId, bookId, refreshCount, books }: {
         </div>
         {data.job.current && isPartialAnalysisReady(data.job) && <div className='pbs-admin-actions'>
           <p className='pbs-admin-caption'>如需复核全书，可手动继续分析剩余章节。</p>
-          {!bookId && <FullBookAnalysis api={api} bookId={data.job.bookId} busy={loading || !!error || mutation.busy} onStarted={refresh} />}
+          {!bookId && <AnalysisLauncher api={api} book={book} bookId={data.job.bookId} busy={loading || !!error || mutation.busy} />}
         </div>}
         {data.job.current ? <div className='pbs-admin-actions'>
-          <a href={chapterHref(data.job.bookId, 1, 'analysis')}>查看章节分析</a>
+          {ordinal && <a href={chapterHref(data.job.bookId, ordinal, 'analysis')}>查看章节分析</a>}
           <a href={castHref(data.job.bookId)}>查看角色配音</a>
-          {data.job.error && <a href='#analysis-settings'>分析模型设置</a>}
+          {needsAnalysisReview(data.job) ? <>
+            <p>本次候选尚未生效。请核对{data.job.review && `第 ${data.job.review.ordinal} 章的`}人物与对白。</p>
+            <a href={taskHref('detail', `ai:${data.job.id}`)}>返回任务核对候选</a>
+          </> : data.job.error && data.job.error !== 'review_discarded' && <a href='#analysis-settings'>分析模型设置</a>}
         </div> : <p>历史任务，仅供查看。正文已变化，当前无法继续执行。</p>}
         {!bookId && <JobControls job={data.job} disabled={mutation.busy || loading || !!error} act={act} />}
       </>}
     </section>
-    {data && (data.job.completedChapters > 0
-      ? <AdminAiReview api={api} status={data} disabled={loading || !!error} refresh={refresh} />
+    {data && (data.job.completedChapters > 0 || needsAnalysisReview(data.job)
+      ? <AdminAiReview api={api} status={data} bookChapters={book?.chapter_count} disabled={loading || !!error} refresh={refresh} />
       : <section className='pbs-admin-panel'><AdminEmpty>完成首章分析后，这里会显示识别到的人物及原文证据。</AdminEmpty></section>)}
   </>;
 }
@@ -176,12 +185,12 @@ function JobList({ api, books }: { api: PrivateBookshelfApi; books: AdminBook[] 
   const visible = data?.filter((job) => matchesSearch(query, bookNames.get(job.bookId)) && (!status || status === displayStatus(job)));
   const [bookId, setBookId] = useState('');
   return <section className='pbs-admin-panel pbs-admin-stack'>
-      <h2>全书分析</h2>
+      <h2>章节分析</h2>
       <Select aria-label='选择分析书籍' value={bookId} onChange={(event) => setBookId(event.target.value)}>
         <option value=''>选择书籍</option>
         {books.map((book) => <option key={book.id} value={book.id} disabled={!book.enabled}>{book.title}</option>)}
       </Select>
-      {bookId && bookNames.has(bookId) && <FullBookAnalysis key={bookId} api={api} bookId={bookId} busy={loading || !!error} onStarted={refresh} />}
+      {bookId && bookNames.has(bookId) && <AnalysisLauncher key={bookId} api={api} bookId={bookId} book={books.find(book => book.id === bookId)} busy={loading || !!error} />}
       <h2>历史任务</h2>
       <div className='pbs-admin-toolbar'>
         <select aria-label='任务状态' value={status} onChange={(event) => setStatus(event.target.value)}>
@@ -230,44 +239,16 @@ export function ReadingJob({ api, jobId, bookId }: { api: PrivateBookshelfApi; j
   </section>;
 }
 
-export function FullBookAnalysis({ api, bookId, busy, onStarted, label }: {
-  api: PrivateBookshelfApi; bookId: string; busy: boolean; onStarted?: () => Promise<void>; label?: string;
+function AnalysisLauncher({ api, bookId, book, busy, label }: {
+  api: PrivateBookshelfApi; bookId: string; book?: AdminBook; busy: boolean; label?: string;
 }) {
   const [open, setOpen] = useState(false);
   const mutation = useAiMutation();
-  const load = useCallback(async (signal: AbortSignal) => {
-    if (!open) return null;
-    const [first, jobs] = await Promise.all([api.adminChapterMedia.list(bookId, { page: 1, signal }), api.adminAiJobs(bookId, signal)]);
-    const count = first.total_chapters;
-    const page = Math.ceil(count / first.per_page);
-    const last = page > 1 ? await api.adminChapterMedia.list(bookId, { page, per_page: first.per_page, signal }) : first;
-    const start = first.chapters[0]?.title;
-    const end = last.chapters.at(-1)?.title;
-    if (first.content_version !== last.content_version || (count && (!start || !end))) throw new Error('Invalid chapter range');
-    return { count, title: count === 1 ? start : `${start} 至 ${end}`, active: activeJob(jobs) };
-  }, [api, bookId, open]);
-  const { data, error, loading, refresh } = useAiRead(load, '无法核对全书范围，请刷新重试。');
-  if (!open) return <>
-    {mutation.notice && <p role='status' className='pbs-admin-message'>{mutation.notice}</p>}
-    {label ? <StartJob api={api} disabled={busy} label={label} start={() => setOpen(true)} />
-      : <Button className='pbs-admin-button' disabled={busy} onClick={() => setOpen(true)}>全书分析</Button>}
-  </>;
+  if (!open) return label ? <StartJob api={api} disabled={busy} label={label} start={() => setOpen(true)} />
+    : <Button className='pbs-admin-button' disabled={busy} onClick={() => setOpen(true)}>选择分析范围</Button>;
   return <div className='pbs-admin-inset pbs-admin-stack'>
-    <AiFeedback error={mutation.error || error} loading={loading} retry={error ? () => void refresh() : undefined} />
-    {!loading && data && (data.active ? <a href={aiJobHref(data.active.id)}>已有进行中或暂停的任务，查看任务</a>
-      : !data.count ? <p>本书暂无章节。</p> : <>
-        <strong>{data.title} · 共 {data.count} 章</strong>
-        <p>分析全书人物、对白和语气，保留现有录音，可能消耗分析额度。</p>
-        <StartJob api={api} disabled={busy || !!error || mutation.busy} label='确认全书分析' start={() => {
-          const source = window.location.hash;
-          void mutation.run(async () => {
-            const job = await api.adminStartAiJob(bookId);
-            await onStarted?.();
-            if (window.location.hash === source) window.location.hash = aiJobHref(job.id);
-            setOpen(false);
-          }, '分析任务已提交。').then((success) => { if (!success) void refresh(); });
-        }} />
-      </>)}
+    <AdminAnalysisForm api={api} bookId={bookId} book={book} mutation={mutation}
+      onAccepted={id => { window.location.hash = taskHref('detail', `ai:${id}`); }} />
     <Button className='pbs-admin-button' disabled={mutation.busy} onClick={() => setOpen(false)}>取消</Button>
   </div>;
 }
@@ -305,8 +286,7 @@ export function AdminAiBook({ api, book, jobId }: { api: PrivateBookshelfApi; bo
   const active = activeJob(data);
   const current = active ?? data?.find((job) => job.current);
   const selectedId = jobId || current?.id || data?.[0]?.id;
-  const startLabel = current && isPartialAnalysisReady(current) ? '继续分析全书'
-    : data?.length ? '重新发起分析' : '新建分析任务';
+  const startLabel = current && isPartialAnalysisReady(current) ? '继续分析' : '新建分析任务';
   return <>
     <div className='pbs-admin-actions' style={{ marginBottom: 16 }}>
       <a className='pbs-admin-button' href='#jobs'>返回任务列表</a>
@@ -319,11 +299,7 @@ export function AdminAiBook({ api, book, jobId }: { api: PrivateBookshelfApi; bo
           onClick={() => void refresh()}>刷新任务</button>
       </div>
       <AiFeedback error={mutation.error || error} loading={loading} notice={mutation.notice} />
-      <FullBookAnalysis api={api} bookId={book.id} busy={loading || !!error || mutation.busy || !!active}
-        label={startLabel} onStarted={async () => {
-          setResultRefresh((value) => value + 1);
-          await refresh();
-        }} />
+      <AnalysisLauncher key={`${book.id}/${book.content_version}`} api={api} bookId={book.id} book={book} busy={loading || !!error || mutation.busy} label={startLabel} />
       {active && <p className='pbs-admin-caption'>本书已有进行中的分析任务。</p>}
       {data && (data.length ? <JobTable jobs={data} books={[book]} selectedId={selectedId} controls={(job) =>
         <JobControls job={job} disabled={loading || !!error || mutation.busy} act={(action) => mutation.run(async () => {
@@ -335,6 +311,6 @@ export function AdminAiBook({ api, book, jobId }: { api: PrivateBookshelfApi; bo
         }, actions[action].notice)} />
       } /> : <AdminEmpty>本书暂无分析任务。启用分析模型后，导入书籍时会自动发起，也可在此手动发起。</AdminEmpty>)}
     </section>
-    {selectedId && <JobResult key={selectedId} api={api} bookId={book.id} jobId={selectedId} refreshCount={resultRefresh} />}
+    {selectedId && <JobResult key={selectedId} api={api} books={[book]} bookId={book.id} jobId={selectedId} refreshCount={resultRefresh} />}
   </>;
 }

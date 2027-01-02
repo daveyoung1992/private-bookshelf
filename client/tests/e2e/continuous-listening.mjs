@@ -96,9 +96,11 @@ try {
   await reader.evaluate(() => Promise.all(document.getAnimations().filter(animation =>
     animation.effect?.getTiming().iterations === 1).map(animation => animation.finished.catch(() => {}))));
   const activate = async control => {
-    // WebKit's emulated phone maps a center tap to page turn. Use keyboard
-    // activation there to avoid changing the reading start location.
-    if (useWebkit) return control.press('Enter');
+    if (useWebkit) {
+      if (control !== speak) return control.press('Enter');
+      if (await reader.locator('[data-pbs-mobile-toolbar]').evaluate(el => el.inert)) await reader.keyboard.press('Enter');
+      return control.tap();
+    }
     const bounds = await control.boundingBox();
     if (!bounds || bounds.y < 0 || bounds.y + bounds.height / 2 >= height) await reader.touchscreen.tap(width / 2, height / 2);
     await control.tap();

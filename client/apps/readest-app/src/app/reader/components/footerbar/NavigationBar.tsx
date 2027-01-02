@@ -68,7 +68,7 @@ function BookTools({ bookKey, bookId, actionTab, ttsFromHere, ttsPlaying, onSetA
   const canShowCharacters = !!bookId && chapterIndex !== undefined && Number.isInteger(chapterIndex) && chapterIndex >= 0;
   const showCharacters = () => {
     if (!canShowCharacters) return;
-    onSetActionTab('');
+    onSetActionTab('people');
     window.dispatchEvent(new CustomEvent('pbs:characters', {
       detail: { bookId, chapterIndex },
     }));
@@ -108,7 +108,8 @@ function BookTools({ bookKey, bookId, actionTab, ttsFromHere, ttsPlaying, onSetA
             }} onClick={() => { if (actionTab) onSetActionTab(''); }}>
             <Ellipsis size={23} aria-hidden /><span>更多</span>
           </PopoverButton>
-          <PopoverPanel aria-label='更多工具' role='group' className={clsx(styles['panel'], styles['morePanel'])}>
+          <PopoverPanel aria-label='更多工具' role='group' data-pbs-more-tools
+            className={clsx(styles['panel'], styles['morePanel'])}>
             <div className={styles['moreHeading']}><strong>更多工具</strong>
               <DockButton aria-label='关闭更多工具' onClick={() => close()}><X size={20} /></DockButton>
             </div>

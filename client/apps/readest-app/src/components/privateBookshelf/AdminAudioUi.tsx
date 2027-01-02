@@ -1,3 +1,6 @@
+import { useAdminMobile } from './AdminMobile';
+import type { ActiveTaskSummary } from '@/services/privateBookshelf/adminTasks';
+import { AdminMobileRows } from './AdminMobileRows';
 import { ChevronRight } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { VariableSizeList, type ListChildComponentProps } from 'react-window';
@@ -53,6 +56,7 @@ export const audioFailureLabels: Readonly<Record<string, string>> = {
 
 export function taskReason(code?: string | null, audio = false) {
   if (!code) return '';
+  if (code === 'revision_conflict' && !audio) return '候选与人工修订冲突，请核对后决定是否采用。';
   if (code === 'capacity' && !audio) return '等待分析服务释放可用容量。';
   if (code === 'layout_mismatch') return '章节结构已变化，请重新核对。';
   if (code === 'unsplittable') return '无法拆分朗读片段，请检查章节内容。';
@@ -85,6 +89,11 @@ export function tasksHref({ view = 'active', book, blocked_by, category, status,
   }
   return `#tasks?${query.join('&')}`;
 }
+
+export const taskKinds = {
+  replenishment: '自动补货', targeted: '补齐章节音频', regeneration: '角色重录', plan_diff: '章节音频更新',
+  chapter_reprocess: '章节重新处理', analysis: '章节分析', reading_analysis: '朗读分析',
+} satisfies Record<ActiveTaskSummary['kind'], string>;
 
 export function taskHref(page: 'analysis' | 'fill' | 'detail', id: string) {
   return `#tasks/${page}/${encodeURIComponent(id)}`;
@@ -170,18 +179,7 @@ export function TaskLink({ href, name, title, status, warning, active, summary, 
   </a>;
 }
 
-export function useTaskMobile() {
-  const [mobile, setMobile] = useState(false);
-  useEffect(() => {
-    const media = window.matchMedia?.('(max-width: 800px)');
-    if (!media) return;
-    const update = () => setMobile(media.matches);
-    update();
-    media.addEventListener?.('change', update);
-    return () => media.removeEventListener?.('change', update);
-  }, []);
-  return mobile;
-}
+export { useAdminMobile as useTaskMobile } from './AdminMobile';
 
 type Rows<T> = { items: T[]; render: (item: T) => ReactNode; keyOf: (item: T) => string; more?: () => void;
   estimate?: number; position?: { top: number }; fit?: boolean; paginated?: boolean };
@@ -206,6 +204,13 @@ function TaskRow<T>({ data, index, style }: ListChildComponentProps<MeasuredRows
 
 // Allow long failure messages and expanded confirmations to wrap without nested row scrollbars.
 export function TaskRows<T>(props: Rows<T>) {
+  const mobile = useAdminMobile();
+  if (mobile) return <AdminMobileRows position={props.position} items={props.items} keyOf={props.keyOf} more={props.more} estimate={props.estimate ?? 150}
+    render={item => <div className='pbs-task-item' style={{ borderBottom: '1px solid var(--admin-line)', padding: '10px 2px' }}>{props.render(item)}</div>} />;
+  return <DesktopTaskRows {...props} />;
+}
+
+function DesktopTaskRows<T>(props: Rows<T>) {
   const { items, keyOf, more, estimate = 150, position } = props;
   const list = useRef<VariableSizeList>(null);
   const viewport = useRef<HTMLDivElement>(null);

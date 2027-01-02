@@ -1,3 +1,4 @@
+import { mockListHeight } from './mobileListHeight';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import AdminPage from '@/pages/admin.moke';
@@ -22,7 +23,7 @@ const chapters: BookAudioChapter[] = [1, 2, 3].map((ordinal) => ({
 }));
 const media: ChapterMedia = {
   ...chapters[1]!, book_id: book.id, content_version: 1, cast_revision_id: null, manifest_id: null,
-  media_revision: 'media', can_delete: false, clips: [], analysis: { ready: true,
+  status: 'empty', segments: 0, bytes: 0, media_revision: 'a'.repeat(64), can_delete: false, clips: [], analysis: { ready: true,
     lines: characters.slice(0, 40).map(({ id }, position) => ({ position, character_id: id, source: 'text',
       start: position, end: position + 1, text: '话', expression: null })),
   },
@@ -79,13 +80,13 @@ async function follow(name: string, path: string) {
 }
 
 function roleViewport() {
-  return screen.getAllByRole('group').find((row) => row.getAttribute('aria-label')?.startsWith('船员'))!
-    .parentElement!.parentElement!.parentElement!;
+  return screen.getByRole('main');
 }
 
 // This round trip renders several 40-role lists under jsdom. Keep individual query timeouts intact.
 test.each(['desktop', 'mobile'])('returns to the chapter roles and restores search and list position on %s', { timeout: 45_000 }, async (device) => {
   const mobile = device === 'mobile';
+  if (mobile) mockListHeight(92);
   vi.spyOn(window, 'matchMedia').mockImplementation((query) => ({
     matches: mobile, media: query, onchange: null, addEventListener() {}, removeEventListener() {},
     addListener() {}, removeListener() {}, dispatchEvent: () => false,
@@ -101,7 +102,7 @@ test.each(['desktop', 'mobile'])('returns to the chapter roles and restores sear
   fireEvent.change(screen.getByRole('searchbox', { name: '搜索角色' }), { target: { value: '船员' } });
   if (mobile) {
     const viewport = roleViewport();
-    Object.defineProperties(viewport, { scrollHeight: { value: 40 * 92 }, clientHeight: { value: 558 } });
+    Object.defineProperty(viewport, 'scrollHeight', { value: 40 * 92 });
     fireEvent.scroll(viewport, { target: { scrollTop: 20 * 92 } });
     await screen.findByRole('group', { name: '船员21' });
   } else {

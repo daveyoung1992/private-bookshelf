@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, expect, test, vi } from 'vitest';
 import AdminPage from '@/pages/admin.moke';
 import { saveHostConfig, saveSession } from '@/services/privateBookshelf';
@@ -83,12 +83,39 @@ test.each(combinations.map((methods) => ({ methods })))('shows only allowed memb
   open('users', { methods });
   await screen.findByText('小明（reader）');
   expect(!!screen.queryByRole('link', { name: '添加' })).toBe(methods.includes('password'));
-  expect(!!screen.queryByRole('link', { name: '邀请成员' })).toBe(methods.some((method) => method !== 'oidc'));
+  expect(!!screen.queryByRole('button', { name: '邀请成员' })).toBe(methods.some((method) => method !== 'oidc'));
   expect(!!screen.queryByRole('link', { name: '邀请管理' })).toBe(methods.some((method) => method !== 'oidc'));
   expect(!!screen.queryByText(/统一账号用户首次登录/)).toBe(methods.includes('oidc'));
   fireEvent.change(screen.getByRole('searchbox', { name: '搜索成员' }), { target: { value: 'reader' } });
   expect(screen.queryByText('小明（admin）')).toBeNull();
   expect(screen.getByRole('link', { name: '小明（reader） 账号' }).getAttribute('href')).toBe(`#${account}`);
+});
+
+test.each([
+  ['权限', '顶部'], ['权限', '页内'], ['账号', '顶部'], ['账号', '页内'], ['权限试算', '顶部'], ['权限试算', '页内'],
+])('16 restores pending search and trigger after %s via %s', async (entry, back) => {
+  const { posted } = open('users?pending=1', { members: [admin, { ...member, status: 'pending' }] });
+  const search = await screen.findByRole('searchbox', { name: '搜索成员' });
+  fireEvent.change(search, { target: { value: 'reader' } });
+  const name = entry === '权限试算' ? entry : `小明（reader） ${entry}`;
+  fireEvent.click(screen.getByRole('link', { name }));
+  const links = await screen.findAllByRole('link', { name: '返回成员' });
+  await waitFor(() => expect(screen.getAllByRole('link', { name: '返回成员' })).toHaveLength(2));
+  if (entry === '权限') {
+    fireEvent.change(screen.getByLabelText('访问范围'), { target: { value: 'all' } });
+    fireEvent.click(screen.getByRole('checkbox', { name: '开启年龄限制' }));
+    history.back();
+    fireEvent.click(await screen.findByRole('button', { name: '继续编辑' }));
+    expect(screen.getByLabelText('访问范围')).toHaveProperty('value', 'all');
+    expect(screen.getByLabelText('适龄上限')).toHaveProperty('value', '12');
+  }
+  fireEvent.click(back === '顶部' ? links[0]! : screen.getAllByRole('link', { name: '返回成员' })[1]!);
+  if (entry === '权限') click('放弃修改');
+  expect(await screen.findByRole('searchbox', { name: '搜索成员' })).toHaveProperty('value', 'reader');
+  expect(location.hash).toBe('#users?pending=1');
+  expect(screen.getByRole('checkbox', { name: /仅显示待审批/ }).getAttribute('aria-checked')).toBe('true');
+  expect(document.activeElement).toBe(screen.getByRole('link', { name }));
+  expect(posted(`users/${encodeURIComponent(member.id)}`)).toEqual([]);
 });
 
 test('guards direct creation routes and disallows empty or unconfigured methods', async () => {
@@ -209,18 +236,84 @@ test('cancelling retains current methods and offers no historical password delet
   expect(screen.queryByText(/清除历史密码/)).toBeNull();
 });
 
-test('invites with selected access and a local QR code, defaulting to the transition target', async () => {
+test.each(['password', 'passkey'] as const)('19 keeps failed %s invitation verification on the same control without fallback', async method => {
+  const { posted } = open('users', {}, {
+    [securityPath]: () => security(method),
+    '/api/account/reauth': () => Response.json({}, { status: 403 }),
+  });
+  fireEvent.click(await screen.findByRole('button', { name: '邀请成员' }));
+  click('生成邀请链接');
+  const dialog = within(await screen.findByRole('dialog', { name: '验证管理员身份' }));
+  const control = method === 'password' ? dialog.getByLabelText('管理员密码') : dialog.getByRole('button', { name: '验证通行密钥' });
+  if (method === 'password') {
+    fireEvent.change(control, { target: { value: 'invalid' } });
+    click('验证并执行');
+  } else {
+    vi.mocked(authenticatePasskey).mockRejectedValueOnce(new DOMException('Cancelled', 'NotAllowedError'));
+    fireEvent.click(control);
+    expect(dialog.queryByLabelText('管理员密码')).toBeNull();
+  }
+  const alert = await dialog.findByRole('alert');
+  await waitFor(() => expect(document.activeElement).toBe(control));
+  expect(control.getAttribute('aria-describedby')).toBe(alert.id);
+  if (method === 'password') expect(control).toHaveProperty('value', '');
+  click('取消');
+  expect(posted('invitations/create')).toEqual([]);
+});
+
+test('quick invitation verifies the administrator and shows the real receipt only until closed', async () => {
+  const { posted } = open('users', { methods: ['password', 'passkey', 'oidc'], target: ['passkey'] });
+  fireEvent.click(await screen.findByRole('button', { name: '邀请成员' }));
+  const sheet = await screen.findByRole('dialog', { name: '邀请成员' });
+  const invite = within(sheet);
+  const durations = within(invite.getByRole('radiogroup', { name: '链接有效期（最长 7 天）' }));
+  expect(durations.getAllByRole('radio').map((option) => option.textContent?.trim())).toEqual(['1 天', '3 天', '7 天']);
+  expect(durations.getByRole('radio', { name: '1 天' }).getAttribute('aria-checked')).toBe('true');
+  expect(invite.getByText(/普通成员.*默认无书籍权限/)).toBeTruthy();
+  expect(invite.queryByLabelText('邀请链接')).toBeNull();
+  fireEvent.click(durations.getByRole('radio', { name: '7 天' }));
+
+  click('生成邀请链接');
+  const verification = await screen.findByRole('dialog', { name: '验证管理员身份' });
+  expect(posted('invitations/create')).toEqual([]);
+  fireEvent.click(within(verification).getByRole('button', { name: '取消' }));
+  await waitFor(() => expect(screen.queryByRole('dialog', { name: '验证管理员身份' })).toBeNull());
+  expect(posted('invitations/create')).toEqual([]);
+
+  click('生成邀请链接');
+  fireEvent.change(await screen.findByLabelText('管理员密码'), { target: { value: 'test-current' } });
+  click('验证并执行');
+  const receipt = within(await screen.findByRole('region', { name: '单次邀请链接' }));
+  expect(receipt.getByLabelText('邀请链接')).toHaveProperty('value', `${location.origin}/readest/#invite=sample`);
+  expect(receipt.getByRole('img', { name: '邀请二维码' }).tagName).toBe('svg');
+  expect(posted('invitations/create')).toEqual([{ purpose: 'new', methods: ['passkey'], ttl_minutes: 10080 }]);
+  click('关闭链接和二维码');
+  await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+  click('邀请成员');
+  expect(screen.queryByLabelText('邀请链接')).toBeNull();
+  expect(screen.queryByRole('img', { name: '邀请二维码' })).toBeNull();
+  expect(posted('invitations/create')).toHaveLength(1);
+});
+
+test('full invitation omits grants and defaults to the transition target', async () => {
   const { posted, fetcher } = open('invite', { methods: ['password', 'passkey', 'oidc'], target: ['passkey'] });
-  await screen.findByLabelText('显示名称（可选）');
+  fireEvent.change(await screen.findByLabelText('显示名称（可选）'), { target: { value: '新读者' } });
+  expect(screen.getByText(/普通成员.*默认无书籍权限/)).toBeTruthy();
   expect(screen.queryByLabelText('账号名称')).toBeNull();
   expect(screen.queryByLabelText(/初始口令/)).toBeNull();
-  check('家庭书单');
+  expect(screen.queryByLabelText('访问范围')).toBeNull();
+  expect(screen.queryByRole('checkbox', { name: '家庭书单' })).toBeNull();
+  expect(screen.queryByRole('button', { name: /直接授权/ })).toBeNull();
+  expect(screen.queryByRole('checkbox', { name: '开启年龄限制' })).toBeNull();
+  const lifetime = screen.getByLabelText('有效期（分钟）');
+  fireEvent.change(lifetime, { target: { value: '10081' } });
+  expect(button('生成邀请链接')).toHaveProperty('disabled', true);
+  fireEvent.change(lifetime, { target: { value: '1440' } });
   await confirmAction('生成邀请链接');
   const link = await screen.findByLabelText('邀请链接');
   expect(link).toHaveProperty('value', `${location.origin}/readest/#invite=sample`);
   expect(screen.getByRole('img').tagName).toBe('svg');
-  expect(posted('invitations/create')).toEqual([{ purpose: 'new', methods: ['passkey'], ttl_minutes: 1440,
-    access_scope: 'selected', allowed_book_ids: [], allowed_group_ids: ['family'], age_limit: null, include_unknown: false }]);
+  expect(posted('invitations/create')).toEqual([{ purpose: 'new', methods: ['passkey'], ttl_minutes: 1440, display_name: '新读者' }]);
   expect(fetcher.mock.calls.every(([url]) => new URL(String(url)).origin === 'https://test.invalid')).toBe(true);
   click('关闭链接和二维码');
   await waitFor(() => expect(screen.queryByLabelText('邀请链接')).toBeNull());
@@ -246,8 +339,13 @@ test.each([{ method: 'passkey', action: '添加登录方式 · 通行密钥', pu
   expect(fetcher.mock.calls.some(([url]) => new URL(String(url)).searchParams.get('id') === member.id)).toBe(true);
   expect(button('生成邀请链接')).toHaveProperty('disabled', true);
   check('已核实成员本人身份，确认向原账号签发链接');
+  const lifetime = screen.getByLabelText('有效期（分钟）');
+  expect(lifetime).toHaveProperty('value', '15');
+  fireEvent.change(lifetime, { target: { value: '61' } });
+  expect(button('生成邀请链接')).toHaveProperty('disabled', true);
+  fireEvent.change(lifetime, { target: { value: '60' } });
   await confirmAction('生成邀请链接');
-  await waitFor(() => expect(posted('invitations/create')).toEqual([{ purpose, methods: [method], user_id: member.id, ttl_minutes: 15 }]));
+  await waitFor(() => expect(posted('invitations/create')).toEqual([{ purpose, methods: [method], user_id: member.id, ttl_minutes: 60 }]));
 });
 
 test('approves pending OIDC members without granting access or offering local registration', async () => {

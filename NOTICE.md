@@ -14,6 +14,10 @@
 
 客户端还使用 PDF.js（Apache-2.0）、zip.js（BSD-3-Clause）、fflate、React、Next.js、Tauri、daisyUI 和 marked（MIT）。管理后台使用 [`@headlessui/react` 2.2.10](https://github.com/tailwindlabs/headlessui/tree/d13526d02a2de92c4ad7b62c15cd980636543fe2)，MIT，Copyright (c) 2020 Tailwind Labs。
 
+## 移动端列表虚拟化
+
+[TanStack Virtual](https://github.com/TanStack/virtual) 的 `@tanstack/react-virtual` 3.14.32 和 `@tanstack/virtual-core` 3.19.17 采用 MIT 许可，Copyright (c) 2021-present Tanner Linsley。发行时保留包内 LICENSE。
+
 ## 身份认证依赖
 
 | 包与版本 | 来源 | 许可与版权 |

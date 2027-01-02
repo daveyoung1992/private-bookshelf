@@ -40,6 +40,28 @@ test('detail resolves real titles, follows the current chapter and retries once 
   expect(adminAudioJobAction).toHaveBeenCalledExactlyOnceWith(audioJob.id, 'retry');
 });
 
+test('a completed fill links to the first recording before secondary metadata and retains segment progress', async () => {
+  detail({ regeneration: undefined, status: 'ready', actions: [], error: null,
+    progress: { chapters_completed: 4, chapters_total: 4, segments_completed: 23, segments_total: 23 } });
+  expect(await screen.findByRole('heading', { name: '补齐章节音频' })).toBeTruthy();
+  const panel = screen.getByRole('region', { name: '任务详情' });
+  const result = await screen.findByRole('link', { name: /播放章节录音.*序幕/ });
+  expect(result).toHaveProperty('hash', '#books/book%2F1/chapters/1/audio');
+  expect(panel.querySelector('a')).toBe(result);
+  expect(screen.getByText('23 / 23 段')).toBeTruthy();
+  expect(screen.queryByRole('button', { name: '处理完成' })).toBeNull();
+});
+
+test('only matching inventory jobs explain retry from the current listening position', async () => {
+  const adminTaskBooks = vi.fn(async () => ({ books: [{ book_id: book.id, content_version: 1,
+    synthesis: { job_id: audioJob.id, automatic: true, kind: 'replenishment' } }] }));
+  const { adminAudioJobAction } = detail({ regeneration: undefined }, { adminTaskBooks });
+  expect(await screen.findByRole('heading', { name: '自动补货' })).toBeTruthy();
+  expect(screen.getByText(/重试时按当前收听位置续补/)).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: '重试任务' }));
+  await waitFor(() => expect(adminAudioJobAction).toHaveBeenCalledExactlyOnceWith(audioJob.id, 'retry'));
+});
+
 test.each([[5, '自动重试 2 / 5 次'], [undefined, '已重试 2 次']] as const)('shows only the known retry information for limit %s', async (max_retries, message) => {
   detail({ retry_count: 2, max_retries, error: 'attempt_interrupted' });
   expect(await screen.findByText(message)).toBeTruthy();

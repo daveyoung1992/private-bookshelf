@@ -40,6 +40,7 @@ import { cancelPreview } from '@/services/privateBookshelf/previewAudio';
 import { loadSession } from '@/services/privateBookshelf/session';
 import { privateReaderBooks } from '@/services/privateBookshelf/readerHost';
 import { ReaderVoicePicker } from '@/components/privateBookshelf/ReaderVoicePicker';
+import { afterPlayerClose, useReaderLayer } from '@/components/privateBookshelf/readerLayers';
 import playbackStyles from '@/components/privateBookshelf/Playback.module.css';
 import { ShelfBookCover } from '@/components/privateBookshelf/ShelfBookCover';
 import { useEnv } from '@/context/EnvContext';
@@ -71,7 +72,7 @@ type SheetView = 'main' | 'speed' | 'voice' | 'timer' | 'chapters';
 const privateIconButton =
   'btn btn-ghost btn-circle size-11 min-h-11 shrink-0 text-inherit hover:bg-[var(--player-wash)]';
 const privateOptionButton =
-  'btn h-auto min-h-11 min-w-0 rounded-xl border-[var(--player-line)] bg-[var(--player-surface)] px-2 text-inherit shadow-none hover:border-[var(--player-accent)] hover:bg-[var(--player-wash)] aria-pressed:border-[var(--player-accent)] aria-pressed:bg-[var(--player-wash)] aria-pressed:text-[color:var(--player-accent)]';
+  'btn h-auto min-h-11 min-w-0 rounded-xl border-[var(--player-line)] bg-[var(--player-surface)] px-2 text-inherit shadow-none hover:border-[var(--player-accent)] hover:bg-[var(--player-wash)] aria-pressed:border-[var(--player-accent)] aria-pressed:bg-[var(--player-wash)] aria-pressed:text-[color:var(--player-accent-text)]';
 const speedPresets = [0.75, 1, 1.25, 1.5, 2, 2.5];
 
 // Shared with the audiobook player route.
@@ -198,6 +199,26 @@ const TTSPlayerSheet = ({
   const touchOpen = useRef(false);
   const [focusSearch, setFocusSearch] = useState(false);
   const [recent, setRecent] = useState<string[]>([]);
+  const pickerDocument = useRef<Document | undefined>(undefined);
+  pickerDocument.current = pickerHost?.ownerDocument;
+  const currentView = useRef(view);
+  currentView.current = view;
+  useReaderLayer(view === 'voice' || view === 'speed' || view === 'timer' ? view : '', next => {
+    if (!next && currentView.current === 'voice') restoreVoiceFocus.current = true;
+    setView(next || 'main');
+  }, isPrivateMode && isOpen, 'player');
+  // Dialog installs a native Escape listener when it opens. Its callback must
+  // read the current subpage, including a filter portaled outside the dialog.
+  const dismiss = () => {
+    if (!isPrivateMode || currentView.current === 'main') return onClose();
+    if (pickerDocument.current?.querySelector('.vc-sheet-overlay')) return;
+    if (currentView.current === 'voice') restoreVoiceFocus.current = true;
+    setView('main');
+  };
+  const read = (toc = false) => {
+    onClose();
+    if (controllerReady) afterPlayerClose(() => returnToReading(toc));
+  };
   const timerLabel = useCountdownLabel(timeoutTimestamp);
   const iconSize18 = useResponsiveSize(18);
   const iconSize24 = useResponsiveSize(24);
@@ -270,6 +291,7 @@ const TTSPlayerSheet = ({
     } else if (view === 'main' && restoreVoiceFocus.current) {
       restoreVoiceFocus.current = false;
       voiceButton.current?.focus({ preventScroll: true });
+      voiceButton.current?.scrollIntoView?.({ block: 'nearest' });
     } else if (view === 'main' && (previous === 'speed' || previous === 'timer')) {
       (previous === 'speed' ? speedButton : timerButton).current?.focus({ preventScroll: true });
     }
@@ -360,7 +382,7 @@ const TTSPlayerSheet = ({
       </button>
       {privateMain ? (
         playbackFailure ? (
-          <p role='alert' className='whitespace-pre-wrap text-center text-sm font-semibold text-error [overflow-wrap:anywhere]'>
+          <p role='alert' className='pbs-playback-error whitespace-pre-wrap text-center text-sm font-semibold [overflow-wrap:anywhere]'>
             {playbackFailure}
           </p>
         ) : (
@@ -428,11 +450,9 @@ const TTSPlayerSheet = ({
       boxClassName={isPrivateMode ? clsx(
         'pbs-tts-surface sm:!w-[460px] sm:!min-w-0 !overflow-hidden',
         (view === 'speed' || view === 'timer') && 'pbs-tts-options',
-        '[--player-surface:#fff] [--player-top:#dfefe9] [--player-ink:#16352f] [--player-muted:#49645c] [--player-wash:#eaf4ef] [--player-line:#d5e4de] [--player-accent:#106552]',
-        'bg-[var(--player-surface)] text-[color:var(--player-ink)]',
         privatePicker
           ? 'sm:!h-[min(88%,820px)] [&_.drag-handle]:hidden'
-          : 'bg-[linear-gradient(var(--player-top),var(--player-surface)_65%)] sm:!h-auto sm:!max-h-[92%] sm:pt-2 [&_.drag-handle]:mb-0 [&_.dialog-header]:pt-[env(safe-area-inset-top)] sm:[&_.dialog-header]:pt-0',
+          : 'sm:!h-auto sm:!max-h-[92%] sm:pt-2 [&_.drag-handle]:mb-0 [&_.dialog-header]:pt-[env(safe-area-inset-top)] sm:[&_.dialog-header]:pt-0',
       ) : 'sm:!h-auto sm:!max-h-[85%] sm:!w-[420px] sm:!min-w-0'}
       contentClassName={isPrivateMode ? clsx(
         '!my-0 flex min-h-0 flex-col !px-4 !text-[color:var(--player-ink)] sm:!px-6',
@@ -440,7 +460,7 @@ const TTSPlayerSheet = ({
         (privateMain || privatePicker) && '!overflow-hidden',
         privatePicker && 'pt-[env(safe-area-inset-top)]',
       ) : '!px-4 sm:!px-4 mt-[-4px]'}
-      onClose={onClose}
+      onClose={dismiss}
     >
       {/* Keep the shelf cover mounted while visiting settings inside the open sheet. */}
       {(view === 'main' || isPrivateMode) && (
@@ -452,8 +472,8 @@ const TTSPlayerSheet = ({
         ) : undefined}>
           {isPrivateMode && isOpen && (
             <CoverButton aria-label='从封面回到原文' disabled={!controllerReady}
-              onClick={() => { onClose(); returnToReading(); }} className='pbs-sheet-cover mt-auto w-[clamp(7rem,min(52vw,27dvh),13rem)] shrink-0 [&>span]:!w-full [&>span]:shadow-lg'>
-              <ShelfBookCover bookId={entry?.bookId ?? bookHash} title={book?.title} loadCover={entry?.loadCover} />
+              onClick={() => read()} className='pbs-sheet-cover mt-auto w-[clamp(7rem,min(52vw,27dvh),13rem)] [&>span]:shadow-lg'>
+              <ShelfBookCover naturalRatio bookId={entry?.bookId ?? bookHash} title={book?.title} loadCover={entry?.loadCover} />
             </CoverButton>
           )}
           {privateMain && (
@@ -463,8 +483,8 @@ const TTSPlayerSheet = ({
                 {[book?.title && sectionLabel, book?.author].filter(Boolean).join(' · ')}
               </p>
               <button type='button'
-                className='btn mt-3 min-h-11 rounded-full border-0 bg-[var(--player-accent)] px-5 text-white shadow-none hover:bg-[#0c5142]'
-                onClick={() => { onClose(); if (controllerReady) returnToReading(); }}>
+                className='btn mt-3 min-h-11 rounded-full border-0 bg-[var(--player-wash)] px-5 text-[color:var(--player-accent-text)] shadow-none'
+                onClick={() => read()}>
                 <BookOpen size={18} aria-hidden='true' />回到原文
               </button>
             </div>
@@ -519,7 +539,7 @@ const TTSPlayerSheet = ({
               <TTSPlayPauseButton
                 bookshelf={isPrivateMode}
                 className={isPrivateMode
-                  ? 'btn btn-circle size-14 min-h-14 border-0 bg-[#106552] text-white shadow-none hover:bg-[#0c5142] min-[360px]:size-16'
+                  ? 'btn btn-circle pbs-sheet-toggle size-14 min-h-14 border-0 min-[360px]:size-16'
                   : 'btn btn-primary btn-circle mx-2 h-14 min-h-14 w-14'}
                 isPlaying={isPlaying}
                 isWaiting={isWaiting}
@@ -541,7 +561,7 @@ const TTSPlayerSheet = ({
             </div>
           )}
           {privateMain ? (
-            <button type='button' ref={voiceButton} aria-label={_('Voice')} disabled={!controllerReady}
+            <button type='button' ref={voiceButton} data-pbs-voice='' aria-label={_('Voice')} disabled={!controllerReady}
               onPointerDown={(event) => { touchOpen.current = event.pointerType === 'touch' || event.pointerType === 'pen'; }}
               onClick={(event) => {
                 const touch = (event.detail > 0 && touchOpen.current) || window.matchMedia?.('(pointer: coarse)').matches;
@@ -556,7 +576,7 @@ const TTSPlayerSheet = ({
                   {selectedVoice === BOOK_CAST_VOICE ? '分角色朗读' : ['单人朗读', languageLabel].filter(Boolean).join(' · ')}
                 </span>
               </span>
-              <span className='flex shrink-0 items-center gap-0.5 text-xs text-[color:var(--player-accent)] sm:text-sm'>
+              <span className='flex shrink-0 items-center gap-0.5 text-xs text-[color:var(--player-accent-text)] sm:text-sm'>
                 切换音色<ChevronRight size={17} className='rtl:rotate-180' />
               </span>
             </button>
@@ -630,7 +650,7 @@ const TTSPlayerSheet = ({
       )}
       {privateMain && (
         <div className='grid w-full shrink-0 grid-cols-4 border-t border-[var(--player-line)] pt-1.5 text-[color:var(--player-muted)]'>
-          <button type='button' className={toolbarButton} disabled={!controllerReady} onClick={() => { onClose(); returnToReading(true); }}>
+          <button type='button' className={toolbarButton} disabled={!controllerReady} onClick={() => read(true)}>
             <List size={21} />原文目录
           </button>
           <button type='button' ref={speedButton} className={toolbarButton} aria-label={_('Speed')} onClick={() => setView('speed')}>
@@ -657,7 +677,7 @@ const TTSPlayerSheet = ({
       {view === 'speed' && (
         isPrivateMode ? (
           <div className='grid w-full gap-3 py-4'>
-            <div className='rounded-2xl border border-[var(--player-line)] bg-[var(--player-wash)] p-3 [&:has(input:focus-visible)]:ring-2 [&:has(input:focus-visible)]:ring-[var(--player-accent)] [&_.font-semibold]:text-[color:var(--player-accent)] [&_span:not(.font-semibold)]:text-[color:var(--player-muted)]'>
+            <div className='rounded-2xl border border-[var(--player-line)] bg-[var(--player-wash)] p-3 [&:has(input:focus-visible)]:ring-2 [&:has(input:focus-visible)]:ring-[var(--player-accent)] [&_.font-semibold]:text-[color:var(--player-accent-text)] [&_span:not(.font-semibold)]:text-[color:var(--player-muted)]'>
               <SpeedRuler rate={rate} onSelect={handleSelectRate} />
             </div>
             <div className='grid grid-cols-3 gap-2'>

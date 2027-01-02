@@ -1,3 +1,5 @@
+import { useAdminMobile } from './AdminMobile';
+import { AdminMobileRows } from './AdminMobileRows';
 import { Button, Disclosure, DisclosureButton, DisclosurePanel, Input, Select } from '@headlessui/react';
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { FixedSizeList, type ListChildComponentProps } from 'react-window';
@@ -15,8 +17,8 @@ import { assignmentValue, baseRevision, castError, castSuggestion, characterTrai
 type Character = BookCastAdmin['characters'][number];
 type Props = { api: PrivateBookshelfApi; book: AdminBook; chapterOrdinal?: number; chapterCharacters?: string[]; returnTo?: 'info' | 'tasks' | 'stock' | number };
 type Role = string | null;
-type Flow = { id: Role; fromDetail: boolean };
-type ListLocation = { query: string; page: number; scroll: number };
+type Flow = { id: Role; fromDetail: boolean; origin: string };
+type ListLocation = { query: string; page: number; scroll: number; mobilePosition: { top: number } };
 const locations = new WeakMap<PrivateBookshelfApi, Map<string, ListLocation>>();
 const pageSize = 30;
 type Rows = { roles: (Character | null)[]; render: (role: Character | null) => ReactNode };
@@ -203,8 +205,9 @@ function BookCast({ api, book, chapterOrdinal, chapterCharacters, returnTo }: Pr
   const chapter = chapterOrdinal !== undefined;
   const bookRoot = `#books/${encodeURIComponent(book.id)}`;
   const chapterCastHref = `${bookRoot}/cast/${chapterOrdinal}`;
+  const returnChapter = typeof returnTo === 'number' ? returnTo : undefined;
   const [returnHref, returnLabel] = returnTo === 'info' ? [`${bookRoot}/info`, '返回书籍资料'] :
-    typeof returnTo === 'number' ? [`${bookRoot}/chapters/${returnTo}/roles`, '返回本章角色'] :
+    returnChapter !== undefined ? [`${bookRoot}/chapters/${returnChapter}/roles`, '返回本章角色'] :
     returnTo === 'tasks' ? ['#tasks', '返回任务'] :
     [`${bookRoot}/chapters`, '返回章节列表'];
   const [data, setData] = useState<BookCastAdmin>();
@@ -212,10 +215,10 @@ function BookCast({ api, book, chapterOrdinal, chapterCharacters, returnTo }: Pr
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const locationKey = JSON.stringify([book.id, chapterOrdinal]);
-  const savedLocation = useRef(locations.get(api)?.get(locationKey) ?? { query: '', page: 0, scroll: 0 });
+  const savedLocation = useRef(locations.get(api)?.get(locationKey) ?? { query: '', page: 0, scroll: 0, mobilePosition: { top: 0 } });
   const [query, setQuery] = useState(savedLocation.current.query);
   const [page, setPage] = useState(savedLocation.current.page);
-  const [mobile, setMobile] = useState(() => typeof window !== 'undefined' && window.matchMedia('(max-width: 860px)').matches);
+  const mobile = useAdminMobile();
   const [recent, setRecent] = useState(readCastRecents);
   const [view, setView] = useState<CastPage>(() => {
     const saved = typeof window !== 'undefined' && window.history.state?.pbsCastPage;
@@ -259,12 +262,6 @@ function BookCast({ api, book, chapterOrdinal, chapterCharacters, returnTo }: Pr
     }).finally(() => { if (!controller.signal.aborted) setLoading(false); });
     return () => controller.abort();
   }, [read]);
-  useEffect(() => {
-    const media = window.matchMedia('(max-width: 860px)');
-    const change = () => setMobile(media.matches);
-    media.addEventListener('change', change);
-    return () => media.removeEventListener('change', change);
-  }, []);
 
   async function refresh() {
     setLoading(true); setError('');
@@ -365,7 +362,10 @@ function BookCast({ api, book, chapterOrdinal, chapterCharacters, returnTo }: Pr
   function resetList(next: string, index = 0) {
     stopPreview();
     (matching ? setMatchQuery : setQuery)(next); changePage(index);
-    if (!matching) savedLocation.current.scroll = 0;
+    if (!matching) {
+      savedLocation.current.scroll = 0;
+      savedLocation.current.mobilePosition.top = 0;
+    }
     list.current?.scrollTo(0);
   }
   const canChange = (id: Role) => !!data?.analysis_revision_id && voices.size > 0 && (id === null || !!(stale ? narration : baseRevision(data)?.narration_voice_id));
@@ -428,21 +428,32 @@ function BookCast({ api, book, chapterOrdinal, chapterCharacters, returnTo }: Pr
     heading.current?.focus({ preventScroll: true });
   }, [view]);
   function showPicker(id: Role, fromDetail: boolean, trigger?: HTMLElement) {
-    stopPreview(); if (trigger) listTrigger.current = trigger; setPicker({ id, fromDetail });
+    stopPreview();
+    if (trigger) listTrigger.current = trigger;
+    setPicker({ id, fromDetail, origin: window.location.href });
   }
   function focusList() {
     requestAnimationFrame(() => {
       const trigger = listTrigger.current?.isConnected ? listTrigger.current : detail !== undefined ? rowTriggers.current.get(`list:${detail ?? 'narration'}`) : searchInput.current;
-      const main = trigger?.closest('main');
+      const main = (trigger ?? searchInput.current)?.closest('main');
       if (main && view.kind !== 'list') main.scrollTop = mainScroll.current;
       (trigger ?? searchInput.current)?.focus({ preventScroll: true });
     });
   }
   function closePicker() { setPicker(undefined); if (!picker?.fromDetail) focusList(); }
-  function complete(flow: Flow) {
+  function closeFlow() {
     stopPreview(); setConfirmation(undefined); setPicker(undefined);
+  }
+  function complete(flow: Flow) {
+    closeFlow();
+    if (window.location.href !== flow.origin) return;
     if (chapter && flow.fromDetail) back();
+    else if (!chapter && returnChapter !== undefined) window.location.hash = returnHref;
     else if (!flow.fromDetail) focusList();
+  }
+  function showRegeneration(id: Role) {
+    stopPreview();
+    setConfirmation({ id, fromDetail: true, origin: window.location.href });
   }
 
   async function saveFuture(flow: Flow & { voiceId?: string }) {
@@ -465,13 +476,12 @@ function BookCast({ api, book, chapterOrdinal, chapterCharacters, returnTo }: Pr
         }, false);
       } else saved = await api.adminSaveBookCastBinding(book.id, input);
       setData(saved);
-      await read().catch(() => saved);
     } catch (failure) {
       const latest = await read().catch(() => undefined);
       const saved = latest && displayRevision(latest);
       const actual = flow.id === null ? saved?.narration_voice_id : assignmentValue(saved, flow.id);
       if (actual !== flow.voiceId || failure instanceof ApiError && failure.status === 409) {
-        if (!latest) { setError('保存结果暂未确认，请刷新配音后核对。'); complete(flow); }
+        if (!latest) { setError('保存结果暂未确认，请刷新配音后核对。'); closeFlow(); }
         throw failure;
       }
     }
@@ -639,7 +649,8 @@ function BookCast({ api, book, chapterOrdinal, chapterCharacters, returnTo }: Pr
           {searching && <small role='status'>正在搜索人物标签…</small>}
           {searchError && <small role='alert'>部分人物标签暂时无法读取。</small>}
           <div className={chapter ? 'pbs-role-list' : 'pbs-role-list pbs-role-box'} key={view.kind}>
-            {pageRows.length > 6 ? <FixedSizeList<Rows> ref={list} itemCount={pageRows.length} itemSize={rowHeight} height={Math.min(558, pageRows.length * rowHeight)} width='100%' overscanCount={4}
+            {mobile ? <AdminMobileRows position={matching ? undefined : savedLocation.current.mobilePosition} items={pageRows} estimate={rowHeight} keyOf={role => role?.id ?? 'narration'} render={row} />
+              : pageRows.length > 6 ? <FixedSizeList<Rows> ref={list} itemCount={pageRows.length} itemSize={rowHeight} height={Math.min(558, pageRows.length * rowHeight)} width='100%' overscanCount={4}
               initialScrollOffset={matching ? 0 : Math.min(savedLocation.current.scroll, pageRows.length * rowHeight - 558)}
               onScroll={({ scrollOffset }) => { if (!matching) savedLocation.current.scroll = scrollOffset; }}
               itemData={{ roles: pageRows, render: row }} itemKey={(index) => pageRows[index]?.id ?? 'narration'}>{WindowRole}</FixedSizeList>
@@ -693,12 +704,12 @@ function BookCast({ api, book, chapterOrdinal, chapterCharacters, returnTo }: Pr
             </Button>
           </>}
           {status.outdated ? <Button className='pbs-role-action' aria-label='更新已有录音' disabled={!enabled || loading}
-            onClick={() => { stopPreview(); setConfirmation({ id: detail, fromDetail: true }); }}>
+            onClick={() => showRegeneration(detail)}>
             <MicVocal size={19} aria-hidden /><span><strong>更新已有录音</strong><small className='pbs-role-old'>{status.old || status.description}</small></span><ChevronRight size={18} aria-hidden />
           </Button> : <Disclosure>
             <DisclosureButton className='pbs-role-more'>更多操作</DisclosureButton>
             <DisclosurePanel><Button className='pbs-role-action' disabled={!enabled || loading}
-              onClick={() => { stopPreview(); setConfirmation({ id: detail, fromDetail: true }); }}>
+              onClick={() => showRegeneration(detail)}>
               <MicVocal size={19} aria-hidden /><span><strong>用当前配音重录</strong></span><ChevronRight size={18} aria-hidden />
             </Button></DisclosurePanel>
           </Disclosure>}
@@ -722,9 +733,9 @@ function BookCast({ api, book, chapterOrdinal, chapterCharacters, returnTo }: Pr
     {picker && data && <CastVoicePicker api={api} bookId={book.id} target={{ characterId: picker.id, name: roleName(picker.id) }}
       options={data.voice_options} recent={recent} current={binding(picker.id)} narration={voices.has(narration) ? narration : ''}
       suggested={picker.id === null ? suggestion?.narrator?.narration : suggestion?.assignments.get(picker.id)}
-      paused={!!confirmation} onClose={closePicker} onSelect={(value) => { if (value !== binding(picker.id)) setConfirmation({ ...picker, voiceId: value }); }} />}
+      paused={!!confirmation} onClose={closePicker} onSelect={(value) => setConfirmation({ ...picker, voiceId: value })} />}
     {confirmation && data && <AdminCastRegeneration key={JSON.stringify([confirmation.id, confirmation.voiceId, data.cast_revision_id])}
-      api={api} bookId={book.id} name={roleName(confirmation.id)} characterId={confirmation.id} chapterOrdinal={chapterOrdinal}
+      api={api} bookId={book.id} name={roleName(confirmation.id)} characterId={confirmation.id} chapterOrdinal={chapterOrdinal ?? returnChapter}
       castRevisionId={enabled ? data.published!.id : null}
       currentLabel={refreshingOld ? `${voiceLabel(confirmation.id)} · ${status.old || status.description}` : voiceLabel(confirmation.id)}
       nextLabel={voiceLabel(confirmation.id, confirmation.voiceId ?? binding(confirmation.id))}

@@ -1,3 +1,4 @@
+import { adminMobileQuery } from './AdminMobile';
 import { Button, Dialog, DialogBackdrop, DialogDescription, DialogPanel, DialogTitle, Disclosure, DisclosureButton, DisclosurePanel } from '@headlessui/react';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { LuLoaderCircle, LuPlay, LuSquare, LuX } from 'react-icons/lu';
@@ -61,7 +62,7 @@ export function CastDialog({ open, title, description, onClose, children, action
     const viewport = window.visualViewport;
     if (!root || !viewport) return;
     const resize = () => {
-      if (window.matchMedia('(max-width: 860px)').matches) {
+      if (window.matchMedia(adminMobileQuery).matches) {
         root.style.height = `${viewport.height}px`;
         root.style.top = `${viewport.offsetTop}px`;
       } else { root.style.height = ''; root.style.top = ''; }
@@ -139,13 +140,11 @@ type PickerProps = {
 export function CastVoicePicker({ api, bookId, target, options, current, narration, recent, suggested, onSelect, onClose, paused }: PickerProps) {
   const preview = useRolePreview(api, bookId);
   const [sample, setSample] = useState<string>();
-  const [value, setValue] = useState(current ?? '');
   const [resource, setResource] = useState<'voice' | 'group'>(() =>
     options.find(({ id }) => id === current)?.kind === 'group' ? 'group' : 'voice');
   const tooLong = sample !== undefined && [...sample].length > 120;
   const { characterId, name } = target;
   const stop = preview.stop;
-  const sampleLoaded = useRef(false);
   const shownOptions = options.filter(({ kind = 'voice' }) => kind === resource);
   const actualVoiceLabel = resource === 'group' ? preview.active?.actualVoiceLabel : undefined;
   const suggestion = options.find(({ id }) => id === suggested);
@@ -153,17 +152,16 @@ export function CastVoicePicker({ api, bookId, target, options, current, narrati
   useEffect(() => {
     const controller = new AbortController();
     void api.adminBookCastPreviewSample(bookId, characterId, controller.signal).then(({ text }) => {
-      if (!controller.signal.aborted) { sampleLoaded.current = true; setSample(text); }
+      if (!controller.signal.aborted) setSample(text);
     }).catch(() => {
-      if (!controller.signal.aborted) { sampleLoaded.current = true; setSample(''); }
+      if (!controller.signal.aborted) setSample('');
     });
     return () => controller.abort();
   }, [api, bookId, characterId]);
   useEffect(() => { if (paused) stop(); }, [paused, stop]);
   function choose(id: string) {
     stop();
-    setValue(id);
-    onSelect(id);
+    if (id !== current) onSelect(id);
   }
   function switchResource(next: 'voice' | 'group') {
     if (next === resource) return;
@@ -187,10 +185,10 @@ export function CastVoicePicker({ api, bookId, target, options, current, narrati
     </div>}
     <div className={`pbs-cast-picker-catalog ${resource}`}>
       <VoiceCatalog key={resource} rolePicker progress={preview.active?.progress} actualVoiceLabel={actualVoiceLabel}
-        previewId={preview.active?.id} onFilterChange={stop} voices={shownOptions} current={current ?? ''} value={value} recent={recent}
+        previewId={preview.active?.id} onFilterChange={stop} voices={shownOptions} current={current ?? ''} value={current ?? ''} recent={recent}
         mode={resource === 'voice' ? 'book' : 'plan'} searchLabel={`搜索${name}的${resource === 'group' ? '音色组' : '音色'}`} onSelect={choose}
-        onPreview={(id) => { if (!tooLong) preview.play(id, characterId, id, sample); }}
-        previewBusy={tooLong || !sampleLoaded.current} playingId={preview.playingId} loadingId={preview.loadingId} />
+        onPreview={(id) => { if (sample !== undefined && !tooLong) preview.play(id, characterId, id, sample); }}
+        previewBusy={tooLong || sample === undefined} playingId={preview.playingId} loadingId={preview.loadingId} />
     </div>
     <small role='status' className='pbs-cast-feedback'>
       {preview.error || (preview.active?.phase === 'ready' ? '再次轻点播放' : '')}
@@ -216,7 +214,7 @@ export function CastVoiceStyles() {
     @keyframes pbs-cast-in { from {opacity:0;transform:scale(.97)} }
     @media(prefers-reduced-motion:no-preference){
       .pbs-cast-dialog-panel {animation:pbs-cast-in .24s ease-out}
-      @media(max-width:860px){ .pbs-cast-dialog-panel {animation:pbs-cast-rise .31s cubic-bezier(.22,.75,.28,1)} }
+      @media ${adminMobileQuery}{ .pbs-cast-dialog-panel {animation:pbs-cast-rise .31s cubic-bezier(.22,.75,.28,1)} }
     }
     .pbs-cast-dialog-panel { position: relative; box-sizing: border-box; display: flex; flex-direction: column; gap: 12px; min-width: 0;
       width: min(560px,94vw); max-height: 92dvh; border: 1px solid var(--admin-line,#dce5e1); border-radius: 16px; padding: 16px;
@@ -238,6 +236,10 @@ export function CastVoiceStyles() {
     .pbs-cast-dialog-header, .pbs-cast-dialog-actions { display: flex; gap: 8px; align-items: center; }
     .pbs-cast-dialog-header > h2 { flex: 1; min-width: 0; margin: 0; font-size: 18px; font-weight: 700; }
     .pbs-cast-dialog-actions { justify-content: end; flex-wrap: wrap; }
+    .pbs-cast-dialog-actions:has(.pbs-cast-dialog-error) { max-height: 60dvh; overflow-y: auto; overscroll-behavior: contain; }
+    .pbs-cast-dialog-actions > .pbs-cast-dialog-error { order: -2; flex-basis: 100%; min-width: 0; padding: 4px; }
+    .pbs-cast-dialog-actions > .pbs-cast-dialog-error small { display: block; color: var(--admin-ink,#192e29); }
+    .pbs-cast-dialog-actions > .pbs-cast-dialog-error a { display: inline-flex; align-items: center; min-height: 44px; text-decoration: underline; }
     .pbs-cast-dialog-actions > .primary { flex: 1 1 180px; }
     .pbs-cast-resource-tabs { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 3px; padding: 3px; border-radius: 12px; background: var(--admin-soft,#edf5f2); }
     .pbs-cast-resource-tabs > button { min-width: 0; min-height: 44px; border: 0; border-radius: 9px; color: var(--admin-muted,#53645d); background: transparent; font: inherit; font-weight: 650; cursor: pointer; }
@@ -254,7 +256,7 @@ export function CastVoiceStyles() {
     .pbs-role-preview-status small { display: block; white-space: nowrap; text-overflow: ellipsis; overflow: hidden; font-size: 12px; }
     .pbs-role-preview-status[data-loading=true] { border-color: var(--admin-green,#106757); }
     .pbs-role-preview-status progress { position: absolute; bottom: -1px; left: 0; width: 100%; height: 3px; accent-color: var(--admin-green,#106757); }
-    @media (max-width: 860px) {
+    @media ${adminMobileQuery} {
       .pbs-cast-dialog-root { align-items: end; }
       .pbs-cast-grip {display:flex;touch-action:none;position:absolute;inset:0 62px auto;height:20px;justify-content:center;padding-top:8px}
       .pbs-cast-grip:before {content:'';width:38px;height:4px;background:#c7ceca;border-radius:4px}

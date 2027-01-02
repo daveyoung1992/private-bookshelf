@@ -70,7 +70,7 @@ export function AdminCollections({ books, categories, groups, users, categoryAct
       <header><h2>分类</h2><Button className='library-subtle' disabled={busy} onClick={() => edit('new')}>
         <FolderPlus size={19} aria-hidden />新增分类</Button></header>
       <small>用于浏览和筛选，不改变访问权限。</small>
-      {categoryPage.pageRows.map((item) => <LibraryAction key={item.id} icon={Folder} title={item.name}
+      {categoryPage.renderRows(item => item.id, (item) => <LibraryAction key={item.id} icon={Folder} title={item.name}
         hint={`${counts.get(item.id) ?? 0} 本`} disabled={busy} onClick={() => edit(item)} />)}
       {categoryPage.pagination}
       {!categories.length && <AdminEmpty>暂无分类。新建后可在书籍资料中选用。</AdminEmpty>}
@@ -78,7 +78,7 @@ export function AdminCollections({ books, categories, groups, users, categoryAct
     <section className='pbs-admin-panel pbs-admin-stack'>
       <header><h2>书籍分组</h2><a className='library-subtle' href='#new-group'><FolderPlus size={19} aria-hidden />新增分组</a></header>
       <small>向成员授权组内上架书籍，可跨分类。</small>
-      {groupPage.pageRows.map((group) => <LibraryAction key={group.id} icon={Users} title={group.name} href={groupHref(group.id)}
+      {groupPage.renderRows(group => group.id, (group) => <LibraryAction key={group.id} icon={Users} title={group.name} href={groupHref(group.id)}
         hint={`${group.book_ids.length} 本${users ? ` · ${grants.get(group.id) ?? 0} 位成员` : ''}`} />)}
       {groupPage.pagination}
       {!groups.length && <AdminEmpty>暂无书籍分组。新建后可分配给成员。</AdminEmpty>}
@@ -93,7 +93,7 @@ function GroupPicker({ title, options, selected, change, members }: {
   const [query, setQuery] = useState('');
   const [only, setOnly] = useState(false);
   const visible = options.filter(({ id, label, detail }) => (!only || selected.has(id)) && matchesSearch(query, label, detail));
-  const { pageRows, pagination } = useAdminPage(visible, JSON.stringify([query, only]));
+  const { pageRows, pagination, renderRows, mobile } = useAdminPage(visible, JSON.stringify([query, only]));
   return <section className='pbs-admin-panel pbs-admin-stack' aria-label={title}>
     <h2>{title} · {selected.size}</h2>
     {members && <small>仅列出指定范围的成员。全部上架书权限和适龄限制保持不变。</small>}
@@ -102,15 +102,15 @@ function GroupPicker({ title, options, selected, change, members }: {
         value={query} onChange={(e) => setQuery(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter') e.preventDefault(); }} />
       <label className='pbs-admin-check'><Input type='checkbox' checked={only} onChange={(e) => setOnly(e.target.checked)} />仅显示已选</label>
     </div>}
-    <div className='pbs-admin-stack' key={`${query}-${only}-${pageRows[0]?.id}`} style={{ maxHeight: 300, overflowY: 'auto', paddingInline: 3 }}>
-    {pageRows.map(({ id, label, detail }) => <label key={id} className='pbs-admin-check'>
+    <div className='pbs-admin-stack' key={`${query}-${only}-${pageRows[0]?.id}`} style={mobile ? { paddingInline: 3 } : { maxHeight: 300, overflowY: 'auto', paddingInline: 3 }}>
+    {renderRows(item => item.id, ({ id, label, detail }) => <label key={id} className='pbs-admin-check'>
       <Input type='checkbox' checked={selected.has(id)} onChange={(event) => {
         const next = new Set(selected);
         if (event.target.checked) next.add(id); else next.delete(id);
         change(next);
       }} />
       <span>{label}{detail && <small> · {detail}</small>}</span>
-    </label>)}
+    </label>, 52)}
     </div>
     {pagination}
     {!visible.length && <AdminEmpty>{members ? '没有可选成员。' : '没有符合条件的书籍。'}</AdminEmpty>}

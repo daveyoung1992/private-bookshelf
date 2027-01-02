@@ -86,7 +86,10 @@ test('Qwen uses the private synthesis interface and exposes only compatible voic
       assert.equal(requests.length, 1);
       assert.equal((requests[0] as { url: string }).url, '/qwen/api/synthesis');
       assert.equal((requests[0] as { auth: string }).auth, `Bearer ${credential}`);
-      assert.deepEqual((requests[0] as { body: unknown }).body, { text: '这是一段中文。', speaker: 'qwen', language: 'Chinese' });
+      assert.deepEqual((requests[0] as { body: unknown }).body, {
+        text: '这是一段中文。', speaker: 'qwen', language: 'Chinese',
+        instruct: 'Speak in a flat, monotone, calm, and emotionally detached voice.',
+      });
     } finally { await app.close(); }
   } finally { await new Promise<void>((resolve) => inference.close(() => resolve())); }
 });

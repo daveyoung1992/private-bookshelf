@@ -1,5 +1,6 @@
 import { Button, Dialog, DialogPanel, DialogTitle } from '@headlessui/react';
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import { focusVisibleControl, useReaderLayer } from './readerLayers';
 import type { CharacterClient } from '@/services/privateBookshelf/apiCharacters';
 import type { Voice } from '@/services/privateBookshelf/types';
 import { setTemporaryVoice, temporaryVoices } from '@/services/privateBookshelf/temporaryVoices';
@@ -13,12 +14,15 @@ type Props = { client: CharacterClient; login: string; bookId: string; character
 
 export function TemporaryVoice({ client, login, bookId, character, name, defaultId }: Props) {
   const { themeColor, themeMode, isDarkMode } = useThemeStore();
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState<boolean>();
+  const trigger = useRef<HTMLButtonElement>(null);
+  const wasOpen = useRef(false);
   const [voices, setVoices] = useState<Voice[]>();
   const [error, setError] = useState(false);
   const [choice, setChoice] = useState('');
   const preview = usePreviewClip();
-  const current = temporaryVoices(login, bookId).get(character);
+  const active = temporaryVoices(login, bookId);
+  const current = active.get(character);
   const close = () => { preview.stop(); setOpen(false); };
   const apply = (id?: string) => {
     if (client.playbackLoginId() !== login) return;
@@ -35,16 +39,27 @@ export function TemporaryVoice({ client, login, bookId, character, name, default
       if (client.playbackLoginId() === login) setVoices(list.filter(v => v.enabled));
     } catch { setError(true); }
   };
+  useReaderLayer(open ? 'voice' : '', next => {
+    if (next) void show();
+    else close();
+  }, open !== undefined);
+  useEffect(() => {
+    const restore = wasOpen.current && !open;
+    wasOpen.current = !!open;
+    if (!restore) return;
+    const frame = requestAnimationFrame(() => focusVisibleControl(trigger.current));
+    return () => cancelAnimationFrame(frame);
+  }, [open]);
   return <>
-    <Button className={s['change']} onClick={show} aria-label={`为${name}换音色`}>{current ? (voices?.find(v => v.id === current)?.label ?? '临时音色') : '换音色'}</Button>
-    <Dialog open={open} onClose={close} className={s['overlay']} style={shelfSchemeVars(themeColor, themeMode, isDarkMode)}>
+    <Button ref={trigger} className={s['change']} onClick={show} aria-label={`为${name}换音色`}>{current ? (voices?.find(v => v.id === current)?.label ?? '临时音色') : '换音色'}</Button>
+    <Dialog open={!!open} onClose={close} className={s['overlay']} style={shelfSchemeVars(themeColor, themeMode, isDarkMode)}>
       <DialogPanel className={s['panel']}>
         <header><DialogTitle>{name} · 临时换音色</DialogTitle><Button onClick={close}>取消</Button></header>
         <p>仅本标签页有效，下次开始分角色朗读时生效。试听和即时合成会计入用量。</p>
         {error ? <Button onClick={show}>加载失败，重试</Button> : !voices ? <p role='status'>正在读取音色…</p> : !voices.length ?
           <p role='status'>暂无可用音色</p> : <VoiceCatalog voices={voices} current={current ?? defaultId ?? ''}
             filterSheetStyle={shelfSchemeVars(themeColor, themeMode, isDarkMode)}
-            rolePicker autoFocus={false} value={choice} onSelect={setChoice} playingId={preview.playingId} loadingId={preview.loadingId}
+            recent={Array.from(active.values())} autoFocus={false} value={choice} onSelect={setChoice} playingId={preview.playingId} loadingId={preview.loadingId}
             onPreview={id => preview.toggle(id, async signal => {
               if (client.playbackLoginId() !== login) throw new Error('login changed');
               const contentVersion = await client.bookContentVersion(bookId, signal);

@@ -1,6 +1,37 @@
 import { expect, test, vi } from 'vitest';
 import { PrivateBookshelfApi } from '@/services/privateBookshelf/api';
 
+test.each([401, 503])('targeted analysis sends the confirmed ranges and request ID once on %i', async (status) => {
+  const fetchImpl = vi.fn(async (url: RequestInfo | URL, _init?: RequestInit) => String(url).endsWith('/auth/refresh')
+    ? Response.json({ access_token: 'rotated', refresh_token: 'next' })
+    : Response.json({ error: 'unavailable' }, { status }));
+  const onSessionRefreshed = vi.fn();
+  const api = new PrivateBookshelfApi({
+    host: { baseUrl: 'https://books.example.org' }, fetchImpl, onSessionRefreshed,
+    session: () => ({ loginId: 'admin', accessToken: 'access', refreshToken: 'refresh' }),
+  });
+  const body = { target: { book_id: 'book/1', analysis_base: 'snapshot', ranges: [{ start: 5, end: 6 }, { start: 500, end: 500 }] },
+    mode: 'rebuild' as const, request_id: crypto.randomUUID() };
+  await expect(api.adminStartAiJob(body)).rejects.toMatchObject({ status });
+  expect(onSessionRefreshed).toHaveBeenCalledTimes(status === 401 ? 1 : 0);
+  expect(fetchImpl.mock.calls.map(([url]) => new URL(String(url)).pathname)).toEqual(status === 401
+    ? ['/api/admin/ai/jobs', '/api/auth/refresh'] : ['/api/admin/ai/jobs']);
+  const [, init] = fetchImpl.mock.calls[0]!;
+  expect(init?.method).toBe('POST');
+  expect(JSON.parse(String(init?.body))).toEqual(body);
+});
+
+test.each(['adopt', 'discard'] as const)('review %s never replays a decision after a 401', async action => {
+  const fetchImpl = vi.fn(async (url: RequestInfo | URL, _init?: RequestInit) => String(url).endsWith('/auth/refresh')
+    ? Response.json({ access_token: 'rotated', refresh_token: 'next' }) : Response.json({}, { status: 401 }));
+  const api = new PrivateBookshelfApi({ host: { baseUrl: 'https://books.example.org' }, fetchImpl,
+    session: () => ({ loginId: 'admin', accessToken: 'access', refreshToken: 'refresh' }) });
+  const input = { action, resultId: 8, revisionId: 'r' };
+  await expect(api.adminAiJobAction('task/1', input)).rejects.toMatchObject({ status: 401 });
+  expect(fetchImpl.mock.calls.map(([url]) => new URL(String(url)).pathname)).toEqual(['/api/admin/ai/jobs/task%2F1/action', '/api/auth/refresh']);
+  expect(JSON.parse(String(fetchImpl.mock.calls[0]![1]?.body))).toEqual(input);
+});
+
 test('reads full AI settings and sends only ordered account/model IDs and enabled flags', async () => {
   const selection = { account_id: 'first', model_id: 'group/story' };
   const models = [

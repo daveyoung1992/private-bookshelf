@@ -59,11 +59,16 @@ function setupFetch(overrides: Overrides = {}) {
           usage: { quota: 'unknown', balance: 'unknown' },
         }],
       });
-      case '/api/admin/tts/usage': return Response.json({
-        accounts: [],
-        attempts: [],
-        summary: { requests: 42, chars: 12800, by_status: {} },
-      });
+      case '/api/admin/tts/usage': {
+        const from = Date.parse(url.searchParams.get('from') ?? '');
+        const to = Date.parse(url.searchParams.get('to') ?? '');
+        if (to - from !== 86400000) return Response.json({ error: 'invalid_query' }, { status: 400 });
+        return Response.json({
+          accounts: [],
+          attempts: [],
+          summary: { requests: 42, chars: 12800, by_status: {} },
+        });
+      }
       case '/api/admin/audit': return Response.json({
         entries: [{
           id: 'audit-1', at: '2026-12-25T05:10:00Z', actor_id: 'u-admin', actor_username: 'admin',
@@ -99,6 +104,8 @@ test('defaults to overview with 5-tab navigation, actionable todos, and recent a
   expect(within(nav).getAllByRole('link').map((link) => link.textContent)).toEqual(['概览', '书库', '任务', '成员', '服务']);
 
   expect(await screen.findByRole('link', { name: /1 个任务失败/ })).toHaveProperty('hash', '#tasks?view=history&status=failed');
+  expect(within(nav).getByRole('link', { name: '任务' }).getAttribute('aria-description')).toEqual('1 个失败任务');
+  expect(screen.getByRole('link', { name: /1个.*活动任务/ })).toHaveProperty('hash', '#tasks?view=active');
   expect(screen.getByRole('link', { name: /1 个任务待确认/ })).toHaveProperty('hash', '#tasks?view=active');
   expect(screen.getByRole('link', { name: /1 位成员等待审批/ })).toHaveProperty('hash', '#users?pending=1');
   expect(screen.getByRole('link', { name: /尚未配置语音合成供应商/ })).toHaveProperty('hash', '#speech');
@@ -138,6 +145,19 @@ test('degrades gracefully when one overview endpoint fails', async () => {
   expect(screen.getByRole('link', { name: /1 位成员等待审批/ })).toBeTruthy();
 });
 
+test('unavailable task and audit data do not report an all-clear or an empty log', async () => {
+  const unavailable = () => Response.json({ error: 'unavailable' }, { status: 503 });
+  setupFetch({ '/api/admin/tasks': unavailable, '/api/admin/audit': unavailable,
+    '/api/admin/tts/accounts': () => Response.json({ accounts: [{ enabled: true }] }),
+    '/api/admin/ai/accounts': () => Response.json({ accounts: [{ enabled: true }] }),
+    '/api/admin/auth/settings': () => Response.json({ members: [] }),
+  });
+  render(<AdminPage />);
+  expect(await screen.findByText('暂时无法读取最近活动。', {}, { timeout: 4000 })).toBeTruthy();
+  expect(screen.queryByText(/全部正常|当前没有待处理事项|暂无最近审计记录/)).toBeNull();
+  expect(screen.getByText('待处理事项未能全部核实。')).toBeTruthy();
+});
+
 test('failed chapter_reprocess detail supports both retry and cancel', async () => {
   const posts: Record<string, unknown>[] = [];
   let status = 'failed';
@@ -170,7 +190,7 @@ test('failed chapter_reprocess detail supports both retry and cancel', async () 
   window.history.replaceState(null, '', '#tasks/detail/reprocess%3Arep-1');
   render(<AdminPage />);
 
-  await screen.findByRole('heading', { name: '章节音频更新' });
+  await screen.findByRole('heading', { name: '分析并更新音频' });
   expect(await screen.findByRole('button', { name: '重试任务' })).toBeTruthy();
   expect(screen.getByRole('button', { name: '取消任务' })).toBeTruthy();
 

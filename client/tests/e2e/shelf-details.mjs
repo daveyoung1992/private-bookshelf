@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { createApp } from '../../../server/src/app.ts';
 import { createBook, createUser, parseUserInput } from '../../../server/src/admin.ts';
 import { createCategory } from '../../../server/src/library.ts';
+import { webkit } from 'playwright';
 import { launchBrowser } from './_launch.mjs';
 
 const origin = new URL(process.env.PBS_READER_ORIGIN || 'http://127.0.0.1:3001');
@@ -20,8 +21,9 @@ const travel = createCategory(db, { name: '旅行' });
 const stories = createCategory(db, { name: '短篇' });
 const hiddenCategory = createCategory(db, { name: '未授权分类' });
 const chapters = [{ title: '第一章 出发', text: '傍晚时从水边启程。' }, { title: '第二章 老渡口', text: '小舟停在老渡口。' }];
-const featured = createBook(db, { title: 'Wind 归途', author: '青禾', summary: '一封跨过江面的信。', categoryId: travel.id,
-  tags: ['乡野'], ageMin: 12, language: 'zh-CN', chapters });
+const featured = createBook(db, { title: 'Wind 归途', author: '青禾', summary: '一封跨过江面的信。'.repeat(50), categoryId: travel.id,
+  tags: ['乡野'], ageMin: 12, language: 'zh-CN', chapters: [...chapters,
+    ...Array.from({ length: 36 }, (_, index) => ({ title: `第 ${index + 3} 章`, text: '夜里听见船声。' }))] });
 const second = createBook(db, { title: '集市来客', author: '青禾', categoryId: stories.id, chapters });
 createBook(db, { title: '未授权书籍', author: '青禾', categoryId: hiddenCategory.id, chapters });
 const passphrase = 'local-shelf-details-fixture';
@@ -29,7 +31,8 @@ const user = createUser(db, parseUserInput({ username: 'shelf-reader', [['pass',
   access_scope: 'selected', allowed_book_ids: [featured.id, second.id] }, true));
 db.prepare(`INSERT INTO user_progress (user_id, book_id, chapter, position, updated_at)
   VALUES (?, ?, 2, 0, ?)`).run(user.id, featured.id, new Date().toISOString());
-const browser = await launchBrowser();
+const useWebkit = process.env.PBS_E2E_ENGINE === 'webkit';
+const browser = useWebkit ? await webkit.launch() : await launchBrowser();
 
 try {
   const context = await browser.newContext({ viewport: { width: 390, height: 844 }, locale: 'zh-CN' });
@@ -37,19 +40,27 @@ try {
   page.setDefaultTimeout(12_000);
   const errors = [];
   const reads = [];
+  const playbackRequests = [];
   page.on('pageerror', (error) => errors.push(error.message));
   page.on('request', (request) => {
     if (request.method() === 'GET' && request.url().startsWith(`${api}/api/`)) {
       reads.push(new URL(request.url()).pathname);
     }
+    const path = new URL(request.url()).pathname;
+    if (request.url().startsWith(`${api}/api/`) && request.method() !== 'OPTIONS' &&
+        /\/file$|\/open$|\/chapters\/\d+$|\/tts\/(?:speak|stream)$|\/playback-sessions(?:\/|$)/.test(path)) {
+      playbackRequests.push(path);
+    }
   });
   const button = (name) => page.getByRole('button', { name, exact: true });
   const link = (name) => page.getByRole('link', { name, exact: true });
   await page.goto(shelf.href);
-  const cdp = await context.newCDPSession(page);
-  const { parsed, errors: manifestErrors } = await cdp.send('Page.getAppManifest');
-  assert.deepEqual(manifestErrors, []);
-  assert.equal(parsed.scope, shelf.href);
+  const cdp = useWebkit ? null : await context.newCDPSession(page);
+  if (cdp) {
+    const { parsed, errors: manifestErrors } = await cdp.send('Page.getAppManifest');
+    assert.deepEqual(manifestErrors, []);
+    assert.equal(parsed.scope, shelf.href);
+  }
   const manifestLink = await page.locator('link[rel=manifest]').getAttribute('href');
   const manifestResponse = await page.request.get(new URL(manifestLink, shelf).href);
   assert.match(manifestResponse.headers()['content-type'], /^application\/manifest\+json/);
@@ -68,7 +79,7 @@ try {
   await link(second.title).waitFor();
   assert.match(await page.locator('meta[name="viewport"]').getAttribute('content'), /viewport-fit=cover/);
   assert.equal(await page.locator('meta[name="apple-mobile-web-app-status-bar-style"]').getAttribute('content'), 'black-translucent');
-  await cdp.send('Emulation.setSafeAreaInsetsOverride', { insets: { top: 62, topMax: 62 } });
+  await cdp?.send('Emulation.setSafeAreaInsetsOverride', { insets: { top: 62, topMax: 62 } });
   const checkStatusBar = async () => {
     const state = await page.locator('main').evaluate(el => {
       const style = getComputedStyle(el);
@@ -83,7 +94,8 @@ try {
       return { height: bar.height, inset: style.paddingTop, matched: style.backgroundColor === bar.backgroundColor && chrome === style.backgroundColor &&
         canvas.every(node => getComputedStyle(node).backgroundColor === chrome) };
     });
-    assert.deepEqual(state, { height: '62px', inset: '62px', matched: true });
+    const inset = cdp ? '62px' : '0px';
+    assert.deepEqual(state, { height: inset, inset, matched: true });
   };
   await checkStatusBar();
   assert.equal(reads.filter(path => path.endsWith('/resume')).length, 0);
@@ -111,13 +123,33 @@ try {
   await dock.getByRole('button', { name: '设置' }).click();
   const settings = page.getByRole('region', { name: '设置', exact: true });
   const colors = settings.getByRole('button', { name: /^配色/ });
-  await colors.waitFor();
+  const reading = settings.getByRole('button', { name: /^阅读与外观/ });
+  await reading.waitFor();
+  assert.equal(await settings.getByRole('slider').count(), 0);
+  await settings.getByRole('button', { name: /账号与安全/ }).click();
+  await settings.getByRole('heading', { name: '账号与安全' }).waitFor();
+  assert.equal(await settings.getByText('最近登录记录').count(), 0);
+  await settings.getByRole('button', { name: /^登录记录/ }).click();
+  await settings.getByText('最近登录记录', { exact: true }).waitFor();
+  assert.equal(await settings.getByText('撤销').count(), 0);
+  await page.goBack();
+  await settings.getByRole('button', { name: /^登录设备/ }).click();
+  await settings.getByText('登录会话', { exact: true }).waitFor();
+  assert.equal(await settings.getByText('最近登录记录').count(), 0);
+  await settings.getByRole('button', { name: '返回账号与安全' }).click();
+  await settings.getByRole('button', { name: /^登录方式/ }).click();
+  await settings.getByRole('button', { name: '修改密码' }).waitFor();
+  assert.equal(await settings.getByText('登录会话').count(), 0);
+  await page.goBack();
+  await settings.getByRole('button', { name: '返回设置' }).click();
   assert.equal(await settings.getByText('音色试听', { exact: true }).count(), 0);
   await settings.getByRole('button', { name: /^关于私有书架/ }).click();
   const about = settings.getByRole('article');
   await about.getByText('开发背景', { exact: true }).waitFor();
   await about.getByRole('button', { name: '设置' }).click();
-  await colors.click();
+  await reading.click();
+  if (useWebkit) await colors.press('Enter');
+  else await colors.click();
   const sheet = page.getByRole('dialog', { name: '配色', exact: true });
   const selected = sheet.getByRole('radio', { checked: true });
   await sheet.waitFor();
@@ -135,6 +167,8 @@ try {
   await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
   assert.ok(await colors.evaluate(el => el === document.activeElement));
   assert.equal(await settings.getByText('阅读字号', { exact: false }).first().isVisible(), true);
+  await page.keyboard.press('Escape');
+  await reading.waitFor();
   await page.keyboard.press('Escape');
   await settings.waitFor({ state: 'hidden' });
   assert.equal(reads.includes('/api/voices'), false, 'settings must not load the voice catalog');
@@ -161,18 +195,29 @@ try {
   await page.getByText(featured.summary, { exact: true }).waitFor();
   assert.deepEqual(await dock.locator('button, a').allTextContents(), ['目录', '人物', '配色', '排版', '听书']);
   const colorTool = dock.getByRole('button', { name: '配色' });
-  await colorTool.click();
+  if (useWebkit) await colorTool.press('Enter');
+  else await colorTool.click();
   assert.equal(await selected.getAttribute('aria-label'), '墨绿夜');
   await sheet.getByRole('radio', { name: '米黄' }).click();
   await sheet.getByRole('button', { name: '关闭' }).click();
   await sheet.waitFor({ state: 'hidden' });
   assert.ok(await colorTool.evaluate(el => el === document.activeElement));
-  await dock.getByRole('button', { name: '人物' }).click();
+  const peopleTool = dock.getByRole('button', { name: '人物' });
+  const tocTool = dock.getByRole('button', { name: '目录' });
+  await page.mouse.move(360, 390);
+  await page.mouse.wheel(0, 233);
+  await page.waitForFunction(() => Math.abs(scrollY - 233) <= 1);
+  const introTop = await page.evaluate(() => scrollY);
+  if (useWebkit) await peopleTool.press('Enter');
+  else await peopleTool.click();
   const people = page.getByTestId('reader-characters');
   await people.getByText('本书暂无人物资料').waitFor();
   await people.getByRole('radio', { name: '本章' }).click();
   await people.getByText('本章暂无人物资料').waitFor();
   await people.getByRole('button', { name: '返回详情' }).click();
+  await people.waitFor({ state: 'hidden' });
+  assert.ok(Math.abs(await page.evaluate(() => scrollY) - introTop) <= 1, '人物返回应恢复简介位置');
+  assert.ok(await peopleTool.evaluate(el => document.activeElement === el));
   await page.getByText(/第二章 老渡口/).first().waitFor();
   await link('继续阅读').waitFor();
   const resumePath = `/api/me/books/${featured.id}/resume`;
@@ -180,11 +225,32 @@ try {
   assert.deepEqual(reads.filter(path => path.endsWith('/resume')), [resumePath]);
   assert.equal(reads.filter(path => path.endsWith('/progress')).length, 0);
   await button('收起目录').waitFor();
-  await dock.getByRole('button', { name: '目录' }).click();
+  await tocTool.click();
   await button('收起目录').waitFor();
   const currentChapter = page.getByRole('listitem').filter({ hasText: '第二章 老渡口' });
   await currentChapter.waitFor();
   assert.equal(await currentChapter.getAttribute('aria-current'), 'location');
+  const chaptersList = page.getByTestId('shelf-book-toc').getByRole('list');
+  await page.waitForFunction(() => document.querySelector('#shelf-book-toc ul')?.getBoundingClientRect().bottom <= innerHeight);
+  await chaptersList.hover();
+  await page.mouse.wheel(0, 530);
+  await page.waitForFunction(() => document.querySelector('#shelf-book-toc ul')?.scrollTop >= 530);
+  const directoryPosition = () => chaptersList.evaluate(el => ({ page: scrollY, list: el.scrollTop }));
+  const tocPosition = await directoryPosition();
+  assert.ok(tocPosition.page > 233 && tocPosition.list > 0);
+  await peopleTool.click();
+  await people.getByText('本书暂无人物资料').waitFor();
+  await page.goBack();
+  await people.waitFor({ state: 'hidden' });
+  const restoredPosition = await directoryPosition();
+  assert.ok(Math.abs(restoredPosition.page - tocPosition.page) <= 1, '浏览器后退应恢复目录页面位置');
+  assert.equal(restoredPosition.list, tocPosition.list, '浏览器后退应恢复原目录项');
+  await peopleTool.click();
+  await people.getByText('本书暂无人物资料').waitFor();
+  await tocTool.click();
+  await people.waitFor({ state: 'hidden' });
+  await chaptersList.waitFor();
+  assert.equal((await directoryPosition()).list, tocPosition.list, '人物页的目录入口应保留已浏览的目录位置');
   assert.deepEqual(reads.filter(path => path.endsWith('/chapters')), [tocPath]);
   await button('收起目录').click();
   assert.equal(new URL(page.url()).hash, `#book/${featured.id}`);
@@ -227,16 +293,77 @@ try {
   await secondTab.close();
   await signIn();
   await page.getByRole('heading', { name: featured.title, exact: true }).waitFor();
-  db.prepare('DELETE FROM allowed_books WHERE user_id = ? AND book_id = ?').run(user.id, featured.id);
-  await page.reload();
-  await page.getByRole('alert').filter({ hasText: /此书暂不可用/ }).waitFor();
-  assert.equal(await page.getByRole('heading', { name: featured.title, exact: true }).count(), 0);
-  assert.equal(await link('继续阅读').count(), 0);
+  const detailPath = `${api}/api/books/${featured.id}`;
+  const noBookActions = async () => {
+    assert.equal(await page.getByRole('navigation', { name: '书内工具' }).count(), 0);
+    assert.equal(await page.getByTestId('shelf-book-open').count(), 0);
+    assert.equal(await page.getByTestId('shelf-book-toc').count(), 0);
+    assert.equal(await page.getByTestId('shelf-book-people').count(), 0);
+    assert.equal(await page.getByRole('heading', { name: featured.title, exact: true }).count(), 0);
+    assert.deepEqual(await dock.locator('button, a').allTextContents(), ['书架', '设置']);
+  };
+  const unavailable = page.getByRole('alert').filter({ hasText: /此书暂不可用/ });
+  const apiFailure = status => route => route.fulfill({ status, json: { error: 'fixture_error' }, headers: {
+    'access-control-allow-origin': shelf.origin,
+  } });
+  const requestsBeforeErrors = playbackRequests.length;
+  const transient = apiFailure(503);
+  await link('返回书架').click();
+  await details.waitFor();
+  await page.route(detailPath, transient);
+  await details.click();
+  await page.getByRole('alert').filter({ hasText: /无法读取书籍详情/ }).waitFor();
+  assert.equal(await unavailable.count(), 0);
+  await noBookActions();
+  await page.unroute(detailPath, transient);
+  await button('重试').click();
+  await link('继续阅读').waitFor();
+  assert.equal(await dock.getByRole('link', { name: '听书' }).count(), 1);
+
+  // The book is still present in the cached shelf when its detail request is denied.
+  await link('返回书架').click();
+  await page.route(detailPath, apiFailure(403));
+  await details.click();
+  await unavailable.waitFor();
+  await noBookActions();
+  assert.equal(await button('重试').count(), 0);
+  await page.unroute(detailPath);
+
+  // Access may fail after the book loaded, even while its details are hidden.
   await link('返回书架').click();
   await link(second.title).waitFor();
+  assert.equal(await details.count(), 0);
+  await page.reload();
+  await details.waitFor();
+  const delayedToc = Promise.withResolvers();
+  await page.route(`${api}${tocPath}`, async route => {
+    await delayedToc.promise;
+    await apiFailure(403)(route);
+  });
+  const tocRequest = page.waitForRequest(request => request.url() === `${api}${tocPath}` && request.method() === 'GET');
+  await details.click();
+  await tocRequest;
+  await peopleTool.click();
+  await people.getByText('本书暂无人物资料').waitFor();
+  delayedToc.resolve();
+  await unavailable.waitFor();
+  await people.waitFor({ state: 'hidden' });
+  await noBookActions();
+  await page.unroute(`${api}${tocPath}`);
+  await page.waitForFunction(() => !history.state?.pbsPeople);
+  db.prepare('DELETE FROM allowed_books WHERE user_id = ? AND book_id = ?').run(user.id, featured.id);
+  const missing = page.waitForResponse(response => response.url() === detailPath && response.status() === 404);
+  await page.reload();
+  await missing;
+  await unavailable.waitFor();
+  await noBookActions();
+  assert.equal(await button('重试').count(), 0);
+  await dock.getByRole('link', { name: '书架', exact: true }).click();
+  await link(second.title).waitFor();
   assert.equal(await link(featured.title).count(), 0);
+  assert.equal(playbackRequests.length, requestsBeforeErrors, '不可用和重试状态不得请求正文或播放');
   assert.deepEqual(errors.filter((message) => !message.startsWith('Transition was aborted')), []);
-  console.log('[shelf-details] PASS: search, category, detail, resume, cross-tab session and permission revocation');
+  console.log('[shelf-details] PASS: detail, resume, people return, TOC position, retry and permission revocation');
 } finally {
   await browser.close();
   await new Promise((resolve) => server.close(resolve));

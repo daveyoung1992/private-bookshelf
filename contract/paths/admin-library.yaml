@@ -286,7 +286,7 @@
     summary: 預覽或確認章節重處理
     description: |
       只有 confirm 嚴格等於布林 true 才啟動。預覽按管理員、書籍與選取條件保留 15 分鐘。
-      確認須沿用同一選取條件，所有章節都須已有分析，涉及錄音時還須有已發布的配音。相同條件可接續符合重試資格的失敗任務。
+      確認須沿用同一選取條件。analysis 僅供預覽，純分析請用 POST /api/admin/ai/jobs 建立任務。audio 要求已有分析和已發布的配音，update 可先分析缺少結果的章節。相同條件可接續符合重試資格的失敗任務。
     requestBody:
       required: true
       content:
@@ -979,11 +979,11 @@ components:
         current: { $ref: '#/components/schemas/Ordinals', description: 目前收聽章節 }
         audio: { $ref: '#/components/schemas/Ordinals', description: 錄音庫存目標，無排程視窗時取首章 }
         analysis: { $ref: '#/components/schemas/Ordinals', description: 分析目標，無排程視窗時取前四章或至書末 }
-        ready: { $ref: '#/components/schemas/Ordinals', description: 最新相符任務已有分析候選結果的章節，無任務時為空陣列 }
+        ready: { $ref: '#/components/schemas/Ordinals', description: 目前正文已有有效分析結果的章節 }
     ReprocessMode:
       type: string
       enum: [update, analysis, audio]
-      description: update 重新分析並更新錄音，analysis 只更新分析，audio 使用現有分析更新錄音
+      description: update 分析並更新錄音，analysis 僅預覽分析，audio 使用現有分析更新錄音
     ReprocessRange:
       type: object
       required: [start, end, mode, force]
@@ -1002,6 +1002,11 @@ components:
       type: object
       allOf:
         - $ref: '#/components/schemas/ReprocessRange'
+      not:
+        required: [mode, confirm]
+        properties:
+          mode: { const: analysis }
+          confirm: { const: true }
       properties:
         confirm:
           description: 客戶端傳布林值。只有 true 啟動，省略或其他值均進入預覽

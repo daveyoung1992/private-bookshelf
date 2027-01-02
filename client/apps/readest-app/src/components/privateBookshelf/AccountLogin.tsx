@@ -131,7 +131,7 @@ export default function AccountLogin({ api, entry, current, initialError, onLogi
     return () => { controller.abort(); WebAuthnAbortService.cancelCeremony(); };
   }, [api, passkeyLogin, disabled, view, focused]);
 
-  async function run(work: () => Promise<void>, fallback: string) {
+  async function run(work: () => Promise<void>, fallback: string, password = false) {
     if (disabled) return;
     setFocused(false);
     autofill.current?.abort();
@@ -145,7 +145,12 @@ export default function AccountLogin({ api, entry, current, initialError, onLogi
         timer.current = window.setTimeout(() => setCooling(false), Math.max(1, cause.retryAfterSeconds ?? 1) * 1000);
       }
       const conflict = cause instanceof ApiError && cause.status === 409 && (view === 'join' || invite?.purpose === 'new');
-      setError(authMessage(cause, conflict ? '用户名已被使用，请更换用户名或返回原账号登录。' : fallback));
+      const reason = password && cause instanceof ApiError && cause.status === 401
+        ? '用户名或密码不正确，请重新输入。'
+        : password && (cause instanceof TypeError || (cause instanceof Error && cause.name === 'TimeoutError') ||
+          (cause instanceof ApiError && cause.status === 0))
+          ? '暂时无法连接书架，请检查网络和后台地址。' : fallback;
+      setError(authMessage(cause, conflict ? '用户名已被使用，请更换用户名或返回原账号登录。' : reason));
     } finally { setBusy(false); }
   }
 
@@ -197,7 +202,7 @@ export default function AccountLogin({ api, entry, current, initialError, onLogi
       void run(async () => {
         const result = await api.login(String(data.get('username')).trim(), String(data.get('password')));
         if (active.current) onLogin(result, view === 'existing');
-      }, '登录失败，请检查账号与后台地址。');
+      }, '暂时无法登录，请稍后重试。', true);
     }}>
       <label>用户名<Input name='username' onFocus={() => setFocused(true)} autoComplete={passkeyLogin ? 'username webauthn' : 'username'} required maxLength={100} /></label>
       <label>密码<Input name='password' autoComplete='current-password' type='password' required /></label>

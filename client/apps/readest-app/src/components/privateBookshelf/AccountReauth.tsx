@@ -1,6 +1,6 @@
-import { Button, Input } from '@headlessui/react';
+import { Button, Description, Field, Input } from '@headlessui/react';
 import { Building2, Fingerprint, LoaderCircle, ShieldCheck, TriangleAlert } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import type { PrivateBookshelfApi } from '@/services/privateBookshelf';
 import {
   authenticatePasskey, authMessage, authRequest, getSecurity, passkeyAvailable,
@@ -22,6 +22,15 @@ export default function AccountReauth({ api, onSuccess, allowed, account, adminC
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [attempt, setAttempt] = useState(0);
+  const passwordControl = useRef<HTMLInputElement>(null);
+  const passkeyControl = useRef<HTMLButtonElement>(null);
+  const errorId = useId();
+  useLayoutEffect(() => {
+    if (!adminConfirm || busy || !error) return;
+    const control = passwordControl.current ?? passkeyControl.current;
+    control?.focus({ preventScroll: true });
+    control?.scrollIntoView?.({ block: 'nearest' });
+  }, [adminConfirm, busy, error]);
   useEffect(() => {
     setError('');
     setLoaded(undefined);
@@ -58,10 +67,10 @@ export default function AccountReauth({ api, onSuccess, allowed, account, adminC
     }
   }
   return <div className={s['form']} aria-busy={busy}>
-    {info ? <strong>重新验证 · {info.username}</strong> : !error && <p role='status'>正在读取验证方式…</p>}
-    {info && <p className={s['notice']}><ShieldCheck size={16} aria-hidden='true' />
-      {adminConfirm ? '这是管理员敏感操作，需要再次确认是你本人。验证方式与站点登录策略无关，取消不会执行任何操作。'
-        : '为了保护账号，请再次确认是你本人。取消不会更改任何设置。'}</p>}
+    {info ? <strong>{adminConfirm ? '操作管理员' : '重新验证'} · {info.username}</strong> : !error && <p role='status'>正在读取验证方式…</p>}
+    {info && !adminConfirm && <p className={s['notice']}><ShieldCheck size={16} aria-hidden='true' />
+      为了保护账号，请再次确认是你本人。取消不会更改任何设置。</p>}
+    {adminConfirm && error && !methods.includes('password') && <p id={errorId} className='set-feedback error' role='alert'>{error}</p>}
     {info && !methods.length && <p className={s['errorBox']} role='alert'>
       <TriangleAlert size={16} aria-hidden='true' />当前账号还没有符合要求的验证方式。</p>}
     {methods.includes('password') && <form className={s['form']} onSubmit={event => {
@@ -71,13 +80,18 @@ export default function AccountReauth({ api, onSuccess, allowed, account, adminC
       void verify(() => authRequest<{ ok: true }>(api, '/api/account/reauth', { password }));
     }}>
       <input type='hidden' autoComplete='username' value={info!.username} />
-      <label className={adminConfirm ? 'set-field' : undefined}>{adminConfirm ? '管理员密码' : '当前密码'}<Input autoFocus={adminConfirm} name='password' required type='password' autoComplete='current-password' disabled={busy} /></label>
+      <Field className={s['form']}>
+        {adminConfirm && error && <Description as='p' className='set-feedback error' role='alert'>{error}</Description>}
+        <label className={adminConfirm ? 'set-field' : undefined}>{adminConfirm ? '管理员密码' : '当前密码'}<Input ref={passwordControl}
+          invalid={!!error && adminConfirm} autoFocus={adminConfirm} name='password' required type='password' autoComplete='current-password' disabled={busy} /></label>
+      </Field>
       <Button className={adminConfirm ? 'set-primary' : `${s['primary']} ${s['methodButton']}`} type='submit' disabled={busy}>
         {busy && <LoaderCircle className={s['spin']} size={18} aria-hidden='true' />}
         {adminConfirm ? '验证并执行' : '验证密码'}</Button>
     </form>}
     {methods.includes('passkey') && (passkeyAvailable()
-      ? <Button className={`${s['secondary']} ${s['methodButton']}`} disabled={busy}
+      ? <Button ref={passkeyControl} aria-describedby={adminConfirm && error ? errorId : undefined}
+          className={adminConfirm ? 'set-primary' : `${s['secondary']} ${s['methodButton']}`} disabled={busy}
           onClick={() => verify(() => authenticatePasskey(api, 'reauth'))}>
           {busy ? <LoaderCircle className={s['spin']} size={19} aria-hidden='true' /> : <Fingerprint size={19} aria-hidden='true' />}
           验证通行密钥</Button>
@@ -85,7 +99,7 @@ export default function AccountReauth({ api, onSuccess, allowed, account, adminC
     {methods.includes('oidc') && <Button className={`${s['secondary']} ${s['methodButton']}`} disabled={busy}
       onClick={() => verify(() => startOidc(api, 'reauth'), true)}>
       <Building2 size={19} aria-hidden='true' />使用统一账号重新验证</Button>}
-    {error && <p className={s['errorBox']} role='alert'><TriangleAlert size={16} aria-hidden='true' />{error}</p>}
+    {error && !adminConfirm && <p className={s['errorBox']} role='alert'><TriangleAlert size={16} aria-hidden='true' />{error}</p>}
     {error && !info && <Button className={s['secondary']} onClick={() => setAttempt(n => n + 1)}>重试</Button>}
   </div>;
 }

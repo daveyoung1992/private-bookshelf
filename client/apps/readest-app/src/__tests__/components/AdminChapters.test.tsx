@@ -1,6 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, expect, test, vi } from 'vitest';
 import { AdminChapters } from '@/components/privateBookshelf/AdminChapters';
+import { bookViewport } from './adminBookViewport';
 import { ApiError, PrivateBookshelfApi, type AdminBook, type BookAudioPage } from '@/services/privateBookshelf';
 import type { ChapterClip, ChapterMedia, ChapterQuery } from '@/services/privateBookshelf/adminChapterMedia';
 
@@ -9,7 +10,7 @@ vi.mock('@/components/privateBookshelf/AdminBookCast', () => ({
     <output data-testid='cast'>{JSON.stringify([chapterOrdinal, chapterCharacters])}</output>,
 }));
 
-const book = { id: 'book/一', title: '测试书' } as AdminBook;
+const book = { id: 'book/一', title: '测试书', format: null, content_version: 1 } as AdminBook;
 const root = `#books/${encodeURIComponent(book.id)}`;
 const path = `/api/admin/tts/books/${encodeURIComponent(book.id)}/audio`;
 function clip(position: number, ready = true): ChapterClip {
@@ -31,7 +32,7 @@ function fixture() {
   const role = { character_id: 'role-a', name: '甲', voice_id: 'v1', actual_voice_ids: ['v1'] };
   const media: ChapterMedia = {
     ...page().chapters[1]!, book_id: book.id, content_version: 1, cast_revision_id: 'cast', manifest_id: 'manifest',
-    media_revision: 'first', can_delete: true, clips: [clip(0), clip(1, false), clip(2)],
+    media_revision: 'a'.repeat(64), can_delete: true, clips: [clip(0), clip(1, false), clip(2)],
     analysis: { ready: true, lines: [
       { ...clip(0), expression: { delivery: 'whisper' } }, { ...clip(1), expression: null, character_id: null },
       { ...clip(2), expression: { emotion: 'angry' } },
@@ -40,7 +41,8 @@ function fixture() {
   const list = vi.fn(async (_id: string, query?: ChapterQuery) => page(query));
   const detail = vi.fn(async (_id: string, ordinal: number) => ({ ...media, chapter_ordinal: ordinal, title: `标题${ordinal}` }));
   const getClip = vi.fn(async (_id: string, _ordinal: number, _clip: ChapterClip, _signal?: AbortSignal) => new Blob(['test']));
-  const remove = vi.fn(async () => { media.clips = []; media.can_delete = false; media.status = 'reclaimed'; });
+  const receipt = { chapter_ordinal: 2, status: 'reclaimed' as const, removed_segments: 4, reclaimed_bytes: 1024 };
+  const remove = vi.fn(async () => { media.clips = []; media.can_delete = false; media.status = 'reclaimed'; return receipt; });
   const task = vi.fn<PrivateBookshelfApi['getChapterReprocess']>(async () => null);
   const preview = vi.fn(async () => ({ chapters: [{ ordinal: 2, ai_chars: 0, chars: 10, conflict: false }], missing: [], unknown_usage: false }));
   const inventory = vi.fn<PrivateBookshelfApi['getAnalysisInventory']>(async () => ({ active: false, current: [], ready: [], audio: [], analysis: [] }));
@@ -100,7 +102,7 @@ test('switching chapters crosses a desktop page boundary, keeps the tab and remo
   expect(link('断句与纠音')).toBe(`${root}/chapters/51/corrections`);
   fireEvent.click(button('上一页'));
   await screen.findByText('请选择章节');
-  expect(screen.queryByRole('button', { name: '重新分析' })).toBeNull();
+  expect(screen.queryByRole('button', { name: '重新分析本章' })).toBeNull();
 });
 
 test('duplicate search hits resolve their actual neighbours and retain the filter across a full-book visit', async () => {
@@ -120,7 +122,11 @@ test('duplicate search hits resolve their actual neighbours and retain the filte
 
 test('focuses the listening position without opening an old chapter and separates missing analysis from missing audio', async () => {
   const { api, detail, list, inventory } = fixture();
-  inventory.mockResolvedValue({ active: true, current: [147], ready: [147], audio: [], analysis: [] });
+  inventory.mockResolvedValue({ active: true, current: [147, 191], ready: [147], audio: [], analysis: [] });
+  const adminTaskBooks = vi.fn().mockResolvedValueOnce({ books: [] }).mockResolvedValue({
+    books: [{ book_id: book.id, content_version: 1, replenishment: { focus_ordinal: 191 } }],
+  });
+  api.adminTaskBooks = adminTaskBooks;
   list.mockImplementation(async (_id, query) => {
     const result = page(query);
     for (const row of result.chapters) row.status = 'empty';
@@ -136,31 +142,97 @@ test('focuses the listening position without opening an old chapter and separate
   fireEvent.click(button('下一页'));
   await screen.findByText('标题151');
   expect(screen.queryByText('标题147')).toBeNull();
+  fireEvent.change(screen.getByLabelText('筛选状态'), { target: { value: 'failed' } });
+  await screen.findByText('标题1500');
+  fireEvent.click(button('定位最近收听'));
+  expect((await screen.findByRole('link', { name: '标题191 待分析' })).getAttribute('aria-current')).toBe('true');
+  expect(adminTaskBooks).toHaveBeenLastCalledWith({ book_id: book.id });
+  expect(screen.getByLabelText('筛选状态')).toHaveProperty('value', '');
   expect(detail).not.toHaveBeenCalled();
 });
 
 test('mobile directory virtualizes, loads near the end and restores the selected row on return', async () => {
-  const original = window.matchMedia('');
-  vi.spyOn(window, 'matchMedia').mockReturnValue({ ...original, matches: true });
+  const { main, scroll } = bookViewport();
   const { api, list, detail } = fixture();
-  const view = render(<AdminChapters api={api} book={book} />);
+  const view = render(<AdminChapters api={api} book={book} />, { baseElement: main });
   await screen.findByText('标题1');
   expect(screen.queryByText('下一页')).toBeNull();
   expect(detail).not.toHaveBeenCalled();
-  const viewport = screen.getByRole('list').firstElementChild!;
-  Object.defineProperties(viewport, { scrollHeight: { value: 2000 * 62 }, clientHeight: { value: 360 } });
-  fireEvent.scroll(viewport, { target: { scrollTop: 25 * 62 } });
+  expect(screen.getByRole('list').closest('[data-managed-scroll="true"]')).toBeTruthy();
+  scroll(25 * 62);
   await waitFor(() => expect(list.mock.calls.some(([, query]) => query?.page === 2)).toBe(true));
-  fireEvent.scroll(viewport, { target: { scrollTop: 32 * 62 } });
+  scroll(32 * 62 + 9);
   await screen.findByText('标题33');
   expect(screen.getAllByRole('listitem').length).toBeLessThan(24);
   view.rerender(<AdminChapters api={api} book={book} ordinal={33} tab='analysis' />);
   await screen.findByRole('heading', { name: '标题33' });
+  const tabs = within(screen.getByRole('navigation', { name: '章节内容' }));
+  expect(tabs.getAllByRole('link').map((link) => link.textContent)).toEqual(['音频', '分析', '角色']);
+  expect(tabs.getByRole('link', { name: '分析' }).getAttribute('aria-current')).toBe('page');
+  expect(screen.queryByRole('list', { name: '章节' })).toBeNull();
   expect(link('章节列表')).toBe(`${root}/chapters`);
+  expect(main.querySelector('[data-managed-scroll="true"]')).toBeNull();
+  main.scrollTop = 0;
   view.rerender(<AdminChapters api={api} book={book} />);
+  expect(main.scrollTop).toBe(180 + 32 * 62 + 9);
+  fireEvent.scroll(main);
   const row = await screen.findByText('标题33');
   expect(row.closest('a')?.getAttribute('aria-current')).toBe('true');
-  expect(screen.getByRole('list').firstElementChild?.scrollTop).toBe(32 * 62);
+});
+
+test('mobile locates a distant chapter without scanning and keeps a new filter when an older lookup finishes', async () => {
+  const { main, scroll } = bookViewport(412);
+  const { api, list } = fixture();
+  const recent = { books: [{ book_id: book.id, content_version: 1, replenishment: { focus_ordinal: 1696 } }] };
+  const pending = Promise.withResolvers<typeof recent>();
+  api.adminTaskBooks = vi.fn().mockResolvedValueOnce({ books: [] }).mockResolvedValueOnce(recent).mockReturnValue(pending.promise);
+  render(<AdminChapters api={api} book={book} />, { baseElement: main });
+  await screen.findByText('标题1');
+  main.scrollTop = 17;
+  fireEvent.click(button('定位最近收听'));
+  fireEvent.scroll(main);
+  await waitFor(() => expect(main.scrollTop).toBe(412 + 1693 * 62));
+  fireEvent.scroll(main);
+  expect((await screen.findByText('标题1696')).closest('a')?.getAttribute('aria-current')).toBe('true');
+  expect(list.mock.calls.map(([, query]) => query?.page)).toEqual([1, 53, 54]);
+  scroll(1994 * 62);
+  expect(await screen.findByText('标题2000')).toBeTruthy();
+  scroll(-165);
+  fireEvent.click(button('定位最近收听'));
+  fireEvent.change(screen.getByLabelText('筛选状态'), { target: { value: 'failed' } });
+  await screen.findByText('标题1500');
+  await act(async () => pending.resolve(recent));
+  expect(screen.getByLabelText('筛选状态')).toHaveProperty('value', 'failed');
+  expect(screen.queryByText('标题1696')).toBeNull();
+});
+
+test('a delayed mobile grid restores the clicked row independently of a filtered directory', async () => {
+  const { main, scroll } = bookViewport(730);
+  const { api } = fixture();
+  const snapshot = { books: [{ book_id: book.id, content_version: 1, replenishment: { state: 'none' },
+    chapters: Array.from({ length: 2000 }, (_, i) => ({ ordinal: i + 1, title: `网格${i + 1}`, state: 'empty' })) }] };
+  const delayed = Promise.withResolvers<typeof snapshot>();
+  api.adminTaskBooks = vi.fn().mockResolvedValueOnce(snapshot).mockReturnValue(delayed.promise);
+  const view = render(<AdminChapters api={api} book={book} />, { baseElement: main });
+  fireEvent.change(screen.getByLabelText('查找章节'), { target: { value: '标题1500' } });
+  await screen.findByText('标题1500');
+  fireEvent.click(button('任务与库存总览'));
+  await screen.findByText('网格1');
+  scroll(412 * 66 + 9);
+  fireEvent.click(button('网格1241 · 未开始'));
+  view.rerender(<AdminChapters api={api} book={book} ordinal={1241} />);
+  await screen.findByRole('heading', { name: '标题1241' });
+  main.scrollTop = 0;
+  view.rerender(<AdminChapters api={api} book={book} />);
+  await screen.findByText('标题1500');
+  expect(button('任务与库存总览')).toHaveProperty('ariaExpanded', 'true');
+  await act(async () => delayed.resolve(snapshot));
+  expect(main.scrollTop).toBe(730 + 412 * 66 + 9);
+  fireEvent.scroll(main);
+  expect(button('网格1241 · 未开始')).toBeTruthy();
+  fireEvent.click(button('任务与库存总览'));
+  expect(screen.getByLabelText('查找章节')).toHaveProperty('value', '标题1500');
+  expect(screen.queryByText('网格1241')).toBeNull();
 });
 
 test('renders every utterance, links corrections, and passes only distinct speaker IDs to the shared cast', async () => {
@@ -210,7 +282,7 @@ test('a heading alone never becomes narration, and unanalysed chapters link to a
   await screen.findByText('请先分析本章，确定人物和对白。');
   expect(link('查看分析')).toBe(`${root}/chapters/3/analysis`);
   view.rerender(<AdminChapters api={api} book={book} ordinal={3} tab='analysis' />);
-  expect(await screen.findByRole('button', { name: '分析章节' })).toBeTruthy();
+  expect(await screen.findByRole('button', { name: '分析本章' })).toBeTruthy();
   expect(getClip).not.toHaveBeenCalled();
   expect(preview).not.toHaveBeenCalled();
 });
@@ -303,7 +375,7 @@ test('a downward drag dismisses the sheet without deleting or starting a job', a
   vi.spyOn(window, 'matchMedia').mockReturnValue({ ...window.matchMedia(''), matches: true });
   render(<AdminChapters api={api} book={book} ordinal={2} />);
   fireEvent.click(await screen.findByRole('button', { name: '删除本章音频' }));
-  await screen.findByText('仅删除这一章的录音');
+  await screen.findByText(/将删除本章全部录音/);
   dragHandle(-60);
   dragHandle(44);
   expect(button('确认删除音频')).toBeTruthy();
@@ -315,7 +387,7 @@ test('a downward drag dismisses the sheet without deleting or starting a job', a
 
 test('an in-flight deletion ignores repeated confirmation and sheet dismissal', async () => {
   const { api, remove } = fixture();
-  const pending = Promise.withResolvers<void>();
+  const pending = Promise.withResolvers<Awaited<ReturnType<typeof remove>>>();
   remove.mockImplementationOnce(() => pending.promise);
   render(<AdminChapters api={api} book={book} ordinal={2} />);
   fireEvent.click(await screen.findByRole('button', { name: '删除本章音频' }));
@@ -324,9 +396,10 @@ test('an in-flight deletion ignores repeated confirmation and sheet dismissal', 
   fireEvent.click(confirm);
   dragHandle(60);
   expect(button('关闭')).toHaveProperty('disabled', true);
-  expect(remove).toHaveBeenCalledTimes(1);
-  await act(async () => pending.resolve());
+  await waitFor(() => expect(remove).toHaveBeenCalledTimes(1));
+  await act(async () => pending.resolve({ chapter_ordinal: 2, status: 'reclaimed', removed_segments: 4, reclaimed_bytes: 0 }));
   expect(screen.queryByRole('dialog')).toBeNull();
+  expect(await screen.findByText(/实际释放 0 B/)).toBeTruthy();
 });
 
 test('deletion requires confirmation, submits the shown revision once and reloads on conflict', async () => {
@@ -338,12 +411,116 @@ test('deletion requires confirmation, submits the shown revision once and reload
   expect(remove).not.toHaveBeenCalled();
   fireEvent.click(dialog.getByRole('button', { name: '确认删除音频' }));
   await screen.findByText(/本章正在播放或处理中/);
-  expect(remove).toHaveBeenCalledExactlyOnceWith(book.id, 2, 'first');
-  expect(detail).toHaveBeenCalledTimes(2);
+  expect(remove).toHaveBeenCalledExactlyOnceWith(book.id, 2, 'a'.repeat(64));
+  expect(detail).toHaveBeenCalledTimes(3);
   fireEvent.click(button('删除本章音频'));
   fireEvent.click(await screen.findByRole('button', { name: '确认删除音频' }));
   await screen.findByText(/本章录音已回收/);
   expect(screen.queryByText('播放音频')).toBeNull();
+});
+
+test('separates playable duration from the deletion of all retained recordings and reports actual release', async () => {
+  const { api, remove } = fixture();
+  render(<AdminChapters api={api} book={book} ordinal={2} />);
+  fireEvent.click(await screen.findByRole('button', { name: '删除本章音频' }));
+  const dialog = await screen.findByRole('dialog');
+  expect(dialog.textContent).toMatch(/测试书.*标题2/);
+  expect(dialog.textContent).toMatch(/部分可播.*2 段.*0:40/);
+  expect(dialog.textContent).toMatch(/全部录音.*保留.*同一位置/);
+  expect(dialog.textContent).toMatch(/无法直接撤销.*重新合成/);
+  fireEvent.click(button('确认删除音频'));
+  const result = await screen.findByText(/4 条.*实际释放 1 KiB/);
+  await waitFor(() => expect(document.activeElement).toBe(result));
+  expect(remove).toHaveBeenCalledExactlyOnceWith(book.id, 2, 'a'.repeat(64));
+});
+
+test.each([
+  ['retained', /没有可播片段.*旧录音/], ['missing', /文件已不可用/], ['version', /正文信息不一致/],
+  ['revision', /核对信息不完整/], ['legacy', /缺少与正文绑定的录音清单/],
+] as const)('explains unverifiable removal and offers a read-only path without a refresh loop (%s)', async (cause, reason) => {
+  const { api, media, remove, detail } = fixture();
+  if (cause === 'retained' || cause === 'missing') Object.assign(media, { clips: [], segments: 0, status: 'empty' });
+  if (cause === 'version') media.content_version++;
+  if (cause === 'revision') media.media_revision = 'not-a-revision';
+  if (cause === 'legacy' || cause === 'retained') media.manifest_id = null;
+  render(<AdminChapters api={api} book={book} ordinal={2} />);
+  const warning = await screen.findByRole('alert');
+  expect(warning.textContent).toMatch(reason);
+  expect(within(warning).getByRole('link')).toHaveProperty('hash', cause === 'version' ? '#books' : '#storage');
+  expect(screen.queryByText(/刷新核对|本章还没有录音/)).toBeNull();
+  expect(button('删除本章音频')).toHaveProperty('disabled', true);
+  fireEvent.click(button('删除本章音频'));
+  expect(screen.queryByRole('dialog')).toBeNull();
+  expect(detail).toHaveBeenCalledTimes(1);
+  expect(remove).not.toHaveBeenCalled();
+  expect(api.startChapterReprocess).not.toHaveBeenCalled();
+});
+
+test('legacy audio can be inspected without presenting current text as the original transcript', async () => {
+  const { api, media, getClip, remove } = fixture();
+  media.manifest_id = null;
+  const audio = document.createElement('audio');
+  vi.stubGlobal('Audio', vi.fn(function () { return audio; }));
+  vi.stubGlobal('URL', class extends URL {
+    static override createObjectURL = () => 'blob:legacy';
+    static override revokeObjectURL = vi.fn();
+  });
+  render(<AdminChapters api={api} book={book} ordinal={2} />);
+  fireEvent.click(await screen.findByRole('button', { name: '播放音频' }));
+  await waitFor(() => expect(getClip).toHaveBeenCalledOnce());
+  expect(screen.queryByText('台词0')).toBeNull();
+  expect(screen.queryByText('暂停后可删除本章音频')).toBeNull();
+  fireEvent.click(button('暂停'));
+  expect(button('删除本章音频')).toHaveProperty('disabled', true);
+  fireEvent.click(button('录音详情'));
+  expect((await screen.findByRole('dialog')).textContent).toContain('录音原章名无法核实');
+  expect(remove).not.toHaveBeenCalled();
+});
+
+test('rechecks the chapter even when a manual replacement keeps the same media revision', async () => {
+  const { api, media, detail, remove } = fixture();
+  render(<AdminChapters api={api} book={book} ordinal={2} />);
+  fireEvent.click(await screen.findByRole('button', { name: '删除本章音频' }));
+  detail.mockResolvedValue({ ...media, title: '新首章', clips: [], segments: 0 });
+  fireEvent.click(button('确认删除音频'));
+  await screen.findByRole('heading', { name: '新首章' });
+  expect(screen.queryByRole('dialog')).toBeNull();
+  expect(remove).not.toHaveBeenCalled();
+});
+
+test('a failed preflight and navigation away during a preflight never dispatch DELETE', async () => {
+  const { api, detail, media, remove } = fixture();
+  const view = render(<AdminChapters api={api} book={book} ordinal={2} />);
+  fireEvent.click(await screen.findByRole('button', { name: '删除本章音频' }));
+  detail.mockRejectedValueOnce(new TypeError('offline'));
+  fireEvent.click(button('确认删除音频'));
+  await screen.findByText(/未提交删除/);
+  expect(remove).not.toHaveBeenCalled();
+  await waitFor(() => expect(button('删除本章音频')).toHaveProperty('disabled', false));
+  fireEvent.click(button('删除本章音频'));
+  const delayed = Promise.withResolvers<ChapterMedia>();
+  detail.mockImplementationOnce(() => delayed.promise);
+  fireEvent.click(button('确认删除音频'));
+  view.unmount();
+  await act(async () => delayed.resolve(media));
+  expect(remove).not.toHaveBeenCalled();
+});
+
+test.each([409, 503])('refreshes the shown range after DELETE %i without resending the write', async (status) => {
+  const { api, media, detail, remove } = fixture();
+  remove.mockImplementationOnce(async () => {
+    media.media_revision = 'b'.repeat(64);
+    media.clips = [clip(0)];
+    media.segments = 1;
+    throw new ApiError(status, '', status === 409 ? 'media_changed' : 'timeout');
+  });
+  render(<AdminChapters api={api} book={book} ordinal={2} />);
+  fireEvent.click(await screen.findByRole('button', { name: '删除本章音频' }));
+  fireEvent.click(button('确认删除音频'));
+  await screen.findByText(status === 409 ? /录音已变化/ : /删除结果未知/);
+  await screen.findByText(/部分可播.*1 段.*0:20/);
+  expect(detail).toHaveBeenCalledTimes(3);
+  expect(remove).toHaveBeenCalledTimes(1);
 });
 
 test('shows pending analysis and opens differential update for the selected chapter without starting a job', async () => {
@@ -396,6 +573,11 @@ test('task details are scoped to the chapter and link to its actual audio job', 
   expect(entry.getAttribute('href')).toBe(`${root}/chapters/2/task`);
   fireEvent.click(entry);
   await waitFor(() => expect(window.location.hash).toBe(`${root}/chapters/2/task`));
+  view.rerender(<AdminChapters api={api} book={book} ordinal={2} tab='task' />);
+  const panel = within(screen.getByRole('region', { name: '任务详情' }));
+  expect(panel.getByRole('link', { name: '查看音频任务' })).toHaveProperty('hash', '#audio-jobs/book%2F%E4%B8%80/audio%2Fjob');
+  expect(panel.getByRole('link', { name: '返回章节' })).toHaveProperty('hash', `${root}/chapters/2/analysis`);
+  expect(screen.queryByRole('navigation', { name: '章节内容' })).toBeNull();
   view.rerender(<AdminChapters api={api} book={book} ordinal={1} tab='roles' />);
   await screen.findByRole('heading', { name: '标题1' });
   expect(screen.queryByText(/等待中/)).toBeNull();

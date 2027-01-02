@@ -55,7 +55,7 @@ function subscribeCover(loader: ShelfCoverLoader, bookId: string) {
   };
 }
 
-export function ShelfBookCover({ bookId, title, loadCover }: { bookId: string; title?: string; loadCover?: ShelfCoverLoader }) {
+export function ShelfBookCover({ bookId, title, loadCover, naturalRatio }: { bookId: string; title?: string; loadCover?: ShelfCoverLoader; naturalRatio?: boolean }) {
   const placeholder = useRef<HTMLSpanElement>(null);
   const request = useMemo(() => ({ bookId, loadCover }), [bookId, loadCover]);
   const [loaded, setLoaded] = useState<{ request: typeof request; url: string; release: () => void }>();
@@ -109,7 +109,9 @@ export function ShelfBookCover({ bookId, title, loadCover }: { bookId: string; t
       {image ? (
         // The authenticated object URL is already local to this browser.
         // eslint-disable-next-line @next/next/no-img-element
-        <img src={image.url} alt='' decoding='async' onError={() => {
+        <img src={image.url} alt='' decoding='async' onLoad={naturalRatio ? ({ currentTarget }) => {
+          placeholder.current?.style.setProperty('--cover-ratio', String(currentTarget.naturalWidth / currentTarget.naturalHeight));
+        } : undefined} onError={() => {
           image.release();
           setLoaded((current) => current === image ? undefined : current);
         }} />

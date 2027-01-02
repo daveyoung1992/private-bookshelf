@@ -1,6 +1,7 @@
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, expect, test, vi } from 'vitest';
 import { AdminChapterGrid } from '@/components/privateBookshelf/AdminChapterGrid';
+import { bookViewport } from '@/__tests__/components/adminBookViewport';
 import type { ChapterGridCell } from '@/services/privateBookshelf/adminTasks';
 
 const bookId = '书/甲 &乙';
@@ -27,7 +28,7 @@ test('uses the server state, complete titles and independent badges, without exp
   render(<AdminChapterGrid bookId={bookId} chapters={chapters} mobile={false} />);
   const legend = within(screen.getByRole('group', { name: '状态图例' }));
   const labels = ['需处理', '音频处理中', '分析中', '可播放', '待合成', '已回收', '未开始'];
-  for (const text of [...labels, '排队中']) expect(legend.getByText(text)).toBeTruthy();
+  for (const text of [...labels, '排队中', '已暂停', '待确认']) expect(legend.getByText(text)).toBeTruthy();
   const buttons = screen.getAllByRole('button');
   expect(buttons).toHaveLength(7);
   buttons.forEach((button, i) => {
@@ -36,6 +37,7 @@ test('uses the server state, complete titles and independent badges, without exp
     expect(button.title).toContain(labels[i]);
     expect(button.getAttribute('aria-label')).toBe(button.title);
     expect(`${button.textContent} ${button.title}`).not.toMatch(/\d|private/);
+    expect(within(button).getByText(chapter.audio_partial ? '部分可播' : labels[i]!)).toBeTruthy();
     expect(getComputedStyle(within(button).getByText(chapter.title)).textOverflow).toBe('ellipsis');
   });
   expect(buttons[1]!.title).toContain('排队中');
@@ -54,15 +56,21 @@ test('uses the server state, complete titles and independent badges, without exp
 
 test.each([true, false])('virtualizes 2000 chapters through the final row (mobile=%s)', (mobile) => {
   const chapters = Array.from({ length: 2000 }, (_, i) => cell(i + 1, 'empty', `标题${i + 1}`));
-  render(<AdminChapterGrid bookId={bookId} chapters={chapters} mobile={mobile} />);
+  const { main, scroll } = bookViewport();
+  render(<AdminChapterGrid bookId={bookId} chapters={chapters} mobile={mobile} />, { baseElement: main });
   expect(screen.getAllByRole('button').length).toBeLessThan(100);
   expect(screen.getByText('标题1')).toBeTruthy();
   expect(screen.queryByText('标题2000')).toBeNull();
   const viewport = screen.getByRole('region', { name: '章节状态' }).lastElementChild as HTMLElement;
-  const scrollHeight = parseInt((viewport.firstElementChild as HTMLElement).style.height);
-  const clientHeight = parseInt(viewport.style.height);
-  Object.defineProperties(viewport, { scrollHeight: { value: scrollHeight }, clientHeight: { value: clientHeight } });
-  fireEvent.scroll(viewport, { target: { scrollTop: scrollHeight - clientHeight } });
+  if (mobile) {
+    expect(viewport.firstElementChild).toHaveProperty('style.height', `${Math.ceil(2000 / 3) * 66}px`);
+    scroll(Math.ceil(2000 / 3) * 66 - main.clientHeight);
+  } else {
+    const scrollHeight = parseInt((viewport.firstElementChild as HTMLElement).style.height);
+    const clientHeight = parseInt(viewport.style.height);
+    Object.defineProperties(viewport, { scrollHeight: { value: scrollHeight }, clientHeight: { value: clientHeight } });
+    fireEvent.scroll(viewport, { target: { scrollTop: scrollHeight - clientHeight } });
+  }
   expect(screen.queryByText('标题1')).toBeNull();
   expect(screen.getAllByRole('button').length).toBeLessThan(100);
   fireEvent.click(screen.getByRole('button', { name: /标题2000/ }));

@@ -1,17 +1,14 @@
 import { Button } from '@headlessui/react';
 import { ArrowRight, Pause, Play } from 'lucide-react';
-import { useCallback, useEffect } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef } from 'react';
 import type { AdminBook, PrivateBookshelfApi } from '@/services/privateBookshelf';
 import type { ActiveTaskSummary, AdminBookReplenishment } from '@/services/privateBookshelf/adminTasks';
 import { useAiMutation, useAiRead } from './AdminAiState';
-import { AudioFeedback, chapterHref, taskHref, taskReason, TaskRetryTime, tasksHref } from './AdminAudioUi';
+import { AudioFeedback, chapterHref, taskHref, taskKinds, taskReason, TaskRetryTime, tasksHref } from './AdminAudioUi';
+import { openTaskForm, restoreTaskTrigger, taskOrigin } from './AdminTaskCreation';
 import { AdminChapterGrid } from './AdminChapterGrid';
 import { AdminStatus } from './AdminUi';
 
-const kinds = {
-  replenishment: '自动补货', targeted: '范围补齐', regeneration: '角色重录', plan_diff: '章节音频更新',
-  chapter_reprocess: '章节音频更新', analysis: '人物分析', reading_analysis: '朗读分析',
-} satisfies Record<ActiveTaskSummary['kind'], string>;
 const statuses = {
   queued: '排队中', waiting: '等待中', running: '进行中', paused: '已暂停', awaiting_confirmation: '待确认',
 } satisfies Record<ActiveTaskSummary['status'], string>;
@@ -38,6 +35,15 @@ export function AdminBookOverview({ api, book, mobile }: Props) {
     document.addEventListener('visibilitychange', resume);
     return () => document.removeEventListener('visibilitychange', resume);
   }, [refresh]);
+
+  const fill = useRef<HTMLAnchorElement>(null);
+  useLayoutEffect(() => {
+    const origin = taskOrigin(api);
+    const link = fill.current;
+    if (!link || origin?.trigger !== 'overview' || origin.form !== taskHref('fill', book.id)) return;
+    const frame = requestAnimationFrame(() => restoreTaskTrigger(link, origin.offset));
+    return () => cancelAnimationFrame(frame);
+  }, [api, book.id, data?.enabled, mobile]);
 
   const stock = data?.replenishment;
   const tasks = data?.active_tasks ?? [];
@@ -71,6 +77,11 @@ export function AdminBookOverview({ api, book, mobile }: Props) {
     {error && <Button className='pbs-admin-button' onClick={() => void refresh()}>重新读取</Button>}
     {!data && !mobile && <p className='pbs-admin-caption'>请选择章节</p>}
     {data === null && !error && <p className='pbs-admin-caption'>暂无本书当前版本的任务与库存信息。</p>}
+    {enabled && <div className='pbs-admin-actions'>
+      <a className='pbs-admin-button primary' ref={fill} href={taskHref('fill', book.id)}
+        onClick={event => openTaskForm(event, api, 'overview')}>{taskKinds.targeted}</a>
+      <small>手动选择章节，只补缺失录音。</small>
+    </div>}
     {stock && <>
       <dl className='pbs-admin-inset pbs-ch-stock'>
         <div><dt>最近收听</dt><dd>{stock.focus_ordinal == null ? '尚无收听记录' : chapterLink(stock.focus_ordinal)}</dd></div>
@@ -83,10 +94,10 @@ export function AdminBookOverview({ api, book, mobile }: Props) {
           <AdminStatus active={!!enabled && (stock.state === 'running' || stock.state === 'satisfied')}
             warning={!!enabled && stock.state === 'failed'}>{state}</AdminStatus>
         </div>
-        {enabled && <a className='pbs-admin-button' href={taskHref('fill', book.id)}>范围补齐</a>}
         <Button className='pbs-admin-button' disabled={!enabled || stock.paused == null || loading || mutation.busy || !!error}
           onClick={toggle}>{stock.paused ? <Play size={14} /> : <Pause size={14} />}{stock.paused ? '恢复库存' : '暂停库存'}</Button>
       </div>
+      <p className='pbs-admin-caption'>自动补货会随收听位置向后准备音频。</p>
       {pending && <p className='pbs-admin-caption'>暂无补货任务{stock.next_ordinal != null && <> · 待补章节 {chapterLink(stock.next_ordinal)}</>}</p>}
       {enabled && stock.state === 'failed' && <a href={tasksHref({ view: 'history', book: book.id, category: 'audio', status: 'failed' })}>查看音频任务失败记录</a>}
       {enabled && !reasonShownInTask && stockReason && <p className='pbs-admin-caption'>{stockReason}</p>}
@@ -99,7 +110,7 @@ export function AdminBookOverview({ api, book, mobile }: Props) {
           const chapter = confirm && chapters.find((cell) => cell.awaiting_confirmation && cell.task_ids.includes(id));
           return <article key={id}>
             <div className='pbs-admin-actions'>
-              <strong>{kinds[kind]}</strong>
+              <strong>{taskKinds[kind]}</strong>
               <AdminStatus active={status === 'running'} warning={confirm}>{statuses[status]}</AdminStatus>
               <span>{range_label}</span>
               {confirm && <a href={chapter ? chapterHref(book.id, chapter.ordinal, 'audio') : allTasks}>前往确认</a>}

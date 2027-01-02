@@ -35,7 +35,7 @@ vi.mock('@/store/sidebarStore', () => ({ useSidebarStore: () => ({}) }));
 vi.mock('@/store/bookDataStore', () => ({ useBookDataStore: () => ({ getConfig: () => null, getBookData: () => null }) }));
 vi.mock('@/store/deviceStore', () => ({ useDeviceControlStore: () => ({}) }));
 vi.mock('@/store/themeStore', () => ({ useThemeStore: () => ({}) }));
-vi.mock('@/store/settingsStore', () => ({ useSettingsStore: { getState: () => mocks.settings } }));
+vi.mock('@/store/settingsStore', () => ({ useSettingsStore: Object.assign(() => false, { getState: () => mocks.settings }) }));
 vi.mock('@/store/readerProgressStore', () => ({ useBookProgress: () => null }));
 vi.mock('@/hooks/useTranslation', () => ({ useTranslation: () => (text: string) => text }));
 vi.mock('@/app/reader/hooks/useSpatialNavigation', () => ({ useSpatialNavigation: () => {} }));

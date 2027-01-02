@@ -168,6 +168,7 @@ test('reviews mixed files independently and confirms only selected edits, keepin
       if (filename === '损坏.pdf') return response({ code: 'DOCUMENT_CONVERSION_FAILED' }, 422);
       return response({ import: preview(filename) });
     }
+    if (url.pathname === '/api/admin/imports/text' && (init.method ?? 'GET') === 'GET') return response({ import: preview('长篇.TXT', 2) });
     if (url.searchParams.has('chapter')) return response({ import: preview('图文.DOCX', 2) });
     const body = JSON.parse(String(init.body));
     calls.push([url.pathname, body]);
@@ -215,6 +216,10 @@ test('reviews mixed files independently and confirms only selected edits, keepin
   expect(txt.getByRole('alert').textContent).toContain('已更新');
   expect(txt.getByLabelText<HTMLInputElement>('导入书名').value).toBe(' 远行 ');
   expect(row('稍后.md').getByLabelText('导入书名')).toBeTruthy();
+  expect(txt.queryByRole('button', { name: '确认入库' })).toBeNull();
+  fireEvent.click(txt.getByRole('button', { name: '核对原预览' }));
+  await txt.findByText(/已核对原预览/);
+  expect(calls).toHaveLength(2);
   fireEvent.click(txt.getByRole('button', { name: '确认入库' }));
   await txt.findByRole('link', { name: '已入库 · 远行' });
   expect(calls[2]).toEqual(calls[0]);

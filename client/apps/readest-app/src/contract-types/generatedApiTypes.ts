@@ -1688,7 +1688,7 @@ export interface paths {
         put?: never;
         /**
          * 預覽音色設定變更的影響
-         * @description 需 admin 角色。以同一 SQLite 讀取快照試算停用帳戶、音色可見性或群組變更與刪除對候選、讀者目錄及已發布和草稿配音綁定的影響，不寫入設定、不派發合成。
+         * @description 需 admin 角色。以同一 SQLite 讀取快照試算停用帳戶、音色可見性或群組變更（含 same_voice）與刪除對候選、讀者目錄及已發布和草稿配音綁定的影響，不寫入設定、不派發合成。
          */
         post: operations["postAdminTtsImpact"];
         delete?: never;
@@ -2370,7 +2370,7 @@ export interface paths {
         /**
          * 預覽或確認章節重處理
          * @description 只有 confirm 嚴格等於布林 true 才啟動。預覽按管理員、書籍與選取條件保留 15 分鐘。
-         *     確認須沿用同一選取條件，所有章節都須已有分析，涉及錄音時還須有已發布的配音。相同條件可接續符合重試資格的失敗任務。
+         *     確認須沿用同一選取條件。analysis 僅供預覽，純分析請用 POST /api/admin/ai/jobs 建立任務。audio 要求已有分析和已發布的配音，update 可先分析缺少結果的章節。相同條件可接續符合重試資格的失敗任務。
          */
         post: operations["postAdminBooksByBookIdReprocess"];
         delete?: never;
@@ -2931,7 +2931,9 @@ export interface paths {
         put?: never;
         /**
          * 啟動指定書籍的人物分析任務
-         * @description 任務固定書籍的目前內容版本，按章持久化結果。若已有同版本活動任務可直接回傳該任務；未完成的自動庫存分析亦可轉為手動全書分析。
+         * @description 管理端提交 target、mode 和 request_id。target 必須包含書籍、章節列表的正文核對值及非空範圍，從 1 開始且含首尾章。全書亦須明確選擇。
+         *     missing 複用有效結果並補缺，rebuild 重新分析所選章節。各任務按去重後的目標獨立計數，允許範圍重疊。僅分析不要求更新音頻。
+         *     同一管理員核實同一請求時沿用原 request_id，不可用同一標識提交不同參數。保留頂層 book_id 及可選 analysis_base 的舊全書操作，禁止混傳或附加欄位。
          *     建立或取得任務後喚醒排程並審計，202 僅表示接受請求。實際模型由排程在分段呼叫時選擇，可能產生供應商費用。
          *     目前正文版本的有效分析完成全書所有章節時，服務端自動生成重要人物簡介與關係。漸進式分析同樣適用，無須手動發布。僅部分章節完成時即使任務為 ready 也不生成。簡介用量記為 character_brief。
          */
@@ -2952,7 +2954,7 @@ export interface paths {
         /**
          * 查詢人物分析任務狀態或結果
          * @description 省略 view 回完整任務、各章候選、合併候選及修訂歷史。view=status 回輕量狀態及結果版本令牌。
-         *     view=review 回供審閱的全書結果、已完成章節摘要與修訂元資料。view=page 回每頁最多 20 段對白、人物索引及一位人物詳情。
+         *     view=review 回供審閱的任務結果、已完成章節摘要與修訂元資料。view=page 回每頁最多 20 段對白、人物索引及一位人物詳情。
          *     審閱及分頁均使用最新修訂（若無則使用合併候選），可包含後續已完成章節。任務舊版本亦可查詢，job.current 表示是否仍符合書籍目前內容版本。
          */
         get: operations["getAdminAiJobsByJobId"];
@@ -2974,8 +2976,9 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * 暫停、恢復、取消或重試人物分析任務
-         * @description pause 可由 queued、running、waiting_quota 進入 paused。resume 可由 paused、waiting_quota 回 queued。
+         * 操作人物分析任務或核對衝突候選
+         * @description failed 且 error 為 revision_conflict 時須核對候選，禁止一般重試。adopt 採用本章候選，discard 放棄本章候選。均須明確確認並攜帶 review 返回的 resultId 與 revisionId。
+         *     pause 可由 queued、running、waiting_quota 進入 paused。resume 可由 paused、waiting_quota 回 queued。
          *     cancel 可由 queued、running、paused、waiting_quota、failed 進入 canceled。retry 可由 failed、waiting_quota 回 queued 並重置重試次數。
          *     已處於目標狀態時回傳原任務（resume/retry 仍先檢查版本與互斥任務）。暫停或取消會中止本程序中的活動呼叫，取消清除閱讀檢查點。成功時喚醒排程並審計。
          */
@@ -4175,7 +4178,7 @@ export interface components {
          * @description 經服務端允許清單淨化的錯誤原因，未知非空原因映射為 task_error
          * @enum {string}
          */
-        TaskReason: "book_not_found" | "book_changed" | "book_not_authorized" | "model_not_authorized" | "model_unavailable" | "configuration_changed" | "config_changed" | "account_disabled" | "model_disabled" | "external_transfer_denied" | "book_ai_disabled" | "not_configured" | "quota_exceeded" | "insufficient_quota" | "rate_limited" | "timeout" | "provider_unavailable" | "provider_error" | "invalid_response" | "invalid_output" | "invalid_credentials" | "auth" | "unsupported_model" | "network_error" | "invalid_request" | "unauthorized" | "quota" | "rate_limit" | "unavailable" | "chapter_too_large" | "regeneration_overlap" | "capacity" | "no_candidate" | "storage_full" | "storage_disabled" | "storage_incomplete" | "content_changed" | "analysis_changed" | "cast_changed" | "cast_superseded" | "cast_not_published" | "analysis_not_published" | "chapter_analysis_pending" | "chapter_cast_pending" | "chapter_not_found" | "layout_mismatch" | "unsplittable" | "plan_changed" | "diff_stale" | "dispatch_limit" | "invalid_input" | "inventory_obsolete" | "pronunciation_unsupported" | "speech_too_long" | "voice_pin_mismatch" | "voice_replacement_limit" | "voice_replacement_in_progress" | "voice_replacement_expired" | "voice_unavailable" | "voice_not_found" | "attempt_interrupted" | "admin_required" | "render_failed" | "task_error";
+        TaskReason: "revision_conflict" | "request_unknown" | "review_discarded" | "book_not_found" | "book_changed" | "book_not_authorized" | "model_not_authorized" | "model_unavailable" | "configuration_changed" | "config_changed" | "account_disabled" | "model_disabled" | "external_transfer_denied" | "book_ai_disabled" | "not_configured" | "quota_exceeded" | "insufficient_quota" | "rate_limited" | "timeout" | "provider_unavailable" | "provider_error" | "invalid_response" | "invalid_output" | "invalid_credentials" | "auth" | "unsupported_model" | "network_error" | "invalid_request" | "unauthorized" | "quota" | "rate_limit" | "unavailable" | "chapter_too_large" | "regeneration_overlap" | "capacity" | "no_candidate" | "storage_full" | "storage_disabled" | "storage_incomplete" | "content_changed" | "analysis_changed" | "cast_changed" | "cast_superseded" | "cast_not_published" | "analysis_not_published" | "chapter_analysis_pending" | "chapter_cast_pending" | "chapter_not_found" | "layout_mismatch" | "unsplittable" | "plan_changed" | "diff_stale" | "dispatch_limit" | "invalid_input" | "inventory_obsolete" | "pronunciation_unsupported" | "speech_too_long" | "voice_pin_mismatch" | "voice_replacement_limit" | "voice_replacement_in_progress" | "voice_replacement_expired" | "voice_unavailable" | "voice_not_found" | "attempt_interrupted" | "admin_required" | "render_failed" | "task_error";
         TaskProgress: {
             completed: number;
             total: number;
@@ -4837,6 +4840,8 @@ export interface components {
             enabled?: boolean;
             /** @description 列入讀者目錄 */
             listed?: boolean;
+            /** @description 群組成員是同一聲音的不同實例。啟用時可在這些實例間章內切換，manual 路由仍只使用指定成員。 */
+            same_voice?: boolean;
             routing?: components["schemas"]["Routing"];
             /** @description 成員順序有意義，voice_id 不可重複，須參照已配置音色（更新可保留原有失去配置的成員） */
             members?: components["schemas"]["GroupMemberInput"][];
@@ -5088,13 +5093,15 @@ export interface components {
             routing: components["schemas"]["Routing"];
             members: (components["schemas"]["GroupMemberInput"] & unknown)[];
             manual_voice_id: string | null;
+            /** @description 群組成員是同一聲音的不同實例。啟用時可在這些實例間章內切換，manual 路由仍只使用指定成員。 */
+            same_voice: boolean;
         };
         GroupPatch: components["schemas"]["GroupRoutingFields"] & {
             label?: components["schemas"]["NonemptyText"];
             language?: components["schemas"]["NonemptyText"];
             gender?: components["schemas"]["Gender"];
         };
-        /** @description enabled/listed 預設 true，routing 預設 smart，members 預設空陣列，manual_voice_id 預設 null */
+        /** @description enabled/listed 預設 true，routing 預設 smart，members 預設空陣列，manual_voice_id 預設 null，same_voice 預設 false */
         CreateGroupInput: components["schemas"]["GroupPatch"] & unknown;
         /** @enum {string} */
         AttemptStatus: "pending" | "succeeded" | "rejected" | "uncertain";
@@ -5651,11 +5658,11 @@ export interface components {
             audio: components["schemas"]["Ordinals"];
             /** @description 分析目標，無排程視窗時取前四章或至書末 */
             analysis: components["schemas"]["Ordinals"];
-            /** @description 最新相符任務已有分析候選結果的章節，無任務時為空陣列 */
+            /** @description 目前正文已有有效分析結果的章節 */
             ready: components["schemas"]["Ordinals"];
         };
         /**
-         * @description update 重新分析並更新錄音，analysis 只更新分析，audio 使用現有分析更新錄音
+         * @description update 分析並更新錄音，analysis 僅預覽分析，audio 使用現有分析更新錄音
          * @enum {string}
          */
         ReprocessMode: "update" | "analysis" | "audio";
@@ -6156,6 +6163,10 @@ export interface components {
             /** @description 依帳戶 id 排序的有效外部帳戶授權 */
             allowed_account_ids: string[];
         };
+        AnalysisRanges: {
+            start: number;
+            end: number;
+        }[];
         Job: {
             /** Format: uuid */
             id: string;
@@ -6186,7 +6197,21 @@ export interface components {
             updatedAt: string;
             /** Format: date-time */
             finishedAt: string | null;
+            review?: {
+                ordinal: number;
+                resultId: number;
+                revisionId: string;
+            };
+            /** @description 按指定目標建立的任務，完成不代表全書已完成 */
+            targeted?: boolean;
+            /** @enum {string} */
+            mode?: "missing" | "rebuild";
+            ranges?: components["schemas"]["AnalysisRanges"];
+            /** @description 已完成章節中的複用數 */
+            reusedChapters?: number;
+            /** @description 此任務的目標章數 */
             totalChapters: number;
+            /** @description 含複用章節 */
             completedChapters: number;
             /** @description 任務的內容版本及雜湊是否仍符合書籍 */
             current: boolean;
@@ -7095,6 +7120,8 @@ export interface components {
             status: "empty" | "partial" | "complete" | "reclaimed" | "failed";
         };
         BookAudioPage: {
+            /** @description 全書分析確認用的正文核對值 */
+            analysis_base?: string;
             content_version: components["schemas"]["AudioPositiveSafeInteger"];
             /** @description 當前內容的已發布配音版本，無對應版本為 null */
             cast_revision_id: string | null;
@@ -7163,8 +7190,10 @@ export interface components {
             cast_revision_id: string | null;
             /** @description 當前錄音清單識別碼，舊式錄音或沒有清單時可為 null */
             manifest_id: string | null;
-            /** @description 當前內容版本的章節錄音及引用狀態摘要，供刪除時確認 */
+            /** @description 綁定正文、章節身分、標題及所有錄音引用的核對值，供刪除時確認 */
             media_revision: components["schemas"]["Sha256"];
+            /** @description 刪除涵蓋的全部錄音引用數，包含保留修訂，與當前可播片段數分開計算 */
+            deletion_references?: number;
             /** @description 存在錄音引用且當前無工作或收聽保護 */
             can_delete: boolean;
             clips: components["schemas"]["ChapterClip"][];
@@ -14505,15 +14534,24 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": {
+                    target: {
+                        book_id: string;
+                        analysis_base: string;
+                        ranges: components["schemas"]["AnalysisRanges"];
+                    };
+                    /** @enum {string} */
+                    mode: "missing" | "rebuild";
+                    /** Format: uuid */
+                    request_id: string;
+                } | {
                     book_id: string;
-                } & {
-                    [key: string]: unknown;
+                    analysis_base?: string;
                 };
             };
         };
         responses: {
             202: components["responses"]["JobAccepted"];
-            /** @description JSON 或 book_id 不合法（bad_request） */
+            /** @description 請求結構、範圍、模式或標識不合法，或混用全書與範圍欄位（bad_request） */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -14533,7 +14571,7 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
-            /** @description 同版本已有互斥活動任務（active_job_exists）、無章節（no_chapters）、尚未選定模型（not_configured）或模型不可用（model_unavailable） */
+            /** @description 正文已變更（book_changed）、請求標識衝突（request_conflict）、有互斥的朗讀任務（active_job_exists）、無章節（no_chapters）、尚未選定模型（not_configured）或模型不可用（model_unavailable） */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -14603,8 +14641,11 @@ export interface operations {
                 "application/json": {
                     /** @enum {string} */
                     action: "pause" | "resume" | "cancel" | "retry";
-                } & {
-                    [key: string]: unknown;
+                } | {
+                    /** @enum {string} */
+                    action: "adopt" | "discard";
+                    resultId: number;
+                    revisionId: string;
                 };
             };
         };
@@ -14622,7 +14663,7 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
-            /** @description 正文版本已變更（book_changed）、已有互斥活動任務（active_job_exists）或狀態不允許該操作（invalid_transition） */
+            /** @description 正文版本已變更（book_changed）、修訂已變更（revision_conflict）、已有互斥活動任務（active_job_exists）或狀態不允許該操作（invalid_transition） */
             409: {
                 headers: {
                     [name: string]: unknown;

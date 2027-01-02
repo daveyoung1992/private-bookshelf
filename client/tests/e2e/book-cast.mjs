@@ -134,7 +134,7 @@ try {
   const save = async (role, voice, group = false) => {
     await selectVoice(role, voice, group);
     const dialog = confirmation(role);
-    await dialog.getByRole('radio', { name: '只用于今后生成的录音' }).click();
+    await dialog.getByRole('radio', { name: '仅今后生效' }).click();
     await dialog.getByRole('button', { name: '保存配音，不重录', exact: true }).click();
     await admin.getByRole('status').filter({ hasText: `${role}的配音已保存。` }).waitFor();
     await roleRow(role).getByText(new RegExp(voice)).waitFor();
@@ -219,7 +219,10 @@ try {
   await save('小秋', '清亮女声');
 
   await admin.setViewportSize({ width: 390, height: 844 });
-  assert.ok(await castRow.getByRole('button', { name: '为林舟换声', exact: true }).evaluate((button) => button.offsetWidth >= 44));
+  await admin.waitForFunction(() => {
+    const button = document.querySelector('button[aria-label="为林舟换声"]');
+    return button instanceof HTMLElement && button.offsetWidth >= 44;
+  });
   const castSnapshot = () => db.prepare('SELECT * FROM book_cast_revisions ORDER BY id').all();
   const beforeCancel = castSnapshot();
   await selectVoice('小秋', '温和旁白');
@@ -286,7 +289,7 @@ try {
   await stock.getByRole('button', { name: '暂停库存', exact: true }).waitFor();
 
   // Explicitly stock the second chapter for the later handover and cache-reuse checks.
-  await stock.getByRole('link', { name: '范围补齐', exact: true }).click();
+  await stock.getByRole('link', { name: '补齐章节音频', exact: true }).click();
   assert.equal(await admin.getByRole('combobox', { name: '选择书籍', exact: true }).inputValue(), importedBook.id);
   await button('连续章节').click();
   await admin.getByRole('button', { name: /^选择起始章节/ }).click();
@@ -308,9 +311,9 @@ try {
   await admin.getByText('暂无进行中的任务。').waitFor();
   await admin.getByRole('tab', { name: '历史记录' }).click();
   const history = admin.getByRole('region', { name: '任务记录', exact: true });
-  const fillTask = history.getByRole('link').and(history.locator(`a[href$="/${encodeURIComponent(fillJob.id)}"]`));
+  const fillTask = history.getByRole('link').and(history.locator(`a[href^="#tasks/detail/${encodeURIComponent(`audio:${fillJob.id}`)}?"]`));
   await fillTask.click();
-  await admin.getByRole('heading', { name: '范围补齐', level: 1, exact: true }).waitFor();
+  await admin.getByRole('heading', { name: '补齐章节音频', level: 1, exact: true }).waitFor();
   await admin.getByRole('region', { name: '任务详情' }).getByText('已完成', { exact: true }).waitFor();
   await openStock();
   assert.deepEqual(calls.filter(({ path }) => path === '/backup/api/synthesis').map(({ text }) => text),

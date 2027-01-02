@@ -112,10 +112,10 @@ test('requires explicit same-voice confirmation without mislabelling segment cou
   render(<AdminCastRegeneration {...state} {...regenerationProps} currentLabel='小禾' nextLabel='小禾'
     voiceId={undefined} onFuture={undefined} onBack={undefined} />);
   const submit = await screen.findByRole('button', { name: '确认同音色重录 2 章' }) as HTMLButtonElement;
-  expect(submit.disabled).toBe(true);
-  expect(screen.queryByText(/3 个片段/)).toBeNull();
-  fireEvent.click(screen.getByRole('checkbox', { name: '我仍要用相同音色重新录制并消耗合成额度' }));
   expect(submit.disabled).toBe(false);
+  expect(screen.queryByText(/3 个片段/)).toBeNull();
+  expect(screen.queryByRole('checkbox')).toBeNull();
+  expect(state.execute).not.toHaveBeenCalled();
   fireEvent.click(submit);
   await waitFor(() => expect(state.execute).toHaveBeenCalledWith('book-1', {
     diff_id: 'diff-all', confirm: true, confirm_same_voice: true,

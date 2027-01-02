@@ -4,11 +4,17 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test, type TestContext } from 'node:test';
-import { createUser } from '../src/admin.ts';
+import { setTimeout as delay } from 'node:timers/promises';
+import { createBook, createUser } from '../src/admin.ts';
+import { AiJobs } from '../src/analysis/ai-jobs.ts';
 import { loadConfig } from '../src/config.ts';
-import { createDatabase } from '../src/db.ts';
+import { createDatabase, findUserByUsername } from '../src/db.ts';
 import { chapterId, segmentId } from '../src/tts/audio-identity.ts';
+import { AudioJobs, AudioJobWait } from '../src/tts/audio-jobs.ts';
+import { BookCast } from '../src/tts/book-cast.ts';
 import { DEFAULT_FORMAT } from '../src/tts/formats.ts';
+import { ManagedTtsSettings } from '../src/tts/managed-settings.ts';
+import { ReadingPlanStore } from '../src/tts/reading-plan-store.ts';
 import { initReadingPlanSchema } from '../src/tts/reading-plan-schema.ts';
 import { AudioInventory } from '../src/tts/audio-inventory.ts';
 import { SharedAudio, type SharedAudioChapter, type SharedAudioChapterUsage } from '../src/tts/shared-audio.ts';
@@ -61,6 +67,10 @@ function fixture(t: TestContext, { catalog = false, onDisk = false, realAudio = 
     db.prepare("INSERT OR REPLACE INTO shared_audio_media_metadata VALUES(?,'ready',?)").run(hash, duration * BYTES_PER_MS);
     return bytes;
   };
+  const partial = (bookId: string, ordinal: number, segments: number, expected_segments: number) => {
+    const chapter = { ...target(bookId), chapter_ordinal: ordinal };
+    stocked.set(chapterId(chapter), { ...chapter, status: 'partial', bytes: segments * 48_000, segments, expected_segments });
+  };
   function job(bookId: string, ordinal: number, { state = 'waiting', wait = MINUTE, owner = null as string | null,
     automatic = 1, elapsed = 60_000 } = {}) {
     db.exec(`CREATE TABLE IF NOT EXISTS audio_jobs (book_id TEXT,content_version INTEGER,cast_revision_id TEXT,
@@ -71,7 +81,7 @@ function fixture(t: TestContext, { catalog = false, onDisk = false, realAudio = 
       new Date(now - elapsed).toISOString(), state === 'ready' ? new Date(now).toISOString() : null, 0);
   }
   return {
-    get db() { return db; }, get inventory() { return inventory; }, get audio() { return audio; }, target, event, ready, job, reads,
+    get db() { return db; }, get inventory() { return inventory; }, get audio() { return audio; }, target, event, ready, partial, job, reads,
     row: (bookId: string) => inventory.list().find(book => book.book_id === bookId)!,
     stored: (bookId: string) => db.prepare('SELECT * FROM audio_inventory_books WHERE book_id=?').get(bookId)!,
     protected: (bookId: string) => db.prepare('SELECT ordinal FROM audio_inventory_protected WHERE book_id=? ORDER BY ordinal')
@@ -87,6 +97,120 @@ function fixture(t: TestContext, { catalog = false, onDisk = false, realAudio = 
     },
   };
 }
+
+test('the chapter job fills ahead beyond the short lookahead, then fills paused gaps before its successor', async t => {
+  const f = fixture(t, { catalog: true, onDisk: true, realAudio: true });
+  const { db, audio, inventory } = f;
+  const admin = findUserByUsername(db, 'admin')!;
+  const text = Array.from({ length: 12 }, () => 'A long sentence describes the landscape and the winding paths leading toward the distant hills.').join(' ');
+  const book = createBook(db, { title: 'Partial inventory', language: 'en', chapters: [
+    { title: 'First chapter', text }, { title: 'Second chapter', text: 'The sun rose.' },
+  ] });
+  const settings = new ManagedTtsSettings(db, { PBS_TTS_ACCOUNTS: JSON.stringify([
+    { id: 'mock', label: 'Mock', provider: 'mock', local: true,
+      voices: [{ id: 'narrator', label: 'Narrator', language: 'en', gender: 'neutral', provider_voice_id: 'narrator' }] },
+  ]) });
+  const analyses = new AiJobs(db, {
+    getDefault: () => ({ account_id: 'fixture', model_id: 'model' }),
+    resolveModel: () => ({ baseUrl: 'http://localhost:1234', structured: true, modelId: 'model', connectionKey: 'fixture' }),
+  }, { analyzeChapter: async () => ({ characters: [], dialogue: [] }) });
+  const cast = new BookCast(db, analyses, settings);
+  cast.attachReadingPlans(new ReadingPlanStore(db, audio, analyses));
+  let jobs: AudioJobs | undefined;
+  t.after(() => { jobs?.close(); analyses.close(); });
+  const until = async (condition: () => boolean) => {
+    for (let attempt = 0; attempt < 300; attempt++) {
+      if (condition()) return;
+      await delay(10);
+    }
+    assert.fail(JSON.stringify(jobs?.list()));
+  };
+  const analysis = analyses.start(book.id, admin.id);
+  await until(() => analyses.get(analysis.id)?.status === 'ready');
+  const revision = analyses.saveRevision(analysis.id, { userId: admin.id, baseRevisionId: null, publish: true,
+    characters: [], dialogue: [] })!;
+  cast.saveDraft(book.id, { content_version: 1, analysis_revision_id: revision.id, narration_voice_id: 'narrator',
+    assignments: [], fallback: 'sentence' }, { publish: true });
+  const token = cast.getSharedPlayback(admin, book.id);
+  const plan = cast.getAudioPlan!(admin, book.id, token, 1)!;
+  assert.equal(plan.parts.length, 13);
+  const chapter = { ...token, ...plan, book_id: book.id, chapter_ordinal: 1 };
+  const save = (anchor: Parameters<SharedAudio['put']>[0]) => {
+    assert.ok(audio.putImmediate(anchor, { audio: buildSineWav({ sampleRate: 24_000, durationMs: 50, frequencyHz: 440 }),
+      contentType: 'audio/wav', provider: 'mock', accountId: 'mock', actualVoiceId: 'narrator', roleKey: 'null' }));
+  };
+  save({ ...chapter, ...plan.parts[4]! });
+  save({ ...chapter, ...plan.parts[11]! });
+  assert.equal(audio.chapterUsage(chapter).segments, 2);
+  const activity = (state: 'playing' | 'paused', sequence: number, position?: number, ordinal = 1) => inventory.activity({ ...chapter,
+    user_id: admin.id, session_id: 'reader', ordinal, state, sequence, rate: 1, played_ms: 0,
+    clip: position === undefined ? undefined : plan.parts[position] });
+  let readyToRender = false;
+  let paused = false;
+  const sent: Array<{ ordinal: number; position: number; job: string }> = [];
+  jobs = new AudioJobs(db, cast, { inventory, storageEnabled: () => true,
+    lookupSharedAudio: anchor => audio.lookup(anchor), onChapterComplete: (target, anchors) => audio.markComplete(target, anchors),
+    autoStart: false, workerLimit: () => 1, render: async ({ anchor, jobId, beforeAttempt, beforeCommit }) => {
+      if (!readyToRender) throw new AudioJobWait('capacity');
+      beforeAttempt();
+      sent.push({ ordinal: anchor.chapter_ordinal, job: jobId,
+        position: plan.parts.findIndex(part => part.source === anchor.source && part.start === anchor.start && part.end === anchor.end) });
+      beforeCommit('narrator');
+      save(anchor);
+      if (sent.length === 5) setImmediate(() => { activity('paused', 5); paused = true; });
+      return { actualVoiceId: 'narrator' };
+    } });
+  jobs.ensureAutomatic(admin, book.id);
+  jobs.startScheduler();
+  await until(() => jobs?.list()[0]?.status === 'waiting');
+  const whole = jobs.list()[0]!.id;
+  db.prepare('UPDATE audio_jobs SET retry_at=0 WHERE id=?').run(whole);
+  activity('playing', 1, 11);
+  assert.equal(inventory.next()?.ordinal, 2, 'the only forward gap belongs to foreground playback');
+  activity('paused', 2);
+  assert.equal(inventory.next()?.ordinal, 1, 'pause releases the last upcoming clip');
+  activity('playing', 3, undefined, 2);
+  assert.equal(inventory.forwardRange(book.id, 1, plan.manifest_id), undefined);
+  assert.equal(inventory.wanted(book.id, 1), false, 'a chapter jump retires the old paused demand');
+  activity('playing', 4, 4);
+  f.setBudget(0);
+  assert.equal(inventory.next(), null);
+  assert.equal(inventory.wanted(book.id, 1), true, 'temporary capacity pressure preserves the task');
+  f.setBudget(Infinity);
+  readyToRender = true;
+  jobs.ensureAutomatic(admin, book.id);
+  await until(() => paused && jobs?.list().some(job => job.chapter_start === 2 && job.status === 'ready') === true);
+  assert.equal(jobs.get(whole)?.status, 'ready');
+  assert.equal(audio.chapterUsage(chapter).segments, 13);
+  assert.deepEqual(sent.slice(0, 11).map(({ ordinal, position, job }) => [ordinal, position, job]),
+    [6, 7, 8, 9, 10, 5, 12, 0, 1, 2, 3].map(position => [1, position, whole]));
+  assert.ok(sent.slice(11).length > 0 && sent.slice(11).every(({ ordinal }) => ordinal === 2));
+  assert.equal(inventory.next(), null);
+});
+
+test('expired legacy pause repairs a partially stocked chapter once and keeps its complete successor', t => {
+  const f = fixture(t, { onDisk: true });
+  f.inventory.register(f.target('book', 3));
+  f.partial('book', 2, 57, 65);
+  f.ready('book', 3, 1_000);
+  f.event('book', 2);
+  f.event('book', 2, { state: 'paused', sequence: 2 });
+  f.advance(6 * MINUTE);
+  f.restart();
+  assert.equal(f.db.prepare('SELECT clip_json FROM audio_inventory_positions').get()?.clip_json, null);
+  f.setBudget(0);
+  assert.equal(f.inventory.next(), null);
+  assert.ok(f.inventory.wanted('book', 2));
+  f.setBudget(Infinity);
+  assert.equal(f.inventory.next()?.ordinal, 2);
+  f.ready('book', 2, 60_000);
+  f.inventory.finish('book', 2, 'ready');
+  assert.equal(f.inventory.next(), null);
+  assert.deepEqual(f.protected('book'), [3]);
+  f.advance(MINUTE);
+  f.restart();
+  assert.equal(f.inventory.next(), null);
+});
 
 test('first chapter is the only initial target and registration is idempotent', t => {
   const f = fixture(t);
@@ -590,7 +714,12 @@ test('continuous end follows the sparse catalog and uses the index past the phys
   inventory.activity({ ...target, user_id: 'reader', session_id: 'run', ordinal: 660, state: 'playing',
     sequence: 3, rate: 1, played_ms: 0, clip: { source: 'text', start: 380, end: 390 } });
   assert.deepEqual(inventory.next(), { book_id: 'book', content_version: 1, cast_revision_id: 'cast', requested_by: 'admin',
-    ordinal: 660, clip: { manifest_id: 'manifest-660', position: 40 }, urgent: true });
+    ordinal: 660, urgent: true });
+  inventory.activity({ ...target, user_id: 'reader', session_id: 'run', ordinal: 660, state: 'paused',
+    sequence: 4, rate: 1, played_ms: 0 });
+  db.exec(`UPDATE audio_inventory_positions SET active_until=0 WHERE ordinal=660;
+    DELETE FROM shared_audio_segments WHERE chapter_id IN (SELECT id FROM shared_audio_chapters WHERE chapter_ordinal=660)`);
+  assert.equal(inventory.next()?.ordinal, 660, 'an expired pause with a bound clip still refills an empty chapter');
 });
 
 test('upgrading a positions table preserves focus and accepts clip-less activity', t => {

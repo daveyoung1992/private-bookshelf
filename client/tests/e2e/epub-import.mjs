@@ -84,6 +84,15 @@ try {
 
   const reader = await login(readerName, readerSecret, { width: 850, height: 680 }, 'en-US');
   await reader.getByText('暂无可读书籍。', { exact: true }).waitFor();
+  // New members have no grants, even when created from an import receipt.
+  await admin.getByRole('button', { name: '直接授权 · 0 本' }).click();
+  const grant = admin.getByRole('checkbox', { name: `${bookTitle} · 未上架` });
+  assert.equal(await grant.isChecked(), false);
+  await grant.check();
+  await admin.getByRole('button', { name: '保存成员', exact: true }).click();
+  await admin.getByText('保存成员成功。', { exact: true }).waitFor();
+  await reader.reload();
+  await reader.getByText('暂无可读书籍。', { exact: true }).waitFor();
   await openBookImport(admin);
   await admin.getByText(`《${bookTitle}》已入库`, { exact: true }).waitFor();
   await admin.getByRole('button', { name: '启用这本书', exact: true }).click();

@@ -1085,14 +1085,33 @@ textarea:focus-within,
   border-radius: 9999px;
   background: currentColor;
 }
-/* The player follows the library and catalog palette independently of the book's paper color. */
-@media (prefers-color-scheme: dark) {
-  .modal-box.pbs-tts-surface {
-    --player-surface: #17221f; --player-top: #243f37; --player-ink: #edf7f3;
-    --player-muted: #b4cac1; --player-wash: #253e35; --player-line: #416057; --player-accent: #86dfc5;
-  }
+/* Expanded private transport uses the palette of the document that owns its portal. */
+.modal-box.pbs-tts-surface {
+  --player-surface: var(--pbs-chrome-bg, #f1e7d2);
+  --player-ink: var(--pbs-chrome-ink, #3c3122);
+  --player-muted: var(--pbs-chrome-sub, #6a5942);
+  --player-wash: var(--pbs-chrome-surface, #faf2df);
+  --player-line: var(--pbs-chrome-line, #dfd0ae);
+  --player-accent: var(--pbs-chrome-accent, #12685a);
+  --player-accent-text: var(--pbs-chrome-accent-text, #175e50);
+  --player-on-accent: var(--pbs-chrome-on-accent, #fff8ea);
+  --player-accent-hover: var(--pbs-chrome-accent-hover, #175e50);
+  --player-accent-pressed: var(--pbs-chrome-accent-pressed, #1b5c4e);
+  --player-accent-shadow: var(--pbs-chrome-accent-shadow, #12685a4d);
+  background: var(--player-surface);
+  color: var(--player-ink);
 }
 .pbs-tts-surface .btn { font-family: system-ui, sans-serif; }
+.pbs-tts-surface .pbs-sheet-toggle {
+  background: var(--player-accent);
+  color: var(--player-on-accent);
+  box-shadow: 0 6px 18px var(--player-accent-shadow);
+}
+@media (hover: hover) {
+  .pbs-tts-surface .pbs-sheet-toggle:hover { background: var(--player-accent-hover); }
+}
+.pbs-tts-surface .pbs-sheet-toggle:active { background: var(--player-accent-pressed); }
+.pbs-tts-surface .pbs-playback-error { color: var(--pbs-chrome-danger, #9b2e25); }
 @media (max-height: 740px) {
   .pbs-tts-surface .pbs-player-main { gap: 8px; padding-block: 6px; }
   .pbs-tts-surface .pbs-sheet-cover { width: clamp(64px, calc((100dvh - 448px) / 1.4), 168px); }
@@ -1110,35 +1129,26 @@ textarea:focus-within,
 .pbs-player {
   position: fixed; inset: auto 0 0; z-index: 90; display: flex; align-items: center; gap: 8px;
   box-sizing: border-box; min-height: 78px; padding: 12px 3vw calc(12px + env(safe-area-inset-bottom));
-  background: #153e36; color: #fff; box-shadow: 0 -4px 20px #102b2618;
   font: 14px/1.35 system-ui, sans-serif; isolation: isolate;
 }
 .pbs-player[data-reading] { padding-block: 12px; z-index: 40; transition: opacity 180ms, bottom 180ms; }
 .pbs-player[inert] { opacity: 0; visibility: hidden; pointer-events: none; }
 .pbs-player button { cursor: pointer; font-family: inherit; color: inherit; min-height: 44px; }
 .pbs-player .btn { box-shadow: none; text-shadow: none; }
-.pbs-player .btn-ghost:hover { background-color: #ffffff17; }
-.pbs-player button:focus-visible { outline: 2px solid #cbf6e7; outline-offset: 2px; }
+.pbs-player .btn-ghost:hover { background-color: var(--pbs-chrome-surface2); }
+.pbs-player button:focus-visible { outline: 2px solid var(--pbs-chrome-accent); outline-offset: 2px; }
 .pbs-player .pbs-icon, .pbs-player .pbs-art { display: grid; flex: 0 0 44px; place-items: center; width: 44px; height: 44px; padding: 0; }
 .pbs-art > [aria-hidden] { width: 32px; }
 .pbs-player .pbs-track { display: grid; min-width: 0; flex: 1; text-align: start; align-content: center; gap: 2px; }
 .pbs-track strong { font-size: 15px; }
-.pbs-track span { font-size: 13px; color: #d4ede4; }
-.pbs-player .pbs-toggle { color: #164c3f; background: #e3f5ed; }
-.pbs-player .pbs-toggle:hover { background: #fff; }
+.pbs-track span { font-size: 13px; color: var(--pbs-chrome-sub); }
 .pbs-player .pbs-wide { display: flex; align-items: center; }
 .pbs-player .pbs-narrow { display: none; }
 .pbs-player .pbs-clock { flex: 1; flex-wrap: wrap; gap: 4px; margin: 0 1vw; justify-content: space-between; }
-.pbs-clock, .pbs-timer { font-size: 12px; font-variant-numeric: tabular-nums; color: #d4ede4; }
-.pbs-clock progress { width: 100%; height: 4px; border-radius: 4px; overflow: hidden; accent-color: #9ee3ca; }
+.pbs-clock, .pbs-timer { font-size: 12px; font-variant-numeric: tabular-nums; color: var(--pbs-chrome-sub); }
+.pbs-clock progress { width: 100%; height: 4px; border-radius: 4px; overflow: hidden; accent-color: var(--pbs-chrome-accent); }
 .pbs-timer { display: inline-flex; gap: 4px; align-items: center; }
-.pbs-play-menu { background: #fff; color: #16352f; border-color: #d9e5df; }
 .pbs-play-menu button { min-height: 44px; }
-.pbs-play-menu button[data-focus] { background: #e6f3ed; }
-@media (prefers-color-scheme: dark) {
-  .pbs-play-menu { background: #172b26; border-color: #35534a; color: #eaf6f1; }
-  .pbs-play-menu button[data-focus] { background: #275044; }
-}
 @media (max-width: 900px) {
   .pbs-player .pbs-wide { display: none; }
   .pbs-player .pbs-narrow { display: block; }
@@ -1151,16 +1161,12 @@ textarea:focus-within,
     min-height: 70px; gap: 3px; overflow: hidden;
     animation: pbs-player-rise 320ms cubic-bezier(.22,.9,.3,1);
   }
-  /* In the reader too: flush with both edges and the bar below, one fused
-     Dock — no floating-card margins or gap. */
   .pbs-player[data-reading] {
     inset-inline: 0;
-    border-radius: 17px 17px 0 0;
     padding: 10px max(7px, env(safe-area-inset-right)) 10px max(7px, env(safe-area-inset-left));
     min-height: 70px; gap: 3px; overflow: hidden;
   }
   .pbs-timeline, .pbs-timeline span { position: absolute; inset: auto 0 0; height: 3px; background: #ffffff30; }
-  .pbs-timeline span:last-child { background: #a9f3d9; }
 }
 @keyframes pbs-player-rise {
   from { transform: translateY(100%); border-radius: 0; }
@@ -1180,14 +1186,16 @@ body:has(.pbs-dockbar) .pbs-player:not([data-reading]) {
   padding: env(safe-area-inset-top) max(18px, env(safe-area-inset-right)) 20px max(18px, env(safe-area-inset-left));
   overflow: auto; overscroll-behavior: contain;
 }
-:root:has(.pbs-people-page) .pbs-tool-people { color: var(--accent, var(--color-primary)); font-weight: 700; }
+:root:has(.pbs-people-page) .pbs-tool-people { color: var(--accent-text, var(--color-primary)); font-weight: 700; }
+body:has(.pbs-people-page, [data-pbs-more-tools]) [data-pbs-mobile-back-to-audio],
+[data-pbs-mobile-back-to-audio][inert],
+body:has([data-pbs-sheet], dialog.modal[open]) [data-pbs-mobile-toolbar] { visibility: hidden; }
 .pbs-dockbar {
   position: fixed; inset: auto 0 0; z-index: 89; display: flex;
   box-sizing: border-box; height: calc(var(--pbs-dockbar-height) + env(safe-area-inset-bottom));
   padding: 6px max(10px, env(safe-area-inset-right)) calc(12px + env(safe-area-inset-bottom)) max(10px, env(safe-area-inset-left));
-  background: color-mix(in srgb, var(--surface, #faf2df) 92%, transparent);
-  -webkit-backdrop-filter: blur(22px) saturate(1.4); backdrop-filter: blur(22px) saturate(1.4);
-  border-top: 1px solid var(--line, #dfd0ae); color: var(--faint, #94805c);
+  background: var(--surface, var(--pbs-chrome-surface, #faf2df));
+  border-top: 1px solid var(--line, #dfd0ae); color: var(--sub, var(--pbs-chrome-sub, #6a5942));
   font: 600 12.5px/1.15 system-ui, sans-serif;
 }
 .pbs-dockbar-item {
@@ -1197,7 +1205,7 @@ body:has(.pbs-dockbar) .pbs-player:not([data-reading]) {
 }
 .pbs-dockbar-item[data-active] { color: var(--accent, #12685a); font-weight: 700; }
 .pbs-dockbar-item:disabled { opacity: .45; cursor: default; }
-.pbs-dockbar-item:focus-visible { outline: 3px solid #106454; outline-offset: -3px; border-radius: 10px; }
+.pbs-dockbar-item:focus-visible { outline: 3px solid var(--accent, var(--pbs-chrome-accent)); outline-offset: -3px; border-radius: 10px; }
 .pbs-dockbar-item:active:not(:disabled) { transform: scale(.96); }
 #shelf-book-people, #shelf-book-toc { scroll-margin-block: 16px 96px; }
 
@@ -1206,24 +1214,19 @@ body:has(.pbs-dockbar) .pbs-player:not([data-reading]) {
 .pbs-ball {
   position: fixed; z-index: 91; width: 56px; height: 56px; border-radius: 50%;
   display: grid; place-items: center; border: 0; cursor: pointer;
-  background: #153e36; color: #fff; box-shadow: 0 6px 20px #102b2640;
   touch-action: none; -webkit-tap-highlight-color: transparent;
   user-select: none;
 }
 .pbs-ball-icon { display: grid; place-items: center; transition: transform 240ms cubic-bezier(.22,.9,.3,1); }
-.pbs-ball:active { filter: brightness(1.18); }
 /* Override the static positioning and zero padding from focus:not-sr-only. */
 button.pbs-restore-player:focus {
   position: fixed; z-index: 92; top: calc(env(safe-area-inset-top, 0px) + 12px);
   left: 50%; transform: translateX(-50%); min-height: 44px; padding: 8px 16px;
-  border-radius: 12px; background: #153e36; color: #fff;
-  outline: 3px solid #106454; outline-offset: 2px;
+  border-radius: 12px; background: var(--pbs-chrome-accent, #12685a); color: var(--pbs-chrome-on-accent, #fff8ea);
+  outline: 3px solid var(--pbs-chrome-accent, #12685a); outline-offset: 2px;
 }
-.pbs-ball:focus-visible { outline: 3px solid #106454; outline-offset: 2px; }
+.pbs-ball:focus-visible { outline: 3px solid var(--pbs-chrome-accent, #12685a); outline-offset: 2px; }
 @media (prefers-reduced-motion: reduce) { .pbs-ball, .pbs-ball-icon { transition: none; } }
-@media (max-width: 800px) {
-  body:has(.pbs-admin-bottom) .pbs-player:not([data-reading]) { bottom: calc(66px + env(safe-area-inset-bottom)); }
-}
 /* The iframe and dock share the visual viewport edge, including when Safari's
    toolbar moves independently of the layout viewport. The dock owns the bottom safe area. */
 :root:has(iframe[data-pbs-companion]) {
@@ -1267,7 +1270,7 @@ iframe[data-pbs-companion] {
 .pbs-reading-tools .pbs-tool-tts::after { content: '听书'; }
 /* A plugin ID may also be the name of a built-in tool. Its label is rendered by React. */
 .pbs-reading-tools .pbs-tool-plugin::after { content: none; }
-.pbs-reading-tools button:has(.text-blue-500) { color: #218365; }
+.pbs-reading-tools button:has(.text-blue-500) { color: var(--accent, var(--pbs-chrome-accent)); }
 .pbs-reading-tools .text-blue-500 { color: inherit; }
 .tts-scrubber:disabled {
   opacity: 0.5;

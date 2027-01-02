@@ -4,6 +4,7 @@ import { ApiError, type PrivateBookshelfApi } from '@/services/privateBookshelf'
 import { authRequest } from '@/services/privateBookshelf/authFlows';
 import { AdminConfirm, useAdminAction, useAdminRead } from './AdminAuth';
 import { SettingsCheck, SettingsPage } from './AdminSettingsSection';
+import { useAdminDraft } from './AdminDraft';
 
 const path = '/api/admin/auth/oidc';
 type OidcSettings = {
@@ -16,7 +17,7 @@ type OidcSettings = {
   redirect_uri: string;
   locked: boolean;
 };
-type Props = { api: PrivateBookshelfApi; onClose: () => void; reload: () => void };
+type Props = { api: PrivateBookshelfApi; onClose: () => void };
 
 function validText(value: string, limit: number) {
   const trimmed = value.trim();
@@ -32,7 +33,7 @@ function validIssuer(value: string) {
   } catch { return false; }
 }
 
-function OidcForm({ api, onClose, reload, settings }: Props & { settings: OidcSettings }) {
+function OidcForm({ api, onClose, settings }: Props & { settings: OidcSettings }) {
   const [draft, setDraft] = useState({ issuer: settings.issuer, client_id: settings.client_id,
     label: settings.label, max_hours: String(settings.max_hours) });
   const [secret, setSecret] = useState('');
@@ -41,6 +42,9 @@ function OidcForm({ api, onClose, reload, settings }: Props & { settings: OidcSe
   const [discoveryFailed, setDiscoveryFailed] = useState(false);
   const [copied, setCopied] = useState('');
   const { run, writing, feedback, clearError } = useAdminAction();
+  const dirty = draft.issuer !== settings.issuer || draft.client_id !== settings.client_id || draft.label !== settings.label ||
+    draft.max_hours !== String(settings.max_hours) || !!secret || withoutSecret;
+  const guard = useAdminDraft(dirty, '#auth', '将放弃当前 OIDC 配置草稿，清除本次输入的密钥。', writing);
   const { locked } = settings;
   const identityChanged = draft.issuer.trim() !== settings.issuer || draft.client_id.trim() !== settings.client_id;
   const secretRequired = !locked && identityChanged && !secret && !withoutSecret;
@@ -67,7 +71,7 @@ function OidcForm({ api, onClose, reload, settings }: Props & { settings: OidcSe
         const result = await authRequest<{ ok: true }>(api, test ? `${path}/test` : path, body);
         if (result.ok !== true) throw new Error('OIDC discovery failed');
         if (test) setTested(true);
-        else reload();
+        else { setSecret(''); guard.finish(onClose); }
       } catch (error) {
         if (error instanceof ApiError && error.status === 503) setDiscoveryFailed(true);
         else throw error;
@@ -83,7 +87,8 @@ function OidcForm({ api, onClose, reload, settings }: Props & { settings: OidcSe
     changed();
   }
 
-  return <SettingsPage title='配置 OIDC' back={<Button className='set-text' disabled={writing} onClick={onClose}>返回认证与安全</Button>}>
+  return <SettingsPage title='配置 OIDC' back={<Button className='set-text' disabled={writing} onClick={() => guard.request(onClose)}>返回认证与安全</Button>}>
+    {guard.dialog}
     <section className='set-panel'>
       <h2>统一账号</h2>
       {locked && <p className='set-feedback'>OIDC 已启用或处于切换计划中，发行方、客户端 ID 和密钥已锁定。</p>}

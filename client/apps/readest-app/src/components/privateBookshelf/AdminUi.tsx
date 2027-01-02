@@ -1,6 +1,9 @@
+import { adminMobileQuery, useAdminMobile } from './AdminMobile';
+import { AdminMobileRows } from './AdminMobileRows';
 import { Button } from '@headlessui/react';
 import { useId, useState, type CSSProperties, type ReactNode } from 'react';
 import { layoutStyles } from './AdminLayoutStyles';
+import { adminTouchStyles } from './AdminTouchStyles';
 
 export type AdminMutation = (work: () => Promise<unknown>, success: string) => Promise<boolean>;
 
@@ -27,20 +30,24 @@ export function AdminStatus({ active, children, warning }: { active: boolean; ch
 
 // Slice data before building row controls, cover loaders and dialogs.
 export function useAdminPage<T>(items: readonly T[], filterKey: string) {
+  const mobile = useAdminMobile();
   const size = 30;
   const [selection, select] = useState({ filterKey, index: 0 });
   if (selection.filterKey !== filterKey) select({ filterKey, index: 0 });
   const pages = Math.ceil(items.length / size);
   const index = selection.filterKey === filterKey ? Math.max(0, Math.min(selection.index, pages - 1)) : 0;
-  const pageRows = items.slice(index * size, (index + 1) * size);
-  const pagination = pages > 1 && <div className='pbs-admin-actions'>
+  const pageRows = mobile ? items : items.slice(index * size, (index + 1) * size);
+  const pagination = !mobile && pages > 1 && <div className='pbs-admin-actions'>
     <Button type='button' className='pbs-admin-button' disabled={!index}
       onClick={() => select({ filterKey, index: index - 1 })}>上一页</Button>
     <span role='status'>第 {index + 1} / {pages} 页 · 共 {items.length} 项</span>
     <Button type='button' className='pbs-admin-button' disabled={index + 1 >= pages}
       onClick={() => select({ filterKey, index: index + 1 })}>下一页</Button>
   </div>;
-  return { pageRows, pagination };
+  function renderRows(keyOf: (item: T) => string | number, render: (item: T) => ReactNode, estimate?: number) {
+    return mobile ? <AdminMobileRows key={filterKey} items={items} keyOf={keyOf} render={render} estimate={estimate} /> : pageRows.map(render);
+  }
+  return { pageRows, pagination, renderRows, mobile };
 }
 
 export function AdminTable({ headings, children }: { headings: string[]; children: ReactNode }) {
@@ -113,22 +120,16 @@ export function BookPicker({ books, selected, onChange }: {
 const themeRoots = '.pbs-admin, .pbs-model-options, .pbs-cast-dialog-root';
 const theme = `
   ${themeRoots} {
-    color-scheme: light;
-    --admin-bg: #f5f6f2; --admin-paper: #fff; --admin-ink: #182f2a; --admin-muted: #586d66;
-    --admin-line: #e3e8e2; --admin-control: #c5d3cc; --admin-green: #126351; --admin-primary: #126351;
-    --admin-hover: #084f41; --admin-soft: #e6f2eb; --admin-subtle: #f1f5f1;
-    --admin-red: #9b302c; --admin-error-bg: #fff0ec; --admin-warn: #8a4316; --admin-warn-bg: #fff1df;
-    --admin-focus: #197d73; --pbs-source-link: var(--admin-green);
-  }
-  @media (prefers-color-scheme: dark) {
-    ${themeRoots} {
-      color-scheme: dark;
-      --admin-bg: #0d1917; --admin-paper: #152522; --admin-ink: #eff8f5; --admin-muted: #b0c5bf;
-      --admin-line: #344a45; --admin-control: #59756d; --admin-green: #8de0c8; --admin-primary: #146d5b;
-      --admin-hover: #177665; --admin-soft: #1c4239; --admin-subtle: #20342f;
-      --admin-red: #ffb4a9; --admin-error-bg: #452725; --admin-warn: #ffca8d; --admin-warn-bg: #47331f;
-      --admin-focus: #88e7d1;
-    }
+    color-scheme: var(--pbs-chrome-scheme, light);
+    --admin-bg: var(--pbs-chrome-bg, #f1e7d2); --admin-paper: var(--pbs-chrome-surface, #faf2df);
+    --admin-ink: var(--pbs-chrome-ink, #3c3122); --admin-muted: var(--pbs-chrome-sub, #75644a);
+    --admin-line: var(--pbs-chrome-line, #dfd0ae); --admin-control: color-mix(in srgb, var(--admin-muted) 46%, var(--admin-paper));
+    --admin-green: var(--pbs-chrome-accent, #12685a); --admin-primary: light-dark(var(--admin-green), #146d5b);
+    --admin-hover: color-mix(in srgb, var(--admin-primary) 85%, black);
+    --admin-soft: var(--pbs-chrome-accent-soft, #e6dcbc); --admin-subtle: var(--pbs-chrome-surface2, #eadfc6);
+    --admin-red: light-dark(#9b302c, #ffb4a9); --admin-error-bg: light-dark(#fff0ec, #452725);
+    --admin-warn: light-dark(#8a4316, #ffca8d); --admin-warn-bg: light-dark(#fff1df, #47331f);
+    --admin-focus: var(--admin-green); --pbs-source-link: var(--admin-green);
   }
   .pbs-admin {
     color: var(--admin-ink); font: 15px/1.55 system-ui, 'PingFang SC', 'Microsoft YaHei', sans-serif;
@@ -197,7 +198,7 @@ const theme = `
   .pbs-admin-options { display: grid; max-height: 280px; overflow: auto; padding-inline: 4px; }
   .pbs-admin .pbs-admin-button, .pbs-admin .txt-import button {
     display: inline-flex; align-items: center; justify-content: center; gap: 7px; width: fit-content; min-height: 44px; min-width: 44px;
-    padding: 7px 14px; border: 1px solid var(--admin-line); border-radius: 10px; background: var(--admin-paper);
+    padding: 7px 14px; border: 1px solid var(--admin-line); border-radius: 999px; background: var(--admin-paper);
     color: var(--admin-green); font: inherit; font-weight: 600; text-decoration: none; cursor: pointer;
   }
   .pbs-admin :is(.pbs-admin-button:hover,.pbs-admin-button[aria-expanded=true],.txt-import .txt-secondary:hover) { background: var(--admin-soft); }
@@ -221,7 +222,7 @@ const theme = `
   @media (max-width: 1000px) {
     .pbs-admin-grid.detail, .pbs-admin-grid { grid-template-columns: minmax(0,1fr); }
   }
-  @media (max-width: 800px) {
+  @media ${adminMobileQuery} {
     .pbs-admin-title { margin-bottom: 16px; }
     .pbs-admin-panel { padding: 14px; }
     .pbs-admin-grid.metrics, .pbs-admin-grid:has(> .pbs-admin-metric) {
@@ -240,7 +241,7 @@ const columnLabels = Array.from({ length: 12 }, (_, index) =>
   `.pbs-admin-table td:nth-child(${index + 1})::before { content: var(--col-${index + 1}) / ''; }`).join('\n');
 
 const tables = `
-  .pbs-admin-table { min-width: 0; container: admin-table / inline-size; }
+  .pbs-admin-table { position: relative; min-width: 0; container: admin-table / inline-size; }
   .pbs-admin-table[data-wide=true] { container-name: admin-table admin-wide; }
   .pbs-admin-table table { width: 100%; border-collapse: collapse; text-align: start; font-size: 14px; }
   .pbs-admin-table :is(th,td) { padding: 11px 10px; border-bottom: 1px solid var(--admin-line); text-align: start; vertical-align: middle; }
@@ -338,5 +339,5 @@ const integrations = `
 `;
 
 export function AdminStyles() {
-  return <style>{theme + tables + integrations + layoutStyles}</style>;
+  return <style>{theme + tables + integrations + layoutStyles + adminTouchStyles}</style>;
 }

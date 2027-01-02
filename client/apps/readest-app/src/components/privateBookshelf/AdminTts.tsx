@@ -277,14 +277,15 @@ export function AdminTtsGroups({ api, groupId, creating }: { api: PrivateBookshe
             return;
           }
           const save = () => apply(() => api.adminUpdateVoiceGroup(group.id, draft), '音色组已保存。');
-          const { enabled, listed, routing, members, manual_voice_id } = draft;
+          const { enabled, listed, routing, members, manual_voice_id, same_voice } = draft;
           const disabling = group.enabled && !enabled;
           const hiding = group.enabled && group.listed && !listed;
           const routingChanged = group.routing !== routing || group.manual_voice_id !== manual_voice_id ||
-            group.members.length !== members.length || members.some(({ voice_id, weight }, index) =>
+            (group.same_voice ?? false) !== same_voice || group.members.length !== members.length ||
+            members.some(({ voice_id, weight }, index) =>
               group.members[index]?.voice_id !== voice_id || group.members[index]?.weight !== weight);
           if (disabling || hiding || routingChanged) {
-            setChange({ input: { kind: 'group', id: group.id, enabled, listed, routing, members, manual_voice_id }, label: group.label,
+            setChange({ input: { kind: 'group', id: group.id, enabled, listed, routing, members, manual_voice_id, same_voice }, label: group.label,
               action: disabling ? '停用音色组' : hiding ? '隐藏音色组' : '更新音色组路由', apply: save });
           } else void save();
         }}

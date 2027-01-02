@@ -1,12 +1,15 @@
 import { Button, Input, Select } from '@headlessui/react';
-import { useCallback, useState } from 'react';
+import { useCallback, useRef, useState } from 'react';
 import type { AiUsageCall, PrivateBookshelfApi, TtsAccount, TtsUsageAttempt } from '@/services/privateBookshelf';
 import { AiFeedback, aiReason, useAiRead } from './AdminAiState';
 import { taskReason } from './AdminAudioUi';
 import { quantity, utcTime } from './AdminProviderUsage';
 import { ProviderPage, ProviderPanel, ProviderRow, decodeProviderId, usageHref } from './AdminProviderUi';
 import { ttsProviderLabel } from './AdminTtsAccountEditor';
-import { currentPeriod, UsagePeriodFields, useTtsPage, type PeriodProps } from './AdminUsagePeriod';
+import { useAdminMobile } from './AdminMobile';
+import { useUsageFeed, type UsageRow } from './AdminUsageFeed';
+import { AdminUsageMobile, type UsagePosition } from './AdminUsageMobile';
+import { currentPeriod, UsagePeriodFields, usageQuery, type PeriodProps } from './AdminUsagePeriod';
 
 const statuses = { pending: '处理中', succeeded: '成功', rejected: '供应商拒绝', uncertain: '结果未知' };
 const sources = { immediate: '即时朗读', background: '后台生产', preview: '试听' };
@@ -15,7 +18,6 @@ const usageFilterPattern = String.raw`(?=.*\S)[^\x00-\x1f\x7f]+`;
 const providers = ['azure', 'fish', 'speechify', 'qwen', 'mock'];
 type Scope = { kind: 'ai' | 'tts'; id: string };
 type Filters = Partial<Record<'account' | 'book_id' | 'status' | 'source' | 'provider' | 'group_id' | 'plugin_id' | 'operation', string>>;
-type PageCursors = { ai?: string | null; tts?: string | null };
 type Props = PeriodProps & {
   api: PrivateBookshelfApi; base: string; scope?: Scope; book?: string; detail?: string;
 };
@@ -142,13 +144,12 @@ function SynthesisDetails({ row, account, book, group, back }: {
 
 export function AdminUsageCalls({ api, base, scope, book, detail, period, change }: Props) {
   const [filters, setFilters] = useState<Filters>({ book_id: book });
-  const [cursors, setCursors] = useState<PageCursors[]>([]);
-  // Keep the last query for each ledger once exhausted so its totals stay available.
-  const cursor = cursors.at(-1);
-  const aiCursor = cursors.findLast(item => item.ai)?.ai;
-  const ttsCursor = cursors.findLast(item => item.tts)?.tts;
+  const mobile = useAdminMobile();
+  const position = useRef<UsagePosition | undefined>(undefined);
   const selected = scope ? `${scope.kind}:${scope.id}` : filters.account;
   const aiOnly = selected?.startsWith('ai:') || isAiSource(filters.source);
+  const [expanded, setExpanded] = useState(false);
+  const [showFilters, setShowFilters] = useState(false);
   const [legacyPeriod, setLegacyPeriod] = useState({ ...period, month: '' });
   const range = book ? legacyPeriod : period;
   const ai = useAiRead(useCallback(async () => scope?.kind === 'tts' ? [] : api.adminAiAccounts(), [api, scope?.kind]),
@@ -159,10 +160,10 @@ export function AdminUsageCalls({ api, base, scope, book, detail, period, change
     return { accounts: catalog.accounts, books, groups };
   }, [api, scope?.kind]), '暂时无法读取合成账号或书籍。');
   const { status, source, book_id, provider, group_id } = filters;
-  const page = useTtsPage(api, range, {
+  const ttsQuery = usageQuery(range, {
     account_id: selected?.startsWith('tts:') ? selected.slice(4) : undefined,
-    status, source, book_id, provider, group_id, cursor: ttsCursor ?? undefined,
-  }, !aiOnly);
+    status, source, book_id, provider, group_id,
+  });
   const aiAccounts = new Map(ai.data?.map((item) => [item.id, item.label]));
   const accounts = new Map(tts.data?.accounts.map((item) => [item.id, item]));
   const books = new Map(tts.data?.books.map((item) => [item.id, item.title]));
@@ -170,44 +171,30 @@ export function AdminUsageCalls({ api, base, scope, book, detail, period, change
   const bookName = (row: TtsUsageAttempt) => row.book_id ? books.get(row.book_id) ?? row.book_id : '未归属';
   const includeAi = aiOnly || (!selected?.startsWith('tts:') && !status && book_id === undefined &&
     provider === undefined && group_id === undefined && !source);
-  const aiQuery = new URLSearchParams({ limit: '25' });
-  if (selected?.startsWith('ai:')) aiQuery.set('account_id', selected.slice(3));
-  if (aiOnly && source && source !== 'ai') aiQuery.set('source', source);
-  if (aiOnly && status) aiQuery.set('status', status);
-  if (source === 'plugin') {
-    if (filters.plugin_id) aiQuery.set('plugin_id', filters.plugin_id);
-    if (filters.operation) aiQuery.set('operation', filters.operation);
-  }
-  const invalidRange = range.month === 'custom' && (!range.from || !range.to || range.from > range.to);
-  if (range.month === 'custom' && !invalidRange) {
-    aiQuery.set('from', range.from);
-    aiQuery.set('to', new Date(Date.parse(range.to) + 86400000).toISOString().slice(0, 10));
-  } else if (range.month) aiQuery.set('month', range.month);
-  if (aiCursor) aiQuery.set('cursor', aiCursor);
-  const aiKey = includeAi && !invalidRange ? aiQuery.toString() : '';
-  const aiCalls = useAiRead(useCallback(async () => aiKey
-    ? { key: aiKey, usage: await api.adminAiUsageCalls(new URLSearchParams(aiKey)) } : null,
-    [api, aiKey]), '暂时无法读取 AI 调用明细。');
+  const aiQuery = usageQuery(range, {
+    account_id: selected?.startsWith('ai:') ? selected.slice(3) : undefined,
+    source: source === 'ai' ? undefined : source, status,
+    plugin_id: source === 'plugin' ? filters.plugin_id || undefined : undefined,
+    operation: source === 'plugin' ? filters.operation || undefined : undefined,
+  });
+  const feed = useUsageFeed(api, includeAi ? aiQuery : '', aiOnly ? '' : ttsQuery, detail);
+  const attempts = feed.rows.flatMap(entry => entry.kind === 'tts' ? [entry.row] : []);
   const aiDetail = useAiRead(useCallback(async () => detail?.startsWith('ai/')
     ? api.adminAiUsageCall(decodeProviderId(detail.slice(3))) : null, [api, detail]), '暂时无法读取 AI 调用详情。');
-  const aiUsage = aiCalls.data?.key === aiKey ? aiCalls.data.usage : undefined;
-  const showAi = !cursor || !!cursor.ai;
-  const showTts = !cursor || !!cursor.tts;
-  const aiCallRows = showAi ? aiUsage?.calls ?? [] : [];
-  const attempts = showTts ? page.usage?.attempts ?? [] : [];
-  const loading = ai.loading || aiCalls.loading || aiDetail.loading || tts.loading || page.loading;
-  const error = ai.error || aiCalls.error || aiDetail.error || tts.error || page.error;
-  const retry = () => void Promise.all([ai.refresh(), aiCalls.refresh(), aiDetail.refresh(), tts.refresh(), page.refresh()]);
+  const loading = ai.loading || tts.loading || [feed.ai, feed.tts].some(item => item.loading && !item.requested.length);
+  const error = ai.error || tts.error || feed.ai.error || feed.tts.error || !ttsQuery;
   if (detail) {
     const [kind, encoded] = detail.split('/');
     const id = decodeProviderId(encoded);
     const attempt = attempts.find((item) => item.id === id);
-    if (kind === 'ai' && aiDetail.data) return <AnalysisDetails back={base} row={aiDetail.data} account={aiAccounts.get(aiDetail.data.account_id) ?? aiDetail.data.account_id} />;
+    const isAi = kind === 'ai';
+    const reading = isAi ? aiDetail.loading : feed.tts.loading && !feed.tts.requested.length;
+    if (isAi && aiDetail.data && aiDetail.data.id === id) return <AnalysisDetails back={base} row={aiDetail.data} account={aiAccounts.get(aiDetail.data.account_id) ?? aiDetail.data.account_id} />;
     if (kind === 'tts' && attempt) return <SynthesisDetails back={base} row={attempt} account={accounts.get(attempt.account_id)}
       book={bookName(attempt)} group={attempt.group_id ? groups.get(attempt.group_id) : undefined} />;
     return <ProviderPage title='调用详情' back={base}>
-      <AiFeedback error={error} retry={retry} />
-      <p role='status'>{loading ? '正在读取…' : '调用记录不可用'}</p>
+      <AiFeedback error={isAi ? aiDetail.error : feed.tts.error} retry={() => isAi ? void aiDetail.refresh() : feed.retry('tts')} />
+      <p role='status'>{reading ? '正在读取…' : '调用记录不可用'}</p>
       <ProviderRow title='查看调用明细' href={base} />
     </ProviderPage>;
   }
@@ -223,7 +210,6 @@ export function AdminUsageCalls({ api, base, scope, book, detail, period, change
   }
   function setPeriod(next: typeof period) {
     (book ? setLegacyPeriod : change)(next);
-    setCursors([]);
   }
   function filter(field: keyof Filters, value?: string) {
     if (field === 'account') setFilters({ account: value });
@@ -231,69 +217,88 @@ export function AdminUsageCalls({ api, base, scope, book, detail, period, change
       const keepStatus = aiOnly && (selected?.startsWith('ai:') || isAiSource(value));
       setFilters({ account: selected, source: value, status: keepStatus ? status : undefined });
     } else setFilters({ ...filters, [field]: value });
-    setCursors([]);
   }
-  const totals = page.usage?.summary;
-  const aiSummary = aiUsage?.summary;
+  const totals = feed.ttsSummary;
+  const aiSummary = feed.aiSummary;
   const aiCallsCount = (aiSummary?.detailed.calls ?? 0) + (aiSummary?.analysis_batches.calls ?? 0);
   const calls = aiCallsCount + (totals?.requests ?? attempts.length);
   const tokens = (aiSummary?.detailed.total_tokens ?? 0) + (aiSummary?.analysis_batches.total_tokens ?? 0);
   const chars = totals?.chars ?? attempts.reduce((sum, row) => sum + row.requested_chars, 0);
-  const next = { ai: showAi ? aiUsage?.next_cursor : null, tts: showTts ? page.usage?.next_cursor : null };
-  const hasNext = !!(next.ai || next.tts);
+  function renderRow(entry: UsageRow) {
+    const { kind, row } = entry;
+    const href = `${base}/detail/${kind}/${encodeURIComponent(row.id)}`;
+    return kind === 'ai' ? <ProviderRow key={href} href={href}
+      title={`${row.model_id} · ${callSource(row)} · ${aiCallStatuses[row.status]}`}
+      sub={`${utcTime(row.at)} · ${row.total_tokens == null ? 'Token 未返回' : `${quantity(row.total_tokens)} Token`} · ${aiAccounts.get(row.account_id) ?? row.account_id}`} />
+      : <ProviderRow key={href} href={href} title={`${voiceName(row, accounts.get(row.account_id))} · ${statuses[row.status]}`}
+        sub={`${utcTime(row.started_at)} · ${row.source ? `${sources[row.source]} · ` : ''}${quantity(row.requested_chars)} 字符 · ${bookName(row)}`} />;
+  }
   const sourceOptions = new Map<string, string>(selected?.startsWith('ai:') ? [] : Object.entries(sources));
   if (!selected?.startsWith('tts:')) {
     if (!selected?.startsWith('ai:')) sourceOptions.set('ai', 'AI 调用');
     for (const [id, label] of Object.entries(aiCallSources)) sourceOptions.set(id, label);
   }
+  const statusOptions = new Map<string, string>(Object.entries(aiOnly ? aiCallStatuses : statuses));
+  const summary = [selected && accountOptions.get(selected), status && statusOptions.get(status),
+    book_id === '' ? '未归属' : book_id && books.get(book_id), source && sourceOptions.get(source),
+    provider !== undefined && providerOptions.get(provider), group_id !== undefined && groups.get(group_id),
+    filters.plugin_id, filters.operation].filter(Boolean).join(' · ');
   return <ProviderPage title='调用明细' back={scope ? usageHref(scope.kind, scope.id) : '#tts-usage'}>
     <ProviderPanel>
       <div className='pv-filters'>
         <UsagePeriodFields period={range} change={setPeriod} />
-        <Filter label='账号' value={selected} options={accountOptions} disabled={!!scope} change={(value) => filter('account', value)} />
-        <Filter label='状态' value={status} options={new Map(Object.entries(aiOnly ? aiCallStatuses : statuses))} change={(value) => filter('status', value)} />
-        {!aiOnly && <Filter label='书籍' value={book_id} options={new Map([['', '未归属'], ...books])} change={(value) => filter('book_id', value)} />}
-        <Filter label='来源' value={source} options={sourceOptions} change={(value) => filter('source', value)} />
       </div>
-      {source === 'plugin' && <form className='pv-filters' onSubmit={(event) => {
-        event.preventDefault();
-        const data = new FormData(event.currentTarget);
-        setFilters({ ...filters, plugin_id: String(data.get('plugin_id')), operation: String(data.get('operation')) });
-        setCursors([]);
-      }}>
-        <label className='pbs-admin-field'>插件 ID
-          <Input name='plugin_id' defaultValue={filters.plugin_id} maxLength={512} pattern={usageFilterPattern} placeholder='精确匹配' />
-        </label>
-        <label className='pbs-admin-field'>操作
-          <Input name='operation' defaultValue={filters.operation} maxLength={512} pattern={usageFilterPattern} placeholder='精确匹配' />
-        </label>
-        <Button type='submit' className='pbs-admin-button'>筛选插件调用</Button>
-      </form>}
-      {!aiOnly && <details><summary>更多合成筛选</summary>
+      {mobile && <Button className='pbs-admin-button' aria-expanded={showFilters}
+        style={{ maxWidth: '100%' }} onClick={() => setShowFilters(value => !value)}>
+        <span className='truncate'>{showFilters ? '收起筛选' : '筛选调用'}{summary && ' · ' + summary}</span>
+      </Button>}
+      <div hidden={mobile && !showFilters}>
         <div className='pv-filters'>
-          <Filter label='供应商' value={provider} options={providerOptions} change={(value) => filter('provider', value)} />
-          <Filter label='音色组' value={group_id} options={new Map([['', '无音色组'], ...groups])} change={(value) => filter('group_id', value)} />
+          <Filter label='账号' value={selected} options={accountOptions} disabled={!!scope} change={(value) => filter('account', value)} />
+          <Filter label='状态' value={status} options={statusOptions} change={(value) => filter('status', value)} />
+          {!aiOnly && <Filter label='书籍' value={book_id} options={new Map([['', '未归属'], ...books])} change={(value) => filter('book_id', value)} />}
+          <Filter label='来源' value={source} options={sourceOptions} change={(value) => filter('source', value)} />
         </div>
-      </details>}
-      <AiFeedback error={error} retry={retry} />
+        {source === 'plugin' && <form className='pv-filters' onSubmit={(event) => {
+          event.preventDefault();
+          const data = new FormData(event.currentTarget);
+          setFilters({ ...filters, plugin_id: String(data.get('plugin_id')), operation: String(data.get('operation')) });
+        }}>
+          <label className='pbs-admin-field'>插件 ID
+            <Input name='plugin_id' defaultValue={filters.plugin_id} maxLength={512} pattern={usageFilterPattern} placeholder='精确匹配' />
+          </label>
+          <label className='pbs-admin-field'>操作
+            <Input name='operation' defaultValue={filters.operation} maxLength={512} pattern={usageFilterPattern} placeholder='精确匹配' />
+          </label>
+          <Button type='submit' className='pbs-admin-button'>筛选插件调用</Button>
+        </form>}
+        {!aiOnly && <details open={expanded} onToggle={event => setExpanded(event.currentTarget.open)}><summary>更多合成筛选</summary>
+          <div className='pv-filters'>
+            <Filter label='供应商' value={provider} options={providerOptions} change={(value) => filter('provider', value)} />
+            <Filter label='音色组' value={group_id} options={new Map([['', '无音色组'], ...groups])} change={(value) => filter('group_id', value)} />
+          </div>
+        </details>}
+      </div>
+      <AiFeedback error={ai.error} retry={() => void ai.refresh()} />
+      <AiFeedback error={tts.error} retry={() => void tts.refresh()} />
+      <AiFeedback error={!ttsQuery ? '请选择有效的起止日期。' : ''} />
       <div className='pv-spread'>
         {loading ? <span role='status'>正在读取…</span> : <strong>{error ? '已读取' : '共'} {quantity(calls)} 次调用</strong>}
-        <Button className='pbs-admin-button' onClick={() => { setFilters({}); setPeriod(currentPeriod()); }}>重置筛选</Button>
+        <Button className='pbs-admin-button' onClick={() => { setFilters({}); setPeriod(currentPeriod()); feed.reset(); }}>重置筛选</Button>
       </div>
       {!loading && <small>{quantity(tokens)} Token · {quantity(chars)} 字符</small>}
+      {mobile ? <AdminUsageMobile key={`${feed.ai.query}|${feed.tts.query}`} rows={feed.rows} position={position}
+        render={renderRow} more={feed.canLoad ? () => feed.more() : undefined} />
+        : feed.rows.filter(entry => entry.page === feed.page).map(renderRow)}
       {!selected?.startsWith('tts:') && <small>AI 明细只展示账本中的真实请求。供应商未返回的 Token 保留为空，历史合并记录会标注记录粒度。</small>}
-      {aiCallRows.map((row) => <ProviderRow key={`ai:${row.id}`}
-        title={`${row.model_id} · ${callSource(row)} · ${aiCallStatuses[row.status]}`}
-        sub={`${utcTime(row.at)} · ${row.total_tokens == null ? 'Token 未返回' : `${quantity(row.total_tokens)} Token`} · ${aiAccounts.get(row.account_id) ?? row.account_id}`}
-        href={`${base}/detail/ai/${encodeURIComponent(row.id)}`} />)}
-      {attempts.map((row) => <ProviderRow key={row.id} title={`${voiceName(row, accounts.get(row.account_id))} · ${statuses[row.status]}`}
-        sub={`${utcTime(row.started_at)} · ${quantity(row.requested_chars)} 字符 · ${bookName(row)}`}
-        href={`${base}/detail/tts/${encodeURIComponent(row.id)}`} />)}
+      {feed.ai.error && <AiFeedback error={`AI · ${feed.ai.error}`} retry={() => feed.retry('ai')} />}
+      {feed.tts.error && <AiFeedback error={`语音合成 · ${feed.tts.error}`} retry={() => feed.retry('tts')} />}
+      {feed.loading && !loading && <p role='status'>正在读取更多调用…</p>}
       {!calls && !loading && !error && <p>此范围内暂无调用。</p>}
-      {(cursors.length > 0 || hasNext) && <div className='pbs-admin-actions'>
-        <Button className='pbs-admin-button' disabled={loading || !cursors.length} onClick={() => setCursors(cursors.slice(0, -1))}>上一页</Button>
-        <span>第 {cursors.length + 1} 页</span>
-        <Button className='pbs-admin-button' disabled={loading || !hasNext} onClick={() => setCursors([...cursors, next])}>下一页</Button>
+      {!mobile && (feed.page > 0 || feed.hasNext) && <div className='pbs-admin-actions'>
+        <Button className='pbs-admin-button' disabled={feed.loading || !feed.page} onClick={() => feed.more(feed.page - 1)}>上一页</Button>
+        <span>第 {feed.page + 1} 页</span>
+        <Button className='pbs-admin-button' disabled={feed.loading || !feed.hasNext || !!feed.ai.error || !!feed.tts.error} onClick={() => feed.more(feed.page + 1)}>下一页</Button>
       </div>}
     </ProviderPanel>
   </ProviderPage>;

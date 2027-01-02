@@ -101,7 +101,7 @@ it('uses the existing local password for admin confirmation on an OIDC-only site
 
 it.each(['设置密码', '添加通行密钥'])('keeps explicit confirmation for the first admin credential (%s)', async name => {
   const { api, writes, onClose } = setup(oidcAdmin);
-  render(<AccountSecurity api={api} onClose={onClose} />);
+  render(<AccountSecurity page='methods' api={api} onClose={onClose} />);
   fireEvent.click(await button(name));
   const password = name === '设置密码';
   if (password) fireEvent.change(await screen.findByLabelText('新密码'), { target: { value: 'fixture2' } });
@@ -119,7 +119,7 @@ it.each(['设置密码', '添加通行密钥'])('keeps explicit confirmation for
 
 it('requires the preferred key after OIDC binding but verifies a new password separately', async () => {
   const { api, writes, onClose } = setup({ ...oidcAdmin, passkeys: [key], admin_verification: 'passkey' });
-  render(<AccountSecurity api={api} verified onClose={onClose} />);
+  render(<AccountSecurity page='methods' api={api} verified onClose={onClose} />);
   fireEvent.click(await button('设置密码'));
   expect(screen.queryByLabelText('新密码')).toBeNull();
   fireEvent.click(await button('验证通行密钥'));
@@ -139,7 +139,7 @@ it('requires the preferred key after OIDC binding but verifies a new password se
 
 it('hides passkey registration without an RP and does not accept an OIDC return as admin proof', async () => {
   const { api, onClose } = setup({ ...oidcAdmin, passkey_available: false, has_password: true, admin_verification: 'password' });
-  render(<AccountSecurity api={api} verified onClose={onClose} />);
+  render(<AccountSecurity page='methods' api={api} verified onClose={onClose} />);
   await button('修改密码');
   expect(screen.queryByText('添加通行密钥')).toBeNull();
   fireEvent.click(await button('修改密码'));
@@ -150,7 +150,7 @@ it('hides passkey registration without an RP and does not accept an OIDC return 
 
 it('keeps the original verification step when the server rejects a local proof', async () => {
   const { api, onClose } = setup({ ...oidcAdmin, has_password: true, admin_verification: 'password' });
-  render(<AccountSecurity api={api} onClose={onClose} />);
+  render(<AccountSecurity page='methods' api={api} onClose={onClose} />);
   fireEvent.click(await button('修改密码'));
   vi.spyOn(api, 'authRequest').mockResolvedValueOnce({ ok: false });
   await verifyPassword();
@@ -163,7 +163,7 @@ it('keeps the original verification step when the server rejects a local proof',
 
 it('keeps OIDC reauthentication for an ordinary member', async () => {
   const { api, writes, onClose } = setup({ methods: ['oidc', 'password'], oidc: true, target: null, has_password: false });
-  render(<AccountSecurity api={api} onClose={onClose} />);
+  render(<AccountSecurity page='methods' api={api} onClose={onClose} />);
   fireEvent.click(await button('设置密码'));
   const assign = vi.fn();
   vi.stubGlobal('location', { origin: location.origin, assign });
@@ -175,7 +175,7 @@ it('keeps OIDC reauthentication for an ordinary member', async () => {
 
 it('guides the original account from password proof through registration and verification to the shelf', async () => {
   const { api, writes, onClose } = setup();
-  render(<AccountSecurity api={api} onClose={onClose} />);
+  render(<AccountSecurity page='methods' api={api} onClose={onClose} />);
   await screen.findByText(/本站将改用通行密钥，请为当前账号添加通行密钥/);
   fireEvent.click(await button('添加通行密钥'));
   expect(writes).toEqual([]);
@@ -205,8 +205,9 @@ it('reuses an enrolled key during transition and respects the server verified li
 
 it.each(['oidc', 'passkey'] as Method[])('hides disabled methods and protects the only credential for %s', async method => {
   const { api, onClose } = setup({ methods: [method], target: null, passkeys: [key], oidc: true });
-  render(<AccountSecurity api={api} onClose={onClose} />);
-  await screen.findByText('登录会话');
+  render(<AccountSecurity page='methods' api={api} onClose={onClose} />);
+  await screen.findByText(method === 'oidc' ? '统一账号' : '通行密钥');
+  expect(screen.queryByText('登录会话')).toBeNull();
   expect(screen.queryByText('修改密码')).toBeNull();
   expect(screen.queryByText('解除统一账号关联')).toBeNull();
   if (method === 'oidc') expect(screen.queryByText('添加通行密钥')).toBeNull();
@@ -215,7 +216,7 @@ it.each(['oidc', 'passkey'] as Method[])('hides disabled methods and protects th
 
 it('sets a local credential for the existing username and verifies it without issuing a new login', async () => {
   const { api, writes, onClose } = setup({ target: ['password'], has_password: false, verified: [], passkeys: [key] });
-  render(<AccountSecurity api={api} onClose={onClose} />);
+  render(<AccountSecurity page='methods' api={api} onClose={onClose} />);
   await screen.findByText('本站用户名 · reader');
   fireEvent.click(await button('设置密码'));
   fireEvent.click(await button('验证通行密钥'));
@@ -230,10 +231,13 @@ it('sets a local credential for the existing username and verifies it without is
 
 it('renames a key and revokes the current session by public ID, clearing local state', async () => {
   const { api, writes, onClose } = setup({ passkeys: [key] });
-  render(<AccountSecurity api={api} onClose={onClose} />);
+  const { rerender } = render(<AccountSecurity page='methods' api={api} onClose={onClose} />);
   fireEvent.change(await screen.findByLabelText('密钥名称'), { target: { value: '电脑' } });
   fireEvent.click(await button('重命名'));
   await screen.findByText('已保存密钥名称。');
+  expect(screen.queryByText('撤销')).toBeNull();
+  rerender(<AccountSecurity key='devices' page='devices' api={api} onClose={onClose} />);
+  expect(screen.queryByText('最近登录记录')).toBeNull();
   fireEvent.click(await button('撤销'));
   await waitFor(() => expect(loadSession()).toBeNull());
   expect(writes).toEqual([

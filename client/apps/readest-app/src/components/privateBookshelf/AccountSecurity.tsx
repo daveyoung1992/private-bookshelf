@@ -48,8 +48,8 @@ const actionNames = {
 };
 const date = (value: number | string) => new Date(value).toLocaleString('zh-CN');
 
-type Props = { api: PrivateBookshelfApi; verified?: boolean; onClose: () => void };
-export default function AccountSecurity({ api, verified, onClose }: Props) {
+type Props = { page: 'methods' | 'devices' | 'history'; api: PrivateBookshelfApi; verified?: boolean; onClose: () => void };
+export default function AccountSecurity({ page, api, verified, onClose }: Props) {
   const [account, setAccount] = useState<AccountInfo>();
   const [action, setAction] = useState<Action>();
   const [proof, setProof] = useState(false);
@@ -141,6 +141,29 @@ export default function AccountSecurity({ api, verified, onClose }: Props) {
   </>;
   const chip = (on: boolean, onText: string, offText: string) =>
     <span className={`${s['chip']} ${on ? s['chipOn'] : ''}`}>{on ? onText : offText}</span>;
+  if (page === 'history') return <>
+    <section className={s['securityCard']}>
+      <div className={s['securityHead']}><strong>最近登录记录</strong></div>
+      {!account.history.length && <small>暂无登录记录</small>}
+      {account.history.map((event, index) => <div className={s['row']} key={index}>
+        <time>{date(event.created_at)}</time>{chip(event.outcome === 'success', '成功', '未通过')}
+      </div>)}
+    </section>
+  </>;
+  if (page === 'devices') return <>
+    {feedback}
+    <section className={s['securityCard']}>
+    <div className={s['securityHead']}><strong>登录会话</strong>{chip(true, `${account.sessions.length} 个`, '')}</div>
+    {account.sessions.map(session => <div key={session.id} className={s['row']}>
+      <span>{methodName[session.method]}{session.current && ' · 当前设备'}<small>{date(session.created_at)}</small></span>
+      <Button className={s['secondary']} disabled={busy} onClick={() => change(() =>
+        authRequest(api, '/api/account/sessions/revoke', { id: session.id }), '已撤销会话。', session.current)}>撤销</Button>
+    </div>)}
+    {account.sessions.some(session => !session.current) && <Button className={`${s['secondary']} ${s['methodButton']}`} disabled={busy}
+      onClick={() => change(() => authRequest(api, '/api/account/sessions/revoke', { others: true }), '已退出其他设备。')}>退出其他设备</Button>}
+    </section>
+  </>;
+
   if (action || verify) return <div className={s['form']}>
     {action && <strong>{actionNames[action.kind]} · {account.username}</strong>}
     {feedback}
@@ -210,20 +233,5 @@ export default function AccountSecurity({ api, verified, onClose }: Props) {
         ? hasOtherLogin('oidc') && <Button className={`${s['secondary']} ${s['methodButton']} ${s['dangerButton']}`} disabled={busy} onClick={() => begin({ kind: 'unlink' })}>解除统一账号关联</Button>
         : <Button className={`${s['secondary']} ${s['methodButton']}`} disabled={busy} onClick={() => begin({ kind: 'bind' })}>绑定统一账号</Button>}
     </section>}
-    <section className={s['securityCard']}>
-    <div className={s['securityHead']}><strong>登录会话</strong>{chip(true, `${account.sessions.length} 个`, '')}</div>
-    {account.sessions.map(session => <div key={session.id} className={s['row']}>
-      <span>{methodName[session.method]}{session.current && ' · 当前设备'}<small>{date(session.created_at)}</small></span>
-      <Button className={s['secondary']} disabled={busy} onClick={() => change(() =>
-        authRequest(api, '/api/account/sessions/revoke', { id: session.id }), '已撤销会话。', session.current)}>撤销</Button>
-    </div>)}
-    {account.sessions.some(session => !session.current) && <Button className={`${s['secondary']} ${s['methodButton']}`} disabled={busy}
-      onClick={() => change(() => authRequest(api, '/api/account/sessions/revoke', { others: true }), '已退出其他设备。')}>退出其他设备</Button>}
-    </section>
-    <section className={s['securityCard']}>
-      <div className={s['securityHead']}><strong>最近登录记录</strong></div>
-      {!account.history.length && <small>暂无记录</small>}
-      {account.history.map((event, index) => <small key={index}>{date(event.created_at)} · {event.outcome === 'success' ? '登录成功' : '未通过'}</small>)}
-    </section>
   </>;
 }

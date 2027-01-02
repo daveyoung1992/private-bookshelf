@@ -9,6 +9,47 @@ import type { Ctx } from './context.ts';
 import { HttpError, json, objectBody, decodePathSegment, responseSignal } from './io.ts';
 import { requireAdmin, refreshAdmin } from './access.ts';
 
+function hasOnly(value: unknown, keys: string[]): value is Record<string, unknown> {
+  return !!value && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).every(key => keys.includes(key));
+}
+
+function analysisBook(value: unknown) {
+  if (typeof value !== 'string' || !value.trim() || value.length > 100) throw new HttpError(400, 'invalid book_id');
+  return value;
+}
+
+function analysisBase(value: unknown) {
+  if (typeof value !== 'string' || !value.trim() || value.length > 160) throw new HttpError(400, 'invalid analysis base');
+  return value;
+}
+
+function startAnalysis({ aiJobs }: Ctx, adminId: string, body: Record<string, unknown>) {
+  // Only the explicit, closed legacy shape may start whole-book work.
+  if (Object.hasOwn(body, 'book_id')) {
+    if (!hasOnly(body, ['book_id', 'analysis_base'])) throw new HttpError(400, 'invalid whole-book request');
+    return aiJobs.start(analysisBook(body.book_id), adminId,
+      body.analysis_base === undefined ? undefined : analysisBase(body.analysis_base));
+  }
+  const { target, mode, request_id } = body;
+  if (!hasOnly(body, ['target', 'mode', 'request_id']) || !hasOnly(target, ['book_id', 'analysis_base', 'ranges']) ||
+      (mode !== 'missing' && mode !== 'rebuild') || typeof request_id !== 'string' ||
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(request_id)) {
+    throw new HttpError(400, 'invalid analysis request');
+  }
+  if (!Array.isArray(target.ranges) || !target.ranges.length) throw new HttpError(400, 'missing analysis ranges');
+  const ranges = target.ranges.map((range: unknown) => {
+    if (!hasOnly(range, ['start', 'end'])) throw new HttpError(400, 'invalid analysis range');
+    const { start, end } = range;
+    if (typeof start !== 'number' || !Number.isSafeInteger(start) || start < 1 ||
+        typeof end !== 'number' || !Number.isSafeInteger(end) || end < start) throw new HttpError(400, 'invalid analysis range');
+    return { start, end };
+  });
+  // Directory bounds and the confirmed base must be checked together in the creation transaction.
+  return aiJobs.startTarget(analysisBook(target.book_id), adminId, {
+    analysis_base: analysisBase(target.analysis_base), ranges, mode, request_id,
+  });
+}
+
 export async function routeAiAdmin(ctx: Ctx, method: string, path: string) {
   const admin = requireAdmin(ctx);
   const { aiSettings, aiJobs, db, res } = ctx;
@@ -142,9 +183,7 @@ export async function routeAiAdmin(ctx: Ctx, method: string, path: string) {
     return;
   }
   if (section === 'jobs' && !id && method === 'POST') {
-    const { book_id } = objectBody(ctx);
-    if (typeof book_id !== 'string' || !book_id || book_id.length > 100) throw new HttpError(400, 'invalid book_id');
-    const job = aiJobs.start(book_id, admin.id);
+    const job = startAnalysis(ctx, admin.id, objectBody(ctx));
     audit('job.start', job.id);
     json(res, 202, { job });
     return;
@@ -162,11 +201,21 @@ export async function routeAiAdmin(ctx: Ctx, method: string, path: string) {
     return;
   }
   if (section === 'jobs' && id && action === 'action' && parts.length === 3 && method === 'POST') {
-    const requested = objectBody(ctx).action;
-    if (requested !== 'pause' && requested !== 'resume' && requested !== 'cancel' && requested !== 'retry') {
-      throw new HttpError(400, 'invalid job action');
+    const body = objectBody(ctx);
+    const { action: requested, resultId, revisionId } = body;
+    let job;
+    if (requested === 'adopt' || requested === 'discard') {
+      if (!hasOnly(body, ['action', 'resultId', 'revisionId']) || typeof resultId !== 'number' ||
+          !Number.isSafeInteger(resultId) || resultId < 1 || typeof revisionId !== 'string' || !revisionId.trim() || revisionId.length > 200) {
+        throw new HttpError(400, 'invalid review action');
+      }
+      job = aiJobs.resolveReview(id, admin.id, requested, resultId, revisionId);
+    } else {
+      if (!hasOnly(body, ['action']) || (requested !== 'pause' && requested !== 'resume' && requested !== 'cancel' && requested !== 'retry')) {
+        throw new HttpError(400, 'invalid job action');
+      }
+      job = aiJobs.action(id, requested);
     }
-    const job = aiJobs.action(id, requested);
     if (!job) throw new HttpError(404, 'analysis job not found');
     audit(`job.${requested}`, id);
     json(res, 200, { job });

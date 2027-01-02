@@ -54,7 +54,9 @@ type Chapter = { ordinal: number; words: number };
 type Job = Revision & { ordinal: number; status: string; error: string | null; retry_at: number | null; owner: string | null;
   automatic: number | null; inventory_clip_json: string | null; worker_ordinal: number | null };
 type ClipPart = Clip & { position: number; indexed?: number };
-type Lookahead = { ordinal: number; manifest_id: string; reserved: number[]; parts: Array<ClipPart & { duration: number }> };
+type Lookahead = { ordinal: number; manifest_id: string; position: number; paused: boolean; reserved: number[];
+  parts: Array<ClipPart & { duration: number }> };
+type RefillRange = { start: number; reserved: number[] };
 type InventoryRow = {
   book_id: string; priority: number; positions: number[]; continuous_ready: number;
   continuous_end: number | null; focus_ordinal: number | null;
@@ -67,13 +69,13 @@ type Supply = Footprint & {
 };
 type WindowTarget = {
   kind: 'active' | 'dormant' | 'first'; position?: Position; chapters: Chapter[];
-  future: Chapter[]; lead: number | null;
+  future: Chapter[]; lead: number | null; refill?: Chapter;
 };
 type Window = WindowTarget & { continuous: number; playable: number | null; risk: boolean };
 type AnalysisWindow = { active: boolean; current: number[]; audio: number[]; analysis: number[] };
 type Plan = {
   book: Demand; heat: number; windows: Window[]; current: Set<number>; jobs: Job[];
-  lookahead: Lookahead[]; focus: Position | undefined;
+  lookahead: Lookahead[]; refills: Map<number, Chapter>; focus: Position | undefined;
   failed: Set<number>; allocated: Set<number>; desired: Set<number>; evaluateAt: number; blocked?: Job;
   candidate: Candidate | null;
   supply: (ordinal: number) => Supply;
@@ -90,6 +92,11 @@ const heatOf = ({ played, warnings }: { played: number; warnings: number }) => p
 const isActive = (p: Position, now: number) => p.active_until > now && p.state !== 'stopped';
 const retentionRank = { active: 0, dormant: 1, first: 2 };
 const clipKey = ({ manifest_id, position }: InventoryClipTarget) => JSON.stringify({ manifest_id, position });
+const reservedCount = (state: Position['state']) => state === 'paused' ? 1 : 2;
+const refillRange = (anchors: Array<{ position: number; paused: boolean }>): RefillRange | undefined => anchors.length ? {
+  start: Math.min(...anchors.map(({ position, paused }) => position + (paused ? 1 : 2))),
+  reserved: [...new Set(anchors.flatMap(({ position, paused }) => paused ? [] : [position, position + 1]))],
+} : undefined;
 
 /** Demand and allocation only. The queue creates and owns execution leases. */
 export class AudioInventory {
@@ -260,9 +267,10 @@ export class AudioInventory {
       const moved = entered || seek || played > 0 || clipChanged;
       const newWindow = !previous || previous.active_until <= now || previous.ordinal !== input.ordinal || seek;
       const ordinal = moved || input.state === 'playing' ? input.ordinal : previous?.ordinal ?? input.ordinal;
-      // Clip-less heartbeats can follow a segment start. Clear the anchor on a new position or playback mode.
+      // Retain the last audible segment through a short pause and clip-less heartbeats.
       const clip_json = input.state === 'playing' && input.clip !== undefined ? clip
-        : input.state === 'playing' && !entered && !newWindow ? previous?.clip_json ?? null : null;
+        : ((input.state === 'paused' && input.ordinal === previous?.ordinal) ||
+          (input.state === 'playing' && !entered && !newWindow)) ? previous?.clip_json ?? null : null;
       const priorRemaining = ordinal === previous?.ordinal && previous.remaining_ms != null
         ? Math.max(0, previous.remaining_ms - played * previous.rate) : null;
       const session = {
@@ -384,17 +392,24 @@ export class AudioInventory {
         .get(bookId, ordinal)) return false;
       // Temporary capacity loss does not obsolete a queued or waiting job. Only a fresh claim needs an allocation.
       const { valid, invalid } = this.#positions(book);
-      if (this.#lookahead(book, valid.filter(p => p.ordinal === ordinal), now).length) return false;
+      const manifest = valid.some(p => p.ordinal === ordinal && p.clip_json && isActive(p, now))
+        ? this.#store.currentChapter({ ...book, chapter_ordinal: ordinal })?.manifest_id : undefined;
+      if (manifest && this.#refillRange(valid, ordinal, manifest, now)) return true;
       // Cleanup can run after allocation, even while a cached check is still fresh.
       const stillWanted = () => valid.some(p => isActive(p, now)) || !this.#store.isReclaimed({ ...book, chapter_ordinal: ordinal });
-      if (book.evaluate_at > now && invalid.length === 0) return (JSON.parse(book.desired_json) as number[]).includes(ordinal) && stillWanted();
+      if (book.evaluate_at > now && invalid.length === 0) {
+        if ((JSON.parse(book.desired_json) as number[]).includes(ordinal)) return stillWanted();
+        // The final write can satisfy a dormant refill before its worker releases the lease.
+        if (valid[0]?.state !== 'paused' || valid[0].ordinal !== ordinal || valid.some(p => isActive(p, now))) return false;
+      }
       const fingerprint = JSON.stringify([book.content_version, book.cast_revision_id, book.chapter_end, book.priority,
         valid.map(p => [p.user_id, p.session_id, p.ordinal, p.rate, p.state, isActive(p, now)])]);
       const cached = this.#checkedWindows.get(bookId);
       if (cached && cached.until > now && cached.fingerprint === fingerprint) return cached.ordinals.has(ordinal) && stillWanted();
       // Several segment boundaries can pass before the scheduler refreshes a changed book.
       const windows = this.#targets(book, valid, now, this.#supplies(book));
-      const ordinals = new Set(windows.flatMap(window => window.chapters.map(ch => ch.ordinal)));
+      const ordinals = new Set(windows.flatMap(({ chapters, refill }) =>
+        refill ? [refill.ordinal, ...chapters.map(ch => ch.ordinal)] : chapters.map(ch => ch.ordinal)));
       if (this.#checkedWindows.size >= 16) this.#checkedWindows.clear();
       this.#checkedWindows.set(bookId, { fingerprint, until: now + CHECK_INTERVAL, ordinals });
       return ordinals.has(ordinal) && stillWanted();
@@ -432,6 +447,21 @@ export class AudioInventory {
       .get(bookId, this.#now()) as { ordinal: number; clip_json: string } | undefined;
   }
 
+  forwardRange(bookId: string, ordinal: number, manifestId: string): RefillRange | undefined {
+    const book = this.#book(bookId);
+    return book && this.#refillRange(this.#positions(book).valid, ordinal, manifestId, this.#now());
+  }
+
+  #refillRange(positions: Position[], ordinal: number, manifestId: string, now: number): RefillRange | undefined {
+    const active = positions.filter(p => isActive(p, now));
+    const selected = active.length ? active : positions.slice(0, 1).filter(p => p.state === 'paused');
+    return refillRange(selected.flatMap(p => {
+      if (p.ordinal !== ordinal || !p.clip_json || (p.state !== 'playing' && p.state !== 'paused')) return [];
+      const { position, manifest_id } = JSON.parse(p.clip_json) as InventoryClipTarget;
+      return manifest_id === manifestId ? [{ position, paused: p.state === 'paused' }] : [];
+    }));
+  }
+
   hasClipGap(bookId: string): boolean {
     return atomic(this.#db, () => {
       const book = this.#book(bookId);
@@ -466,7 +496,7 @@ export class AudioInventory {
       const sequence = this.#sequence();
       db.prepare('UPDATE audio_inventory_books SET turn_seq=? WHERE book_id=?').run(sequence, bookId);
       for (const { position, chapters } of this.#targets(book, this.#positions(book).valid, this.#now(), supply)) {
-        if (position && (clip ? position.ordinal === ordinal : chapters.some(chapter => chapter.ordinal === ordinal))) db.prepare(`UPDATE audio_inventory_positions
+        if (position && (position.ordinal === ordinal || (!clip && chapters.some(chapter => chapter.ordinal === ordinal)))) db.prepare(`UPDATE audio_inventory_positions
           SET served_seq=? WHERE book_id=? AND user_id=? AND session_id=?`).run(sequence, bookId, position.user_id, position.session_id);
       }
     });
@@ -650,7 +680,7 @@ export class AudioInventory {
   }
 
   #lookahead(book: Demand, positions: Position[], now: number, indexed = false): Lookahead[] {
-    const playing = positions.filter(p => p.state === 'playing' && p.clip_json && isActive(p, now));
+    const playing = positions.filter(p => (p.state === 'playing' || p.state === 'paused') && p.clip_json && isActive(p, now));
     if (!playing.length) return [];
     const db = this.#db;
     const language = audioTableExists(db, 'books') ? String(db.prepare('SELECT language FROM books WHERE id=?').get(book.book_id)?.language) : '';
@@ -660,23 +690,26 @@ export class AudioInventory {
       const chapter = this.#store.currentChapter({ ...book, chapter_ordinal: p.ordinal });
       if (chapter?.manifest_id !== manifest_id) return [];
       const goal = LOOKAHEAD_MS * p.rate;
+      const reservedParts = reservedCount(p.state);
+      // With only clip-sized capacity during a pause, prepare the first line needed on resume.
+      const lookaheadParts = p.state === 'paused' ? 1 : Math.ceil(goal / MIN_CLIP_MS);
       const rows = db.prepare(`SELECT position,source,start,end ${indexed ? `, (e.state='ready' AND EXISTS (
         SELECT 1 FROM shared_audio_segments s JOIN tts_audio_manifests m ON m.storage_chapter_id=s.chapter_id
         WHERE m.id=e.manifest_id AND s.source=e.source AND s.start=e.start AND s.end=e.end AND s.hash=e.object_hash
       )) AS indexed` : ''} FROM tts_manifest_entries e
         WHERE manifest_id=? AND position>=? ORDER BY position LIMIT ?`)
-        .all(manifest_id, position, 2 + Math.ceil(goal / MIN_CLIP_MS)) as ClipPart[];
+        .all(manifest_id, position, reservedParts + lookaheadParts) as ClipPart[];
       if (rows[0]?.position !== position) return [];
-      const reserved = rows.slice(0, 2).map(part => part.position);
+      const reserved = Array.from({ length: reservedParts }, (_, i) => position + i);
       const parts: Lookahead['parts'] = [];
       let duration = 0;
-      for (const part of rows.slice(2)) {
+      for (const part of rows.slice(reservedParts)) {
         const estimate = Math.max(MIN_CLIP_MS, (part.end - part.start) * msPerCharacter);
         parts.push({ ...part, duration: estimate });
         duration += estimate;
         if (duration >= goal) break;
       }
-      return [{ ordinal: p.ordinal, manifest_id, reserved, parts }];
+      return [{ ordinal: p.ordinal, manifest_id, position, paused: p.state === 'paused', reserved, parts }];
     });
   }
 
@@ -792,7 +825,12 @@ export class AudioInventory {
       const future = this.#chapters(book, position?.ordinal ?? 0, position ? 1 : 1 + ahead);
       const first = future[0];
       const chapters = first && !this.#store.isReclaimed({ ...book, chapter_ordinal: first.ordinal }) ? [first] : [];
-      return [{ kind: position ? 'dormant' : 'first', position, chapters, future, lead: null }];
+      const paused = position?.state === 'paused' ? { ...book, chapter_ordinal: position.ordinal } : null;
+      const bound = paused && position?.clip_json &&
+        this.#store.currentChapter(paused)?.manifest_id === (JSON.parse(position.clip_json) as InventoryClipTarget).manifest_id;
+      const refill = paused && !this.#store.isReclaimed(paused) && (bound || supply(position.ordinal).segments > 0)
+        ? this.#chapters(book, position.ordinal - 1, 1)[0] : undefined;
+      return [{ kind: position ? 'dormant' : 'first', position, chapters, future, lead: null, refill }];
     }
     const heat = heatOf(heatAt(book, now));
     const lead = ahead && active.every(p => p.remaining_ms === null) ? null : this.#leadTime(book);
@@ -830,15 +868,16 @@ export class AudioInventory {
       const windows = this.#targets(book, valid, now, supply).map(target => this.#window(target, supply));
       const desired = new Set(windows.flatMap(window => window.chapters.map(chapter => chapter.ordinal)));
       const lookahead = this.#lookahead(book, active.filter(p => p.clip_json && !supply(p.ordinal).complete), now, !!scope);
-      const complete = [...desired].every(ordinal => supply(ordinal).complete) &&
-        !lookahead.some(window => this.#firstClipGap(book, lookahead, window));
-      if ((!active.length || complete) && book.priority) {
-        book.priority = 0;
-        if (commit) {
-          book.turn_seq = this.#sequence();
-          db.prepare('UPDATE audio_inventory_books SET priority=0,turn_seq=? WHERE book_id=?').run(book.turn_seq, book.book_id);
-        }
+      const refills = new Map<number, Chapter>();
+      for (const { refill } of windows) if (refill && !supply(refill.ordinal).complete) refills.set(refill.ordinal, refill);
+      for (const [ordinal, sessions] of Map.groupBy(lookahead, window => window.ordinal)) {
+        const { manifest_id } = sessions[0]!;
+        const range = refillRange(sessions)!;
+        if (range.reserved.length && !this.#hasForwardGap(book, ordinal, manifest_id, range, !!scope)) continue;
+        const chapter = this.#chapters(book, ordinal - 1, 1)[0];
+        if (chapter?.ordinal === ordinal) refills.set(ordinal, chapter);
       }
+      for (const ordinal of refills.keys()) desired.add(ordinal);
       const failed = new Set<number>();
       for (const row of db.prepare('SELECT ordinal,manifest FROM audio_inventory_failures WHERE book_id=?').all(book.book_id)) {
         const ordinal = Number(row.ordinal);
@@ -847,13 +886,24 @@ export class AudioInventory {
         } else failed.add(ordinal);
       }
       plans.push({ book, heat, windows, supply, desired, failed, candidate: null, allocated: new Set(), focus: valid[0],
-        lookahead,
+        lookahead, refills,
         jobs: jobs.get(book.book_id) ?? [],
         current: new Set(active.map(p => p.ordinal)),
         evaluateAt: active.reduce((time, p) => Math.min(time, p.active_until), now + MINUTE) });
     }
     const spare = this.#allocate(plans, budget);
     for (const plan of plans) {
+      const { book, windows, lookahead, refills, allocated, supply } = plan;
+      const complete = windows.every(window => window.chapters.every(chapter => supply(chapter.ordinal).complete)) &&
+        ![...refills.keys()].some(ordinal => allocated.has(ordinal)) &&
+        !lookahead.some(window => this.#firstClipGap(book, lookahead, window));
+      if ((!plan.current.size || complete) && book.priority) {
+        book.priority = 0;
+        if (commit) {
+          book.turn_seq = this.#sequence();
+          db.prepare('UPDATE audio_inventory_books SET priority=0,turn_seq=? WHERE book_id=?').run(book.turn_seq, book.book_id);
+        }
+      }
       const waits = plan.jobs.filter(job => job.automatic && sameVersion(plan.book, job) &&
         job.status === 'waiting' && (job.retry_at ?? Infinity) > now);
       for (const wait of waits) if (wait.retry_at !== null) plan.evaluateAt = Math.min(plan.evaluateAt, wait.retry_at);
@@ -862,7 +912,10 @@ export class AudioInventory {
       const manual = this.#manualWorker(plan.jobs);
       const held = manual?.worker_ordinal;
       if (!running && !plan.book.paused) {
-        plan.candidate = this.#clipCandidate(plan, spare, waits, held) ?? (wholeWait ? null : this.#candidate(plan, held));
+        const current = [...plan.refills.keys()].find(ordinal => ordinal !== held && plan.allocated.has(ordinal) &&
+          !waits.some(wait => wait.ordinal === ordinal));
+        plan.candidate = current !== undefined ? { ordinal: current, urgent: plan.current.has(current) }
+          : this.#clipCandidate(plan, spare, waits, held) ?? (wholeWait ? null : this.#candidate(plan, held));
       }
       const conflict = held != null && (plan.desired.has(held) || plan.lookahead.some(w => w.ordinal === held)) && !plan.supply(held).complete;
       plan.blocked = running ?? (plan.candidate === null ? wholeWait ?? waits[0] ?? (conflict ? manual : undefined) : undefined);
@@ -895,9 +948,10 @@ export class AudioInventory {
         }
       }
     }
-    for (let layer = 0; layer < MAX_WINDOW; layer++) {
+    // Reserve current-chapter growth first. The future window retains all of its layers.
+    for (let layer = -1; layer < MAX_WINDOW; layer++) {
       const requests = plans.flatMap(plan => plan.windows.flatMap(window => {
-        const chapter = window.chapters[layer];
+        const chapter = layer === -1 ? plan.refills.get(window.position?.ordinal ?? 0) : window.chapters[layer];
         if (!chapter || plan.allocated.has(chapter.ordinal) || plan.failed.has(chapter.ordinal)) return [];
         if (layer > 0 && window.chapters.slice(0, layer).some(prior =>
           !plan.allocated.has(prior.ordinal) && !plan.failed.has(prior.ordinal))) return [];
@@ -962,13 +1016,22 @@ export class AudioInventory {
       !(part.indexed ?? this.#store.lookup({ ...chapter, ...part })));
   }
 
+  #hasForwardGap(book: Demand, ordinal: number, manifestId: string, range: RefillRange, indexed: boolean): boolean {
+    const chapter = this.#store.currentChapter({ ...book, chapter_ordinal: ordinal });
+    if (chapter?.manifest_id !== manifestId) return false;
+    const parts = this.#db.prepare(`SELECT position,source,start,end,state FROM tts_manifest_entries
+      WHERE manifest_id=? AND position>=? AND position NOT IN (SELECT value FROM json_each(?)) ORDER BY position`)
+      .all(manifestId, range.start, JSON.stringify(range.reserved)) as Array<ClipPart & { state: string }>;
+    return parts.some(part => part.state !== 'ready' || (!indexed && !this.#store.lookup({ ...chapter, ...part })));
+  }
+
   #clipCandidate(plan: Plan, budget: number, waits: Job[], manual?: number | null): Candidate | null {
     if (budget <= 0) return null;
     const waiting = new Set(waits.map(job => job.inventory_clip_json));
     const failed = new Set(plan.jobs.filter(job => job.status === 'failed').map(job => job.inventory_clip_json));
     for (const window of plan.lookahead) {
       const { ordinal, manifest_id } = window;
-      if (ordinal === manual) continue;
+      if (ordinal === manual || waits.some(wait => wait.ordinal === ordinal && !wait.inventory_clip_json)) continue;
       const part = this.#firstClipGap(plan.book, plan.lookahead, window, failed);
       if (!part || part.duration * BYTES_PER_MS + 44 > budget) continue;
       const clip = { manifest_id, position: part.position };

@@ -26,8 +26,21 @@ function recording(media: ChapterMedia) {
   return { tracks, timed, duration, voiceCount };
 }
 
-export function ChapterPlayer({ api, media, active, setActive, suspended }: Props & {
-  active: boolean; setActive: (value: boolean) => void; suspended?: boolean;
+export function RecordingScope({ media, manual }: { media: ChapterMedia; manual: boolean }) {
+  const { tracks, timed, duration } = recording(media);
+  const length = !timed ? '总时长未知' : duration < 1000 ? '不足 1 秒' : time(duration);
+  return <div className='pbs-admin-stack' style={{ gap: 6 }}>
+    <strong>当前{media.status === 'complete' ? '完整可播' : '部分可播'} · {tracks.length} 段 · {length}</strong>
+    {media.deletion_references !== undefined && <p>共将移除 {media.deletion_references} 条录音引用。</p>}
+    <p>将删除本章全部录音，包括保留的旧录音。{manual
+      ? '手动替换过正文时，可能包括同一位置原章节的录音。'
+      : '不涉及原正文的录音。'}</p>
+    <p>保留正文、分析、其他章节和仍被引用的文件。删除后无法直接撤销，再次收听可能需要重新合成并消耗用量。</p>
+  </div>;
+}
+
+export function ChapterPlayer({ api, media, active, setActive, suspended, showText = true }: Props & {
+  active: boolean; setActive: (value: boolean) => void; suspended?: boolean; showText?: boolean;
 }) {
   const { tracks, timed, duration, voiceCount } = useMemo(() => recording(media), [media]);
   const [position, setPosition] = useState(0);
@@ -156,7 +169,7 @@ export function ChapterPlayer({ api, media, active, setActive, suspended }: Prop
         <Undo2 size={16} />{timed ? '15 秒' : '上一段'}
       </Button>
     </div>
-    {(active || paused) && <p>{tracks[indexAt(position)]?.clip.text}</p>}
+    {showText && (active || paused) && <p>{tracks[indexAt(position)]?.clip.text}</p>}
     {error && <p role='alert'>{error}</p>}
   </div>;
 }

@@ -50,6 +50,25 @@ test('AI usage keeps analysis rows and standalone calls separate without inventi
   }, { input_tokens: 115, output_tokens: 60, total_tokens: 175, calls: 3 });
 });
 
+test('shared chapter results do not transfer historical charges or count zero-call reuse as a request', () => {
+  using db = fixture();
+  db.exec(`INSERT INTO ai_analysis_jobs VALUES ('producer','book'),('reuse','book'),('replacement','book')`);
+  const model = { accountId: 'account', modelId: 'model', configId: 'config' };
+  for (const [job, calls] of [['producer', 1], ['producer', 1], ['reuse', 0], ['replacement', 1]] as const) {
+    recordAnalysisUsage(db, job, 'shared', model, { input_tokens: calls * 10, output_tokens: calls, calls });
+  }
+  const page = listAiUsageCalls(db, new URLSearchParams('book_id=book&chapter_id=shared'));
+  assert.deepEqual(page.calls.map(row => row.job_id).sort(), ['producer', 'producer', 'replacement']);
+  assert.equal(page.summary.analysis_batches.calls, 3);
+  assert.equal(page.summary.analysis_batches.total_tokens, 33);
+  assert.deepEqual(listAiUsageCalls(db, new URLSearchParams('job_id=reuse')).calls, []);
+  db.exec("DELETE FROM ai_analysis_jobs WHERE id='producer'");
+  const history = listAiUsageCalls(db, new URLSearchParams('job_id=producer'));
+  assert.deepEqual(history.calls.map(row => [row.source, row.book_id, row.chapter_id]),
+    [['analysis_unknown', null, 'shared'], ['analysis_unknown', null, 'shared']]);
+  assert.equal(history.summary.analysis_batches.calls, 2);
+});
+
 test('failed provider calls keep the reported tokens and status in the detail ledger', async () => {
   using db = fixture();
   await assert.rejects(trackAiUsage(db, { accountId: 'account-2', modelId: 'model-2' }, 'connection_test', async () => {

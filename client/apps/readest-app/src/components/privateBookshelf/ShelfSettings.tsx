@@ -1,6 +1,6 @@
-import { Button, Disclosure, DisclosureButton, DisclosurePanel, Radio, RadioGroup } from '@headlessui/react';
-import { ChevronLeft, ChevronRight, Info, LayoutGrid, LogOut, Palette, Server, ShieldCheck } from 'lucide-react';
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { Button, Radio, RadioGroup } from '@headlessui/react';
+import { BookOpen, ChevronLeft, ChevronRight, Headphones, History, Info, KeyRound, LayoutGrid, LogOut, MonitorSmartphone, Palette, Server, type LucideIcon } from 'lucide-react';
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import type { Capabilities, PrivateBookshelfApi, PublicUser } from '@/services/privateBookshelf';
 import {
   clampReadingFontSize, DEFAULT_READING_FONT_SIZE, MAX_READING_FONT_SIZE, MIN_READING_FONT_SIZE,
@@ -18,12 +18,12 @@ export function ShelfAccountLinks({ ready, admin, onLogout }: {
   onLogout: () => void;
 }) {
   return <>
-    {ready && admin && <a className={s['service']} aria-label='后台管理（书籍 / 用户）' href='/readest/admin.html'>
+    {ready && admin && <div className={s['groupCard']}><a className={s['service']} aria-label='后台管理（书籍 / 用户）' href='/readest/admin.html'>
       <span className={s['rowIcon']}><LayoutGrid size={20} /></span><span>后台管理<small>书库、任务、成员与服务配置</small></span><ChevronRight size={18} />
-    </a>}
-    {ready && <Button className={`${s['service']} ${s['logoutRow']}`} aria-label='退出登录' onClick={onLogout}>
+    </a></div>}
+    {ready && <div className={s['groupCard']}><Button className={`${s['service']} ${s['logoutRow']}`} aria-label='退出登录' onClick={onLogout}>
       <span className={s['rowIcon']}><LogOut size={20} /></span><span>退出登录<small>退出后将停止当前朗读</small></span>
-    </Button>}
+    </Button></div>}
   </>;
 }
 
@@ -33,7 +33,9 @@ type SettingsProps = {
   capabilities: Capabilities | null;
   connectionError: string;
   hostForm: ReactNode;
-  hasPlayer?: boolean;
+  page: SettingsPage;
+  navigate: (page: SettingsPage) => void;
+  back: () => void;
   security?: 'setup' | 'verified' | null;
   onClose: () => void;
   children: ReactNode;
@@ -47,12 +49,10 @@ const lockTitles: { value: LockScreenTitle; label: string }[] = [
 ];
 
 function About({ sourceUrl, onBack }: { sourceUrl: string | null; onBack: () => void }) {
-  const heading = useRef<HTMLHeadingElement>(null);
-  useEffect(() => { heading.current?.focus(); }, []);
   return <article className={s['about']} aria-labelledby='shelf-about-heading'>
     <Button className={s['back']} onClick={onBack}><ChevronLeft size={20} />设置</Button>
     <header className={s['heading']}>
-      <h1 id='shelf-about-heading' ref={heading} tabIndex={-1}>关于私有书架</h1>
+      <h1 id='shelf-about-heading' tabIndex={-1}>关于私有书架</h1>
       <p>private-bookshelf · 私有化部署的私人书架</p>
     </header>
     <h2>这是什么</h2>
@@ -86,42 +86,150 @@ function About({ sourceUrl, onBack }: { sourceUrl: string | null; onBack: () => 
   </article>;
 }
 
-export function ShelfSettings({ api, user, capabilities, connectionError, hostForm, security, onClose, children }: SettingsProps) {
-  const [schemeOpen, setSchemeOpen] = useState(false);
-  const [aboutOpen, setAboutOpen] = useState(false);
-  const aboutButton = useRef<HTMLButtonElement>(null);
+const titles = {
+  root: '设置', security: '账号与安全', methods: '登录方式', devices: '登录设备', history: '登录记录',
+  reading: '阅读与外观', colors: '配色', listening: '听书', connection: '连接与诊断', about: '关于私有书架',
+};
+export type SettingsPage = keyof typeof titles;
+export function settingsParent(page: SettingsPage): SettingsPage {
+  if (page === 'colors') return 'reading';
+  if (page === 'methods' || page === 'devices' || page === 'history') return 'security';
+  return 'root';
+}
+
+// Keep only navigation in session history. Forms, security proofs and account data stay in React.
+export function useSettingsNavigation(onExit: () => void) {
+  const [page, setPage] = useState<SettingsPage | null>(null);
+  const visit = useRef(0);
+  const exit = useRef(onExit);
+  exit.current = onExit;
+  useEffect(() => {
+    const pop = (event: PopStateEvent) => {
+      const state = event.state?.pbsSettings;
+      if (visit.current && state?.visit === visit.current && Object.hasOwn(titles, state.page)) {
+        setPage(state.page);
+      } else if (page) {
+        setPage(null);
+        exit.current();
+      }
+    };
+    window.addEventListener('popstate', pop);
+    return () => window.removeEventListener('popstate', pop);
+  }, [page]);
+  function push(next: SettingsPage) {
+    // Next replaces entries marked __N on popstate, discarding the nested page.
+    history.pushState({ pbsSettings: { visit: visit.current, page: next } }, '');
+    setPage(next);
+  }
+  function open(next: SettingsPage = 'root') {
+    if (!page) {
+      visit.current = Date.now();
+      push('root');
+    }
+    if (next !== 'root') {
+      if (settingsParent(next) !== 'root') push(settingsParent(next));
+      push(next);
+    } else if (page && page !== 'root') {
+      history.go(settingsParent(page) === 'root' ? -1 : -2);
+    }
+  }
+  function close() {
+    if (page && history.state?.pbsSettings?.visit === visit.current) {
+      history.go(page === 'root' ? -1 : settingsParent(page) === 'root' ? -2 : -3);
+    }
+    reset();
+    onExit();
+  }
+  function reset() {
+    visit.current = 0;
+    setPage(null);
+  }
+  return { page, open, navigate: push, back: () => history.back(), close, reset };
+}
+
+export function ShelfSettings({ api, user, capabilities, connectionError, hostForm, security, onClose, children, page, navigate, back }: SettingsProps) {
   const currentScheme = useCurrentScheme();
   const preferences = useShelfPreferences();
   const fontSize = clampReadingFontSize(preferences.fontSize) ?? DEFAULT_READING_FONT_SIZE;
+  const highlight = preferences.highlight === 'off' ? '高亮已关' : preferences.highlight === 'sentence' ? '整句高亮' : '整段高亮';
   const displayName = user?.display_name || user?.username || '';
   const sourceUrl = capabilities?.source_url ?? null;
-  useEffect(() => { if (security) setAboutOpen(false); }, [security]);
-
-  return <section className={s['settings']} aria-label='设置'>
-    <div hidden={aboutOpen}>
-      <header className={s['heading']}>
-        <h1 id='settings-heading'>设置</h1>
-        <p>账号、外观、阅读与听书，都在这一处调</p>
-      </header>
-      {user && <div className={s['account']}>
-        <span className={s['avatar']} aria-hidden='true'>{Array.from(displayName)[0]?.toUpperCase()}</span>
-        <span className={s['accountMeta']}><strong>{displayName} <span className={s['badge']}>{user.role === 'admin' ? '管理员' : '成员'}</span></strong>
-          <small>@{user.username} · 私有书架账号</small></span>
-      </div>}
-      <h2 className={s['groupTitle']}>外观</h2>
+  const section = useRef<HTMLElement>(null);
+  const positions = useRef(new Map<SettingsPage, number>());
+  const previous = useRef<SettingsPage | undefined>(undefined);
+  const active = page === 'colors' ? 'reading' : page;
+  const parent = settingsParent(active);
+  useLayoutEffect(() => {
+    const from = previous.current;
+    previous.current = active;
+    const returning = from && settingsParent(from) === active;
+    const focus = returning && section.current?.querySelector<HTMLElement>(`[data-settings-page="${from}"]`);
+    window.scrollTo({ top: returning ? positions.current.get(active) ?? 0 : 0, behavior: 'instant' });
+    (focus || section.current?.querySelector('h1'))?.focus({ preventScroll: true });
+    const remember = () => positions.current.set(active, window.scrollY);
+    window.addEventListener('scroll', remember);
+    return () => window.removeEventListener('scroll', remember);
+  }, [active]);
+  const row = (next: SettingsPage, Icon: LucideIcon, detail?: string) => (
+    <Button className={s['service']} data-settings-page={next} onClick={() => navigate(next)}>
+      <span className={s['rowIcon']}><Icon size={20} /></span>
+      <span>{titles[next]}{detail && <small>{detail}</small>}</span><ChevronRight size={18} />
+    </Button>
+  );
+  return <section ref={section} className={s['settings']} aria-label='设置'>
+    {active === 'about' ? <About sourceUrl={sourceUrl} onBack={back} /> : <>
+      {active !== 'root' && <Button className={s['back']} onClick={back} aria-label={`返回${titles[parent]}`}>
+        <ChevronLeft size={20} />{titles[parent]}</Button>}
+      <header className={s['heading']}><h1 tabIndex={-1}>{titles[active]}</h1></header>
+      {active === 'root' && <>
+        {user && api && <Button className={s['account']} data-settings-page='security' aria-label={`账号与安全 · ${displayName}`} onClick={() => navigate('security')}>
+          <span className={s['avatar']} aria-hidden='true'>{Array.from(displayName)[0]?.toUpperCase()}</span>
+          <span className={s['accountMeta']}><strong>{displayName} <span className={s['badge']}>{user.role === 'admin' ? '管理员' : '成员'}</span></strong>
+            <small>账号与安全</small></span><ChevronRight size={18} />
+        </Button>}
+        <h2 className={s['groupTitle']}>偏好设置</h2>
+          <div className={s['groupCard']}>
+            {row('reading', BookOpen, user ? `${currentScheme.label} · ${fontSize} px` : currentScheme.label)}
+            {user && row('listening', Headphones, `${highlight} · 锁屏显示${preferences.lockScreenTitle === 'chapter' ? '章节' : '逐句正文'}`)}
+          </div>
+        <h2 className={s['groupTitle']}>书架服务</h2>
+        <div className={s['groupCard']}>
+          {row('connection', Server, connectionError ? '未连接' : capabilities ? '已连接服务器' : '查看连接状态与后台地址')}
+          {row('about', Info)}
+        </div>
+        {children}
+        <div className={s['source']}><SourceLink url={sourceUrl} /></div>
+      </>}
+      {active === 'security' && api && <>
+        <h2 className={s['groupTitle']}>身份验证</h2>
+        <div className={s['groupCard']}>{row('methods', KeyRound, '查看和管理登录凭据')}</div>
+        <h2 className={s['groupTitle']}>访问管理</h2>
+        <div className={s['groupCard']}>
+          {row('devices', MonitorSmartphone, '查看与管理登录会话')}
+          {row('history', History, '查看最近的登录时间与结果')}
+        </div>
+      </>}
+      {api && (active === 'methods' || active === 'devices' || active === 'history') &&
+        <div className={s['panel']}><AccountSecurity key={active} page={active} api={api}
+          verified={active === 'methods' && security === 'verified'} onClose={onClose} /></div>}
+      {active === 'connection' && <div className={s['groupCard']}><div className={s['panel']}>
+        {connectionError ? <p className={s['error']} role='status'>{connectionError}</p>
+          : capabilities && <p role='status'>已连接 {capabilities.name} · API {capabilities.api_version}</p>}
+        {hostForm}
+        {api && <small>保存不同的后台地址后需要重新登录。</small>}
+      </div></div>}
+      {active === 'reading' && <>
       <div className={s['groupCard']}>
-        <Button className={s['service']} aria-haspopup='dialog' onClick={() => setSchemeOpen(true)}>
+        <Button className={s['service']} aria-haspopup='dialog' onClick={() => navigate('colors')}>
           <span className={s['rowIcon']}><Palette size={20} /></span>
-          <span>配色<small>与阅读器同一套方案，改动同步整个 App</small></span>
+          <span>配色<small>书架与阅读器同步</small></span>
           <span className={s['rowValue']}>
             {currentScheme.dot && <span className={s['schemeDot']} style={{ background: currentScheme.dot }} aria-hidden='true' />}
             {currentScheme.label}<ChevronRight size={18} />
           </span>
         </Button>
       </div>
-      {user && <>
-        <h2 className={s['groupTitle']}>阅读</h2>
-        <div className={s['groupCard']}>
+        {user && <div className={s['groupCard']}>
           <div className={s['preferenceRow']}>
             <div className={s['fontRow']}>
               <label htmlFor='shelf-font-size'>阅读字号<small>与书内「排版」同步</small></label>
@@ -136,17 +244,18 @@ export function ShelfSettings({ api, user, capabilities, connectionError, hostFo
               }}
               aria-valuetext={`${fontSize} px`} />
           </div>
+        </div>}
+      </>}
+      {active === 'listening' && <>
+        <div className={s['groupCard']}>
           <div className={s['preferenceRow']}>
             <div>听书高亮<small>选择朗读时原文的高亮范围</small></div>
             <RadioGroup aria-label='听书高亮' value={preferences.highlight} onChange={highlight => setShelfPreferences({ highlight })} className={s['segments']}>
               {highlights.map(option => <Radio as='button' type='button' key={option.value} value={option.value}>{option.label}</Radio>)}
             </RadioGroup>
           </div>
-        </div>
-        <h2 className={s['groupTitle']}>听书</h2>
-        <div className={s['groupCard']}>
           <div className={s['preferenceRow']}>
-            <div>锁屏标题<small>逐句模式会在系统锁屏显示正在朗读的正文</small></div>
+            <div>锁屏标题<small>选择逐句后，锁屏会显示朗读正文</small></div>
             <RadioGroup aria-label='锁屏标题' value={preferences.lockScreenTitle} onChange={lockScreenTitle => setShelfPreferences({ lockScreenTitle })} className={s['segments']}>
               {lockTitles.map(option => <Radio as='button' type='button' key={option.value} value={option.value}>{option.label}</Radio>)}
             </RadioGroup>
@@ -158,51 +267,7 @@ export function ShelfSettings({ api, user, capabilities, connectionError, hostFo
           <small>示例书名 · 作者</small>
         </div>
       </>}
-      {api && <>
-        <h2 className={s['groupTitle']}>账号</h2>
-        <div className={s['groupCard']}>
-          <Disclosure key={security ?? 'settings'} defaultOpen={!!security}>
-            <DisclosureButton className={s['service']}>
-              <span className={s['rowIcon']}><ShieldCheck size={20} /></span>
-              <span>账号与安全<small>登录方式、会话与登录记录</small></span><ChevronRight size={18} />
-            </DisclosureButton>
-            <DisclosurePanel className={s['panel']}>
-              <AccountSecurity api={api} verified={security === 'verified'} onClose={onClose} />
-            </DisclosurePanel>
-          </Disclosure>
-        </div>
-      </>}
-      <h2 className={s['groupTitle']}>书架服务</h2>
-      <div className={s['groupCard']}>
-        <Disclosure defaultOpen={!api || !!connectionError}>
-          <DisclosureButton className={s['service']}>
-            <span className={s['rowIcon']}><Server size={20} /></span>
-            <span>连接与诊断<small>{connectionError ? '未连接' : capabilities ? '已连接服务器' : '查看连接状态与后台地址'}</small></span><ChevronRight size={18} />
-          </DisclosureButton>
-          <DisclosurePanel className={s['panel']}>
-            {hostForm}
-            {api && <small>保存不同的后台地址后需要重新登录。</small>}
-            {connectionError && <p className={s['error']} role='status'>{connectionError}</p>}
-            {capabilities && <p role='status'>已连接 {capabilities.name} · API {capabilities.api_version} · TTS {capabilities.capabilities.tts_provider}</p>}
-          </DisclosurePanel>
-        </Disclosure>
-      </div>
-      <div className={s['groupCard']}>
-        <Button ref={aboutButton} className={s['service']} onClick={() => {
-          setAboutOpen(true);
-          window.scrollTo(0, 0);
-        }}>
-          <span className={s['rowIcon']}><Info size={20} /></span>
-          <span>关于私有书架<small>应用信息、开源组件与开发背景</small></span><ChevronRight size={18} />
-        </Button>
-      </div>
-      {children && <div className={s['groupCard']}>{children}</div>}
-      <div className={s['source']}><SourceLink url={sourceUrl} /></div>
-    </div>
-    {aboutOpen && <About sourceUrl={sourceUrl} onBack={() => {
-      setAboutOpen(false);
-      requestAnimationFrame(() => aboutButton.current?.focus());
-    }} />}
-    <ColorSchemeSheet open={schemeOpen} onClose={() => setSchemeOpen(false)} />
+    </>}
+    <ColorSchemeSheet open={page === 'colors'} onClose={back} />
   </section>;
 }

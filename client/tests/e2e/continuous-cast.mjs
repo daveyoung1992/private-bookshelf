@@ -23,6 +23,7 @@ test('cached heading and live dialogue and narration share one scheduled output'
   const errors = [];
   const reads = [];
   const events = [];
+  const quality = [];
   let background;
   const drained = Promise.withResolvers();
   let rejected = 0;
@@ -54,7 +55,9 @@ test('cached heading and live dialogue and narration share one scheduled output'
   page.on('pageerror', error => errors.push(error.message));
   page.on('response', response => {
     if (response.url().endsWith('/playback-quality/batches') && response.request().method() === 'POST' && response.ok()) {
-      events.push(...response.request().postDataJSON().events.map(event => event.kind));
+      const batch = response.request().postDataJSON();
+      quality.push(batch);
+      events.push(...batch.events.map(event => event.kind));
     }
     if (response.request().method() === 'GET' && response.url().endsWith('/book-cast/available-audio')) {
       reads.push(response.status());
@@ -89,12 +92,17 @@ test('cached heading and live dialogue and narration share one scheduled output'
   await chooseLockScreenTitle(page, '逐句');
   await page.getByRole('link', { name: f.book.title, exact: true }).click();
   await page.waitForFunction(() => document.querySelector('foliate-view')?.lastLocation?.cfi);
-  if (phone) await button('Speak').press('Enter');
-  else {
+  if (phone) {
+    const toolbar = page.locator('[data-pbs-mobile-toolbar]');
+    if (await toolbar.evaluate(el => el.inert)) await page.keyboard.press('Enter');
+    await button('Speak').tap();
+  } else {
     await page.mouse.move(450, 732);
     await button('Speak').click();
   }
   try {
+    // Keep the player visible through Retry-After without changing playback.
+    if (recovery) await page.getByTestId('global-player').getByRole('button', { name: /^展开播放器/ }).focus();
     if (phone) {
       await page.waitForFunction(() => [...window.nativePlayers].some(audio => !audio.paused && audio.currentTime > 0.08));
       if (coldStart) {
@@ -144,10 +152,24 @@ test('cached heading and live dialogue and narration share one scheduled output'
     if (!phone) await page.waitForFunction(text => navigator.mediaSession.metadata?.title === text, secondSentence);
     assert.equal(f.calls.filter(text => text === secondSentence).length, 1, 'recovery must only read the published audio');
     if (recovery) {
+      // Buffer recovery can outlast the desktop toolbar's five-second idle timer.
+      // Reveal the controls as a reader would, without issuing any playback command.
+      if (!phone) {
+        await page.mouse.move(450, 370);
+        await page.mouse.move(450, 732);
+      }
+      await page.getByTestId('global-player').getByText(/即时合成/).waitFor({ state: 'visible', timeout: 4000 });
       await page.evaluate(() => window.dispatchEvent(new Event('pagehide')));
-      for (let n = 0; n < 40 && !events.includes('inventory_recovery'); n++) await page.waitForTimeout(100);
+      // Diagnostics can arrive in an earlier batch than the final audible clip.
+      for (let n = 0; n < 40 && quality.reduce((sum, b) => sum + b.hits + b.misses, 0) < 3; n++) {
+        await page.waitForTimeout(100);
+      }
       assert.equal(events.filter(kind => kind === 'prefetch_failure').length, 1);
       assert.equal(events.filter(kind => kind === 'inventory_recovery').length, 1);
+      assert.equal(quality.reduce((sum, batch) => sum + batch.hits, 0), coldStart ? 0 : 1,
+        'only the pre-existing heading can count as an inventory hit');
+      assert.equal(quality.reduce((sum, batch) => sum + batch.misses, 0), coldStart ? 3 : 2,
+        'the live dialogue and recovered narration both waited for synthesis');
     }
     assert.deepEqual(errors, []);
   } catch (error) {

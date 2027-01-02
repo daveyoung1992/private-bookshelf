@@ -3,9 +3,11 @@ import { createPortal } from 'react-dom';
 import { isPrivateReader } from '@/services/privateBookshelf/readerHost';
 import { PlaybackAway, playbackPortal } from '@/services/privateBookshelf/playbackNavigation';
 import { GlobalPlayback } from '@/components/privateBookshelf/GlobalPlayback';
+import { useReaderLayer } from '@/components/privateBookshelf/readerLayers';
 import React, { useEffect, useRef, useState } from 'react';
 import { useThemeStore } from '@/store/themeStore';
 import { useReaderStore } from '@/store/readerStore';
+import { useSettingsStore } from '@/store/settingsStore';
 import { useTranslation } from '@/hooks/useTranslation';
 import { useTTSControl } from '@/app/reader/hooks/useTTSControl';
 import { useTTSDownloads } from '@/app/reader/hooks/useTTSDownloads';
@@ -20,9 +22,13 @@ interface TTSControlProps {
   bookKey: string;
   gridInsets: Insets;
   openRequest?: number;
+  mobileToolbarVisible?: boolean;
+  readerPanelOpen?: boolean;
 }
 
-const TTSControl: React.FC<TTSControlProps> = ({ bookKey, gridInsets, openRequest }) => {
+const TTSControl: React.FC<TTSControlProps> = ({
+  bookKey, gridInsets, openRequest, mobileToolbarVisible, readerPanelOpen,
+}) => {
   const _ = useTranslation();
   const away = React.useContext(PlaybackAway);
   const portal = (sheet: React.ReactNode) => isPrivateReader ? createPortal(
@@ -32,6 +38,7 @@ const TTSControl: React.FC<TTSControlProps> = ({ bookKey, gridInsets, openReques
   const { getViewSettings } = useReaderStore();
 
   const [showPlayerSheet, setShowPlayerSheet] = useState(false);
+  useReaderLayer(showPlayerSheet ? 'player' : '', layer => setShowPlayerSheet(!!layer), isPrivateReader);
   useEffect(() => { setShowPlayerSheet(false); }, [away]);
   useEffect(() => {
     if (isPrivateReader && openRequest !== undefined) setShowPlayerSheet(openRequest > 0);
@@ -40,8 +47,20 @@ const TTSControl: React.FC<TTSControlProps> = ({ bookKey, gridInsets, openReques
   useEffect(() => {
     if (!isPrivateReader || showPlayerSheet || !restorePlayerFocus.current) return;
     restorePlayerFocus.current = false;
-    document.querySelector<HTMLButtonElement>('.pbs-player .pbs-track')?.focus({ preventScroll: true });
-  }, [showPlayerSheet]);
+    const portalRoot = playbackPortal(away);
+    const control = portalRoot.querySelector<HTMLButtonElement>(
+      '.pbs-player:not([inert]) .pbs-track, .pbs-ball',
+    );
+    if (control && !control.closest('[inert], [hidden]')) {
+      control.focus({ preventScroll: true });
+    } else if (!away && mobileToolbarVisible === false) {
+      const reader = document.getElementById(`gridcell-${bookKey}`)?.querySelector<HTMLElement>('.foliate-viewer');
+      if (reader) {
+        reader.tabIndex = -1;
+        reader.focus({ preventScroll: true });
+      }
+    }
+  }, [away, bookKey, mobileToolbarVisible, showPlayerSheet]);
   const [shouldMountBackButton, setShouldMountBackButton] = useState(false);
   const [isBackButtonVisible, setIsBackButtonVisible] = useState(false);
 
@@ -59,7 +78,12 @@ const TTSControl: React.FC<TTSControlProps> = ({ bookKey, gridInsets, openReques
   const playerStyle = viewSettings?.ttsPlayerStyle ?? 'full';
   const hasTimeline = tts.ttsClientsInited && tts.handleSupportsPlaybackInfo();
   const miniPlayerMounted = tts.showIndicator && !showPlayerSheet;
-  const miniPlayerVisible = useMiniPlayerAutoHide(bookKey, playerStyle, miniPlayerMounted && !away);
+  const mobileToolbar = away ? undefined : mobileToolbarVisible;
+  const mobile = mobileToolbar !== undefined;
+  const settingsOpen = useSettingsStore(state => mobile && state.isSettingsDialogOpen);
+  const miniPlayerVisible = useMiniPlayerAutoHide(
+    bookKey, playerStyle, !mobile && miniPlayerMounted && !away,
+  );
 
   useEffect(() => {
     if (tts.showBackToCurrentTTSLocation) {
@@ -81,7 +105,9 @@ const TTSControl: React.FC<TTSControlProps> = ({ bookKey, gridInsets, openReques
     // The mini player mounts as soon as the session starts; the full sheet
     // needs initialized clients (voices, timeline), so ignore taps until then.
     if (!tts.ttsClientsInited) return;
-    if (isPrivateReader) restorePlayerFocus.current = !!document.activeElement?.matches(':focus-visible');
+    if (isPrivateReader) {
+      restorePlayerFocus.current = !!playbackPortal(away).ownerDocument.activeElement?.matches(':focus-visible');
+    }
     if (away) document.querySelector<HTMLDialogElement>('dialog[aria-labelledby="settings-heading"][open]')?.close();
     tts.refreshTtsLang();
     setShowPlayerSheet(true);
@@ -103,6 +129,8 @@ const TTSControl: React.FC<TTSControlProps> = ({ bookKey, gridInsets, openReques
     <>
       {shouldMountBackButton && (
         <div
+          data-pbs-mobile-back-to-audio={mobile || undefined}
+          inert={mobile && (!isBackButtonVisible || readerPanelOpen || settingsOpen || showPlayerSheet)}
           className={clsx(
             'absolute left-1/2 top-0 z-50 -translate-x-1/2',
             'transition-opacity duration-300',
@@ -130,6 +158,7 @@ const TTSControl: React.FC<TTSControlProps> = ({ bookKey, gridInsets, openReques
       {isPrivateReader ? (
         <GlobalPlayback bookKey={bookKey} tts={tts} mounted={miniPlayerMounted}
           visible={away || miniPlayerVisible || !!tts.playbackFailure || !!tts.castPreparationStatus}
+          mobileToolbarVisible={mobileToolbar} readerPanelOpen={readerPanelOpen || settingsOpen}
           gridInsets={gridInsets} expand={handleExpand} stop={handleStop} />
       ) : miniPlayerMounted && (
         <TTSMiniPlayer

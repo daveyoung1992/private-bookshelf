@@ -15,6 +15,17 @@ const AZURE_EMOTIONS: Partial<Record<NonNullable<Expression['emotion']>, string>
 const FISH_EMOTIONS: Partial<Record<NonNullable<Expression['emotion']>, string>> = {
   calm: '[calm]', happy: '[happy]', sad: '[sad]', angry: '[angry]', fearful: '[scared]', excited: '[excited]', anxious: '[anxious]',
 };
+const QWEN_EMOTIONS: Partial<Record<NonNullable<Expression['emotion']>, string>> = {
+  calm: '平静沉稳', happy: '开心愉悦', sad: '低落悲伤', angry: '愤怒严厉',
+  fearful: '害怕紧张', excited: '激动兴奋', anxious: '焦急不安',
+};
+const QWEN_DELIVERIES: Partial<Record<NonNullable<Expression['delivery']>, string>> = {
+  whisper: '耳语轻声', shout: '高声喊叫', restrained: '克制压抑',
+};
+const QWEN_VOLUMES: Partial<Record<NonNullable<Expression['volume']>, string>> = {
+  soft: '轻柔小声', loud: '声音响亮',
+};
+const QWEN_DEFAULT_INSTRUCT = 'Speak in a flat, monotone, calm, and emotionally detached voice.';
 
 /** Canonical expression for the selected model and voice, including basic-control fallbacks. */
 export function mapExpression(target: SpeechTarget, model: string, expression?: Expression): Expression | undefined {
@@ -24,7 +35,7 @@ export function mapExpression(target: SpeechTarget, model: string, expression?: 
   if (effective.emotion === 'excited' && (effective.volume === 'soft' ||
       effective.delivery === 'whisper' || effective.delivery === 'restrained')) delete effective.emotion;
 
-  if (target.provider === 'fish' && (model === 's3-pro' || model === 's3-pro-free')) {
+  if ((target.provider === 'fish' && (model === 's3-pro' || model === 's3-pro-free')) || target.provider === 'qwen') {
     if (effective.delivery === 'whisper' || effective.delivery === 'shout') delete effective.volume;
     return normalizeExpression(effective);
   }
@@ -78,4 +89,34 @@ export function fishExpressionText(text: string, expression?: Expression): strin
   const delivery = expression.delivery === 'shout' ? '[shouting]' : expression.delivery === 'restrained' ? '[restrained tone]' : '';
   const volume = expression.volume === 'loud' ? '[loud tone]' : '';
   return `${emotion}${delivery}${volume}${text}`;
+}
+
+/** Build a bounded natural-language instruction for Qwen3-TTS 1.7B CustomVoice. */
+export function qwenExpressionInstruct(expression?: Expression, rate = 1): string {
+  const cues: string[] = [];
+  if (expression?.delivery) {
+    const cue = QWEN_DELIVERIES[expression.delivery];
+    if (cue) cues.push(cue);
+  }
+  if (expression?.emotion) {
+    const cue = QWEN_EMOTIONS[expression.emotion];
+    if (cue) cues.push(cue);
+  }
+  if (expression?.volume) {
+    const cue = QWEN_VOLUMES[expression.volume];
+    if (cue) cues.push(cue);
+  }
+  if (!cues.length) {
+    if (expression?.speed === 'slow' || rate <= 0.85) {
+      return 'Speak in a flat, monotone, calm, and emotionally detached voice at a slightly slower pace.';
+    }
+    if (expression?.speed === 'fast' || rate >= 1.15) {
+      return 'Speak in a flat, monotone, calm, and emotionally detached voice at a slightly faster pace.';
+    }
+    return QWEN_DEFAULT_INSTRUCT;
+  }
+  const speedCue = expression?.speed === 'slow' || rate <= 0.85 ? '语速偏慢'
+    : expression?.speed === 'fast' || rate >= 1.15 ? '语速偏快' : '';
+  const style = cues.join('、');
+  return speedCue ? `用${style}的语气朗读，${speedCue}，情绪保持连贯稳定` : `用${style}的语气朗读，情绪保持连贯稳定`;
 }

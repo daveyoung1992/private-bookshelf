@@ -28,7 +28,8 @@ export default defineConfig({
     env: { NODE_ENV: 'test' },
     environment: 'jsdom',
     silent: 'passed-only',
-    testTimeout: 15000,
+    testTimeout: process.env.CI ? 30000 : 15000,
+    ...(process.env.CI ? { maxWorkers: 2 } : {}),
     setupFiles: ['./vitest.setup.ts'],
     exclude: [
       '**/node_modules/**',

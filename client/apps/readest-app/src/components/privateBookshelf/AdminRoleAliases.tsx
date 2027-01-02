@@ -1,3 +1,4 @@
+import { AdminMobileRows } from './AdminMobileRows';
 import { Button, Input, Tab, TabGroup, TabList, TabPanel, TabPanels, Textarea } from '@headlessui/react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Check, Search } from 'lucide-react';
@@ -175,7 +176,10 @@ export function AdminRoleAliases({ api, data, character, mobile, voiceLabel, onB
             {(aliases.length > 6 || aliasQuery) && <label className='pbs-role-search'><Search aria-hidden size={18} />
               <Input type='search' aria-label='搜索别名' placeholder='搜索别名' value={aliasQuery} onChange={(event) => { setAliasQuery(event.target.value); setPage(0); }} />
             </label>}
-            {names.items.length ? <FixedSizeList<AliasRows> width='100%' height={Math.min(208, names.items.length * 52)} itemCount={names.items.length}
+            {names.items.length && mobile ? <AdminMobileRows items={names.items} keyOf={name => name} estimate={52}
+              render={(_, index) => <AliasRow index={index} style={{ minHeight: 52 }} data={{ names: names.items, busy,
+                edit: name => selectAlias(name, true), remove: name => selectAlias(name, false) }} />} />
+              : names.items.length ? <FixedSizeList<AliasRows> width='100%' height={Math.min(208, names.items.length * 52)} itemCount={names.items.length}
               itemSize={52} itemKey={(index) => names.items[index]!} itemData={{ names: names.items, busy,
                 edit: (name) => selectAlias(name, true), remove: (name) => selectAlias(name, false) }} key={`${page}/${aliasQuery}`}>{AliasRow}</FixedSizeList>
               : <small>{aliasQuery ? '没有匹配的别名' : '尚未添加别名'}</small>}
@@ -190,7 +194,9 @@ export function AdminRoleAliases({ api, data, character, mobile, voiceLabel, onB
               <Input type='search' aria-label='搜索要保留的人物或别名' placeholder='搜索要保留的人物或别名' value={query}
                 onChange={(event) => { setQuery(event.target.value); setTarget(''); setMergePage(0); }} />
             </label>
-            {targets.items.length ? <FixedSizeList<MergeRows> width='100%' height={Math.min(224, targets.items.length * 56)} itemCount={targets.items.length}
+            {targets.items.length && mobile ? <AdminMobileRows items={targets.items} keyOf={role => role.id} estimate={56}
+              render={(_, index) => <MergeRow index={index} style={{ minHeight: 56 }} data={{ choices: targets.items, target, busy, choose: setTarget, voiceLabel }} />} />
+              : targets.items.length ? <FixedSizeList<MergeRows> width='100%' height={Math.min(224, targets.items.length * 56)} itemCount={targets.items.length}
               itemSize={56} itemKey={(index) => targets.items[index]!.id} itemData={{ choices: targets.items, target, busy, choose: setTarget, voiceLabel }}
               key={`${mergePage}/${query}`}>{MergeRow}</FixedSizeList> : <small>没有符合条件的人物</small>}
             {targets.controls}

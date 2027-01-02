@@ -28,8 +28,8 @@ type UsageCall = {
 
 type ListRow = UsageCall & { ledger: 0 | 1; row_id: number };
 
-// Supplement and chapter jobs share the original usage table. A missing job (for
-// example, after permanent book deletion) leaves its usage and chapter ID intact.
+// Usage belongs to the dispatching job, even when several targets reuse its result
+// or a later job replaces the head. Deleted jobs retain their ledger and chapter IDs.
 const ledger = `WITH usage AS (
   SELECT 0 AS ledger, a.id AS row_id, a.at, a.account_id, a.model_id, a.calls,
     CASE WHEN j.id IS NOT NULL THEN 'chapter_analysis' WHEN s.id IS NOT NULL THEN 'reading_supplement'
@@ -41,6 +41,7 @@ const ledger = `WITH usage AS (
   FROM ai_analysis_usage a
   LEFT JOIN ai_analysis_jobs j ON j.id = a.job_id
   LEFT JOIN tts_reading_jobs s ON s.id = a.job_id
+  WHERE a.calls > 0
   UNION ALL
   SELECT 1, id, at, account_id, model_id, 1, source, plugin_id, operation, status, error, NULL, NULL, NULL,
     input_tokens, output_tokens, total_tokens, input_reported, output_reported, total_reported

@@ -1,3 +1,4 @@
+import { useAdminMobile } from './AdminMobile';
 import { Button, Dialog, DialogBackdrop, DialogPanel, DialogTitle, Input } from '@headlessui/react';
 import { Check, ChevronLeft, ChevronRight, Search, X } from 'lucide-react';
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
@@ -8,6 +9,7 @@ import { aiError, useAiRead } from './AdminAiState';
 export type ChapterRange = { start: number; end: number };
 export type AdminChapterTitleLookup = {
   titles: ReadonlyMap<number, string>;
+  directory?: Pick<BookAudioPage, 'analysis_base' | 'content_version' | 'total_chapters'>;
   loading: boolean;
   error: string;
   refresh: () => Promise<void>;
@@ -21,6 +23,8 @@ export type AdminChapterRangeProps = {
   initialOrdinal?: number;
   disabled?: boolean;
   titleLookup?: AdminChapterTitleLookup;
+  initialScope?: Scope;
+  onScopeChange?: (scope: Scope) => void;
 };
 
 const pageSize = 32;
@@ -41,25 +45,28 @@ export function useAdminChapterTitles(api: PrivateBookshelfApi, bookId: string, 
     .sort((a, b) => a - b).join(',');
   const load = useCallback(async (signal: AbortSignal) => {
     const titles = new Map<number, string>();
+    let directory: AdminChapterTitleLookup['directory'];
     if (key) {
       const ids = key.split(',').map(Number);
       const pages = [...new Set(ids.map((id) => Math.ceil(id / pageSize)))];
       const results = await Promise.all(pages.map((page) => api.adminChapterMedia.list(bookId, { page, per_page: pageSize, signal })));
       const first = results[0]!;
+      directory = { analysis_base: first.analysis_base, content_version: first.content_version, total_chapters: first.total_chapters };
       for (const result of results) {
-        if (result.content_version !== first.content_version || result.total_chapters !== first.total_chapters || result.per_page !== pageSize) {
+        if (result.analysis_base !== first.analysis_base || result.content_version !== first.content_version ||
+            result.total_chapters !== first.total_chapters || result.per_page !== pageSize) {
           throw new Error('chapter directory changed');
         }
         for (const chapter of result.chapters) titles.set(chapter.chapter_ordinal, chapter.title);
       }
       if (ids.some((id) => !titles.get(id)?.trim())) throw new Error('chapter title missing');
     }
-    return { api, bookId, key, titles };
+    return { api, bookId, key, titles, directory };
   }, [api, bookId, key]);
   const result = useAiRead(load, '暂时无法读取章名，请重新读取。');
   const current = result.data?.api === api && result.data.bookId === bookId && result.data.key === key;
   return { refresh: result.refresh, error: result.error, loading: result.loading || (!current && !result.error),
-    titles: current ? result.data!.titles : new Map<number, string>() };
+    directory: current ? result.data!.directory : undefined, titles: current ? result.data!.titles : new Map<number, string>() };
 }
 
 type ChapterDialogProps = { title: string; close: () => void; children: ReactNode; manageBack?: boolean };
@@ -212,7 +219,8 @@ function ChapterResults({ api, bookId, term, selected, minimum, choose, mobile, 
           { q: term || undefined, page: number, per_page: pageSize, signal })));
         if (signal.aborted || !results.length) return;
         const previous = cache.current.values().next().value ?? results[0]!;
-        if (results.some((data) => data.content_version !== previous.content_version || data.filtered_total !== previous.filtered_total || data.per_page !== pageSize)) {
+        if (results.some((data) => data.analysis_base !== previous.analysis_base || data.content_version !== previous.content_version ||
+            data.filtered_total !== previous.filtered_total || data.per_page !== pageSize)) {
           throw new Error('chapter directory changed');
         }
         const next = new Map(cache.current);
@@ -287,7 +295,8 @@ function ChapterPicker({ api, bookId, field, value, choose, close }: {
   api: PrivateBookshelfApi; bookId: string; field: Field; value: ChapterRange;
   choose: (ordinal: number) => void; close: () => void;
 }) {
-  const readViewport = () => ({ mobile: window.innerWidth < 880, height: window.visualViewport?.height ?? window.innerHeight });
+  const mobile = useAdminMobile();
+  const readViewport = () => ({ height: window.visualViewport?.height ?? window.innerHeight });
   const [viewport, setViewport] = useState(readViewport);
   const [query, setQuery] = useState('');
   const term = normalize(query);
@@ -308,20 +317,20 @@ function ChapterPicker({ api, bookId, field, value, choose, close }: {
         className='!min-h-12 !pl-10' value={query} onChange={(event) => setQuery(event.target.value)} />
     </label>
     {field === 'end' && term && <p className='pbs-admin-caption'>请选择起始章节及之后的章节。</p>}
-    <ChapterResults key={JSON.stringify([term, viewport.mobile])} api={api} bookId={bookId} term={term} selected={value[field]}
-      minimum={field === 'end' ? value.start : 1} choose={choose} mobile={viewport.mobile}
-      height={Math.max(132, Math.min(648, viewport.height - (viewport.mobile ? 210 : 258)))} />
+    <ChapterResults key={JSON.stringify([term, mobile])} api={api} bookId={bookId} term={term} selected={value[field]}
+      minimum={field === 'end' ? value.start : 1} choose={choose} mobile={mobile}
+      height={Math.max(132, Math.min(648, viewport.height - (mobile ? 210 : 258)))} />
   </ChapterPanel>;
 }
 
-type Scope = '本章' | '连续章节' | '全书';
+export type Scope = '本章' | '连续章节' | '全书';
 
 export function ChapterRangeControls({ api, bookId, total, value, onChange, initialOrdinal, disabled, titleLookup,
-  readOnly, options }: AdminChapterRangeProps & { readOnly?: boolean; options?: ReactNode }) {
+  readOnly, options, initialScope, onScopeChange }: AdminChapterRangeProps & { readOnly?: boolean; options?: ReactNode }) {
   const current = Math.min(Math.max(1, initialOrdinal ?? 1), Math.max(1, total));
   const isCurrent = value.start === current && value.end === current;
   const isAll = value.start === 1 && value.end === total;
-  const [chosen, setChosen] = useState<Scope>(isCurrent ? '本章' : isAll ? '全书' : '连续章节');
+  const [chosen, setChosen] = useState<Scope>(initialScope ?? (isCurrent ? '本章' : isAll ? '全书' : '连续章节'));
   const [field, setField] = useState<Field>();
   const scope = chosen === '连续章节' || (chosen === '本章' && isCurrent) || (chosen === '全书' && isAll)
     ? chosen : isCurrent ? '本章' : isAll ? '全书' : '连续章节';
@@ -331,6 +340,7 @@ export function ChapterRangeControls({ api, bookId, total, value, onChange, init
   if (total < 1) return <p role='status'>本书暂无章节。</p>;
   function selectScope(next: Scope) {
     setChosen(next);
+    onScopeChange?.(next);
     if (next === '本章') onChange({ start: current, end: current });
     if (next === '全书') onChange({ start: 1, end: total });
   }

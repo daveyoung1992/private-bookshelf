@@ -1,6 +1,7 @@
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
 import { constants as sqlite } from 'node:sqlite';
+import { randomUUID } from 'node:crypto';
 import { createBook, updateBook } from '../src/admin.ts';
 import { auth, jsonBody, startTestServer, type TestApp } from "./helpers.ts";
 import { listBooks } from "../src/db.ts";
@@ -379,7 +380,18 @@ test('AI provider configuration and job results are admin-only, including for re
   for (const path of ['/api/admin/ai/accounts', '/api/admin/ai/settings', `/api/admin/ai/books/${id}/policy`, '/api/admin/ai/jobs']) {
     assert.equal((await app.request(path, auth(guestToken))).status, 403);
   }
-  assert.equal((await app.request('/api/admin/ai/jobs', auth(guestToken, jsonBody({ book_id: id })))).status, 403);
+  const book = app.db.prepare('SELECT content_version, content_hash FROM books WHERE id=?').get(id)!;
+  const target = { book_id: id, analysis_base: `${book.content_version}:${book.content_hash}`, ranges: [{ start: 1, end: 1 }] };
+  for (const input of [{ book_id: id }, { target, mode: 'missing', request_id: randomUUID() }, { target: null }]) {
+    assert.equal((await app.request('/api/admin/ai/jobs', jsonBody(input))).status, 401);
+    assert.equal((await app.request('/api/admin/ai/jobs', auth(guestToken, jsonBody(input)))).status, 403);
+  }
+  const action = `/api/admin/ai/jobs/${randomUUID()}/action`;
+  for (const decision of ['adopt', 'discard']) {
+    const input = { action: decision, resultId: 1, revisionId: randomUUID() };
+    assert.equal((await app.request(action, jsonBody(input))).status, 401);
+    assert.equal((await app.request(action, auth(guestToken, jsonBody(input)))).status, 403);
+  }
   const accounts = await app.request('/api/admin/ai/accounts', auth(adminToken));
   assert.deepEqual(await accounts.json(), { accounts: [] });
 });

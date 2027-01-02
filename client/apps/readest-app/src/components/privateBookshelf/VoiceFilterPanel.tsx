@@ -13,6 +13,7 @@ export function VoiceFilterPanel({
   count,
   loading,
   expanded,
+  sheet,
   onToggle,
   values,
   options,
@@ -30,6 +31,7 @@ export function VoiceFilterPanel({
   count?: number;
   loading?: boolean;
   expanded: boolean;
+  sheet?: boolean;
   onToggle: () => void;
   values: VoiceFilterValues;
   options: VoiceFilterOptions;
@@ -68,7 +70,7 @@ export function VoiceFilterPanel({
       <small role='status'>{loading ? '查找中' : count === undefined ? null : `${count} 项`}</small>
       <VoiceFilterButton expanded={expanded} onToggle={onToggle} />
     </div>
-    {expanded && <VoiceFilterFields values={values} options={options} onChange={onChange} />}
+    {expanded && !sheet && <VoiceFilterFields values={values} options={options} onChange={onChange} />}
     <style>{`
       .voice-filter-panel { flex: none; }
       .voice-filter-search { min-height: 48px; display: flex; align-items: center; gap: 8px; padding: 0 12px; background: var(--admin-paper, var(--vc-field)); border: 1px solid var(--admin-line, var(--vc-line)); border-radius: 12px; color: var(--admin-muted, var(--vc-muted)); }

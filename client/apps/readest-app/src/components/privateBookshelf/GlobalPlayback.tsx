@@ -27,11 +27,16 @@ import { bindNarration, cancelPreview } from '@/services/privateBookshelf/previe
 import styles from './Playback.module.css';
 
 type Transport = ReturnType<typeof useTTSControl>;
-type Props = { bookKey: string; tts: Transport; mounted: boolean; visible: boolean; gridInsets: Insets; expand: () => void; stop: () => void };
+type Props = {
+  bookKey: string; tts: Transport; mounted: boolean; visible: boolean; gridInsets: Insets;
+  mobileToolbarVisible?: boolean; readerPanelOpen?: boolean; expand: () => void; stop: () => void;
+};
 
 // Shares the Reader's controller, including its media session, timers, buffered
 // audio and the private client's actual-playback progress callbacks.
-export function GlobalPlayback({ bookKey, tts, mounted, visible, gridInsets, expand, stop }: Props) {
+export function GlobalPlayback({
+  bookKey, tts, mounted, visible, gridInsets, mobileToolbarVisible, readerPanelOpen, expand, stop,
+}: Props) {
   const entry = privateReaderBooks.get(getBookHashFromKey(bookKey));
   const progress = useBookProgress(bookKey);
   const { showIndicator, isPlaying, isWaiting } = tts;
@@ -160,19 +165,41 @@ export function GlobalPlayback({ bookKey, tts, mounted, visible, gridInsets, exp
   }, [entry, bookKey, showIndicator]);
   if (!entry) return null;
   return createPortal(<>
-    <span hidden className={styles['palette']} />
-    {mounted && showIndicator && <PlaybackBar bookKey={bookKey} tts={tts} visible={visible} gridInsets={gridInsets}
+    {showIndicator && (mounted || mobileToolbarVisible !== undefined) && <PlaybackBar
+      bookKey={bookKey} tts={tts} mounted={mounted} visible={visible} gridInsets={gridInsets}
+      mobileToolbarVisible={mobileToolbarVisible} readerPanelOpen={readerPanelOpen}
       expand={expand} stop={stop} entry={entry} chapter={chapter} audioSource={audioSource}
       spokenFraction={listening?.bookKey === bookKey ? listening.fraction : undefined} />}
   </>, playbackPortal(away));
 }
 
-type BarProps = Omit<Props, 'mounted'> & { entry: PrivateReaderBook; chapter: string; spokenFraction?: number;
+type BarProps = Props & { entry: PrivateReaderBook; chapter: string; spokenFraction?: number;
   audioSource?: 'shared' | 'live' | 'unknown' };
 type DockOrigin = { x: number; y: number; width: number; height: number; color: string };
 
-function PlaybackBar({ bookKey, tts, entry, chapter, spokenFraction, audioSource, visible, gridInsets, expand, stop }: BarProps) {
+// The host owns the characters page and the toolbar owns the overflow popover.
+const readerOverlay = '.pbs-people-page, [data-pbs-more-tools]';
+
+function PlaybackBar({
+  bookKey, tts, entry, chapter, spokenFraction, audioSource, mounted, visible, gridInsets,
+  mobileToolbarVisible, readerPanelOpen, expand, stop,
+}: BarProps) {
   const away = useContext(PlaybackAway);
+  const mobile = mobileToolbarVisible !== undefined && !away;
+  const [overlayOpen, setOverlayOpen] = useState(false);
+  useLayoutEffect(() => {
+    if (!mobile) return;
+    const update = () => setOverlayOpen(!!document.querySelector(readerOverlay));
+    update();
+    const observer = new MutationObserver(records => {
+      const changed = records.some(record => [...record.addedNodes, ...record.removedNodes].some(node =>
+        node instanceof Element && (node.matches(readerOverlay) || !!node.querySelector(readerOverlay)),
+      ));
+      if (changed) update();
+    });
+    observer.observe(document.getElementById('__next') ?? document.body, { childList: true, subtree: true });
+    return () => observer.disconnect();
+  }, [mobile]);
   const [collapsed, setCollapsed] = useState(false);
   const [dockOrigin, setDockOrigin] = useState<DockOrigin>();
   const bar = useRef<HTMLElement>(null);
@@ -212,7 +239,7 @@ function PlaybackBar({ bookKey, tts, entry, chapter, spokenFraction, audioSource
       style.removeProperty('--pbs-player-height');
     };
   }, [away, collapsed]);
-  const { bottomOffset, safeAreaMargin } = useMiniPlayerPosition(bookKey, gridInsets);
+  const { bottomOffset, safeAreaMargin } = useMiniPlayerPosition(bookKey, gridInsets, mobile);
   const loadCover = useMemo(() => {
     const isCurrent = readingSessionGuard();
     return scopeShelfCover(async (id, signal) => {
@@ -223,6 +250,16 @@ function PlaybackBar({ bookKey, tts, entry, chapter, spokenFraction, audioSource
   }, [entry]);
   const { isPlaying, isWaiting } = tts;
   const [focused, setFocused] = useState(false);
+  const [restoreCollapseFocus, setRestoreCollapseFocus] = useState(false);
+  const blocked = mobile && (!mounted || readerPanelOpen || overlayOpen);
+  const keepBarVisible = !!(isPlaying || isWaiting || tts.playbackFailure || tts.castPreparationStatus);
+  const showBar = !mobile || (!blocked && (mobileToolbarVisible || keepBarVisible));
+  useLayoutEffect(() => {
+    if (showBar) return;
+    setRestoreCollapseFocus(false);
+    setFocused(false);
+    setDockOrigin(undefined);
+  }, [showBar]);
   const timer = useCountdownLabel(tts.timeoutTimestamp);
   const config = useReaderStore(state => state.getViewSettings(bookKey));
   const { ready, stale, position, total, measuredFraction, sessionId } = usePlaybackInfo({
@@ -246,14 +283,16 @@ function PlaybackBar({ bookKey, tts, entry, chapter, spokenFraction, audioSource
   const toggle = tts.castPreparationStatus ? '取消准备' : isPlaying || isWaiting ? '暂停朗读' : '继续朗读';
   if (collapsed) {
     const restore = (origin?: DockOrigin) => {
-      // Keep the remounted bar out of its inert state until focus lands.
+      if (mobile && !mobileToolbarVisible && !keepBarVisible) useReaderStore.getState().setHoveredBookKey(bookKey);
       setDockOrigin(origin);
+      setRestoreCollapseFocus(true);
       setFocused(true);
       setCollapsed(false);
     };
-    return <>
+    return <div hidden={blocked} inert={blocked}>
       <FloatingBall fraction={hasTime ? fraction : spokenFraction} exact={hasTime && sessionId !== undefined}
         host={playbackPortal(away).ownerDocument.defaultView ?? window} readerBottom={away ? undefined : bottomOffset + safeAreaMargin}
+        mobileToolbarVisible={mobile && mobileToolbarVisible} hidden={blocked}
         isPlaying={isPlaying} isWaiting={isWaiting} label={toggle} onToggle={() => command(tts.handleTogglePlay)} onDock={restore} />
       <Button type='button' className='sr-only focus:not-sr-only pbs-restore-player'
         onClick={() => restore()} onKeyDown={event => {
@@ -261,24 +300,29 @@ function PlaybackBar({ bookKey, tts, entry, chapter, spokenFraction, audioSource
         }}>
         恢复播放器
       </Button>
-    </>;
+    </div>;
   }
+  if (!showBar) return null;
+  const bottom = mobile
+    ? mobileToolbarVisible ? undefined : `calc(${bottomOffset}px + env(safe-area-inset-bottom))`
+    : bottomOffset + safeAreaMargin;
   return <Menu as='div'>
     {({ open }) => (
       <section ref={bar} aria-label='正在收听' data-testid='global-player' className={`pbs-player ${styles['player']}`}
         data-reading={!away || undefined} data-docking={!!dockOrigin || undefined}
-        inert={!(visible || focused || open)}
+        data-reading-mobile={mobile ? (mobileToolbarVisible ? 'docked' : 'floating') : undefined}
+        inert={!mobile && !(visible || focused || open)}
         onFocusCapture={() => setFocused(true)}
         onBlurCapture={event => {
           if (!event.currentTarget.contains(event.relatedTarget)) setFocused(false);
         }}
-        style={away ? undefined : { bottom: bottomOffset + safeAreaMargin }}>
+        style={away ? undefined : { bottom }}>
         <button type='button' className='pbs-art' aria-label='回到正在朗读的位置' onClick={() => returnToReading()}>
           <ShelfBookCover bookId={entry.bookId} title={title} loadCover={loadCover} />
         </button>
         <button type='button' className='pbs-track' aria-label={'展开播放器 · ' + title} onClick={expand}>
           <strong className='truncate'>{title}</strong>
-          {tts.playbackFailure || tts.castPreparationStatus ? <span role='status' className='break-words font-medium'>{caption}</span>
+          {tts.playbackFailure || tts.castPreparationStatus ? <span role='status' data-error={!!tts.playbackFailure || undefined} className='break-words font-medium'>{caption}</span>
             : <span className='truncate'>{caption}</span>}
         </button>
         <button type='button' className={icon + ' pbs-wide'} aria-label='上一段' onClick={() => command(() => tts.handleBackward(false))}><ChevronsLeft /></button>
@@ -291,7 +335,7 @@ function PlaybackBar({ bookKey, tts, entry, chapter, spokenFraction, audioSource
         <TTSPlayPauseButton bookshelf iconSize={20} className={icon + ' pbs-toggle'} label={toggle}
           isPlaying={isPlaying} isWaiting={isWaiting} onTogglePlay={() => command(tts.handleTogglePlay)} />
         <MenuButton aria-label='更多播放操作' className={icon}><Ellipsis size={20} /></MenuButton>
-        <Button type='button' className={`${icon} ${styles['collapse']}`} autoFocus={focused} aria-label='收起播放器' onClick={() => { setDockOrigin(undefined); setFocused(false); setCollapsed(true); }}>
+        <Button type='button' className={`${icon} ${styles['collapse']}`} autoFocus={restoreCollapseFocus} aria-label='收起播放器' onClick={() => { setDockOrigin(undefined); setRestoreCollapseFocus(false); setFocused(false); setCollapsed(true); }}>
           <ChevronsRight size={22} />
         </Button>
         <MenuItems anchor='top end' className={`pbs-play-menu ${styles['menu']} z-[300] mb-2 grid w-56 rounded-2xl border p-2 shadow-xl`}>
@@ -306,7 +350,7 @@ function PlaybackBar({ bookKey, tts, entry, chapter, spokenFraction, audioSource
           <MenuItem><button type='button' className='btn btn-ghost justify-start' onClick={() => command(() => tts.handleBackward(false))}>上一段</button></MenuItem>
           <MenuItem><button type='button' className='btn btn-ghost justify-start' onClick={() => command(() => tts.handleForward(false))}>下一段</button></MenuItem>
           <MenuItem><button type='button' className='btn btn-ghost justify-start' onClick={expand}>音色、语速与定时</button></MenuItem>
-          <MenuItem><button type='button' className='btn btn-ghost text-error justify-start' onClick={() => command(stop)}><CircleStop size={18} />停止朗读</button></MenuItem>
+          <MenuItem><button type='button' className={`btn btn-ghost justify-start ${styles['danger']}`} onClick={() => command(stop)}><CircleStop size={18} />停止朗读</button></MenuItem>
         </MenuItems>
         <span className={`pbs-timeline ${styles['timeline']}`} aria-hidden='true'>
           {hasTime && <>
@@ -322,9 +366,10 @@ function PlaybackBar({ bookKey, tts, entry, chapter, spokenFraction, audioSource
 /**
  * Floating ball gestures. Tap toggles play/pause (never
  * expands). Dragging out makes a full ball anywhere; releasing near either
- * side edge snaps to a hemisphere; dragging to the bottom returns to Dock.
+ * side edge snaps partially offscreen; dragging to the bottom returns to Dock.
  */
 const BALL_SIZE = 56;
+// Playback.module.css extends the touch target inward without moving the ring.
 const BALL_EXPOSED = 32;
 const RING_RADIUS = 25;
 const DOCK_APPROACH = 32;
@@ -361,9 +406,10 @@ function clampBall({ x, y }: Point, viewport: BallViewport): Point {
   };
 }
 
-function FloatingBall({ host, readerBottom, isPlaying, isWaiting, label, fraction, exact, onToggle, onDock }: {
+function FloatingBall({ host, readerBottom, mobileToolbarVisible, hidden, isPlaying, isWaiting, label, fraction, exact, onToggle, onDock }: {
   fraction?: number; exact: boolean;
-  host: Window; readerBottom?: number; isPlaying: boolean; isWaiting: boolean; label: string;
+  host: Window; readerBottom?: number; mobileToolbarVisible?: boolean; hidden: boolean;
+  isPlaying: boolean; isWaiting: boolean; label: string;
   onToggle: () => void; onDock: (origin?: DockOrigin) => void;
 }) {
   const size = BALL_SIZE;
@@ -394,6 +440,10 @@ function FloatingBall({ host, readerBottom, isPlaying, isWaiting, label, fractio
     setPreview(undefined);
   }
   useLayoutEffect(() => {
+    if (hidden) {
+      cancelDrag();
+      return;
+    }
     const resize = () => {
       const previous = viewportRef.current;
       const next = ballViewport(host, bounds.current ?? undefined);
@@ -419,7 +469,7 @@ function FloatingBall({ host, readerBottom, isPlaying, isWaiting, label, fractio
       host.visualViewport?.removeEventListener('resize', resize);
       host.visualViewport?.removeEventListener('scroll', resize);
     };
-  }, [host]);
+  }, [host, hidden, mobileToolbarVisible]);
   const dockPreview = (y: number) => {
     let dockTop = readerBottom === undefined ? viewport.bottom : Math.min(viewport.bottom, host.innerHeight - readerBottom);
     const selector = readerBottom === undefined ? '.pbs-dockbar:not(.pbs-reading-tools), .pbs-admin-bottom' : '.pbs-reading-tools';
@@ -514,11 +564,11 @@ function FloatingBall({ host, readerBottom, isPlaying, isWaiting, label, fractio
   const description = played == null ? '' : `本章${exact ? '' : '约'}${Math.round(played * 100)}%，`;
   return (
     <>
-    <div ref={bounds} className={styles['ballBounds']} aria-hidden='true'>
+    <div ref={bounds} className={styles['ballBounds']} aria-hidden='true' data-reader-dock={mobileToolbarVisible || undefined}>
       {preview && <div className={styles['dockPreview']} data-testid='pbs-dock-preview'
         data-near={preview.proximity > 0 || undefined} data-armed={preview.armed || undefined} style={{ top: preview.top }} />}
     </div>
-    <Button ref={button} type='button' className={`pbs-ball ${styles['ball']}`} autoFocus aria-description={description + '下一项可恢复播放器，也可拖到底部或按 Escape'} data-testid='pbs-floating-ball' aria-label={label}
+    <Button ref={button} type='button' className={`pbs-ball ${styles['ball']}`} autoFocus={!hidden} aria-description={description + '下一项可恢复播放器，也可拖到底部或按 Escape'} data-testid='pbs-floating-ball' aria-label={label}
       data-edge={edge} data-dragging={dragging || undefined}
       style={{ left: pos.x, top: pos.y, '--dock-proximity': preview?.proximity ?? 0 } as CSSProperties}
       onClick={event => {

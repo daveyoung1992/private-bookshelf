@@ -1,6 +1,7 @@
 import clsx from 'clsx';
 import React, { useCallback, useMemo, useEffect, useRef, useState } from 'react';
 import { useSearchParams } from 'next/navigation';
+import { useMediaQuery } from 'react-responsive';
 import { useEnv } from '@/context/EnvContext';
 import { useSpatialNavigation } from '@/app/reader/hooks/useSpatialNavigation';
 import { useReaderStore } from '@/store/readerStore';
@@ -17,6 +18,8 @@ import { RSVPControl } from '../rsvp';
 import MobileFooterBar from './MobileFooterBar';
 import DesktopFooterBar from './DesktopFooterBar';
 import { getFooterBarPosition } from './position';
+import { useReaderToolHistory } from './useReaderToolHistory';
+import { useReaderLayer } from '@/components/privateBookshelf/readerLayers';
 import { PlaybackAway, playbackHost, useNowPlaying } from '@/services/privateBookshelf/playbackNavigation';
 import { cancelPreview } from '@/services/privateBookshelf/previewAudio';
 import { isPrivateReader, privateReaderBooks } from '@/services/privateBookshelf/readerHost';
@@ -48,7 +51,9 @@ const FooterBar: React.FC<FooterBarProps> = ({
   const viewSettings = getViewSettings(bookKey);
 
   const entry = isPrivateReader ? privateReaderBooks.get(getBookHashFromKey(bookKey)) : undefined;
-  const actionTab = hoveredBookKey === bookKey ? bottomBarTab : '';
+  const moreSettings = useSettingsStore(state => isPrivateReader && bottomBarTab === 'font' &&
+    state.isSettingsDialogOpen && state.settingsDialogBookKey === bookKey);
+  const actionTab = hoveredBookKey === bookKey || moreSettings === true ? bottomBarTab : '';
   const isVisible = hoveredBookKey === bookKey;
 
   const docs = view?.renderer.getContents() ?? [];
@@ -228,28 +233,37 @@ const FooterBar: React.FC<FooterBarProps> = ({
   const footerBarRef = useRef<HTMLDivElement>(null);
   useSpatialNavigation(footerBarRef, isVisible);
 
-  const forceMobileLayout = isForcedMobileLayout(appService?.isMobile);
+  const phoneViewport = useMediaQuery({
+    query: '(max-width: 639px), (pointer: coarse) and (hover: none) and (max-height: 500px) and (orientation: landscape)',
+  });
+  const forceMobileLayout = isForcedMobileLayout(appService?.isMobile) ||
+    (isPrivateReader && phoneViewport && window.innerWidth >= 640);
+  const privateMobileTools = isPrivateReader && (forceMobileLayout || window.innerWidth < 640);
+  // A pinned desktop sidebar otherwise becomes a full-screen layer on rotation.
+  // Suspend it without changing the saved desktop preference.
+  const suspendedSidebar = useRef(false);
+  useEffect(() => {
+    if (privateMobileTools && isSideBarPinned && isSideBarVisible) {
+      suspendedSidebar.current = true;
+      setSideBarVisible(false);
+    } else if (!privateMobileTools && suspendedSidebar.current) {
+      suspendedSidebar.current = false;
+      if (isSideBarPinned) setSideBarVisible(true);
+    }
+  }, [privateMobileTools, isSideBarPinned, isSideBarVisible, setSideBarVisible]);
   const searchParams = useSearchParams();
   const away = React.useContext(PlaybackAway);
-  useEffect(() => {
-    if (!isPrivateReader || !bottomBarTab) return;
-    // A native colour dialog must not survive the reader being hidden behind the shelf.
-    if (!hoveredBookKey || (away && isVisible)) {
-      setBottomBarTab('');
-      return;
-    }
-    if (!isVisible || !['toc', 'font'].includes(bottomBarTab)) return;
-    const dismiss = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape' || document.querySelector('dialog[open], [aria-modal="true"]')) return;
-      event.stopPropagation();
-      setBottomBarTab('');
-      const footer = footerBarRef.current;
-      (footer?.querySelector<HTMLButtonElement>(`.pbs-tool-${bottomBarTab}`) ??
-        footer?.querySelector<HTMLButtonElement>('.pbs-tool-more'))?.focus();
-    };
-    window.addEventListener('keydown', dismiss);
-    return () => window.removeEventListener('keydown', dismiss);
-  }, [away, bottomBarTab, hoveredBookKey, isVisible, setBottomBarTab]);
+  useReaderToolHistory(footerBarRef, isPrivateReader && !away && !!viewState?.isPrimary,
+    actionTab, setBottomBarTab, () => setHoveredBookKey(bookKey));
+  useReaderLayer(moreSettings === true ? 'settings' : '', layer => {
+    const settings = useSettingsStore.getState();
+    if (layer) settings.setRequestedPanel('Font');
+    settings.setSettingsDialogOpen(!!layer);
+  }, isPrivateReader && !away && actionTab === 'font');
+  React.useLayoutEffect(() => {
+    if (moreSettings === true && !away && !isVisible) setHoveredBookKey(bookKey);
+    else if (isPrivateReader && bottomBarTab && (!hoveredBookKey || (away && isVisible))) setBottomBarTab('');
+  }, [away, bottomBarTab, hoveredBookKey, isVisible, moreSettings, bookKey, setBottomBarTab, setHoveredBookKey]);
   // Companion readers have their own URL. The visible shelf route carries the tool request.
   const host = isPrivateReader ? playbackHost() : null;
   const route = host && host !== window ? new URLSearchParams(host.location.search) : searchParams;
@@ -331,7 +345,7 @@ const FooterBar: React.FC<FooterBarProps> = ({
         : 'pointer-events-none translate-y-full opacity-0 sm:translate-y-0',
   );
 
-  const isMobile = appService?.isMobile || window.innerWidth < 640;
+  const isMobile = appService?.isMobile || window.innerWidth < 640 || privateMobileTools;
 
   return (
     <>
@@ -354,6 +368,8 @@ const FooterBar: React.FC<FooterBarProps> = ({
         role='contentinfo'
         aria-label={_('Footer Bar')}
         className={containerClasses}
+        data-pbs-mobile-toolbar={privateMobileTools || undefined}
+        inert={privateMobileTools && !isVisible}
         dir={viewSettings?.rtl ? 'rtl' : 'ltr'}
         onFocus={() => !appService?.isMobile && setHoveredBookKey(bookKey)}
         onMouseLeave={() => {
@@ -368,7 +384,9 @@ const FooterBar: React.FC<FooterBarProps> = ({
         <div className='bg-base-100 pointer-events-none absolute bottom-0 left-0 hidden h-3 w-full sm:block' />
       )}
 
-      <TTSControl bookKey={bookKey} gridInsets={gridInsets} openRequest={playerOpenRequest} />
+      <TTSControl bookKey={bookKey} gridInsets={gridInsets} openRequest={playerOpenRequest}
+        mobileToolbarVisible={privateMobileTools ? isVisible : undefined}
+        readerPanelOpen={privateMobileTools && (!!actionTab || (isSideBarVisible && !isSideBarPinned))} />
       {!isPrivateReader && <RSVPControl bookKey={bookKey} gridInsets={gridInsets} />}
     </>
   );

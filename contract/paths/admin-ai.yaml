@@ -511,7 +511,9 @@
     tags: [admin]
     summary: 啟動指定書籍的人物分析任務
     description: |
-      任務固定書籍的目前內容版本，按章持久化結果。若已有同版本活動任務可直接回傳該任務；未完成的自動庫存分析亦可轉為手動全書分析。
+      管理端提交 target、mode 和 request_id。target 必須包含書籍、章節列表的正文核對值及非空範圍，從 1 開始且含首尾章。全書亦須明確選擇。
+      missing 複用有效結果並補缺，rebuild 重新分析所選章節。各任務按去重後的目標獨立計數，允許範圍重疊。僅分析不要求更新音頻。
+      同一管理員核實同一請求時沿用原 request_id，不可用同一標識提交不同參數。保留頂層 book_id 及可選 analysis_base 的舊全書操作，禁止混傳或附加欄位。
       建立或取得任務後喚醒排程並審計，202 僅表示接受請求。實際模型由排程在分段呼叫時選擇，可能產生供應商費用。
       目前正文版本的有效分析完成全書所有章節時，服務端自動生成重要人物簡介與關係。漸進式分析同樣適用，無須手動發布。僅部分章節完成時即使任務為 ready 也不生成。簡介用量記為 character_brief。
     requestBody:
@@ -519,15 +521,31 @@
       content:
         application/json:
           schema:
-            type: object
-            required: [book_id]
-            properties:
-              book_id: { type: string, minLength: 1, maxLength: 100 }
-            additionalProperties: true
+            oneOf:
+              - type: object
+                additionalProperties: false
+                required: [target, mode, request_id]
+                properties:
+                  target:
+                    type: object
+                    additionalProperties: false
+                    required: [book_id, analysis_base, ranges]
+                    properties:
+                      book_id: { type: string, minLength: 1, maxLength: 100, pattern: '\S' }
+                      analysis_base: { type: string, minLength: 1, maxLength: 160, pattern: '\S' }
+                      ranges: { $ref: '#/components/schemas/AnalysisRanges' }
+                  mode: { type: string, enum: [missing, rebuild] }
+                  request_id: { type: string, format: uuid, pattern: '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$' }
+              - type: object
+                additionalProperties: false
+                required: [book_id]
+                properties:
+                  book_id: { type: string, minLength: 1, maxLength: 100, pattern: '\S' }
+                  analysis_base: { type: string, minLength: 1, maxLength: 160, pattern: '\S' }
     responses:
       '202': { $ref: '#/components/responses/JobAccepted' }
       '400':
-        description: JSON 或 book_id 不合法（bad_request）
+        description: 請求結構、範圍、模式或標識不合法，或混用全書與範圍欄位（bad_request）
         content:
           application/json:
             schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
@@ -539,7 +557,7 @@
           application/json:
             schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
       '409':
-        description: 同版本已有互斥活動任務（active_job_exists）、無章節（no_chapters）、尚未選定模型（not_configured）或模型不可用（model_unavailable）
+        description: 正文已變更（book_changed）、請求標識衝突（request_conflict）、有互斥的朗讀任務（active_job_exists）、無章節（no_chapters）、尚未選定模型（not_configured）或模型不可用（model_unavailable）
         content:
           application/json:
             schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
@@ -553,7 +571,7 @@
     summary: 查詢人物分析任務狀態或結果
     description: |
       省略 view 回完整任務、各章候選、合併候選及修訂歷史。view=status 回輕量狀態及結果版本令牌。
-      view=review 回供審閱的全書結果、已完成章節摘要與修訂元資料。view=page 回每頁最多 20 段對白、人物索引及一位人物詳情。
+      view=review 回供審閱的任務結果、已完成章節摘要與修訂元資料。view=page 回每頁最多 20 段對白、人物索引及一位人物詳情。
       審閱及分頁均使用最新修訂（若無則使用合併候選），可包含後續已完成章節。任務舊版本亦可查詢，job.current 表示是否仍符合書籍目前內容版本。
     parameters:
       - $ref: '#/components/parameters/AiJobId'
@@ -593,8 +611,9 @@
   post:
     operationId: postAdminAiJobsByJobIdAction
     tags: [admin]
-    summary: 暫停、恢復、取消或重試人物分析任務
+    summary: 操作人物分析任務或核對衝突候選
     description: |
+      failed 且 error 為 revision_conflict 時須核對候選，禁止一般重試。adopt 採用本章候選，discard 放棄本章候選。均須明確確認並攜帶 review 返回的 resultId 與 revisionId。
       pause 可由 queued、running、waiting_quota 進入 paused。resume 可由 paused、waiting_quota 回 queued。
       cancel 可由 queued、running、paused、waiting_quota、failed 進入 canceled。retry 可由 failed、waiting_quota 回 queued 並重置重試次數。
       已處於目標狀態時回傳原任務（resume/retry 仍先檢查版本與互斥任務）。暫停或取消會中止本程序中的活動呼叫，取消清除閱讀檢查點。成功時喚醒排程並審計。
@@ -605,11 +624,19 @@
       content:
         application/json:
           schema:
-            type: object
-            required: [action]
-            properties:
-              action: { type: string, enum: [pause, resume, cancel, retry] }
-            additionalProperties: true
+            oneOf:
+              - type: object
+                required: [action]
+                properties:
+                  action: { type: string, enum: [pause, resume, cancel, retry] }
+                additionalProperties: false
+              - type: object
+                required: [action, resultId, revisionId]
+                additionalProperties: false
+                properties:
+                  action: { type: string, enum: [adopt, discard] }
+                  resultId: { type: integer, minimum: 1, maximum: 9007199254740991 }
+                  revisionId: { type: string, minLength: 1, maxLength: 200, pattern: '\S' }
     responses:
       '200': { $ref: '#/components/responses/Job' }
       '400':
@@ -621,7 +648,7 @@
       '403': { $ref: '../openapi.yaml#/components/responses/Forbidden' }
       '404': { $ref: '../openapi.yaml#/components/responses/NotFound' }
       '409':
-        description: 正文版本已變更（book_changed）、已有互斥活動任務（active_job_exists）或狀態不允許該操作（invalid_transition）
+        description: 正文版本已變更（book_changed）、修訂已變更（revision_conflict）、已有互斥活動任務（active_job_exists）或狀態不允許該操作（invalid_transition）
         content:
           application/json:
             schema: { $ref: '../openapi.yaml#/components/schemas/Error' }
@@ -1051,6 +1078,17 @@ components:
           uniqueItems: true
           description: 依帳戶 id 排序的有效外部帳戶授權
           items: { type: string }
+    AnalysisRanges:
+      type: array
+      minItems: 1
+      items:
+        type: object
+        additionalProperties: false
+        required: [start, end]
+        description: 起訖序號均須在目前目錄內，end 不得小於 start
+        properties:
+          start: { type: integer, minimum: 1, maximum: 9007199254740991 }
+          end: { type: integer, minimum: 1, maximum: 9007199254740991 }
     Job:
       type: object
       required: [id, bookId, contentHash, contentVersion, accountId, modelId, status, error, retryAt, retryCount, maxRetry, chapterResponseTimeoutMs, requestedBy, createdAt, updatedAt, finishedAt, totalChapters, completedChapters, current]
@@ -1071,8 +1109,19 @@ components:
         createdAt: { type: string, format: date-time }
         updatedAt: { type: string, format: date-time }
         finishedAt: { type: [string, 'null'], format: date-time }
-        totalChapters: { type: integer, minimum: 0 }
-        completedChapters: { type: integer, minimum: 0 }
+        review:
+          type: object
+          required: [ordinal, resultId, revisionId]
+          properties:
+            ordinal: { type: integer, minimum: 1 }
+            resultId: { type: integer, minimum: 1, maximum: 9007199254740991 }
+            revisionId: { type: string, minLength: 1, maxLength: 200, pattern: '\S' }
+        targeted: { type: boolean, description: 按指定目標建立的任務，完成不代表全書已完成 }
+        mode: { type: string, enum: [missing, rebuild] }
+        ranges: { $ref: '#/components/schemas/AnalysisRanges' }
+        reusedChapters: { type: integer, minimum: 0, description: 已完成章節中的複用數 }
+        totalChapters: { type: integer, minimum: 0, description: 此任務的目標章數 }
+        completedChapters: { type: integer, minimum: 0, description: 含複用章節 }
         current: { type: boolean, description: 任務的內容版本及雜湊是否仍符合書籍 }
     Evidence:
       type: object

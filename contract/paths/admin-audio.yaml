@@ -777,6 +777,7 @@ components:
       type: object
       required: [content_version, cast_revision_id, total_chapters, filtered_total, page, per_page, chapters]
       properties:
+        analysis_base: { type: string, minLength: 1, maxLength: 160, description: 全書分析確認用的正文核對值 }
         content_version: { $ref: '#/components/schemas/AudioPositiveSafeInteger' }
         cast_revision_id: { type: [string, 'null'], description: 當前內容的已發布配音版本，無對應版本為 null }
         total_chapters: { $ref: '#/components/schemas/AudioNonnegativeInteger' }
@@ -875,7 +876,11 @@ components:
             manifest_id: { type: [string, 'null'], description: 當前錄音清單識別碼，舊式錄音或沒有清單時可為 null }
             media_revision:
               $ref: '#/components/schemas/Sha256'
-              description: 當前內容版本的章節錄音及引用狀態摘要，供刪除時確認
+              description: 綁定正文、章節身分、標題及所有錄音引用的核對值，供刪除時確認
+            deletion_references:
+              type: integer
+              minimum: 0
+              description: 刪除涵蓋的全部錄音引用數，包含保留修訂，與當前可播片段數分開計算
             can_delete: { type: boolean, description: 存在錄音引用且當前無工作或收聽保護 }
             clips:
               type: array

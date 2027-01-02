@@ -4,13 +4,14 @@ import { useRouter } from 'next/router';
 import { Button, Input, Select } from '@headlessui/react';
 import { BookOpen, ChevronLeft, CircleUserRound, Headphones, Library, List, ListFilter, Palette, Play, Search, Settings, Type, Users, X } from 'lucide-react';
 import { DockBar } from '@/components/privateBookshelf/DockBar';
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { ShelfBookCover, scopeShelfCover, type ShelfCoverLoader } from '@/components/privateBookshelf/ShelfBookCover';
 import { ReaderCharacters } from '@/components/privateBookshelf/ReaderCharacters';
+import { focusVisibleControl, useReaderLayer } from '@/components/privateBookshelf/readerLayers';
 import { ShelfBookDetail } from '@/components/privateBookshelf/ShelfBookDetail';
 import { ShelfFeatured } from '@/components/privateBookshelf/ShelfFeatured';
 import { SourceLink } from '@/components/privateBookshelf/SourceLink';
-import { ShelfAccountLinks, ShelfSettings } from '@/components/privateBookshelf/ShelfSettings';
+import { ShelfAccountLinks, ShelfSettings, useSettingsNavigation } from '@/components/privateBookshelf/ShelfSettings';
 import { ColorSchemeSheet } from '@/components/privateBookshelf/ColorSchemeSheet';
 import { shelfSchemeVars } from '@/components/privateBookshelf/colorSchemes';
 import { useThemeStore } from '@/store/themeStore';
@@ -48,6 +49,11 @@ function bookFromHash(hash: string): string | null {
   catch { return null; }
 }
 
+function openDirectory() {
+  document.querySelector<HTMLButtonElement>('#shelf-book-toc button[aria-expanded="false"]')?.click();
+  document.getElementById('shelf-book-toc')?.scrollIntoView({ behavior: 'smooth' });
+}
+
 export default function PrivateBookshelfHome() {
   const router = useRouter();
   const [stage, setStage] = useState<Stage>('loading');
@@ -68,27 +74,34 @@ export default function PrivateBookshelfHome() {
   const [categoryFilter, setCategoryFilter] = useState('');
   const [search, setSearch] = useState('');
   const [detailId, setDetailId] = useState<string | null>(null);
+  const shelfPosition = useRef<{ visit: string; id: string; top: number; index: number } | null>(null);
   const [loginId, setLoginId] = useState<string>();
   const [booksLoading, setBooksLoading] = useState(true);
   const [booksError, setBooksError] = useState('');
   const [booksAttempt, setBooksAttempt] = useState(0);
   const [recentId, setRecentId] = useState<string | null>(null);
-  const [settingsOpen, setSettingsOpen] = useState(false);
+  const settings = useSettingsNavigation(() => {
+    setSecurity(null);
+    setSecurityVersion(version => version + 1);
+  });
+  const settingsOpen = !!settings.page;
   const [homeTab, setHomeTab] = useState<'shelf' | 'continue'>('shelf');
   const [detailTool, setDetailTool] = useState<string | null>(null);
   const [schemeOpen, setSchemeOpen] = useState(false);
   const { themeColor, themeMode, isDarkMode } = useThemeStore();
   const shelfTheme = shelfSchemeVars(themeColor, themeMode, isDarkMode);
   const searchField = useRef<HTMLInputElement>(null);
-  const closeSettings = () => {
-    setSettingsOpen(false);
-    setSecurity(null);
-    setSecurityVersion(version => version + 1);
-  };
+  const closeSettings = settings.close;
   const nowPlaying = useNowPlaying();
 
 
-  useEffect(() => { setDetailTool(null); setSchemeOpen(false); }, [detailId]);
+  const [loadedDetail, setLoadedDetail] = useState<Book>();
+  const detailBook = loadedDetail?.id === detailId ? loadedDetail : undefined;
+  useEffect(() => {
+    if (detailBook) return;
+    setDetailTool(null);
+    setSchemeOpen(false);
+  }, [detailBook, detailId, loginId]);
 
   const getShelfSession = useCallback(() => {
     if (!loginId || loadHostConfig()?.baseUrl !== baseUrl) return null;
@@ -122,7 +135,7 @@ export default function PrivateBookshelfHome() {
     const syncDetail = () => {
       const incoming = takeAuthEntry();
       if (incoming) {
-        setSettingsOpen(false);
+        settings.reset();
         setEntry(loadHostConfig()?.baseUrl === location.origin ? incoming : { kind: 'blocked' });
         setEntryVersion(n => n + 1);
         setLoginError('');
@@ -131,8 +144,13 @@ export default function PrivateBookshelfHome() {
       setDetailId(bookFromHash(window.location.hash));
     };
     syncDetail();
+    const pop = () => setDetailId(bookFromHash(location.hash));
+    window.addEventListener('popstate', pop);
     window.addEventListener('hashchange', syncDetail);
-    return () => window.removeEventListener('hashchange', syncDetail);
+    return () => {
+      window.removeEventListener('popstate', pop);
+      window.removeEventListener('hashchange', syncDetail);
+    };
   }, []);
 
   useEffect(() => {
@@ -172,7 +190,7 @@ export default function PrivateBookshelfHome() {
           setBooksAttempt((attempt) => attempt + 1);
           return;
         }
-        setSettingsOpen(false);
+        settings.reset();
         clearSession();
         setUser(null);
         setBooks([]);
@@ -216,8 +234,10 @@ export default function PrivateBookshelfHome() {
       window.dispatchEvent(new Event('pbs:replace'));
       setEntry(null);
       setSecurity(null);
-      setDetailId(null);
-      setSettingsOpen(false);
+      setLoadedDetail(undefined);
+      shelfPosition.current = null;
+      setDetailId(session ? bookFromHash(location.hash) : null);
+      settings.reset();
       setBooks([]);
       setBooksError('');
       setCategoryFilter('');
@@ -330,7 +350,7 @@ export default function PrivateBookshelfHome() {
     setConfigError('');
     setHomeTab('shelf');
     window.scrollTo(0, 0);
-    setSettingsOpen(true);
+    settings.open();
   };
   useEffect(() => {
     if (stage !== 'ready') return;
@@ -344,8 +364,10 @@ export default function PrivateBookshelfHome() {
     return () => window.removeEventListener('hashchange', openSecurity);
   }, [stage]);
   useEffect(() => {
-    if (security && stage === 'ready' && !settingsOpen) openSettings();
-  }, [security, stage, settingsOpen]);
+    if (!security || stage !== 'ready') return;
+    if (!settingsOpen) settings.open('methods');
+    else if (settings.page !== 'methods') setSecurity(null);
+  }, [security, stage, settingsOpen, settings.page]);
   const reloadBooks = useCallback(() => setBooksAttempt((attempt) => attempt + 1), []);
   const previousPlayback = useRef(nowPlaying?.bookId);
   useEffect(() => {
@@ -355,8 +377,14 @@ export default function PrivateBookshelfHome() {
   const removeBook = useCallback((id: string) => {
     if (!getShelfSession()) return;
     setBooks(current => current.filter(book => book.id !== id));
+    setRecentId(current => current === id ? null : current);
+    try {
+      if (recentKey && localStorage.getItem(recentKey) === id) localStorage.removeItem(recentKey);
+    } catch {
+      // Storage may be unavailable in a private window.
+    }
     if (getNowPlaying()?.bookId === id) window.dispatchEvent(new Event('pbs:replace'));
-  }, [getShelfSession]);
+  }, [getShelfSession, recentKey]);
   const categories = useMemo(() => {
     const names = new Map<string, string>();
     for (const book of books) {
@@ -396,27 +424,119 @@ export default function PrivateBookshelfHome() {
     </form>
   );
   const accountLinks = <ShelfAccountLinks ready={ready} admin={user?.role === 'admin'} onLogout={onLogout} />;
-  const scrollTo = (id: string, block: ScrollLogicalPosition = 'start') =>
-    document.getElementById(id)?.scrollIntoView({ behavior: 'smooth', block });
   const continueBook = playingBook ?? recentBook;
-  const detailBook = books.find(book => book.id === detailId);
   const [peopleChapter, setPeopleChapter] = useState<number>();
-  const showPeople = (chapterIndex?: number) => {
-    setPeopleChapter(chapterIndex ?? (nowPlaying?.bookId === detailId ? nowPlaying.chapterOrdinal ?? 1 :
-      detailBook?.progress?.reading?.chapter ?? 1) - 1);
-    setDetailTool('people');
-    window.scrollTo(0, 0);
-  };
   const peopleOpen = !!detailBook && detailTool === 'people';
+  const returnPosition = useRef<{
+    book: Book; top: number; tocTop: number; focus: Element | null; openToc: boolean;
+  } | null>(null);
+  const peopleFromCard = useRef(false);
+  const showPeople = (chapterIndex?: number, fromCard = chapterIndex !== undefined) => {
+    if (!detailBook || peopleOpen) return;
+    const savedChapter = books.find(book => book.id === detailId)?.progress?.reading?.chapter;
+    setPeopleChapter(chapterIndex ?? (nowPlaying?.bookId === detailId ? nowPlaying.chapterOrdinal ?? 1 : savedChapter ?? 1) - 1);
+    peopleFromCard.current = fromCard;
+    returnPosition.current = {
+      book: detailBook, top: window.scrollY, tocTop: document.querySelector('#shelf-book-toc ul')?.scrollTop ?? 0,
+      focus: document.querySelector(fromCard ? '#shelf-book-people button' : '[data-pbs-dock="people"]'), openToc: false,
+    };
+    setDetailTool('people');
+  };
+  const hidePeople = (openToc = false) => {
+    if (returnPosition.current) returnPosition.current.openToc = openToc;
+    setDetailTool(openToc ? 'toc' : null);
+  };
+  useReaderLayer(peopleOpen ? 'people' : '', layer => {
+    if (layer) showPeople(peopleChapter, peopleFromCard.current);
+    else hidePeople();
+  }, ready);
+  useReaderLayer(schemeOpen ? 'color' : '', layer => setSchemeOpen(!!layer && !!detailBook), ready);
+  const returnToShelf = () => {
+    if (shelfPosition.current && history.state?.options?.pbsDetail === shelfPosition.current.visit) {
+      history.back();
+    } else {
+      const state = history.state;
+      const path = location.pathname + location.search;
+      history.replaceState({ ...state, url: path, as: path }, '', path);
+      setDetailId(null);
+    }
+  };
+  const navigateBook = (event: React.MouseEvent<HTMLElement>) => {
+    if (!ready || event.defaultPrevented || event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    const link = (event.target as Element).closest('a');
+    if (!link) return;
+    if (detailId && link.getAttribute('href') === '#books') {
+      event.preventDefault();
+      returnToShelf();
+      return;
+    }
+    const id = bookFromHash(link.hash);
+    if (!id || detailId || !link.getAttribute('href')?.startsWith('#book/')) return;
+    event.preventDefault();
+    const visit = crypto.randomUUID();
+    shelfPosition.current = { visit, id, top: link.getBoundingClientRect().top,
+      index: Array.from(document.querySelectorAll('a[href^="#book/"]')).indexOf(link) };
+    const state = history.state;
+    const options = { ...state?.options, pbsLayers: [] };
+    history.replaceState({ ...state, options: { ...options, pbsShelf: visit } }, '');
+    const path = location.pathname + location.search + link.hash;
+    history.pushState({ ...state, url: path, as: path, options: { ...options, pbsDetail: visit } }, '', path);
+    setDetailId(id);
+  };
+  useEffect(() => {
+    if (!ready || !detailId || settingsOpen) return;
+    const escape = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented || schemeOpen || document.querySelector('dialog[open], [aria-modal="true"]')) return;
+      if (peopleOpen) hidePeople();
+      else returnToShelf();
+    };
+    window.addEventListener('keydown', escape);
+    return () => window.removeEventListener('keydown', escape);
+  }, [ready, detailId, settingsOpen, peopleOpen, schemeOpen]);
+  useLayoutEffect(() => {
+    if (!ready) {
+      shelfPosition.current = null;
+      return;
+    }
+    if (detailId) {
+      window.scrollTo({ top: 0, behavior: 'instant' });
+      return;
+    }
+    const position = shelfPosition.current;
+    if (!position || position.visit !== history.state?.options?.pbsShelf) return;
+    const covers = Array.from(document.querySelectorAll<HTMLAnchorElement>('a[href^="#book/"]'));
+    const cover = covers.find(el => bookFromHash(el.hash) === position.id) ?? covers[Math.min(position.index, covers.length - 1)];
+    if (cover) window.scrollBy({ top: cover.getBoundingClientRect().top - position.top, behavior: 'instant' });
+    focusVisibleControl(cover ?? document.getElementById('books-heading'));
+  }, [ready, detailId]);
+  useLayoutEffect(() => {
+    if (peopleOpen) {
+      window.scrollTo({ top: 0, behavior: 'instant' });
+      return;
+    }
+    // The detail and its disclosure stay mounted. Restore once React has removed `hidden`.
+    const position = returnPosition.current;
+    returnPosition.current = null;
+    if (!position) return undefined;
+    if (position.book !== detailBook) return;
+    const list = document.querySelector('#shelf-book-toc ul');
+    if (list) list.scrollTop = position.tocTop;
+    if (position.openToc) {
+      requestAnimationFrame(openDirectory);
+    } else {
+      window.scrollTo({ top: position.top, behavior: 'instant' });
+      if (position.focus instanceof HTMLElement) focusVisibleControl(position.focus);
+    }
+    return undefined;
+  }, [peopleOpen, detailBook]);
   // One bottom bar, contents follow scope: home outside a book, book tools inside.
-  const dockItems = detailId && !settingsOpen ? [
+  const insideBook = detailId && !settingsOpen;
+  const dockItems = insideBook && detailBook ? [
     { id: 'toc', label: '目录', icon: List, active: detailTool === 'toc',
       onClick: () => {
+        if (peopleOpen) return hidePeople(true);
         setDetailTool('toc');
-        requestAnimationFrame(() => {
-          document.querySelector<HTMLButtonElement>('#shelf-book-toc button[aria-expanded="false"]')?.click();
-          scrollTo('shelf-book-toc');
-        });
+        requestAnimationFrame(openDirectory);
       } },
     { id: 'people', label: '人物', icon: Users, active: detailTool === 'people',
       onClick: () => showPeople() },
@@ -426,6 +546,9 @@ export default function PrivateBookshelfHome() {
       href: `${privateReaderUrl(detailId)}&tool=font`, onClick: () => { rememberBook(detailId); setDetailTool('font'); } },
     { id: 'tts', label: '听书', icon: Headphones, active: detailTool === 'tts',
       href: `${privateReaderUrl(detailId)}&tool=tts`, onClick: () => { rememberBook(detailId); setDetailTool('tts'); } },
+  ] : insideBook ? [
+    { id: 'shelf', label: '书架', icon: Library, href: '#books' },
+    { id: 'settings', label: '设置', icon: Settings, onClick: () => { window.location.hash = 'books'; openSettings(); } },
   ] : [
     { id: 'shelf', label: '书架', icon: Library, active: !settingsOpen && homeTab === 'shelf',
       onClick: () => { closeSettings(); setHomeTab('shelf'); window.scrollTo(0, 0); } },
@@ -447,7 +570,7 @@ export default function PrivateBookshelfHome() {
         <link rel='icon' href={`${privateShelfUrl}favicon.ico`} />
         <link rel='apple-touch-icon' sizes='256x256' href={`${privateShelfUrl}apple-touch-icon.png`} />
       </Head>
-      <main className={s['page']} style={stage === 'loading' ? undefined : shelfTheme}>
+      <main className={s['page']} style={stage === 'loading' ? undefined : shelfTheme} onClick={navigateBook}>
         {!settingsOpen && <div className={s['shell']} id='books'>
           <div className={s['pageHead']} hidden={peopleOpen}>
             <header className={s['header']}>
@@ -495,13 +618,13 @@ export default function PrivateBookshelfHome() {
           )}
           {ready && api && <AccountTransition key={`${loginId}:${securityVersion}`} api={api} onOpen={() => setSecurity('setup')} />}
           {ready && detailId && api && loginId && (
-            <div hidden={peopleOpen}><ShelfBookDetail key={detailId} onCharacters={showPeople}
+            <div hidden={peopleOpen}><ShelfBookDetail key={`${loginId}:${detailId}`} onCharacters={showPeople} onReadyChange={setLoadedDetail}
               bookId={detailId} api={api} loadCover={loadCover} readerHref={privateReaderUrl(detailId)}
               nowPlaying={nowPlaying?.bookId === detailId ? nowPlaying : null} isCurrent={getShelfSession}
               onOpen={() => rememberBook(detailId)} onSessionExpired={reloadBooks} onUnavailable={removeBook} /></div>
           )}
           {ready && api && peopleOpen && <ReaderCharacters bookId={detailBook.id} bookTitle={detailBook.title}
-            client={api} chapterIndex={peopleChapter} onBack={() => setDetailTool(null)} />}
+            client={api} chapterIndex={peopleChapter} onBack={() => hidePeople()} />}
           {ready && !detailId && (
             <section aria-labelledby='books-heading'>
               {homeTab === 'continue' && !continueBook && !booksLoading && (
@@ -512,7 +635,7 @@ export default function PrivateBookshelfHome() {
                 onSessionExpired={reloadBooks} onUnavailable={removeBook}
                 readerHref={privateReaderUrl(featured.id)} listeningHref={listenUrl(featured)} onOpen={() => rememberBook(featured.id)} />}
               <div className={s['listHeading']}>
-                <h2 id='books-heading' aria-label='可读书籍'>
+                <h2 id='books-heading' tabIndex={-1} aria-label='可读书籍'>
                   {categories.find(([id]) => id === categoryFilter)?.[1] ?? '全部书籍'}
                 </h2>
                 <span className={s['listHint']}>点封面看详情 · 点书名阅读</span>
@@ -569,13 +692,13 @@ export default function PrivateBookshelfHome() {
             <div className={s['service']}><SourceLink url={capabilities?.source_url ?? null} /></div>
           </footer>}
         </div>}
-        {ready && <DockBar label={detailId && !settingsOpen ? '书内工具' : '主导航'} items={dockItems} />}
+        {ready && <DockBar label={detailBook && !settingsOpen ? '书内工具' : '主导航'} items={dockItems} />}
         {stage !== 'loading' && <ColorSchemeSheet open={schemeOpen} onClose={() => setSchemeOpen(false)} />}
         {baseUrl && settingsOpen && <div className={s['shell']}
-          onKeyDown={event => { if (event.key === 'Escape' && !event.defaultPrevented && !document.querySelector('dialog[open], [role="dialog"]')) closeSettings(); }}>
-          {!ready && <Button className={s['icon']} aria-label='关闭' onClick={closeSettings}><ChevronLeft /></Button>}
-          {settingsOpen && <ShelfSettings api={ready ? api : null} user={user} capabilities={capabilities} security={security}
-            connectionError={connectionError} hostForm={hostForm} hasPlayer={!!playingBook}
+          onKeyDown={event => { if (event.key === 'Escape' && !event.defaultPrevented && !document.querySelector('dialog[open], [role="dialog"]')) settings.back(); }}>
+          {!ready && settings.page === 'root' && <Button className={s['icon']} aria-label='关闭' onClick={closeSettings}><ChevronLeft /></Button>}
+          {settings.page && <ShelfSettings page={settings.page} navigate={settings.navigate} back={settings.back} api={ready ? api : null} user={user} capabilities={capabilities} security={security}
+            connectionError={connectionError} hostForm={hostForm}
             onClose={closeSettings}>{accountLinks}</ShelfSettings>}
         </div>}
       </main>

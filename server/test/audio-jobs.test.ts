@@ -1278,6 +1278,87 @@ test('a thousand-chapter regeneration stages one chapter at a time and ordinary 
 const firstChapter = { kind: 'range', start: 1, end: 1 };
 const normalVoice = (request: AudioJobRenderRequest) => request.preferredVoiceId ?? request.role ?? 'narrator';
 
+test('same-voice jobs retain actual members through manifest reuse and legacy regeneration without role replacement', async t => {
+  for (const versioned of [true, false]) await t.test(versioned ? 'reading plan' : 'legacy', async t => {
+    const f = await fixture(t);
+    const { db, settings, cast, book, admin } = f;
+    const group = settings.updateGroup(settings.listGroups()[0]!.id, { routing: 'rotate', same_voice: true });
+    const store = replacementStore(f);
+    const plans = versioned ? new ReadingPlanStore(db, store, f.analyses) : null;
+    if (plans) cast.attachReadingPlans(plans);
+    const router = new ManagedTtsRouter(db, settings, { synthesize: async () => ({
+      audio: wav, contentType: 'audio/wav', provider: 'mock',
+    }) });
+    const audio = new CastAudio(store, router);
+    const jobs = queue(t, f, { regeneration: store, isSameVoiceGroup: id => router.isSameVoiceGroup(id),
+      lookupSharedAudio: key => store.lookup(key), render: request => audio.renderJob(request),
+      getPublishedChapterVoice: (key, _format, role) => store.chapterVoice(key, JSON.stringify(role))?.actual_voice_id ?? null,
+      onChapterComplete: (chapter, keys) => store.markComplete(chapter, keys),
+      onReplacementStart: () => assert.fail('unexpected role replacement'),
+      onPlanReplacementStart: () => assert.fail('unexpected manifest replacement') });
+    const create = () => jobs.create(admin, { book_id: book.id, selection: firstChapter });
+    const job = create();
+    jobs.startScheduler();
+    await status(jobs, job.id, 'ready');
+    const dispatched = () => db.prepare(`SELECT voice_id FROM managed_tts_attempts WHERE group_id = ? AND committed_hash IS NOT NULL
+      ORDER BY rowid`).all(group.id).map(row => row.voice_id);
+    const role = JSON.stringify('speaker');
+    const members = () => db.prepare('SELECT actual_voice_id FROM shared_audio_segments WHERE role_key = ? ORDER BY start')
+      .all(role).map(row => row.actual_voice_id);
+    assert.deepEqual(dispatched(), ['speaker', 'backup']);
+    assert.deepEqual(members(), dispatched());
+    assert.equal(db.prepare('SELECT 1 FROM shared_audio_chapter_voices WHERE role = ?').get(role), undefined);
+    assert.equal(db.prepare('SELECT 1 FROM audio_job_voice_pins WHERE role_key = ?').get(role), undefined);
+    assert.equal(db.prepare('SELECT 1 FROM tts_manifest_pins WHERE role_key = ?').get(role), undefined);
+    await status(jobs, create().id, 'ready');
+    assert.deepEqual(dispatched(), ['speaker', 'backup']);
+    if (plans) {
+      const { plan, manifest } = plans.ensureCurrent(book.id, 1, f.token.cast_revision_id);
+      const stage = plans.createManifest(plan, f.token.cast_revision_id, 'staging', manifest!.id);
+      for (const part of plan.parts) assert.ok(store.copyPart(plans.key(manifest!, part), plans.key(stage, part), false));
+      const rows = db.prepare(`SELECT actual_voice_id, render_digest FROM tts_manifest_entries
+        WHERE manifest_id = ? AND character_id = 'speaker' AND state = 'ready' ORDER BY position`).all(stage.id);
+      assert.deepEqual(rows.map(row => row.actual_voice_id), dispatched());
+      assert.ok(rows.every(row => row.render_digest));
+    } else {
+      const regen = jobs.queueRegeneration(admin, book.id, { start: 1, end: 1, character_id: 'speaker',
+        expected_cast_revision_id: f.token.cast_revision_id, confirm: true });
+      await status(jobs, regen.id, 'ready');
+      assert.deepEqual(dispatched(), ['speaker', 'backup', 'speaker', 'backup']);
+      assert.deepEqual(members(), ['speaker', 'backup']);
+      assert.equal(db.prepare('SELECT 1 FROM shared_audio_chapter_voices WHERE role = ?').get(role), undefined);
+    }
+  });
+});
+
+test('same-voice queue stops on an uncertain charge even when other groups allow retries', async t => {
+  const f = await fixture(t);
+  const { db, settings, book, admin } = f;
+  const group = settings.updateGroup(settings.listGroups()[0]!.id, { same_voice: true });
+  const store = replacementStore(f);
+  const router = new ManagedTtsRouter(db, settings, { retryUncertain: true, synthesize: async (_, { voice }) => {
+    if (voice.id !== 'narrator') throw new TtsProviderError('timeout', { uncertain: true, scope: 'network' });
+    return { audio: wav, contentType: 'audio/wav', provider: 'mock' };
+  } });
+  const audio = new CastAudio(store, router);
+  const jobs = queue(t, f, { retryUncertain: true, isSameVoiceGroup: id => router.isSameVoiceGroup(id),
+    render: request => audio.renderJob(request) });
+  const job = jobs.create(admin, { book_id: book.id, selection: firstChapter });
+  jobs.startScheduler();
+  const failed = await status(jobs, job.id, 'failed');
+  assert.equal(failed.error, 'timeout');
+  assert.equal(failed.retry_at, null);
+  jobs.close();
+  // Simulate recovery between settling the attempt and recording the queue failure.
+  db.prepare(`UPDATE audio_jobs SET status = 'waiting', retry_at = 0, finished_at = NULL WHERE id = ?`).run(job.id);
+  settings.updateGroup(group.id, { same_voice: false });
+  const recovered = queue(t, f, { retryUncertain: true, isSameVoiceGroup: id => router.isSameVoiceGroup(id),
+    render: request => audio.renderJob(request) });
+  assert.equal(recovered.get(job.id)?.status, 'failed');
+  assert.deepEqual(db.prepare('SELECT status FROM managed_tts_attempts WHERE group_id = ?').all(group.id)
+    .map(row => row.status), ['uncertain']);
+});
+
 test('role replacement stages canonical bounds, survives pause and restart, then atomically updates the old voice', async (t) => {
   const directory = mkdtempSync(join(tmpdir(), 'pbs-audio-replacement-'));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
@@ -1610,7 +1691,7 @@ test('ordinary v2 jobs fill the active manifest through the real plan and shared
     .get(manifest.id, 'ready')?.count, canonical.length);
 });
 
-test('real inventory queue fills a bounded window after playback starts, then follows progress and chapter jumps', async (t) => {
+test('with clip-sized capacity the real inventory queue keeps a bounded window and follows progress and chapter jumps', async (t) => {
   const longText = Array.from({ length: 35 }, (_, i) =>
     `In scene ${i + 1}, the lantern illuminated the stairway and the travelers kept walking.`).join('\n');
   const f = await fixture(t, ':memory:', [
@@ -1652,7 +1733,10 @@ test('real inventory queue fills a bounded window after playback starts, then fo
       inFlight = true;
       await completion.promise;
     }
-    return { audio: wav, provider: 'mock', contentType: 'audio/wav', actualVoiceId: request.preferredVoiceId ?? request.voiceId,
+    // Distinct objects keep the chapter estimate above the clip-only budget as the window fills.
+    const position = [...first, ...second].findIndex(anchor => segmentId(anchor) === request.workKey);
+    const audio = position < 0 ? wav : buildSineWav({ sampleRate: 24_000, durationMs: 1_000, frequencyHz: 440 + position });
+    return { audio, provider: 'mock', contentType: 'audio/wav', actualVoiceId: request.preferredVoiceId ?? request.voiceId,
       accountId: 'mock', storageAllowed: true };
   } });
   const published: number[] = [];
@@ -1679,11 +1763,10 @@ test('real inventory queue fills a bounded window after playback starts, then fo
   jobs.ensureAutomatic(admin, book.id);
   assert.equal(store.chapterUsage(key(4)).status, 'empty');
   report(4, first[6]!);
-  const inventoryBudget = store.inventoryBudget.bind(store);
   const words = Number(db.prepare('SELECT word_count FROM chapters WHERE book_id=? AND ordinal=5').get(book.id)?.word_count);
   store.inventoryBudget = () => words * 300 * 48;
   assert.equal(inventory.next()?.ordinal, 5, 'the next whole chapter keeps its storage allocation');
-  store.inventoryBudget = inventoryBudget;
+  store.inventoryBudget = () => 900_000;
   assert.equal(inventory.next()?.clip?.position, 8);
   jobs.startScheduler();
   await until(() => inFlight);

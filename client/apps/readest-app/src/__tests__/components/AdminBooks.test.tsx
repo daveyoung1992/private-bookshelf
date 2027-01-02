@@ -3,6 +3,7 @@ import type { ComponentProps } from 'react';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { AdminBooks, BookDetail, ManualBook } from '@/components/privateBookshelf/AdminBooks';
 import type { AdminBook } from '@/services/privateBookshelf';
+import { bookViewport } from './adminBookViewport';
 
 type BookDetailProps = ComponentProps<typeof BookDetail>;
 const book: AdminBook = {
@@ -13,6 +14,7 @@ const book: AdminBook = {
 const base = `#books/${encodeURIComponent(book.id)}`;
 const books = Array.from({ length: 150 }, (_, i) => ({ ...book, id: String(i), title: '书目' + i }));
 const filters = { query: '', status: '', category: '', age: '', format: '' };
+const mobileRowHeight = 96;
 function props(overrides: Partial<BookDetailProps> = {}): BookDetailProps {
   return {
     book, busy: false, categories: [{ id: 'fiction', name: '小说' }],
@@ -65,9 +67,15 @@ test('opens chapters from the card and offers direct info and content actions wi
   expect(screen.getByRole('combobox', { name: '选择成员' })).toBeTruthy();
 });
 
-test('system back closes the sheet without opening a book', async () => {
-  render(<AdminBooks books={[{ ...book, enabled: false }]} categories={[]} />);
-  fireEvent.click(button('《雾港来信》更多操作'));
+test('mobile exposes a separate more action and system back closes it without opening a book', async () => {
+  vi.stubGlobal('matchMedia', () => ({ matches: true, addEventListener() {}, removeEventListener() {} }));
+  render(<AdminBooks books={[{ ...book, enabled: false, chapter_count: 48 }]} categories={[]} />);
+  expect(link(book.title)).toBe(`${base}/chapters`);
+  expect(screen.getByRole('link', { name: book.title }).textContent).toContain('48 章');
+  const more = button('《雾港来信》更多操作');
+  expect(more.closest('a')).toBeNull();
+  expect(more.textContent).toBe('更多');
+  fireEvent.click(more);
   expect(link('上架')).toBe(`${base}/info/listing`);
   window.history.back();
   await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
@@ -118,29 +126,28 @@ test('bounds desktop rows, restores the page, and resets pagination on a new fil
 });
 
 test('mobile scrolling grows the virtual list in batches, restores position and searches all books', async () => {
-  vi.stubGlobal('matchMedia', () => ({ matches: true, addEventListener() {}, removeEventListener() {} }));
   const initialFilters = { ...filters };
-  const view = () => render(<AdminBooks books={books} categories={[]} initialFilters={initialFilters} />);
+  const { main, scroll } = bookViewport();
+  const view = () => render(<AdminBooks books={books} categories={[]} initialFilters={initialFilters} />, { baseElement: main });
   const first = view();
   expect(screen.queryByText('下一页')).toBeNull();
-  const viewport = screen.getByRole('list').firstElementChild as HTMLElement;
-  const inner = viewport.firstElementChild as HTMLElement;
-  Object.defineProperties(viewport, {
-    clientHeight: { value: Number.parseFloat(viewport.style.height) },
-    scrollHeight: { get: () => Number.parseFloat(inner.style.height) },
-  });
-  expect(inner.style.height).toBe(`${32 * 116}px`);
-  for (const i of [28, 60, 92]) fireEvent.scroll(viewport, { target: { scrollTop: i * 116 } });
-  expect(inner.style.height).toBe(`${128 * 116}px`);
+  const inner = screen.getByRole('list').firstElementChild as HTMLElement;
+  expect(inner.style.height).toBe(`${32 * mobileRowHeight}px`);
+  for (const i of [28, 60, 92]) scroll(i * mobileRowHeight + 17);
+  expect(inner.style.height).toBe(`${128 * mobileRowHeight}px`);
   expect(screen.getAllByRole('listitem').length).toBeLessThan(20);
   expect(screen.queryByRole('link', { name: '书目0' })).toBeNull();
   expect(link('书目92')).toBe('#books/92/chapters');
   first.unmount();
+  main.scrollTop = 0;
   view();
+  expect(main.scrollTop).toBe(180 + 92 * mobileRowHeight + 17);
+  fireEvent.scroll(main);
   expect(link('书目92')).toBe('#books/92/chapters');
   fireEvent.change(screen.getByRole('searchbox'), { target: { value: '书目149' } });
   expect(await screen.findByRole('link', { name: '书目149' })).toBeTruthy();
   expect(screen.queryByRole('link', { name: '书目92' })).toBeNull();
+  expect(main.scrollTop).toBe(0);
 });
 
 type PageLoader = NonNullable<ComponentProps<typeof AdminBooks>['loadPage']>;
@@ -202,7 +209,6 @@ test('forwards all filters, resets to page one, and ignores a late response afte
 });
 
 test('mobile loads only nearby pages, retries a failed append in place and restores the visible page first', async () => {
-  vi.stubGlobal('matchMedia', () => ({ matches: true, addEventListener() {}, removeEventListener() {} }));
   const initialFilters = { ...filters, status: 'listed' };
   const source = Array.from({ length: 2000 }, (_, index) => ({ ...book, id: String(index), title: `书目${index}` }));
   let fail = true;
@@ -210,41 +216,57 @@ test('mobile loads only nearby pages, retries a failed append in place and resto
     if (page === '2' && fail) { fail = false; throw new Error('private upstream detail'); }
     return remotePage(Number(page), source);
   });
-  const view = () => render(<AdminBooks categories={[]} initialFilters={initialFilters} loadPage={loadPage} />);
+  const { main, scroll: move } = bookViewport();
+  const view = () => render(<AdminBooks categories={[]} initialFilters={initialFilters} loadPage={loadPage} />, { baseElement: main });
   const first = view();
   await screen.findByRole('link', { name: '书目0' });
   expect(screen.queryByText('下一页')).toBeNull();
-  const viewport = screen.getByRole('list').firstElementChild as HTMLElement;
-  const inner = viewport.firstElementChild as HTMLElement;
-  Object.defineProperties(viewport, {
-    clientHeight: { value: Number.parseFloat(viewport.style.height) },
-    scrollHeight: { get: () => Number.parseFloat(inner.style.height) },
-  });
-  const scroll = (i: number) => fireEvent.scroll(viewport, { target: { scrollTop: i * 116 } });
+  const inner = screen.getByRole('list').firstElementChild as HTMLElement;
+  expect(inner.closest('[data-managed-scroll="true"]')).toBeTruthy();
+  const scroll = (i: number) => move(i * mobileRowHeight);
   scroll(26);
   expect((await screen.findByRole('alert')).textContent).not.toContain('private');
   expect(link('书目26')).toBe('#books/26/chapters');
   expect(loadPage).toHaveBeenCalledTimes(2);
   fireEvent.click(button('重试'));
-  await waitFor(() => expect(inner.style.height).toBe(`${64 * 116}px`));
+  await waitFor(() => expect(inner.style.height).toBe(`${64 * mobileRowHeight}px`));
   for (const page of [3, 4, 5, 6, 7]) {
     scroll((page - 1) * 32 - 6);
-    await waitFor(() => expect(inner.style.height).toBe(`${page * 32 * 116}px`));
+    await waitFor(() => expect(inner.style.height).toBe(`${page * 32 * mobileRowHeight}px`));
   }
   scroll(203);
   expect(link('书目203')).toBe('#books/203/chapters');
   expect(screen.getAllByRole('listitem').length).toBeLessThan(20);
   first.unmount();
+  main.scrollTop = 0;
   view();
+  await waitFor(() => expect(main.scrollTop).toBe(180 + 203 * mobileRowHeight));
+  fireEvent.scroll(main);
   await screen.findByRole('link', { name: '书目203' });
   expect(loadPage.mock.calls.map(([{ page }]) => page)).toEqual(['1', '2', '2', '3', '4', '5', '6', '7', '7']);
   expect(loadPage.mock.calls.at(-1)![0]['status']).toBe('listed');
-  const restored = screen.getByRole('list').firstElementChild as HTMLElement;
-  expect(restored.scrollTop).toBe(203 * 116);
-  Object.defineProperties(restored, { clientHeight: { value: 460 }, scrollHeight: { value: 224 * 116 } });
-  fireEvent.scroll(restored, { target: { scrollTop: 170 * 116 } });
+  scroll(170);
   await screen.findByRole('link', { name: '书目170' });
   expect(loadPage.mock.calls.at(-1)![0]['page']).toBe('6');
+});
+
+test('restores a mobile book by ID when the visible batch has changed order', async () => {
+  const { main, scroll } = bookViewport();
+  const source = [...books];
+  const initialFilters = { ...filters };
+  const loadPage = vi.fn<PageLoader>(async ({ page }) => remotePage(Number(page), source));
+  const view = () => render(<AdminBooks categories={[]} initialFilters={initialFilters} loadPage={loadPage} />, { baseElement: main });
+  const first = view();
+  await screen.findByRole('link', { name: '书目0' });
+  scroll(12 * mobileRowHeight + 7);
+  first.unmount();
+  main.scrollTop = 0;
+  source.unshift(book);
+  view();
+  await waitFor(() => expect(main.scrollTop).toBe(180 + 13 * mobileRowHeight + 7));
+  fireEvent.scroll(main);
+  expect(link('书目12')).toBe('#books/12/chapters');
+  expect(loadPage).toHaveBeenCalledTimes(2);
 });
 
 test('reports initial read errors separately from empty results and recovers a removed last page', async () => {
@@ -268,6 +290,43 @@ test('reports initial read errors separately from empty results and recovers a r
   expect(await screen.findByText('没有符合条件的书籍。')).toBeTruthy();
 });
 
+test.each([
+  ['书名', book.title, '新名'], ['作者', book.author, '新作者'], ['分类', 'fiction', ''],
+  ['最低适龄', '12', ''], ['标签', '冒险', '成长'], ['语言', book.language, 'en'], ['简介', book.summary, '长简介'.repeat(1500)],
+])('12 guards only outstanding edits to %s across navigation', async (name, original, draft) => {
+  window.history.replaceState(null, '', `${base}/info/edit`);
+  const initial = props();
+  render(<BookDetail {...initial} />);
+  fireEvent.click(button('封面与其他资料'));
+  fill(name, draft);
+  fireEvent.click(screen.getByRole('link', { name: '返回书库' }));
+  fireEvent.click(await screen.findByRole('button', { name: '继续编辑' }));
+  expect(screen.getByLabelText(name)).toHaveProperty('value', draft);
+  expect(location.hash).toBe(`${base}/info/edit`);
+  fill(name, original);
+  expect(screen.queryByRole('button', { name: '放弃草稿' })).toBeNull();
+  fill(name, draft);
+  fireEvent.click(screen.getByRole('link', { name: '返回书库' }));
+  fireEvent.click(button('放弃修改'));
+  await waitFor(() => expect(location.hash).toBe('#books'));
+  expect(initial.update).not.toHaveBeenCalled();
+});
+
+test('12 preserves the editor on system back, then discards without writing', async () => {
+  window.history.pushState(null, '', `${base}/info/edit`);
+  const initial = props();
+  render(<BookDetail {...initial} />);
+  fill('书名', '草稿');
+  history.back();
+  fireEvent.click(await screen.findByRole('button', { name: '继续编辑' }));
+  expect(location.hash).toBe(`${base}/info/edit`);
+  expect(screen.getByLabelText('书名')).toHaveProperty('value', '草稿');
+  history.back();
+  fireEvent.click(await screen.findByRole('button', { name: '放弃修改' }));
+  await waitFor(() => expect(location.hash).toBe('#books'));
+  expect(initial.update).not.toHaveBeenCalled();
+});
+
 test('info directly edits metadata, retains collapsed fields and keeps a failed save for retry', async () => {
   const update = vi.fn<BookDetailProps['update']>().mockRejectedValueOnce(new Error('save failed'));
   render(<BookDetail {...props({ update })} />);
@@ -279,20 +338,22 @@ test('info directly edits metadata, retains collapsed fields and keeps a failed 
   fill('标签', '冒险，海港,冒险');
   fireEvent.click(button('封面与其他资料'));
   fireEvent.click(button('保存资料'));
-  expect(await screen.findByRole('alert')).toHaveProperty('textContent', '资料未保存，修改已保留，可重试。');
+  expect(await screen.findByRole('alert')).toHaveProperty('textContent', '资料未确认保存，修改已保留。请先核对书库再重试。');
   expect(title.value).toBe(' 雾港新信 ');
   expect(update).toHaveBeenLastCalledWith(book.id, {
     title: '雾港新信', author: book.author, category_id: 'fiction', age_min: 12,
     language: 'zh-CN', summary: '港口的故事', tags: ['冒险', '海港'],
   });
   fireEvent.click(button('保存资料'));
-  await waitFor(() => expect(button('保存资料').disabled).toBe(false));
+  await screen.findByText('资料保存成功。');
+  expect(button('保存资料').disabled).toBe(true);
   expect(update).toHaveBeenCalledTimes(2);
   expect(screen.queryByRole('alert')).toBeNull();
 });
 
 test('checks the cover, stages it until save, explains partial failure and releases the preview', async () => {
   const initial = props();
+  window.history.replaceState(null, '', `${base}/info/edit`);
   initial.covers.upload = vi.fn().mockRejectedValueOnce(new Error('upload failed'));
   const release = vi.fn();
   vi.stubGlobal('URL', class extends URL { static override createObjectURL = () => 'blob:cover'; static override revokeObjectURL = release; });
@@ -305,10 +366,21 @@ test('checks the cover, stages it until save, explains partial failure and relea
   choose(file);
   expect(await screen.findByAltText('待上传封面')).toBeTruthy();
   expect(initial.covers.upload).not.toHaveBeenCalled();
+  fill('书名', '已保存的书名');
   fireEvent.click(button('保存资料'));
-  expect(await screen.findByRole('alert')).toHaveProperty('textContent', '资料已保存，封面未确认保存，请核对后重试。');
+  expect(await screen.findByRole('alert')).toHaveProperty('textContent', '资料已保存，封面未确认保存，请先核对。');
   expect(initial.covers.upload).toHaveBeenCalledWith(book.id, file);
-  fireEvent.click(button('撤销封面修改'));
+  expect(button('保存资料').disabled).toBe(true);
+  fireEvent.click(screen.getByRole('link', { name: '返回书库' }));
+  expect(screen.getByRole('dialog').textContent).toContain('只放弃《已保存的书名》的封面草稿');
+  fireEvent.click(button('继续编辑'));
+  fireEvent.click(button('核对当前封面'));
+  await screen.findByText(/当前封面与草稿不同/);
+  expect(initial.covers.upload).toHaveBeenCalledTimes(1);
+  fireEvent.click(button('保存资料'));
+  await screen.findByText('封面修改已完成。');
+  expect(initial.covers.upload).toHaveBeenCalledTimes(2);
+  expect(initial.update).toHaveBeenCalledTimes(1);
   expect(release).toHaveBeenCalledWith('blob:cover');
 });
 

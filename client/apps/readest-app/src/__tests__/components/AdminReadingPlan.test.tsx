@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, expect, test, vi } from 'vitest';
 import { AdminReadingPlan } from '@/components/privateBookshelf/AdminReadingPlan';
 import { ApiError, type PrivateBookshelfApi } from '@/services/privateBookshelf';
@@ -58,7 +58,7 @@ function select(start: number, end: number) {
 function fill(label: RegExp, value: string) {
   fireEvent.change(screen.getByLabelText(label), { target: { value } });
 }
-afterEach(cleanup);
+afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
 test('loads only the requested chapter, uses titles and names, and resets pagination and dialogs on navigation', async () => {
   const { api, list, reads, page, readingPlanAdmin } = fixture();
@@ -205,18 +205,14 @@ test('reviews the whole book by title, blocks expired previews and can close wit
   expect(writes('/apply')).toHaveLength(0);
 });
 
-test.each(['/annotations', '/apply'])('discards stale %s and reads again without replaying the write', async (path) => {
+test('invalidates a rejected preview without replaying the write', async () => {
+  const path = '/apply';
   const { api, reads, writes, readingPlanAdmin } = fixture([{ ...part, pronunciations: [{ ...mark, origin: 'manual' }] }]);
   const read = readingPlanAdmin.getMockImplementation()!;
   readingPlanAdmin.mockImplementation((...args) => args[1] === path ? Promise.reject(new ApiError(409, 'conflict', 'diff_stale')) : read(...args));
   mount(api);
-  if (path === '/apply') {
-    await click('预览差量');
-    await click('确认应用差量');
-  } else {
-    await click('银行 · yin2 hang2');
-    await click('保存调整');
-  }
+  await click('预览差量');
+  await click('确认应用差量');
   await screen.findByText(/请核对最新内容/);
   await waitFor(() => expect(reads()).toHaveLength(2));
   expect(screen.queryByRole('dialog')).toBeNull();
@@ -237,4 +233,156 @@ test('retains the apply request ID for explicit reconciliation after a lost resp
   expect(writes('/apply')).toEqual([writes('/apply')[0], writes('/apply')[0]]);
   expect(reads()).toHaveLength(2);
   expect(screen.queryByRole('link', { name: '查看录音任务' })).toBeNull();
+});
+
+function mobileList() {
+  const media = window.matchMedia('');
+  vi.spyOn(window, 'matchMedia').mockReturnValue({ ...media, matches: true });
+  vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(14000);
+  let tail: (() => void) | undefined;
+  vi.stubGlobal('IntersectionObserver', class {
+    constructor(private notify: (entries: { isIntersecting: boolean }[]) => void) {}
+    observe() { tail = () => this.notify([{ isIntersecting: true }]); }
+    disconnect() { tail = undefined; }
+  });
+  return () => {
+    expect(tail).toBeDefined();
+    const reach = tail!;
+    act(() => { reach(); reach(); });
+  };
+}
+
+function splitChapter() {
+  const fixtureData = fixture(Array.from({ length: 51 }, (_, position) => ({
+    ...part, position, start: position, end: position + 1, text: position === 49 ? '银' : position === 50 ? '行' : '。',
+  })));
+  const { readingPlanAdmin, page, api } = fixtureData;
+  const read = readingPlanAdmin.getMockImplementation()!;
+  readingPlanAdmin.mockImplementation(async (...args) => {
+    if (args[1]) return read(...args);
+    const offset = Number(args[3]?.['offset']);
+    return { ...page, offset, parts: page.parts.slice(offset, offset + page.limit) };
+  });
+  render(<main className='pbs-admin-main'><AdminReadingPlan api={api} bookId={bookId} chapterOrdinal={2} /></main>);
+  return fixtureData;
+}
+
+test('mobile joins 50/51, rechecks both batches, drops the old split and edits the refreshed draft', async () => {
+  const reach = mobileList();
+  const { page, reads, writes, readingPlanAdmin } = splitChapter();
+  await screen.findByText('银');
+  expect(screen.queryByRole('group', { name: '断句分页' })).toBeNull();
+  reach();
+  await click('合读跨段词');
+  select(0, 2);
+  fill(/^拼音/, 'yin2 hang2');
+  const read = readingPlanAdmin.getMockImplementation()!;
+  readingPlanAdmin.mockImplementation(async (...args) => {
+    const result = await read(...args);
+    if (args[1] === '/annotations') {
+      page.parts = [{ ...part, start: 49, end: 51, text: '银行', pronunciations: [
+        { ...mark, start: 49, end: 51, origin: 'manual' },
+      ] }];
+      page.total = 1;
+      page.review_digest = 'new-split';
+    }
+    return result;
+  });
+  await click('保存调整');
+  await screen.findByText(/已保存调整/);
+  await click('银行 · yin2 hang2');
+  expect(reads().map(call => call[3]?.['offset'])).toEqual(['0', '50', '0', '50', '0']);
+  expect(writes('/annotations')[0]?.body).toMatchObject({ ...base, expected_draft_id: null,
+    operations: [{ start: 49, end: 51, original: '银行' }] });
+  expect(writes('/apply')).toHaveLength(0);
+});
+
+test('mobile refuses to append a changed draft and only resumes from a new first page', async () => {
+  const reach = mobileList();
+  const { page, writes, reads } = splitChapter();
+  await screen.findByText('银');
+  page.draft_id = 'another';
+  reach();
+  await screen.findByText(/续读失败/);
+  expect(screen.queryByText('行')).toBeNull();
+  expect(screen.queryByRole('button', { name: '合读跨段词' })).toBeNull();
+  expect(reads()).toHaveLength(2);
+  await click('刷新');
+  await screen.findByText('银');
+  reach();
+  await screen.findByText('行');
+  expect(writes('/annotations')).toHaveLength(0);
+});
+
+test.each(['digest', 'anchor', 'read', 'draft', 'generation', 'plan', 'base'])('keeps input and stops before PUT on %s change or failure', async reason => {
+  const { api, page, readingPlanAdmin, writes } = fixture();
+  mount(api);
+  await click('新增标音');
+  select(4, 6);
+  fill(/^拼音/, 'yin2 hang2');
+  switch (reason) {
+    case 'digest': page.review_digest = 'supplemented'; break;
+    case 'anchor': page.parts = [{ ...part, end: part.end - 1 }]; break;
+    case 'read': readingPlanAdmin.mockRejectedValueOnce(new Error('offline')); break;
+    case 'draft': page.draft_id = 'changed'; break;
+    case 'generation': page.generation++; break;
+    case 'plan': page.plan_revision_id = 'replaced'; break;
+    case 'base': page.dictionary_revision_id = 'other'; break;
+  }
+  await click('保存调整');
+  await screen.findByText(/请.*刷新.*核对/);
+  expect(screen.getByLabelText(/^拼音/)).toHaveProperty('value', 'yin2 hang2');
+  expect(button('保存调整')).toHaveProperty('disabled', true);
+  expect(writes('/annotations')).toHaveLength(0);
+});
+
+test.each(['conflict', 'lost response'])('retains the editor after %s without replaying annotations', async reason => {
+  const { api, readingPlanAdmin, writes } = fixture();
+  const execute = readingPlanAdmin.getMockImplementation()!;
+  readingPlanAdmin.mockImplementation((...args) => args[1] === '/annotations' ?
+    Promise.reject(reason === 'conflict' ? new ApiError(409, 'stale') : new Error('offline')) : execute(...args));
+  mount(api);
+  await click('新增标音');
+  select(4, 6);
+  fill(/^拼音/, 'yin2 hang2');
+  await click('保存调整');
+  await screen.findByText(/请.*刷新.*核对/);
+  expect(screen.getByLabelText(/^拼音/)).toHaveProperty('value', 'yin2 hang2');
+  await click('保存调整');
+  await click('取消');
+  await click('刷新');
+  await screen.findByText('林舟');
+  expect(writes('/annotations')).toHaveLength(1);
+});
+
+test('a digest change after the last GET can still be accepted by the draft-only PUT', async () => {
+  const { api, readingPlanAdmin, page, writes } = fixture();
+  const execute = readingPlanAdmin.getMockImplementation()!;
+  readingPlanAdmin.mockImplementation(async (...args) => {
+    if (args[1] === '/annotations') page.review_digest = 'supplemented-after-get';
+    return execute(...args);
+  });
+  mount(api);
+  await click('新增标音');
+  select(4, 6);
+  fill(/^拼音/, 'yin2 hang2');
+  await click('保存调整');
+  await screen.findByText(/已保存调整/);
+  expect(writes('/annotations')).toHaveLength(1);
+  expect(writes('/annotations')[0]?.body).toMatchObject({ ...base, expected_draft_id: null });
+  expect(writes('/annotations')[0]?.body).not.toHaveProperty('review_digest');
+});
+
+test('mobile preview reads titles beyond chapter 32 without applying or paginating', async () => {
+  mobileList();
+  const { api, diff, list, writes } = fixture();
+  diff.chapters = Array.from({ length: 33 }, (_, i) => ({ ...diff.chapters[0]!, chapter_ordinal: i + 1 }));
+  list.mockImplementation(async () => ({ content_version: 4, total_chapters: 33, per_page: 32,
+    chapters: diff.chapters.map(({ chapter_ordinal }) => ({ chapter_ordinal, title: `章节名称-${chapter_ordinal}` })) }));
+  mount(api);
+  await click('预览差量');
+  const dialog = within(await screen.findByRole('dialog'));
+  await dialog.findByText('章节名称-33');
+  expect(dialog.queryByRole('button', { name: '下一页' })).toBeNull();
+  expect(writes('/apply')).toHaveLength(0);
 });

@@ -37,7 +37,12 @@ test('expressive dialogue softens exclamation runs only in synthesis and preserv
     })!;
     const natural = prepare();
     assert.ok(payload(natural).includes('好！！增牛! Go!? 真的吗？！……！'));
-    assertReusable(prepare(undefined, true), natural);
+    const softenedNarration = prepare(undefined, true);
+    assert.ok(payload(softenedNarration).includes('好。增牛. Go? 真的吗？……'));
+    assert.doesNotMatch(payload(softenedNarration), /[!！]/u);
+    assert.equal(softenedNarration.appliedExpression, undefined);
+    assert.equal(softenedNarration.appliedDigest, natural.appliedDigest);
+    assert.notEqual(softenedNarration.renderDigest, natural.renderDigest);
     for (const expression of expressions) {
       const softened = prepare(expression, true);
       const unsoftened = prepare(expression);
@@ -68,7 +73,10 @@ test('Qwen uses the voice language subtag, falling back to automatic language de
 test('Qwen applies only the verified occurrence replacement and keeps original accounting', () => {
   const target = { provider: 'qwen', voice, maxOriginalChars: 240, maxRenderedChars: 240 };
   const prepared = prepareSpeech(target, input)!;
-  assert.deepEqual(JSON.parse(payload(prepared)), { text: '🌱增牛曾经<&', speaker: voice.providerVoiceId, language: 'Chinese' });
+  assert.deepEqual(JSON.parse(payload(prepared)), {
+    text: '🌱增牛曾经<&', speaker: voice.providerVoiceId, language: 'Chinese',
+    instruct: 'Speak in a flat, monotone, calm, and emotionally detached voice at a slightly faster pace.',
+  });
   assert.deepEqual(prepared.unresolved, [104]);
   assert.equal(prepared.originalChars, 7);
   assert.equal(prepared.requestBytes, Buffer.byteLength(payload(prepared)));
@@ -294,13 +302,26 @@ test('Speechify uses basic SSML and reuses requests for unsupported, neutral or 
   assertReusable(prepareSpeech(unsupported, expressive({ speed: 'slow', volume: 'soft' }))!, prepareSpeech(unsupported, expressive())!);
 });
 
-test('Qwen and mock drop expression with identical request and digests, retaining existing pronunciation behavior', () => {
-  for (const provider of ['qwen', 'mock']) {
-    const target = { provider, voice };
-    const expression: Expression = { delivery: 'whisper', speed: 'slow', emotion: 'sad' };
-    assert.equal(appliedExpression(target, expression), undefined);
-    assertReusable(prepareSpeech(target, expressive(expression))!, prepareSpeech(target, expressive())!);
-  }
+test('Qwen maps bounded expression to instruct and mock drops expression', () => {
+  const qwenTarget: SpeechTarget = { provider: 'qwen', voice };
+  const natural = prepareSpeech(qwenTarget, expressive())!;
+  assert.equal(JSON.parse(payload(natural)).instruct, 'Speak in a flat, monotone, calm, and emotionally detached voice.');
+  assert.equal(natural.appliedExpression, undefined);
+
+  const whisper = prepareSpeech(qwenTarget, expressive({ delivery: 'whisper', volume: 'soft', speed: 'slow', emotion: 'sad' }))!;
+  assert.deepEqual(whisper.appliedExpression, { delivery: 'whisper', speed: 'slow', emotion: 'sad' });
+  assert.equal(JSON.parse(payload(whisper)).instruct, '用耳语轻声、低落悲伤的语气朗读，语速偏慢，情绪保持连贯稳定');
+  assert.notEqual(whisper.appliedDigest, natural.appliedDigest);
+  assert.notEqual(whisper.renderDigest, natural.renderDigest);
+
+  const quietExcited = prepareSpeech(qwenTarget, expressive({ delivery: 'restrained', emotion: 'excited' }))!;
+  assert.deepEqual(quietExcited.appliedExpression, { delivery: 'restrained' });
+  assert.equal(JSON.parse(payload(quietExcited)).instruct, '用克制压抑的语气朗读，情绪保持连贯稳定');
+
+  const mockTarget: SpeechTarget = { provider: 'mock', voice };
+  const expression: Expression = { delivery: 'whisper', speed: 'slow', emotion: 'sad' };
+  assert.equal(appliedExpression(mockTarget, expression), undefined);
+  assertReusable(prepareSpeech(mockTarget, expressive(expression))!, prepareSpeech(mockTarget, expressive())!);
 });
 
 test('Azure buffered and raw PCM send the prepared expression XML verbatim', async (t) => {

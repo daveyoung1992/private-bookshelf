@@ -57,8 +57,15 @@ test('all expressive dialogue with exclamations is marked for synthesis-only sof
       assert.equal(text.slice(explicit.parts[2].start, explicit.parts[2].end), text.slice(start));
     }
     const unattributed = compileChapterPlan({ ...input, dialogue: [], expressions: [{ start, end: text.length, expression: { emotion: 'angry' } }] });
-    assert.ok(unattributed.parts.every(p => !p.expression && !p.softenExclamations));
+    assert.ok(unattributed.parts.every(p => !p.expression));
+    assert.deepEqual(
+      unattributed.parts.map(p => p.softenExclamations),
+      unattributed.parts.map(p => p.source === 'text' && /[!！]/u.test(text.slice(p.start, p.end)) ? true : undefined),
+    );
   }
+  const narrationExclamation = compileChapterPlan({ title: '标题！', heading: true, text: '他猛地踹开木门！屋里空无一人。', dialogue: [] });
+  assert.deepEqual(narrationExclamation.parts.map(p => p.expression), [undefined, undefined, undefined]);
+  assert.deepEqual(narrationExclamation.parts.map(p => p.softenExclamations), [undefined, true, undefined]);
 });
 
 test('reading locates repeated quotations and keeps heading coordinates independent', () => {

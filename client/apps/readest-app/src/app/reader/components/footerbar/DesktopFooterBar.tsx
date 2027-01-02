@@ -127,7 +127,8 @@ const DesktopFooterBar: React.FC<FooterBarChildProps> = ({
       ) : (
         <Button
           icon={isPrivateReader && ttsPlaying ? <Pause size={19} /> :
-            <FaHeadphones className={viewState?.ttsEnabled ? 'text-blue-500' : ''} />}
+            <FaHeadphones className={clsx(viewState?.ttsEnabled &&
+              (isPrivateReader ? 'text-[color:var(--pbs-chrome-accent)]' : 'text-blue-500'))} />}
           onClick={onSpeakText}
           className={isPrivateReader ? 'pbs-tool-tts' : undefined}
           label={isPrivateReader && ttsPlaying ? '暂停' : _('Speak')}

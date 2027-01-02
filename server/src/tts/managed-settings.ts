@@ -77,6 +77,8 @@ export type TtsGroupDto = {
   gender: Gender;
   enabled: boolean;
   listed: boolean;
+  /** Administrator declaration that the group members represent the same voice. */
+  same_voice: boolean;
   routing: TtsRouting;
   members: TtsGroupMember[];
   manual_voice_id: string | null;
@@ -156,7 +158,9 @@ type VoiceOverlayRow = { voice_id: string; account_id: string; created: number; 
 type VoiceEntry = ConfiguredVoice & { parent: ConfiguredAccount };
 type VoiceFilters = { lang?: string; gender?: string; provider?: string };
 type ResolveOptions = { bookId?: string; format?: string; admin?: boolean };
-type GroupRow = Omit<TtsGroupDto, "enabled" | "listed" | "members"> & { enabled: number; listed: number };
+type GroupRow = Omit<TtsGroupDto, "enabled" | "listed" | "same_voice" | "members"> & {
+  enabled: number; listed: number; same_voice: number;
+};
 type Invalid = (message: string) => never;
 
 function badInput(message: string): never {
@@ -500,7 +504,8 @@ export class ManagedTtsSettings implements ManagedRoutingSettings<TtsRouterAccou
     this.#store = store;
     this.#catalogConfigured = env.PBS_TTS_ACCOUNTS_FILE !== undefined || env.PBS_TTS_ACCOUNTS !== undefined;
     this.#catalogAccounts = loadAccounts(env, store);
-    if (this.#catalogConfigured) this.#ensureSchema();
+    if (this.#catalogConfigured || this.#db.prepare(`SELECT 1 FROM sqlite_schema
+      WHERE type = 'table' AND name = 'managed_tts_groups'`).get()) this.#ensureSchema();
     this.#syncCatalog();
   }
 
@@ -510,45 +515,52 @@ export class ManagedTtsSettings implements ManagedRoutingSettings<TtsRouterAccou
   }
 
   #ensureSchema(): void {
-    this.#db.exec(`
-      CREATE TABLE IF NOT EXISTS managed_tts_accounts (
-        account_id TEXT PRIMARY KEY,
-        enabled INTEGER NOT NULL CHECK (enabled IN (0, 1))
-      );
-      CREATE TABLE IF NOT EXISTS managed_tts_voices (
-        voice_id TEXT PRIMARY KEY,
-        visibility TEXT NOT NULL CHECK (visibility IN ('public', 'group', 'off'))
-      );
-      CREATE TABLE IF NOT EXISTS managed_tts_groups (
-        id TEXT PRIMARY KEY,
-        label TEXT NOT NULL,
-        language TEXT NOT NULL,
-        gender TEXT NOT NULL,
-        enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
-        listed INTEGER NOT NULL CHECK (listed IN (0, 1)),
-        routing TEXT NOT NULL,
-        manual_voice_id TEXT
-      );
-      CREATE TABLE IF NOT EXISTS managed_tts_group_members (
-        group_id TEXT NOT NULL REFERENCES managed_tts_groups(id) ON DELETE CASCADE,
-        voice_id TEXT NOT NULL,
-        position INTEGER NOT NULL,
-        weight REAL NOT NULL CHECK (weight > 0),
-        PRIMARY KEY (group_id, voice_id),
-        UNIQUE (group_id, position)
-      );
-      CREATE TABLE IF NOT EXISTS managed_tts_voice_configs (
-        voice_id TEXT PRIMARY KEY,
-        account_id TEXT NOT NULL,
-        created INTEGER NOT NULL CHECK (created IN (0, 1)),
-        patch TEXT NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS managed_tts_config_revision (
-        id INTEGER PRIMARY KEY CHECK (id = 1),
-        revision INTEGER NOT NULL
-      );
-      INSERT OR IGNORE INTO managed_tts_config_revision (id, revision) VALUES (1, 0);
-    `);
+    withImmediateTransaction(this.#db, () => {
+      this.#db.exec(`
+        CREATE TABLE IF NOT EXISTS managed_tts_accounts (
+          account_id TEXT PRIMARY KEY,
+          enabled INTEGER NOT NULL CHECK (enabled IN (0, 1))
+        );
+        CREATE TABLE IF NOT EXISTS managed_tts_voices (
+          voice_id TEXT PRIMARY KEY,
+          visibility TEXT NOT NULL CHECK (visibility IN ('public', 'group', 'off'))
+        );
+        CREATE TABLE IF NOT EXISTS managed_tts_groups (
+          id TEXT PRIMARY KEY,
+          label TEXT NOT NULL,
+          language TEXT NOT NULL,
+          gender TEXT NOT NULL,
+          enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
+          listed INTEGER NOT NULL CHECK (listed IN (0, 1)),
+          routing TEXT NOT NULL,
+          manual_voice_id TEXT,
+          same_voice INTEGER NOT NULL DEFAULT 0 CHECK (same_voice IN (0, 1))
+        );
+        CREATE TABLE IF NOT EXISTS managed_tts_group_members (
+          group_id TEXT NOT NULL REFERENCES managed_tts_groups(id) ON DELETE CASCADE,
+          voice_id TEXT NOT NULL,
+          position INTEGER NOT NULL,
+          weight REAL NOT NULL CHECK (weight > 0),
+          PRIMARY KEY (group_id, voice_id),
+          UNIQUE (group_id, position)
+        );
+        CREATE TABLE IF NOT EXISTS managed_tts_voice_configs (
+          voice_id TEXT PRIMARY KEY,
+          account_id TEXT NOT NULL,
+          created INTEGER NOT NULL CHECK (created IN (0, 1)),
+          patch TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS managed_tts_config_revision (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          revision INTEGER NOT NULL
+        );
+        INSERT OR IGNORE INTO managed_tts_config_revision (id, revision) VALUES (1, 0);
+      `);
+      if (!this.#db.prepare("PRAGMA table_info(managed_tts_groups)").all().some(({ name }) => name === "same_voice")) {
+        this.#db.exec(`ALTER TABLE managed_tts_groups
+          ADD COLUMN same_voice INTEGER NOT NULL DEFAULT 0 CHECK (same_voice IN (0, 1))`);
+      }
+    });
   }
 
   accounts(): TtsAccountDto[] {
@@ -637,9 +649,9 @@ export class ManagedTtsSettings implements ManagedRoutingSettings<TtsRouterAccou
     this.#requireManaged();
     const group = this.#parseGroup(`group:${randomUUID()}`, body);
     return withImmediateTransaction(this.#db, () => {
-      this.#db.prepare(`INSERT INTO managed_tts_groups (id, label, language, gender, enabled, listed, routing, manual_voice_id)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(group.id, group.label, group.language, group.gender,
-        Number(group.enabled), Number(group.listed), group.routing, group.manual_voice_id);
+      this.#db.prepare(`INSERT INTO managed_tts_groups (id, label, language, gender, enabled, listed, routing, manual_voice_id, same_voice)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(group.id, group.label, group.language, group.gender,
+        Number(group.enabled), Number(group.listed), group.routing, group.manual_voice_id, Number(group.same_voice));
       this.#writeMembers(group);
       return group;
     });
@@ -657,8 +669,8 @@ export class ManagedTtsSettings implements ManagedRoutingSettings<TtsRouterAccou
     return withImmediateTransaction(this.#db, () => {
       const group = this.previewGroupUpdate(id, body);
       this.#db.prepare(`UPDATE managed_tts_groups SET label = ?, language = ?, gender = ?, enabled = ?, listed = ?,
-        routing = ?, manual_voice_id = ? WHERE id = ?`).run(group.label, group.language, group.gender,
-        Number(group.enabled), Number(group.listed), group.routing, group.manual_voice_id, id);
+        routing = ?, manual_voice_id = ?, same_voice = ? WHERE id = ?`).run(group.label, group.language, group.gender,
+        Number(group.enabled), Number(group.listed), group.routing, group.manual_voice_id, Number(group.same_voice), id);
       this.#writeMembers(group);
       return group;
     });
@@ -738,11 +750,12 @@ export class ManagedTtsSettings implements ManagedRoutingSettings<TtsRouterAccou
     };
   }
 
-  getRoutingGroup(id: string): ManagedRoutingGroup | null {
+  getRoutingGroup(id: string): (ManagedRoutingGroup & { sameVoice: boolean }) | null {
     const group = this.managed ? this.#getGroup(id) : null;
     if (!group) return null;
     return {
       id, enabled: group.enabled, listed: group.listed, routing: group.routing, manualVoiceId: group.manual_voice_id,
+      sameVoice: group.same_voice,
       members: group.members.map(({ voice_id, weight }) => ({ voiceId: voice_id, weight })),
     };
   }
@@ -926,7 +939,8 @@ export class ManagedTtsSettings implements ManagedRoutingSettings<TtsRouterAccou
   #groupDto(row: GroupRow): TtsGroupDto {
     const members = this.#db.prepare(`SELECT voice_id, weight FROM managed_tts_group_members
       WHERE group_id = ? ORDER BY position`).all(row.id) as TtsGroupMember[];
-    return { ...row, enabled: Boolean(row.enabled), listed: Boolean(row.listed), members: members.map((member) => ({ ...member })) };
+    return { ...row, enabled: Boolean(row.enabled), listed: Boolean(row.listed), same_voice: Boolean(row.same_voice),
+      members: members.map((member) => ({ ...member })) };
   }
 
   #getGroup(id: string): TtsGroupDto | null {
@@ -935,14 +949,16 @@ export class ManagedTtsSettings implements ManagedRoutingSettings<TtsRouterAccou
   }
 
   #parseGroup(id: string, body: unknown, current?: TtsGroupDto): TtsGroupDto {
-    const patch = fields(body, ["label", "language", "gender", "enabled", "listed", "routing", "members", "manual_voice_id"],
+    const patch = fields(body, ["label", "language", "gender", "enabled", "listed", "same_voice", "routing", "members", "manual_voice_id"],
       "TTS voice group", badInput);
-    const value = { enabled: true, listed: true, routing: "smart", members: [], manual_voice_id: null, ...current, ...patch };
+    const value = { enabled: true, listed: true, same_voice: false, routing: "smart", members: [], manual_voice_id: null,
+      ...current, ...patch };
     const label = text(value.label, "label", badInput);
     const language = languageTag(value.language, "language", badInput);
     const gender = choice(value.gender, GENDERS, "gender", badInput);
     const enabled = flag(value.enabled, "enabled", badInput);
     const listed = flag(value.listed, "listed", badInput);
+    const sameVoice = flag(value.same_voice, "same_voice", badInput);
     const routing = choice(value.routing, ROUTING_MODES, "routing", badInput);
     if (!Array.isArray(value.members)) badInput("members must be an array");
     const members: TtsGroupMember[] = [];
@@ -967,7 +983,7 @@ export class ManagedTtsSettings implements ManagedRoutingSettings<TtsRouterAccou
       badInput("manual_voice_id must reference a group member or be null");
     }
     if (routing === "manual" && manualVoiceId === null) badInput("manual routing requires manual_voice_id");
-    return { id, label, language, gender, enabled, listed, routing, members, manual_voice_id: manualVoiceId };
+    return { id, label, language, gender, enabled, listed, same_voice: sameVoice, routing, members, manual_voice_id: manualVoiceId };
   }
 
   #writeMembers(group: TtsGroupDto): void {

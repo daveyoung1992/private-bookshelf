@@ -51,43 +51,61 @@ test('58 shows member summary, separate permission/account links, groups and tri
   const { api, adminAccessPreview } = fixture();
   render(<AdminMembers users={[admin, member]} api={api} settings={settings} />);
   expect(screen.getByRole('heading', { name: '成员与权限' })).toBeTruthy();
+  const list = within(screen.getByRole('region', { name: '成员列表' }));
+  expect(list.getByText('共 2 人')).toBeTruthy();
+  expect(list.getAllByRole('listitem')).toHaveLength(2);
+  expect(list.getByText('管理员')).toBeTruthy();
+  expect(list.getByText('普通成员')).toBeTruthy();
   expect(screen.getByRole('link', { name: '添加' }).getAttribute('href')).toBe('#new-user');
-  expect(screen.getByRole('link', { name: '小满 权限' }).getAttribute('href')).toBe('#users/child');
+  const permissions = screen.getByRole('link', { name: '小满 权限' });
+  expect(permissions.getAttribute('href')).toBe('#users/child');
   expect(screen.getByRole('link', { name: '小满 账号' }).getAttribute('href')).toBe('#users/child/account');
   expect(screen.getByRole('link', { name: /权限试算/ }).getAttribute('href')).toBe('#users/child/trial');
   expect(screen.getByRole('link', { name: /书籍分组/ }).getAttribute('href')).toBe('#collections');
   expect(await screen.findByText('1 个授权分组')).toBeTruthy();
   await waitFor(() => expect(adminAccessPreview).toHaveBeenCalledWith({ ...accessSettings(member), user_id: member.id }, expect.any(AbortSignal)));
-  expect(await screen.findByText('启用 · 1 本可读')).toBeTruthy();
+  expect(await within(permissions).findByText('启用 · 1 本可读')).toBeTruthy();
   expect(screen.queryByRole('table')).toBeNull();
 });
 
-test('59 adds a member with selected access, a direct grant and an initial credential', async () => {
-  const fixture = props();
-  render(<MemberDetail {...fixture} initialBookId='allowed' />);
-  expect(screen.getByRole('heading', { name: '添加成员' })).toBeTruthy();
-  expect(screen.getByRole('combobox', { name: '访问范围' })).toHaveProperty('value', 'selected');
-  expect(button('保存成员')).toHaveProperty('disabled', true);
-  expect(screen.getByRole('checkbox', { name: '长夜观星录' }).getAttribute('aria-checked')).toBe('true');
-  fireEvent.change(screen.getByLabelText('账号名称'), { target: { value: '新成员' } });
-  fireEvent.change(screen.getByLabelText(/初始口令/), { target: { value: 'test-pass-123' } });
-  fireEvent.click(screen.getByRole('checkbox', { name: '家庭书单' }));
-  fireEvent.click(button('保存成员'));
-  expect(fixture.onCreate).toHaveBeenCalledWith({ username: '新成员', display_name: '新成员', password: 'test-pass-123',
-    access_scope: 'selected', age_limit: null, include_unknown: false, allowed_book_ids: ['allowed'], allowed_group_ids: ['family'] });
+test.each([1, 37, 100])('17 keeps site tools before the list of %i members', async count => {
+  const { api } = fixture();
+  const users = Array.from({ length: count }, (_, index) => ({ ...member, id: String(index) }));
+  render(<AdminMembers users={users} api={api} settings={settings} />);
+  const search = screen.getByRole('searchbox');
+  for (const name of [/认证与安全/, /权限试算/, /书籍分组/]) {
+    expect(screen.getByRole('link', { name }).compareDocumentPosition(search) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  }
+  await screen.findByText('1 个授权分组');
 });
 
-test('59 refuses a duplicate username and an invalid custom age before saving', async () => {
+test('creating a regular member from a book starts with no grants or grant controls', async () => {
+  const fixture = props();
+  const emptyAccess = { access_scope: 'selected', age_limit: null, include_unknown: false, allowed_book_ids: [], allowed_group_ids: [] };
+  fixture.adminAccessPreview.mockResolvedValue(rows.map((row) => ({ ...row, readable: false, sources: [], reason: 'not_granted' })));
+  render(<MemberDetail {...fixture} initialBookId='allowed' />);
+  expect(screen.getByRole('heading', { name: '添加成员' })).toBeTruthy();
+  expect(button('保存成员')).toHaveProperty('disabled', true);
+  expect(screen.queryByLabelText('访问范围')).toBeNull();
+  expect(screen.queryByRole('heading', { name: '书籍分组' })).toBeNull();
+  expect(screen.queryByRole('button', { name: /直接授权/ })).toBeNull();
+  expect(screen.queryByRole('checkbox', { name: '开启年龄限制' })).toBeNull();
+  expect(await screen.findByRole('button', { name: '实际可读书目 · 0 / 3 本' })).toBeTruthy();
+  expect(fixture.adminAccessPreview).toHaveBeenCalledWith(emptyAccess, expect.any(AbortSignal));
+
+  const initialPassphrase = 'reader-fixture-01';
+  fireEvent.change(screen.getByLabelText('账号名称'), { target: { value: '新成员' } });
+  fireEvent.change(screen.getByLabelText(/初始口令/), { target: { value: initialPassphrase } });
+  fireEvent.click(button('保存成员'));
+  expect(fixture.onCreate).toHaveBeenCalledWith({ username: '新成员', display_name: '新成员', role: 'member', password: initialPassphrase, ...emptyAccess });
+});
+
+test('refuses to create a duplicate username', async () => {
   const fixture = props();
   render(<MemberDetail {...fixture} />);
   fireEvent.change(screen.getByLabelText('账号名称'), { target: { value: member.username } });
   fireEvent.change(screen.getByLabelText(/初始口令/), { target: { value: 'local-test-value' } });
   expect(await screen.findByText('账号名称已存在。')).toBeTruthy();
-  expect(button('保存成员')).toHaveProperty('disabled', true);
-  fireEvent.change(screen.getByLabelText('账号名称'), { target: { value: '另一位成员' } });
-  fireEvent.click(screen.getByRole('checkbox', { name: '开启年龄限制' }));
-  fireEvent.change(screen.getByRole('combobox', { name: '适龄上限' }), { target: { value: 'custom' } });
-  fireEvent.change(screen.getByLabelText('自定义年龄上限'), { target: { value: '121' } });
   expect(button('保存成员')).toHaveProperty('disabled', true);
   expect(fixture.onCreate).not.toHaveBeenCalled();
 });
@@ -106,6 +124,9 @@ test('60 edits group, direct and age permissions, previews reasons and supports 
   fireEvent.click(button('直接授权 · 0 本'));
   fireEvent.click(screen.getByRole('checkbox', { name: '长夜观星录' }));
   fireEvent.change(screen.getByRole('combobox', { name: '适龄上限' }), { target: { value: 'custom' } });
+  fireEvent.change(screen.getByLabelText('自定义年龄上限'), { target: { value: '121' } });
+  expect(button('保存成员')).toHaveProperty('disabled', true);
+  expect(fixture.adminUpdateUser).not.toHaveBeenCalled();
   fireEvent.change(screen.getByLabelText('自定义年龄上限'), { target: { value: '13' } });
   fireEvent.click(screen.getByRole('checkbox', { name: '允许未标注适龄的书' }));
   await waitFor(() => expect(fixture.adminAccessPreview).toHaveBeenLastCalledWith({ ...accessSettings(member), user_id: member.id,
@@ -113,8 +134,9 @@ test('60 edits group, direct and age permissions, previews reasons and supports 
   fireEvent.click(button('保存成员'));
   await waitFor(() => expect(fixture.adminUpdateUser).toHaveBeenCalledWith(member.id, { ...accessSettings(member),
     username: member.username, display_name: member.display_name, age_limit: 13, include_unknown: true, allowed_book_ids: ['allowed'] }));
-  fireEvent.click(button('放弃草稿'));
-  expect(screen.getByRole('combobox', { name: '适龄上限' })).toHaveProperty('value', '12');
+  await screen.findByText('保存成员成功。');
+  expect(screen.queryByRole('button', { name: '放弃草稿' })).toBeNull();
+  expect(button('保存成员').compareDocumentPosition(preview) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 });
 
 test('61 separates account state and credential changes, confirms revocation and handles last-admin refusal', async () => {
@@ -194,7 +216,11 @@ test.each([{ user: member, title: '设为管理员', patch: { role: 'admin', acc
   render(<MemberDetail {...fixture} user={user} />);
   fireEvent.click(button(title));
   expect(screen.queryByLabelText('管理员密码')).toBeNull();
+  expect(screen.getByText(/目标账号/).textContent).toContain(user.username);
   fireEvent.click(button(`确认${title}`));
+  const dialog = await screen.findByRole('dialog');
+  expect(dialog.textContent).toContain(`目标账号「${user.username}」`);
+  expect(dialog.textContent).toContain('撤销');
   expect(fixture.adminUpdateUser).not.toHaveBeenCalled();
   await reauthenticate();
   await waitFor(() => expect(fixture.adminUpdateUser).toHaveBeenCalledWith(user.id, patch));

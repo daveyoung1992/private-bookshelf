@@ -54,7 +54,7 @@ const RETAIN_MS = 7 * 24 * 3600_000;
 // Keep historical input digests for plans without expression data. Evidence changes
 // affect review state, while audio compatibility uses the actual rendered request.
 function expressionMetadata(p: ReadingPart) {
-  if (!p.expression && !p.expressionOrigin && !p.expressionEvidence) return null;
+  if (!p.expression && !p.expressionOrigin && !p.expressionEvidence && !p.softenExclamations) return null;
   return { expression: p.expression, expressionOrigin: p.expressionOrigin, expressionEvidence: p.expressionEvidence,
     ...(p.softenExclamations && { softenExclamations: true }) };
 }
@@ -89,9 +89,11 @@ export class ReadingPlanStore {
   readonly drafts: ReadingDrafts;
   // Initial plans with delivery cues must respect the same provider byte limits as review.
   expressionLimits?: (bookId: string) => ((part: ReadingPart, text: string) => boolean) | undefined;
+  reusePreviousAnalysis?: (manifest: Manifest, plan: Plan) => void;
   readonly ai: Pick<AiJobs, 'getCastAnalysis'>;
   readonly #headings = new Map<string, boolean>();
   #analysis?: {
+    generation?: number;
     id: string;
     count: number;
     dialogue: Map<string, Array<{ start: number; end: number; characterId: string | null }>>;
@@ -105,6 +107,9 @@ export class ReadingPlanStore {
       id TEXT PRIMARY KEY, book_id TEXT NOT NULL REFERENCES books(id) ON DELETE CASCADE,
       content_version INTEGER NOT NULL, chapter_ordinal INTEGER NOT NULL, chapter_hash TEXT NOT NULL,
       analysis_id TEXT NOT NULL, dialogue_json TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS tts_superseded_chapter_revisions (
+      revision_id TEXT PRIMARY KEY REFERENCES tts_chapter_revisions(id) ON DELETE CASCADE
     );
     CREATE INDEX IF NOT EXISTS tts_chapter_revisions_latest ON tts_chapter_revisions
       (book_id,content_version,chapter_ordinal,chapter_hash,analysis_id);
@@ -281,6 +286,7 @@ export class ReadingPlanStore {
       JOIN books b ON b.id=r.book_id AND b.content_version=r.content_version
       JOIN chapters c ON c.book_id=b.id AND c.ordinal=r.chapter_ordinal AND c.content_hash=r.chapter_hash
       WHERE r.book_id=? AND r.content_version=? AND b.content_hash=? AND r.chapter_ordinal=? AND r.analysis_id=?
+        AND NOT EXISTS (SELECT 1 FROM tts_superseded_chapter_revisions s WHERE s.revision_id=r.id)
       ORDER BY r.rowid DESC LIMIT 1`).get(...baseArgs(b), analysisId)?.id as string | undefined;
   }
   revisionId(planId?: string, analysisId?: string | null): string | undefined {
@@ -319,7 +325,7 @@ export class ReadingPlanStore {
     if (
       analysis &&
       analysisId &&
-      (this.#analysis?.id !== analysisId || this.#analysis.count !== analysis.completedChapterIds.length)
+      (this.#analysis?.id !== analysisId || this.#analysis.generation !== analysis.generation || this.#analysis.count !== analysis.completedChapterIds.length)
     ) {
       const dialogue = new Map<string, Array<{ start: number; end: number; characterId: string | null }>>();
       for (const line of analysis.read().dialogue) {
@@ -327,7 +333,7 @@ export class ReadingPlanStore {
         lines.push(line);
         dialogue.set(line.chapterId, lines);
       }
-      this.#analysis = { id: analysisId, count: analysis.completedChapterIds.length, dialogue };
+      this.#analysis = { id: analysisId, generation: analysis.generation, count: analysis.completedChapterIds.length, dialogue };
     }
     const current = this.revisionId(this.head(b)?.plan_id, analysisId);
     const latest = this.latestRevisionId(b, analysisId);
@@ -563,6 +569,7 @@ export class ReadingPlanStore {
       if (race) return { plan: this.load(race.plan_id), manifest: race };
       const manifest = this.createManifest(plan, castId, 'active', null);
       this.inheritParts(manifest, plan);
+      if (prior && prior.analysis_revision_id !== plan.analysis_revision_id) this.reusePreviousAnalysis?.(manifest, plan);
       return { plan, manifest };
     });
   }

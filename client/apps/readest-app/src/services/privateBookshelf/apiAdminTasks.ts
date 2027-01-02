@@ -94,7 +94,7 @@ export function createAdminTasksApi(request: Request) {
     },
 
     startChapterReprocess(bookId: string, input: {
-      start: number; end: number; mode: 'update' | 'analysis' | 'audio'; force: boolean; confirm: true;
+      start: number; end: number; mode: 'update' | 'audio'; force: boolean; confirm: true;
     }): Promise<ChapterReprocessStatus> {
       return request(`/api/admin/books/${encodeURIComponent(bookId)}/reprocess`, {
         method: 'POST', body: JSON.stringify(input), redirect: 'error',
